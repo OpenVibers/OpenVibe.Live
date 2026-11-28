@@ -155,13 +155,13 @@ input, select, textarea { font-family: inherit; }
    :focus-visible wins; `scale` composes with any transform. Opt in with .ov-press / .ov-press-card. */
 html { -webkit-tap-highlight-color: transparent; }
 :root { --press-scale: 0.97; --press-scale-card: 0.985; }
-:where(button, [role="button"], .btn, .ov-press, a.badge, .hb, .section-action, .digest-chip, .digest-recap):not(:disabled, [aria-disabled="true"]):active { scale: var(--press-scale); }
-:where(a.stream-card, a.moment-card, a.pulse-card, a.home-paste-card, a.streamer-group-stream, .ov-press-card):active { scale: var(--press-scale-card); }
-:where(a, button, summary, [role="button"], [tabindex]:not([tabindex="-1"]), input[type="checkbox"], input[type="radio"], input[type="range"]):focus-visible {
+:where(button):not(:disabled, [aria-disabled="true"]):active, :where([role="button"]):not(:disabled, [aria-disabled="true"]):active, :where(.btn):not(:disabled, [aria-disabled="true"]):active, :where(.ov-press):not(:disabled, [aria-disabled="true"]):active, :where(a.badge):not(:disabled, [aria-disabled="true"]):active, :where(.hb):not(:disabled, [aria-disabled="true"]):active, :where(.section-action):not(:disabled, [aria-disabled="true"]):active, :where(.digest-chip):not(:disabled, [aria-disabled="true"]):active, :where(.digest-recap):not(:disabled, [aria-disabled="true"]):active { scale: var(--press-scale); }
+:where(a.stream-card):active, :where(a.moment-card):active, :where(a.pulse-card):active, :where(a.home-paste-card):active, :where(a.streamer-group-stream):active, :where(.ov-press-card):active { scale: var(--press-scale-card); }
+:where(a):focus-visible, :where(button):focus-visible, :where(summary):focus-visible, :where([role="button"]):focus-visible, :where([tabindex]:not([tabindex="-1"])):focus-visible, :where(input[type="checkbox"]):focus-visible, :where(input[type="radio"]):focus-visible, :where(input[type="range"]):focus-visible {
     outline: 2px solid var(--accent-light, var(--accent)); outline-offset: 2px;
 }
 /* Motion off: no movement, the press is a brief dim instead. */
-html[data-ov-motion=off]{--press-scale: 1;--press-scale-card: 1}html[data-ov-motion=off] :where(button, [role="button"], .btn, .ov-press, a.badge, .hb, .section-action, .digest-chip, .digest-recap, a.stream-card, a.moment-card, a.pulse-card, a.home-paste-card, a.streamer-group-stream, .ov-press-card):not(:disabled):active{opacity: 0.82}
+html[data-ov-motion=off]{--press-scale: 1;--press-scale-card: 1}html[data-ov-motion=off] :where(button):not(:disabled):active, html[data-ov-motion=off] :where([role="button"]):not(:disabled):active, html[data-ov-motion=off] :where(.btn):not(:disabled):active, html[data-ov-motion=off] :where(.ov-press):not(:disabled):active, html[data-ov-motion=off] :where(a.badge):not(:disabled):active, html[data-ov-motion=off] :where(.hb):not(:disabled):active, html[data-ov-motion=off] :where(.section-action):not(:disabled):active, html[data-ov-motion=off] :where(.digest-chip):not(:disabled):active, html[data-ov-motion=off] :where(.digest-recap):not(:disabled):active, html[data-ov-motion=off] :where(a.stream-card):not(:disabled):active, html[data-ov-motion=off] :where(a.moment-card):not(:disabled):active, html[data-ov-motion=off] :where(a.pulse-card):not(:disabled):active, html[data-ov-motion=off] :where(a.home-paste-card):not(:disabled):active, html[data-ov-motion=off] :where(a.streamer-group-stream):not(:disabled):active, html[data-ov-motion=off] :where(.ov-press-card):not(:disabled):active{opacity: 0.82}
 
 /* ═══════════════════════════════════════════════════════════════
    NAVBAR
@@ -3964,9 +3964,7 @@ textarea.form-input { resize: vertical; min-height: 60px; }
    scroll, the dialog stays centred while it fits (safe center; browsers without it keep plain center), and scrolling
    stops at the overlay instead of moving the page behind it (owner, 2026-10-20). `body :is()` outranks each
    overlay's own later `align-items: center` (feature stylesheets load after this one). */
-body :is(.modal-overlay, .bc-ws-confirm-overlay, .bc-modal, .bc-perm-overlay, .bucks-log-overlay, .user-ai-modal-overlay,
-.paste-modal-overlay, .vc-modal-overlay, .chat-slur-nudge-modal, .cosmetics-modal-overlay, .link-trust-overlay,
-.link-preview-overlay, .cgw-pop-overlay, .image-censor-overlay) {
+body :is(.modal-overlay), body :is(.bc-ws-confirm-overlay), body :is(.bc-modal), body :is(.bc-perm-overlay), body :is(.bucks-log-overlay), body :is(.user-ai-modal-overlay), body :is(.paste-modal-overlay), body :is(.vc-modal-overlay), body :is(.chat-slur-nudge-modal), body :is(.cosmetics-modal-overlay), body :is(.link-trust-overlay), body :is(.link-preview-overlay), body :is(.cgw-pop-overlay), body :is(.image-censor-overlay) {
     overflow-y: auto;
     overscroll-behavior: contain;
     align-items: safe center;
@@ -9904,4 +9902,4 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
 /* 2026-11-14 (the owner: a sideways row "can accidentally scroll a little bit, which causes the top of it to be cut off"):
    overflow-x: auto makes overflow-y auto too, so a slightly diagonal swipe moved these rows up and down. A sideways row
    scrolls sideways only (Design rule rows-say-they-scroll / one-scroller-per-layer). */
-:is(.tour-features, .ovg-join-perks, .moments-row, .rd-rail-track, .rd-day-rail, .rd-onair-list, .ovnet-jump, .tab-bar, .admin-tabs, .ch-about-row, .ov-rail-track) { overflow-y: hidden; overscroll-behavior-x: contain; }
+:is(.tour-features), :is(.ovg-join-perks), :is(.moments-row), :is(.rd-rail-track), :is(.rd-day-rail), :is(.rd-onair-list), :is(.ovnet-jump), :is(.tab-bar), :is(.admin-tabs), :is(.ch-about-row), :is(.ov-rail-track) { overflow-y: hidden; overscroll-behavior-x: contain; }
