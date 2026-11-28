@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <!-- 2026-11-28 (RUM: "Transition was skipped" / "aborted because of invalid state" as unhandled rejections): a
+         cross-document view transition's promises are handled on arrival. pagereveal fires at the first render, before
+         the deferred navbar (which handles them too) has run, so the listener has to be here. -->
+    <script>addEventListener('pagereveal',function(e){var t=e.viewTransition;if(t)[t.finished,t.ready,t.updateCallbackDone].forEach(function(p){if(p&&p.catch)p.catch(function(){})})});</script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <title>OpenVibe.Live — Go Live From Your Browser, No OBS Needed</title>
