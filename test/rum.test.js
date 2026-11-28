@@ -117,10 +117,17 @@ const { createRum, pageKind, deviceClass } = require('../server/web/rum');
         { page: 'home', device: 'tablet', on: 'section#home-live', count: 2, worst: 0.34 },
         { page: 'home', device: 'phone', on: 'img.ovh-thumb', count: 1, worst: 0.2 },
     ]);
+    // What a slow largest paint was (11-28, the phone channel's LCP p75 8.9 s): page, device and element, for 2.5 s or more.
+    rum.record({ path: '/@goosely', w: 390, lcp: 8900, lcp_on: 'div.chat-msg' });
+    rum.record({ path: '/@goosely', w: 390, lcp: 5100, lcp_on: 'div.chat-msg' });
+    rum.record({ path: '/@goosely', w: 390, lcp: 1900, lcp_on: 'video#video-element' });
+    rum.record({ path: '/@goosely', w: 390, lcp: 9000, lcp_on: 'div <i>x</i>' });
+    assert.deepStrictEqual(rum.snapshot().lcp, [{ page: 'channel', device: 'phone', on: 'div.chat-msg', count: 2, worst: 8900 }], 'only slow paints, only well-formed names');
     // The browser side writes only a tag, an id or a first class (ov-rum.js what()).
     const rumJs = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'ov-rum.js'), 'utf8');
     assert.match(rumJs, /m\.inpOn = `\$\{e\.name\} \$\{what\(e\.target\)\}`/);
     assert.match(rumJs, /const on = what\(m\.clsNode\.nodeType === 1 \? m\.clsNode : m\.clsNode\.parentElement\);/, 'what moved is named by what() too');
+    assert.ok(rumJs.includes('if (m.lcp >= 2500 && m.lcpNode && m.lcpNode.nodeType === 1) {') && rumJs.includes('const on = what(m.lcpNode);'), 'the slow paint is named by what() too');
     assert.ok(!/textContent|innerText|value/.test(rumJs.slice(rumJs.indexOf('const what'), rumJs.indexOf('watch(\'event\''))), 'never the words on it');
     server.close();
 
@@ -139,6 +146,7 @@ const { createRum, pageKind, deviceClass } = require('../server/web/rum');
     assert.ok(rum.snapshot().shifts.length && rum.snapshot().slow.length, 'the first process had both');
     assert.deepStrictEqual(next.snapshot().shifts, rum.snapshot().shifts);
     assert.deepStrictEqual(next.snapshot().slow, rum.snapshot().slow);
+    assert.deepStrictEqual(next.snapshot().lcp, rum.snapshot().lcp, 'the slow paints come back too');
     const junkShifts = createRum({ now: () => t });
     junkShifts.restore({ ...saved, shifts: [['home|tablet|<b>x</b>', 3, 0.5], ['home|watch|div', 2, 0.2], ['home|phone|div.ok', 2, 99]], slow: [['home|click <img>', 4, 900]] });
     assert.deepStrictEqual(junkShifts.snapshot().shifts, [{ page: 'home', device: 'phone', on: 'div.ok', count: 2, worst: 10 }], 'only well-formed rows, worst within range');

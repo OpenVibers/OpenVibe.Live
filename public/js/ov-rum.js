@@ -28,7 +28,7 @@
     const activation = (nav0 && nav0.activationStart) || 0;
     const shown = (t) => (t < firstHidden ? Math.max(0, t - activation) : 0);   // 0 = not measured (dropped server-side)
     watch('paint', (e) => { if (e.name === 'first-contentful-paint') m.fcp = shown(e.startTime); });
-    watch('largest-contentful-paint', (e) => { const t = shown(e.startTime); if (t) m.lcp = t; });
+    watch('largest-contentful-paint', (e) => { const t = shown(e.startTime); if (t) { m.lcp = t; m.lcpNode = e.element || null; } });
     // CLS as web-vitals defines it: the worst window of shifts under 1 s apart, at most 5 s long. And what moved most in
     // that window (11-28: the home's tablet CLS p75 was 0.345 while the lab measured 0.001 at four sizes, and nothing
     // said which element moved): the node of its biggest shift's largest source, named at send time by what() below.
@@ -92,6 +92,12 @@
         };
         if (m.inpOn) body.inp_on = m.inpOn;
         // What moved, for a shift worth naming: a text node is named by its element (tag, id or first class, never words).
+        // What the largest paint was, for a slow one (2026-11-28: a phone's channel page had LCP p75 8.9 s and nothing said
+        // whether it waited on the video, the chat or a picture): its element as a tag with its id or first class.
+        if (m.lcp >= 2500 && m.lcpNode && m.lcpNode.nodeType === 1) {
+            const on = what(m.lcpNode);
+            if (on) body.lcp_on = on;
+        }
         if (m.cls >= 0.05 && m.clsNode) {
             const on = what(m.clsNode.nodeType === 1 ? m.clsNode : m.clsNode.parentElement);
             if (on) body.cls_on = on;

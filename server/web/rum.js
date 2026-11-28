@@ -67,6 +67,10 @@ function createRum({ now = () => Date.now() } = {}) {
     // moved). Kept in memory, like slow taps: counts and the worst.
     const shifts = new Map();    // "page|device|on" -> { n, worst }
     const MAX_SHIFTS = 200;
+    // What a slow largest paint was (ov-rum.js lcp_on), by page and device class, for an LCP of 2.5 s or more (11-28: a
+    // phone's channel page had p75 8.9 s and nothing said what painted last). Counts and the worst, like shifts.
+    const paints = new Map();    // "page|device|on" -> { n, worst }
+    const MAX_PAINTS = 200;
     const ON_RE = /^[a-z][a-z0-9]{0,15}([#.][A-Za-z][\w-]{0,40})?$/;
 
     function record(body) {
@@ -89,6 +93,13 @@ function createRum({ now = () => Date.now() } = {}) {
             const k = `${pageKind(body.path)}|${on}`;
             const s = slow.get(k) || (slow.size < MAX_SLOW ? { n: 0, worst: 0 } : null);
             if (s) { s.n++; s.worst = Math.max(s.worst, Math.round(inp)); slow.set(k, s); }
+        }
+        const lcpOn = String(body.lcp_on || '');
+        const lcp = Number(body.lcp);
+        if (lcp >= 2500 && lcp <= METRICS.lcp && ON_RE.test(lcpOn)) {
+            const k = `${key}|${lcpOn}`;
+            const s = paints.get(k) || (paints.size < MAX_PAINTS ? { n: 0, worst: 0 } : null);
+            if (s) { s.n++; s.worst = Math.max(s.worst, Math.round(lcp)); paints.set(k, s); }
         }
         const clsOn = String(body.cls_on || '');
         const cls = Number(body.cls);
@@ -175,7 +186,9 @@ function createRum({ now = () => Date.now() } = {}) {
             .map(([k, s]) => { const i = k.indexOf('|'); return { page: k.slice(0, i), on: k.slice(i + 1), count: s.n, worst: s.worst }; });
         const moved = [...shifts.entries()].sort((a, b) => b[1].n - a[1].n || b[1].worst - a[1].worst).slice(0, 25)
             .map(([k, s]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: s.n, worst: s.worst }; });
-        return { pages, errors: errs, slow: slowTaps, shifts: moved };
+        const painted = [...paints.entries()].sort((a, b) => b[1].n - a[1].n || b[1].worst - a[1].worst).slice(0, 25)
+            .map(([k, s]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: s.n, worst: s.worst }; });
+        return { pages, errors: errs, slow: slowTaps, shifts: moved, lcp: painted };
     }
 
     function p75Gauge() {
@@ -200,7 +213,8 @@ function createRum({ now = () => Date.now() } = {}) {
         // What moved and the slow taps are kept too (11-28: Live deploys several times a day, and a restart emptied them
         // before a tablet's shifts could be read).
         return { v: 1, at: now(), pages: Object.fromEntries(buckets), errors: [...errors].map(([m, c]) => [m, c, errorLast.get(m) || null]),
-            shifts: [...shifts].map(([k, s]) => [k, s.n, s.worst]), slow: [...slow].map(([k, s]) => [k, s.n, s.worst]) };
+            shifts: [...shifts].map(([k, s]) => [k, s.n, s.worst]), slow: [...slow].map(([k, s]) => [k, s.n, s.worst]),
+            lcp: [...paints].map(([k, s]) => [k, s.n, s.worst]) };
     }
     /** Put a saved state back under what arrived since boot (a beacon can land before the read). Older than 14 days,
      *  malformed or out-of-range parts are left out. */
@@ -237,6 +251,7 @@ function createRum({ now = () => Date.now() } = {}) {
         };
         putBack(shifts, s.shifts, MAX_SHIFTS, (k) => { const p = k.split('|'); return p.length === 3 && /^[a-z]+$/.test(p[0]) && /^(phone|tablet|desktop)$/.test(p[1]) && ON_RE.test(p[2]); }, METRICS.cls);
         putBack(slow, s.slow, MAX_SLOW, (k) => /^[a-z]+\|[a-z]{2,20}( [a-z][a-z0-9]{0,15}([#.][A-Za-z][\w-]{0,40})?)?$/.test(k), METRICS.inp);
+        putBack(paints, s.lcp, MAX_PAINTS, (k) => { const p = k.split('|'); return p.length === 3 && /^[a-z]+$/.test(p[0]) && /^(phone|tablet|desktop)$/.test(p[1]) && ON_RE.test(p[2]); }, METRICS.lcp);
         return true;
     }
 
