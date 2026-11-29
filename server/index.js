@@ -806,7 +806,9 @@ app.get('/p/:slug/raw', (req, res) => {
     res.redirect(302, `${require('./web/paste-handover').communityUrl()}/p/${encodeURIComponent(req.params.slug)}/raw`);
 });
 
-// Offline-screen assets (channel offline background: webp images + transcoded webm)
+// Offline-screen assets (channel offline background: webp images + transcoded webm). A sized copy of a picture
+// (<name>.w480|w828|w1280.webp, server/web/offline-sizes.js) is made the first time it is asked for, then served here.
+app.use('/data/offline', require('./web/offline-sizes').middleware({ dir: paths.data('offline'), sharp: (() => { try { return require('sharp'); } catch { return null; } })() }));
 app.use('/data/offline', express.static(paths.data('offline'), {
     maxAge: '1h',
     setHeaders: (res, filePath) => {

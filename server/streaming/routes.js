@@ -1045,6 +1045,8 @@ router.post('/channel/offline-screen', requireAuth, offlineUpload.single('file')
             outName = `off-${req.user.id}-${stamp}.webp`;
             if (sharp) {
                 await sharp(tmp).rotate().resize({ width: 1920, height: 1920, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toFile(path.join(OFFLINE_DIR, outName));
+                // The sized copies the channel page offers (server/web/offline-sizes.js): a phone takes ~100 KB, not ~300.
+                await require('../web/offline-sizes').makeCopies(sharp, path.join(OFFLINE_DIR, outName));
             } else {
                 fs.copyFileSync(tmp, path.join(OFFLINE_DIR, outName));
             }
@@ -1055,7 +1057,10 @@ router.post('/channel/offline-screen', requireAuth, offlineUpload.single('file')
         // Remove the previous asset (best-effort) to avoid orphans.
         try {
             const prev = (await db.getChannelByUserId(req.user.id))?.offline_screen_url;
-            if (prev && prev.startsWith('/data/offline/')) fs.unlink(path.join(OFFLINE_DIR, path.basename(prev)), () => {});
+            if (prev && prev.startsWith('/data/offline/')) {
+                const old = path.join(OFFLINE_DIR, path.basename(prev));
+                for (const f of [old, ...require('../web/offline-sizes').copiesOf(old)]) fs.unlink(f, () => {});
+            }
         } catch { /* ignore */ }
 
         const url = `/data/offline/${outName}`;
