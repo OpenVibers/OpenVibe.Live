@@ -62,7 +62,7 @@ function getDb() {
 
 /**
  * Every boot: transcript jobs a restart interrupted go back to the queue (their progress is kept), exhausted ones get a
- * fresh ladder unless the source itself can never work; and OWNER_USERNAME (default goosely) is the owner.
+ * fresh ladder unless the source itself can never work; and OWNER_USERNAME (default alex; goosely until 2026-11-29) is the owner.
  */
 async function bootRecovery() {
     try {
@@ -76,7 +76,7 @@ async function bootRecovery() {
         }
     } catch (e) { console.warn('[DB] transcript recovery:', e.message); }
     try {
-        const ownerName = (process.env.OWNER_USERNAME || 'goosely').toLowerCase();
+        const ownerName = (process.env.OWNER_USERNAME || 'alex').toLowerCase();
         await run("UPDATE users SET is_owner = 1, role = 'admin' WHERE lower(username) = ? AND is_owner != 1", [ownerName]);
     } catch (e) { console.warn('[DB] owner bootstrap:', e.message); }
 }
