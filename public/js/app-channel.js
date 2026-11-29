@@ -4219,7 +4219,10 @@ function _renderOfflineScreen(ch, data) {
         // Show the streamer's offline image AND float the "most watched" cycler over it, with a
         // close button so a viewer can dismiss it and see just the background image. (HTML
         // offline screens are left untouched — they own their whole canvas.)
-        host.innerHTML = `<img class="ch-offline-media" src="${esc(url)}" alt="Offline">
+        // Its sized copies (server/web/offline-sizes.js: 480, 828 and 1280 px), as the page's preload offers them.
+        const sized = /^\/data\/offline\/off-[A-Za-z0-9_-]{1,100}\.webp$/.test(url)
+            ? ` srcset="${[480, 828, 1280].map((w) => `${esc(url.replace(/\.webp$/, `.w${w}.webp`))} ${w}w`).join(', ')}" sizes="(max-width: 900px) 100vw, calc(100vw - 360px)"` : '';
+        host.innerHTML = `<img class="ch-offline-media" src="${esc(url)}"${sized} alt="Offline" fetchpriority="high">
             <div class="ch-offline-overlay" id="ch-offline-overlay">
                 <button class="ch-offline-overlay-close" onclick="_dismissOfflineOverlay()" title="Hide — show just the background image"><i class="fa-solid fa-xmark"></i></button>
                 <div class="ch-offline-explore ch-offline-explore--over" id="ch-offline-explore"></div>

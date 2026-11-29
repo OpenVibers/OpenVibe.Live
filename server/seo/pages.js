@@ -969,7 +969,11 @@ function _headBlock(meta) {
     }
     if (meta.snapshot) parts.push(NOJS_STYLE);
     if (meta.channelEarly) parts.push(CHANNEL_EARLY);
-    if (meta.heroImage) parts.push(`<link rel="preload" as="image" href="${esc(meta.heroImage)}" fetchpriority="high">`);
+    // An offline channel's picture is preloaded as the page will ask for it: its sized copies (offline-sizes.js), so a
+    // phone fetches one ~100 KB copy, once, instead of the ~300 KB upload.
+    const sized = meta.heroImage ? require('../web/offline-sizes') : null;
+    if (meta.heroImage && sized.isPicture(meta.heroImage)) parts.push(`<link rel="preload" as="image" href="${esc(meta.heroImage)}" imagesrcset="${esc(sized.srcset(meta.heroImage))}" imagesizes="${esc(sized.SIZES)}" fetchpriority="high">`);
+    else if (meta.heroImage) parts.push(`<link rel="preload" as="image" href="${esc(meta.heroImage)}" fetchpriority="high">`);
     if (meta.playerPreload && PLAYER_PRELOAD[meta.playerPreload]) parts.push(PLAYER_PRELOAD[meta.playerPreload]);
     return '\n' + parts.map(x => '    ' + x).join('\n') + '\n';
 }
