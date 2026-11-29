@@ -97,8 +97,16 @@ async function _syncSsoUserFields(user, decoded) {
     if (!user || !decoded) return user;
     // Renamed on the Network (staff only; the old name stays theirs there): follow it here, and
     // /@old keeps working as a 301 (server/auth/usernames.js, WS-B task 6).
+    // A token lives up to a week, so one signed before a rename still carries the old name (11-29: the owner's channel,
+    // renamed to @alex on the Network, went back to @goosely from his phone's older token). The Network's word on the
+    // name now is the projection kept from network.user.updated: a token renames only when it agrees, or when Live has
+    // no projection for the person yet.
     if (typeof decoded.username === 'string' && user.username && decoded.username.toLowerCase() !== String(user.username).toLowerCase()) {
-        try { if (await require('./usernames').syncUsername(user.id, decoded.username)) user = await db.getUserById(user.id) || user; } catch { /* keep the old name */ }
+        let now = null;
+        try { now = decoded.subject_id ? await require('./subject-projection').get(decoded.subject_id) : null; } catch { now = null; }
+        if (!now || !now.username || String(now.username).toLowerCase() === decoded.username.toLowerCase()) {
+            try { if (await require('./usernames').syncUsername(user.id, decoded.username)) user = await db.getUserById(user.id) || user; } catch { /* keep the old name */ }
+        }
     }
     const updates = [];
     const params = [];
