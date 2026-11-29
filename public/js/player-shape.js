@@ -80,29 +80,41 @@
         c.className = 'player-shape-glow';
         c.setAttribute('aria-hidden', 'true');
         box.insertBefore(c, box.firstChild);
-        let timer = 0, visible = true, on = false;
+        let timer = 0, visible = true, on = false, frame = 0;
         if (typeof IntersectionObserver === 'function') new IntersectionObserver((es) => { visible = es[0].isIntersecting; }).observe(box);
+        // The box's size as the ResizeObserver last saw it (11-29): read there, the layout is already done. Read at once
+        // after apply() set the shape, it forced a layout of the whole page (243 ms of a live channel's phone load at
+        // 4x CPU), and the paint timer read it again every 700 ms.
+        let bw = 0, bh = 0;
+        const measure = () => { bw = box.clientWidth; bh = box.clientHeight; };
         const paint = () => {
             const src = source();
             const w = src && (src.videoWidth || src.width), h = src && (src.videoHeight || src.height);
             if (!visible || document.hidden || !w || !h || (src.readyState !== undefined && src.readyState < 2)) return;
             // Cover the box: the picture's middle, scaled up to the box's shape (the blur hides the rest).
-            const bw = box.clientWidth || 1, bh = box.clientHeight || 1;
-            c.width = 48; c.height = Math.max(8, Math.round(48 * bh / bw));
+            c.width = 48; c.height = Math.max(8, Math.round(48 * (bh || 1) / (bw || 1)));
             const s = Math.max(c.width / w, c.height / h);
             try { ctx.drawImage(src, (c.width - w * s) / 2, (c.height - h * s) / 2, w * s, h * s); } catch { return; }
             c.classList.add('is-on');
         };
+        const decide = () => {
+            const st = box._ovShape;
+            const want = !!(st.ratio && bw && bh && Math.abs(Math.log(st.ratio / (bw / bh))) > 0.05);
+            if (want === on) return;
+            on = want;
+            clearInterval(timer);
+            if (on) { paint(); timer = setInterval(paint, 700); } else c.classList.remove('is-on');
+        };
+        const observed = typeof ResizeObserver === 'function';
+        if (observed) new ResizeObserver(() => { measure(); decide(); }).observe(box);
         return {
-            /** On when the box is visibly wider or taller than the picture; off (and still) when the picture fills it. */
+            /** On when the box is visibly wider or taller than the picture; off (and still) when the picture fills it.
+             *  The size is the observer's (a new shape that resizes the box calls this again from there); without an
+             *  observer it is read in the next frame, once. */
             check() {
-                const st = box._ovShape;
-                const bw = box.clientWidth, bh = box.clientHeight;
-                const want = !!(st.ratio && bw && bh && Math.abs(Math.log(st.ratio / (bw / bh))) > 0.05);
-                if (want === on) return;
-                on = want;
-                clearInterval(timer);
-                if (on) { paint(); timer = setInterval(paint, 700); } else c.classList.remove('is-on');
+                if (observed) { decide(); return; }
+                if (frame) return;
+                frame = requestAnimationFrame(() => { frame = 0; measure(); decide(); });
             },
         };
     }
@@ -128,10 +140,7 @@
             video.addEventListener('resize', update);
             if (canvas && typeof MutationObserver === 'function') new MutationObserver(update).observe(canvas, { attributes: true, attributeFilter: ['width', 'height', 'style'] });
             st.glow = glow(box, shown);
-            if (st.glow) {
-                video.addEventListener('playing', () => st.glow.check());
-                if (typeof ResizeObserver === 'function') new ResizeObserver(() => st.glow.check()).observe(box);
-            }
+            if (st.glow) video.addEventListener('playing', () => st.glow.check());
             st.update = update;
         }
         // A new channel (or the first start): its remembered shape until its picture arrives. The element may still hold
