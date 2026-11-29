@@ -937,7 +937,7 @@ function ovViewsBadge(n) {
     const label = v >= 999500 ? (v / 1000000).toFixed(v >= 9999500 ? 0 : 1).replace(/\.0$/, '') + 'M'
         : v >= 999.5 ? (v / 1000).toFixed(v >= 9999.5 ? 0 : 1).replace(/\.0$/, '') + 'K'
         : String(v);
-    return `<span class="stream-card-viewers" title="${v.toLocaleString()} view${v === 1 ? '' : 's'}"><i class="fa-solid fa-eye"></i><b>${label}</b></span>`;
+    return `<span class="stream-card-viewers" title="${ovNumber(v)} view${v === 1 ? '' : 's'}"><i class="fa-solid fa-eye"></i><b>${label}</b></span>`;
 }
 
 function handleLinkClick(event, urlPath, replace = false) {
@@ -2269,13 +2269,39 @@ function timeAgo(dateStr) {
     return `${Math.floor(months / 12)}y ago`;
 }
 
+/**
+ * Cached locale formatters (11-29). A number's toLocaleString() and a date's toLocale*String(…, options) build a new Intl
+ * formatter on every call: on a phone at 4x CPU that was ~10 ms a card (16 About cards: 178 ms of a channel's load,
+ * formatDateTime 114 ms more), and every chat line paid it for its timestamp. One formatter per locales and options,
+ * kept. ovDateText(date, locales, options) is date.toLocaleString(locales, options) for options that name their fields
+ * (as toLocaleTimeString/-DateString with fields do); ovNumber(n) is n.toLocaleString().
+ */
+const _ovFormatters = new Map();
+function _ovFormatter(kind, locales, opts) {
+    const key = `${kind}|${JSON.stringify(locales == null ? null : locales)}|${JSON.stringify(opts || null)}`;
+    let f = _ovFormatters.get(key);
+    if (!f) {
+        const loc = locales == null ? undefined : locales;
+        f = kind === 'n' ? new Intl.NumberFormat(loc, opts || undefined) : new Intl.DateTimeFormat(loc, opts || undefined);
+        if (_ovFormatters.size < 200) _ovFormatters.set(key, f);
+    }
+    return f;
+}
+function ovDateText(date, locales, opts) {
+    try { return _ovFormatter('d', locales, opts).format(date); } catch { return date.toLocaleString(locales, opts); }
+}
+function ovNumber(n, locales, opts) {
+    const v = Number(n) || 0;
+    try { return _ovFormatter('n', locales, opts).format(v); } catch { return v.toLocaleString(locales, opts); }
+}
+
 function formatDateTime(dateStr) {
     if (!dateStr) return '';
     let raw = dateStr;
     if (typeof raw === 'string' && !raw.includes('T')) raw = raw.replace(' ', 'T') + 'Z';
     const d = new Date(raw);
     if (isNaN(d)) return dateStr;
-    return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return ovDateText(d, undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
 function switchVodTab(tab) {
