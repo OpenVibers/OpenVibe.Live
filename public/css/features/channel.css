@@ -1878,6 +1878,12 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 #page-channel :is(.ch-info-bar, .ch-offline-header) .ch-social-pill:hover { background: var(--bg-hover); color: var(--text-primary); transform: none; }
 #page-channel .ch-social-more { min-height: 36px; border: 1px solid var(--border); border-radius: 9px; padding: 0 10px; background: var(--bg-secondary); color: var(--text-primary); cursor: pointer; }
 #page-channel .ch-social-pill[hidden] { display: none; }
+/* A phone: the chips under the name stay 36 px to look at and take a 44 px press (the 44 px rule; the 11-29 audit found
+   the alert bell, the game badge and the links at 36). The press area reaches 4 px past each chip, above and below. */
+@media (pointer: coarse) {
+    #page-channel :is(.ch-info-bar, .ch-offline-header) :is(a.ch-alert-chip, a.ch-game-badge, a.ch-social-pill, .ch-social-more) { position: relative; }
+    #page-channel :is(.ch-info-bar, .ch-offline-header) :is(a.ch-alert-chip, a.ch-game-badge, a.ch-social-pill, .ch-social-more)::after { content: ""; position: absolute; inset: -4px -3px; }
+}
 #page-channel .ch-social-sheet { width: min(380px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-card); color: var(--text-primary); }
 #page-channel .ch-social-sheet::backdrop { background: rgba(0,0,0,.65); }
 #page-channel .ch-social-sheet-links { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
