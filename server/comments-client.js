@@ -143,6 +143,11 @@ async function deleteComment(commentId, { subject = null, as = 'author', ip = nu
     return await call('DELETE', `/${encodeURIComponent(commentId)}`, { act, ip });
 }
 
+/** Undo the person's own delete, inside Community's two minutes (plan §U.2); Community checks it is theirs. */
+async function restoreComment(commentId, { subject, ip = null } = {}) {
+    return await call('POST', `/${encodeURIComponent(commentId)}/restore`, { act: { subject, staff: false }, ip });
+}
+
 // Hiding threads of deleted content runs one at a time in the background, paced under Community's
 // per-address API limit (bulk deletes queue hundreds, all from Live's own address).
 const HIDE_GAP_MS = process.env.NODE_ENV === 'test' ? 0 : 1100;
@@ -175,6 +180,6 @@ const threadUrl = (accessId) => `${COMMUNITY_PUBLIC_URL()}/c/${encodeURIComponen
 
 module.exports = {
     sameThread,
-    CommentsError, TYPES, threadFor, readThread, addComment, uploadAttachment, getComment, editComment, deleteComment,
+    CommentsError, TYPES, threadFor, readThread, addComment, uploadAttachment, getComment, editComment, deleteComment, restoreComment,
     hideThreadOf, liveUserForSubject, subjectForLiveUser, threadUrl,
 };

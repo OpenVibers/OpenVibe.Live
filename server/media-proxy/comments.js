@@ -163,6 +163,20 @@ router.get('/:commentId/replies', optionalAuth, async (req, res) => {
     }
 });
 
+// ── Undo a delete (its author, two minutes; Community decides whose it is). Before /:type/:id, which
+// would otherwise read "/123/restore" as a type and an id. ──
+router.post('/:commentId/restore', requireAuth, async (req, res) => {
+    try {
+        if (!/^\d{1,15}$/.test(String(req.params.commentId))) return res.status(404).json({ error: 'Comment not found' });
+        const subject = await viewerSubject(req.user);
+        if (!subject) return res.status(403).json({ error: 'Not authorized' });
+        const out = await comments.restoreComment(req.params.commentId, { subject, ip: req.ip });
+        res.json({ message: 'Comment restored', comment: out && out.comment ? out.comment : null });
+    } catch (err) {
+        sendError(res, err, 'Failed to restore comment');
+    }
+});
+
 // ── List Comments ────────────────────────────────────────────
 router.get('/:type/:id', optionalAuth, async (req, res) => {
     try {
@@ -367,8 +381,10 @@ router.delete('/:commentId', requireAuth, async (req, res) => {
         let right = await deleteRight(req.user, subject, hit.found.comment, hit.target);
         if (!right) return res.status(403).json({ error: 'Not authorized' });
         if (right === 'staff' && !subject) right = 'owner';   // staff without a linked subject: Live moderates for them
-        await comments.deleteComment(hit.found.comment.id, { subject, as: right, ip: req.ip });
-        res.json({ message: 'Comment deleted' });
+        const out = await comments.deleteComment(hit.found.comment.id, { subject, as: right, ip: req.ip });
+        // Its author's delete can be undone for two minutes (Community answers how, plan §U.2): pass it on.
+        const undo = out && out.undo ? { until: out.undo.until, restore: `/api/comments/${encodeURIComponent(hit.found.comment.id)}/restore` } : null;
+        res.json({ message: 'Comment deleted', ...(undo ? { undo } : {}) });
     } catch (err) {
         sendError(res, err, 'Failed to delete comment');
     }
