@@ -323,11 +323,16 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(head(html).includes(pages.CHANNEL_EARLY), 'the early asks are in the head');
         // 11-29: as the page asks for it, its sized copies (server/web/offline-sizes.js), so a phone fetches one ~100 KB copy.
         assert.ok(head(html).includes('<link rel="preload" as="image" href="/data/offline/off-8-abc.webp" imagesrcset="/data/offline/off-8-abc.w480.webp 480w, /data/offline/off-8-abc.w828.webp 828w, /data/offline/off-8-abc.w1280.webp 1280w" imagesizes="(max-width: 900px) 100vw, calc(100vw - 360px)" fetchpriority="high">'), 'the offline picture is preloaded, sized');
+        // 11-29: and drawn with the page in the offline screen (the page's largest paint; it waited for the channel's data).
+        assert.ok(html.includes('<div class="ch-offline-screen" id="ch-offline-screen"><img class="ch-offline-media ch-offline-early" src="/data/offline/off-8-abc.webp" srcset="/data/offline/off-8-abc.w480.webp 480w, '), 'the offline picture is in the page');
         assert.ok(!head((await get('/@erin?page=2')).body).includes('__ovEarly'), 'only the first page');
         await db.run("UPDATE channels SET offline_screen_url = 'https://elsewhere.example/x.webp' WHERE user_id = 8");
         await db.run("UPDATE users SET bio = 'I knit a lot.' WHERE id = 8");
-        const other = head((await get('/@erin?fresh=1')).body);
+        pages._clearCache();
+        const otherPage = (await get('/@erin')).body, other = head(otherPage);
         assert.ok(!other.includes('elsewhere.example'), 'a picture that is not an uploaded offline screen is not preloaded');
+        assert.ok(!otherPage.includes('off-8-abc'), 'the page is rendered again (not the cached one)');
+        assert.ok(!otherPage.includes('ch-offline-early'), 'nor drawn early');
         await db.run('UPDATE users SET is_banned = 1 WHERE id = 8');
         const banned = (await pages._pageMeta('/@erin'));
         assert.ok(!banned || (!banned.channelEarly && !banned.heroImage), 'a banned channel asks nothing early');

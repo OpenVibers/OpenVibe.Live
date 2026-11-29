@@ -1149,6 +1149,9 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
     /* The offline header and screen stay invisible (still laid out) until the data is in: a channel's social links add
        rows no outline can reserve (four pills are 135 px on a phone), and the header grew under the reader (CLS 0.12). */
     #page-channel:not(.ch-data) :is(#ch-offline-header, #ch-offline-screen) { visibility: hidden; }
+    /* The offline picture the server drew with the page shows at once (its box is the screen's, reserved): it is the
+       page's largest paint and waited for the data (11-29). */
+    #page-channel:not(.ch-data) #ch-offline-screen > .ch-offline-early { visibility: visible; }
 }
 .ch-analytics-period-btns { display:flex; gap:4px; margin-left:auto; }
 .analytics-stat-cards {

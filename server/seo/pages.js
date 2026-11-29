@@ -1032,6 +1032,13 @@ function render(meta, urlPath) {
     // The channel page's Ask your agent chip (openvibe-shared 4.135.0, plan Z3): the channel fragment leaves a slot,
     // filled here where the channel and its stream are known. kit.askAgent escapes the text; other routes have no slot.
     if (meta.askText) html = html.replace('<span id="ch-ask-slot"></span>', `<span id="ch-ask-slot">${kit.askAgent({ text: meta.askText })}</span>`);
+    // An offline channel's picture drawn with the page (11-29): it is the page's largest paint, and it waited for the
+    // channel's data (the offline screen is hidden until .ch-data) though the picture itself was preloaded. The same
+    // sized copies the preload names; channel.css lets this one show before the data, app-channel.js keeps it.
+    if (meta.heroImage && meta.channelUsername && require('../web/offline-sizes').isPicture(meta.heroImage)) {
+        const sized = require('../web/offline-sizes');
+        html = html.replace('<div class="ch-offline-screen" id="ch-offline-screen"></div>', () => `<div class="ch-offline-screen" id="ch-offline-screen"><img class="ch-offline-media ch-offline-early" src="${esc(meta.heroImage)}" srcset="${esc(sized.srcset(meta.heroImage))}" sizes="${esc(sized.SIZES)}" alt="Offline" fetchpriority="high"></div>`);
+    }
     // The live player's first shape (player-shape.js reads it for this channel only).
     if (meta.playerShape > 0 && meta.channelUsername) html = html.replace('<div class="video-container" id="video-container" tabindex="-1">', `<div class="video-container" id="video-container" tabindex="-1" data-shape-hint="${Number(meta.playerShape).toFixed(4)}" data-shape-key="${esc(meta.channelUsername)}">`);
     if (meta.rails) {
@@ -1205,4 +1212,5 @@ async function middleware(req, res, next) {
     }
 }
 
-module.exports = { CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+// _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
+module.exports = { CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

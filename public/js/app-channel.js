@@ -4222,12 +4222,17 @@ function _renderOfflineScreen(ch, data) {
         // Its sized copies (server/web/offline-sizes.js: 480, 828 and 1280 px), as the page's preload offers them.
         const sized = /^\/data\/offline\/off-[A-Za-z0-9_-]{1,100}\.webp$/.test(url)
             ? ` srcset="${[480, 828, 1280].map((w) => `${esc(url.replace(/\.webp$/, `.w${w}.webp`))} ${w}w`).join(', ')}" sizes="(max-width: 900px) 100vw, calc(100vw - 360px)"` : '';
+        // The picture the server drew with the page (seo/pages.js, .ch-offline-early) is kept, not drawn again: a new
+        // <img> of the same address can blank for a frame while it decodes.
+        const early = host.querySelector(':scope > img.ch-offline-early');
+        const keep = early && early.getAttribute('src') === url ? early : null;
         host.innerHTML = `<img class="ch-offline-media" src="${esc(url)}"${sized} alt="Offline" fetchpriority="high">
             <div class="ch-offline-overlay" id="ch-offline-overlay">
                 <button class="ch-offline-overlay-close" onclick="_dismissOfflineOverlay()" title="Hide — show just the background image"><i class="fa-solid fa-xmark"></i></button>
                 <div class="ch-offline-explore ch-offline-explore--over" id="ch-offline-explore"></div>
             </div>
             <button class="ch-offline-reopen" id="ch-offline-reopen" onclick="_reopenOfflineOverlay()" title="Show most-watched content"><i class="fa-solid fa-fire"></i> Top content</button>`;
+        if (keep) { keep.classList.remove('ch-offline-early'); host.firstElementChild.replaceWith(keep); }
         return _fillOfflineExplore(ch && ch.username);
     } else if (type === 'video' && url) {
         host.innerHTML = `<video class="ch-offline-media" src="${esc(url)}" autoplay muted loop playsinline></video>`;
