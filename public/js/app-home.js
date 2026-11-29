@@ -2077,6 +2077,17 @@ function _homeTopicsApply() {
     });
 }
 
+/**
+ * A live card's corner (plan §H.13, the owner: "the viewer count in the card's corner with a small glyph, not the words
+ * Live now"): the beating live dot and how many are watching; the words are for a screen reader.
+ */
+function _liveWatching(s) { return Math.max(0, Number(s.total_viewer_count || s.viewer_count || 0) || 0); }
+function _livePill(s) {
+    const n = _liveWatching(s);
+    const words = `Live, ${n} watching`;
+    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b></span>`;
+}
+
 function streamCardHTML(s, isLive) {
     let navUrl;
     if (isLive && s.id) {
@@ -2100,7 +2111,7 @@ function streamCardHTML(s, isLive) {
         <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
             <div class="stream-card-thumb${s.is_nsfw ? ' stream-card-nsfw-blur' : ''}" style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
-                ${isLive ? '<span class="stream-card-live">Live</span>' : ''}
+                ${isLive ? _livePill(s) : ''}
                 ${streamTypeBadge(s.browser_mode, s.streaming_method)}
                 ${s.is_nsfw ? '<span class="stream-card-nsfw">18+</span>' : ''}
                 ${duration}
@@ -2120,7 +2131,6 @@ function streamCardHTML(s, isLive) {
                     ${shown.length ? `<span class="stream-card-topics">${shown.map((t) => esc(_capTag(t))).join(' · ')}</span>` : ''}
                     <span class="stream-card-metaright">
                         ${isLive && s.started_at ? `<span class="stream-card-uptime" data-since="${esc(s.started_at)}"><i class="fa-solid fa-clock"></i> ${formatUptime(s.started_at)}</span>` : ''}
-                        ${isLive ? `<span class="stream-card-vcount"><i class="fa-solid fa-eye"></i> ${s.total_viewer_count || s.viewer_count || 0}</span>` : ''}
                     </span>
                 </div>
             </div>
@@ -2204,8 +2214,15 @@ function _crossfadeThumb(imgEl, newSrc) {
 function _updateLiveCard(card, s) {
     // The AI re-reads a stream as it goes, so its topics can change between refreshes.
     card.dataset.topics = _streamTopics(s).join('|');
-    const vc = card.querySelector('.stream-card-vcount');
-    if (vc) vc.innerHTML = `<i class="fa-solid fa-eye"></i> ${s.total_viewer_count || s.viewer_count || 0}`;
+    const pill = card.querySelector('.stream-card-live');
+    if (pill) {
+        const n = _liveWatching(s);
+        const words = `Live, ${n} watching`;
+        pill.setAttribute('aria-label', words);
+        pill.title = words;
+        const vc = pill.querySelector('.stream-card-vcount');
+        if (vc) vc.textContent = ovNumber(n);
+    }
     const up = card.querySelector('.stream-card-uptime');
     if (up && s.started_at) { up.innerHTML = `<i class="fa-solid fa-clock"></i> ${formatUptime(s.started_at)}`; up.dataset.since = s.started_at; }
     const t = card.querySelector('.stream-card-title');

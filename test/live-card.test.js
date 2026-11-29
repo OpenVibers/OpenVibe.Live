@@ -22,7 +22,17 @@ for (const bad of ['https://evil.example/x.jpg', '//evil.example/x.jpg', 'javasc
 
 assert.match(src, /const liveBg = isLive && !s\.is_nsfw \? _liveBg\(thumb\) : '';/, 'an NSFW card keeps no backdrop');
 assert.match(src, /<a class="stream-card\$\{isLive \? ' is-live' : ''\}"\$\{liveBg \? ` style="--live-bg:\$\{esc\(liveBg\)\}"` : ''\}/, 'a live card is marked and wears its frame');
-assert.match(src, /\$\{isLive \? '<span class="stream-card-live">Live<\/span>' : ''\}/, 'the LIVE pill');
+assert.match(src, /\$\{isLive \? _livePill\(s\) : ''\}/, 'the live pill in the corner');
+// §H.13: the corner says how many are watching with the live dot, not a word; the meta row no longer repeats it.
+const pillSrc = /function _liveWatching[\s\S]*?\nfunction _livePill\(s\) \{[\s\S]*?\n\}\n/.exec(src);
+assert.ok(pillSrc, 'app-home.js has _livePill');
+const _livePill = new Function('ovNumber', `${pillSrc[0]}; return _livePill;`)((n) => String(n));
+const pill = _livePill({ total_viewer_count: 12 });
+assert.match(pill, /<b class="stream-card-vcount">12<\/b>/, 'the count is what the pill shows');
+assert.match(pill, /aria-label="Live, 12 watching"/, 'a screen reader hears live and the count');
+assert.ok(!/>Live</.test(pill), 'no word in the corner');
+assert.match(_livePill({ viewer_count: 'x' }), /aria-label="Live, 0 watching"/, 'a missing count reads 0');
+assert.ok(!/stream-card-metaright">[\s\S]{0,400}stream-card-vcount/.test(src), 'the meta row does not repeat the count');
 assert.match(src, /if \(bg && !s\.is_nsfw\) card\.style\.setProperty\('--live-bg', bg\);/, 'the backdrop follows the newest frame');
 assert.match(src, /if \(isLive\) _liveCentreWatch\(c\);/, 'a phone watches which live card is centred');
 
