@@ -25,9 +25,11 @@ const files = [];
 })(cssDir);
 
 const style = fs.readFileSync(path.join(cssDir, 'style.css'), 'utf8');
-const ruleMatch = /body :is\(([^)]*)\) \{([^}]*)\}/.exec(style);
+// One selector per overlay (body :is(.x), body :is(.y) …, 11-29: Chrome indexes a one-argument :is() by its class and
+// tries a list of them on every element), one rule.
+const ruleMatch = /((?:body :is\([^),]*\)(?:,\s*)?)+)\s*\{([^}]*)\}/.exec(style);
 assert.ok(ruleMatch, "style.css has the overlays' body :is(…) rule");
-const covered = new Set(ruleMatch[1].split(',').map((s) => s.trim()));
+const covered = new Set([...ruleMatch[1].matchAll(/body :is\(([^)]*)\)/g)].map((m) => m[1].trim()));
 assert.match(ruleMatch[2], /overflow-y: auto;/);
 assert.match(ruleMatch[2], /overscroll-behavior: contain;/);
 assert.match(ruleMatch[2], /align-items: safe center;/);
