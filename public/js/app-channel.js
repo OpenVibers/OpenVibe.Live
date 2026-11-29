@@ -4257,10 +4257,18 @@ function _renderOfflineScreen(ch, data) {
         // Offline, said with when (ask 57: "show when they were last live in a nice elegant way"), and the last stream
         // one tap away when there is a recording of it.
         const last = _lastLive(data);
-        const when = last.at ? ` · last live <time datetime="${esc(new Date(last.ms).toISOString())}" title="${esc(new Date(last.ms).toLocaleString())}">${esc(timeAgo(last.at))}</time>` : '';
+        // Said once (plan §T.3, "Last live shown gracefully or not at all"): the header says when and how long whenever
+        // the last session ended, so the card says it only when the header cannot.
+        const session = data && data.last_session;
+        const headerSaysIt = Boolean(session && session.ended_at);
+        const when = last.at && !headerSaysIt ? ` · last live <time datetime="${esc(new Date(last.ms).toISOString())}" title="${esc(new Date(last.ms).toLocaleString())}">${esc(timeAgo(last.at))}</time>` : '';
         const v = last.vod;
         const secs = v && Number(v.duration_seconds || v.duration || 0);
-        const lastStream = v && v.id ? `<a class="ch-last-stream" href="${videoHref('vod', v.id)}"><span class="ch-last-play" aria-hidden="true"><i class="fa-solid fa-play"></i></span><span class="ch-last-text"><b>${esc(v.title || 'The last stream')}</b><small>${secs ? `${esc(formatDuration(secs))} · ` : ''}the last stream</small></span></a>` : '';
+        // "The last stream" only when this recording is that session's; otherwise it is the latest recording (11-29: the
+        // card called an October recording "the last stream" while the last stream, unrecorded, was four days ago).
+        const isLast = Boolean(v && v.id && (!session || String(session.vod_id || '') === String(v.id)));
+        const label = isLast ? 'the last stream' : 'latest recording';
+        const lastStream = v && v.id ? `<a class="ch-last-stream" href="${videoHref('vod', v.id)}"><span class="ch-last-play" aria-hidden="true"><i class="fa-solid fa-play"></i></span><span class="ch-last-text"><b>${esc(v.title || (isLast ? 'The last stream' : 'A recording'))}</b><small>${secs ? `${esc(formatDuration(secs))} · ` : ''}${label}</small></span></a>` : '';
         host.innerHTML = `<div class="ch-offline-default">
             <div class="ch-offline-default-avatar">${av}</div>
             <div class="ch-offline-default-name">${name}</div>
