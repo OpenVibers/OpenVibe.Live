@@ -39,7 +39,7 @@ function element(tag, props = {}) {
 }
 
 function load({ store = {}, reduce = false, motion = null } = {}) {
-    const observers = [];
+    const observers = [], resizes = [];
     const ctx = {
         window: {}, console, Math, JSON, Number, Object, setInterval: () => 1, clearInterval() {},
         document: { hidden: false, createElement: (t) => element(t), documentElement: { getAttribute: (k) => (k === 'data-ov-motion' ? motion : null) } },
@@ -48,12 +48,13 @@ function load({ store = {}, reduce = false, motion = null } = {}) {
         localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
         MutationObserver: function (cb) { this.observe = (el) => observers.push({ el, cb }); },
         IntersectionObserver: function () { this.observe = () => {}; },
-        ResizeObserver: function () { this.observe = () => {}; },
+        ResizeObserver: function (cb) { this.observe = (el) => resizes.push({ el, cb }); },
+        requestAnimationFrame: (f) => { f(); return 1; },
     };
     ctx.window.window = ctx.window;
     vm.createContext(ctx);
     vm.runInContext(read('public/js/player-shape.js'), ctx);
-    return { api: ctx.window.OVPlayerShape, store, mutate: () => observers.forEach((o) => o.cb()) };
+    return { api: ctx.window.OVPlayerShape, store, mutate: () => observers.forEach((o) => o.cb()), resize: () => resizes.forEach((o) => o.cb()) };
 }
 
 const ratio = (box) => Number(box.vars['--video-ar']);
@@ -172,4 +173,26 @@ const near = (a, b) => Math.abs(a - b) < 0.001;
     assert.ok(css.indexOf("The player takes the stream's shape") < css.indexOf('A phone on its side: the stream fills the screen'));
 }
 
-console.log('✅ player shape: any ratio, resolution drops ignored, turns followed, remembered per channel, thumbnail hint, canvas, wiring');
+// ── Setting the shape reads no layout (11-29): the box's size is the ResizeObserver's, read in its callback. Read at once
+//    after the shape was set, it forced a layout of the whole page (243 ms of a live channel's phone load at 4x). ──
+{
+    const { api, resize } = load();
+    let reads = 0, w = 390, h = 693;
+    const box = element('div');
+    Object.defineProperty(box, 'clientWidth', { get: () => { reads++; return w; } });
+    Object.defineProperty(box, 'clientHeight', { get: () => { reads++; return h; } });
+    const video = element('video');
+    api.watch(video, box, { key: 'tall' });
+    api.hint(box, 9 / 16);
+    video.fire('playing');
+    assert.strictEqual(reads, 0, 'watch, hint and playing read no size');
+    resize();
+    assert.ok(reads > 0, 'the observer reads it, its layout already done');
+    const glow = box.children[0];
+    assert.ok(glow && glow.className === 'player-shape-glow');
+    reads = 0;
+    api.hint(box, 16 / 9);
+    assert.strictEqual(reads, 0, 'a new shape reads nothing either');
+}
+
+console.log('✅ player shape: any ratio, resolution drops ignored, turns followed, remembered per channel, thumbnail hint, canvas, wiring, no forced layout');
