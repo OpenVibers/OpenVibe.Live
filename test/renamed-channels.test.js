@@ -58,6 +58,20 @@ console.warn = () => {};
         assert.strictEqual((await get('/@carl_2')).status, 200);
         assert.strictEqual((await db.getUserById(carl)).username, 'carl_2');
         assert.deepStrictEqual(await get('/@carl'), { status: 301, location: '/@carl_2' });
+
+        // A token signed before a rename still says the old name: it never renames the person back (11-29, the owner's
+        // @alex went back to @goosely from his phone). The Network's projection is the name now.
+        const dee = await add('dee_new', 91);
+        const subject = 'usr_01JZ00000000000000000000D1';
+        await db.getDb().prepare(`INSERT INTO subject_projection (subject_id, network_user_id, revision, username, display_name, role, banned, updated_at)
+            VALUES (?, 91, 2, 'dee_new', 'dee_new', 'user', 0, ov_now())`).run(subject);
+        const stale = await auth.resolveNetworkUser({ sub: 91, id: 91, subject_id: subject, username: 'dee_old', role: 'user' });
+        assert.strictEqual(stale && stale.username, 'dee_new', 'an old token does not undo the rename');
+        assert.strictEqual((await db.getUserById(dee)).username, 'dee_new');
+        // A token that agrees with the Network still renames (the projection came first, the token caught up).
+        await db.getDb().prepare("UPDATE subject_projection SET username = 'dee_newer', revision = 3 WHERE subject_id = ?").run(subject);
+        const fresh = await auth.resolveNetworkUser({ sub: 91, id: 91, subject_id: subject, username: 'dee_newer', role: 'user' });
+        assert.strictEqual(fresh && fresh.username, 'dee_newer');
     } finally {
         srv.close(); net.close();
     }
