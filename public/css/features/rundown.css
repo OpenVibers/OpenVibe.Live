@@ -361,7 +361,8 @@ body.rd-sheet-open { overflow: hidden; }
   .rd-pickers { display: none; }
 }
 @media (max-width: 560px) {
-  .rd-bar { padding: 8px 0; }
+  /* The bar is the page's full width: its own gutter keeps the box off the screen's edges (11-29: it touched both). */
+  .rd-bar { padding: 8px max(16px, env(safe-area-inset-right, 0px)) 8px max(16px, env(safe-area-inset-left, 0px)); }
   .rd-search { height: 44px; }
   .rd-pick-btn, .rd-toggle, .rd-search-clear, .rd-icon-btn { min-height: 44px; min-width: 44px; }
   .rd-active-chip { padding: 6px 6px 6px 12px; }

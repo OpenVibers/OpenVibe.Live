@@ -101,3 +101,9 @@ assert.strictEqual(missing, null, 'a topic that is not there is still a 404');
 
 console.log('rundown bar: all checks passed');
 })().catch((err) => { console.error(err); process.exit(1); });
+// ── The search box (11-29, a phone): its example searches are streamers from the page, never a section heading with
+// its count ("Today, as it happened 17 moments so far" rolled through the box), and the bar keeps a 16 px gutter.
+assert.match(js, /id="rd-search"[^>]*data-ov-trending="people"/, 'the box rolls streamer names, not headings');
+const phone = css.slice(css.indexOf('@media (max-width: 560px)'));
+assert.match(phone, /\.rd-bar \{ padding: 8px max\(16px, env\(safe-area-inset-right, 0px\)\) 8px max\(16px, env\(safe-area-inset-left, 0px\)\); \}/, 'a phone keeps the gutter');
+assert.ok(!/\.rd-bar \{ padding: 8px 0; \}/.test(css), 'never edge to edge');
