@@ -1168,8 +1168,11 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         const late = _chatLiveDuringHydrate;
         _chatLiveDuringHydrate = [];
         late.forEach((m) => addChatMessage(m));
-        // About 200 rows in idle moments; the rest as the reader scrolls up to them (a sentinel above the oldest row),
-        // so a visit does not build ~1000 rows a phone then has to lay out on every new message.
+        // Older rows as the reader scrolls up to them (a sentinel above the oldest row, 400 px ahead), so a visit does
+        // not build ~1000 rows a phone then has to lay out on every new message. 11-29: no rows built ahead in idle
+        // moments either. That built ~150 more at every load (201 rows, 2,722 of an offline channel's 7,371 nodes, for
+        // a 238 px box below a phone's fold), ten rows a task with two forced layouts each: ~1.1 s of a phone's load at
+        // 4x CPU, the long tasks that held the offline picture's paint. Without IntersectionObserver: the idle way.
         let i = 1, more = null, io = null;
         const stale = () => gen !== _chatHydrateGen || getChatEl().messages !== messages;
         const add = (max, dl) => {
@@ -1184,9 +1187,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         };
         const older = () => i < pieces.length && _idle((dl) => {
             if (stale()) return;
-            add(Infinity, dl);
-            if (i < 16) return older();
-            if (i >= pieces.length || !window.IntersectionObserver) return i < pieces.length && older();
+            if (!window.IntersectionObserver) { add(Infinity, dl); return older(); }
             more = document.createElement('div');
             more.className = 'chat-history-more';
             messages.prepend(more);
