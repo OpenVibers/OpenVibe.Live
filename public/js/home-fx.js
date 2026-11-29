@@ -24,37 +24,32 @@
     const onHome = () => { const p = document.getElementById('page-home'); return !!(p && p.classList.contains('active')); };
 
     // ── Hero sparks canvas ─────────────────────────────────────
-    let sparksStop = null;
-    function startSparks() {
-        if (sparksStop || LITE) return;
-        const hero = document.querySelector('#page-home .hero');
-        if (!hero) return;
-        const canvas = document.createElement('canvas');
-        canvas.className = 'hfx-sparks';
-        canvas.setAttribute('aria-hidden', 'true');
-        hero.insertBefore(canvas, hero.firstChild);
-        const ctx = canvas.getContext('2d');
-        let w = 0, h = 0, raf = 0, running = true, last = 0;
+    /**
+     * The sparks' drawing, self-contained so it can run in a worker (2026-11-28): drawn on the main thread, every frame of
+     * the drift went through the page's style, paint and layer work (a tablet's idle home: ~300 frames and 0.7 s of
+     * style per 10 s at 4x CPU, and long frames a tap had to wait behind). On an OffscreenCanvas in a worker the frames
+     * never touch the page. A browser without OffscreenCanvas runs the same function here, as before.
+     * sparkLoop(ctx, { w, h, glow, colors }, raf, caf) → { run(on), size(w, h), stop() }
+     */
+    function sparkLoop(ctx, o, raf, caf) {
+        let w = o.w, h = o.h, id = 0, running = false, last = 0;
         const parts = [];
-        const COLORS = ['139,92,246', '167,139,250', '125,211,252', '251,191,36', '244,114,182'];
-        function resize() { const r = hero.getBoundingClientRect(); w = canvas.width = Math.max(1, Math.round(r.width)); h = canvas.height = Math.max(1, Math.round(r.height)); }
+        const COLORS = o.colors;
         function spawn() {
             const c = COLORS[(Math.random() * COLORS.length) | 0];
-            return { x: Math.random() * w, y: h + 10 + Math.random() * 40, r: 1 + Math.random() * 2.4, vy: 12 + Math.random() * 26, vx: (Math.random() - 0.5) * 10, sw: Math.random() * Math.PI * 2, c, fill: `rgb(${c})`, glow: `rgba(${c},0.8)`, a: 0.25 + Math.random() * 0.5, life: 0 };
+            return { x: Math.random() * w, y: h + 10 + Math.random() * 40, r: 1 + Math.random() * 2.4, vy: 12 + Math.random() * 26, vx: (Math.random() - 0.5) * 10, sw: Math.random() * Math.PI * 2, fill: `rgb(${c})`, glow: `rgba(${c},0.8)`, a: 0.25 + Math.random() * 0.5 };
         }
-        resize();
         // A phone's hero is narrow: fewer sparks, and no glow around each (the blur is the costly part of a frame).
         const N = Math.min(70, Math.max(16, Math.round(w / 18)));
-        const GLOW = COARSE ? 0 : 8;
         for (let i = 0; i < N; i++) { const p = spawn(); p.y = Math.random() * h; parts.push(p); }
         // At most 60 frames a second: a 120 Hz screen (a tablet's) drew the same slow drift twice as often (2026-11-19: the
         // sparks were the largest script cost of a tablet's home page). Colours are prepared per spark; the fade is alpha.
         function tick(now) {
             if (!running) return;
-            if (last && now - last < 15) { raf = requestAnimationFrame(tick); return; }
+            if (last && now - last < 15) { id = raf(tick); return; }
             const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
             ctx.clearRect(0, 0, w, h);
-            ctx.shadowBlur = GLOW;
+            ctx.shadowBlur = o.glow;
             for (let i = 0; i < parts.length; i++) {
                 const p = parts[i];
                 p.sw += dt * 1.2; p.x += (p.vx + Math.sin(p.sw) * 8) * dt; p.y -= p.vy * dt;
@@ -64,29 +59,80 @@
                 ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
                 ctx.globalAlpha = p.a * fade;
                 ctx.fillStyle = p.fill;
-                if (GLOW) ctx.shadowColor = p.glow;
+                if (o.glow) ctx.shadowColor = p.glow;
                 ctx.fill();
             }
             ctx.globalAlpha = 1;
             ctx.shadowBlur = 0;
-            raf = requestAnimationFrame(tick);
+            id = raf(tick);
+        }
+        return {
+            run(on) { if (on && !running) { running = true; last = 0; id = raf(tick); } else if (!on && running) { running = false; caf(id); } },
+            size(nw, nh) { w = nw; h = nh; ctx.canvas.width = w; ctx.canvas.height = h; },
+            stop() { running = false; caf(id); },
+        };
+    }
+    // The worker: sparkLoop on the canvas the page hands over, driven by the page's messages (run, size, stop).
+    function sparkWorkerSource() {
+        return `const sparkLoop = ${sparkLoop.toString()};
+let loop = null;
+const raf = self.requestAnimationFrame ? (f) => self.requestAnimationFrame(f) : (f) => setTimeout(() => f(performance.now()), 16);
+const caf = self.cancelAnimationFrame ? (i) => self.cancelAnimationFrame(i) : (i) => clearTimeout(i);
+self.onmessage = (e) => {
+    const d = e.data || {};
+    if (d.type === 'init') { d.canvas.width = d.w; d.canvas.height = d.h; loop = sparkLoop(d.canvas.getContext('2d'), d, raf, caf); self.postMessage('ready'); }
+    else if (loop && d.type === 'run') loop.run(!!d.on);
+    else if (loop && d.type === 'size') loop.size(d.w, d.h);
+    else if (loop && d.type === 'stop') { loop.stop(); self.close(); }
+};`;
+    }
+
+    let sparksStop = null;
+    function startSparks() {
+        if (sparksStop || LITE) return;
+        const hero = document.querySelector('#page-home .hero');
+        if (!hero) return;
+        const canvas = document.createElement('canvas');
+        canvas.className = 'hfx-sparks';
+        canvas.setAttribute('aria-hidden', 'true');
+        hero.insertBefore(canvas, hero.firstChild);
+        const COLORS = ['139,92,246', '167,139,250', '125,211,252', '251,191,36', '244,114,182'];
+        const heroSize = () => { const r = hero.getBoundingClientRect(); return [Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height))]; };
+        const [w0, h0] = heroSize();
+        const opts = { w: w0, h: h0, glow: COARSE ? 0 : 8, colors: COLORS };
+
+        // Off the main thread where the browser can (OffscreenCanvas in a worker); here otherwise.
+        let control = null;
+        if (typeof canvas.transferControlToOffscreen === 'function' && typeof Worker === 'function' && typeof OffscreenCanvas === 'function') {
+            try {
+                const off = canvas.transferControlToOffscreen();
+                const url = URL.createObjectURL(new Blob([sparkWorkerSource()], { type: 'text/javascript' }));
+                const worker = new Worker(url);
+                worker.onmessage = () => URL.revokeObjectURL(url);
+                worker.postMessage({ type: 'init', canvas: off, ...opts }, [off]);
+                control = {
+                    run: (on) => worker.postMessage({ type: 'run', on }),
+                    size: (w, h) => worker.postMessage({ type: 'size', w, h }),
+                    stop: () => { worker.postMessage({ type: 'stop' }); setTimeout(() => worker.terminate(), 200); },
+                };
+            } catch (e) { control = null; }
+        }
+        if (!control) {
+            canvas.width = opts.w; canvas.height = opts.h;
+            control = sparkLoop(canvas.getContext('2d'), opts, (f) => requestAnimationFrame(f), (i) => cancelAnimationFrame(i));
         }
         // Drawn only while the tab is visible and the hero is on screen: scrolled past, it kept drawing every frame.
         let heroOnScreen = true;
-        const sync = () => {
-            const want = !document.hidden && heroOnScreen;
-            if (!want && running) { running = false; cancelAnimationFrame(raf); }
-            else if (want && !running) { running = true; last = 0; raf = requestAnimationFrame(tick); }
-        };
-        const onVis = sync;
+        const sync = () => control.run(!document.hidden && heroOnScreen);
+        const resize = () => { const [w, h] = heroSize(); control.size(w, h); };
         const heroIo = 'IntersectionObserver' in window
             ? new IntersectionObserver((entries) => { heroOnScreen = entries[entries.length - 1].isIntersecting; sync(); })
             : null;
         if (heroIo) heroIo.observe(hero);
         window.addEventListener('resize', resize);
-        document.addEventListener('visibilitychange', onVis);
-        raf = requestAnimationFrame(tick);
-        sparksStop = () => { running = false; cancelAnimationFrame(raf); if (heroIo) heroIo.disconnect(); window.removeEventListener('resize', resize); document.removeEventListener('visibilitychange', onVis); canvas.remove(); sparksStop = null; };
+        document.addEventListener('visibilitychange', sync);
+        sync();
+        sparksStop = () => { control.stop(); if (heroIo) heroIo.disconnect(); window.removeEventListener('resize', resize); document.removeEventListener('visibilitychange', sync); canvas.remove(); sparksStop = null; };
     }
 
     // ── Cursor spotlight + magnetic buttons ─────────────────────
