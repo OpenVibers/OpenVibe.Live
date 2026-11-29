@@ -628,7 +628,7 @@ function _rdBar(state, preset) {
         '<div class="rd-bar-row">' +
             '<div class="rd-search">' +
                 '<i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>' +
-                '<input id="rd-search" class="rd-search-input" type="search" autocomplete="off" spellcheck="false" placeholder="Search topics, streamers, episodes" value="' + _rdEsc(state.q) + '" aria-label="Search the Rundown">' +
+                '<input id="rd-search" class="rd-search-input" type="search" autocomplete="off" spellcheck="false" data-ov-trending="people" placeholder="Search topics, streamers, episodes" value="' + _rdEsc(state.q) + '" aria-label="Search the Rundown">' +
                 (state.q ? '<button type="button" class="rd-search-clear" data-rd-clear="q" aria-label="Clear the search"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>' : '') +
             '</div>' +
             '<button type="button" class="rd-sheet-btn" data-rd-sheet="open" aria-haspopup="dialog">Filters' + (n ? ' (' + n + ')' : '') + '</button>' +
