@@ -107,16 +107,16 @@ const { createRum, pageKind, deviceClass } = require('../server/web/rum');
     ]);
     // What moved is named (11-28, the tablet home's CLS): page, device and element, for a CLS of 0.05 or more; anything
     // else in cls_on is not kept.
-    rum.record({ path: '/', w: 820, cls: 0.34, cls_on: 'section#home-live' });
+    rum.record({ path: '/', w: 820, cls: 0.34, cls_on: 'section#home-live', cls_at: 3240, cls_dy: 380, cls_live: 1 });
     rum.record({ path: '/', w: 820, cls: 0.12, cls_on: 'section#home-live' });
     rum.record({ path: '/', w: 820, cls: 0.02, cls_on: 'section#home-live' });
     rum.record({ path: '/', w: 390, cls: 0.2, cls_on: 'img.ovh-thumb' });
     rum.record({ path: '/', w: 820, cls: 0.5, cls_on: 'div <b>hello</b>' });
     rum.record({ path: '/', w: 820, cls: 0.5, cls_on: 'Hello there' });
     assert.deepStrictEqual(rum.snapshot().shifts, [
-        { page: 'home', device: 'tablet', on: 'section#home-live', count: 2, worst: 0.34 },
-        { page: 'home', device: 'phone', on: 'img.ovh-thumb', count: 1, worst: 0.2 },
-    ]);
+        { page: 'home', device: 'tablet', on: 'section#home-live', count: 2, worst: 0.34, recent: [{ cls: 0.34, at: 3200, dy: 380, live: true }, { cls: 0.12, at: 0, dy: 0, live: false }] },
+        { page: 'home', device: 'phone', on: 'img.ovh-thumb', count: 1, worst: 0.2, recent: [{ cls: 0.2, at: 0, dy: 0, live: false }] },
+    ], 'with when, how far and whether live (11-29), numbers only');
     // What a slow largest paint was (11-28, the phone channel's LCP p75 8.9 s): page, device and element, for 2.5 s or more.
     rum.record({ path: '/@goosely', w: 390, lcp: 8900, lcp_on: 'div.chat-msg' });
     rum.record({ path: '/@goosely', w: 390, lcp: 5100, lcp_on: 'div.chat-msg' });
@@ -149,7 +149,11 @@ const { createRum, pageKind, deviceClass } = require('../server/web/rum');
     assert.deepStrictEqual(next.snapshot().lcp, rum.snapshot().lcp, 'the slow paints come back too');
     const junkShifts = createRum({ now: () => t });
     junkShifts.restore({ ...saved, shifts: [['home|tablet|<b>x</b>', 3, 0.5], ['home|watch|div', 2, 0.2], ['home|phone|div.ok', 2, 99]], slow: [['home|click <img>', 4, 900]] });
-    assert.deepStrictEqual(junkShifts.snapshot().shifts, [{ page: 'home', device: 'phone', on: 'div.ok', count: 2, worst: 10 }], 'only well-formed rows, worst within range');
+    assert.deepStrictEqual(junkShifts.snapshot().shifts, [{ page: 'home', device: 'phone', on: 'div.ok', count: 2, worst: 10, recent: [] }], 'only well-formed rows, worst within range');
+    // The recent numbers come back only as numbers in range.
+    const withRecent = createRum({ now: () => t });
+    withRecent.restore({ ...saved, shifts: [['channel|phone|div#chat-sidebar', 3, 1.2, [[1.2, 4200, 380, 1], ['x', 1, 2, 0], [99, 9e9, -9e9, 0]]]] });
+    assert.deepStrictEqual(withRecent.snapshot().shifts[0].recent, [{ cls: 1.2, at: 4200, dy: 380, live: true }, { cls: 10, at: 600000, dy: -2000, live: false }]);
     assert.deepStrictEqual(junkShifts.snapshot().slow, []);
     assert.strictEqual(createRum({ now: () => t + 15 * 86400000 }).restore(saved), false, 'older than 14 days: start empty');
     // Each error says when it was last seen, and one unseen for a week is not put back (11-20: errors fixed weeks ago
