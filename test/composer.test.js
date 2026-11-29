@@ -46,7 +46,12 @@ const server = http.createServer((req, res) => {
         await page.evaluate(`(() => { const t = document.querySelector('#chat-input'); t.value = 'Hello stream'; t.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('.chat-input-row [data-ovt-send]').click(); })()`);
         for (let i = 0; i < 100 && !(await page.evaluate(`window.sent.length`)); i++) await wait(40);
         assert.deepEqual(await page.evaluate(`window.sent`), ['Hello stream']);
-        console.log('composer: the stream chat is the shared chat composer, keeps its id, sends, 390 px');
+        // A stream's chat has no Vibe to answer: its turning hints never say "@vibe can answer here too" (11-29).
+{
+    const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'composer.js'), 'utf8');
+    assert.ok(src.includes("examples: [placeholder, 'Say hi 👋', 'Share a link or a picture', 'Ask the room something'],") && !/@vibe can answer/.test(src), 'no @vibe promise in a stream chat');
+}
+console.log('composer: the stream chat is the shared chat composer, keeps its id, sends, 390 px');
     } finally {
         await page.close().catch(() => {});
         await browser.close();
