@@ -32,19 +32,23 @@
     // CLS as web-vitals defines it: the worst window of shifts under 1 s apart, at most 5 s long. And what moved most in
     // that window (11-28: the home's tablet CLS p75 was 0.345 while the lab measured 0.001 at four sizes, and nothing
     // said which element moved): the node of its biggest shift's largest source, named at send time by what() below.
-    let win = 0, first = 0, last = 0, top = 0, topNode = null;
+    // 11-29: and when that window began, how far its biggest source moved down (px, signed) and whether the channel was
+    // live then (RUM: the phone channel's chat sidebar moved in 188 visits, worst 1.23, and the lab never reproduced it).
+    let win = 0, first = 0, last = 0, top = 0, topNode = null, topDy = 0, topLive = false;
     const area = (r) => (r ? r.width * r.height : 0);
     const biggest = (srcs) => {
         let node = null, size = -1;
         (srcs || []).forEach((s) => { const z = Math.max(area(s.previousRect), area(s.currentRect)); if (s.node && z > size) { size = z; node = s.node; } });
         return node;
     };
+    const dyOf = (srcs, node) => { const s = (srcs || []).find((x) => x.node === node); return s && s.previousRect && s.currentRect ? Math.round(s.currentRect.y - s.previousRect.y) : 0; };
+    const liveNow = () => { const p = document.getElementById('page-channel'); return !!(p && p.classList.contains('ch-is-live')); };
     watch('layout-shift', (e) => {
         if (e.hadRecentInput) return;
         if (e.startTime - last > 1000 || e.startTime - first > 5000) { win = 0; first = e.startTime; top = 0; topNode = null; }
         win += e.value; last = e.startTime;
-        if (e.value > top) { top = e.value; topNode = biggest(e.sources); }
-        if (win > m.cls) { m.cls = win; m.clsNode = topNode; }
+        if (e.value > top) { top = e.value; topNode = biggest(e.sources); topDy = dyOf(e.sources, topNode); topLive = liveNow(); }
+        if (win > m.cls) { m.cls = win; m.clsNode = topNode; m.clsAt = Math.round(first); m.clsDy = topDy; m.clsLive = topLive; }
     });
     watch('longtask', (e) => { if (m.fcp && e.startTime > m.fcp) m.tbt += Math.max(0, e.duration - 50); });
     // The slowest interaction, and what it was on (2026-11-20: the Go live page's INP p75 was 232 ms on phones and
@@ -100,7 +104,7 @@
         }
         if (m.cls >= 0.05 && m.clsNode) {
             const on = what(m.clsNode.nodeType === 1 ? m.clsNode : m.clsNode.parentElement);
-            if (on) body.cls_on = on;
+            if (on) { body.cls_on = on; body.cls_at = m.clsAt || 0; body.cls_dy = m.clsDy || 0; body.cls_live = m.clsLive ? 1 : 0; }
         }
         // The first picture again under the path that showed it (WebRTC, HLS, FLV or JSMpeg), so each has its own p75.
         const via = String(window.__ovFirstFrameVia || '');

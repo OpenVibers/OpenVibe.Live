@@ -106,7 +106,15 @@ function createRum({ now = () => Date.now() } = {}) {
         if (cls >= 0.05 && cls <= METRICS.cls && ON_RE.test(clsOn)) {
             const k = `${key}|${clsOn}`;
             const s = shifts.get(k) || (shifts.size < MAX_SHIFTS ? { n: 0, worst: 0 } : null);
-            if (s) { s.n++; s.worst = Math.max(s.worst, Math.round(cls * 1000) / 1000); shifts.set(k, s); }
+            if (s) {
+                s.n++; s.worst = Math.max(s.worst, Math.round(cls * 1000) / 1000);
+                // 11-29: the last few shifts as numbers only: when (ms after the page began, in 100s), how far the element
+                // moved (px, clamped) and whether the channel was live, so a shift the lab cannot reproduce can be placed.
+                const at = Math.round(Math.max(0, Math.min(600000, Number(body.cls_at) || 0)) / 100) * 100;
+                const dy = Math.max(-2000, Math.min(2000, Math.round(Number(body.cls_dy) || 0)));
+                s.recent = [...(s.recent || []), [Math.round(cls * 1000) / 1000, at, dy, body.cls_live ? 1 : 0]].slice(-12);
+                shifts.set(k, s);
+            }
         }
         for (const raw of Array.isArray(body.errs) ? body.errs.slice(0, 3) : []) {
             const msg = String(raw || '').replace(/\s+/g, ' ').trim().slice(0, 140);
@@ -185,7 +193,7 @@ function createRum({ now = () => Date.now() } = {}) {
         const slowTaps = [...slow.entries()].sort((a, b) => b[1].n - a[1].n || b[1].worst - a[1].worst).slice(0, 25)
             .map(([k, s]) => { const i = k.indexOf('|'); return { page: k.slice(0, i), on: k.slice(i + 1), count: s.n, worst: s.worst }; });
         const moved = [...shifts.entries()].sort((a, b) => b[1].n - a[1].n || b[1].worst - a[1].worst).slice(0, 25)
-            .map(([k, s]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: s.n, worst: s.worst }; });
+            .map(([k, s]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: s.n, worst: s.worst, recent: (s.recent || []).map(([cls, at, dy, live]) => ({ cls, at, dy, live: !!live })) }; });
         const painted = [...paints.entries()].sort((a, b) => b[1].n - a[1].n || b[1].worst - a[1].worst).slice(0, 25)
             .map(([k, s]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: s.n, worst: s.worst }; });
         return { pages, errors: errs, slow: slowTaps, shifts: moved, lcp: painted };
@@ -213,7 +221,7 @@ function createRum({ now = () => Date.now() } = {}) {
         // What moved and the slow taps are kept too (11-28: Live deploys several times a day, and a restart emptied them
         // before a tablet's shifts could be read).
         return { v: 1, at: now(), pages: Object.fromEntries(buckets), errors: [...errors].map(([m, c]) => [m, c, errorLast.get(m) || null]),
-            shifts: [...shifts].map(([k, s]) => [k, s.n, s.worst]), slow: [...slow].map(([k, s]) => [k, s.n, s.worst]),
+            shifts: [...shifts].map(([k, s]) => [k, s.n, s.worst, s.recent || []]), slow: [...slow].map(([k, s]) => [k, s.n, s.worst]),
             lcp: [...paints].map(([k, s]) => [k, s.n, s.worst]) };
     }
     /** Put a saved state back under what arrived since boot (a beacon can land before the read). Older than 14 days,
@@ -250,6 +258,14 @@ function createRum({ now = () => Date.now() } = {}) {
             }
         };
         putBack(shifts, s.shifts, MAX_SHIFTS, (k) => { const p = k.split('|'); return p.length === 3 && /^[a-z]+$/.test(p[0]) && /^(phone|tablet|desktop)$/.test(p[1]) && ON_RE.test(p[2]); }, METRICS.cls);
+        // The last few shifts' numbers (11-29), when they are numbers in range.
+        for (const row of Array.isArray(s.shifts) ? s.shifts.slice(0, MAX_SHIFTS) : []) {
+            const cur = Array.isArray(row) && shifts.get(row[0]);
+            if (!cur || !Array.isArray(row[3])) continue;
+            const ok = row[3].filter((r) => Array.isArray(r) && r.length === 4 && r.every((x) => Number.isFinite(Number(x))))
+                .map(([cls, at, dy, live]) => [Math.min(METRICS.cls, Math.max(0, Number(cls))), Math.min(600000, Math.max(0, Number(at))), Math.max(-2000, Math.min(2000, Number(dy))), live ? 1 : 0]);
+            cur.recent = [...ok, ...(cur.recent || [])].slice(-12);
+        }
         putBack(slow, s.slow, MAX_SLOW, (k) => /^[a-z]+\|[a-z]{2,20}( [a-z][a-z0-9]{0,15}([#.][A-Za-z][\w-]{0,40})?)?$/.test(k), METRICS.inp);
         putBack(paints, s.lcp, MAX_PAINTS, (k) => { const p = k.split('|'); return p.length === 3 && /^[a-z]+$/.test(p[0]) && /^(phone|tablet|desktop)$/.test(p[1]) && ON_RE.test(p[2]); }, METRICS.lcp);
         return true;
