@@ -1004,7 +1004,9 @@ function _historyPieces(p, n, first = n) {
 
 function _swapChatHistory(container, staging) {
     const pinned = _chatPinned || !container.children.length;
-    const fromBottom = container.scrollHeight - container.scrollTop;
+    // Read only when it is used (11-29): pinned (as a page opens), the old position is not needed, and reading it forced
+    // a layout of the page while it was still being built (a live channel's phone load at 4x CPU).
+    const fromBottom = pinned ? 0 : container.scrollHeight - container.scrollTop;
     const status = container.querySelector(':scope > .chat-conn-status');
     container.replaceChildren(...staging.childNodes);
     if (status) container.appendChild(status);
