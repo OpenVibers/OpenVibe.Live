@@ -73,19 +73,26 @@ function createRum({ now = () => Date.now() } = {}) {
     const MAX_PAINTS = 200;
     const ON_RE = /^[a-z][a-z0-9]{0,15}([#.][A-Za-z][\w-]{0,40})?$/;
 
+    // Each sample's time (11-29): the reservoir is the newest 400, which on a phone channel is ~2-3 days at today's
+    // traffic, so a fix shipped this morning is a small part of its p75. summary({ since }) reads only what came after.
+    const newBucket = () => ({ n: 0, samples: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])), at: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])) });
+
     function record(body) {
         if (!body || typeof body !== 'object') return false;
         const key = `${pageKind(body.path)}|${deviceClass(Number(body.w))}`;
         let b = buckets.get(key);
-        if (!b) { b = { n: 0, samples: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])) }; buckets.set(key, b); }
+        if (!b) { b = newBucket(); buckets.set(key, b); }
         b.n++;
+        const at = Math.round(now() / 1000);
         for (const [m, max] of Object.entries(METRICS)) {
             const v = Number(body[m]);
             if (!Number.isFinite(v) || v < 0 || v > max) continue;
             if (m !== 'cls' && m !== 'tbt' && m !== 'inp' && v === 0) continue;   // not measured (0 is real only for these)
             const arr = b.samples[m];
+            const when = b.at[m] || (b.at[m] = []);
             arr.push(v);
-            if (arr.length > KEEP) arr.shift();
+            when.push(at);
+            if (arr.length > KEEP) { arr.shift(); when.shift(); }
         }
         const on = String(body.inp_on || '');
         const inp = Number(body.inp);
@@ -149,24 +156,35 @@ function createRum({ now = () => Date.now() } = {}) {
     // names, nothing about a visitor, so a Watch (a json source) or openvibe.report can follow a page's speed after a fix.
     const SUMMARY_MIN = 20;
     const VITALS = ['ttfb', 'fcp', 'lcp', 'inp', 'cls', 'tbt', 'ttff'];
-    function summary() {
+    function summary({ since = null } = {}) {
         const pages = {};
+        const from = Number.isFinite(since) ? Math.floor(since / 1000) : null;
         for (const [key, b] of buckets) {
             const out = {};
             for (const m of VITALS) {
-                const arr = b.samples[m] || [];
+                const all = b.samples[m] || [];
+                const when = (b.at && b.at[m]) || [];
+                // A sample from before times were kept (when[i] missing or 0) is never counted as recent.
+                const arr = from == null ? all : all.filter((_, i) => (when[i] || 0) >= from);
                 if (arr.length < SUMMARY_MIN) continue;
                 const s = [...arr].sort((x, y) => x - y);
                 out[m] = { p75: round(pct(s, 0.75), m), n: s.length };
             }
             if (Object.keys(out).length) pages[key] = out;
         }
-        return { generated_at: new Date(now()).toISOString(), min_samples: SUMMARY_MIN, units: { cls: 'score', other: 'ms' }, pages };
+        return { generated_at: new Date(now()).toISOString(), ...(from != null ? { since: new Date(from * 1000).toISOString() } : {}), min_samples: SUMMARY_MIN, units: { cls: 'score', other: 'ms' }, pages };
     }
     router.get('/summary', (req, res) => {
         res.set('Cache-Control', 'public, max-age=300');
         res.set('Access-Control-Allow-Origin', '*');
-        res.json(summary());
+        // ?since=<ISO time or ms>: only the visits after it (a release, a fix), so a Watch can tell whether it helped.
+        let since = null;
+        if (req.query.since != null && req.query.since !== '') {
+            const raw = String(req.query.since);
+            since = /^\d{10,14}$/.test(raw) ? Number(raw) : Date.parse(raw);
+            if (!Number.isFinite(since)) return res.status(400).json({ error: 'since must be an ISO time or milliseconds' });
+        }
+        res.json(summary({ since }));
     });
     router.post('/', express.text({ type: () => true, limit: '4kb' }), (req, res) => {
         res.status(204).end();
@@ -230,11 +248,18 @@ function createRum({ now = () => Date.now() } = {}) {
         if (!s || s.v !== 1 || typeof s.pages !== 'object' || !(now() - Number(s.at) < 14 * 86400000)) return false;
         for (const [key, saved] of Object.entries(s.pages)) {
             if (!/^[a-z]+\|(phone|tablet|desktop)$/.test(key) || !saved || typeof saved.samples !== 'object') continue;
-            const b = buckets.get(key) || { n: 0, samples: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])) };
+            const b = buckets.get(key) || newBucket();
+            if (!b.at) b.at = Object.fromEntries(Object.keys(METRICS).map((m) => [m, []]));
             b.n += Math.max(0, Number(saved.n) || 0);
             for (const [m, max] of Object.entries(METRICS)) {
-                const old = (Array.isArray(saved.samples[m]) ? saved.samples[m] : []).map(Number).filter((v) => Number.isFinite(v) && v >= 0 && v <= max);
-                b.samples[m] = old.concat(b.samples[m]).slice(-KEEP);
+                // Values and their times stay paired; a save from before times were kept gives 0 (never "recent").
+                const vals = Array.isArray(saved.samples[m]) ? saved.samples[m] : [];
+                const times = saved.at && Array.isArray(saved.at[m]) && saved.at[m].length === vals.length ? saved.at[m] : null;
+                const pairs = vals.map((v, i) => [Number(v), times ? Number(times[i]) || 0 : 0]).filter(([v]) => Number.isFinite(v) && v >= 0 && v <= max);
+                const mine = (b.samples[m] || []).map((v, i) => [v, (b.at[m] || [])[i] || 0]);
+                const all = pairs.concat(mine).slice(-KEEP);
+                b.samples[m] = all.map(([v]) => v);
+                b.at[m] = all.map(([, t]) => t);
             }
             buckets.set(key, b);
         }
