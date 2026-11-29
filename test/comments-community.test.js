@@ -241,9 +241,18 @@ async function check(name, fn) {
     await check('delete: strangers 403; the author as themselves; staff vouched as staff; the item\'s owners through Live itself', async () => {
         assert.strictEqual((await call('DELETE', `/api/comments/${carolTop.id}`, 7)).status, 403);
         const extra = (await call('POST', '/api/comments/vod/100', 7, { message: 'mallory was here' })).json.comment;
-        assert.strictEqual((await call('DELETE', `/api/comments/${extra.id}`, 7)).status, 200);
+        const gone = await call('DELETE', `/api/comments/${extra.id}`, 7);
+        assert.strictEqual(gone.status, 200);
         let d = last('DELETE', /^\/\d+$/);
         assert.deepStrictEqual([d.subject, d.staff], [SUB('E'), false]);
+        // Undo (plan §U.2): its author's delete answers how; only its author brings it back, through Live.
+        assert.strictEqual(gone.json.undo.restore, `/api/comments/${extra.id}/restore`);
+        assert.strictEqual((await call('POST', `/api/comments/${extra.id}/restore`, 3)).status, 403, 'not the author');
+        const back = await call('POST', `/api/comments/${extra.id}/restore`, 7);
+        assert.strictEqual(back.status, 200, JSON.stringify(back.json));
+        assert.strictEqual(back.json.comment.message, 'mallory was here');
+        assert.strictEqual(last('POST', /^\/\d+\/restore$/).subject, SUB('E'), 'as the person');
+        assert.strictEqual((await call('DELETE', `/api/comments/${extra.id}`, 7)).status, 200, 'deleted again');
         const byStaff = (await call('POST', '/api/comments/vod/100', 7, { message: 'staff will remove this' })).json.comment;
         assert.strictEqual((await call('DELETE', `/api/comments/${byStaff.id}`, 1)).status, 200);
         d = last('DELETE', /^\/\d+$/);

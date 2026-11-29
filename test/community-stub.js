@@ -133,8 +133,21 @@ function startCommunityStub({ people = {} } = {}) {
                 if (req.method === 'DELETE') {
                     if (!(subject && c.author === subject) && !moderator) return problem(403, 'comment.not_yours', 'Not authorized to delete this comment');
                     c.deleted_at = now();
+                    // Community #529 (plan §U.2): its author's own delete can be undone, two minutes.
+                    if (subject && c.author === subject) {
+                        c.undoable = true;
+                        return send(200, { ok: true, id: c.id, undo: { until: new Date(Date.now() + 120000).toISOString(), restore: `/api/v1/comments/${c.id}/restore` } });
+                    }
                     return send(200, { ok: true, id: c.id });
                 }
+            }
+            if ((m = p.match(/^\/(\d+)\/restore$/)) && req.method === 'POST') {
+                const c = comments.find((x) => x.id === Number(m[1]));
+                if (!c || !c.deleted_at || !c.undoable) return problem(410, 'comment.gone', 'This comment can no longer be brought back');
+                if (!subject || c.author !== subject) return problem(403, 'comment.not_yours', 'Only its author brings a comment back');
+                c.deleted_at = null; c.undoable = false;
+                const t = threads.find((x) => x.id === c.thread_id);
+                return send(200, { comment: shapeComment(c, subject, false), thread: shapeThread(t) });
             }
             return problem(404, 'route.not_found', 'Not found');
         });
