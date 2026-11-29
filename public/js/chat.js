@@ -2425,7 +2425,7 @@ function buildChatMessageEl(msg, opts = {}) {
         ? { hour: '2-digit', minute: '2-digit', hour12: false }
         : { hour: '2-digit', minute: '2-digit' };
     const timestamp = showTs
-        ? `<span class="chat-time-inline">${tsSource.toLocaleTimeString([], tsOpts)}</span> `
+        ? `<span class="chat-time-inline">${ovDateText(tsSource, [], tsOpts)}</span> `
         : '';
 
     // Stream source badge for global chat: show the STREAM TITLE (username fallback).
@@ -2994,7 +2994,7 @@ function _chatEvTime(at) {
     const d = at ? _parseMsgTime(at) : new Date();
     const t = d instanceof Date && !isNaN(d) ? d : new Date();
     const opts = chatSettings.timestampFormat === '24h' ? { hour: '2-digit', minute: '2-digit', hour12: false } : { hour: '2-digit', minute: '2-digit' };
-    return { date: t, text: t.toLocaleTimeString([], opts) };
+    return { date: t, text: ovDateText(t, [], opts) };
 }
 /** Is a live card about what this page already is? { mine } on the streamer's own broadcast page, {} on that channel. */
 function _chatEvIsHere(ev) {
@@ -3169,7 +3169,7 @@ function _deployCss() {
 function _deployTime(d, forceDate) {
     const opts = chatSettings.timestampFormat === '24h' ? { hour: '2-digit', minute: '2-digit', hour12: false } : { hour: '2-digit', minute: '2-digit' };
     const today = !forceDate && new Date().toDateString() === d.toDateString();
-    return (today ? '' : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ') + d.toLocaleTimeString([], opts);
+    return (today ? '' : ovDateText(d, [], { month: 'short', day: 'numeric' }) + ' ') + ovDateText(d, [], opts);
 }
 function renderDeployCard(data, opts = {}) {
     const { messages: container } = getChatEl();
@@ -5444,7 +5444,7 @@ function _buildCrossfeedEl(msg) {
         const tsOpts = chatSettings.timestampFormat === '24h'
             ? { hour: '2-digit', minute: '2-digit', hour12: false }
             : { hour: '2-digit', minute: '2-digit' };
-        tsHtml = `<span class="chat-time-inline">${tsSource.toLocaleTimeString([], tsOpts)}</span> `;
+        tsHtml = `<span class="chat-time-inline">${ovDateText(tsSource, [], tsOpts)}</span> `;
     }
     // Make crossfeed names clickable like normal chat: flag relay messages so they
     // get the relay context menu (AI insight / chat logs / mod), and carry the ids

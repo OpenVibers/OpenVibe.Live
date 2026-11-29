@@ -1428,7 +1428,7 @@ async function renderViewerChart(data, stream) {
     const points = data.viewer_chart;
     const labels = points.map(p => {
         const d = new Date(p.t);
-        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        return ovDateText(d, [], { hour: '2-digit', minute: '2-digit' });
     });
 
     _chAnalyticsChart = new Chart(ctx, {
@@ -1485,7 +1485,7 @@ function formatDurationShort(seconds) {
 function formatDate(dateStr) {
     if (!dateStr) return '—';
     const d = new Date(dateStr);
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    return ovDateText(d, undefined, { month: 'short', day: 'numeric' });
 }
 
 /**
@@ -3597,7 +3597,7 @@ function _aboutRowCard(kind, it) {
     return `<a class="ch-about-card" href="${href}" onclick="return handleLinkClick(event, '${href}')">
         <span class="ch-about-card-thumb">${thumbImg(it.thumbnail_url, isVod ? 'fa-video' : 'fa-scissors', it.title, gen)}${it.duration_seconds ? `<span class="ch-about-card-dur">${formatDuration(it.duration_seconds)}</span>` : ''}</span>
         <span class="ch-about-card-title">${esc(it.title || (isVod ? 'Stream' : 'Clip'))}</span>
-        <span class="ch-about-card-meta">${views.toLocaleString()} view${views === 1 ? '' : 's'} · ${timeAgo(it.created_at)}</span>
+        <span class="ch-about-card-meta">${ovNumber(views)} view${views === 1 ? '' : 's'} · ${timeAgo(it.created_at)}</span>
     </a>`;
 }
 function _renderAboutRecent() {
