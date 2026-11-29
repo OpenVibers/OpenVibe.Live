@@ -33,7 +33,10 @@
     if (!old) return;
     var id = old.id, max = Number(old.getAttribute('maxlength')) || 500, placeholder = old.placeholder || 'Send a message...';
     var c = window.OpenVibeComposer.mount(document.createElement('div'), {
+      // The chat preset's turning hints without its Vibe line: a stream's chat has no Vibe to answer (11-29,
+      // the owner: "it said I could use @vibe from anywhere … but it don't work like that"; DMs and rooms do).
       preset: 'chat', maxLength: max, placeholder: placeholder, label: placeholder, tools: ['emote'],
+      examples: [placeholder, 'Say hi 👋', 'Share a link or a picture', 'Ask the room something'],
       onSubmit: function () {
         var before = c.text.value;
         if (id === 'fcw-chat-input' && typeof window.fcwSendChat === 'function') window.fcwSendChat();
