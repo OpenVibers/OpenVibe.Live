@@ -1051,7 +1051,9 @@ router.get('/storage/vods', async (req, res) => {
 });
 
 // ── DELETE /api/admin/storage/vods/bulk ──────────────────────
-router.delete('/storage/vods/bulk', async (req, res) => {
+// Deleting from storage is the owner's alone (plan §K.10, the owner 11-13): admins see every service's storage to
+// moderate it; the owner deletes. (A recording someone reports is still taken down through moderation.)
+router.delete('/storage/vods/bulk', permissions.requireOwner, async (req, res) => {
     try {
         const { ids } = req.body;
         if (!Array.isArray(ids) || ids.length === 0) return res.status(400).json({ error: 'ids array required' });
@@ -1082,7 +1084,7 @@ router.delete('/storage/vods/bulk', async (req, res) => {
 });
 
 // ── DELETE /api/admin/storage/clips/bulk ─────────────────────
-router.delete('/storage/clips/bulk', async (req, res) => {
+router.delete('/storage/clips/bulk', permissions.requireOwner, async (req, res) => {
     try {
         const { ids } = req.body;
         if (!Array.isArray(ids) || ids.length === 0) return res.status(400).json({ error: 'ids array required' });
