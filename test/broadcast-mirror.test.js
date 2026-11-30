@@ -21,6 +21,11 @@ assert.ok(/function mirrored\(\) \{ return mirrorWanted\(\) && facing\(\) === 'u
 assert.ok(/function mirrorWanted\(\) \{ try \{ return localStorage\.getItem\(MIRROR_KEY\) === '1'; \}/.test(studio), 'off unless the person turned it on');
 assert.ok(/tile\('fa-left-right', mirrorWanted\(\) \? 'Show it as viewers see it' : 'Mirror my preview'/.test(studio), 'the switch is in the More sheet, in plain words');
 assert.ok(/'Preview mirrored: viewers see it the right way'/.test(studio), 'while mirrored, the picture says viewers see it right');
+// 11-29: it says so for a few seconds each time the mirror comes on, in calm glass, not a red fault pill for the whole stream.
+assert.ok(/isMirrored && now - st\.mirrorSince < MIRROR_NOTE_MS\) flags\.push\(\['fa-left-right', 'Preview mirrored: viewers see it the right way', 'info'\]\)/.test(studio), 'the mirror note is information and leaves after a while');
+assert.ok(/const MIRROR_NOTE_MS = 6000;/.test(studio));
+assert.ok(/kind === 'info' \? 'bcs-flag is-info' : 'bcs-flag'/.test(studio), 'an information flag is drawn calm');
+assert.ok(/\.bcs-flag\.is-info \{ background: rgba\(0,0,0,0\.5\)/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'css', 'features', 'broadcast.css'), 'utf8')), 'calm glass, not red');
 
 // Nothing else mirrors a video anywhere in Live's pages: the one rule is the studio preview's, behind its class.
 const flips = [];

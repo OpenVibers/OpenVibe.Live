@@ -2708,6 +2708,8 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
     display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px;
     background: rgba(225,29,72,0.92); font-size: 0.8rem; font-weight: 700;
 }
+/* Information, not a fault: calm glass over the picture (a hidden or mirrored preview). */
+.bcs-flag.is-info { background: rgba(0,0,0,0.5); border: 1px solid rgba(255,255,255,0.18); font-weight: 600; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .bcs-rail {
     position: absolute; right: max(6px, env(safe-area-inset-right, 0px)); bottom: calc(14px + env(safe-area-inset-bottom, 0px));
     display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: auto;

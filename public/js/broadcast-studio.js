@@ -64,6 +64,7 @@
     function localStream() { const ss = streamState(); return ss && ss.localStream ? ss.localStream : null; }
     function activeId() { try { return typeof broadcastState !== 'undefined' ? broadcastState.activeStreamId : null; } catch { return null; } }
     function screenSharing() { try { return !!broadcastState.settings.screenShare; } catch { return false; } }
+    const MIRROR_NOTE_MS = 6000;   // how long "Preview mirrored" shows each time the mirror comes on
     /**
      * No microphone in what goes out (11-29: the owner's "irl" slot was "camera only"; the studio showed Mute while
      * RobotStreamer, Twitch, Kick and Live heard nothing, and chat's TTS, which plays through the same audio, was silent
@@ -629,13 +630,19 @@
         else if (st.micOff) flags.push(['fa-microphone-slash', 'Mic off: viewers hear nothing']);
         if (st.camOff) flags.push(['fa-video-slash', 'Camera off: viewers see black']);
         const v = $('bc-video-preview');
-        if (v && v.style.display === 'none') flags.push(['fa-eye-slash', 'Preview hidden, still live']);
-        else if (mirrored()) flags.push(['fa-left-right', 'Preview mirrored: viewers see it the right way']);
+        // What only informs (a hidden or mirrored preview) is calm glass, and "mirrored" says it for 6 seconds each time
+        // the mirror comes on, then leaves the picture (11-29, the owner's phone: a red "Preview mirrored" pill sat over
+        // his face for the whole stream, looking like a fault). What is wrong (no sound, no picture) stays red.
+        const isMirrored = !!(v && v.style.display !== 'none' && mirrored());
+        const now = Date.now();
+        if (!isMirrored) st.mirrorSince = 0; else if (!st.mirrorSince) st.mirrorSince = now;
+        if (v && v.style.display === 'none') flags.push(['fa-eye-slash', 'Preview hidden, still live', 'info']);
+        else if (isMirrored && now - st.mirrorSince < MIRROR_NOTE_MS) flags.push(['fa-left-right', 'Preview mirrored: viewers see it the right way', 'info']);
         const box = $('bcs-flags');
         const sig = JSON.stringify(flags);
         if (box.dataset.sig !== sig) {
             box.dataset.sig = sig;
-            box.replaceChildren(...flags.map(([i, t]) => el('span', { class: 'bcs-flag' }, icon(i), t)));
+            box.replaceChildren(...flags.map(([i, t, kind]) => el('span', { class: kind === 'info' ? 'bcs-flag is-info' : 'bcs-flag' }, icon(i), t)));
         }
         if (v) v.classList.toggle('bcs-mirror', mirrored());
     }
