@@ -63,8 +63,11 @@ async function apply(event) {
         if (!slot || authorityOf(slot) !== 'openre' || !p.mirror_to_live) return { outcome: 'not_mirrored' };
         const user = await db.getUserById(slot.user_id);
         if (!user || user.is_banned) return { outcome: 'not_mirrored' };
+        // A WebRTC session (a robot's camera, a WHIP encoder) is a 'webrtc' row: the watch page joins OpenRestream's own
+        // viewer signaling for it (signalingFor below). Everything else plays as HTTP-FLV through the RTMP proxy.
+        const rowProtocol = p.protocol === 'webrtc' ? 'webrtc' : 'rtmp';
         // A row made by the Go Live page waiting for RTMP is used, like Live's own RTMP ingest does.
-        const waiting = await db.get(`SELECT s.id FROM streams s LEFT JOIN openre_sessions o ON o.stream_id = s.id
+        const waiting = rowProtocol !== 'rtmp' ? null : await db.get(`SELECT s.id FROM streams s LEFT JOIN openre_sessions o ON o.stream_id = s.id
             WHERE s.managed_stream_id = ? AND s.is_live = 1 AND s.protocol = 'rtmp' AND o.session_id IS NULL ORDER BY s.id DESC LIMIT 1`, [slot.id]);
         let streamId;
         let created = false;
@@ -80,7 +83,7 @@ async function apply(event) {
                 title: slot.title || `${user.display_name || user.username}'s Stream`,
                 description: slot.description || '',
                 category: slot.category || null,
-                protocol: 'rtmp',
+                protocol: rowProtocol,
                 is_nsfw: slot.is_nsfw ? 1 : 0,
             })).lastInsertRowid);
             await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ?', [streamId]);
@@ -157,6 +160,24 @@ async function sessionForStream(streamId) {
     try { return await db.get('SELECT * FROM openre_sessions WHERE stream_id = ? ORDER BY updated_at DESC LIMIT 1', [streamId]) || null; } catch { return null; }
 }
 
+// A WebRTC session's viewer signaling address, from OpenRestream's playback descriptor (wss://<its host>/w/<session id>,
+// no key in it). Live's player joins it with the same sfu-viewer-* messages it speaks to /ws/broadcast (2026-11-30: a
+// robot's camera on its owner's channel tried HTTP-FLV, which OpenRestream has only for RTMP, and never played).
+const SIGNALING_RE = /^wss:\/\/[a-z0-9.-]+(:\d+)?\/w\/ses_[0-9A-HJKMNP-TV-Z]{26}$/;
+const signalCache = new Map();
+async function signalingFor(streamId) {
+    const s = await sessionForStream(streamId);
+    if (!s || s.state !== 'live') return null;
+    if (signalCache.has(s.session_id)) return signalCache.get(s.session_id);
+    const pb = await client.playback(s.session_id).catch(() => null);
+    const url = pb && pb.webrtc && SIGNALING_RE.test(String(pb.webrtc.signaling_url || '')) ? pb.webrtc.signaling_url : null;
+    if (url) {
+        signalCache.set(s.session_id, url);
+        if (signalCache.size > 500) signalCache.delete(signalCache.keys().next().value);
+    }
+    return url;
+}
+
 /** Does OpenRestream hold a live ingest for this stream (confirmed recently)? Used by Live's stale cleanup. */
 async function hasLiveSession(streamId) {
     try {
@@ -210,4 +231,4 @@ function start() {
 function stop() { if (timer) clearInterval(timer); timer = null; }
 function _reset() { stop(); inbox = null; }
 
-module.exports = { apply, webhookHandler, sessionForStream, hasLiveSession, ownsStream, reconcileOnce, start, stop, CONSUMER, _reset };
+module.exports = { apply, webhookHandler, sessionForStream, signalingFor, hasLiveSession, ownsStream, reconcileOnce, start, stop, CONSUMER, _reset };

@@ -1244,7 +1244,11 @@ async function initWebRTC(stream) {
         const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
         const portSuffix = window.location.port ? `:${window.location.port}` : '';
         const token = localStorage.getItem('token') || '';
-        const wsUrl = `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
+        // A stream OpenRestream holds (a robot's camera, a WHIP encoder on an OpenRestream slot) is watched on its own
+        // viewer signaling: the same sfu-viewer-* messages, and Live's token never travels there.
+        const openreSignal = stream.endpoint && /^wss:\/\/[a-z0-9.-]+(:\d+)?\/w\/ses_[0-9A-Z]{26}$/.test(String(stream.endpoint.signalingUrl || ''))
+            ? stream.endpoint.signalingUrl : null;
+        const wsUrl = openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
 
         const ws = new WebSocket(wsUrl);
         player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _serverIceServers: null, _viewerRestarts: 0 };

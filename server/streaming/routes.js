@@ -34,6 +34,12 @@ const { viewerPlaces } = require('./viewer-places');
 const recorder = require('./recorder');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
+
+/** A live WebRTC stream's playback: Live's own room, or the OpenRestream session it mirrors (its viewer signaling). */
+async function webrtcEndpoint(streamId) {
+    const signalingUrl = await openreMirror.signalingFor(streamId).catch(() => null);
+    return signalingUrl ? { roomId: `stream-${streamId}`, signalingUrl } : { roomId: `stream-${streamId}` };
+}
 const i18n = require('../i18n/translate');
 const robotStreamerService = require('../integrations/robotstreamer-service');
 const chatRelayService = require('../integrations/chat-relay-service');
@@ -283,7 +289,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
             if (liveStream.protocol === 'jsmpeg') {
                 liveStream.endpoint = jsmpegRelay.getChannelInfo(lsKey);
             } else if (liveStream.protocol === 'webrtc') {
-                liveStream.endpoint = { roomId: `stream-${liveStream.id}` };
+                liveStream.endpoint = await webrtcEndpoint(liveStream.id);
             } else if (liveStream.protocol === 'rtmp') {
                 liveStream.endpoint = {
                     flvUrl: `/api/streams/rtmp-proxy/${liveStream.id}.flv`,
@@ -754,7 +760,7 @@ router.get('/channel/:username/live', async (req, res) => {
             if (liveStream.protocol === 'jsmpeg') {
                 liveStream.endpoint = jsmpegRelay.getChannelInfo(lsKey);
             } else if (liveStream.protocol === 'webrtc') {
-                liveStream.endpoint = { roomId: `stream-${liveStream.id}` };
+                liveStream.endpoint = await webrtcEndpoint(liveStream.id);
             } else if (liveStream.protocol === 'rtmp') {
                 liveStream.endpoint = {
                     flvUrl: `/api/streams/rtmp-proxy/${liveStream.id}.flv`,
@@ -2162,7 +2168,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
             if (stream.protocol === 'jsmpeg') {
                 stream.endpoint = jsmpegRelay.getChannelInfo(jsmpegKey);
             } else if (stream.protocol === 'webrtc') {
-                stream.endpoint = { roomId: `stream-${stream.id}` };
+                stream.endpoint = await webrtcEndpoint(stream.id);
             } else if (stream.protocol === 'rtmp') {
                 stream.endpoint = {
                     flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv`,

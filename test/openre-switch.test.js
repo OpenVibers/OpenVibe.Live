@@ -61,7 +61,10 @@ const stub = http.createServer((req, res) => {
         if (req.method === 'POST' && req.url.endsWith('/keys/rotate')) return send(200, { key: { key: 'ork_newkey_shown_once' }, ingest: ingestOf(defOf(req.url).protocols) });
         const m = /^\/api\/v1\/sessions\/(ses_[0-9A-Z]+)(\/playback)?$/.exec(req.url);
         if (m && openreSessions[m[1]]) {
-            if (m[2]) return send(200, { playback: { flv: { internal_url: `http://127.0.0.1:19999/live/${m[1]}.flv` } } });
+            if (m[2]) {
+                if (openreSessions[m[1]].protocol === 'webrtc') return send(200, { playback: { webrtc: { signaling_url: `wss://ingest.openre.stream/w/${m[1]}`, announced_ip: '203.0.113.9' }, flv: null } });
+                return send(200, { playback: { flv: { internal_url: `http://127.0.0.1:19999/live/${m[1]}.flv` } } });
+            }
             return send(200, { session: openreSessions[m[1]] });
         }
         return send(404, { code: 'openre.not_found' });
@@ -270,6 +273,19 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     const noId = sessionEvent('started', SES(8), 2);
     delete noId.event_id;
     assert.strictEqual(await deliver(base, noId), 204);
+
+    // A WebRTC session (a robot's camera, 2026-11-30) is a 'webrtc' row the watch page plays on OpenRestream's viewer
+    // signaling: it tried HTTP-FLV, which OpenRestream has only for RTMP, and never played.
+    await d.prepare('UPDATE streams SET is_live = 0 WHERE is_live = 1').run();
+    openreSessions[SES(9)] = { id: SES(9), state: 'live', revision: 2, protocol: 'webrtc' };
+    assert.strictEqual(await deliver(base, sessionEvent('started', SES(9), 2, { protocol: 'webrtc' })), 204);
+    const rtc = await d.prepare('SELECT * FROM streams WHERE is_live = 1').get();
+    assert.strictEqual(rtc.protocol, 'webrtc', 'a WebRTC session is a webrtc row, never an HTTP-FLV one');
+    assert.strictEqual(await mirror.signalingFor(rtc.id), `wss://ingest.openre.stream/w/${SES(9)}`);
+    assert.strictEqual(await mirror.hasLiveSession(rtc.id), true, 'stale cleanup leaves a mirrored WebRTC row alone too');
+    openreSessions[SES(9)] = { id: SES(9), state: 'ended', revision: 3, ended_at: new Date().toISOString() };
+    await mirror.reconcileOnce();
+    assert.strictEqual(await mirror.signalingFor(rtc.id), null, 'an ended session has no viewer signaling');
 
     // ── WHIP and JSMPEG publishers ───────────────────────────
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash, stream_key) OVERRIDING SYSTEM VALUE VALUES (603, 'browsercaster', 'BrowserCaster', 'x', 'personalkey603')").run();
