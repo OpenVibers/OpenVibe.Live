@@ -283,6 +283,10 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.strictEqual(rtc.protocol, 'webrtc', 'a WebRTC session is a webrtc row, never an HTTP-FLV one');
     assert.strictEqual(await mirror.signalingFor(rtc.id), `wss://ingest.openre.stream/w/${SES(9)}`);
     assert.strictEqual(await mirror.hasLiveSession(rtc.id), true, 'stale cleanup leaves a mirrored WebRTC row alone too');
+    // Listed on the home and Live now: its media is on OpenRestream, never on Live's SFU (media-seen.js).
+    const listed = (await db.getLiveStreams()).find((s) => s.id === rtc.id);
+    assert.ok(listed && (listed.openre_live === true || listed.openre_live === 1), 'getLiveStreams says OpenRestream has it live');
+    assert.ok(require('../server/streaming/media-seen').withMedia([listed], { findProducerByKind: () => null }).length === 1, 'and it is listed');
     openreSessions[SES(9)] = { id: SES(9), state: 'ended', revision: 3, ended_at: new Date().toISOString() };
     await mirror.reconcileOnce();
     assert.strictEqual(await mirror.signalingFor(rtc.id), null, 'an ended session has no viewer signaling');
