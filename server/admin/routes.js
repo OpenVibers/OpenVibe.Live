@@ -326,12 +326,11 @@ router.delete('/streams/:id', async (req, res) => {
         const stream = await db.getStreamById(parseInt(req.params.id, 10));
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
 
-        // Protect the owner's stream: a regular admin/global-mod cannot force-end
-        // the network owner's broadcast — only the owner (or the streamer themself)
-        // may. Prevents a rogue admin from repeatedly knocking the owner offline.
+        // Only the owner ends someone's broadcast (plan §K.12, the owner 11-13); a streamer may end their own. It
+        // was every admin and global mod, all but the owner's stream.
         const target = await db.getUserById(stream.user_id);
-        if (target && target.is_owner && !permissions.isOwner(req.user) && req.user.id !== stream.user_id) {
-            return res.status(403).json({ error: "You cannot end the owner's stream" });
+        if (!permissions.isOwner(req.user) && req.user.id !== stream.user_id) {
+            return res.status(403).json({ error: "Only the owner can end someone's broadcast" });
         }
 
         await db.endStream(req.params.id, 'staff');
