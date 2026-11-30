@@ -541,22 +541,48 @@ function isBroadcastingLiveForTTS() {
 const _ownTtsLocks = typeof navigator !== 'undefined' && 'locks' in navigator;
 let _ownTtsLeader = !_ownTtsLocks;
 let _ownTtsRelease = null;   // ends this tab's held (or queued) lock request
+// The live studio speaks (11-29: on the owner's phone an older tab of his own channel held the lock, Android froze it
+// in the background, and the studio he was live from never spoke: every TTS line reached the phone and none played).
+// A tab that goes live takes the lock from whichever tab has it (steal), once per broadcast; the tab it was taken from
+// stands by and queues again, so it speaks once the studio is done.
+let _ownTtsTook = false;
+function _ownTtsRequest(steal) {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    _ownTtsRelease = release;
+    try {
+        // Queued (not ifAvailable) request = proper leader election: the INSTANT the
+        // speaking tab closes or leaves, the browser grants the lock to the next one.
+        navigator.locks.request('openvibe-own-channel-tts', steal ? { steal: true } : {}, () => {
+            if (_ownTtsRelease !== release) return undefined;   // left before it was granted
+            _ownTtsLeader = true;
+            return held;
+        }).catch((err) => {
+            if (_ownTtsRelease !== release) return;
+            if (err && err.name === 'AbortError') {
+                // The live studio took the lock: stand by, and queue to speak again after it.
+                _ownTtsLeader = false;
+                _ownTtsRelease = null;
+                _syncOwnTtsLeadership();
+                return;
+            }
+            _ownTtsLeader = true;   // lock machinery failed → don't go silent
+        });
+    } catch { _ownTtsLeader = true; }
+}
 function _syncOwnTtsLeadership() {
     if (!_ownTtsLocks) return;
-    const wanted = _isOwnChannelChat() || isBroadcastingLiveForTTS();
+    const live = isBroadcastingLiveForTTS();
+    if (!live) _ownTtsTook = false;
+    if (live && !_ownTtsLeader && !_ownTtsTook) {
+        _ownTtsTook = true;
+        if (_ownTtsRelease) { const queued = _ownTtsRelease; _ownTtsRelease = null; queued(); }
+        _ownTtsRequest(true);
+        return;
+    }
+    const wanted = _isOwnChannelChat() || live;
     if (wanted && !_ownTtsRelease) {
-        let release;
-        const held = new Promise((resolve) => { release = resolve; });
-        _ownTtsRelease = release;
-        try {
-            // Queued (not ifAvailable) request = proper leader election: the INSTANT the
-            // speaking tab closes or leaves, the browser grants the lock to the next one.
-            navigator.locks.request('openvibe-own-channel-tts', () => {
-                if (_ownTtsRelease !== release) return undefined;   // left before it was granted
-                _ownTtsLeader = true;
-                return held;
-            }).catch(() => { _ownTtsLeader = true; }); // lock machinery failed → don't go silent
-        } catch { _ownTtsLeader = true; }
+        _ownTtsRequest(false);
     } else if (!wanted && _ownTtsRelease) {
         const release = _ownTtsRelease;
         _ownTtsRelease = null;

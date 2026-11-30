@@ -32,22 +32,37 @@ const to = src.indexOf("window.addEventListener('openvibe-auth-changed', () => {
 assert.ok(from > 0 && to > from, 'the speaker election block exists');
 const election = src.slice(from, src.indexOf('\n', to) + 1);
 
-/** One browser's Web Locks: exclusive, queued, granted asynchronously like the real thing. */
+/** One browser's Web Locks: exclusive, queued, granted asynchronously like the real thing; { steal: true } takes the
+ *  lock from its holder at once (the holder's request rejects with AbortError) and keeps the queue as it was. */
 function lockManager() {
     const queues = new Map();
     const pump = (name) => {
         const q = queues.get(name);
         if (!q || q.busy || !q.waiting.length) return;
         q.busy = true;
-        const { cb, done } = q.waiting.shift();
+        const req = q.waiting.shift();
+        q.holder = req;
         queueMicrotask(async () => {
-            try { done(await cb({ name })); } finally { q.busy = false; pump(name); }
+            let value;
+            try { value = await req.cb({ name }); } catch { /* the callback's own error */ }
+            if (req.stolen) return;
+            q.busy = false; q.holder = null; req.done(value); pump(name);
         });
     };
     return {
-        request(name, cb) {
-            if (!queues.has(name)) queues.set(name, { busy: false, waiting: [] });
-            return new Promise((done) => { queues.get(name).waiting.push({ cb, done }); pump(name); });
+        request(name, a, b) {
+            const opts = typeof a === 'function' ? {} : (a || {});
+            const cb = typeof a === 'function' ? a : b;
+            if (!queues.has(name)) queues.set(name, { busy: false, waiting: [], holder: null });
+            const q = queues.get(name);
+            return new Promise((done, fail) => {
+                const req = { cb, done, fail };
+                if (opts.steal) {
+                    if (q.holder) { q.holder.stolen = true; q.holder.fail(Object.assign(new Error('stolen'), { name: 'AbortError' })); }
+                    q.holder = null; q.busy = false; q.waiting.unshift(req);
+                } else q.waiting.push(req);
+                pump(name);
+            });
         },
     };
 }
@@ -109,6 +124,24 @@ const settle = () => new Promise((r) => setImmediate(r));
     c.show(1);
     await settle();
     assert.strictEqual(c.speaker(), true, "a left tab's late grant never blocks the next speaker");
+
+    // 11-29, the owner live from his phone: an older tab of his own channel held the lock (Android froze it in the
+    // background, so it played nothing) and the studio he was live from never spoke. Going live takes the lock.
+    const fresh = lockManager();
+    const frozen = tab(fresh);
+    frozen.show(1);
+    await settle();
+    assert.strictEqual(frozen.speaker(), true, 'the old channel tab had the lock');
+    const phoneStudio = tab(fresh, { streaming: true });
+    phoneStudio.show(null);
+    await settle();
+    await settle();
+    assert.strictEqual(phoneStudio.speaker(), true, 'the live studio speaks, whoever held the lock');
+    assert.strictEqual(frozen.speaker(), false, 'the tab it was taken from stands by (no TTS twice)');
+    phoneStudio.live(false);
+    await settle();
+    await settle();
+    assert.strictEqual(frozen.speaker(), true, 'and speaks again once the stream is over');
 
     console.log('own-channel TTS speaker: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });
