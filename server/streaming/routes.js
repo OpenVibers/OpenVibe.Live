@@ -25,7 +25,7 @@
 const express = require('express');
 const db = require('../db/database');
 const contentLabels = require('../labels');
-const { can } = require('../auth/permissions');
+const { can, isOwner: isSiteOwner } = require('../auth/permissions');
 const config = require('../config');
 const { requireAuth, requireStreamer, optionalAuth } = require('../auth/auth');
 const jsmpegRelay = require('./jsmpeg-relay');
@@ -2400,8 +2400,10 @@ router.delete('/:id', requireAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
-        if (stream.user_id !== req.user.id && !await staffMayModerate(req.user, stream.user_id)) {
-            return res.status(403).json({ error: 'Not your stream' });
+        // Ending someone else's broadcast is the owner's alone (plan §K.12, the owner 11-13: "only the owner can end
+        // someone's broadcast"); staff still edit and moderate a stream (staffMayModerate), they do not end it.
+        if (stream.user_id !== req.user.id && !isSiteOwner(req.user)) {
+            return res.status(403).json({ error: stream.user_id !== req.user.id && await staffMayModerate(req.user, stream.user_id) ? "Only the owner can end someone's broadcast" : 'Not your stream' });
         }
 
         await db.endStream(stream.id, stream.user_id === req.user.id ? 'streamer' : 'staff');
