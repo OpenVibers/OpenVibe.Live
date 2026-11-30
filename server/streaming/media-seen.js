@@ -19,6 +19,10 @@ function sfuOf() {
 
 function hasMedia(stream, sfu = sfuOf()) {
     if (!stream || String(stream.protocol || '') !== 'webrtc') return true;   // RTMP, WHIP, JSMpeg: media is the start
+    // A WebRTC session OpenRestream holds (a robot's camera; Live #1114 made it a 'webrtc' row) never reaches this SFU:
+    // OpenRestream has it live, so it is listed (2026-11-30: the owner's robot played on its channel but was missing
+    // from the home and Live now). db.getLiveStreams selects openre_live.
+    if (stream.openre_live === true || stream.openre_live === 1) return true;
     const id = Number(stream.id);
     if (!Number.isFinite(id)) return true;
     if (seen.has(id)) return true;

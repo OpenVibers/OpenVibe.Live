@@ -32,6 +32,14 @@ const sfuWith = (rooms) => ({ findProducerByKind: (room, kind) => ((rooms[room] 
     assert.deepStrictEqual(m.withMedia(list, sfu).map((s) => s.id), [1, 2, 3, 4, 5], 'a stream that had media keeps its card while it reconnects');
 }
 {
+    // A WebRTC session OpenRestream holds never reaches Live's SFU: listed while OpenRestream has it live (11-30, the
+    // owner's robot camera was on its channel and missing from the home).
+    const m = fresh();
+    const sfu = sfuWith({});
+    const list = [{ id: 11, protocol: 'webrtc', openre_live: true }, { id: 12, protocol: 'webrtc', openre_live: false }];
+    assert.deepStrictEqual(m.withMedia(list, sfu).map((s) => s.id), [11], 'a mirrored OpenRestream session is listed; a browser stream with nothing yet is not');
+}
+{
     const m = fresh();
     assert.deepStrictEqual(m.withMedia([{ id: 9, protocol: 'webrtc' }], null).map((s) => s.id), [9], 'no SFU here: nothing is hidden');
     assert.deepStrictEqual(m.withMedia([{ id: 9, protocol: 'webrtc' }], { findProducerByKind() { throw new Error('room gone'); } }).map((s) => s.id), [9], 'an SFU that throws hides nothing');
