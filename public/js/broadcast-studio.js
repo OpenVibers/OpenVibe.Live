@@ -64,6 +64,15 @@
     function localStream() { const ss = streamState(); return ss && ss.localStream ? ss.localStream : null; }
     function activeId() { try { return typeof broadcastState !== 'undefined' ? broadcastState.activeStreamId : null; } catch { return null; } }
     function screenSharing() { try { return !!broadcastState.settings.screenShare; } catch { return false; } }
+    /**
+     * No microphone in what goes out (11-29: the owner's "irl" slot was "camera only"; the studio showed Mute while
+     * RobotStreamer, Twitch, Kick and Live heard nothing, and chat's TTS, which plays through the same audio, was silent
+     * too). True when the stream is captured and carries no audio track at all.
+     */
+    function noMic() {
+        const ls = localStream();
+        try { return !!ls && ls.getAudioTracks().length === 0; } catch { return false; }
+    }
     function videoTrack() { const s = localStream(); return s ? s.getVideoTracks()[0] || null : null; }
     function onBroadcastPage() { const p = $('page-broadcast'); return !!(p && p.classList.contains('active')); }
     function browserViewShown() { const v = $('bc-browser-broadcast'); return !!(v && v.style.display !== 'none'); }
@@ -197,7 +206,13 @@
         if (r && Math.abs(trackZoom() - zoom.level) > (r.step > 0 ? r.step : 0.1) / 2) setZoom(zoom.level);
     }
 
-    function toggleMic() { st.micOff = !st.micOff; applyTracks(); refresh(); }
+    function toggleMic() {
+        if (noMic()) {
+            say('This stream has no microphone, so nobody hears you. End it, then in Go live choose "Camera & Mic" instead of "Camera Only" and go live again.', 'error');
+            return;
+        }
+        st.micOff = !st.micOff; applyTracks(); refresh();
+    }
     function toggleCamera() { st.camOff = !st.camOff; applyTracks(); refresh(); }
     async function toggleLight() {
         const t = videoTrack();
@@ -601,13 +616,17 @@
         if (moreCams) moreCams.hidden = st.choices.length <= 2;
         const flipBtn = st.root.querySelector('[data-act="flip"]');
         if (flipBtn) flipBtn.setAttribute('aria-label', st.choices.length > 2 ? 'Flip camera. Hold to choose a camera' : 'Flip camera');
-        set('mic', { on: st.micOff, ico: st.micOff ? 'fa-microphone-slash' : 'fa-microphone', label: st.micOff ? 'Unmute' : 'Mute' });
+        const silent = noMic();
+        set('mic', { on: st.micOff || silent, ico: st.micOff || silent ? 'fa-microphone-slash' : 'fa-microphone', label: silent ? 'No mic' : st.micOff ? 'Unmute' : 'Mute' });
+        const micBtn = st.root.querySelector('[data-act="mic"]');
+        if (micBtn) { micBtn.classList.toggle('is-off', st.micOff || silent); micBtn.setAttribute('aria-label', silent ? 'No microphone in this stream. How to add one' : st.micOff ? 'Unmute' : 'Mute'); }
         set('cam', { on: st.camOff, ico: st.camOff ? 'fa-video-slash' : 'fa-video', label: st.camOff ? 'Camera on' : 'Camera' });
         set('light', { hidden: !torchCapable(), on: st.torch, label: st.torch ? 'Light off' : 'Light' });
         set('chat', { on: !st.chatHidden, ico: st.chatHidden ? 'fa-comment-slash' : 'fa-comment', label: st.chatHidden ? 'Show chat' : 'Chat' });
 
         const flags = [];
-        if (st.micOff) flags.push(['fa-microphone-slash', 'Mic off: viewers hear nothing']);
+        if (silent) flags.push(['fa-microphone-slash', 'No microphone: viewers hear nothing']);
+        else if (st.micOff) flags.push(['fa-microphone-slash', 'Mic off: viewers hear nothing']);
         if (st.camOff) flags.push(['fa-video-slash', 'Camera off: viewers see black']);
         const v = $('bc-video-preview');
         if (v && v.style.display === 'none') flags.push(['fa-eye-slash', 'Preview hidden, still live']);
