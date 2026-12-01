@@ -25,6 +25,12 @@ function fakeSfu(producers = {}) {
         assert.strictEqual(engine._waitsForMedia({ id: 1, protocol: 'rtmp' }, fakeSfu()), false);
         assert.strictEqual(engine._waitsForMedia({ id: 2, protocol: 'webrtc' }, fakeSfu({ 'stream-2|video': { id: 'p' } })), false);
 
+        // A WebRTC session OpenRestream holds (a robot's camera) never reaches this SFU: it never waits (12-01).
+        const robotSfu = fakeSfu();
+        assert.strictEqual(engine._waitsForMedia({ id: 5, protocol: 'webrtc' }, robotSfu, true), false, 'an OpenRestream session starts at once');
+        assert.strictEqual(robotSfu.listenerCount('producer-added'), 0);
+        assert.strictEqual(engine.waiting.has(5), false);
+
         // A webrtc stream with nothing yet waits, once.
         const sfu = fakeSfu();
         assert.strictEqual(engine._waitsForMedia({ id: 3, protocol: 'webrtc' }, sfu), true);
