@@ -24,7 +24,7 @@ assert.match(chatCore, /\n {4}ttsHearWatching: false, /, 'off by default');
 assert.match(chatCore, /\n {4}ttsEnabled: true, /, 'the sender switch keeps its default');
 
 // Both viewer branches (browser speech and server audio) need the new setting.
-const viewerSpeak = chat.match(/\} else if \(([^)]*?)isChatTTSEnabled\(\) && !_isOwnTtsMessage\(msg\) && _isTTSEnabledForSource\(msg\.source_platform\)\) \{\n\s*(speakTTS|playTTSAudio)\(/g) || [];
+const viewerSpeak = chat.match(/\} else if \(([^)]*?)isChatTTSEnabled\(\) && \(chatSettings\.ttsHearOwn \|\| !_isOwnTtsMessage\(msg\)\) && _isTTSEnabledForSource\(msg\.source_platform\)\) \{\n\s*(speakTTS|playTTSAudio)\(/g) || [];
 assert.strictEqual(viewerSpeak.length, 2, 'the tts and tts-audio cases each have one viewer branch');
 for (const b of viewerSpeak) assert.ok(b.includes('chatSettings.ttsHearWatching && isChatTTSEnabled()'), `gated: ${b.slice(0, 80)}`);
 assert.ok(!/\} else if \(isChatTTSEnabled\(\) && !_isOwnTtsMessage/.test(chat), 'no viewer branch speaks on ttsEnabled alone');
@@ -33,8 +33,13 @@ assert.ok(!/\} else if \(isChatTTSEnabled\(\) && !_isOwnTtsMessage/.test(chat), 
 assert.ok(chat.includes('<span>Read TTS Aloud On Channels I Watch</span>') && chat.includes('data-setting="ttsHearWatching"'));
 assert.ok(chat.includes("if (key === 'ttsHearWatching' && !chatSettings.ttsHearWatching && typeof cancelAllTTS === 'function') cancelAllTTS();"));
 
+// Your own messages on a watched channel stay out unless ttsHearOwn (11-30: off by default, in the panel).
+assert.match(chatCore, /\n {4}ttsHearOwn: false, /, 'own messages off by default');
+assert.ok(chat.includes('<span>Also Read My Own Messages</span>') && chat.includes('data-setting="ttsHearOwn"'));
+
 // Not part of the synced record (Chat's chat.tts_defaults schema has no such field).
 const ttsModule = chatCore.slice(chatCore.indexOf('function _ttsModuleFromSettings'), chatCore.indexOf('const CHAT_MODULES'));
 assert.ok(!ttsModule.includes('ttsHearWatching'), 'local to this browser');
+assert.ok(!ttsModule.includes('ttsHearOwn'), 'local to this browser too');
 
 console.log('tts watching opt-in: viewers hear TTS from the stream only, unless they turn on reading it here');

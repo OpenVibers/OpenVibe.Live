@@ -546,14 +546,24 @@ let _ownTtsRelease = null;   // ends this tab's held (or queued) lock request
 // A tab that goes live takes the lock from whichever tab has it (steal), once per broadcast; the tab it was taken from
 // stands by and queues again, so it speaks once the studio is done.
 let _ownTtsTook = false;
+// One speaking tab per ROOM, not per device (11-30, Maticus: with two of his own streams open, the second one's TTS was
+// never read: each live stream has its own TTS queue, delivered only to that stream's room, and one device-wide lock let
+// one tab speak for both). A live stream's room is its stream id; an offline channel chat is the channel's room.
+let _ownTtsKey = null;   // the room this tab's held (or queued) lock is for
+function _ownTtsRoomKey() {
+    if (typeof chatStreamId !== 'undefined' && chatStreamId) return `openvibe-own-channel-tts:s:${chatStreamId}`;
+    if (typeof chatChannelUserId !== 'undefined' && chatChannelUserId) return `openvibe-own-channel-tts:c:${chatChannelUserId}`;
+    return 'openvibe-own-channel-tts';
+}
 function _ownTtsRequest(steal) {
     let release;
     const held = new Promise((resolve) => { release = resolve; });
     _ownTtsRelease = release;
+    _ownTtsKey = _ownTtsRoomKey();
     try {
         // Queued (not ifAvailable) request = proper leader election: the INSTANT the
         // speaking tab closes or leaves, the browser grants the lock to the next one.
-        navigator.locks.request('openvibe-own-channel-tts', steal ? { steal: true } : {}, () => {
+        navigator.locks.request(_ownTtsKey, steal ? { steal: true } : {}, () => {
             if (_ownTtsRelease !== release) return undefined;   // left before it was granted
             _ownTtsLeader = true;
             return held;
@@ -581,6 +591,13 @@ function _syncOwnTtsLeadership() {
         return;
     }
     const wanted = _isOwnChannelChat() || live;
+    // This tab moved to another of the streamer's rooms (another stream, or offline): let the old room's lock go first.
+    if (wanted && _ownTtsRelease && _ownTtsKey !== _ownTtsRoomKey()) {
+        const old = _ownTtsRelease;
+        _ownTtsRelease = null;
+        _ownTtsLeader = false;
+        old();
+    }
     if (wanted && !_ownTtsRelease) {
         _ownTtsRequest(false);
     } else if (!wanted && _ownTtsRelease) {
@@ -2239,7 +2256,7 @@ function handleChatMessage(msg) {
                 if (isOwnChannelTtsSpeaker() && _ownChannelTtsWanted() && _isTTSEnabledForSource(msg.source_platform)) {
                     speakTTS(msg.message || msg.text, msg.voiceFX, msg.username);
                 }
-            } else if (chatSettings.ttsHearWatching && isChatTTSEnabled() && !_isOwnTtsMessage(msg) && _isTTSEnabledForSource(msg.source_platform)) {
+            } else if (chatSettings.ttsHearWatching && isChatTTSEnabled() && (chatSettings.ttsHearOwn || !_isOwnTtsMessage(msg)) && _isTTSEnabledForSource(msg.source_platform)) {
                 speakTTS(msg.message || msg.text, msg.voiceFX, msg.username);
             }
             break;
@@ -2251,7 +2268,7 @@ function handleChatMessage(msg) {
                     && !_ttsRecentlyPlayed(msg)) playBroadcastTTSAudio(msg);
             } else if (_isOwnChannelChat()) {
                 if (isOwnChannelTtsSpeaker() && _ownChannelTtsWanted() && _isTTSEnabledForSource(msg.source_platform)) playTTSAudio(msg);
-            } else if (chatSettings.ttsHearWatching && isChatTTSEnabled() && !_isOwnTtsMessage(msg) && _isTTSEnabledForSource(msg.source_platform)) {
+            } else if (chatSettings.ttsHearWatching && isChatTTSEnabled() && (chatSettings.ttsHearOwn || !_isOwnTtsMessage(msg)) && _isTTSEnabledForSource(msg.source_platform)) {
                 playTTSAudio(msg);
             }
             break;
@@ -6114,6 +6131,10 @@ function buildSettingsPanelHTML() {
             <label class="csp-row" title="The stream's audio already has its chat read aloud (the streamer plays it). Turn this on to also hear it read in this browser.">
                 <span>Read TTS Aloud On Channels I Watch</span>
                 <input type="checkbox" data-setting="ttsHearWatching" onchange="onChatSettingChange(this)">
+            </label>
+            <label class="csp-row" title="On channels you watch, your own messages are not read in your browser (the streamer reads them on the stream, so you would hear them twice). Turn this on to hear them here too, for example to test your voice.">
+                <span>Also Read My Own Messages</span>
+                <input type="checkbox" data-setting="ttsHearOwn" onchange="onChatSettingChange(this)">
             </label>
             <label class="csp-row">
                 <span>TTS Volume</span>

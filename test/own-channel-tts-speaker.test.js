@@ -67,12 +67,12 @@ function lockManager() {
     };
 }
 
-function tab(locks, { userId = 1, channelUserId = null, streaming = false } = {}) {
-    const ctx = vm.createContext({ navigator: { locks }, window: { addEventListener() {} }, queueMicrotask, Promise, currentUser: { id: userId }, chatChannelUserId: channelUserId, streamingNow: streaming });
+function tab(locks, { userId = 1, channelUserId = null, streamId = null, streaming = false } = {}) {
+    const ctx = vm.createContext({ navigator: { locks }, window: { addEventListener() {} }, queueMicrotask, Promise, currentUser: { id: userId }, chatChannelUserId: channelUserId, chatStreamId: streamId, streamingNow: streaming });
     vm.runInContext(`${extract('isBroadcastingLiveForTTS')}\n${extract('_isOwnChannelChat')}\nfunction isStreaming() { return streamingNow; }\n${election}`, ctx);
     return {
         speaker: () => vm.runInContext('isOwnChannelTtsSpeaker()', ctx),
-        show: (channelUserId) => { ctx.chatChannelUserId = channelUserId; vm.runInContext('_syncOwnTtsLeadership()', ctx); },
+        show: (channelUserId, streamId = null) => { ctx.chatChannelUserId = channelUserId; ctx.chatStreamId = streamId; vm.runInContext('_syncOwnTtsLeadership()', ctx); },
         live: (on) => { ctx.streamingNow = on; vm.runInContext('_syncOwnTtsLeadership()', ctx); },
     };
 }
@@ -129,11 +129,11 @@ const settle = () => new Promise((r) => setImmediate(r));
     // background, so it played nothing) and the studio he was live from never spoke. Going live takes the lock.
     const fresh = lockManager();
     const frozen = tab(fresh);
-    frozen.show(1);
+    frozen.show(1, 77);   // his channel page, in his live stream's room
     await settle();
     assert.strictEqual(frozen.speaker(), true, 'the old channel tab had the lock');
-    const phoneStudio = tab(fresh, { streaming: true });
-    phoneStudio.show(null);
+    const phoneStudio = tab(fresh, { streaming: true, streamId: 77 });
+    phoneStudio.show(null, 77);
     await settle();
     await settle();
     assert.strictEqual(phoneStudio.speaker(), true, 'the live studio speaks, whoever held the lock');
@@ -142,6 +142,24 @@ const settle = () => new Promise((r) => setImmediate(r));
     await settle();
     await settle();
     assert.strictEqual(frozen.speaker(), true, 'and speaks again once the stream is over');
+
+    // 11-30, Maticus: with two of his own streams open (two slots live), the second one's TTS was never read. Each live
+    // stream has its own TTS queue, sent to that stream's room only: one speaker per stream, not per browser.
+    const two = lockManager();
+    const slotA = tab(two), slotB = tab(two);
+    slotA.show(1, 81);
+    slotB.show(1, 82);
+    await settle();
+    assert.strictEqual(slotA.speaker(), true, 'his first stream speaks');
+    assert.strictEqual(slotB.speaker(), true, 'and so does his second');
+    const slotA2 = tab(two);
+    slotA2.show(1, 81);
+    await settle();
+    assert.strictEqual(slotA2.speaker(), false, 'a second tab of the same stream still waits (no TTS twice)');
+    slotA.show(1, null);   // that tab goes to the offline channel chat: the stream's lock passes on
+    await settle();
+    assert.strictEqual(slotA2.speaker(), true, 'the other tab of that stream takes over');
+    assert.strictEqual(slotA.speaker(), true, 'and the moved tab speaks for the channel room');
 
     console.log('own-channel TTS speaker: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });
