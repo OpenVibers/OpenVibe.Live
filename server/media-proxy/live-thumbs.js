@@ -118,6 +118,34 @@ function generateLiveStreamThumbnail(streamId, streamKey, opts = {}) {
  * dependency on the broadcaster's browser tab (hidden tabs and OBS/WHIP send nothing) and
  * none on the recording (which can be refused when the disk is low).
  */
+/**
+ * A WebRTC session OpenRestream holds (a robot's camera, mirrored since Live #1114) never reaches this SFU: its picture
+ * is OpenRestream's own live thumbnail (a frame every 30 s, uploaded to Media), copied here so the live card, the AI's
+ * frame (stream-memory-job reads the newest file) and the rest find it like any other (11-30: the owner's robot card had
+ * no picture and no AI description). Only a Media https URL is fetched, and the same picture is copied once.
+ */
+const _openreThumbSeen = new Map();   // stream id -> the OpenRestream thumbnail URL last copied
+const OPENRE_THUMB_RE = /^https:\/\/([a-z0-9-]+\.)*openvibe\.media\//;
+async function openreThumbnail(streamId) {
+    try {
+        const mirrored = await require('../openre/mirror').sessionForStream(streamId);
+        if (!mirrored || mirrored.state !== 'live') return null;
+        const sess = await require('../openre/openre-client').getSession(mirrored.session_id);
+        const url = String((sess && (sess.thumbnail_url || (sess.media_info && sess.media_info.thumbnail_url))) || '');
+        if (!OPENRE_THUMB_RE.test(url)) return null;
+        if (_openreThumbSeen.get(streamId) === url) return await getCurrentLiveThumbnailUrl(streamId);
+        const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+        if (!r.ok) return null;
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length < 2000 || buf.length > 5 * 1024 * 1024) return null;
+        const filename = `stream-${streamId}-${Date.now()}.jpg`;
+        fs.writeFileSync(path.join(THUMB_DIR, filename), buf);
+        _openreThumbSeen.set(streamId, url);
+        if (_openreThumbSeen.size > 200) _openreThumbSeen.delete(_openreThumbSeen.keys().next().value);
+        return await _replaceThumb(streamId, filename);
+    } catch { return null; }
+}
+
 let _rtpPort = 31000;
 function _nextRtpPort() { const p = _rtpPort; _rtpPort += 2; if (_rtpPort > 31900) _rtpPort = 31000; return p; }
 function generateWebrtcThumbnail(streamId, opts = {}) {
@@ -129,7 +157,7 @@ function generateWebrtcThumbnail(streamId, opts = {}) {
         let sfu; try { sfu = require('../streaming/webrtc-sfu'); } catch { return resolve(null); }
         const roomId = `stream-${streamId}`;
         const producer = (() => { try { return sfu.findProducerByKind(roomId, 'video'); } catch { return null; } })();
-        if (!producer) return resolve(null);
+        if (!producer) return resolve(await openreThumbnail(streamId));
         activeLiveThumbnailJobs.add(jobKey);
         const port = _nextRtpPort();
         const filename = `stream-${streamId}-${Date.now()}.jpg`;
