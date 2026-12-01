@@ -78,6 +78,9 @@ const CHAT_SETTINGS_DEFAULTS = {
                                   // own audio already carries its chat TTS (the streamer plays it), and a second copy in
                                   // every viewer's browser was read over the stream (owner and Maticus, 2026-10-26).
                                   // This browser only: not part of the synced chat.tts_defaults record.
+    ttsHearOwn: false,            // With ttsHearWatching: also read your OWN messages in this browser (11-30, Maticus tested
+                                  // his voice on a channel he watched and heard nothing: your own lines are left out so a
+                                  // sender does not hear them twice, once here and once on the stream). This browser only.
     ttsVolume: 80,                // TTS message volume (0–100)
     soundVolume: 80,              // Chat !sound / soundboard clip volume (0–100), independent of TTS
     // Chat sounds (soundboard + channel !sound commands) — independent of TTS
