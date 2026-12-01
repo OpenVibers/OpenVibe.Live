@@ -160,7 +160,12 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
 
     await check('/@alice: a real body with its videos, ?page=N links, clips and AI Moments apart', async () => {
         const b = bodyOf((await get('/@alice')).body);
-        assert.ok(b.includes('<h1>Alice (@alice)</h1>'), b.slice(0, 300));
+        // One <h1> a page (12-01): the channel shell's heading takes the name; the snapshot's is an <h2>.
+        assert.ok(b.includes('<h2>Alice (@alice)</h2>'), b.slice(0, 300));
+        const whole = (await get('/@alice')).body;
+        assert.strictEqual((whole.match(/<h1\b/g) || []).length, 1, 'one <h1>');
+        assert.ok(whole.includes('<h1 id="ch-display-name-offline">Alice (@alice)</h1>'), 'the shell heading names the channel');
+        assert.strictEqual(((await get('/')).body.match(/<h1\b/g) || []).length, 1, 'the home page has one <h1> too');
         assert.ok(b.includes('I stream woodworking.'));
         for (let id = 100; id < 112; id++) assert.ok(b.includes(`https://openvibe.video/v/${id}"`), `VOD ${id} listed (on OpenVibe.Video)`);
         assert.ok(!b.includes('/v/112"'), 'page 1 holds 12 videos');
@@ -242,7 +247,10 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
                 assert.strictEqual(r.headers['x-robots-tag'], 'noindex', `${p}: X-Robots-Tag`);
                 assert.strictEqual(titleOf(r.body), 'Page not found — OpenVibe.Live', p);
                 assert.ok(!/og:url|og:title|application\/ld\+json/.test(head(r.body)), `${p}: home OG/JSON-LD left in`);
-                assert.ok(bodyOf(r.body).includes('<h1>Page not found</h1>'), `${p}: a not-found body`);
+                // One <h1> a page (12-01): the shell's when it has one (a channel path's), else the snapshot's.
+                assert.ok(/<h[12]>Page not found<\/h[12]>/.test(bodyOf(r.body)), `${p}: a not-found body`);
+                assert.strictEqual((r.body.match(/<h1\b/g) || []).length, 1, `${p}: one <h1>`);
+                assert.ok(/<h1\b[^>]*>Page not found<\/h1>/.test(r.body), `${p}: the one <h1> says so`);
                 assert.ok(!r.body.includes('SECRET VOD'));
             }
         }
