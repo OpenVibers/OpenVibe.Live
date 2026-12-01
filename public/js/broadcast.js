@@ -1345,7 +1345,7 @@ function _updateBroadcastTopTabs(activeCount, liveStreams = []) {
 function renderStreamItem(s) {
     if (s.is_live) return _renderLiveStreamCard(s);
     const badge = s.is_live ? '<span class="badge badge-live">LIVE</span>' : '<span class="badge badge-offline">Ended</span>';
-    const time = s.started_at ? new Date(s.started_at.replace(' ', 'T') + 'Z').toLocaleString() : '';
+    const time = s.started_at ? new Date(String(s.started_at).includes('T') ? s.started_at : s.started_at.replace(' ', 'T') + 'Z').toLocaleString() : '';
     const duration = s.duration_seconds ? formatDuration(s.duration_seconds) : '';
     const hasBrowserState = broadcastState.streams.has(s.id);
     const resumeLabel = hasBrowserState ? 'Continue' : 'Resume';
