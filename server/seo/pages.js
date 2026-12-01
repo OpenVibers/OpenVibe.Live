@@ -1005,7 +1005,21 @@ const PRERENDER_STYLE = 'position:absolute;width:1px;height:1px;padding:0;margin
 const NOJS_STYLE = '<noscript><style>#seo-prerender{position:static!important;width:auto!important;height:auto!important;margin:0 auto!important;padding:16px!important;overflow:visible!important;clip:auto!important;max-width:960px;line-height:1.5}#seo-prerender nav{margin:8px 0 16px}#app{display:none!important}</style></noscript>';
 // The site's own links, for a reader without JavaScript (the navbar is built by a script).
 const NOJS_NAV = `<nav aria-label="${SITE_NAME}"><a href="/">${SITE_NAME}</a> · <a href="/content">Content</a> · <a href="/moments">AI Moments</a> · <a href="/chat">Chat</a> · <a href="/documentation">API docs</a></nav>`;
+/**
+ * One <h1> a page (12-01, plan AD.39 item 6: the home, channel and Rundown pages carried two, the snapshot's and the
+ * app shell's). When the shell already has its heading, the snapshot's becomes an <h2>, and a shell heading that is
+ * only a placeholder until the app fills it (the channel page's "Channel") takes the snapshot's words, so a reader
+ * without JavaScript and a crawler that runs it both find the page's real name in its one <h1>.
+ */
+function _oneH1(html, snapshot) {
+    if (!/<h1\b/i.test(html)) return { html, snapshot };
+    const top = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(snapshot);
+    if (!top) return { html, snapshot };
+    html = html.replace(/(<h1 id="ch-display-name-offline">)Channel(<\/h1>)/, (m, open, close) => `${open}${top[1]}${close}`);
+    return { html, snapshot: snapshot.replace(/<h1\b([^>]*)>([\s\S]*?)<\/h1>/gi, '<h2$1>$2</h2>') };
+}
 function _prerender(html, snapshot) {
+    ({ html, snapshot } = _oneH1(html, snapshot));
     // The snapshot is the page's <main> on the server, so openvibe-shared/agent-layer's Markdown twin (which
     // reads <main>) carries the page's own headings, links and language, and the SPA's empty placeholders stay
     // out of it. The app keeps its id and gets role="main"; the SPA removes #seo-prerender when it boots.
