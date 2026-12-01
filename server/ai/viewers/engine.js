@@ -37,8 +37,12 @@ class AiViewersEngineV3 {
      * stream with no producer yet waits for its first picture or sound (the SFU's producer-added), then starts; the wait
      * ends with the stream (stopForStream) or after 30 minutes. → true when it is waiting (the caller does not start).
      */
-    _waitsForMedia(stream, sfu = null) {
+    _waitsForMedia(stream, sfu = null, openreLive = false) {
         if (String((stream && stream.protocol) || '') !== 'webrtc') return false;
+        // A WebRTC session OpenRestream holds (a robot's camera; Live #1114 made it a 'webrtc' row) never reaches this
+        // SFU: its media is OpenRestream's, and a live session there has it (12-01: the owner's robot stream never got
+        // AI viewers, they waited for a producer that could not come).
+        if (openreLive) return false;
         if (!sfu) { try { sfu = require('../../streaming/webrtc-sfu'); } catch { return false; } }
         if (!sfu || typeof sfu.findProducerByKind !== 'function' || typeof sfu.on !== 'function') return false;
         const room = `stream-${stream.id}`;
@@ -75,7 +79,11 @@ class AiViewersEngineV3 {
             const settings = await settingsMod.getSettings(stream.user_id, cfg);
             let full = stream;
             try { full = await db.getStreamById(stream.id) || stream; } catch { /* */ }
-            if (this._waitsForMedia(full)) return;
+            let openreLive = false;
+            if (String(full.protocol || '') === 'webrtc') {
+                try { openreLive = await require('../../openre/mirror').hasLiveSession(full.id); } catch { openreLive = false; }
+            }
+            if (this._waitsForMedia(full, null, openreLive)) return;
             if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) {
                 console.log(`[AI-Viewers] slot ${full.managed_stream_id} has AI viewers off — not starting for stream ${stream.id}`);
                 return;
