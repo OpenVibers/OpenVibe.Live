@@ -1722,6 +1722,10 @@ async function start() {
             const browserLive = await db.all(`SELECT id, user_id, protocol FROM streams WHERE is_live = 1 AND protocol IN ('webrtc', 'browser', 'screen')`);
             deadAir.keep(new Set(browserLive.map((x) => x.id)));
             for (const stream of browserLive) {
+                // A WebRTC session OpenRestream holds (a robot's camera, Live #1114) never reaches this SFU: it has no
+                // producer bytes here at all, and was ended as dead air after a few minutes (11-30, the owner's robot, twice).
+                // OpenRestream ends a publisher that goes silent itself (its media watchdog), and the mirror ends the row.
+                if (await require('./openre/mirror').hasLiveSession(stream.id)) continue;
                 if (!deadAir.observe(stream.id, await webrtcSFU.producerBytes(`stream-${stream.id}`))) continue;
                 console.log(`[Heartbeat] Ending stream ${stream.id}: no video or audio for ${Math.round(deadAir.limitMs / 60000)} minutes (dead air)`);
                 await endGoneStream(stream, 'dead_air');
