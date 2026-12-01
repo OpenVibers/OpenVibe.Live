@@ -12,4 +12,10 @@ assert.ok(!/html:has\(#page-broadcast\.active\) \{ --ovnav-appbar-h: 0px; \}/.te
 assert.match(css, /body\.bc-studio-on \.ovnav-appbar \{ display: none !important; \}/, 'the live studio still owns the screen');
 assert.match(css, /\.bcs-golive \{\s*position: fixed; left: 0; right: 0; bottom: var\(--ovnav-appbar-h, 0px\);/, 'the dock sits above the bottom edge');
 assert.match(css, /body\.bc-golive-dock-on #page-broadcast \{ padding-bottom: calc\(104px \+ max\(var\(--ovnav-appbar-h, 0px\), var\(--gl-keyboard, 0px\)\) \+ env\(safe-area-inset-bottom, 0px\)\); \}/, 'room for the dock and the bar');
-console.log('go live dock: setting up keeps the app bar; the dock sits above it and never covers the last fields');
+// Live on a phone: no dock (Maticus and Jackool, 11-30: "nix the GIANT END STREAM button on phone"): the studio's own small
+// End, with its confirm, ends the stream.
+const studio = fs.readFileSync(path.join(__dirname, '..', 'public/js/broadcast-studio.js'), 'utf8');
+assert.ok(studio.includes("if (ready && localStream()) mode = null;"), 'live: no dock');
+assert.ok(!studio.includes("textContent = 'End stream'"), 'the dock never says End stream');
+assert.ok(/class: 'bcs-end', id: 'bcs-end', onclick: openConfirm \}, 'End'/.test(studio), 'the small End stays');
+console.log('go live dock: setting up keeps the app bar; the dock sits above it and never covers the last fields; live, only the small End');

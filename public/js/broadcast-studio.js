@@ -925,7 +925,10 @@
         const ready = NARROW.matches && onBroadcastPage() && !!window._bcMyLoaded;
         const liveMine = ready ? (window._bcMyLive || []) : [];
         let mode = null, real = null;
-        if (ready && localStream()) mode = 'live';
+        // Live: no dock. The studio's own small End (top right, with its confirm) ends the stream, and its red pill keeps the
+        // time (Maticus and Jackool, 11-30: "nix the GIANT END STREAM button on phone … the big ass red End Stream button
+        // needs to go"; it filled the bottom of the screen under the controls, saying again what the top bar says).
+        if (ready && localStream()) mode = null;
         else if (ready && st.startingSince && Date.now() - st.startingSince < 30000) mode = 'connecting';
         else if (ready && liveMine.length) {
             const card = document.querySelector('#bc-active-list .bc-live-card-main');
@@ -941,7 +944,6 @@
         if (mode && !dock) {
             dock = el('div', { class: 'bcs-golive', id: 'bcs-golive' },
                 el('button', { type: 'button', class: 'bcs-golive-btn', onclick: () => {
-                    if (dock.dataset.mode === 'live') { openConfirm(); return; }
                     if (dock.dataset.mode === 'connecting') return;
                     if (dock.dataset.mode === 'allow') { $('bc-perm-btn')?.click(); return; }
                     if (dock.dataset.mode === 'resume') { const s = (window._bcMyLive || [])[0]; if (s && typeof resumeStream === 'function') resumeStream(s.id); return; }
@@ -953,15 +955,8 @@
         if (dock) {
             showDock(dock, !!mode, real || goLiveButton());
             if (mode) dock.dataset.mode = mode;   // while it leaves it keeps the words it had
-            if (mode === 'live') {
-                st.startingSince = 0;
-                dock.querySelector('.bcs-golive-btn i').className = 'fa-solid fa-stop';
-                dock.querySelector('.bcs-golive-t').textContent = 'End stream';
-                const started = streamState()?.startedAt || streamState()?.streamData?.started_at;
-                const elapsed = started ? Math.max(0, Math.floor((Date.now() - new Date(started).getTime()) / 1000)) : 0;
-                dock.querySelector('.bcs-golive-where').textContent = `Live · ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
-                dock.querySelector('.bcs-golive-btn').disabled = false;
-            } else if (mode === 'connecting') {
+            if (ready && localStream()) st.startingSince = 0;
+            if (mode === 'connecting') {
                 dock.querySelector('.bcs-golive-btn i').className = 'fa-solid fa-circle-notch fa-spin';
                 dock.querySelector('.bcs-golive-t').textContent = 'Connecting…';
                 dock.querySelector('.bcs-golive-where').textContent = 'Opening your studio';
