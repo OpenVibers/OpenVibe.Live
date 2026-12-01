@@ -4808,7 +4808,11 @@ async function loadStreamGoals(streamId) {
 function startUptime(startedAt) {
     clearInterval(uptimeInterval);
     if (!startedAt) return;
-    const start = new Date(startedAt.replace(' ', 'T') + 'Z').getTime();
+    // An ISO time ("…T00:45:59Z") is read as it is; a SQL one ("… 00:45:59") is UTC. Appending Z to an ISO time made
+    // "…ZZ" and the player said NaN:NaN:NaN (12-01, the owner's robot stream).
+    const raw = String(startedAt);
+    const start = Date.parse(raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z');
+    if (!Number.isFinite(start)) return;
     const update = () => {
         const d = Date.now() - start;
         const h = Math.floor(d / 3600000);
