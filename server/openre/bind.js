@@ -37,6 +37,9 @@ async function userForSubject(subject) {
  * Find or create the slot bound to one OpenRestream stream. { managed_stream_id, channel_url, created }, or throws
  * BindError (400 bad input, 409 live.no_account / live.slot_taken / live.slot_limit, 403 live.account_banned).
  */
+// The answer carries user_id, the Live-local id Media's 'live' tenant files a recording under: OpenRestream keeps it as
+// the stream's live:user ref, so a recording of a stream linked here is the channel's (12-01: a robot's recordings had
+// only the slot and showed nowhere).
 async function bindSlot({ subject, openre_stream_id: streamId, title, protocol } = {}) {
     if (!SUBJECT_RE.test(String(subject || ''))) throw new BindError(400, 'request.invalid', 'subject must be a usr_ subject id');
     if (!STREAM_RE.test(String(streamId || ''))) throw new BindError(400, 'request.invalid', 'openre_stream_id must be an OpenRestream std_ id');
@@ -53,7 +56,7 @@ async function bindSlot({ subject, openre_stream_id: streamId, title, protocol }
         const bound = await db.get('SELECT id, user_id FROM managed_streams WHERE openre_stream_id = ? LIMIT 1', [streamId]);
         if (bound) {
             if (bound.user_id !== user.id) throw new BindError(409, 'live.slot_taken', 'that OpenRestream stream is bound to another person\'s slot');
-            return { managed_stream_id: bound.id, channel_url: channelUrl(user.username), created: false };
+            return { managed_stream_id: bound.id, user_id: user.id, channel_url: channelUrl(user.username), created: false };
         }
         const limit = await db.getManagedStreamLimit(user);
         if (await db.countManagedStreamsByUser(user.id) >= limit) {
@@ -71,7 +74,7 @@ async function bindSlot({ subject, openre_stream_id: streamId, title, protocol }
         const id = Number(created.lastInsertRowid);
         await db.run("UPDATE managed_streams SET ingest_authority = 'openre', openre_stream_id = ?, updated_at = ov_now() WHERE id = ?", [streamId, id]);
         console.log(`[OpenRestream] stream ${streamId} bound to new slot ${id} (${user.username})`);
-        return { managed_stream_id: id, channel_url: channelUrl(user.username), created: true };
+        return { managed_stream_id: id, user_id: user.id, channel_url: channelUrl(user.username), created: true };
     });
 }
 

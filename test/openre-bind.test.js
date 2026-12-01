@@ -45,6 +45,7 @@ const SES = 'ses_01J0000000000000000000000B';
     assert.match(first.channel_url, /^https?:\/\/[^/]+\/@restreamer$/);
     const slot = await db.getManagedStreamById(first.managed_stream_id);
     assert.strictEqual(slot.user_id, 801);
+    assert.strictEqual(first.user_id, 801, 'the answer names the Live user, for the recording\'s owner (OpenRestream live:user)');
     assert.strictEqual(slot.ingest_authority, 'openre');
     assert.strictEqual(slot.openre_stream_id, STREAM);
     assert.strictEqual(slot.title, 'Saturday streams');
@@ -57,6 +58,7 @@ const SES = 'ses_01J0000000000000000000000B';
     // Idempotent, also when two binds race.
     const [again, race] = await Promise.all([bindSlot({ subject: SUBJECT, openre_stream_id: STREAM }), bindSlot({ subject: SUBJECT, openre_stream_id: STREAM })]);
     assert.deepStrictEqual([again.managed_stream_id, again.created, race.managed_stream_id, race.created], [first.managed_stream_id, false, first.managed_stream_id, false]);
+    assert.strictEqual(again.user_id, 801, 'an existing bind names the user too');
     assert.strictEqual((await d.prepare('SELECT count(*)::int AS n FROM managed_streams WHERE openre_stream_id = ?').get(STREAM)).n, 1);
     console.log('  ✓ a second bind (and two at once) returns the same slot');
 
