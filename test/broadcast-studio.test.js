@@ -169,7 +169,8 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
     await check('before going live on a phone, a "Go live" bar presses the slot\'s own button while it is off screen', async () => {
         const dock = extract(studioSrc, 'syncGoLiveDock');
         assert.ok(/NARROW\.matches && onBroadcastPage\(\)/.test(dock), 'phones on the studio page');
-        assert.ok(/localStream\(\)\) mode = 'live'/.test(dock), 'the dock follows a live stream');
+        // Live: no dock (11-30, Maticus and Jackool: the giant End stream on a phone had to go; the studio's small End ends it).
+        assert.ok(/localStream\(\)\) mode = null;/.test(dock), 'live: no dock');
         assert.ok(/mode = 'connecting'/.test(dock), 'the dock shows connection progress');
         assert.ok(/real = goLiveButton\(\);[\s\S]{0,400}else if \(real && !inView\(real\)\) mode = !window\._glCameraAllowed/.test(dock), 'without the shared floating action, the dock asks for camera access before it can go live');
         // 2026-11-13 (the owner: "this camera button will flash in and out … a single button with smart positioning"): with
