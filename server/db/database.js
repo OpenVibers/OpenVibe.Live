@@ -1377,6 +1377,9 @@ async function countManagedStreamsByUser(userId) {
 }
 
 async function getManagedStreamLimit(user) {
+    // No limit at all: -1 (12-02, the owner: "make it so maticus can have way more than 3 stream slots he can have
+    // infinite"). The admin route sets it ("unlimited").
+    if (user.max_managed_streams != null && Number(user.max_managed_streams) < 0) return Infinity;
     // Admin override takes priority
     if (user.max_managed_streams != null && user.max_managed_streams > 0) {
         return user.max_managed_streams;
