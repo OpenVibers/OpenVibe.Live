@@ -417,10 +417,134 @@ function vcDockCycleSize() {
     vcUpdateMiniBar();
 }
 
-/** The whole call (every tile, devices, settings) is on the Chat page. */
-function vcOpenFullCall() {
-    if (typeof navigate === 'function') navigate('/chat');
-    else location.href = '/chat';
+/**
+ * The whole call, over the page (12-02, the owner: "clicking the fullscreen doesnt actually open the gui for it even
+ * though i called 2fat directly"): it went to the Chat page, which lists voice channels and never showed a direct call.
+ * The dock grows to fill the window, every person's tile large (a picture or their avatar), the controls under them;
+ * the same button or Escape brings the bar back. (The call's own page on openvibe.chat is the next step: plan.)
+ */
+function vcOpenFullCall() { vcSetFullCall(!vcState.full); }
+function vcSetFullCall(on) {
+    const bar = document.getElementById('vc-mini-bar');
+    if (!bar) return;
+    vcState.full = !!on && bar.style.display !== 'none';
+    bar.classList.toggle('vc-full', vcState.full);
+    bar.setAttribute('aria-modal', vcState.full ? 'true' : 'false');
+    const btn = document.getElementById('vc-mini-full');
+    if (btn) {
+        btn.innerHTML = vcState.full ? '<i class="fa-solid fa-down-left-and-up-right-to-center"></i>' : '<i class="fa-solid fa-up-right-and-down-left-from-center"></i>';
+        btn.title = vcState.full ? 'Back to the small call bar (Esc)' : 'Open the whole call';
+        btn.setAttribute('aria-label', btn.title);
+        btn.setAttribute('aria-pressed', String(vcState.full));
+    }
+    document.documentElement.classList.toggle('vc-full-open', vcState.full);
+    if (typeof callState !== 'undefined' && callState.joined) vcRenderUI();
+}
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (vcState.dockSettings) { vcToggleDockSettings(false); return; }
+    if (vcState.full) vcSetFullCall(false);
+});
+
+/**
+ * The call's settings, from the bar on any page (12-02, the owner: "there should be a settings button that brings you
+ * to mic settings"): microphone, camera, speaker and how the microphone opens. Built when first opened, so pages that
+ * never open it carry none of it.
+ */
+function vcToggleDockSettings(force) {
+    const bar = document.getElementById('vc-mini-bar');
+    if (!bar) return;
+    const open = typeof force === 'boolean' ? force : !vcState.dockSettings;
+    let panel = document.getElementById('vc-dock-settings');
+    if (open && !panel) panel = vcBuildDockSettings(bar);
+    vcState.dockSettings = open;
+    if (panel) panel.hidden = !open;
+    const btn = document.getElementById('vc-mini-settings');
+    if (btn) { btn.classList.toggle('is-on', open); btn.setAttribute('aria-expanded', String(open)); }
+    if (open) vcFillDockDevices();
+}
+function vcBuildDockSettings(bar) {
+    const panel = document.createElement('div');
+    panel.id = 'vc-dock-settings';
+    panel.className = 'vc-dock-settings';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', 'Call settings');
+    const row = (label, icon, id) => {
+        const wrap = document.createElement('label');
+        wrap.className = 'vc-dock-setting';
+        const name = document.createElement('span');
+        name.className = 'vc-dock-setting-name';
+        const i = document.createElement('i');
+        i.className = `fa-solid ${icon}`;
+        i.setAttribute('aria-hidden', 'true');
+        name.append(i, document.createTextNode(` ${label}`));
+        const select = document.createElement('select');
+        select.id = id;
+        select.className = 'form-input form-input-sm';
+        wrap.append(name, select);
+        return { wrap, select };
+    };
+    const title = document.createElement('p');
+    title.className = 'vc-dock-settings-title';
+    title.textContent = 'Call settings';
+    const mic = row('Microphone', 'fa-microphone', 'vc-dock-mic');
+    mic.select.addEventListener('change', () => vcSwitchMic(mic.select.value));
+    const cam = row('Camera', 'fa-video', 'vc-dock-cam');
+    cam.select.addEventListener('change', () => vcSwitchCam(cam.select.value));
+    const speaker = row('Speaker', 'fa-volume-high', 'vc-dock-speaker');
+    speaker.select.addEventListener('change', () => vcSwitchSpeaker(speaker.select.value));
+    const mode = row('Microphone opens', 'fa-wave-square', 'vc-dock-input-mode');
+    for (const [v, t] of [['open', 'Always (open mic)'], ['ptt', 'Push to talk'], ['vad', 'When I speak']]) {
+        const o = document.createElement('option');
+        o.value = v; o.textContent = t;
+        mode.select.append(o);
+    }
+    mode.select.addEventListener('change', () => vcOnInputModeChange(mode.select.value));
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'vc-dock-settings-close';
+    close.textContent = 'Done';
+    close.addEventListener('click', () => vcToggleDockSettings(false));
+    panel.append(title, mic.wrap, cam.wrap, speaker.wrap, mode.wrap, close);
+    bar.append(panel);
+    return panel;
+}
+async function vcFillDockDevices() {
+    let devices = [];
+    try { devices = await navigator.mediaDevices.enumerateDevices(); } catch { /* no devices to list */ }
+    const fill = (id, kind, selected, fallback) => {
+        const select = document.getElementById(id);
+        if (!select) return;
+        const list = devices.filter((d) => d.kind === kind);
+        select.replaceChildren();
+        const def = document.createElement('option');
+        def.value = 'default'; def.textContent = fallback;
+        select.append(def);
+        list.forEach((d, i) => {
+            if (d.deviceId === 'default' || !d.deviceId) return;
+            const o = document.createElement('option');
+            o.value = d.deviceId;
+            o.textContent = d.label || `${fallback.replace(/^The /, '')} ${i + 1}`;
+            select.append(o);
+        });
+        select.value = [...select.options].some((o) => o.value === selected) ? selected : 'default';
+        const wrap = select.closest('.vc-dock-setting');
+        if (wrap) wrap.hidden = !list.length && kind !== 'audioinput';
+    };
+    fill('vc-dock-mic', 'audioinput', callState.selectedMic, 'The default microphone');
+    fill('vc-dock-cam', 'videoinput', callState.selectedCam, 'The default camera');
+    fill('vc-dock-speaker', 'audiooutput', callState.selectedSpeaker || 'default', 'The default speaker');
+    const speakerRow = document.getElementById('vc-dock-speaker')?.closest('.vc-dock-setting');
+    if (speakerRow && !('setSinkId' in HTMLMediaElement.prototype)) speakerRow.hidden = true;   // the browser picks the speaker
+    const mode = document.getElementById('vc-dock-input-mode');
+    if (mode) mode.value = callState.inputMode || 'open';
+}
+function vcSwitchSpeaker(deviceId) {
+    callState.selectedSpeaker = deviceId;
+    if (typeof _saveCallUserSettings === 'function') _saveCallUserSettings();
+    for (const peer of callState.peers.values()) {
+        if (peer.audioEl && typeof peer.audioEl.setSinkId === 'function') peer.audioEl.setSinkId(deviceId === 'default' ? '' : deviceId).catch(() => {});
+    }
 }
 
 /** Where the call's tiles go: the Chat page's grid there, the floating call dock (#vc-mini-bar) on every other page. */
@@ -748,6 +872,8 @@ function vcUpdateMiniBar() {
         if (isConnected) vcRenderUI();
     }
 
+    if (!(isConnected && !isOnChatTab) && vcState.full) vcSetFullCall(false);
+    if (!(isConnected && !isOnChatTab) && vcState.dockSettings) vcToggleDockSettings(false);
     if (isConnected && !isOnChatTab) {
         miniBar.style.display = '';
         const size = vcDockSize();
