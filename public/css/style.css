@@ -9902,3 +9902,11 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
    overflow-x: auto makes overflow-y auto too, so a slightly diagonal swipe moved these rows up and down. A sideways row
    scrolls sideways only (Design rule rows-say-they-scroll / one-scroller-per-layer). */
 :is(.tour-features), :is(.ovg-join-perks), :is(.moments-row), :is(.rd-rail-track), :is(.rd-day-rail), :is(.rd-onair-list), :is(.ovnet-jump), :is(.tab-bar), :is(.admin-tabs), :is(.ch-about-row), :is(.ov-rail-track) { overflow-y: hidden; overscroll-behavior-x: contain; }
+
+
+/* Simple markdown in chat (12-02): **bold**, *italic*, ~~struck~~, `code` (public/js/emotes.js chatMarkdown). */
+.chat-text strong, .chat-text em, .chat-text s { color: inherit; }
+.chat-md-code { padding: 0 4px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; background: color-mix(in srgb, var(--text-primary, #fff) 10%, transparent); }
+/* The admin voice editor: the voice list across the row; a robot voice's own sliders only for a robot voice. */
+.at-voice-grid .at-voice-wide { grid-column: 1 / -1; }
+.at-voice-grid label[hidden] { display: none; }
