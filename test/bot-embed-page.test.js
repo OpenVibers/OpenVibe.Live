@@ -127,7 +127,10 @@ async function check(name, fn) {
         assert.strictEqual(BotEmbed.effectiveMode({ ...SIM, controls_mode: 'bogus' }, null), 'panel', 'a bad streamer default is panel');
         // Ask 353 (2026-11-11): a fourth place, a row under the video; on a phone held upright the panel starts on the video.
         // 12-01, the owner: the row and the panel are one; pop-out and hide are icons. A stored or default row is the panel.
-        assert.deepStrictEqual(BotEmbed.VIEW_MODES, ['overlay', 'panel', 'window', 'hidden']);
+        assert.deepStrictEqual(BotEmbed.VIEW_MODES, ['overlay', 'panel', 'controllers', 'window', 'hidden']);
+        // The Controllers tab (12-01): Bot's setup view for gamepads and flight sticks.
+        assert.strictEqual(BotEmbed.effectiveMode(SIM, 'controllers'), 'controllers');
+        assert.strictEqual(BotEmbed.iframeAttrs(SIM, { mode: 'controllers' }).src, 'https://openvibe.bot/panel/rob_sim123/embed?mode=controllers&video=0');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'window'), 'window', 'a computer may pop the panel out');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'window', { phone: true }), 'panel', 'a phone keeps it in the Robot tab');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, null, { phone: true }), 'overlay', 'a phone starts with the controls on the video, so the chat keeps its room');
@@ -507,7 +510,7 @@ async function check(name, fn) {
             for (const f of [...on.gamepadconnected]) f();
             assert.strictEqual(rafs.length, 1, 'polling starts');
             rafs.shift()();
-            assert.deepStrictEqual(posted.at(-1), { robot_id: 'rob_sim123', type: 'ov-bot-pad', axes: [0, -1, 0.123, 0], buttons: [true, false] });
+            assert.deepStrictEqual(posted.at(-1), { robot_id: 'rob_sim123', type: 'ov-bot-pad', id: '', mapping: '', axes: [0, -1, 0.123, 0], buttons: [true, false] });
             // Another state for a key it did not name changes nothing; a narrower list lets go of a key no longer named.
             key('keydown', 'KeyA', { key: 'a' });
             await msg({ type: 'ov-bot-controls', robot_id: 'rob_sim123', active: true, keys: ['KeyW'], pad: false });
