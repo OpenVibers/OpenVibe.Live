@@ -181,9 +181,12 @@ router.put('/users/:id', async (req, res) => {
             updates.push('role = ?'); params.push(role);
         }
         if (max_managed_streams !== undefined) {
-            const parsed = parseInt(max_managed_streams);
-            if (isNaN(parsed) || parsed < 1 || parsed > 50) {
-                return res.status(400).json({ error: 'max_managed_streams must be 1-50' });
+            // A number of stream slots (1 to 1000), or "unlimited" (stored as -1; 12-02, the owner: "maticus can have
+            // way more than 3 stream slots he can have infinite").
+            const unlimited = max_managed_streams === 'unlimited' || Number(max_managed_streams) === -1;
+            const parsed = unlimited ? -1 : parseInt(max_managed_streams);
+            if (!unlimited && (isNaN(parsed) || parsed < 1 || parsed > 1000)) {
+                return res.status(400).json({ error: 'max_managed_streams must be 1-1000 or "unlimited"' });
             }
             updates.push('max_managed_streams = ?'); params.push(parsed);
         }

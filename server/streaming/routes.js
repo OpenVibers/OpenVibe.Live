@@ -1757,7 +1757,8 @@ router.get('/managed', requireAuth, async (req, res) => {
     try {
         const managed = await db.getManagedStreamsByUserId(req.user.id);
         const limit = await db.getManagedStreamLimit(req.user);
-        res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit });
+        // An account with no limit answers limit null and unlimited true (JSON has no Infinity).
+        res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit: Number.isFinite(limit) ? limit : null, unlimited: !Number.isFinite(limit) });
     } catch (err) {
         console.error('[ManagedStreams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list managed streams' });
