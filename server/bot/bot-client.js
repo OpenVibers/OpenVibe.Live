@@ -76,7 +76,7 @@ async function post(robotId, route, subject, body) {
 
 const command = (robotId, subject, { id, kind, value, ms }) => post(robotId, 'commands', subject, { id, kind, value, ms });
 const controlTicket = (robotId, subject) => post(robotId, 'control-ticket', subject, {});
-const speech = (robotId, subject, { id, text, audio_b64, mime, from }) => post(robotId, 'speech', subject, { id, text, audio_b64, mime, from });
+const speech = (robotId, subject, { id, text, audio_b64, mime, from, skip }) => post(robotId, 'speech', subject, skip ? { skip: true } : { id, text, audio_b64, mime, from });
 // A robot's line, as the viewer (Bot's POST /robots/:id/queue/join|leave, 11-23): their own view of it back.
 const queue = (robotId, subject, action) => post(robotId, `queue/${action === 'leave' ? 'leave' : 'join'}`, subject, {});
 

@@ -1162,6 +1162,8 @@ const waitFor = async (pred, what, ms = 3000) => {
                 assert.strictEqual(clip.url, `/api/v1/robots/${ROBOT}/speech`);
                 assert.strictEqual(clip.subject, 'usr_01J9SSSSSSSSSSSSSSSSSSSSSS', 'for the channel\'s owner');
                 assert.deepStrictEqual(clip.body, { id: 'tts-m1', text: 'hello robot', audio_b64: 'SUQzBA==', mime: 'audio/mpeg', from: 'maticus' });
+                assert.deepStrictEqual((await speak({ skip: true, audio: undefined })).body, { ok: true, result: 'sent' });
+                assert.deepStrictEqual(seen.at(-1).body, { skip: true }, 'a Mod\'s skip: only that');
                 answer = { status: 409, body: { code: 'bot.no_speaker', detail: 'the robot has no speaker' } };
                 assert.deepStrictEqual((await speak({})).body, { ok: false, reason: 'bot.no_speaker' });
                 answer = { status: 503, body: {} };

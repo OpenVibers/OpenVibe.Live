@@ -657,12 +657,13 @@ effectsRouter.post('/hardware', async (req, res) => {
 // sends each TTS clip as it plays to the room, in the voice the person equipped, and the robot the channel is bound to
 // (channels.bot_robot_id) plays it as well: Bot's POST /robots/:id/speech for the channel's owner, where Bot checks the
 // robot is theirs (or they are a Mod of it) and has a speaker. A channel with no robot answers `no_robot`, which Chat
-// remembers for a while.
+// remembers for a while. `{ skip: true }`: a Mod skipped or cleared the channel's TTS, and the robot stops its clip too.
 const ROBOT_SPEECH_MAX = 1000 * 1024;
 effectsRouter.post('/robot-speech', async (req, res) => {
     const b = req.body || {};
+    const skip = b.skip === true;
     const audio = typeof b.audio === 'string' ? b.audio : '';
-    if (!audio || audio.length > ROBOT_SPEECH_MAX) return fail(res, 400, 'audio must be base64, at most 1000 KB');
+    if (!skip && (!audio || audio.length > ROBOT_SPEECH_MAX)) return fail(res, 400, 'audio must be base64, at most 1000 KB');
     const owner = await db.getUserById(int(b.streamer_user_id));
     if (!owner) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(owner.id);
@@ -671,7 +672,7 @@ effectsRouter.post('/robot-speech', async (req, res) => {
     if (!subject) return res.json({ ok: false, reason: 'no_subject' });
     const bot = require('../bot/bot-client');
     try {
-        const out = await bot.speech(channel.bot_robot_id, subject, {
+        const out = await bot.speech(channel.bot_robot_id, subject, skip ? { skip: true } : {
             id: typeof b.tts_key === 'string' || typeof b.tts_key === 'number' ? `tts-${String(b.tts_key).slice(0, 56)}` : undefined,
             text: String(b.text || '').slice(0, 200), audio_b64: audio, mime: String(b.mime || 'audio/mpeg').slice(0, 40),
             from: String(b.username || '').slice(0, 40),
