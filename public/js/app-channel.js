@@ -3245,7 +3245,7 @@ function _applyBotEmbed(botEmbed, username) {
         }
         return frame;
     }
-    const MODE_NAME = { overlay: 'on the video', compact: 'a row under the video', panel: 'the full panel', window: 'in a window', hidden: 'hidden' };
+    const MODE_NAME = { overlay: 'on the video', panel: 'under the video', window: 'popped out', hidden: 'hidden' };
     // The panel in the shared window (ov-window.js beside the navbar's scripts): moved by its head, sized by its corner,
     // its place and size kept per robot. Closing it puts the panel back under the video.
     function closeWindow() {
@@ -3269,7 +3269,7 @@ function _applyBotEmbed(botEmbed, username) {
             wrap.className = 'ch-bot-win';
             const w = window.OVWindow.open({
                 // It grows out of the switch's Window button (on a page load too, where nothing was pressed).
-                from: (cardSwitch && cardSwitch.querySelector && cardSwitch.querySelector('[data-bot-mode="window"]')) || undefined,
+                from: (cardBar && cardBar.querySelector && cardBar.querySelector('[data-bot-mode="window"]')) || undefined,
                 id: `ov-bot-${robotId}`, kind: 'panel', title: 'Robot', label: 'Robot controls', width: 440, body: wrap,
                 resizable: true, minWidth: 300, minHeight: 240,
                 onClose: () => { if (!_applyBotEmbed.closingWin && _applyBotEmbed.mode === 'window') { _applyBotEmbed.win = null; _applyBotEmbed.choose('panel'); } },
@@ -3321,7 +3321,8 @@ function _applyBotEmbed(botEmbed, username) {
                 b.setAttribute(b.getAttribute('role') === 'menuitemradio' ? 'aria-checked' : 'aria-pressed', String(on));
             }
         };
-        mark(menu); mark(cardSwitch);
+        mark(menu); mark(cardBar || cardSwitch);
+        if (mode === 'overlay' || mode === 'panel') _applyBotEmbed.lastShown = mode;
     }
     function render() {
         if (typeof BotEmbed === 'undefined') return;
@@ -3395,11 +3396,17 @@ function _applyBotEmbed(botEmbed, username) {
             });
         }
     }
-    if (cardSwitch && cardSwitch.dataset.botBound !== '1') {
-        cardSwitch.dataset.botBound = '1';
-        cardSwitch.addEventListener('click', (e) => {
+    // The head row: the two places (On video, Panel) and the icons (pop out, hide). An icon pressed again puts the
+    // controls back where they were (12-01: "the hide should be an icon that lets you hide the area").
+    const headRow = cardBar || cardSwitch;
+    if (headRow && headRow.dataset.botBound !== '1') {
+        headRow.dataset.botBound = '1';
+        headRow.addEventListener('click', (e) => {
             const b = e.target && e.target.closest ? e.target.closest('[data-bot-mode]') : null;
-            if (b) _applyBotEmbed.choose(b.dataset.botMode);
+            if (!b) return;
+            const want = b.dataset.botMode;
+            if ((want === 'hidden' || want === 'window') && _applyBotEmbed.mode === want) _applyBotEmbed.choose(_applyBotEmbed.lastShown || 'panel');
+            else _applyBotEmbed.choose(want);
         });
     }
     if (tabs && tabs.dataset && tabs.dataset.botBound !== '1') {

@@ -65,7 +65,7 @@ async function check(name, fn) {
 (async () => {
     await check('iframeAttrs: the sim.rover embed gives the exact iframe attributes', () => {
         assert.deepStrictEqual(BotEmbed.iframeAttrs(SIM), {
-            src: 'https://openvibe.bot/panel/rob_sim123/embed',
+            src: 'https://openvibe.bot/panel/rob_sim123/embed?video=0',
             title: 'Robot control panel',
             loading: 'lazy',
             referrerpolicy: 'strict-origin-when-cross-origin',
@@ -73,7 +73,7 @@ async function check(name, fn) {
             sandbox: SANDBOX,
         });
         assert.strictEqual(BotEmbed.iframeAttrs({ url: 'http://localhost:3020/panel/rob_sim123/embed' }).src,
-            'http://localhost:3020/panel/rob_sim123/embed', 'http://localhost is allowed for development');
+            'http://localhost:3020/panel/rob_sim123/embed?video=0', 'http://localhost is allowed for development');
     });
 
     await check('iframeAttrs: bad, unsafe and missing urls give null', () => {
@@ -90,7 +90,7 @@ async function check(name, fn) {
         const f1 = BotEmbed.mount(container, SIM);
         assert.strictEqual(container.children.length, 1);
         assert.strictEqual(f1.tagName, 'IFRAME');
-        assert.strictEqual(f1.getAttribute('src'), SIM.url);
+        assert.strictEqual(f1.getAttribute('src'), `${SIM.url}?video=0`);
         assert.strictEqual(f1.getAttribute('sandbox'), SANDBOX);
         assert.strictEqual(f1.getAttribute('allow'), 'gamepad');
         assert.strictEqual(f1.getAttribute('title'), 'Robot control panel');
@@ -101,7 +101,7 @@ async function check(name, fn) {
         const f2 = BotEmbed.mount(container, other);
         assert.notStrictEqual(f2, f1);
         assert.deepStrictEqual(container.children, [f2]);
-        assert.strictEqual(f2.getAttribute('src'), other.url);
+        assert.strictEqual(f2.getAttribute('src'), `${other.url}?video=0`);
     });
 
     await check('mount: unbound, absent or unsafe embeds remove the frame and hide the section', () => {
@@ -126,19 +126,20 @@ async function check(name, fn) {
         assert.strictEqual(BotEmbed.effectiveMode(overlayDefault, 'bogus'), 'overlay', 'a bad stored value is ignored');
         assert.strictEqual(BotEmbed.effectiveMode({ ...SIM, controls_mode: 'bogus' }, null), 'panel', 'a bad streamer default is panel');
         // Ask 353 (2026-11-11): a fourth place, a row under the video; on a phone held upright the panel starts on the video.
-        assert.deepStrictEqual(BotEmbed.VIEW_MODES, ['overlay', 'compact', 'panel', 'window', 'hidden']);
+        // 12-01, the owner: the row and the panel are one; pop-out and hide are icons. A stored or default row is the panel.
+        assert.deepStrictEqual(BotEmbed.VIEW_MODES, ['overlay', 'panel', 'window', 'hidden']);
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'window'), 'window', 'a computer may pop the panel out');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'window', { phone: true }), 'panel', 'a phone keeps it in the Robot tab');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, null, { phone: true }), 'overlay', 'a phone starts with the controls on the video, so the chat keeps its room');
-        assert.strictEqual(BotEmbed.effectiveMode({ ...SIM, controls_mode: 'compact' }, null, { phone: true }), 'compact', 'a streamer\'s row stays a row on a phone');
+        assert.strictEqual(BotEmbed.effectiveMode({ ...SIM, controls_mode: 'compact' }, null, { phone: true }), 'panel', 'a streamer\'s old row is the panel');
         assert.strictEqual(BotEmbed.effectiveMode(overlayDefault, null, { phone: true }), 'overlay', 'the streamer\'s on-the-video stays on a phone');
-        assert.strictEqual(BotEmbed.effectiveMode({ ...SIM, controls_mode: 'compact' }, null), 'compact', 'a streamer may start everyone with a row');
-        assert.strictEqual(BotEmbed.effectiveMode(SIM, 'compact'), 'compact', 'and a viewer may choose it');
+        assert.strictEqual(BotEmbed.effectiveMode({ ...SIM, controls_mode: 'compact' }, null), 'panel', 'a streamer\'s old row default is the panel');
+        assert.strictEqual(BotEmbed.effectiveMode(SIM, 'compact'), 'panel', 'and a viewer\'s remembered row');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'panel', { phone: true }), 'panel', 'a viewer\'s own choice beats the phone default');
-        assert.strictEqual(BotEmbed.iframeAttrs(SIM, { mode: 'overlay' }).src, 'https://openvibe.bot/panel/rob_sim123/embed?mode=overlay');
-        assert.strictEqual(BotEmbed.iframeAttrs(SIM, { mode: 'compact' }).src, 'https://openvibe.bot/panel/rob_sim123/embed?mode=compact');
+        // The page already plays the stream: every frame asks Bot for no second video (?video=0).
+        assert.strictEqual(BotEmbed.iframeAttrs(SIM, { mode: 'overlay' }).src, 'https://openvibe.bot/panel/rob_sim123/embed?mode=overlay&video=0');
         assert.strictEqual(BotEmbed.iframeAttrs(SIM, { mode: 'bogus' }), null, 'only the three views');
-        assert.strictEqual(BotEmbed.iframeAttrs(SIM).src, SIM.url, 'the default stays the plain embed url');
+        assert.strictEqual(BotEmbed.iframeAttrs(SIM).src, `${SIM.url}?video=0`, 'the default is the plain embed url, without a second video');
         const saved = new Map();
         const win = { localStorage: { getItem: (k) => (saved.has(k) ? saved.get(k) : null), setItem: (k, v) => saved.set(k, String(v)) } };
         assert.strictEqual(BotEmbed.readChoice(win, 'rover', 'rob_sim123'), null);
@@ -280,7 +281,7 @@ async function check(name, fn) {
             assert.strictEqual(p.dom.container.children.length, 1, 'one frame');
             const frame = p.dom.container.children[0];
             assert.strictEqual(frame.tagName, 'IFRAME');
-            assert.strictEqual(frame.getAttribute('src'), 'https://openvibe.bot/panel/rob_sim123/embed', 'panel src');
+            assert.strictEqual(frame.getAttribute('src'), 'https://openvibe.bot/panel/rob_sim123/embed?video=0', 'panel src');
             assert.strictEqual(frame.getAttribute('sandbox'), SANDBOX, 'sandbox');
             assert.strictEqual(p.dom.section.hidden, false, 'section shown');
             assert.strictEqual(p.disposers.length, 1, 'one disposer');

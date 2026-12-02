@@ -2125,8 +2125,12 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .ch-bot-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 36px; min-height: 34px; padding: 0 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text-secondary); font-size: .78rem; font-weight: 600; }
 .ch-bot-switch button:hover { color: var(--text-primary); }
 .ch-bot-switch button[aria-pressed="true"] { background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, #fff); }
-.ch-bot-open { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 10px; color: var(--text-secondary); text-decoration: none; }
-.ch-bot-open:hover, .ch-bot-open:focus-visible { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); }
+/* Pop out, hide, the robot's own page: icons beside the two places (12-01). A pressed one is lit like a place. */
+.ch-bot-icons { display: inline-flex; flex: none; align-items: center; gap: 2px; }
+.ch-bot-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--text-secondary); text-decoration: none; font-size: 15px; cursor: pointer; transition: background var(--ov-dur-2, .15s), color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s) var(--ov-ease-spring, ease); }
+.ch-bot-icon:hover, .ch-bot-icon:focus-visible { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); }
+.ch-bot-icon:active { transform: scale(.94); }
+.ch-bot-icon[aria-pressed="true"] { background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, #fff); }
 @media (max-width: 1100px) {
     .ch-bot-switch button:not([aria-pressed="true"]) { width: 36px; padding: 0; }
     .ch-bot-switch button:not([aria-pressed="true"]) span { display: none; }
@@ -2134,7 +2138,6 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 #ch-bot-container { resize: vertical; overflow: hidden; height: clamp(230px, 36vh, 460px); min-height: 112px; max-height: 80vh; }
 #ch-bot-container[hidden] { display: none; }
 #ch-bot-container iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
-#page-channel.ch-bot-compact #ch-bot-container { height: 120px; resize: none; }
 @media (max-width: 768px) { #ch-bot-section { margin: 8px; } #ch-bot-container { height: clamp(220px, 44vh, 420px); resize: none; } }
 
 /* A phone held upright, live (ask 353: "how do you even open the chat anymore?"; then, with the first version open:
