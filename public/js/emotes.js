@@ -148,7 +148,46 @@ function _substituteKickEmotes(text) {
 /* ── Parse emote codes + linkify URLs in a message string → HTML (||spoilers|| through chat-spoilers.js) ── */
 function parseEmotes(text) {
     const sp = window.OpenVibeSpoilers;
-    return sp ? sp.withSpoilers(text, _parseEmotesPart) : _parseEmotesPart(String(text ?? ''));
+    return chatMarkdown(sp ? sp.withSpoilers(text, _parseEmotesPart) : _parseEmotesPart(String(text ?? '')));
+}
+
+/*
+ * Simple markdown in chat (12-02, the owner: "make it so simple markdown is parsed … it should bold it … same with other
+ * markdown like italic"): **bold** and __bold__, *italic* and _italic_, ~~struck~~ and `code`, on the text between tags
+ * only, never inside a tag, an attribute or a link's text (a URL's underscores stay a URL). Nested marks work from the
+ * inside out; a lone * or _ inside words (snake_case, 5*3) stays as typed. TTS reads the words without the marks (Chat's
+ * stripMarkdown).
+ */
+function _mdText(s) {
+    let out = s;
+    for (let i = 0; i < 3; i++) {
+        const next = out
+            .replace(/`([^`]+)`/g, '<code class="chat-md-code">$1</code>')
+            .replace(/(\*\*|__)(?=\S)([^]*?\S)\1/g, '<strong>$2</strong>')
+            .replace(/(^|[^\w*])\*(?=[^\s*])([^*]*?[^\s*])\*(?![\w*])/g, '$1<em>$2</em>')
+            .replace(/(^|[^\w_&#])_(?=[^\s_])([^_]*?[^\s_])_(?![\w_])/g, '$1<em>$2</em>')
+            .replace(/~~(?=\S)([^]*?\S)~~/g, '<s>$1</s>');
+        if (next === out) break;
+        out = next;
+    }
+    return out;
+}
+function chatMarkdown(html) {
+    const parts = String(html ?? '').split(/(<[^>]*>)/);
+    let inLink = 0;
+    let inCode = 0;
+    for (let i = 0; i < parts.length; i++) {
+        const p = parts[i];
+        if (i % 2 === 1) {
+            if (/^<a[\s>]/i.test(p)) inLink++;
+            else if (/^<\/a>/i.test(p)) inLink = Math.max(0, inLink - 1);
+            else if (/^<code[\s>]/i.test(p)) inCode++;
+            else if (/^<\/code>/i.test(p)) inCode = Math.max(0, inCode - 1);
+            continue;
+        }
+        if (!inLink && !inCode && /[*_~`]/.test(p)) parts[i] = _mdText(p);
+    }
+    return parts.join('');
 }
 function _parseEmotesPart(text) {
     // First pass: expand Kick inline [emote:name:id] tags regardless of loaded state

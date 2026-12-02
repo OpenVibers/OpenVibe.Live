@@ -861,14 +861,26 @@ router.get('/ip/log', permissions.requireGlobalMod, async (req, res) => {
 // ── Per-user TTS voice (admin: edit / re-roll the auto-assigned voice) ────────
 const ttsEngine = require('../chat/tts-engine');
 
-// Quick presets an admin can one-click apply (the streamer wanted a tiny squeaky robot).
+// Quick presets an admin can one-click apply (the streamer wanted a tiny squeaky robot; 12-02, Maticus wanted a voice
+// slowed down): plain voices with their own pitch and speed, and catalog voices with a tempo and a pitch on top.
 const TTS_VOICE_PRESETS = [
     { id: 'squeaky', label: '🐭 Tiny / Squeaky', params: { voice: 'en+f3', pitch: 99, speed: 200 } },
     { id: 'chipmunk', label: '🐿️ Chipmunk', params: { voice: 'en+f5', pitch: 95, speed: 260 } },
     { id: 'deep', label: '🔊 Deep / Booming', params: { voice: 'en+m7', pitch: 5, speed: 130 } },
     { id: 'robotic', label: '🤖 Robotic', params: { voice: 'en', pitch: 40, speed: 150, gap: 8 } },
+    { id: 'slow', label: '🐌 Slow and low', params: { voice: 'en', voice_id: 'gc_wave_daddy', rate: 0.7, semitones: -3 } },
+    { id: 'announcer', label: '🎙️ Announcer', params: { voice: 'en', voice_id: 'voice_vegas', rate: 0.9, semitones: 0 } },
+    { id: 'helium', label: '🎈 Helium', params: { voice: 'en', voice_id: 'gc_neural_diva', rate: 1.25, semitones: 7 } },
     { id: 'normal', label: '🙂 Neutral', params: { voice: 'en', pitch: 50, speed: 165 } },
 ];
+// What an admin sends, as numbers Chat clamps (tts-engine clampVoiceParams): Chat owns the voices and their bounds.
+function _ttsVoiceBody(b) {
+    const num = (v) => (v === undefined || v === null || v === '' || !Number.isFinite(Number(v)) ? undefined : Number(v));
+    const out = { voice: typeof b.voice === 'string' && b.voice ? b.voice.slice(0, 24) : 'en' };
+    for (const k of ['pitch', 'speed', 'gap', 'rate', 'semitones']) { const v = num(b[k]); if (v !== undefined) out[k] = v; }
+    if (typeof b.voice_id === 'string' && b.voice_id) out.voice_id = b.voice_id.slice(0, 60);
+    return out;
+}
 
 function _ttsIdentityKey(kind, id) {
     const k = kind === 'anon' ? 'anon' : 'user';
@@ -879,14 +891,21 @@ function _ttsIdentityKey(kind, id) {
 router.get('/tts-voice/:kind/:id', permissions.requireGlobalMod, async (req, res) => {
     try {
         const identityKey = _ttsIdentityKey(req.params.kind, req.params.id);
+        // Chat's own view of the voice (it speaks it): every catalog voice, the bounds, the voice now.
+        const d = await require('../chat/chat-client').readTtsVoice({ identity_key: identityKey });
+        if (d) {
+            return res.json({ identityKey, isOverride: !!d.is_override, params: d.params, auto: d.auto, voices: d.voices,
+                catalog: d.catalog || [], bounds: d.bounds, presets: TTS_VOICE_PRESETS });
+        }
         const override = await chatReads.ttsOverride(identityKey);
         const auto = ttsEngine.autoUserVoiceParams(identityKey);
         res.json({
             identityKey,
             isOverride: !!override,
-            params: override ? ttsEngine.clampVoiceParams(override) : auto,
+            params: override ? { ...ttsEngine.clampVoiceParams(override), voice_id: override.voice_id || null, rate: override.rate || 1, semitones: override.semitones || 0 } : auto,
             auto,
             voices: ttsEngine.PER_USER_BASE_VOICES,
+            catalog: [],
             bounds: ttsEngine.VOICE_BOUNDS,
             presets: TTS_VOICE_PRESETS,
         });
@@ -916,11 +935,12 @@ router.put('/tts-voice/:kind/:id', permissions.requireGlobalMod, async (req, res
                 gap: 0,
             };
         } else {
-            params = { voice: req.body?.voice, pitch: req.body?.pitch, speed: req.body?.speed, gap: req.body?.gap };
+            params = _ttsVoiceBody(req.body || {});
         }
-        const clamped = ttsEngine.clampVoiceParams(params);
-        await delivery.moderate('tts-voice-override', { identity_key: identityKey, params: clamped, set_by: req.user.id });
-        res.json({ isOverride: true, params: clamped });
+        // Chat clamps and keeps it (12-02: Live clamped with its own old copy, which knew no catalog voice or tempo).
+        await delivery.moderate('tts-voice-override', { identity_key: identityKey, params: _ttsVoiceBody(params), set_by: req.user.id });
+        const d = await require('../chat/chat-client').readTtsVoice({ identity_key: identityKey });
+        res.json({ isOverride: true, params: d ? d.params : _ttsVoiceBody(params) });
     } catch (err) {
         console.error('[Mod] tts-voice set error:', err.message);
         res.status(500).json({ error: 'Failed to save voice' });
@@ -931,9 +951,10 @@ router.put('/tts-voice/:kind/:id', permissions.requireGlobalMod, async (req, res
 router.post('/tts-voice/preview', permissions.requireGlobalMod, async (req, res) => {
     try {
         const text = String(req.body?.text || 'Hey there, this is how I sound on the site!').slice(0, 160);
-        const result = await ttsEngine.synthesizeWithParams(text, {
-            voice: req.body?.voice, pitch: req.body?.pitch, speed: req.body?.speed, gap: req.body?.gap,
-        });
+        // Chat speaks it exactly as a message would sound (any catalog voice, its tempo and pitch); Live's own engine
+        // only when Chat cannot answer.
+        const result = await require('../chat/chat-client').previewTtsVoice({ text, params: _ttsVoiceBody(req.body || {}) })
+            || await ttsEngine.synthesizeWithParams(text, { voice: req.body?.voice, pitch: req.body?.pitch, speed: req.body?.speed, gap: req.body?.gap });
         if (!result?.audio) return res.status(503).json({ error: 'TTS unavailable (espeak-ng not installed?)' });
         let url = null; try { const stashed = require('../rundown/voice').stash(result.audio, result.mimeType); if (stashed) url = `/api/tts/audio/${stashed.file}`; } catch { /* */ }
         res.json({ audio: result.audio, mimeType: result.mimeType || 'audio/wav', url });

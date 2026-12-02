@@ -181,6 +181,17 @@ const readPendingIp = async (params) => await read('pending-ip', `/internal/chat
 const readRelayUsers = async (params) => await read('relay-users', `/internal/chat/moderation/relay-users${qs(params)}`);
 const readRelayUser = async (id) => await read('relay-user', `/internal/chat/moderation/relay-users/${Number(id)}`);
 const readTtsOverride = async (params) => await read('tts-override', `/internal/chat/moderation/tts-override${qs(params)}`);
+// The admin voice editor (12-02): the person's voice now, every catalog voice and the bounds; and a preview clip.
+const readTtsVoice = async (params) => await read('tts-voice', `/internal/chat/moderation/tts-voice${qs(params)}`);
+async function previewTtsVoice(body) {
+    if (!available()) return null;
+    try {
+        const { status, data } = await request('POST', '/internal/chat/moderation/tts-preview', body || {});
+        if (status === 200 && data && data.ok !== false) return data;
+        note(`tts-preview: Chat answered ${status}${data && data.error ? ` (${data.error})` : ''}`);
+    } catch (err) { note(`tts-preview: ${err.message}`); }
+    return null;
+}
 const readSounds = async (params) => await read('sounds', `/internal/chat/sounds${qs(params)}`);
 const readDmBlockState = async (params) => await read('dm-block-state', `/internal/chat/dm/block-state${qs(params)}`);
 /**
@@ -241,7 +252,7 @@ module.exports = {
     moderation: async (body) => await send('moderation', body),
     invalidate: async (body) => await send('invalidate', body),
     presence,
-    readStats, readMessages, readTimeline, readFirstChat, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride,
+    readStats, readMessages, readTimeline, readFirstChat, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
     readSounds, readSoundByCommand, readDmBlockState, soundAsset, agentRoom, partyCount,
     _setRetryMs(ms) { retryMs = ms || RETRY_MS; },
 };

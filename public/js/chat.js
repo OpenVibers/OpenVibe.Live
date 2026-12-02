@@ -4927,23 +4927,43 @@ async function loadAdminTtsVoice(kind, id, bodyEl) {
     }
 }
 
+/*
+ * The admin voice editor (12-02, the owner: "the admin feature for changing voices needs to be more customizable and
+ * work properly"; Maticus wanted a voice slowed down). Any voice: a plain robot voice with its own pitch and words per
+ * minute, or any voice of the catalog (Google, Polly, the character voices); then Speed and Pitch for every voice. Chat
+ * keeps it and speaks it over the voice the person equipped.
+ */
+const AT_VOICE_GROUPS = [['espeak-ng', 'Character voices'], ['google-cloud', 'Google voices'], ['amazon-polly', 'Amazon Polly voices'], ['browser', 'Simple voices']];
 function renderAdminTtsVoice(bodyEl, kind, id, d) {
     const p = d.params || {};
     const [pLo, pHi] = (d.bounds?.pitch) || [0, 99];
     const [sLo, sHi] = (d.bounds?.speed) || [80, 450];
-    const voiceOpts = (d.voices || ['en']).map(v => `<option value="${esc(v)}"${v === p.voice ? ' selected' : ''}>${esc(v)}</option>`).join('');
-    // If the current voice isn't in the base list (e.g. a preset like en+f3), add it so it shows.
-    const extraVoice = (d.voices || []).includes(p.voice) ? '' : `<option value="${esc(p.voice)}" selected>${esc(p.voice)} (preset)</option>`;
+    const [rLo, rHi] = (d.bounds?.rate) || [0.5, 2];
+    const [stLo, stHi] = (d.bounds?.semitones) || [-12, 12];
+    const current = p.voice_id ? `cat:${p.voice_id}` : `plain:${p.voice || 'en'}`;
+    const opt = (value, label) => `<option value="${esc(value)}"${value === current ? ' selected' : ''}>${esc(label)}</option>`;
+    const plainVoices = [...new Set([...(d.voices || ['en']), ...(p.voice_id ? [] : [p.voice || 'en'])])];
+    const plain = `<optgroup label="Robot voices (their own pitch and words per minute)">${plainVoices.map(v => opt(`plain:${v}`, v)).join('')}</optgroup>`;
+    const catalog = AT_VOICE_GROUPS.map(([engine, label]) => {
+        const list = (d.catalog || []).filter(v => v.engine === engine);
+        return list.length ? `<optgroup label="${esc(label)}">${list.map(v => opt(`cat:${v.id}`, `${v.emoji ? v.emoji + ' ' : ''}${v.name}`)).join('')}</optgroup>` : '';
+    }).join('');
+    const rate = Number(p.rate) || 1;
+    const semis = Number(p.semitones) || 0;
     const presets = (d.presets || []).map(pr =>
         `<button type="button" class="btn btn-sm at-voice-preset" data-params='${esc(JSON.stringify(pr.params))}'>${esc(pr.label)}</button>`).join('');
     bodyEl.innerHTML = `
-        <p class="at-tts-status">${d.isOverride ? '<i class="fa-solid fa-user-pen"></i> Custom (admin-set) voice' : '<i class="fa-solid fa-dice"></i> Auto-assigned voice'}</p>
+        <p class="at-tts-status">${d.isOverride ? '<i class="fa-solid fa-user-pen"></i> Custom voice: every message they send uses it, over any voice they equipped' : '<i class="fa-solid fa-dice"></i> Auto-assigned voice (or the one they equipped)'}</p>
         <div class="at-voice-presets">${presets}</div>
         <div class="at-voice-grid">
-            <label>Voice <select class="at-voice-field" id="atv-voice">${extraVoice}${voiceOpts}</select></label>
-            <label>Pitch <span class="at-voice-num" id="atv-pitch-n">${p.pitch}</span>
+            <label class="at-voice-wide">Voice <select class="at-voice-field" id="atv-voice">${plain}${catalog}</select></label>
+            <label>Speed <span class="at-voice-num" id="atv-rate-n">${rate.toFixed(2)}×</span>
+                <input type="range" class="at-voice-field" id="atv-rate" min="${rLo}" max="${rHi}" step="0.05" value="${rate}"></label>
+            <label>Pitch <span class="at-voice-num" id="atv-semis-n">${semis > 0 ? '+' : ''}${semis}</span> semitones
+                <input type="range" class="at-voice-field" id="atv-semis" min="${stLo}" max="${stHi}" step="1" value="${semis}"></label>
+            <label class="at-voice-plain">Robot pitch <span class="at-voice-num" id="atv-pitch-n">${p.pitch}</span>
                 <input type="range" class="at-voice-field" id="atv-pitch" min="${pLo}" max="${pHi}" value="${p.pitch}"></label>
-            <label>Speed <span class="at-voice-num" id="atv-speed-n">${p.speed}</span> wpm
+            <label class="at-voice-plain">Words per minute <span class="at-voice-num" id="atv-speed-n">${p.speed}</span>
                 <input type="range" class="at-voice-field" id="atv-speed" min="${sLo}" max="${sHi}" value="${p.speed}"></label>
         </div>
         <div class="at-voice-actions">
@@ -4954,17 +4974,33 @@ function renderAdminTtsVoice(bodyEl, kind, id, d) {
         </div>`;
 
     const $ = (s) => bodyEl.querySelector(s);
-    const getParams = () => ({ voice: $('#atv-voice').value, pitch: +$('#atv-pitch').value, speed: +$('#atv-speed').value });
+    const isPlain = () => $('#atv-voice').value.startsWith('plain:');
+    const getParams = () => {
+        const v = $('#atv-voice').value;
+        return { voice: v.startsWith('plain:') ? v.slice(6) : 'en', voice_id: v.startsWith('cat:') ? v.slice(4) : null,
+            pitch: +$('#atv-pitch').value, speed: +$('#atv-speed').value, rate: +$('#atv-rate').value, semitones: +$('#atv-semis').value };
+    };
+    // A robot voice's own pitch and words per minute show only for a robot voice.
+    const paintKind = () => bodyEl.querySelectorAll('.at-voice-plain').forEach(el => { el.hidden = !isPlain(); });
+    paintKind();
+    $('#atv-voice').addEventListener('change', paintKind);
     $('#atv-pitch').addEventListener('input', () => { $('#atv-pitch-n').textContent = $('#atv-pitch').value; });
     $('#atv-speed').addEventListener('input', () => { $('#atv-speed-n').textContent = $('#atv-speed').value; });
+    $('#atv-rate').addEventListener('input', () => { $('#atv-rate-n').textContent = `${(+$('#atv-rate').value).toFixed(2)}×`; });
+    $('#atv-semis').addEventListener('input', () => { const s = +$('#atv-semis').value; $('#atv-semis-n').textContent = `${s > 0 ? '+' : ''}${s}`; });
     bodyEl.querySelectorAll('.at-voice-preset').forEach(b => b.addEventListener('click', () => {
         const pr = JSON.parse(b.dataset.params);
-        // Ensure the preset voice exists as an option, then select it.
+        // The preset's voice (a catalog voice or a robot voice), added to the list if it is not there, then selected.
         const sel = $('#atv-voice');
-        if (![...sel.options].some(o => o.value === pr.voice)) sel.add(new Option(pr.voice + ' (preset)', pr.voice));
-        sel.value = pr.voice;
-        if (pr.pitch != null) { $('#atv-pitch').value = pr.pitch; $('#atv-pitch-n').textContent = pr.pitch; }
-        if (pr.speed != null) { $('#atv-speed').value = pr.speed; $('#atv-speed-n').textContent = pr.speed; }
+        const value = pr.voice_id ? `cat:${pr.voice_id}` : `plain:${pr.voice || 'en'}`;
+        if (![...sel.options].some(o => o.value === value)) sel.add(new Option(`${pr.voice_id || pr.voice} (preset)`, value));
+        sel.value = value;
+        const set = (field, v, text) => { $(field).value = v; $(`${field}-n`).textContent = text; };
+        if (pr.pitch != null) set('#atv-pitch', pr.pitch, pr.pitch);
+        if (pr.speed != null) set('#atv-speed', pr.speed, pr.speed);
+        const r = pr.rate != null ? pr.rate : 1; set('#atv-rate', r, `${Number(r).toFixed(2)}×`);
+        const s = pr.semitones != null ? pr.semitones : 0; set('#atv-semis', s, `${s > 0 ? '+' : ''}${s}`);
+        paintKind();
     }));
     $('#atv-preview').addEventListener('click', async () => {
         const btn = $('#atv-preview'); btn.disabled = true; btn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Playing…';
