@@ -35,13 +35,14 @@
 
     const SANDBOX = 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms';
 
-    const PANEL_MODES = ['panel', 'overlay', 'compact'];
+    const PANEL_MODES = ['panel', 'overlay', 'compact', 'controllers'];
     // 12-01, the owner: the row and the panel are one; pop-out and hide are icons. A stored 'compact' (the old row)
     // opens as the panel.
     const LEGACY_VIEWS = { compact: 'panel' };
     // Where a viewer puts the controls: over the video, a row under it (Bot's compact view), the full panel, or hidden.
     // 'window' (ask 356, 2026-11-11: "can be popped out … and resized"): the full panel in the shared window (ov-window.js).
-    const VIEW_MODES = ['overlay', 'panel', 'window', 'hidden'];
+    // 'controllers': the Controllers tab, setting up a gamepad, flight stick or other device (OpenVibe.Bot ?mode=controllers).
+    const VIEW_MODES = ['overlay', 'panel', 'controllers', 'window', 'hidden'];
     const CHOICE_KEY = 'ov:live:bot-controls';
 
     function embedSrc(botEmbed, mode = null) {
@@ -283,7 +284,10 @@
             const now = Date.now();
             if (now - padLast >= 33 && (!win.document || win.document.hasFocus())) {
                 padLast = now;
-                const state = { axes: [...g.axes].slice(0, 8).map((v) => Math.round(Number(v) * 1000) / 1000 || 0), buttons: [...g.buttons].slice(0, 20).map((b) => !!(b && b.pressed)) };
+                // The device's name and mapping ride along: the panel reads it through that controller's own setup
+                // (OpenVibe.Bot public/controllers.js, the Controllers tab), a flight stick as a flight stick (12-01).
+                const state = { id: String(g.id || '').slice(0, 200), mapping: g.mapping === 'standard' ? 'standard' : '',
+                    axes: [...g.axes].slice(0, 10).map((v) => Math.round(Number(v) * 1000) / 1000 || 0), buttons: [...g.buttons].slice(0, 20).map((b) => !!(b && b.pressed)) };
                 const text = JSON.stringify(state);
                 if (text !== padSent || now - padAt >= 200) { reply(Object.assign({ type: 'ov-bot-pad' }, state)); padSent = text; padAt = now; }
             }

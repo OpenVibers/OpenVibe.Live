@@ -3245,7 +3245,7 @@ function _applyBotEmbed(botEmbed, username) {
         }
         return frame;
     }
-    const MODE_NAME = { overlay: 'on the video', panel: 'under the video', window: 'popped out', hidden: 'hidden' };
+    const MODE_NAME = { overlay: 'on the video', panel: 'under the video', controllers: 'controller setup', window: 'popped out', hidden: 'hidden' };
     // The panel in the shared window (ov-window.js beside the navbar's scripts): moved by its head, sized by its corner,
     // its place and size kept per robot. Closing it puts the panel back under the video.
     function closeWindow() {
@@ -3285,11 +3285,13 @@ function _applyBotEmbed(botEmbed, username) {
     // keeps the sheet on Chat, and the Robot tab offers the panel.
     function pageClasses(mode) {
         if (!pageEl || !pageEl.classList) return;
-        const robotPane = mode === 'panel' && _applyBotEmbed.tab !== 'chat';
+        // The Controllers tab sits where the panel does (under the video; a phone's Robot tab).
+        const underVideo = mode === 'panel' || mode === 'controllers';
+        const robotPane = underVideo && _applyBotEmbed.tab !== 'chat';
         pageEl.classList.toggle('ch-has-bot', !!mode);
-        pageEl.classList.toggle('ch-bot-panel', mode === 'panel');
+        pageEl.classList.toggle('ch-bot-panel', underVideo);
         pageEl.classList.toggle('ch-bot-compact', mode === 'compact');
-        pageEl.classList.toggle('ch-bot-chat', mode === 'panel' && !robotPane);
+        pageEl.classList.toggle('ch-bot-chat', underVideo && !robotPane);
         if (tabs && tabs.querySelectorAll) {
             for (const b of tabs.querySelectorAll('[data-bot-tab]')) b.setAttribute('aria-selected', String((b.dataset.botTab === 'robot') === robotPane));
         }
@@ -3348,7 +3350,7 @@ function _applyBotEmbed(botEmbed, username) {
             clear(box);
             box.hidden = true;
             if (section) section.hidden = false;
-        } else if (mode === 'panel' || mode === 'compact') {
+        } else if (mode === 'panel' || mode === 'compact' || mode === 'controllers') {
             if (slot) { clear(slot); slot.hidden = true; }
             box.hidden = false;
             if (section) section.hidden = false;
