@@ -36,9 +36,12 @@
     const SANDBOX = 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms';
 
     const PANEL_MODES = ['panel', 'overlay', 'compact'];
+    // 12-01, the owner: the row and the panel are one; pop-out and hide are icons. A stored 'compact' (the old row)
+    // opens as the panel.
+    const LEGACY_VIEWS = { compact: 'panel' };
     // Where a viewer puts the controls: over the video, a row under it (Bot's compact view), the full panel, or hidden.
     // 'window' (ask 356, 2026-11-11: "can be popped out … and resized"): the full panel in the shared window (ov-window.js).
-    const VIEW_MODES = ['overlay', 'compact', 'panel', 'window', 'hidden'];
+    const VIEW_MODES = ['overlay', 'panel', 'window', 'hidden'];
     const CHOICE_KEY = 'ov:live:bot-controls';
 
     function embedSrc(botEmbed, mode = null) {
@@ -53,6 +56,8 @@
             if (!PANEL_MODES.includes(mode)) return null;
             u.searchParams.set('mode', mode);
         }
+        // This page already plays the robot's stream: the framed panel draws no second video (OpenVibe.Bot ?video=0).
+        u.searchParams.set('video', '0');
         return u.href;
     }
 
@@ -100,13 +105,17 @@
     function choiceKey(channel, robotId) {
         return `${CHOICE_KEY}:${String(channel || '')}:${String(robotId || '')}`;
     }
-    function validView(mode) { return VIEW_MODES.includes(mode) ? mode : null; }
+    function validView(mode) {
+        const m = LEGACY_VIEWS[mode] || mode;
+        return VIEW_MODES.includes(m) ? m : null;
+    }
     // The streamer's default, except that on a phone held upright the full panel starts on the video (ask 353,
     // 2026-11-11: the panel under the player took the whole screen and the chat could not be reached; Maticus, 11-10:
     // the stick and the head slider over the stream "would be great for phone"). A streamer's row stays a row.
     function defaultMode(botEmbed, { phone = false } = {}) {
         const m = botEmbed && botEmbed.controls_mode;
-        if (m === 'overlay' || m === 'compact') return m;
+        if (m === 'overlay') return m;
+        if (m === 'compact') return 'panel';
         return phone ? 'overlay' : 'panel';
     }
     function effectiveMode(botEmbed, stored, opts) {
