@@ -25,7 +25,7 @@
  * /internal/chat-effects/*   capability live.chat_effects.write — side effects
  *   anon, ip-log, viewer-counts, viewer-snapshots, user-color, ban, approve-ip, channel-settings,
  *   alert-sound, ensure-channel, site-settings, chat-message, ai/mod-command, arena-command,
- *   media-queue, hardware, bench-vote, paste, translate, notify/dm, notify/dm-read, notify/call-invite, asset-sync
+ *   media-queue, hardware, robot-speech, bench-vote, paste, translate, notify/dm, notify/dm-read, notify/call-invite, asset-sync
  *
  * Every effect that acts for a person re-checks that person here (moderator, owner, admin) — Chat
  * checked first; Live does not take its word for it.
@@ -649,6 +649,37 @@ effectsRouter.post('/hardware', async (req, res) => {
             return res.json({ ok: false, reason: err.code, ...(message ? { message } : {}) });
         }
         return res.json({ ok: false, reason: 'robot_unavailable', message: 'The robot service did not answer. Try again in a moment.' });
+    }
+});
+
+// The channel's chat TTS on its robot's speaker (12-02, the owner: "i also plugged in a usb speaker. make it so tts gets
+// read outloud off that … the speech should come from openvibe.live site since users equip their voices"). OpenVibe.Chat
+// sends each TTS clip as it plays to the room, in the voice the person equipped, and the robot the channel is bound to
+// (channels.bot_robot_id) plays it as well: Bot's POST /robots/:id/speech for the channel's owner, where Bot checks the
+// robot is theirs (or they are a Mod of it) and has a speaker. A channel with no robot answers `no_robot`, which Chat
+// remembers for a while.
+const ROBOT_SPEECH_MAX = 1000 * 1024;
+effectsRouter.post('/robot-speech', async (req, res) => {
+    const b = req.body || {};
+    const audio = typeof b.audio === 'string' ? b.audio : '';
+    if (!audio || audio.length > ROBOT_SPEECH_MAX) return fail(res, 400, 'audio must be base64, at most 1000 KB');
+    const owner = await db.getUserById(int(b.streamer_user_id));
+    if (!owner) return res.json({ ok: false, reason: 'no_user' });
+    const channel = await db.getChannelByUserId(owner.id);
+    if (!channel || !channel.bot_robot_id) return res.json({ ok: false, reason: 'no_robot' });
+    const subject = await require('../auth/identity-sync').subjectOf(owner.id);
+    if (!subject) return res.json({ ok: false, reason: 'no_subject' });
+    const bot = require('../bot/bot-client');
+    try {
+        const out = await bot.speech(channel.bot_robot_id, subject, {
+            id: typeof b.tts_key === 'string' || typeof b.tts_key === 'number' ? `tts-${String(b.tts_key).slice(0, 56)}` : undefined,
+            text: String(b.text || '').slice(0, 200), audio_b64: audio, mime: String(b.mime || 'audio/mpeg').slice(0, 40),
+            from: String(b.username || '').slice(0, 40),
+        });
+        return res.json({ ok: true, result: (out && out.result) || 'sent' });
+    } catch (err) {
+        if (err instanceof bot.BotRefusal) return res.json({ ok: false, reason: err.code });
+        return res.json({ ok: false, reason: 'robot_unavailable' });
     }
 });
 

@@ -1151,7 +1151,28 @@ const waitFor = async (pred, what, ms = 3000) => {
                 const pressedLine = await hw({ from_user_id: viewer, command: 'button:line' });
                 assert.strictEqual(pressedLine.body.ok, true, 'no line here: the word is its button');
                 assert.deepStrictEqual(seen.slice(n6).map((x) => x.url.replace(`/api/v1/robots/${ROBOT}/`, '')), ['queue/join', 'commands']);
+                // The channel's chat TTS on its robot's speaker (12-02): Chat sends the clip it made, in the voice the
+                // person equipped; Bot gets it for the channel's owner, who must own the robot (Bot checks).
+                await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', '502', 'usr_01J9SSSSSSSSSSSSSSSSSSSSSS')").run(streamer);
+                const speak = (body) => call('POST', '/internal/chat-effects/robot-speech', { token: WRITE, body: { streamer_user_id: streamer, audio: 'SUQzBA==', mime: 'audio/mpeg', text: 'hello robot', username: 'maticus', tts_key: 'm1', ...body } });
+                answer = { status: 200, body: { robot_id: ROBOT, result: 'sent' } };
+                const spoke = await speak({});
+                assert.deepStrictEqual(spoke.body, { ok: true, result: 'sent' });
+                const clip = seen.at(-1);
+                assert.strictEqual(clip.url, `/api/v1/robots/${ROBOT}/speech`);
+                assert.strictEqual(clip.subject, 'usr_01J9SSSSSSSSSSSSSSSSSSSSSS', 'for the channel\'s owner');
+                assert.deepStrictEqual(clip.body, { id: 'tts-m1', text: 'hello robot', audio_b64: 'SUQzBA==', mime: 'audio/mpeg', from: 'maticus' });
+                answer = { status: 409, body: { code: 'bot.no_speaker', detail: 'the robot has no speaker' } };
+                assert.deepStrictEqual((await speak({})).body, { ok: false, reason: 'bot.no_speaker' });
+                answer = { status: 503, body: {} };
+                assert.strictEqual((await speak({})).body.reason, 'robot_unavailable');
+                assert.strictEqual((await speak({ audio: '' })).status, 400, 'no clip');
+                assert.strictEqual((await call('POST', '/internal/chat-effects/robot-speech', { body: { streamer_user_id: streamer, audio: 'SUQz' } })).status, 401, 'Chat\'s write grant only');
                 await d.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);
+                const n7 = seen.length;
+                assert.strictEqual((await speak({})).body.reason, 'no_robot', 'a channel with no robot');
+                assert.strictEqual(seen.length, n7, 'and Bot is not asked');
+                await d.prepare("DELETE FROM linked_accounts WHERE user_id = ? AND service_user_id = '502'").run(streamer);
             } finally {
                 stub.close();
                 for (const k of ENV) { if (before[k] === undefined) delete process.env[k]; else process.env[k] = before[k]; }
