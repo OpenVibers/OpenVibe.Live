@@ -46,4 +46,62 @@ async function page(req, res) {
     res.set('Content-Security-Policy', `default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors ${(await frameSites()).join(' ')}; base-uri 'none'; form-action 'none'`);
     res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html').send(html(await frameSites()));
 }
-module.exports = { page, frameSites, html, FALLBACK_SITES };
+/**
+ * A stream's popout (12-02, the owner: "a popout version of the stream … not include any of the chat or page javascript
+ * … i can use this as a browser source or others can too where it only shows the cam … just sound and video. full
+ * screen. make it so you can still adjust volume"). /@user/popout is the channel's live stream, /@user/<slot>/popout
+ * that slot's (its slug, as /@alex/adeept/popout, or its number): the site's player (stream-player.js) and
+ * public/js/stream-popout.js, nothing else, filling the window, with a volume control that shows while the mouse moves.
+ * Any page may frame it, and a browser source loads it on its own.
+ */
+const SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,39}$/;
+const escHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const VOLUME_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9z"/><path class="pv-wave" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path class="pv-x" d="M16 9l5 6M21 9l-5 6"/></svg>';
+function popoutHtml({ username, slot = null, title = '' }) {
+    const label = slot ? `${username}/${slot.slug || slot.id}` : username;
+    const cfg = JSON.stringify({ username, slotId: slot ? slot.id : null, label: `@${label}` }).replace(/</g, '\\u003c');
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escHtml(title || `@${label}`)} · OpenVibe Live</title>`
+        + '<style>*{box-sizing:border-box}html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui,sans-serif;overflow:hidden}'
+        + '#video-container{position:relative;display:grid;place-items:center}#video-canvas,#video-element{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}'
+        + '.video-placeholder{position:absolute;inset:0;z-index:1}.player-internals{display:none!important}'
+        + '#offline{position:relative;z-index:2;color:rgba(255,255,255,.55);font-size:13px}#offline[hidden],#gate[hidden]{display:none}'
+        + '#gate{position:absolute;inset:0;z-index:10;display:grid;place-content:center;gap:10px;text-align:center;padding:22px;background:#111}#gate button{padding:10px 16px;border-radius:999px;border:0;font:inherit;font-weight:700;cursor:pointer}'
+        + 'body:not(.pv-awake){cursor:none}'
+        + '.pv{position:fixed;right:max(14px,env(safe-area-inset-right));bottom:max(14px,env(safe-area-inset-bottom));z-index:20;display:flex;align-items:center;gap:8px;padding:6px 12px 6px 6px;border-radius:999px;'
+        + 'background:rgba(8,12,22,.6);border:1px solid rgba(255,255,255,.16);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);opacity:0;transform:translateY(6px);transition:opacity .2s,transform .2s;pointer-events:none}'
+        + 'body.pv-awake .pv,.pv:focus-within{opacity:1;transform:none;pointer-events:auto}'
+        + '.pv button{display:grid;place-items:center;width:36px;height:36px;padding:0;border:0;border-radius:50%;background:transparent;color:#fff;cursor:pointer}.pv button:hover{background:rgba(255,255,255,.14)}'
+        + '.pv svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.pv svg path:first-child{fill:currentColor}'
+        + '.pv .pv-x{display:none}.pv button[data-muted="true"] .pv-x{display:inline}.pv button[data-muted="true"] .pv-wave{display:none}'
+        + '.pv input{width:min(140px,28vw);accent-color:#fff;cursor:pointer}'
+        + '.pv :focus-visible{outline:2px solid #fff;outline-offset:2px}'
+        + '@media (prefers-reduced-motion:reduce){.pv{transition:none}}</style></head>'
+        + '<body><main id="video-container" class="video-container"><div class="video-placeholder" style="display:none"></div>'
+        + '<canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline autoplay style="display:none"></video>'
+        + '<p id="offline" hidden></p>'
+        + '<section id="gate" hidden><h2>18+ content</h2><p>You must be 18 or older to view this stream.</p><button id="continue" type="button">I\'m 18+, continue</button></section>'
+        + '<div class="player-internals" aria-hidden="true"><button id="btn-play-pause"></button><button id="btn-volume" class="volume"></button><input id="volume-slider" type="range" value="75"><button id="btn-fullscreen"></button><button id="btn-clip"></button></div>'
+        + '</main>'
+        + `<div class="pv" id="pv" role="group" aria-label="Volume"><button type="button" id="pv-mute" aria-label="Mute">${VOLUME_ICON}</button><input id="pv-vol" type="range" min="0" max="100" step="1" value="75" aria-label="Volume"></div>`
+        + `<script>window.__OV_POPOUT=${cfg}</script><script src="/js/stream-player.js" defer></script><script src="/js/stream-popout.js" defer></script></body></html>`;
+}
+async function popout(req, res) {
+    const username = String(req.params.username || '').replace(/^@/, '');
+    const slotParam = req.params.slot != null ? String(req.params.slot) : null;
+    if (!/^[A-Za-z0-9_]{3,24}$/.test(username) || (slotParam != null && !SLOT_RE.test(slotParam))) return res.sendStatus(404);
+    const db = require('../db/database');
+    const user = await db.getUserByUsername(username).catch(() => null);
+    if (!user) return res.sendStatus(404);
+    let slot = null;
+    if (slotParam != null) {
+        slot = /^\d+$/.test(slotParam)
+            ? await db.get('SELECT id, slug, title FROM managed_streams WHERE user_id = ? AND id = ?', [user.id, Number(slotParam)]).catch(() => null)
+            : await db.get('SELECT id, slug, title FROM managed_streams WHERE user_id = ? AND lower(slug) = lower(?)', [user.id, slotParam]).catch(() => null);
+        if (!slot) return res.sendStatus(404);
+    }
+    res.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors *; base-uri 'none'; form-action 'none'");
+    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html')
+        .send(popoutHtml({ username: user.username, slot, title: slot ? slot.title : (user.display_name || user.username) }));
+}
+
+module.exports = { page, popout, popoutHtml, frameSites, html, FALLBACK_SITES };

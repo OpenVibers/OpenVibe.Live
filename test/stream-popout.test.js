@@ -1,0 +1,57 @@
+'use strict';
+// A stream's popout (12-02, the owner: "a popout version of the stream … not include any of the chat or page javascript
+// … i can use this as a browser source … just sound and video. full screen. make it so you can still adjust volume"):
+// /@user/popout and /@user/<slot>/popout (a slug or a number) serve only the player and the popout script, a volume
+// control, and may be framed or loaded as a browser source.
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+const dbPath = require.resolve('../server/db/database');
+const old = require.cache[dbPath];
+const SLOTS = [{ id: 265, user_id: 1, slug: 'adeept', title: 'Adeept' }, { id: 1, user_id: 1, slug: 'irl', title: 'Yo' }];
+require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: {
+    getUserByUsername: async (name) => (String(name).toLowerCase() === 'alex' ? { id: 1, username: 'alex', display_name: 'Alex' } : null),
+    get: async (sql, params) => {
+        if (/AND id = \?/.test(sql)) return SLOTS.find((s) => s.user_id === params[0] && s.id === params[1]) || null;
+        if (/lower\(slug\)/.test(sql)) return SLOTS.find((s) => s.user_id === params[0] && s.slug === String(params[1]).toLowerCase()) || null;
+        return null;
+    },
+} };
+const embed = require('../server/streaming/channel-embed');
+const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers[k] = v; return this; }, sendStatus(n) { this.statusCode = n; return this; }, type() { return this; }, send(b) { this.body = b; return this; } });
+
+(async () => {
+    const bySlug = response();
+    await embed.popout({ params: { username: 'alex', slot: 'adeept' } }, bySlug);
+    assert.strictEqual(bySlug.statusCode, 200);
+    assert.match(bySlug.body, /window\.__OV_POPOUT=\{"username":"alex","slotId":265,"label":"@alex\/adeept"\}/, 'the slot by its slug');
+    assert.match(bySlug.body, /<title>Adeept · OpenVibe Live<\/title>/);
+    const scripts = [...bySlug.body.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepStrictEqual(scripts, ['/js/stream-player.js', '/js/stream-popout.js'], 'the player and the popout, no chat and no page script');
+    assert.ok(/id="pv-vol" type="range"/.test(bySlug.body) && bySlug.body.includes('id="pv-mute"'), 'a volume and a mute');
+    assert.match(bySlug.headers['Content-Security-Policy'], /frame-ancestors \*/, 'any page may frame it');
+    assert.ok(!/muted autoplay/.test(bySlug.body), 'sound on by default (a browser source plays it)');
+
+    const byNumber = response();
+    await embed.popout({ params: { username: 'alex', slot: '265' } }, byNumber);
+    assert.match(byNumber.body, /"slotId":265/, 'the slot by its number');
+    const channel = response();
+    await embed.popout({ params: { username: 'alex' } }, channel);
+    assert.match(channel.body, /"slotId":null/, 'the channel: its live stream');
+    for (const [params, why] of [[{ username: 'alex', slot: 'nope' }, 'no such slot'], [{ username: 'nobody1', slot: 'adeept' }, 'no such person'], [{ username: 'alex', slot: '../x' }, 'a bad slot']]) {
+        const r = response();
+        await embed.popout({ params }, r);
+        assert.strictEqual(r.statusCode, 404, why);
+    }
+
+    const client = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'stream-popout.js'), 'utf8');
+    assert.match(client, /String\(s\.managed_stream_id\) === slotId/, 'plays the slot asked for, not the channel\'s first stream');
+    assert.match(client, /setVolume\(v \/ 100, \{ muted: v === 0 \}\)/, 'the player\'s own volume (every kind of stream)');
+    assert.match(client, /ArrowUp[\s\S]*ArrowDown[\s\S]*'m'[\s\S]*'f'/, 'keys: volume, mute, full screen');
+    const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
+    assert.ok(index.indexOf("'/@:username/:slot/popout'") > -1 && index.indexOf("'/@:username/:slot/popout'") < index.indexOf("app.get('*'"), 'the route comes before the page fallback');
+
+    if (old) require.cache[dbPath] = old; else delete require.cache[dbPath];
+    console.log('stream popout: all checks passed');
+})().catch((e) => { console.error(e); process.exit(1); });
