@@ -48,3 +48,50 @@
     .vc-dock-grid { --vc-dock-h: 120px; }
     .vc-mini-bar.vc-dock-small .vc-dock-grid { --vc-dock-h: 80px; }
 }
+
+
+/* ── The whole call over the page (12-02, the owner: "clicking the fullscreen doesnt actually open the gui"): the dock
+   grows to the window, every tile large, the controls under them. ─────────────────────────────────────────────── */
+.vc-mini-bar.vc-full {
+    inset: 0; left: 0; right: 0; bottom: 0; max-width: none; z-index: 10050; border-radius: 0; border: 0;
+    padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    background: var(--bg-primary, #0b0f19); gap: 16px; font-size: 0.95rem;
+}
+html.vc-full-open { overflow: hidden; }
+#vc-mini-bar.vc-full .vc-dock-grid {
+    display: grid; flex: 1 1 auto; min-height: 0; overflow: auto; align-content: center; gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+}
+.vc-mini-bar.vc-full .vc-dock-grid .call-participant-tile { width: 100%; height: auto; aspect-ratio: 16 / 9; font-size: 0.9rem; }
+.vc-mini-bar.vc-full .vc-dock-grid .call-avatar { width: min(30%, 120px); font-size: 2rem; }
+.vc-mini-bar.vc-full .vc-dock-grid .call-participant-label { font-size: 0.9rem; padding: 4px 10px; }
+.vc-mini-bar.vc-full .vc-mini-row { justify-content: center; flex-wrap: wrap; gap: 10px 16px; }
+.vc-mini-bar.vc-full .vc-mini-btn { min-width: 48px; min-height: 48px; border-radius: 50%; font-size: 1.05rem; display: inline-grid; place-items: center; }
+.vc-mini-bar.vc-full .vc-mini-btn.vc-mini-leave { border-radius: 24px; padding: 0 20px; background: var(--danger, #dc2626); color: #fff; border-color: transparent; }
+.vc-mini-bar.vc-full #vc-mini-size { display: none; }
+.vc-mini-btn[aria-pressed="true"], .vc-mini-btn[aria-expanded="true"] { background: var(--accent-strong, #3472d8); border-color: transparent; color: var(--on-accent-strong, #fff); }
+.vc-mini-btn:focus-visible { outline: 2px solid var(--accent, #6366f1); outline-offset: 2px; }
+
+/* The call's settings: a small card above the bar's controls (from the bottom on a phone). */
+.vc-mini-bar { position: fixed; }
+.vc-dock-settings {
+    position: absolute; right: 0; bottom: calc(100% + 8px); width: min(320px, calc(100vw - 32px)); display: grid; gap: 10px;
+    padding: 14px; border-radius: 14px; background: var(--bg-secondary, #1a1a2e); border: 1px solid var(--border, #333);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); z-index: 2; animation: vc-pop .16s ease-out;
+}
+.vc-dock-settings[hidden] { display: none; }
+.vc-dock-settings-title { margin: 0; font-weight: 700; }
+.vc-dock-setting { display: grid; gap: 4px; min-width: 0; }
+.vc-dock-setting[hidden] { display: none; }
+.vc-dock-setting-name { font-size: 0.8rem; color: var(--text-secondary, #aab); }
+.vc-dock-setting select { width: 100%; min-height: 40px; }
+.vc-dock-settings-close { justify-self: end; min-height: 40px; padding: 0 16px; border-radius: 20px; border: 1px solid var(--border, #333); background: var(--bg-tertiary, #252540); color: var(--text-primary); cursor: pointer; font: inherit; font-weight: 600; }
+.vc-mini-bar.vc-full .vc-dock-settings { right: 50%; transform: translateX(50%); bottom: calc(48px + 32px); }
+@keyframes vc-pop { from { opacity: 0; transform: translateY(6px); } }
+.vc-mini-bar.vc-full .vc-dock-settings { animation: none; }
+html[data-ov-motion="off"] .vc-dock-settings { animation: none; }
+@media (prefers-reduced-motion: reduce) { .vc-dock-settings { animation: none; } }
+@media (max-width: 600px) {
+    .vc-dock-settings { position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); width: auto; }
+    .vc-mini-bar.vc-full .vc-dock-settings { transform: none; right: 12px; }
+}

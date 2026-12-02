@@ -172,6 +172,7 @@ function _loadCallUserSettings() {
         const saved = JSON.parse(raw);
         if (typeof saved.selectedMic === 'string' && saved.selectedMic) callState.selectedMic = saved.selectedMic;
         if (typeof saved.selectedCam === 'string' && saved.selectedCam) callState.selectedCam = saved.selectedCam;
+        if (typeof saved.selectedSpeaker === 'string' && saved.selectedSpeaker) callState.selectedSpeaker = saved.selectedSpeaker;
         if (['open', 'ptt', 'vad'].includes(saved.inputMode)) callState.inputMode = saved.inputMode;
         if (typeof saved.pttKey === 'string' && saved.pttKey) callState.pttKey = saved.pttKey;
         const threshold = Number(saved.vadThreshold);
@@ -184,6 +185,7 @@ function _saveCallUserSettings() {
         localStorage.setItem('openvibe_call_settings', JSON.stringify({
             selectedMic: callState.selectedMic,
             selectedCam: callState.selectedCam,
+            selectedSpeaker: callState.selectedSpeaker,
             inputMode: callState.inputMode,
             pttKey: callState.pttKey,
             vadThreshold: callState.vadThreshold,
@@ -1599,6 +1601,10 @@ function _attachPeerAudioTrack(peerId, peer, track) {
         peer.audioEl.setAttribute('autoplay', '');
         peer.audioEl.setAttribute('playsinline', '');
         document.body.appendChild(peer.audioEl);
+        // The speaker this person chose in the call's settings (12-02), where the browser can choose one.
+        if (callState.selectedSpeaker && callState.selectedSpeaker !== 'default' && typeof peer.audioEl.setSinkId === 'function') {
+            peer.audioEl.setSinkId(callState.selectedSpeaker).catch(() => {});
+        }
     }
 
     // Create a fresh MediaStream for the audio element to force the browser to
