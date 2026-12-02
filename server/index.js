@@ -892,6 +892,8 @@ app.get('/embed/x-timeline', require('./social/routes').xTimelinePage);
 // An agent stream's embed for the task page and the Dock (Agent Streams S1): standalone, first-party frames only.
 app.get('/embed/agent/:id', require('./agent-streams/pages').embed);
 app.get('/embed/:username', require('./streaming/channel-embed').page);
+// A stream's popout: only its picture and sound, the whole window, a volume (12-02; a browser source or a window).
+app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
 app.use('/api/comments', commentRoutes);
 app.use('/api/admin/openre', require('./openre/routes'));
