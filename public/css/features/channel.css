@@ -2086,6 +2086,14 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .ch-bot-overlay-slot { position: absolute; left: 0; right: 0; top: 0; bottom: var(--ch-bot-bar-h, 64px); z-index: 4; pointer-events: none; }
 .ch-bot-overlay-slot[hidden] { display: none; }
 .ch-bot-overlay-slot iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: auto; }
+/* The browser's "Tap for sound" layer (z-index 20) covers the picture, and so the robot's controls: the first press on
+   the horn, the lights or a stick only turned the sound on, and every time the stream restarted (the robot
+   reconnecting) the layer came back (the owner, 2026-12-03: "the honking doesnt work and led lights dont change …
+   sometimes it does sometimes it doesnt"). Over a robot the layer takes no press of its own, so a press on a control
+   reaches the frame; a press anywhere on the picture still turns the sound on (stream-player.js listens on the whole
+   page) and the pill stays a button. */
+#page-channel.ch-bot-overlay .unmute-overlay { pointer-events: none; }
+#page-channel.ch-bot-overlay .unmute-overlay .unmute-pill { pointer-events: auto; cursor: pointer; }
 /* The player's small switch: one 40 px robot button that opens the three choices, so the bar keeps its room on a
    phone (the old select was wide enough to push the clip button out at 360 px). */
 .ch-bot-mode-inline { position: relative; display: inline-flex; align-items: center; }

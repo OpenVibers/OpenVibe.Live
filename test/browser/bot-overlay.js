@@ -105,6 +105,35 @@ async function pickOverlay(page) {
             if (m.fold && m.zFold != null) assert.ok(m.zSlot < m.zFold, `and under the chat fold button (${m.zSlot} < ${m.zFold})`);
             assert.ok(m.clip && /M\s*\d+\s+\d+/.test(m.clip), `the frame is clipped to its controls (${m.clip})`);
             assert.ok(m.cardLine && !m.cardFrame, 'the card under the player is the one-line state, not a second frame');
+            // The browser's "Tap for sound" layer over the picture lets a press on a control through to the frame
+            // (the owner, 2026-12-03: the horn and lights worked only sometimes), and its pill is still a button.
+            const layer = await page.evaluate((clip) => {
+                const box = document.getElementById('video-container');
+                let made = false;
+                let ov = document.getElementById('unmute-overlay');
+                if (!ov) {
+                    made = true;
+                    ov = document.createElement('div');
+                    ov.id = 'unmute-overlay';
+                    ov.className = 'unmute-overlay';
+                    ov.innerHTML = '<span class="unmute-pill">Tap for sound</span>';
+                    box.appendChild(ov);
+                }
+                ov.style.display = '';
+                ov.style.pointerEvents = '';
+                const frame = document.querySelector('#ch-bot-overlay-slot iframe');
+                const fr = frame.getBoundingClientRect();
+                const r = /M\s*(\d+)\s+(\d+)\s*H\s*(\d+)\s*V\s*(\d+)/.exec(clip);
+                const x = fr.left + (Number(r[1]) + Number(r[3])) / 2;
+                const y = fr.top + (Number(r[2]) + Number(r[4])) / 2;
+                const atControl = document.elementFromPoint(x, y);
+                const pill = ov.querySelector('.unmute-pill').getBoundingClientRect();
+                const atPill = document.elementFromPoint(pill.left + 4, pill.top + pill.height / 2);
+                if (made) ov.remove();
+                return { atControl: atControl && atControl.tagName, atPill: atPill && atPill.className };
+            }, m.clip);
+            assert.strictEqual(layer.atControl, 'IFRAME', `a press on a robot control reaches the frame through the sound layer (got ${layer.atControl})`);
+            assert.ok(/unmute-pill/.test(layer.atPill || ''), `the "Tap for sound" pill is still a button (got ${layer.atPill})`);
             // A press in the middle of the picture must reach the player, not the transparent frame.
             const cx = m.player.x + m.player.width / 2;
             const cy = m.player.y + m.player.height / 2;

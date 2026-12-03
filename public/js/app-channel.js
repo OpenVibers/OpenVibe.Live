@@ -3291,6 +3291,8 @@ function _applyBotEmbed(botEmbed, username) {
         pageEl.classList.toggle('ch-has-bot', !!mode);
         pageEl.classList.toggle('ch-bot-panel', underVideo);
         pageEl.classList.toggle('ch-bot-compact', mode === 'compact');
+        // The controls over the picture: the sound's tap layer lets presses through to them (channel.css).
+        pageEl.classList.toggle('ch-bot-overlay', mode === 'overlay');
         pageEl.classList.toggle('ch-bot-chat', underVideo && !robotPane);
         if (tabs && tabs.querySelectorAll) {
             for (const b of tabs.querySelectorAll('[data-bot-tab]')) b.setAttribute('aria-selected', String((b.dataset.botTab === 'robot') === robotPane));
