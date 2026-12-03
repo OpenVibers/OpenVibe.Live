@@ -2530,7 +2530,9 @@
 .bc-live-badge i { animation: pulse-live 1.5s infinite; }
 .bc-rs-control .bc-restream-detail { flex-basis: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 /* On a phone's full page the live controls are a grid of tiles (icon over a short label), not a column of thirteen
-   full-width bars; ending the stream keeps its own full-width row. */
+   full-width bars. Ending the stream is one of the tiles, red, first: no full-width red bar (Maticus, 12-03: "big ass
+   red End stream button on mobile is back"; the owner's rule since 11-30: "there is a small red End button and that's
+   fine"). */
 @media (max-width: 768px) {
     .bc-ctrl-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
     .bc-ctrl-btn {
@@ -2538,7 +2540,6 @@
         font-size: 0.78rem; line-height: 1.2; text-align: center; box-shadow: none;
     }
     .bc-ctrl-btn i { font-size: 1.05rem; }
-    .bc-ctrl-btn-danger { grid-column: 1 / -1; flex-direction: row; min-height: 48px; font-size: 0.95rem; }
 }
 
 /* ── The live studio on a phone (public/js/broadcast-studio.js) ──
@@ -3178,10 +3179,11 @@ html[data-ov-motion=off] .bc-clip-name-timer{display: none}
     #bc-browser-broadcast .bc-controls { overflow: visible; }
     /* The buttons: two to a row, icon beside the words (three tall tiles to a row wrapped "Skip spoken message"). */
     .bc-ctrl-buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .bc-ctrl-btn:not(.bc-ctrl-btn-danger) {
+    /* Stop Stream too: one red button of the same size, never a bar across the page (Maticus, 12-03). */
+    .bc-ctrl-btn {
         flex-direction: row; justify-content: flex-start; gap: 10px; min-height: 48px; padding: 8px 12px; text-align: left; font-size: 0.84rem;
     }
-    .bc-ctrl-btn:not(.bc-ctrl-btn-danger) i { width: 18px; flex: none; text-align: center; font-size: 0.95rem; }
+    .bc-ctrl-btn i { width: 18px; flex: none; text-align: center; font-size: 0.95rem; }
 }
 
 /* The info bar's count is a button: a tap lists where people are watching. On a phone that list replaces the badges. */
