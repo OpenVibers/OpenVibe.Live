@@ -75,6 +75,8 @@ function popoutHtml({ username, slot = null, title = '' }) {
         + '.pv .pv-x{display:none}.pv button[data-muted="true"] .pv-x{display:inline}.pv button[data-muted="true"] .pv-wave{display:none}'
         + '.pv input{width:min(140px,28vw);accent-color:#fff;cursor:pointer}'
         + '.pv :focus-visible{outline:2px solid #fff;outline-offset:2px}'
+        + '.pv-fill #video-canvas,.pv-fill #video-element{object-fit:cover}'
+        + 'html.pv-clear,.pv-clear body,.pv-clear #video-container{background:transparent}'
         + '@media (prefers-reduced-motion:reduce){.pv{transition:none}}</style></head>'
         + '<body><main id="video-container" class="video-container"><div class="video-placeholder" style="display:none"></div>'
         + '<canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline autoplay style="display:none"></video>'
