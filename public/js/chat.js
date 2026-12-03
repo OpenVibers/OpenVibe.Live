@@ -1331,11 +1331,18 @@ function _chatTrim(container, max) {
 }
 
 // Name/hat effects animate only while their row is on screen; 500 glitching names in scrollback
-// cost a style recalculation every frame for nothing.
+// cost a style recalculation every frame for nothing. And only the newest few (fx-live): most effects animate a
+// filter, a shadow, a background or the text, which the compositor cannot run, so each one repaints the whole page
+// every frame (12-02, a viewer: "its spiking my cpu": five 2fat names on screen kept half a core busy). An older
+// row rests on its styled look; hovering it plays its effect (cosmetics.css).
+const CHAT_FX_LIVE = 3;
+const _chatFxLive = [];
 let _chatFxIO = null;
 function _chatFxObserve(el) {
     if (!('IntersectionObserver' in window)) return;
-    el.classList.add('has-fx');
+    el.classList.add('has-fx', 'fx-live');
+    _chatFxLive.push(el);
+    while (_chatFxLive.length > CHAT_FX_LIVE) _chatFxLive.shift().classList.remove('fx-live');
     if (!_chatFxIO) {
         _chatFxIO = new IntersectionObserver((entries) => {
             for (const e of entries) e.target.classList.toggle('fx-on', e.isIntersecting);
