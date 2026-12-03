@@ -18,4 +18,10 @@ const studio = fs.readFileSync(path.join(__dirname, '..', 'public/js/broadcast-s
 assert.ok(studio.includes("if (ready && localStream()) mode = null;"), 'live: no dock');
 assert.ok(!studio.includes("textContent = 'End stream'"), 'the dock never says End stream');
 assert.ok(/class: 'bcs-end', id: 'bcs-end', onclick: openConfirm \}, 'End'/.test(studio), 'the small End stays');
+// The full page behind the studio (left with "Full page", or a camera slow to start): its Stop Stream is one red tile in
+// the grid on a phone, never a full-width bar (Maticus, 12-03: "big ass red End stream button on mobile is back").
+const phone = css.slice(css.indexOf('.bc-ctrl-buttons { display: grid;'));
+const phoneRules = phone.slice(0, phone.indexOf('\n}\n'));
+assert.ok(!/\.bc-ctrl-btn-danger \{[^}]*grid-column/.test(phoneRules), 'Stop Stream does not span the row on a phone');
+assert.ok(!/\.bc-ctrl-btn-danger \{[^}]*grid-column: 1 \/ -1/.test(css), 'nor anywhere else');
 console.log('go live dock: setting up keeps the app bar; the dock sits above it and never covers the last fields; live, only the small End');
