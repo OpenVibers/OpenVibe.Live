@@ -4,11 +4,18 @@
  */
 
 /* Name effects: openvibe-shared's items.css (v2, 4.289.0; linked from index.html before this file). What stays here is
-   the chat's own: a one-of-a-kind's reels hold still until its message is on screen (chat.js sets fx-on). */
-.chat-msg.has-fx:not(.fx-on) .name-fx-vegas::before,
-.chat-msg.has-fx:not(.fx-on) .name-fx-vegas::after { animation-play-state: paused !important; }
-.chat-msg.has-fx:not(.fx-on) .name-fx-twofat::before,
-.chat-msg.has-fx:not(.fx-on) .name-fx-twofat::after { animation-play-state: paused !important; }
+   the chat's own: a row's name and hat effects run only while it is on screen (chat.js fx-on) and among the newest
+   three effect rows (fx-live); the rest hold still on their styled look until hovered. Most effects animate what the
+   compositor cannot (filter, text-shadow, background-position, content), so every running one repaints the page each
+   frame (12-02: a viewer's CPU spiked with five 2fat names on screen). */
+.chat-msg.has-fx:not(.fx-on):not(:hover) [class*="name-fx-"],
+.chat-msg.has-fx:not(.fx-on):not(:hover) [class*="name-fx-"]::before,
+.chat-msg.has-fx:not(.fx-on):not(:hover) [class*="name-fx-"]::after,
+.chat-msg.has-fx:not(.fx-on):not(:hover) .chat-hat,
+.chat-msg.has-fx:not(.fx-live):not(:hover) [class*="name-fx-"],
+.chat-msg.has-fx:not(.fx-live):not(:hover) [class*="name-fx-"]::before,
+.chat-msg.has-fx:not(.fx-live):not(:hover) [class*="name-fx-"]::after,
+.chat-msg.has-fx:not(.fx-live):not(:hover) .chat-hat { animation-play-state: paused !important; }
 
 /* ══════════════════════════════════════════════════════════════
    PARTICLE EFFECTS — spawned around chat usernames
