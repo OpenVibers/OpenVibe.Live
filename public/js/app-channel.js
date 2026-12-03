@@ -3237,6 +3237,11 @@ function _applyBotEmbed(botEmbed, username) {
                     pageClasses(null);
                 },
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
+                onStage: (d) => {
+                    if (!d || !d.game || _applyBotEmbed.stageGame === robotId) return;
+                    _applyBotEmbed.stageGame = robotId;
+                    if (_applyBotEmbed.mode === 'panel' && !BotEmbed.readChoice(window, username, robotId)) _applyBotEmbed.render();
+                },
                 onFocusPlayer: () => {
                     const v = document.getElementById('video-container');
                     if (v && v.focus) { try { v.focus({ preventScroll: true }); } catch { v.focus(); } }
@@ -3330,7 +3335,11 @@ function _applyBotEmbed(botEmbed, username) {
     }
     function render() {
         if (typeof BotEmbed === 'undefined') return;
-        const mode = BotEmbed.effectiveMode(botEmbed, BotEmbed.readChoice(window, username, robotId), { phone: !!(phoneMq && phoneMq.matches) });
+        const stored = BotEmbed.readChoice(window, username, robotId);
+        let mode = BotEmbed.effectiveMode(botEmbed, stored, { phone: !!(phoneMq && phoneMq.matches) });
+        // A robot whose stage has a game (Shrimp Quest, 12-03) is played over the video: that is where it starts for a
+        // viewer who has not chosen where the controls go. Their own choice still wins, and is never written for them.
+        if (!stored && mode === 'panel' && _applyBotEmbed.stageGame === robotId) mode = 'overlay';
         _applyBotEmbed.mode = mode;
         _applyBotEmbed.frame = null;
         _applyBotEmbed.botEmbed = botEmbed;

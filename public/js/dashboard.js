@@ -885,6 +885,12 @@ async function loadBotEmbedSetting() {
         document.getElementById('dash-bot-robot-id').value = be.robot_id || '';
         const mode = document.getElementById('dash-bot-controls-mode');
         if (mode) mode.value = ['overlay', 'compact'].includes(be.controls_mode) ? be.controls_mode : 'panel';
+        // The bound robot's Stage page on OpenVibe.Bot (12-03): games, counts, pictures and buttons over the stream.
+        const stage = document.getElementById('dash-bot-stage-link');
+        if (stage && be.robot_id && typeof be.url === 'string' && /^https:\/\/[^/]+\/panel\/[^/]+\/embed$/.test(be.url)) {
+            stage.href = be.url.replace(/\/embed$/, '/stage');
+            stage.textContent = 'Make your stage on OpenVibe.Bot';
+        }
         card.style.display = '';
     } catch { card.style.display = 'none'; }
 }
