@@ -46,6 +46,11 @@ const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers
     }
 
     const client = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'stream-popout.js'), 'utf8');
+    // A browser source: ?fit=cover fills the frame, ?bg=transparent clears the bars (the owner, 12-02: "a fullscreen thing i can put in obs").
+    assert.match(client, /fit=cover/);
+    assert.match(client, /bg=transparent/);
+    assert.match(bySlug.body, /\.pv-fill #video-canvas,\.pv-fill #video-element\{object-fit:cover\}/);
+    assert.match(bySlug.body, /html\.pv-clear,\.pv-clear body,\.pv-clear #video-container\{background:transparent\}/);
     assert.match(client, /String\(s\.managed_stream_id\) === slotId/, 'plays the slot asked for, not the channel\'s first stream');
     assert.match(client, /setVolume\(v \/ 100, \{ muted: v === 0 \}\)/, 'the player\'s own volume (every kind of stream)');
     assert.match(client, /ArrowUp[\s\S]*ArrowDown[\s\S]*'m'[\s\S]*'f'/, 'keys: volume, mute, full screen');

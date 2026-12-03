@@ -6,7 +6,8 @@
  * /@user/<slot>/popout that slot's (its slug or number), filling the window, with the site's own player
  * (stream-player.js) and nothing else. A volume control shows while the mouse moves or a key is pressed and hides
  * after a moment, so a browser source (OBS) shows only the picture. Keys: up and down for the volume, M to mute, F or a
- * double click for full screen. ?muted=1 starts it muted.
+ * double click for full screen. ?muted=1 starts it muted; for a browser source, ?fit=cover fills the frame (crops instead
+ * of black bars) and ?bg=transparent leaves the bars clear (12-02).
  */
 (() => {
     const cfg = window.__OV_POPOUT || {};
@@ -19,6 +20,8 @@
     const muteBtn = document.getElementById('pv-mute');
     const offline = document.getElementById('offline');
     const startMuted = /[?&]muted=1\b/.test(location.search);
+    if (/[?&](fit=cover|fill=1)\b/.test(location.search)) document.documentElement.classList.add('pv-fill');
+    if (/[?&](bg=transparent|transparent=1)\b/.test(location.search)) document.documentElement.classList.add('pv-clear');
     const approved18 = new Set();
     let current = null;
 
