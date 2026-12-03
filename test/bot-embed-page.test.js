@@ -433,6 +433,23 @@ async function check(name, fn) {
             stop();
         });
 
+        await check('listen(): a panel whose stage has a game tells the page (it plays over the video); another robot\'s does not', async () => {
+            const listeners = new Set();
+            const win = { addEventListener: (t, f) => listeners.add(f), removeEventListener: (t, f) => listeners.delete(f) };
+            const panel = { postMessage: () => {} };
+            const frame = { contentWindow: panel, style: {}, closest: () => null };
+            const told = [];
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), onStage: (d) => told.push(d) });
+            const send = async (data, origin = 'https://openvibe.bot') => { await Promise.all([...listeners].map((f) => f({ data, origin, source: panel }))); };
+            await send({ type: 'ov-bot-stage', robot_id: 'rob_other', game: true });
+            await send({ type: 'ov-bot-stage', robot_id: 'rob_sim123', game: true }, 'https://evil.example');
+            await send({ type: 'ov-bot-stage', robot_id: 'rob_sim123', game: true });
+            assert.deepStrictEqual(told, [{ game: true }]);
+            stop();
+            const page = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-channel.js'), 'utf8');
+            assert.match(page, /if \(!stored && mode === 'panel' && _applyBotEmbed\.stageGame === robotId\) mode = 'overlay';/, 'over the video for a viewer who has not chosen');
+        });
+
         await check('listen(): the panel\'s height sets the frame between 160 and 720 px, and only from its own frame', async () => {
             const listeners = new Set();
             const win = { addEventListener: (t, f) => listeners.add(f), removeEventListener: (t, f) => listeners.delete(f) };

@@ -207,7 +207,7 @@
         } catch { return null; }
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, win = typeof window !== 'undefined' ? window : null }) {
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -337,6 +337,8 @@
             }
             if (!d || d.robot_id !== robotId) return;
             if (d.type === 'ov-bot-open-panel') { onOpenPanel(); return; }
+            // The robot's stage has a game (OpenVibe.Bot public/stage-view.js, 12-03): it is played over the video.
+            if (d.type === 'ov-bot-stage') { onStage({ game: d.game === true }); return; }
             if (d.type === 'ov-bot-blur-controls') { onFocusPlayer(); return; }
             if (d.type === 'ov-bot-embed-refused') { onRefused(); return; }
             if (d.type === 'ov-bot-controls') { setControls(d); return; }
