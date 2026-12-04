@@ -1678,6 +1678,11 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
        bar's 40 px were taken while a phone hid the bar, and the page kept its 32 px of bottom padding under the sheet. */
     #page-channel.ch-is-live.page { padding-bottom: 0; }
     #page-channel.ch-is-live .stream-main { flex: 0 0 auto; overflow: visible; min-height: 0; }
+    /* The watch screen is the screen, nothing under it (the owner on a phone, 12-04: "you can accidentally scroll down …
+       wasted space at the bottom … gets worse if you scroll"). body's min-height is 100vh, which on Android Chrome is the
+       screen with its address bar hidden: the page stood an address bar taller than the layout (100dvh), so it scrolled
+       and showed empty page under the chat. Now the page is the visible screen and only the chat's list scrolls. */
+    body.on-channel-live { min-height: 0; height: 100dvh; overflow: hidden; }
 
     /* The chat: in the page, under the player, taking what is left. */
     #page-channel.ch-is-live.page .stream-layout > .chat-sidebar {
@@ -1693,7 +1698,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     #page-channel.ch-is-live .chat-sidebar .chat-header .chat-settings-btn { min-width: 36px; min-height: 36px; }
     #page-channel.ch-is-live .chat-sidebar .chat-header .chat-settings-btn[onclick^="popoutStreamChat"] { display: none; }
     #page-channel.ch-is-live .chat-sidebar .chat-messages { padding: 6px 12px; }
-    #page-channel.ch-is-live .chat-sidebar .chat-input-area { padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px)); }
+    /* Down into the gesture bar's strip (12-04, "wasted space" under the buttons): the row under the box keeps its buttons
+       at the sides and nothing in the middle, where the bar's handle is, so only a few pixels of the strip stay empty. */
+    #page-channel.ch-is-live .chat-sidebar .chat-input-area { padding: 6px 8px max(4px, calc(env(safe-area-inset-bottom, 0px) - 16px)); }
 
     /* The channel line: one row (who, the title, follow). Tapping it opens the rest (the AI line, the description,
        the totals); app-channel.js toggles .ch-info-open. */
