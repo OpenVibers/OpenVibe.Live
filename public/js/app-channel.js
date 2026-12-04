@@ -3199,6 +3199,8 @@ function _applyBotEmbed(botEmbed, username) {
     const phoneMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px) and (orientation: portrait)') : null;
     const player = document.getElementById('video-container');
     const robotId = botEmbed && botEmbed.robot_id ? botEmbed.robot_id : null;
+    // Another robot (or none): its stage says again whether it has a game.
+    if (slot && slot.classList && _applyBotEmbed.stageGame !== robotId) slot.classList.remove('is-stage-game');
 
     function stopFrame() {
         if (_botEmbedStop) { _botEmbedStop(); _botEmbedStop = null; }
@@ -3240,6 +3242,8 @@ function _applyBotEmbed(botEmbed, username) {
                 // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
                 video: () => document.querySelector('#video-container video'),
                 onStage: (d) => {
+                    // A game is drawn to the video's bottom edge: the layer reaches it, under the player's bar.
+                    if (slot && d && d.game && slot.classList) slot.classList.add('is-stage-game');
                     if (!d || !d.game || _applyBotEmbed.stageGame === robotId) return;
                     _applyBotEmbed.stageGame = robotId;
                     if (_applyBotEmbed.mode === 'panel' && !BotEmbed.readChoice(window, username, robotId)) _applyBotEmbed.render();

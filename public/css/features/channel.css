@@ -2085,6 +2085,11 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
    press anywhere else reaches the video. */
 .ch-bot-overlay-slot { position: absolute; left: 0; right: 0; top: 0; bottom: var(--ch-bot-bar-h, 64px); z-index: 4; pointer-events: none; }
 .ch-bot-overlay-slot[hidden] { display: none; }
+/* Over a stage with a game the layer reaches the video's bottom edge, under the player's bar (z-index 5, above it):
+   the game's shrimp, food and sand are drawn to the edge, and the bar keeps every press in its own strip (Maticus,
+   12-03: shrimp near the bottom "go behind an invisible wall and get clipped"). A robot's docked controls keep the
+   room above the bar. */
+.ch-bot-overlay-slot.is-stage-game { bottom: 0; }
 .ch-bot-overlay-slot iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: auto; }
 /* The browser's "Tap for sound" layer (z-index 20) covers the picture, and so the robot's controls: the first press on
    the horn, the lights or a stick only turned the sound on, and every time the stream restarted (the robot
