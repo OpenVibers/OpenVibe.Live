@@ -31,6 +31,18 @@ router.get('/config', async (req, res) => {
     res.json(await pay.publicConfig());
 });
 
+// ── The Vibes scale (one currency, D13) ─────────────────────
+// 2 at par (from 2026-12-11), when 100 units read 1.00 Vibes; 0 before. Billing decides (its public rates, vibes_scale);
+// Live asks at most every five minutes and keeps the last answer when Billing is away (0 until it first answers).
+const _vibesScale = { value: 0, at: 0 };
+router.get('/vibes-scale', async (_req, res) => {
+    if (Date.now() - _vibesScale.at > 300_000) {
+        _vibesScale.at = Date.now();
+        try { const r = await billingClient.api.rates(); _vibesScale.value = Number(r && r.vibes_scale) === 2 ? 2 : 0; } catch { /* the last answer stands */ }
+    }
+    res.set('Cache-Control', 'public, max-age=300').json({ scale: _vibesScale.value });
+});
+
 // ── Buy Vibes ───────────────────────────────────────────
 router.post('/bucks/checkout', requireAuth, money.guardWrite, async (req, res) => {
     const provider = String(req.body.provider || '').toLowerCase();

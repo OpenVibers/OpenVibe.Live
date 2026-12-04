@@ -44,7 +44,10 @@ const fnSource = (src, name) => {
     const env = {
         currentUser: { id: 1 },
         document: { getElementById: (id) => fields[id] || null },
-        window: { crypto: { randomUUID: (() => { let n = 0; return () => `uuid-${++n}`; })() } },
+        // One currency (D13): the page-wide window.ovVibes (app.js) and vibes.js's wrappers; scale 0 until a case sets it.
+        window: { crypto: { randomUUID: (() => { let n = 0; return () => `uuid-${++n}`; })() }, ovVibes: { scale: 0, ready: async () => 0 } },
+        vibesUnits: (typed) => { const v = parseFloat(typed); if (!(v > 0)) return null; return env.window.ovVibes.scale === 2 ? Math.round(v * 100) : Math.round(v); },
+        vibesText: (u) => (env.window.ovVibes.scale === 2 ? (u / 100).toFixed(2) : u.toLocaleString()),
         crypto: null,
         api: (p, o) => { calls.push({ p, o, disabled: fields['modal-donate-send'].disabled }); return answer(); },
         toast: (m, k) => toasts.push(k),
@@ -92,5 +95,11 @@ const fnSource = (src, name) => {
     await doDonate();
     assert.notStrictEqual(calls[7].o.headers['Idempotency-Key'], calls[6].o.headers['Idempotency-Key'], 'a different amount is a different donation');
     assert.strictEqual(calls[7].o.body.amount, 300);
+
+    // At par (one currency, from 2026-12-11): "2.50" typed is 250 units.
+    env.window.ovVibes.scale = 2;
+    fields['modal-donate-amount'].value = '2.50';
+    await doDonate();
+    assert.strictEqual(calls[8].o.body.amount, 250, '2.50 Vibes at par is 250 units');
     console.log('donate idempotency: all checks passed');
 })().catch((err) => { console.error(err); process.exit(1); });

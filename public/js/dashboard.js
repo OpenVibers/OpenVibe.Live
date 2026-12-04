@@ -539,7 +539,7 @@ function dashGoalCardHTML(g) {
                     <span class="muted">${pct}%${reached ? ' · ✓ reached' : (g.is_active ? '' : ' · closed')}</span>
                 </div>
                 <div class="goal-bar"><div class="goal-fill" style="width:${pct}%"></div></div>
-                <div class="muted" style="font-size:0.8rem;margin-top:2px">${Number(g.current_amount).toLocaleString()} / ${Number(g.target_amount).toLocaleString()} Vibes</div>
+                <div class="muted" style="font-size:0.8rem;margin-top:2px">${window.ovVibes.text(g.current_amount)} / ${window.ovVibes.text(g.target_amount)} Vibes</div>
                 <div class="dash-goal-actions">
                     <button class="btn btn-xs btn-outline" onclick="editGoalModal(${g.id})"><i class="fa-solid fa-pen"></i> Edit</button>
                     ${g.is_active ? '' : `<button class="btn btn-xs btn-outline" onclick="reactivateGoal(${g.id})"><i class="fa-solid fa-rotate-left"></i> Reopen</button>`}
@@ -974,10 +974,11 @@ async function loadDashFunds() {
         const bal = Math.round(parseFloat(data.balance || 0));
         const cash = Math.round(parseFloat(data.cashout_balance || 0));
         const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-        // Integer Vibes; USD shown is the cashout value (100 bucks = $1).
-        set('dash-funds-amount', bal.toLocaleString());
-        set('dash-funds-usd', `(${bal.toLocaleString()} Vibes)`);
-        set('dash-cashout-amount', cash.toLocaleString());
+        // Vibes at Billing's scale (one currency: 500 units read 5.00 at par); USD is the cashout value (100 units = $1).
+        window.ovVibes.learn(data.scale);
+        set('dash-funds-amount', window.ovVibes.text(bal));
+        set('dash-funds-usd', `(${window.ovVibes.text(bal)} Vibes)`);
+        set('dash-cashout-amount', window.ovVibes.text(cash));
         set('dash-cashout-usd', `($${(cash / 100).toFixed(2)})`);
     } catch { /* silent */ }
 }
@@ -1004,7 +1005,7 @@ function _bucksTxRow(t) {
     return `<div class="bucks-log-row">
         <div class="bucks-log-icon"><i class="fa-solid ${icon}"></i></div>
         <div class="bucks-log-main"><div class="bucks-log-label">${text}</div><div class="bucks-log-when">${esc(when)}</div>${note}</div>
-        <div class="bucks-log-amt ${cls}">${sign}${amt.toLocaleString()} Vibes</div>
+        <div class="bucks-log-amt ${cls}">${sign}${window.ovVibes.text(amt)} Vibes</div>
     </div>`;
 }
 
@@ -1033,11 +1034,12 @@ async function showBucksLogs() {
 async function dashRecycleBucks() {
     const raw = prompt('How many Vibes to move from your cashout balance into your spendable balance?');
     if (raw === null) return;
-    const amount = Math.round(parseFloat(raw));
+    await window.ovVibes.ready();
+    const amount = window.ovVibes.units(raw);
     if (!(amount > 0)) return toast('Enter a positive amount', 'error');
     try {
         await api('/funds/recycle', { method: 'POST', body: { amount } });
-        toast(`Moved ${amount.toLocaleString()} Vibes to your spendable balance`, 'success');
+        toast(`Moved ${window.ovVibes.text(amount)} Vibes to your spendable balance`, 'success');
         loadDashFunds();
     } catch (e) { toast(e.message || 'Failed', 'error'); }
 }

@@ -96,17 +96,12 @@ function openvibeBucksDonateModal() {
         <p class="muted" style="margin-bottom:16px">Support this streamer!</p>
 
         <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px">
-            <button class="btn btn-outline" onclick="setDonateAmount(100)">100 Vibes</button>
-            <button class="btn btn-outline" onclick="setDonateAmount(250)">250 Vibes</button>
-            <button class="btn btn-outline" onclick="setDonateAmount(500)">500 Vibes</button>
-            <button class="btn btn-outline" onclick="setDonateAmount(1000)">1,000 Vibes</button>
-            <button class="btn btn-outline" onclick="setDonateAmount(2500)">2,500 Vibes</button>
-            <button class="btn btn-outline" onclick="setDonateAmount(5000)">5,000 Vibes</button>
+            ${[100, 250, 500, 1000, 2500, 5000].map((u) => `<button class="btn btn-outline" data-vibes-units="${u}" onclick="setDonateAmount(${u})">${vibesText(u)} Vibes</button>`).join('\n            ')}
         </div>
 
         <div class="form-group">
             <label>Amount (Vibes)</label>
-            <input type="number" id="modal-donate-amount" class="form-input" placeholder="e.g. 500" min="1" step="1">
+            <input type="number" id="modal-donate-amount" class="form-input" placeholder="e.g. ${vibesText(500)}" min="${window.ovVibes.scale === 2 ? '0.01' : '1'}" step="${window.ovVibes.scale === 2 ? '0.01' : '1'}" inputmode="decimal">
         </div>
         <div class="form-group">
             <label>Message (optional)</label>
@@ -144,9 +139,10 @@ function openvibeBucksDonateModal() {
 //    directly (no Vibes needed) or go buy Vibes first.
 //  - Balance 0 + no direct route: straight to Buy Vibes (any channel, all rails).
 async function _initDonateModal() {
+    window.ovVibes.ready().then(_paintDonateScale);
     const streamerId = _donateStreamerId();
     const [bal, directAvailable] = await Promise.all([
-        currentUser ? api('/funds/balance').then(d => Math.round(d.balance || 0)).catch(() => null) : null,
+        currentUser ? api('/funds/balance').then(d => { _learnVibesScale(d); return Math.round(d.balance || 0); }).catch(() => null) : null,
         streamerId
             ? api(`/powerchat/donate-link?streamer_id=${streamerId}`).then(d => !!(d && d.mode === 'direct')).catch(() => false)
             : Promise.resolve(false),
@@ -156,7 +152,8 @@ async function _initDonateModal() {
     if (typeof _appendSupport === 'function') _appendSupport(document.getElementById('donate-elsewhere'), _channelUsername());   // channel-support.js
     const line = document.getElementById('donate-balance-line');
     if (bal === null) return; // not logged in / balance unavailable — leave the form as-is
-    if (line) line.innerHTML = `Your balance: <strong>${bal.toLocaleString()}</strong> Vibes${bal < 1 ? ' — <a href="#" onclick="window.OpenVibeNavbar.openWallet();return false">buy some</a> to donate Vibes' : ''}`;
+    _paintDonateScale();
+    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 ? ' — <a href="#" onclick="window.OpenVibeNavbar.openWallet();return false">buy some</a> to donate Vibes' : ''}`;
     if (bal < 1 && !directAvailable) {
         toast('You don’t have any Vibes yet — grab some first, then come back to donate! 🛒', 'info');
         window.OpenVibeNavbar.openWallet();
@@ -214,7 +211,7 @@ async function _loadDonateGoals() {
         const goals = (data.goals || []).filter(g => g.is_active);
         if (!goals.length) { wrap.style.display = 'none'; return; }
         sel.innerHTML = `<option value="">General support (no specific goal)</option>` +
-            goals.map(g => `<option value="${g.id}">${escHb(g.title)} — ${Number(g.current_amount).toLocaleString()}/${Number(g.target_amount).toLocaleString()} Vibes</option>`).join('');
+            goals.map(g => `<option value="${g.id}">${escHb(g.title)} — ${vibesText(g.current_amount)}/${vibesText(g.target_amount)} Vibes</option>`).join('');
         wrap.style.display = '';
         // Pre-select a goal if the donate modal was opened from a goal popover.
         if (window._pendingDonateGoalId) {
@@ -227,8 +224,19 @@ async function _loadDonateGoals() {
 // Quote-safe, like every other escaper on the site: a textContent/innerHTML round-trip leaves " and ' alone.
 function escHb(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 
-function setDonateAmount(amount) {
-    document.getElementById('modal-donate-amount').value = amount;
+function setDonateAmount(units) {
+    document.getElementById('modal-donate-amount').value = window.ovVibes.input(units);
+}
+
+// One currency (D13): amounts through the page-wide window.ovVibes (app.js); the balance answer also says the scale.
+function _learnVibesScale(d) { if (d) window.ovVibes.learn(d.scale); }
+function vibesText(units) { return window.ovVibes.text(units); }
+function vibesUnits(typed) { return window.ovVibes.units(typed); }
+/** Repaint a donate window drawn before the scale was known. */
+function _paintDonateScale() {
+    document.querySelectorAll('[data-vibes-units]').forEach((b) => { b.textContent = `${vibesText(Number(b.getAttribute('data-vibes-units')))} Vibes`; });
+    const input = document.getElementById('modal-donate-amount');
+    if (input) { input.step = input.min = window.ovVibes.scale === 2 ? '0.01' : '1'; input.placeholder = `e.g. ${vibesText(500)}`; }
 }
 
 async function doDonate() {
@@ -236,7 +244,8 @@ async function doDonate() {
     const streamerId = _donateStreamerId();
     if (!streamerId) return toast('No streamer selected', 'error');
 
-    const amount = parseFloat(document.getElementById('modal-donate-amount').value);
+    await window.ovVibes.ready();
+    const amount = vibesUnits(document.getElementById('modal-donate-amount').value);
     const message = document.getElementById('modal-donate-message').value.trim();
     const goalSel = document.getElementById('modal-donate-goal');
     const goalId = goalSel && goalSel.value ? parseInt(goalSel.value, 10) : null;
@@ -255,7 +264,7 @@ async function doDonate() {
     try {
         await api('/funds/donate', { method: 'POST', headers: { 'Idempotency-Key': _donateAttempt.key }, body });
         _donateAttempt = null;
-        toast(`Donated ${Math.round(amount).toLocaleString()} Vibes!`, 'success');
+        toast(`Donated ${vibesText(amount)} Vibes!`, 'success');
         window.OpenVibeNavbar.refreshWallet();
         closeModal();
     } catch (e) {
@@ -274,17 +283,31 @@ function _newRequestKey() {
     return `donate-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
 }
 
+function _cashoutLede() {
+    return `Draws from your <strong>cashout balance</strong> (Vibes sent to you). ${vibesText(100)} Vibes = $1.00. Minimum ${vibesText(500)} Vibes ($5.00). Held in escrow until admin approves.`;
+}
+/** The cashout window learns the scale with the balance and repaints its words and field. */
+async function _initCashoutModal() {
+    if (!currentUser) return;
+    const d = await api('/funds/balance').catch(() => null);
+    _learnVibesScale(d);
+    const lede = document.getElementById('modal-cashout-lede');
+    if (lede) lede.innerHTML = _cashoutLede();
+    const input = document.getElementById('modal-cashout-amount');
+    if (input) { input.min = window.ovVibes.scale === 2 ? '5' : '500'; input.step = window.ovVibes.scale === 2 ? '0.01' : '100'; input.placeholder = vibesText(500); }
+}
+
 /**
  * Generate Cashout modal HTML.
  */
 function openvibeBucksCashoutModal() {
     return `
         <h3><i class="fa-solid fa-money-bill-transfer"></i> Cash Out</h3>
-        <p class="muted" style="margin-bottom:16px">Draws from your <strong>cashout balance</strong> (Vibes sent to you). 100 Vibes = $1.00. Minimum 500 Vibes ($5.00). Held in escrow until admin approves.</p>
+        <p class="muted" style="margin-bottom:16px" id="modal-cashout-lede">${_cashoutLede()}</p>
 
         <div class="form-group">
             <label>Amount (Vibes)</label>
-            <input type="number" id="modal-cashout-amount" class="form-input" placeholder="500" min="500" step="100">
+            <input type="number" id="modal-cashout-amount" class="form-input" placeholder="${vibesText(500)}" min="${window.ovVibes.scale === 2 ? '5' : '500'}" step="${window.ovVibes.scale === 2 ? '0.01' : '100'}" inputmode="decimal">
         </div>
         <div class="form-group">
             <label>PayPal Email</label>
@@ -301,9 +324,9 @@ function openvibeBucksCashoutModal() {
 
 document.addEventListener('input', (e) => {
     if (e.target.id === 'modal-cashout-amount') {
-        const amt = parseFloat(e.target.value) || 0;
+        const units = vibesUnits(e.target.value) || 0;
         const usd = document.getElementById('modal-cashout-usd');
-        if (usd) usd.textContent = `$${(amt / 100).toFixed(2)}`; // 100 bucks = $1
+        if (usd) usd.textContent = `$${(units / 100).toFixed(2)}`; // 100 units = $1, at any scale
     }
 });
 
@@ -326,10 +349,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function doCashout() {
     if (!currentUser) return showModal('login');
-    const amount = parseFloat(document.getElementById('modal-cashout-amount').value);
+    await window.ovVibes.ready();
+    const amount = vibesUnits(document.getElementById('modal-cashout-amount').value);
     const paypalEmail = document.getElementById('modal-cashout-email').value.trim();
 
-    if (!amount || amount < 500) return toast('Minimum cashout is 500 Vibes ($5.00)', 'error');
+    if (!amount || amount < 500) return toast(`Minimum cashout is ${vibesText(500)} Vibes ($5.00)`, 'error');
     if (!paypalEmail) return toast('PayPal email required', 'error');
 
     try {
