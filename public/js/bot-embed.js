@@ -20,6 +20,11 @@
                                        person is on the page and not in the frame: WASD and a controller drive from
                                        the stream page. Never a key typed into chat or a field, never with Ctrl/Alt/⌘.
 
+   The stage's Viewer Deck (12-04: a `deck` stage element): ov-bot-deck-want → this page's deck (viewer-deck.js
+   OVViewerDeck.snapshot(): the words each button says for this viewer) as ov-bot-deck { deck }, again on every
+   ov-viewer-deck; ov-bot-deck-press { id } → OVViewerDeck.press(id), as if tapped under the stream (every check is the
+   server's), at most one press every 400 ms from the frame.
+
    It also hands the panel the page's look and follows its height: ov-bot-theme { tokens } from this page's computed
    style on the frame's load and on ov:theme/ov:display (openvibe-shared/theme-loader.js); ov-bot-size { height } from
    the panel sets the frame between 160 and 720 px and stops the hand resize.
@@ -321,6 +326,20 @@
             }
             padStart();
         };
+        // The stage's Viewer Deck: once the frame asks, it gets this page's deck and every change to it.
+        let deckWanted = false;
+        let deckSent = '';
+        let deckPressAt = 0;
+        const sendDeck = () => {
+            if (!deckWanted) return;
+            const D = win.OVViewerDeck;
+            const deck = D && typeof D.snapshot === 'function' ? D.snapshot() : null;
+            const text = JSON.stringify(deck);
+            if (text === deckSent) return;
+            deckSent = text;
+            reply({ type: 'ov-bot-deck', deck });
+        };
+        const onDeck = () => sendDeck();
         const onMessage = async (e) => {
             if (e.origin !== origin || !frame.contentWindow || e.source !== frame.contentWindow) return;
             const d = e.data || {};
@@ -337,6 +356,20 @@
             }
             if (!d || d.robot_id !== robotId) return;
             if (d.type === 'ov-bot-open-panel') { onOpenPanel(); return; }
+            if (d.type === 'ov-bot-deck-want') {
+                if (!deckWanted) { deckWanted = true; win.addEventListener('ov-viewer-deck', onDeck); }
+                deckSent = '';
+                sendDeck();
+                return;
+            }
+            if (d.type === 'ov-bot-deck-press') {
+                const D = win.OVViewerDeck;
+                const now = Date.now();
+                if (!D || typeof D.press !== 'function' || typeof d.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(d.id) || now - deckPressAt < 400) return;
+                deckPressAt = now;
+                D.press(d.id);
+                return;
+            }
             // The robot's stage has a game (OpenVibe.Bot public/stage-view.js, 12-03): it is played over the video.
             if (d.type === 'ov-bot-stage') { onStage({ game: d.game === true }); return; }
             if (d.type === 'ov-bot-blur-controls') { onFocusPlayer(); return; }
@@ -379,6 +412,7 @@
         return () => {
             deactivate();
             win.removeEventListener('message', onMessage);
+            if (deckWanted) win.removeEventListener('ov-viewer-deck', onDeck);
             if (shapeTimer && typeof win.clearInterval === 'function') win.clearInterval(shapeTimer);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', shapeLoad);
             if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }

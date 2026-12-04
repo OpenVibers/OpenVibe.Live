@@ -62,6 +62,31 @@
         return parts.join(' · ');
     }
 
+    // One element's button: its words, what it costs, its cooldown, and whether this viewer can press it now. The deck
+    // under the stream and the one on the robot's stage over it (OVViewerDeck.snapshot, carried by bot-embed.js) say the
+    // same. A cooldown is kept as the moment it ends.
+    function itemView(el, deck) {
+        var left = state.cooldowns[el.id] ? Math.max(0, state.cooldowns[el.id] - Date.now()) : 0;
+        var cost = Number(el.cost_points) || 0;
+        var bits = [];
+        if (cost) bits.push(points(cost));
+        if (deck.viewer && deck.viewer.signed_in && deck.viewer.points !== null && cost) bits.push('you have ' + points(deck.viewer.points));
+        if (left > 0) bits.push('on cooldown ' + mmss(left));
+        var v = { id: el.id, label: el.look && el.look.label ? el.look.label : el.name, meta: bits.join(' · '), disabled: false, busy: false, note: '' };
+        if (!deck.live) {
+            v.disabled = true;
+            v.meta = 'While ' + (deck.channel.display_name || deck.channel.username) + ' is live';
+        } else if (!el.can_press || left > 0) {
+            v.disabled = true;
+            if (!bits.length) v.meta = el.message || 'Not available';
+            if (el.message && !el.can_press) v.note = el.message;
+        } else if (state.inflight[el.id]) {
+            v.disabled = true; v.busy = true;
+            v.meta = 'Pressing…';
+        }
+        return v;
+    }
+
     function push(container, title, deck) {
         container.replaceChildren();
         container.hidden = false;
@@ -75,29 +100,14 @@
             var btn = node('button', 'ovk-btn ovk-btn--primary ch-deck-btn');
             btn.type = 'button';
             btn.dataset.eid = el.id;
-            btn.append(node('span', 'ch-deck-label', el.look && el.look.label ? el.look.label : el.name));
-            var meta = node('span', 'ch-deck-meta');
+            var v = itemView(el, deck);
+            btn.append(node('span', 'ch-deck-label', v.label));
+            var meta = node('span', 'ch-deck-meta', v.meta);
             btn.append(meta);
-            var left = state.cooldowns[el.id] || 0;
-            var cost = Number(el.cost_points) || 0;
-            var bits = [];
-            if (cost) bits.push(points(cost));
-            if (deck.viewer && deck.viewer.signed_in && deck.viewer.points !== null && cost) bits.push('you have ' + points(deck.viewer.points));
-            if (left > 0) bits.push('on cooldown ' + mmss(left));
-            meta.textContent = bits.join(' · ');
-            if (!deck.live) {
-                btn.disabled = true;
-                meta.textContent = 'While ' + (deck.channel.display_name || deck.channel.username) + ' is live';
-            } else if (!el.can_press) {
-                btn.disabled = true;
-                if (!bits.length) meta.textContent = el.message || 'Not available';
-            } else if (state.inflight[el.id]) {
-                btn.disabled = true;
-                meta.textContent = 'Pressing…';
-            }
+            btn.disabled = v.disabled;
             btn.addEventListener('click', function () { press(el.id); });
             item.append(btn);
-            if (el.message && !el.can_press && deck.live) item.append(node('p', 'ch-deck-note', el.message));
+            if (v.note) item.append(node('p', 'ch-deck-note', v.note));
             var values = el.state && el.state.values ? el.state.values : {};
             var text = stateText(values);
             if (text) item.append(node('p', 'ch-deck-state', text));
@@ -110,6 +120,7 @@
     }
 
     function render() {
+        announce();
         containers = [byId('ch-deck'), byId('ch-deck-offline')].filter(Boolean);
         if (!containers.length) return;
         var deck = state.data;
@@ -120,6 +131,23 @@
         var title = (deck.channel.display_name || deck.channel.username) + "'s deck";
         containers.forEach(function (c) { push(c, title, deck); });
     }
+
+    // The deck for OpenVibe.Bot's stage over the video (a `deck` stage element, 12-04): what this deck shows, in words,
+    // for this viewer; null when there is nothing to press. bot-embed.js hands it to the robot's frame on every
+    // `ov-viewer-deck` and brings its presses back to press() here, where everything is checked as for a tap below.
+    function snapshot() {
+        var deck = state.data;
+        if (!deck || !deck.enabled || !deck.elements.length || !active()) return null;
+        return {
+            title: (deck.channel.display_name || deck.channel.username) + "'s deck",
+            live: !!deck.live, enabled: true,
+            items: deck.elements.map(function (el) { return itemView(el, deck); }),
+        };
+    }
+    function announce() {
+        try { window.dispatchEvent(new CustomEvent('ov-viewer-deck')); } catch (e) { /* no CustomEvent: no stage deck */ }
+    }
+    window.OVViewerDeck = { snapshot: snapshot, press: function (id) { return press(String(id)); } };
 
     function refreshLater(ms) {
         clearTimeout(state.staleTimer);
@@ -237,8 +265,10 @@
             if (state.cooldowns[id] && state.cooldowns[id] <= now) { delete state.cooldowns[id]; expired = true; }
         });
         if (!state.data) return;
+        var cooling = false;
         state.data.elements.forEach(function (el) {
-            var left = state.cooldowns[el.id] || 0;
+            var left = state.cooldowns[el.id] ? Math.max(0, state.cooldowns[el.id] - now) : 0;
+            if (left > 0) cooling = true;
             containers = containers.length ? containers : [byId('ch-deck'), byId('ch-deck-offline')].filter(Boolean);
             containers.forEach(function (c) {
                 var btn = c.querySelector('[data-eid="' + el.id + '"]');
@@ -251,6 +281,7 @@
                 }
             });
         });
+        if (cooling || expired) announce();   // the stage's deck counts down too
         if (expired) refreshLater(300);
     }
 
