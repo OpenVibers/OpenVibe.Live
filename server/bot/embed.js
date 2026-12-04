@@ -60,4 +60,14 @@ function channelEmbed(channel) {
     return { enabled: true, robot_id: id, url: id ? embedUrl(id) : null, controls_mode: controlMode(channel && channel.bot_controls_mode) };
 }
 
-module.exports = { enabled, botOrigin, validRobotId, embedUrl, channelEmbed, controlMode, CONTROL_MODES, DEFAULT_BOT_URL };
+/**
+ * The robot's stage as it is now, for a live channel's card (Maticus, 12-04: "homepage thumbnails show the raw camera
+ * only"): Bot's tape player in its live mode, drawn over the card's picture. Null without the flag or a robot. Bot
+ * shows nothing when the robot's stage has no game running or is not on its stream.
+ */
+function stageLiveUrl(channel) {
+    if (!enabled() || !channel || !validRobotId(channel.bot_robot_id)) return null;
+    return `${botOrigin()}/stage/tape/${encodeURIComponent(channel.bot_robot_id)}?live=1`;
+}
+
+module.exports = { enabled, botOrigin, validRobotId, embedUrl, channelEmbed, stageLiveUrl, controlMode, CONTROL_MODES, DEFAULT_BOT_URL };

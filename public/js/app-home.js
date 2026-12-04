@@ -2088,6 +2088,16 @@ function _livePill(s) {
     return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b></span>`;
 }
 
+/**
+ * A live channel's stage game over its card's picture (Maticus, 12-04): OpenVibe.Bot's tape player in its live mode
+ * (stage_live, from /api/streams), see-through, never a tap target. Only Bot's own /stage/tape/<robot>?live=1.
+ */
+function _stageLive(s) {
+    const u = typeof s.stage_live === 'string' ? s.stage_live : '';
+    if (!/^https:\/\/[^/?#]+\/stage\/tape\/rob_[A-Za-z0-9_-]{4,60}\?live=1$/.test(u)) return '';
+    return `<iframe class="stream-card-stage" src="${esc(u)}" title="" aria-hidden="true" tabindex="-1" loading="lazy" referrerpolicy="no-referrer"></iframe>`;
+}
+
 function streamCardHTML(s, isLive) {
     let navUrl;
     if (isLive && s.id) {
@@ -2111,6 +2121,7 @@ function streamCardHTML(s, isLive) {
         <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
             <div class="stream-card-thumb${s.is_nsfw ? ' stream-card-nsfw-blur' : ''}" style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
+                ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
                 ${isLive ? _livePill(s) : ''}
                 ${streamTypeBadge(s.browser_mode, s.streaming_method)}
                 ${s.is_nsfw ? '<span class="stream-card-nsfw">18+</span>' : ''}
