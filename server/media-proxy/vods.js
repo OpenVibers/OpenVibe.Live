@@ -674,6 +674,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
         try { await presentRecording(vod); } catch (err) { console.warn('[VOD] recording:', err.message); }
         // The streams that were drawn over it, to play over it again (streaming/pip-history.js).
         try { vod.pips = await pipsForVod(vod, stream); } catch (err) { console.warn('[VOD] pips:', err.message); vod.pips = []; }
+        // The robot's stage game, played over it again (OpenVibe.Bot keeps it on tape; ./stage-tape.js).
+        try { const tape = await require('./stage-tape').stageTape(vod, stream); if (tape) vod.stage_tape = tape; } catch (err) { console.warn('[VOD] stage tape:', err.message); }
 
         const clips = co?.clips || (Array.isArray(co) ? co : []);
         try {
