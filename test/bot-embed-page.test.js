@@ -468,6 +468,12 @@ async function check(name, fn) {
             stop();
             const page = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-channel.js'), 'utf8');
             assert.match(page, /if \(!stored && mode === 'panel' && _applyBotEmbed\.stageGame === robotId\) mode = 'overlay';/, 'over the video for a viewer who has not chosen');
+            // A game is drawn to the video's bottom edge: its layer reaches it (under the player's bar), and only its.
+            assert.match(page, /slot\.classList\.add\('is-stage-game'\)/);
+            assert.match(page, /_applyBotEmbed\.stageGame !== robotId\) slot\.classList\.remove\('is-stage-game'\)/);
+            const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'channel.css'), 'utf8');
+            assert.match(css, /\.ch-bot-overlay-slot\.is-stage-game \{ bottom: 0; \}/);
+            assert.match(css, /\.ch-bot-overlay-slot \{[^}]*z-index: 4/, 'below the player\'s bar (5), which keeps its presses');
         });
 
         await check('listen(): the panel\'s height sets the frame between 160 and 720 px, and only from its own frame', async () => {
