@@ -79,9 +79,16 @@ html[data-ov-motion=off] .al::after{display: none}
     var queue = [], showing = false, seen = new Set();
     function el(tag, cls, kids) { var n = document.createElement(tag); if (cls) n.className = cls; (kids || []).forEach(function (k) { if (k != null) n.append(k); }); return n; }
     function icon(name) { var i = document.createElement('i'); i.className = 'fa-solid ' + name; i.setAttribute('aria-hidden', 'true'); return i; }
+    // One currency (D13): Vibes arrive in units; at Billing's scale 2 (par, from 2026-12-11) 500 read 5.00 Vibes.
+    var vibesScale = 0;
+    try { fetch('/api/payments/vibes-scale').then(function (r) { return r.ok ? r.json() : null; }).then(function (d) { if (d && d.scale === 2) vibesScale = 2; }).catch(function () {}); } catch (e) { /* whole units */ }
     function amountText(a) {
         if (!a || !(Number(a.value) > 0)) return '';
         var unit = String(a.unit || '').slice(0, 16);
+        if (unit.toLowerCase() === 'vibes') {
+            var n = Math.round(Number(a.value));
+            return (vibesScale === 2 ? (n / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : n.toLocaleString()) + ' Vibes';
+        }
         return Number(a.value).toLocaleString() + (unit ? ' ' + unit : '');
     }
     function card(a) {

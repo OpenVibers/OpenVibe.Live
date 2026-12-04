@@ -62,6 +62,9 @@ function helper(answer) {
         assert.match(vibes, /await window\.ovVibes\.ready\(\);\n {4}const amount = vibesUnits\(document\.getElementById\('modal-donate-amount'\)\.value\);/, 'a donation waits for the scale before reading what was typed');
         assert.match(read('server/monetization/payments-routes.js'), /router\.get\('\/vibes-scale'/);
         assert.match(read('server/monetization/billing-actions.js'), /scale: Number\(b\.scale\) === 2 \? 2 : 0,/);
+        const obs = read('public/obs/alerts.html');
+        assert.match(obs, /fetch\('\/api\/payments\/vibes-scale'\)/, 'stream alerts read the scale too');
+        assert.match(obs, /vibesScale === 2 \? \(n \/ 100\)\.toLocaleString\(undefined, \{ minimumFractionDigits: 2, maximumFractionDigits: 2 \}\)/, 'a tip of 500 units reads 5.00 Vibes on the stream');
     });
 
     if (failed) { console.log(`\n${failed} failed`); process.exit(1); }
