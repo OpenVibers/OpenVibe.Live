@@ -825,6 +825,10 @@ body.theme-light .stream-card.is-live::before { opacity: .35; }
 .stream-card.is-previewing .stream-card-thumb > video.card-preview { opacity: 1; }
 .stream-card-thumb > .card-preview-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--accent, #3b82f6); transform-origin: 0 50%; transform: scaleX(var(--p, 0)); opacity: 0; transition: opacity .25s ease; pointer-events: none; }
 .stream-card.is-previewing .stream-card-thumb > .card-preview-bar { opacity: .9; }
+/* A live channel's stage game over its picture (app-home.js _stageLive): Bot's live tape player, see-through, above the
+   picture and the moving preview, under the badges; never a tap target. Light, as Bot's page is: a frame whose colour
+   scheme differs from its document's is painted solid. */
+.stream-card-thumb > .stream-card-stage { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; z-index: 1; background: transparent; color-scheme: light; pointer-events: none; }
 .stream-card.is-previewing .stream-card-thumb > img { filter: none; }
 html[data-ov-motion=off] .stream-card-thumb > video.card-preview, html[data-ov-motion=off] .stream-card-thumb > .card-preview-bar { display: none; }
 @media (prefers-reduced-motion: reduce) { .stream-card-thumb > video.card-preview, .stream-card-thumb > .card-preview-bar { transition: none; } }

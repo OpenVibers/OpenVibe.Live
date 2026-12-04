@@ -1248,11 +1248,14 @@ router.get('/', optionalAuth, async (req, res) => {
             // before responding; this one did not, so an anonymous GET returned the live ingest
             // key of every broadcasting channel — enough to take over their stream.
             // publicStream drops both ingest keys and the channel's home ZIP.
+            // A channel bound to a robot: its stage game, live, over the card's picture (server/bot/embed.js).
+            const stageLive = require('../bot/embed').stageLiveUrl(channel);
             return publicStream({
                 ...s,
                 channel: channel || null,
                 external_viewer_count: externalTotal,
                 total_viewer_count: (s.viewer_count || 0) + externalTotal,
+                ...(stageLive ? { stage_live: stageLive } : {}),
             });
         }));
         // Agent streams are their own row (the design's "Agents live", after people's streams). They are never in

@@ -347,6 +347,7 @@
     ".stream-card-thumb",
     ".stream-card-thumb i",
     ".stream-card-thumb img",
+    ".stream-card-thumb > .stream-card-stage",
     ".stream-card-title",
     ".stream-card-viewers",
     ".stream-card-viewers b",
