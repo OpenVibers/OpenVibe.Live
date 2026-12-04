@@ -207,7 +207,7 @@
         } catch { return null; }
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, win = typeof window !== 'undefined' ? window : null }) {
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, video = null, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -353,9 +353,35 @@
             } finally { asking = false; }
         };
         win.addEventListener('message', onMessage);
+        // The stream's own shape (12-03, the stage): the frame over the player lays a game on the video, and a stream that
+        // is not 16:9 would put every tap off. Sent when the frame loads and whenever the video's size changes.
+        let videoEl = null;
+        let shapeSent = '';
+        const sendShape = () => {
+            const v = typeof video === 'function' ? video() : video;
+            if (v !== videoEl) {
+                if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
+                videoEl = v || null;
+                if (videoEl && typeof videoEl.addEventListener === 'function') { videoEl.addEventListener('loadedmetadata', sendShape); videoEl.addEventListener('resize', sendShape); }
+            }
+            const w = videoEl ? Number(videoEl.videoWidth) : 0;
+            const h = videoEl ? Number(videoEl.videoHeight) : 0;
+            if (!(w > 0 && h > 0)) return;
+            const text = `${w}x${h}`;
+            if (text === shapeSent) return;
+            shapeSent = text;
+            reply({ type: 'ov-bot-video', width: w, height: h });
+        };
+        const shapeLoad = () => { shapeSent = ''; sendShape(); };
+        if (video && typeof frame.addEventListener === 'function') frame.addEventListener('load', shapeLoad);
+        const shapeTimer = video && typeof win.setInterval === 'function' ? win.setInterval(sendShape, 2000) : 0;   // a new <video> after a reconnect
+        if (video) sendShape();
         return () => {
             deactivate();
             win.removeEventListener('message', onMessage);
+            if (shapeTimer && typeof win.clearInterval === 'function') win.clearInterval(shapeTimer);
+            if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', shapeLoad);
+            if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onLoad);
             if (typeof win.removeEventListener === 'function') {
                 win.removeEventListener('ov:theme', onTheme);

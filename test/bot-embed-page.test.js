@@ -433,6 +433,26 @@ async function check(name, fn) {
             stop();
         });
 
+        await check('listen(): the stream\'s own shape goes to the frame (the stage\'s taps land on any shape of video)', async () => {
+            const listeners = new Set();
+            const timers = [];
+            const win = { addEventListener: (t, f) => listeners.add(f), removeEventListener: (t, f) => listeners.delete(f), setInterval: (f) => { timers.push(f); return 1; }, clearInterval: () => {} };
+            const sent = [];
+            const panel = { postMessage: (m, origin) => sent.push([m, origin]) };
+            const videoHandlers = {};
+            const video = { videoWidth: 0, videoHeight: 0, addEventListener: (t, f) => { videoHandlers[t] = f; }, removeEventListener: () => {} };
+            const frame = { contentWindow: panel, style: {}, closest: () => null, addEventListener: () => {}, removeEventListener: () => {} };
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), video: () => video });
+            assert.strictEqual(sent.filter(([m]) => m.type === 'ov-bot-video').length, 0, 'no size before the video has one');
+            video.videoWidth = 1440; video.videoHeight = 1080;
+            videoHandlers.loadedmetadata();
+            const shape = sent.filter(([m]) => m.type === 'ov-bot-video');
+            assert.deepStrictEqual(shape.map(([m, o]) => [m.width, m.height, m.robot_id, o]), [[1440, 1080, 'rob_sim123', 'https://openvibe.bot']]);
+            timers[0]();
+            assert.strictEqual(sent.filter(([m]) => m.type === 'ov-bot-video').length, 1, 'the same size is not sent again');
+            stop();
+        });
+
         await check('listen(): a panel whose stage has a game tells the page (it plays over the video); another robot\'s does not', async () => {
             const listeners = new Set();
             const win = { addEventListener: (t, f) => listeners.add(f), removeEventListener: (t, f) => listeners.delete(f) };

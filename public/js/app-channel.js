@@ -3237,6 +3237,8 @@ function _applyBotEmbed(botEmbed, username) {
                     pageClasses(null);
                 },
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
+                // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
+                video: () => document.querySelector('#video-container video'),
                 onStage: (d) => {
                     if (!d || !d.game || _applyBotEmbed.stageGame === robotId) return;
                     _applyBotEmbed.stageGame = robotId;
