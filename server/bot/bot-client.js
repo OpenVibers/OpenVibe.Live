@@ -9,6 +9,10 @@
  *                                                       → { result: 'sent' }: the channel's chat TTS clip for the robot's
  *                                                         speaker, for the channel's owner (Bot's POST
  *                                                         /api/v1/robots/:id/speech; Bot checks the robot is theirs)
+ *   stageChat(robotId, subject, word, name)             → { handled, ok, message }: a viewer's !word on the robot's
+ *                                                         stage (a poll's vote, a stage button's chat word; Bot's
+ *                                                         POST /api/v1/robots/:id/stage/chat); handled false: not
+ *                                                         the stage's
  *   controlTicket(robotId, subject)                     → { ticket, robot_id, role, expires_in }: a one-time Drive
  *                                                         ticket for the robot's panel framed on the channel page,
  *                                                         so a viewer signed in here drives with no popup or second
@@ -77,6 +81,8 @@ async function post(robotId, route, subject, body) {
 const command = (robotId, subject, { id, kind, value, ms }) => post(robotId, 'commands', subject, { id, kind, value, ms });
 const controlTicket = (robotId, subject) => post(robotId, 'control-ticket', subject, {});
 const speech = (robotId, subject, { id, text, audio_b64, mime, from, skip }) => post(robotId, 'speech', subject, skip ? { skip: true } : { id, text, audio_b64, mime, from });
+// The robot's stage from chat (12-03): a vote, or a stage button's chat word, as the viewer.
+const stageChat = (robotId, subject, word, name) => post(robotId, 'stage/chat', subject, { word, ...(name ? { name: String(name).slice(0, 40) } : {}) });
 // A robot's line, as the viewer (Bot's POST /robots/:id/queue/join|leave, 11-23): their own view of it back.
 const queue = (robotId, subject, action) => post(robotId, `queue/${action === 'leave' ? 'leave' : 'join'}`, subject, {});
 
@@ -110,4 +116,4 @@ async function role(robotId, subject) {
     return value;
 }
 
-module.exports = { command, controlTicket, speech, queue, role, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };
+module.exports = { command, controlTicket, speech, queue, stageChat, role, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };

@@ -1045,6 +1045,9 @@ const waitFor = async (pred, what, ms = 3000) => {
             const http = require('http');
             const seen = [];
             let answer = { status: 200, body: { result: 'ack' } };
+            // The robot's stage (Bot's /stage/chat, 12-03) answers apart: by default a word is not the stage's.
+            const stageSeen = [];
+            let stageAnswer = () => ({ status: 200, body: { handled: false } });
             const stub = http.createServer((req, res) => {
                 let raw = '';
                 req.on('data', (c) => { raw += c; });
@@ -1052,6 +1055,12 @@ const waitFor = async (pred, what, ms = 3000) => {
                     res.setHeader('Content-Type', 'application/json');
                     if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'live-bot-token', token_type: 'Bearer', expires_in: 300 }));
                     const body = JSON.parse(raw || '{}');
+                    if (req.url.endsWith('/stage/chat')) {
+                        stageSeen.push({ url: req.url, subject: req.headers['x-ov-subject'], body });
+                        const a = stageAnswer(body);
+                        res.statusCode = a.status;
+                        return res.end(JSON.stringify(a.body));
+                    }
                     seen.push({ url: req.url, auth: req.headers.authorization, subject: req.headers['x-ov-subject'], body });
                     const a = typeof answer === 'function' ? answer(body) : answer;
                     res.statusCode = a.status;
@@ -1151,6 +1160,22 @@ const waitFor = async (pred, what, ms = 3000) => {
                 const pressedLine = await hw({ from_user_id: viewer, command: 'button:line' });
                 assert.strictEqual(pressedLine.body.ok, true, 'no line here: the word is its button');
                 assert.deepStrictEqual(seen.slice(n6).map((x) => x.url.replace(`/api/v1/robots/${ROBOT}/`, '')), ['queue/join', 'commands']);
+                // The robot's stage first (12-03): !2 votes in its poll, a stage button's chat word presses it, answered in
+                // chat words; a word that is not the stage's is the robot's own button, and a stage that does not answer
+                // never stops the button.
+                stageAnswer = (b) => (b.word === '2' ? { status: 200, body: { handled: true, ok: true, message: 'You voted Algae wafer.' } } : { status: 200, body: { handled: false } });
+                await pause();
+                const n8 = seen.length;
+                const s8 = stageSeen.length;
+                const voted = await hw({ from_user_id: viewer, command: 'button:2', from_user: 'Maticus' });
+                assert.deepStrictEqual(voted.body, { ok: true, result: 'stage', message: 'You voted Algae wafer.' });
+                assert.deepStrictEqual([stageSeen[s8].url, stageSeen[s8].subject, stageSeen[s8].body], [`/api/v1/robots/${ROBOT}/stage/chat`, 'usr_01J9ZZZZZZZZZZZZZZZZZZZZZZ', { word: '2', name: 'Maticus' }]);
+                assert.strictEqual(seen.length, n8, 'a vote presses nothing on the robot');
+                stageAnswer = () => ({ status: 503, body: {} });
+                await pause();
+                assert.strictEqual((await hw({ from_user_id: viewer, command: 'button:ir_light' })).body.ok, true, 'the stage down: the button still');
+                assert.deepStrictEqual(seen.at(-1).body.value, { name: 'ir_light' });
+                stageAnswer = () => ({ status: 200, body: { handled: false } });
                 // The channel's chat TTS on its robot's speaker (12-02): Chat sends the clip it made, in the voice the
                 // person equipped; Bot gets it for the channel's owner, who must own the robot (Bot checks).
                 await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', '502', 'usr_01J9SSSSSSSSSSSSSSSSSSSSSS')").run(streamer);
