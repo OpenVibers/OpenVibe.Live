@@ -632,7 +632,14 @@ effectsRouter.post('/hardware', async (req, res) => {
     const robotId = channel.bot_robot_id;
     try {
         let out;
-        if (mapped.kind === 'button') out = await pressButton(bot, robotId, subject, mapped.name);
+        if (mapped.kind === 'button') {
+            // The robot's stage first (12-03): !1 .. !6 or an answer's word votes in its poll, a stage button's chat word
+            // presses it. Bot answers in the viewer's words; a word that is not the stage's is the robot's own button.
+            // An unreachable stage never stops the button.
+            const stage = await bot.stageChat(robotId, subject, mapped.name, req.body.from_user).catch(() => null);
+            if (stage && stage.handled) return res.json({ ok: stage.ok !== false, result: 'stage', ...(stage.message ? { message: stage.message } : {}) });
+            out = await pressButton(bot, robotId, subject, mapped.name);
+        }
         else {
             try {
                 out = await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
