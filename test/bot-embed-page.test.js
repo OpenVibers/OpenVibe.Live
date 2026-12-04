@@ -476,6 +476,47 @@ async function check(name, fn) {
             assert.match(css, /\.ch-bot-overlay-slot \{[^}]*z-index: 4/, 'below the player\'s bar (5), which keeps its presses');
         });
 
+        await check('listen(): the stage\'s Viewer Deck gets this page\'s deck and its changes; its presses come back here, checked and paced', async () => {
+            const on = new Map();
+            const win = {
+                addEventListener: (t, f) => { if (!on.has(t)) on.set(t, new Set()); on.get(t).add(f); },
+                removeEventListener: (t, f) => { if (on.has(t)) on.get(t).delete(f); },
+            };
+            const fire = async (t, ev) => { await Promise.all([...(on.get(t) || [])].map((f) => f(ev))); };
+            const sent = [];
+            const panel = { postMessage: (m, origin) => sent.push([m, origin]) };
+            const frame = { contentWindow: panel, style: {}, closest: () => null };
+            let snap = { title: "sky's deck", live: true, enabled: true, items: [{ id: 'el_hello', label: 'Say hi', meta: '10 points', disabled: false, busy: false, note: '' }] };
+            const pressed = [];
+            win.OVViewerDeck = { snapshot: () => snap, press: (id) => pressed.push(id) };
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}) });
+            const send = (data, origin = 'https://openvibe.bot') => fire('message', { data, origin, source: panel });
+            const decks = () => sent.filter(([m]) => m.type === 'ov-bot-deck');
+            await fire('ov-viewer-deck', {});
+            assert.strictEqual(decks().length, 0, 'nothing until the frame asks');
+            await send({ type: 'ov-bot-deck-want', robot_id: 'rob_sim123' }, 'https://evil.example');
+            assert.strictEqual(decks().length, 0, 'never to another site');
+            await send({ type: 'ov-bot-deck-want', robot_id: 'rob_sim123' });
+            assert.deepStrictEqual(decks().map(([m, o]) => [m.robot_id, m.deck.items[0].label, o]), [['rob_sim123', 'Say hi', 'https://openvibe.bot']]);
+            await fire('ov-viewer-deck', {});
+            assert.strictEqual(decks().length, 1, 'the same deck is not sent twice');
+            snap = { ...snap, items: [{ ...snap.items[0], disabled: true, meta: 'on cooldown 0:30' }] };
+            await fire('ov-viewer-deck', {});
+            assert.strictEqual(decks().length, 2);
+            assert.strictEqual(decks()[1][0].deck.items[0].meta, 'on cooldown 0:30');
+            await send({ type: 'ov-bot-deck-press', robot_id: 'rob_sim123', id: 'el_hello' });
+            await send({ type: 'ov-bot-deck-press', robot_id: 'rob_sim123', id: 'el_hello' });
+            await send({ type: 'ov-bot-deck-press', robot_id: 'rob_sim123', id: '"><img src=x>' });
+            await send({ type: 'ov-bot-deck-press', robot_id: 'rob_other', id: 'el_hello' });
+            assert.deepStrictEqual(pressed, ['el_hello'], 'one press, then paced; never a strange id or another robot\'s');
+            stop();
+            assert.strictEqual((on.get('ov-viewer-deck') || new Set()).size, 0, 'stop() lets go of the deck');
+            // The deck under the stream and the stage's say the same words (one itemView), and a cooldown counts down.
+            const deck = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'viewer-deck.js'), 'utf8');
+            assert.match(deck, /window\.OVViewerDeck = \{ snapshot: snapshot,/);
+            assert.match(deck, /var left = state\.cooldowns\[el\.id\] \? Math\.max\(0, state\.cooldowns\[el\.id\] - Date\.now\(\)\) : 0;/, 'a cooldown is a moment: what is left of it is shown');
+        });
+
         await check('listen(): the panel\'s height sets the frame between 160 and 720 px, and only from its own frame', async () => {
             const listeners = new Set();
             const win = { addEventListener: (t, f) => listeners.add(f), removeEventListener: (t, f) => listeners.delete(f) };
