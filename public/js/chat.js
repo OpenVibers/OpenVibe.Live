@@ -3310,7 +3310,7 @@ function addDonationMessage(msg) {
     // A supporter can hide the amount (Tips privacy.hide_amount): the amount arrives as null and the line says "sent a tip".
     const hidden = msg.amount == null;
     const amount = hidden ? 0 : Math.round(msg.amount || 0);
-    const did = hidden ? 'sent a tip' : `donated <strong>${amount.toLocaleString()} Vibes</strong>`;
+    const did = hidden ? 'sent a tip' : `donated <strong>${window.ovVibes.text(amount)} Vibes</strong>`;
     const rawDonText = msg.message || '';
     const text = rawDonText ? `: ${(typeof parseEmotes === 'function') ? parseEmotes(rawDonText) : esc(rawDonText)}` : '';
 
@@ -3326,7 +3326,7 @@ function addDonationMessage(msg) {
 
     // TTS for donations
     if (document.getElementById('tts-checkbox')?.checked) {
-        speakTTS(`${donorName} ${hidden ? 'sent a tip' : `donated ${amount} Vibes`}. ${msg.message || ''}`);
+        speakTTS(`${donorName} ${hidden ? 'sent a tip' : `donated ${window.ovVibes.text(amount)} Vibes`}. ${msg.message || ''}`);
     }
 }
 
@@ -3338,7 +3338,7 @@ function addDonationGoalMessage(msg) {
     const g = msg.goal || {};
     const by = esc(msg.by || 'the community');
     const title = esc(g.title || 'Goal');
-    const target = (g.target_amount != null && g.target_amount !== '') ? `${Number(g.target_amount).toLocaleString()} Vibes` : '';
+    const target = (g.target_amount != null && g.target_amount !== '') ? `${window.ovVibes.text(g.target_amount)} Vibes` : '';
     const media = g.image_url
         ? (g.media_type === 'video'
             ? `<video class="cgr-media" src="${esc(g.image_url)}" muted loop autoplay playsinline></video>`

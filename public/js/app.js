@@ -1,4 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
+
    OpenVibe.Live — Core Application (SPA Router, Auth, API)
    URL-based routing with history.pushState
    ═══════════════════════════════════════════════════════════════ */
@@ -26,6 +27,36 @@
     };
 })();
 /* ov-errors:end */
+
+// ── One currency (D13) ──────────────────────────────────────
+// Billing counts Vibes in units. At par (from 2026-12-11) its scale is 2 and 100 units read 1.00 Vibes, the dollar they
+// are worth; before, whole units. The scale is asked once a page (/api/payments/vibes-scale, cached five minutes);
+// until it answers, whole units. text() for reading, units() for what a person typed, input() for a field's value.
+window.ovVibes = (function () {
+    let scale = 0;
+    let asked = null;
+    const ask = () => asked || (asked = fetch('/api/payments/vibes-scale').then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
+    return {
+        ready: ask,
+        get scale() { return scale; },
+        get step() { return scale === 2 ? '0.01' : '1'; },
+        learn(v) { if (v === 0 || v === 2) scale = v; },
+        text(units) {
+            const n = Math.round(Number(units) || 0);
+            if (scale !== 2) return n.toLocaleString();
+            const a = Math.abs(n);
+            return `${n < 0 ? '-' : ''}${Math.floor(a / 100).toLocaleString()}.${String(a % 100).padStart(2, '0')}`;
+        },
+        input(units) { const n = Math.round(Number(units) || 0); return scale === 2 ? (n / 100).toFixed(2) : String(n); },
+        units(typed) {
+            const v = parseFloat(String(typed == null ? '' : typed).replace(/,/g, ''));
+            if (!Number.isFinite(v) || v <= 0) return null;
+            return scale === 2 ? Math.round(v * 100) : Math.round(v);
+        },
+    };
+}());
+window.ovVibes.ready();
 
 const API = '';   // same-origin
 let currentUser = null;
@@ -632,6 +663,7 @@ function showModal(id) {
     if (id === 'donate' && typeof _loadDonateGoals === 'function') _loadDonateGoals();
     // Balance-first donate flow + the streamer's direct-PowerChat option.
     if (id === 'donate' && typeof _initDonateModal === 'function') _initDonateModal();
+    if (id === 'cashout' && typeof _initCashoutModal === 'function') _initCashoutModal();
 }
 
 // Defined here once. dashboard.js used to carry a second, fuller copy that silently replaced this one
@@ -1835,7 +1867,7 @@ function _goalWidgetItemHTML(g) {
             <div class="cgw-body">
                 <div class="cgw-top">
                     <span class="cgw-title">${reached ? '🎉 ' : ''}${esc(g.title)}</span>
-                    <span class="cgw-amt">${Number(g.current_amount).toLocaleString()} / ${Number(g.target_amount).toLocaleString()} Vibes</span>
+                    <span class="cgw-amt">${window.ovVibes.text(g.current_amount)} / ${window.ovVibes.text(g.target_amount)} Vibes</span>
                     <span class="cgw-pct">${reached ? '✓' : pct + '%'}</span>
                 </div>
             </div>
@@ -1866,7 +1898,7 @@ function openGoalPopover(id) {
             <div class="cgw-pop-info">
                 <div class="cgw-pop-title">${reached ? '🎉 ' : ''}${esc(g.title)}</div>
                 <div class="cgw-bar cgw-pop-bar"><div class="cgw-fill" style="width:${pct}%"></div></div>
-                <div class="cgw-pop-amt">${Number(g.current_amount).toLocaleString()} / ${Number(g.target_amount).toLocaleString()} Vibes · ${pct}%${reached ? ' · Goal reached!' : ''}</div>
+                <div class="cgw-pop-amt">${window.ovVibes.text(g.current_amount)} / ${window.ovVibes.text(g.target_amount)} Vibes · ${pct}%${reached ? ' · Goal reached!' : ''}</div>
                 ${(!reached && typeof currentUser !== 'undefined' && currentUser) ? `<button class="btn btn-primary" onclick="_donateToGoal(${g.id})"><i class="fa-solid fa-gift"></i> Donate to this goal</button>` : ''}
             </div>
         </div>`;
@@ -2444,12 +2476,12 @@ function addGoalModal() {
         </div>
         <div class="form-group">
             <label>Target (Vibes)</label>
-            <input type="number" id="modal-goal-target" class="form-input" placeholder="500" min="1" value="${g ? g.target_amount : ''}">
+            <input type="number" id="modal-goal-target" class="form-input" placeholder="${window.ovVibes.input(500)}" min="${window.ovVibes.step}" step="${window.ovVibes.step}" inputmode="decimal" value="${g ? window.ovVibes.input(g.target_amount) : ''}">
         </div>
         ${g ? `
         <div class="form-group">
             <label>Current amount (Vibes)</label>
-            <input type="number" id="modal-goal-current" class="form-input" min="0" value="${Number(g.current_amount) || 0}">
+            <input type="number" id="modal-goal-current" class="form-input" min="0" step="${window.ovVibes.step}" inputmode="decimal" value="${window.ovVibes.input(Number(g.current_amount) || 0)}">
             <div class="muted" style="font-size:0.78rem;margin-top:4px">Manual correction — e.g. someone sent money outside the site. Setting it to the target completes the goal (without the celebration).</div>
         </div>` : ''}
         <div class="form-group">
@@ -2494,14 +2526,15 @@ async function uploadGoalMedia(input) {
 }
 async function saveGoal() {
     const title = (document.getElementById('modal-goal-title').value || '').trim();
-    const target = parseInt(document.getElementById('modal-goal-target').value, 10);
+    await window.ovVibes.ready();
+    const target = window.ovVibes.units(document.getElementById('modal-goal-target').value);
     if (!title || !target) return toast('Fill in title and target', 'error');
     const body = { title, target_amount: target, image_url: _goalMediaUrl || null, media_type: _goalMediaType || null };
     // Edit mode only: send the manual progress correction when the streamer changed it.
     if (window._editingGoal) {
         const curEl = document.getElementById('modal-goal-current');
         if (curEl && curEl.value !== '') {
-            const cur = parseInt(curEl.value, 10);
+            const cur = curEl.value.trim() === '0' ? 0 : window.ovVibes.units(curEl.value);
             if (Number.isFinite(cur) && cur >= 0 && cur !== Number(window._editingGoal.current_amount)) {
                 body.current_amount = cur;
             }

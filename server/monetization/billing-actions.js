@@ -244,6 +244,8 @@ async function balance(liveUserId, trace) {
         balance: b.credit, usd_value: usd(b.credit),
         cashout_balance: b.payable, cashout_usd_value: usd(b.payable),
         pending_payouts: b.pending_payouts, authority: 'billing',
+        // One currency (D13): Billing's scale, 2 at par from 2026-12-11, when 100 Vibes units read 1.00 Vibes.
+        scale: Number(b.scale) === 2 ? 2 : 0,
     };
 }
 
