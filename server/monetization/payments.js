@@ -62,9 +62,6 @@ async function publicConfig() {
         subPriceUsd: await n('sub_price_usd', 4.99),
         providers: {
             ...await offered(),
-            // CCBill is gone (12-05); the previous release's wallet still reads this key, so it stays false for one
-            // release (expand/contract, test/n-1.test.js). Drop it in the release after.
-            ccbill: false,
             // PowerChat tips as a money entry point. Deliberately INDEPENDENT of the
             // payments master switch — it has its own enablement (powerchat_enabled +
             // the site tips account), so Vibes can be bought via PowerChat even while

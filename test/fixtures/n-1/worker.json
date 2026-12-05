@@ -1,7 +1,7 @@
 {
  "service": "live",
- "release": "b0270111334aae0474aeaa8bcdab1cdb80dc20da",
- "recorded_at": "2026-11-01T08:07:25.315Z",
+ "release": "aff4cd47da54f6688e74804d66561bbed66241e4",
+ "recorded_at": "2026-12-05T20:17:37.676Z",
  "note": "N-1 fixture: written by `npm run n-1:record`, replayed by test/n-1.test.js",
  "engine": "postgresql",
  "migrations": [
@@ -92,6 +92,102 @@
   {
    "name": "0022_bench_stream.sql",
    "sha256": "fb7165cc840a3986074b521a2cdb86e6ca8f528cd75ac42ba80cf906983ba840"
+  },
+  {
+   "name": "0023_content_labels.sql",
+   "sha256": "a4b7f59da8fd7dda0da3125ea169b8ccbdbf310c67fe1fa2f68b8189d793ebf4"
+  },
+  {
+   "name": "0024_ai_moments.sql",
+   "sha256": "d78991f88eabef7888b9938c323c92e180ebfb081bbba5183c1d38d304ce94ba"
+  },
+  {
+   "name": "0025_config.sql",
+   "sha256": "e58a188ef098f8d3d4ea427b36f3b7d7cf376e489c8d4b7a3fb370df78d968ec"
+  },
+  {
+   "name": "0026_analytics_bot_api_rollups.sql",
+   "sha256": "3eebe86dfa41d86ac677f865a25e1f4cc1cdacb045817a8d2493bb082b336022"
+  },
+  {
+   "name": "0027_agent_streams.sql",
+   "sha256": "c9515f2c29100a2edf155a34b740301247547359ae1a80fcf5a9b30a9aee23be"
+  },
+  {
+   "name": "0028_agent_stream_steps.sql",
+   "sha256": "cb308dc3696a6540c491d540ec42e2b9df5deebb6ad03d1a50e72dca6a81fc09"
+  },
+  {
+   "name": "0029_agent_stream_voice.sql",
+   "sha256": "29b14049150374845dc2fced2727874f99a4eb973a4cf1d132fe2f9eb3520f86"
+  },
+  {
+   "name": "0030_rundown_audiences.sql",
+   "sha256": "2a9445b54f3804d75cade9da67626ecf4e6b1b8af8d766756590fb7731bc6b99"
+  },
+  {
+   "name": "0031_rundown_search.sql",
+   "sha256": "ef5cdc8d4f0738d4982c885753df12a33dedb13109e95e3910e0a6477638cc68"
+  },
+  {
+   "name": "0032_agent_stream_copilot.sql",
+   "sha256": "67649fab2528a5f5f15b31e177a1b57e535a77cb56356407c04d8f3a61356736"
+  },
+  {
+   "name": "0033_agent_plays.sql",
+   "sha256": "596c878527172b5eddc318df725870a8975c49698629982ba0344eac93cee74f"
+  },
+  {
+   "name": "0034_agent_stream_schedules.sql",
+   "sha256": "4ef94da82279df834e516b03ed8a7a3198c194d3f6f8420bd64a414be11a2913"
+  },
+  {
+   "name": "0035_stream_memories_created_index.sql",
+   "sha256": "55bbd9bf72c9a95754b2a0072f8d11d619856ef2af475a35fc54f3b967402849"
+  },
+  {
+   "name": "0036_outbox_rejected_index.sql",
+   "sha256": "ecf77d3ab11d218ca8ced5a4d9c2baf843aa14bd4b6edfb9900158a534151feb"
+  },
+  {
+   "name": "0037_stream_place.sql",
+   "sha256": "c352c46fe7e95896747d2a59c687a8f89b9e5926baf0179157516c8b27100b88"
+  },
+  {
+   "name": "0038_bot_controls_mode.sql",
+   "sha256": "895e0252f04a173f3a264070651b595c842540c6c6ca43c97e4068b526568304"
+  },
+  {
+   "name": "0039_bot_controls_compact.sql",
+   "sha256": "922e014a75f76092bf85fbc99c872518a7023680831721a51693966747cf7ee1"
+  },
+  {
+   "name": "0040_test_accounts.sql",
+   "sha256": "5c11ae040c4920ab1f2185a1cdcb938dca9bdd9fc586f0330db75d90026f799b"
+  },
+  {
+   "name": "0041_elements.sql",
+   "sha256": "7036c4faeffe1d74eb99b05d029dfc2fbb4c74405f63a7789f50b1d7aaf1af35"
+  },
+  {
+   "name": "0042_rundown_pictures.sql",
+   "sha256": "23eca8029ece093daf7f16d3a83c7bd6b61cb037ebc2ad52838f9f35a7f515d6"
+  },
+  {
+   "name": "0043_transcript_flags.sql",
+   "sha256": "aeeaab28828765f537d8e825640f710282921c3304733a036dfbe15f15235e35"
+  },
+  {
+   "name": "0044_stream_replay_removed.sql",
+   "sha256": "91328b0c92a10c2dfe33cc6d60773621631d5617219dfd55cb3924e97b995886"
+  },
+  {
+   "name": "0045_unlimited_stream_slots.sql",
+   "sha256": "44eb9b55be9300414e464ca4732850e7dd87d0c047e98f3b86336c1a833858f5"
+  },
+  {
+   "name": "0046_drop_ccbill_settings.sql",
+   "sha256": "6f1747e3d1384fef88ebe4a3a9bc3ef88c5473f3321a485ce8de36951647fc45"
   }
  ],
  "statements": []
