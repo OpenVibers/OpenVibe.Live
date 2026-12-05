@@ -200,9 +200,10 @@
                         <button type="button" class="chat-settings-btn ch-chat-collapse" onclick="toggleChannelChat(true)" title="Hide chat" aria-label="Hide chat"><i class="fa-solid fa-angles-right ch-ic-side" aria-hidden="true"></i><i class="fa-solid fa-chevron-down ch-ic-sheet" aria-hidden="true"></i></button>
                         <span class="ch-chat-title">STREAM CHAT</span>
                         <!-- A channel with a robot, on a phone: Chat and Robot share this sheet (app-channel.js _applyBotEmbed). -->
-                        <div class="ch-bot-tabs" id="ch-bot-tabs" role="tablist" aria-label="Chat or robot">
+                        <div class="ch-bot-tabs" id="ch-bot-tabs" role="tablist" aria-label="Chat, robot or activity">
                             <button type="button" role="tab" data-bot-tab="chat" aria-selected="true"><i class="fa-solid fa-comments" aria-hidden="true"></i><span>Chat</span></button>
                             <button type="button" role="tab" data-bot-tab="robot" aria-selected="false"><i class="fa-solid fa-robot" aria-hidden="true"></i><span>Robot</span></button>
+                            <button type="button" role="tab" data-bot-tab="activity" aria-selected="false"><i class="fa-solid fa-bolt" aria-hidden="true"></i><span>Activity</span></button>
                         </div>
                         <div class="chat-header-actions">
                             <button class="chat-settings-btn" onclick="toggleChatUsers(this)" title="Users">

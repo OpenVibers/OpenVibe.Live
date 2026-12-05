@@ -2427,3 +2427,12 @@ html[data-ov-motion="off"] #page-channel.ch-tabbed .ch-tab-panel.is-entering { a
     #page-channel.ch-is-live .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .ch-info-bar-right #ch-btn-share { width: 38px; padding: 0; justify-content: center; }
     #page-channel.ch-is-live .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .ch-info-bar-right #ch-btn-share > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
+
+/* The Activity tab's pane (12-05): the robot's live activity feed fills the sheet under its tabs. */
+.ch-bot-activity { display: none; }
+#page-channel.ch-bot-activity .chat-sidebar > .ch-bot-activity { display: block; flex: 1 1 0; min-height: 0; animation: ch-pane-in .25s var(--ov-ease-out, ease-out); }
+#page-channel.ch-bot-activity .chat-sidebar > .ch-bot-activity > iframe { display: block; width: 100%; height: 100%; min-height: 220px; border: 0; background: transparent; }
+#page-channel.ch-bot-activity .chat-sidebar > :not(.chat-header):not(.ch-bot-activity):not(.chat-settings-panel):not(.chat-users-panel) { display: none !important; }
+#page-channel.ch-bot-activity #ch-bot-section { display: none !important; }
+@keyframes ch-pane-in { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } to { opacity: 1; transform: none; } }
+html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot-activity { animation: none; }
