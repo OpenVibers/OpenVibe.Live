@@ -22,7 +22,8 @@ assert.match(phone, /:is\(\.mobile-chat-toggle, #floating-chat-fab\) \{ display:
 
 // The watch screen is the screen (12-04): the page no taller than what is visible (body's 100vh min-height was an
 // address bar more on Android, so it scrolled to empty page), and the buttons under the box down into the gesture strip.
-assert.match(phone, /body\.on-channel-live \{ min-height: 0; height: 100dvh; overflow: hidden; \}/, 'nothing to scroll to');
+assert.match(phone, /body\.on-channel-live\.on-channel-live-chat \{ min-height: 0; height: 100dvh; overflow: hidden; \}/, 'nothing to scroll to while the chat is open');
+assert.doesNotMatch(phone, /body\.on-channel-live \{[^}]*overflow: hidden/, 'with the chat hidden the page scrolls to About, Videos and Clips (12-05: "I can\'t scroll down … after open")');
 assert.match(phone, /\.chat-sidebar \.chat-input-area \{ padding: 6px 8px max\(4px, calc\(env\(safe-area-inset-bottom, 0px\) - 16px\)\); \}/, 'no empty band under the buttons');
 // The chat is in the page under the player, taking what is left: not a sheet behind a button.
 assert.match(phone, /#page-channel\.ch-is-live\.page \.stream-layout > \.chat-sidebar \{[^}]*position: relative;[^}]*flex: 1 1 0;[^}]*transform: none;/, 'the chat is docked');
