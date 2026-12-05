@@ -134,6 +134,45 @@ async function _prepareWebrtcSource(stream) {
     return { sdpPath, cleanup, producerId: audioProducer.id };
 }
 
+// OpenRestream holds this stream's ingest (a robot's camera, a WHIP or RTMP encoder on an OpenRestream slot): its audio
+// is OpenRestream's, never on Live's SFU or FLV output (12-05: 0 of 51 robot streams in a week had a transcript, so no
+// AI moments and no Rundown). WebRTC: a tap (OpenRestream POST /api/v1/sessions/:id/taps) sends the audio as RTP to a
+// port here; RTMP: OpenRestream's own HTTP-FLV playback. Answers null when OpenRestream does not hold the stream, and
+// { inputArgs: null } when it does but has nothing to give yet (the caller then tries again later, not Live's paths).
+async function _prepareOpenreSource(stream) {
+    let mirror;
+    try { mirror = require('../openre/mirror'); } catch { return null; }
+    const session = await mirror.sessionForStream(stream.id).catch(() => null);
+    if (!session) return null;
+    const none = { inputArgs: null, cleanup: () => {}, producerId: null };
+    const client = require('../openre/openre-client');
+    if (session.state !== 'live' || !client.enabled()) return none;
+    if (String(stream.protocol || '').toLowerCase() === 'rtmp') {
+        const pb = await client.playback(session.session_id).catch(() => null);
+        const url = pb && pb.flv && pb.flv.internal_url;
+        if (!url || !/^http:\/\/127\.0\.0\.1:\d+\//.test(String(url))) return none;
+        return { inputArgs: ['-thread_queue_size', '2048', '-i', String(url)], cleanup: () => {}, producerId: null };
+    }
+    let rtpPort;
+    try { ({ rtpPort } = await allocateRtpPair(26300)); } catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: ${e.message}`); return none; }
+    let tap;
+    try {
+        const r = await client.request('POST', `/api/v1/sessions/${session.session_id}/taps`, { body: { audio_port: rtpPort } });
+        tap = r && r.tap;
+    } catch (e) {
+        console.warn(`[AI-Hear] stream ${stream.id}: OpenRestream tap refused (${e.status || ''} ${e.message})`);
+        return none;
+    }
+    if (!tap || !tap.id || !/m=audio /.test(String(tap.sdp || ''))) return none;
+    const sdpPath = path.join(os.tmpdir(), `openvibe-aihear-${stream.id}-${Date.now()}.sdp`);
+    const cleanup = () => {
+        client.request('DELETE', `/api/v1/sessions/${session.session_id}/taps/${tap.id}`).catch(() => {});
+        try { fs.existsSync(sdpPath) && fs.unlinkSync(sdpPath); } catch { /* */ }
+    };
+    try { fs.writeFileSync(sdpPath, String(tap.sdp), 'utf8'); } catch { cleanup(); return none; }
+    return { inputArgs: [...SDP_INPUT_ARGS, '-i', sdpPath], cleanup, producerId: null };
+}
+
 // Common ffmpeg input flags for reading an RTP/SDP source. Tolerant of the packet loss and
 // timestamp weirdness that shows up on a live ingest.
 const SDP_INPUT_ARGS = [
@@ -151,14 +190,18 @@ const SDP_INPUT_ARGS = [
 const LOUDNORM = 'loudnorm=I=-16:TP=-1.5:LRA=11';
 
 async function captureWebrtc(stream, seconds) {
-    const src = await _prepareWebrtcSource(stream);
-    if (!src) return null;
-    const { sdpPath, cleanup } = src;
+    const ext = await _prepareOpenreSource(stream).catch(() => null);
+    let src = ext;
+    if (!ext) {
+        const sfu = await _prepareWebrtcSource(stream);
+        src = sfu ? { inputArgs: [...SDP_INPUT_ARGS, '-i', sfu.sdpPath], cleanup: sfu.cleanup } : null;
+    }
+    if (!src || !src.inputArgs) return null;
+    const { cleanup } = src;
     const out = tmpWav(stream.id);
 
     const ok = await runFfmpeg([
-        '-y', ...SDP_INPUT_ARGS,
-        '-i', sdpPath,
+        '-y', ...src.inputArgs,
         '-t', String(seconds),
         '-vn', '-ac', '1', '-ar', '16000', '-af', LOUDNORM,
         '-f', 'wav', out,
@@ -197,6 +240,8 @@ async function captureAudioChunk(stream, seconds = 12) {
     if (!stream) return null;
     const proto = String(stream.protocol || '').toLowerCase();
     try {
+        // An OpenRestream stream (either protocol) is heard through OpenRestream (_prepareOpenreSource).
+        if (await require('../openre/mirror').ownsStream(stream.id).catch(() => false)) return await captureWebrtc(stream, seconds);
         if (proto === 'rtmp') {
             return await captureRtmp(stream, seconds);
         }
@@ -321,8 +366,14 @@ async function startContinuousCapture(stream) {
     let inputArgs = null;
     let cleanup = () => {};
     let producerId = null;
-    const src = await _prepareWebrtcSource(stream).catch(() => null);
-    if (src) {
+    const ext = await _prepareOpenreSource(stream).catch(() => null);
+    const src = ext ? null : await _prepareWebrtcSource(stream).catch(() => null);
+    if (ext) {
+        // OpenRestream's stream: its tap or FLV, or nothing yet (the caller's next pass tries again).
+        if (!ext.inputArgs) return false;
+        inputArgs = ext.inputArgs;
+        cleanup = ext.cleanup;
+    } else if (src) {
         inputArgs = [...SDP_INPUT_ARGS, '-i', src.sdpPath];
         cleanup = src.cleanup;
         producerId = src.producerId;
@@ -461,5 +512,5 @@ module.exports = {
     captureAudioChunk,
     startContinuousCapture, stopContinuousCapture, stopAllCaptures, isCapturing,
     pendingSegments, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
-    SEGMENT_SEC, _noteRun: noteRun,
+    SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource,
 };

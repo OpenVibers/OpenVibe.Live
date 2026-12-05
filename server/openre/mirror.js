@@ -25,6 +25,7 @@ const RECONCILE_MS = 30000;
 const CONFIRM_WINDOW_MIN = 30;
 let inbox = null;
 let timer = null;
+let backfillTimer = null;
 
 function ensureInbox() {
     if (inbox) return inbox;
@@ -118,6 +119,8 @@ async function apply(event) {
     return {
         outcome: 'ended',
         after: async () => {
+            // Its recording is OpenRestream's; file it under the stream for the replay (server/openre/recording-link.js).
+            await require('./recording-link').linkSession({ session_id: sessionId, stream_id: streamId }).catch(() => {});
             try { await db.computeAndCacheStreamAnalytics(streamId); } catch { /* */ }
             try { require('../streaming/broadcast-server').endStream(streamId); } catch { /* */ }
             // What Live's own RTMP unpublish stops (server/index.js): the RS bridge, chat relays, AI bots.
@@ -212,6 +215,8 @@ async function reconcileOnce() {
         if (s.state === 'live' || s.state === 'starting') {
             await db.run("UPDATE openre_sessions SET confirmed_at = ov_now() WHERE session_id = ?", [r.session_id]);
             if (r.stream_id) await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ? AND is_live = 1', [r.stream_id]);
+            // As soon as OpenRestream names its recording, the stream has one: replay, Clip button, auto-clips.
+            if (r.stream_id) await require('./recording-link').linkSession(r, s).catch(() => {});
         } else if (['ending', 'ended', 'failed'].includes(s.state)) {
             const event = { source: 'openre', event_type: `openre.session.${s.state === 'failed' ? 'failed' : 'ended'}`, subject: { type: 'ingest_session', id: r.session_id, revision: Math.max(Number(s.revision) || 0, r.revision + 1) }, payload: { session_id: r.session_id, ended_at: s.ended_at } };
             const out = await db.getDb().tx(async () => await apply(event));
@@ -226,9 +231,12 @@ function start() {
     if (timer || !client.enabled()) return;
     timer = setInterval(() => { reconcileOnce().catch(err => console.warn('[OpenRestream] reconcile failed:', err.message)); }, RECONCILE_MS);
     if (timer.unref) timer.unref();
+    // Recordings made before Live filed them (server/openre/recording-link.js), once, a minute after boot.
+    backfillTimer = setTimeout(() => { require('./recording-link').backfill().catch(err => console.warn('[OpenRestream] recording backfill failed:', err.message)); }, 60000);
+    if (backfillTimer.unref) backfillTimer.unref();
 }
 
-function stop() { if (timer) clearInterval(timer); timer = null; }
+function stop() { if (timer) clearInterval(timer); timer = null; if (backfillTimer) clearTimeout(backfillTimer); backfillTimer = null; }
 function _reset() { stop(); inbox = null; }
 
 module.exports = { apply, webhookHandler, sessionForStream, signalingFor, hasLiveSession, ownsStream, reconcileOnce, start, stop, CONSUMER, _reset };

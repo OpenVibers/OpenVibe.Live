@@ -28,7 +28,7 @@ class StreamRecorder {
         /**
          * streamId → {
          *   vodId, protocol, mode, clipsOnly, startedAt, part, baseTitle,
-         *   type: 'rtmp' | 'rtp' | 'chunks',
+         *   type: 'rtmp' | 'rtp' | 'chunks' | 'external',   (external: another service records it, e.g. OpenRestream)
          *   webrtcState?: { roomId, videoTransportId, audioTransportId },
          *   _cancel?: boolean
          * }
@@ -130,6 +130,10 @@ class StreamRecorder {
             console.error(`[VOD] Cannot record — stream ${streamId} not found`);
             return;
         }
+        // OpenRestream ingests and records this stream itself (a robot's camera, a WHIP encoder on an OpenRestream slot):
+        // Live's SFU never sees its media, so a start here only failed every 90 s ("No video or audio producer", 12-04,
+        // a whole 2:22 robot stream). Its recording is adopted instead (server/openre/recording-link.js).
+        if (await this._recordedElsewhere(streamId)) return;
         if (protocol === 'jsmpeg') {
             // TODO(contract): Media API v1 has no mpeg-ts/jsmpeg ingest — jsmpeg streams
             // are not server-recorded after the media split.
@@ -401,6 +405,34 @@ class StreamRecorder {
         return rec;
     }
 
+    /** Does another service record this stream (OpenRestream owns its ingest)? */
+    async _recordedElsewhere(streamId) {
+        try { return await require('../openre/mirror').ownsStream(streamId); } catch { return false; }
+    }
+
+    /**
+     * Another service's recording of this stream (OpenRestream's of a robot or WHIP session) becomes the stream's active
+     * recording, so everything that asks for it (the Clip button, auto-clips, live previews, the replay's part list)
+     * finds it. Live never stops or finalizes it: its owner does. Same VOD again: nothing changes.
+     */
+    adoptExternal(streamId, { vodId, source = 'external', startedAtMs = Date.now(), protocol = 'webrtc' } = {}) {
+        streamId = Number(streamId);
+        if (!streamId || !vodId) return null;
+        const had = this.activeRecordings.get(streamId);
+        if (had && String(had.vodId) === String(vodId)) return had;
+        if (had && had.type !== 'external') return had;   // Live records it itself: leave that recording alone
+        const rec = {
+            vodId: String(vodId), protocol, endpoint: {}, mode: 'vod', clipsOnly: false, source,
+            startedAt: startedAtMs, part: had ? (had.part || 1) + 1 : 1, baseTitle: null, type: 'external', webrtcState: null,
+        };
+        rec.mediaStartedAt = startedAtMs;
+        this.activeRecordings.set(streamId, rec);
+        this._healAttempts.delete(streamId);
+        db.getStreamById(streamId).then((stream) => { if (stream) this._partStarted(stream, rec); }).catch(() => {});
+        console.log(`[VOD] Stream ${streamId} is recorded by ${source} (vod ${rec.vodId})`);
+        return rec;
+    }
+
     getActiveRecording(streamId) {
         return this.activeRecordings.get(streamId) || null;
     }
@@ -447,6 +479,7 @@ class StreamRecorder {
             this._closePlainConsumers(rec.webrtcState);
             if (!rec.vodId) return;
             if (rec.mediaStartedAt && !rec.clipsOnly) require('./stream-history').partEnded(streamId, rec.vodId, stoppedAt).catch(() => {});
+            if (rec.type === 'external') return;   // its owner finalizes it
             if (rec.type === 'rtp') {
                 await media.ingestRtpStop(rec.vodId).catch((e) => console.warn(`[VOD] rtp stop failed (vod ${rec.vodId}):`, e.message));
             } else if (rec.type === 'chunks') {
@@ -497,6 +530,7 @@ class StreamRecorder {
             if (now - (this._healAttempts.get(sid) || 0) < 60000) continue;
 
             const proto = stream.protocol;
+            if (await this._recordedElsewhere(sid)) continue;
             if (WEBRTC_PROTOCOLS.has(proto)) {
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing recording for live ${proto} stream ${sid} (mode: ${mode})`);
