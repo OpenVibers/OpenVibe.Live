@@ -2147,6 +2147,25 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .ch-bot-tabs button > i.fa-robot { font-size: 20px; }
 .ch-bot-tabs button[aria-selected="true"] > :is(i, svg) { color: var(--accent-light, var(--accent)); }
 .ch-bot-tabs button[aria-selected="true"]:hover > :is(i, svg) { transform: translateY(-1px); }
+/* The tabs, 12-05 (the owner: "improve tab system, animations, effects … device aware … on a phone the selected tab
+   doesn't need its label"): the open tab is a pill that slides between the tabs (.ch-bot-tabs-ink, moved by
+   app-channel.js), its icon pops; where the bar is narrow only the open tab shows its word, the others are their icon
+   (each still named for screen readers); with room every tab shows its word. */
+.ch-bot-tabs { position: relative; container: ch-bot-tabs / inline-size; }
+.ch-bot-tabs button { position: relative; z-index: 1; }
+.ch-bot-tabs button[aria-selected="true"] { background: transparent; }
+.ch-bot-tabs-ink { position: absolute; z-index: 0; top: 0; left: 0; height: 0; width: 0; border-radius: 10px; pointer-events: none;
+    background: color-mix(in srgb, var(--accent) 18%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+    transition: transform .32s var(--ov-ease-spring, cubic-bezier(.3, 1.3, .5, 1)), width .32s var(--ov-ease-spring, cubic-bezier(.3, 1.3, .5, 1)), height .2s ease; }
+.ch-bot-tabs button[aria-selected="true"] > :is(i, svg) { animation: ch-tab-pop .36s var(--ov-ease-spring, cubic-bezier(.3, 1.6, .5, 1)); }
+@keyframes ch-tab-pop { 0% { transform: scale(.7); } 60% { transform: scale(1.18); } 100% { transform: scale(1); } }
+.ch-bot-tabs button > span { transition: opacity .2s ease, max-width .28s ease; max-width: 9em; overflow: hidden; white-space: nowrap; }
+@container ch-bot-tabs (max-width: 260px) {
+    .ch-bot-tabs button:not([aria-selected="true"]) { padding: 0 10px; gap: 0; }
+    .ch-bot-tabs button:not([aria-selected="true"]) > span { max-width: 0; opacity: 0; }
+}
+html[data-ov-motion="off"] .ch-bot-tabs-ink { transition: none; }
+html[data-ov-motion="off"] .ch-bot-tabs button > :is(i, svg) { animation: none; }
 .ch-bot-switch { display: inline-flex; flex: none; gap: 2px; padding: 3px; border-radius: 12px; background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); }
 .ch-bot-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 36px; min-height: 34px; padding: 0 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text-secondary); font-size: .78rem; font-weight: 600; }
 .ch-bot-switch button:hover { color: var(--text-primary); }

@@ -3306,8 +3306,29 @@ function _applyBotEmbed(botEmbed, username) {
         pageEl.classList.toggle('ch-bot-overlay', mode === 'overlay');
         pageEl.classList.toggle('ch-bot-chat', underVideo && !robotPane);
         if (tabs && tabs.querySelectorAll) {
-            for (const b of tabs.querySelectorAll('[data-bot-tab]')) b.setAttribute('aria-selected', String((b.dataset.botTab === 'robot') === robotPane));
+            for (const b of tabs.querySelectorAll('[data-bot-tab]')) {
+                b.setAttribute('aria-selected', String((b.dataset.botTab === 'robot') === robotPane));
+                const word = b.querySelector('span');
+                if (word && !b.getAttribute('aria-label')) b.setAttribute('aria-label', word.textContent.trim());   // named when only the icon shows
+            }
+            moveInk();
         }
+    }
+    // The open tab's pill slides to it (12-05); measured after the labels settle, and again when the bar resizes.
+    function moveInk() {
+        if (!tabs || !tabs.querySelector) return;
+        let ink = tabs.querySelector('.ch-bot-tabs-ink');
+        if (!ink) { ink = document.createElement('span'); ink.className = 'ch-bot-tabs-ink'; ink.setAttribute('aria-hidden', 'true'); tabs.prepend(ink); }
+        const place = () => {
+            const on = tabs.querySelector('[data-bot-tab][aria-selected="true"]');
+            if (!on || !on.offsetWidth) { ink.style.width = '0px'; return; }
+            ink.style.width = `${on.offsetWidth}px`;
+            ink.style.height = `${on.offsetHeight}px`;
+            ink.style.transform = `translate(${on.offsetLeft}px, ${on.offsetTop}px)`;
+        };
+        place();
+        setTimeout(place, 300);   // the labels' width change finishes at about 280 ms
+        if (!tabs._inkRo && typeof ResizeObserver === 'function') { tabs._inkRo = new ResizeObserver(place); tabs._inkRo.observe(tabs); }
     }
     function setTab(tab) {
         _applyBotEmbed.tab = tab === 'chat' ? 'chat' : 'robot';
