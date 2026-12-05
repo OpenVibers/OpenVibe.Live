@@ -385,6 +385,7 @@
         "openDashObsOverlay",
         "regenerateDashStreamKey",
         "saveAiDerivationSetting",
+        "saveRecordingVisibility",
         "saveBotEmbedSetting",
         "saveClipSettings",
         "saveOfflineScreen",

@@ -595,8 +595,9 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         // Tab-hide flags: when a streamer defaults ALL their slots' VODs (or clips) to private,
         // and there's no public content to show, hide that tab on the public channel page.
         // (Gating on an empty count means we never hide a tab that still has public content.)
-        const _slotVis = managedStreams.map(ms => ms.default_vod_visibility || 'public');
-        const _slotClipVis = managedStreams.map(ms => ms.default_clip_visibility || 'public');
+        // A slot with no visibility of its own follows the account's.
+        const _slotVis = managedStreams.map(ms => ms.default_vod_visibility || channel.default_vod_visibility || 'public');
+        const _slotClipVis = managedStreams.map(ms => ms.default_clip_visibility || channel.default_clip_visibility || 'public');
         const allVodPrivate = _slotVis.length
             ? _slotVis.every(v => v === 'private')
             : ((channel.default_vod_visibility || 'public') === 'private');
@@ -883,9 +884,15 @@ router.put('/channel', requireAuth, async (req, res) => {
         if (Object.keys(fields).length > 0) {
             await db.updateChannel(req.user.id, fields);
         }
+        // The account's recording visibility for every slot at once (12-05, the owner: "change this globally for your
+        // account … rather than just per stream slot"): apply_to_slots clears each slot's own choice, so all follow it.
+        let slotsFollowing = null;
+        if (cleanBooleanFlag(req.body.apply_to_slots) && (defaultVodVisibility || defaultClipVisibility)) {
+            slotsFollowing = await db.followAccountVisibility(req.user.id, { vod: !!defaultVodVisibility, clip: !!defaultClipVisibility });
+        }
 
         const channel = await db.getChannelByUserId(req.user.id);
-        res.json({ channel });
+        res.json(slotsFollowing == null ? { channel } : { channel, slots_following: slotsFollowing });
     } catch (err) {
         // (falls through to the shared handler below)
         console.error('[Channel] update error:', err.message);
@@ -1930,14 +1937,15 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             if (!validModes.has(mode)) return res.status(400).json({ error: 'Invalid browser_mode' });
             fields.browser_mode = mode;
         }
-        if (hasOwn(req.body, 'default_vod_visibility')) {
-            const vis = String(req.body.default_vod_visibility || 'public').trim().toLowerCase();
-            fields.default_vod_visibility = ['unlisted', 'private'].includes(vis) ? vis : 'public';
-        }
-        if (hasOwn(req.body, 'default_clip_visibility')) {
-            const vis = String(req.body.default_clip_visibility || 'public').trim().toLowerCase();
-            fields.default_clip_visibility = ['unlisted', 'private'].includes(vis) ? vis : 'public';
-        }
+        // A slot's own visibility, or null / "account": follow the account's default (Dashboard, Recordings).
+        const slotVisibility = (value) => {
+            if (value == null) return null;
+            const vis = String(value).trim().toLowerCase();
+            if (vis === '' || vis === 'account') return null;
+            return ['unlisted', 'private'].includes(vis) ? vis : 'public';
+        };
+        if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);
+        if (hasOwn(req.body, 'default_clip_visibility')) fields.default_clip_visibility = slotVisibility(req.body.default_clip_visibility);
         if (hasOwn(req.body, 'slot_vod_recording_enabled')) {
             fields.slot_vod_recording_enabled = cleanBooleanFlag(req.body.slot_vod_recording_enabled) ? 1 : 0;
         }

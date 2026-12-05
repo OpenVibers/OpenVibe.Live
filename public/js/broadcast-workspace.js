@@ -67,11 +67,23 @@ async function initBroadcastWorkspace() {
 
 async function _wsLoadManagedStreams() {
     try {
-        const data = await api('/streams/managed');
+        const [data, ch] = await Promise.all([api('/streams/managed'), api('/streams/channel').catch(() => null)]);
         _wsState.managedStreams = data.managed_streams || [];
+        // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
+        const c = (ch && (ch.channel || ch)) || {};
+        _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
     } catch {
         _wsState.managedStreams = [];
     }
+}
+
+const _WS_VIS_NAME = { public: 'Public', unlisted: 'Unlisted (link only)', private: 'Private' };
+/** A slot's visibility menu: "Account default (…)" first (the slot follows the account), then its own choices. */
+function _wsVisOptions(own, kind) {
+    const account = (_wsState.accountVis && _wsState.accountVis[kind]) || 'public';
+    const mine = own || '';
+    return [['', `Account default (${_WS_VIS_NAME[account] || 'Public'})`], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
+        .map(([v, label]) => `<option value="${v}" ${mine === v ? 'selected' : ''}>${esc(label)}</option>`).join('');
 }
 
 /* ── Sidebar ─────────────────────────────────────────────────── */
@@ -862,19 +874,12 @@ function _wsRenderPanel() {
                         <div class="bc-ws-row">
                             <div class="form-group" style="flex:1">
                                 <label>Default VOD Visibility</label>
-                                <select id="bc-ws-vod-visibility" class="form-input" onchange="_wsSlotSettingChanged()">
-                                    <option value="public" ${(ms.default_vod_visibility || 'public') === 'public' ? 'selected' : ''}>Public</option>
-                                    <option value="unlisted" ${ms.default_vod_visibility === 'unlisted' ? 'selected' : ''}>Unlisted (link only)</option>
-                                    <option value="private" ${ms.default_vod_visibility === 'private' ? 'selected' : ''}>Private</option>
-                                </select>
+                                <select id="bc-ws-vod-visibility" class="form-input" onchange="_wsSlotSettingChanged()">${_wsVisOptions(ms.default_vod_visibility, 'vod')}</select>
                             </div>
                             <div class="form-group" style="flex:1">
                                 <label>Default Clip Visibility</label>
-                                <select id="bc-ws-clip-visibility" class="form-input" onchange="_wsSlotSettingChanged()">
-                                    <option value="public" ${(ms.default_clip_visibility || 'public') === 'public' ? 'selected' : ''}>Public</option>
-                                    <option value="unlisted" ${ms.default_clip_visibility === 'unlisted' ? 'selected' : ''}>Unlisted (link only)</option>
-                                    <option value="private" ${ms.default_clip_visibility === 'private' ? 'selected' : ''}>Private</option>
-                                </select>
+                                <select id="bc-ws-clip-visibility" class="form-input" onchange="_wsSlotSettingChanged()">${_wsVisOptions(ms.default_clip_visibility, 'clip')}</select>
+                                <small class="muted" style="display:block;margin-top:4px;font-size:0.78rem">Change it for every slot at once on your <a href="/dashboard#dash-card-recordings">Dashboard</a>.</small>
                             </div>
                         </div>
                     </div>
@@ -984,7 +989,7 @@ function _glDetailsSummary(ms) {
 }
 
 function _glRecSummary(ms) {
-    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || 'public'] || 'public';
+    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis && _wsState.accountVis.vod) || 'public'] || 'public';
     if (ms.slot_vod_recording_enabled === 0) return ms.slot_clip_recording_enabled === 0 ? 'Off' : 'Clips only';
     return `VODs ${vis}${ms.slot_clip_recording_enabled === 0 ? ' · no clips' : ' · clips on'}`;
 }
@@ -2355,8 +2360,8 @@ async function _wsSaveAll() {
             browser_mode: ms.browser_mode || _wsState.profile.browserMode || 'camera',
             slug: document.getElementById('bc-slug')?.value.trim().toLowerCase() || null,
             // Slot-level settings
-            default_vod_visibility: ms.default_vod_visibility || 'public',
-            default_clip_visibility: ms.default_clip_visibility || 'public',
+            default_vod_visibility: ms.default_vod_visibility || 'account',
+            default_clip_visibility: ms.default_clip_visibility || 'account',
             slot_vod_recording_enabled: ms.slot_vod_recording_enabled !== undefined ? ms.slot_vod_recording_enabled : 1,
             slot_clip_recording_enabled: ms.slot_clip_recording_enabled !== undefined ? ms.slot_clip_recording_enabled : 1,
             slot_clip_notify_enabled: ms.slot_clip_notify_enabled !== undefined ? ms.slot_clip_notify_enabled : 1,
@@ -2509,8 +2514,9 @@ function _wsSelectBrowserMode(mode) {
 function _wsSlotSettingChanged() {
     if (!_wsState.selectedMs) return;
     const ms = _wsState.selectedMs;
-    ms.default_vod_visibility = document.getElementById('bc-ws-vod-visibility')?.value || 'public';
-    ms.default_clip_visibility = document.getElementById('bc-ws-clip-visibility')?.value || 'public';
+    // '' is "Account default": the slot keeps none of its own (null).
+    ms.default_vod_visibility = document.getElementById('bc-ws-vod-visibility')?.value || null;
+    ms.default_clip_visibility = document.getElementById('bc-ws-clip-visibility')?.value || null;
     ms.slot_vod_recording_enabled = document.getElementById('bc-ws-vod-recording')?.checked ? 1 : 0;
     ms.slot_clip_recording_enabled = document.getElementById('bc-ws-clip-recording')?.checked ? 1 : 0;
     ms.slot_clip_notify_enabled = document.getElementById('bc-ws-clip-notify')?.checked ? 1 : 0;
