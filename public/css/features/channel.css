@@ -1682,7 +1682,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
        wasted space at the bottom … gets worse if you scroll"). body's min-height is 100vh, which on Android Chrome is the
        screen with its address bar hidden: the page stood an address bar taller than the layout (100dvh), so it scrolled
        and showed empty page under the chat. Now the page is the visible screen and only the chat's list scrolls. */
-    body.on-channel-live { min-height: 0; height: 100dvh; overflow: hidden; }
+    /* Only while the chat is open (12-05, the owner: "I can't scroll down on this page on mobile now … after open"): with
+       the chat hidden the channel's About, Videos and Clips are under the video, and the page must scroll to them. */
+    body.on-channel-live.on-channel-live-chat { min-height: 0; height: 100dvh; overflow: hidden; }
 
     /* The chat: in the page, under the player, taking what is left. */
     #page-channel.ch-is-live.page .stream-layout > .chat-sidebar {
