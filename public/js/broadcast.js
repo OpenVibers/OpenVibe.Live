@@ -1250,6 +1250,8 @@ async function loadExistingStreams(excludeStreamId) {
         window._bcMyLive = live;
         window._bcMyLoaded = true;
         _updateBroadcastTopTabs(live.length, live);
+        // The slot row marks the live ones from this list (any device), so it redraws when the list changes.
+        if (typeof _wsRenderSidebar === 'function') _wsRenderSidebar();
     } catch (err) {
         console.error('[Broadcast] Failed to load active streams:', err);
         window._bcMyLoaded = true;

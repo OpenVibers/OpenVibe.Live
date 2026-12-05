@@ -86,7 +86,10 @@ function _wsRenderSidebar() {
         list.innerHTML = '';
         return;
     }
-    list.innerHTML = _wsState.managedStreams.map(ms => {
+    // Live slots first, so the one that is on air is never off the end of the row (the list's own order otherwise).
+    const ordered = _wsState.managedStreams.map((ms, i) => ({ ms, i, live: _wsIsManagedStreamLive(ms.id) }))
+        .sort((a, b) => (b.live - a.live) || (a.i - b.i)).map((x) => x.ms);
+    list.innerHTML = ordered.map(ms => {
         const isSelected = ms.id === _wsState.selectedId;
         const isLive = _wsIsManagedStreamLive(ms.id);
         const method = ms.streaming_method || ms.protocol;
@@ -94,7 +97,7 @@ function _wsRenderSidebar() {
                 title="${esc(_wsMethodLabel(method))}${ms.slug ? ' · /' + esc(ms.slug) : ''}">
                 <i class="fa-solid fa-${_glMethodIcon(method, ms.browser_mode)}" aria-hidden="true"></i>
                 <span class="gl-slot-name">${esc(ms.title || 'Untitled')}</span>
-                ${isLive ? '<span class="gl-slot-live">Live</span>' : ''}
+                ${isLive ? '<span class="gl-slot-live"><span class="gl-slot-live-dot" aria-hidden="true"></span>Live</span>' : ''}
             </button>`;
     }).join('') + add;
 }
@@ -111,7 +114,16 @@ function _wsMethodLabel(method) {
     return (method || 'browser').toUpperCase();
 }
 
+/** The stream live on this slot right now, from any device (the server's list of your live streams), or null. */
+function _wsLiveStreamFor(managedStreamId) {
+    const id = Number(managedStreamId);
+    return (window._bcMyLive || []).find((st) => Number(st.managed_stream_id) === id) || null;
+}
+
+// Live from this browser, or from anywhere (12-05, the owner: a slot live from another device showed no sign of it, so
+// "Resume your stream" appeared under a different slot and nothing said which one was live).
 function _wsIsManagedStreamLive(managedStreamId) {
+    if (_wsLiveStreamFor(managedStreamId)) return true;
     if (!broadcastState?.streams) return false;
     for (const [, ss] of broadcastState.streams) {
         if (ss.streamData?.managed_stream_id === managedStreamId) return true;

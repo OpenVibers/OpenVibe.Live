@@ -921,6 +921,12 @@
         }
         return true;
     }
+    /** The live stream on the slot open in My Streams, or null. */
+    function slotLiveStream() {
+        const id = Number(typeof _wsState !== 'undefined' && _wsState ? _wsState.selectedId : NaN);
+        if (!Number.isFinite(id)) return null;
+        return (window._bcMyLive || []).find((x) => Number(x.managed_stream_id) === id) || null;
+    }
     function syncGoLiveDock() {
         const ready = NARROW.matches && onBroadcastPage() && !!window._bcMyLoaded;
         const liveMine = ready ? (window._bcMyLive || []) : [];
@@ -930,10 +936,12 @@
         // needs to go"; it filled the bottom of the screen under the controls, saying again what the top bar says).
         if (ready && localStream()) mode = null;
         else if (ready && st.startingSince && Date.now() - st.startingSince < 30000) mode = 'connecting';
-        else if (ready && liveMine.length) {
-            const card = document.querySelector('#bc-active-list .bc-live-card-main');
-            if (!inView(card)) mode = 'resume';
-        } else if (ready) {
+        // Resume only where it means something (12-05, the owner: "Resume your stream" showed under Desktop while Adeept
+        // was the live one). Active Streams: none, its cards have Resume. My Streams: only on the slot that is live, for
+        // that slot's stream; any other slot gets its own Go live.
+        else if (ready && liveMine.length && window._bcTopTab === 'active') mode = null;
+        else if (ready && slotLiveStream()) mode = 'resume';
+        else if (ready) {
             real = goLiveButton();
             // With the shared floating action (openvibe-shared 4.239.0) the card's own buttons float themselves: one
             // element glides from its place to the bottom and back, so the copy below is not drawn for these two.
@@ -946,7 +954,7 @@
                 el('button', { type: 'button', class: 'bcs-golive-btn', onclick: () => {
                     if (dock.dataset.mode === 'connecting') return;
                     if (dock.dataset.mode === 'allow') { $('bc-perm-btn')?.click(); return; }
-                    if (dock.dataset.mode === 'resume') { const s = (window._bcMyLive || [])[0]; if (s && typeof resumeStream === 'function') resumeStream(s.id); return; }
+                    if (dock.dataset.mode === 'resume') { const s = slotLiveStream(); if (s && typeof resumeStream === 'function') resumeStream(s.id); return; }
                     const b = goLiveButton(); if (b && !b.disabled) { st.startingSince = Date.now(); b.click(); syncGoLiveDock(); }
                 } }, icon('fa-tower-broadcast'), el('span', { class: 'bcs-golive-t', text: 'Go live' })),
                 el('small', { class: 'bcs-golive-where' }));
@@ -968,10 +976,16 @@
                 dock.querySelector('.bcs-golive-where').textContent = 'Step 1 of 3 · your browser asks, tap Allow';
                 dock.querySelector('.bcs-golive-btn').disabled = false;
             } else if (mode === 'resume') {
-                const s = liveMine[0];
+                const s = slotLiveStream();
+                const since = s && Date.parse(s.started_at || s.created_at || '');
+                const mins = Number.isFinite(since) ? Math.max(1, Math.round((Date.now() - since) / 60000)) : 0;
+                const long = !mins ? '' : mins < 60 ? ` · ${mins} min` : ` · ${Math.floor(mins / 60)} h ${mins % 60} min`;
                 dock.querySelector('.bcs-golive-btn i').className = 'fa-solid fa-play';
-                dock.querySelector('.bcs-golive-t').textContent = liveMine.length > 1 ? 'Resume a live stream' : 'Resume your stream';
-                dock.querySelector('.bcs-golive-where').textContent = liveMine.length > 1 ? `${liveMine.length} of your streams are live` : `"${(s && s.title) || 'Your stream'}" is still live`;
+                // A browser slot comes back to this device's camera; any other (OBS, a robot, WHIP) opens its live controls.
+                const ms = typeof _wsState !== 'undefined' && _wsState ? _wsState.selectedMs : null;
+                const browser = ((ms && (ms.streaming_method || ms.protocol)) || '') === 'browser';
+                dock.querySelector('.bcs-golive-t').textContent = browser ? 'Resume here' : 'Open live controls';
+                dock.querySelector('.bcs-golive-where').textContent = `Live now${long}${browser ? ' · your camera takes over again' : ''}`;
                 dock.querySelector('.bcs-golive-btn').disabled = false;
             } else if (mode === 'golive') {
                 dock.querySelector('.bcs-golive-btn i').className = 'fa-solid fa-tower-broadcast';

@@ -70,10 +70,14 @@ assert.ok(render.includes('_syncCameraSelectionUI((phone && front ? front : choi
 assert.ok(/localStorage\.setItem\(`bc-last-camera-\$\{facing\}`, normalized\)/.test(fn(devices, '_syncCameraSelectionUI')), 'the last camera on each side is remembered');
 assert.ok(read('public/js/broadcast.js').includes('.then(_populateCreateDeviceDropdowns)'), 'a camera or headset plugged in shows up without a refresh');
 
-// The Go Live page's phone bar: nothing before the streams are known; "Resume your stream" while one of theirs is live.
+// The Go Live page's phone bar: nothing before the streams are known; Resume only on the slot that is live (12-05, the
+// owner: "Resume your stream" showed under Desktop while Adeept was the live one), none on Active Streams.
 const dock = fn(read('public/js/broadcast-studio.js'), 'syncGoLiveDock');
 assert.ok(dock.includes('!!window._bcMyLoaded'), 'no bar before the page knows the streams (it flashed "Go live" on every load)');
-assert.ok(dock.includes("mode = 'resume'") && dock.includes("'Resume your stream'"));
+assert.ok(dock.includes("window._bcTopTab === 'active') mode = null"), 'Active Streams: no bar, its cards have Resume');
+assert.ok(dock.includes("else if (ready && slotLiveStream()) mode = 'resume'"), 'My Streams: Resume only on the live slot');
+assert.ok(/Number\(x\.managed_stream_id\) === id/.test(fn(read('public/js/broadcast-studio.js'), 'slotLiveStream')), 'the live stream of the slot that is open');
+assert.ok(fn(read('public/js/broadcast-workspace.js'), '_wsIsManagedStreamLive').includes('_wsLiveStreamFor(managedStreamId)'), 'a slot live from any device is marked live');
 const bc = read('public/js/broadcast.js');
 assert.ok(bc.includes("api('/streams/mine?limit=30&vods=1')") && bc.includes('window._bcMyLive = live;'));
 assert.ok(bc.includes('if (s.is_live) return _renderLiveStreamCard(s);'));

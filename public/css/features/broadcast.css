@@ -3254,6 +3254,15 @@ html[data-ov-motion=off] .bcs-gl-burst{display: none}
 .gl-slot.is-on i { color: var(--accent); }
 .gl-slot-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gl-slot-live { flex: none; padding: 2px 7px; border-radius: 999px; font-size: .75rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; background: var(--live-red, #e11d48); color: #fff; }
+/* A live slot looks live (12-05, the owner: "make it so that tab looks like it's live, so the user knows"): a red edge,
+   a soft red wash, and a dot that breathes in its Live pill; selected, the red stays and the accent frame goes. */
+.gl-slot-live { display: inline-flex; align-items: center; gap: 5px; }
+.gl-slot-live-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: gl-live-dot 1.6s ease-in-out infinite; }
+@keyframes gl-live-dot { 0%, 100% { opacity: 1; scale: 1; } 50% { opacity: .45; scale: .7; } }
+html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
+.gl-slot.is-live { color: var(--text-primary); border-color: color-mix(in srgb, var(--live-red, #e11d48) 70%, var(--border)); background: color-mix(in srgb, var(--live-red, #e11d48) 10%, var(--bg-card)); }
+.gl-slot.is-live i { color: var(--live-red, #e11d48); }
+.gl-slot.is-live.is-on { border-color: var(--live-red, #e11d48); background: color-mix(in srgb, var(--live-red, #e11d48) 18%, var(--bg-card)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--live-red, #e11d48) 22%, transparent); }
 /* New slot stays at the strip's end while the slots scroll under it: it was past the last slot, off the screen, and
    nothing said it was there. Where the strip is narrow it is the plus alone. */
 .gl-slot--add { position: sticky; right: 0; z-index: 1; margin-left: auto; color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
