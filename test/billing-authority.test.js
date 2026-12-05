@@ -347,7 +347,8 @@ async function check(name, fn) {
         await db.setSetting('payments_enabled', 'true');
         pay._resetProviders();
         let cfg = (await call('GET', '/api/payments/config')).json;
-        assert.deepStrictEqual(cfg.providers, { paypal: false, stripe: true, crypto: true, ccbill: false, powerchat: cfg.providers.powerchat });
+        assert.deepStrictEqual(cfg.providers, { paypal: false, stripe: true, crypto: true, powerchat: cfg.providers.powerchat });
+        assert.ok(!('ccbill' in cfg.providers), 'CCBill is gone, and so is its key (12-05; the n-1 client no longer reads it)');
         assert.ok(!('stripePublishableKey' in cfg), 'no provider key leaves Live');
         // Billing has no Stripe keys: the button goes, and a checkout or card subscription is refused before Billing.
         billing.state.providers = { powerchat: true, nowpayments: true };

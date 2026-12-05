@@ -1,164 +1,169 @@
 {
  "service": "live",
- "release": "b0270111334aae0474aeaa8bcdab1cdb80dc20da",
- "recorded_at": "2026-11-01T08:07:25.315Z",
+ "release": "aff4cd47da54f6688e74804d66561bbed66241e4",
+ "recorded_at": "2026-12-05T20:17:37.676Z",
  "note": "N-1 fixture: written by `npm run n-1:record`, replayed by test/n-1.test.js",
  "manifest": {
   "service": "live",
-  "release": "b0270111334a",
-  "released_at": "2026-11-01T07:56:16.000Z",
-  "booted_at": "2026-11-01T08:07:21.030Z",
-  "contracts_version": "0.222.0",
+  "release": "aff4cd47da54",
+  "released_at": "2026-12-05T11:53:26.000Z",
+  "booted_at": "2026-12-05T20:17:29.856Z",
+  "contracts_version": "0.454.0",
   "packages": {
-   "openvibe-shared": "4.73.0",
-   "openvibe-sdk": "0.74.0"
+   "openvibe-shared": "4.360.0",
+   "openvibe-sdk": "0.193.0"
   },
   "min_client_release": null,
   "mixed_version_window_hours": 24,
   "components": {
    "styles": {
     "kind": "style",
-    "version": "acf9bb8072e0"
+    "version": "7badc99b5250"
    },
    "shell": {
     "kind": "script",
-    "version": "dd0ce06919cb"
+    "version": "f2325dd8b7e3"
    },
    "server": {
     "kind": "server",
-    "version": "09c2d86932c0"
+    "version": "a9b984d42cf1"
    }
   },
   "assets": {
    "/css/broadcast.css": {
-    "url": "/css/broadcast.css?v=ed4c67008ce9",
+    "url": "/css/broadcast.css?v=c99345e72b1e",
     "component": "styles",
-    "integrity": "sha384-cG3amgm6f4fJqiDMDC7p4/w1XIJCbnAnHzFv6ldrHm4pbQUUhLOCznN11KbBrXQw"
+    "integrity": "sha384-ckSaAWW6R6wb17cuSGHnWKFIL8GMJy/L0fhOpnHiI1+BD8oHknABLvYyvPgAAWoZ"
    },
    "/css/chat-shared.css": {
-    "url": "/css/chat-shared.css?v=f15d49698ef8",
+    "url": "/css/chat-shared.css?v=eb58a4d47ead",
     "component": "styles",
-    "integrity": "sha384-r6r4qWtxvNkQ/BQkIQq/UlDHTNqEDK/V22I7AEAfgXQRaxnPztJe7KSVWZSkTQb4"
+    "integrity": "sha384-A1UAUS9QNhWEvW8O50dVRJP0jPLwan9bysHaL24vrxMKIUn/LFZqjNC10XSaFotM"
    },
    "/css/context-cards.css": {
-    "url": "/css/context-cards.css?v=07823a1b5eb5",
+    "url": "/css/context-cards.css?v=756bf68bb700",
     "component": "styles",
-    "integrity": "sha384-Di4RzkxhOu9xj1RMyoQdPFeAbJQHuaU6pg8/bxcxaJI4YG9T9hX9lytrqcrulDN/"
+    "integrity": "sha384-sHh1hCoVQuVyG2RVSq2F/U0fUFMBXS35eRF1afNhD8QxlImq2wZcGub2QBtr7fEW"
    },
    "/css/cosmetics.css": {
-    "url": "/css/cosmetics.css?v=8e8bcdae308b",
+    "url": "/css/cosmetics.css?v=b99062575c46",
     "component": "styles",
-    "integrity": "sha384-TLZdmMD9m3AFlsHBIe2MFz9+OYuEUwoWz/O1Plljq17zyCSqAfC8TUAEMvP2sr/5"
+    "integrity": "sha384-Bo2w3CQ8Jm6ulfBU/nVTWDMyWXJuOZCiWnhybYpEfGf5NJI+Hz/mLoMAOH3Aydo8"
+   },
+   "/css/features/agent-stream.css": {
+    "url": "/css/features/agent-stream.css?v=b16568f39efe",
+    "component": "styles",
+    "integrity": "sha384-FXtLmlchrRF19sCwAMbrg2wCM77h4xOmQx/Ty7oNZV/1tFJXVXCWg8Jd4dwUEvqk"
    },
    "/css/features/broadcast.css": {
-    "url": "/css/features/broadcast.css?v=2842bad8721f",
+    "url": "/css/features/broadcast.css?v=b4980c0b6d59",
     "component": "styles",
-    "integrity": "sha384-IeQmU2K3GECeVTDrAnLeGy9GlFaTNiSBxx26Uyq2QSOsJ1XzZjnW4ogP5GDByKyu"
+    "integrity": "sha384-EqciyPG0b91JPNMXlDLajHNdM0GBg/ot7jHiQIQpQmlqRpVworasQbwGl0r9BE/d"
    },
    "/css/features/channel.css": {
-    "url": "/css/features/channel.css?v=3f0237080688",
+    "url": "/css/features/channel.css?v=f42129989c7b",
     "component": "styles",
-    "integrity": "sha384-ba/7UyRWef3SHNWMlEZ3W2Q2hhJOhnxedV4ijavK10GNJla2VNO4057MATr4+gIr"
+    "integrity": "sha384-LiIBI6zexLVxz8289dw3giIvRHSehoRHyVqB+bK3Pdb7VJ5wALuH2BUgbnR9sUko"
    },
    "/css/features/chatpage.css": {
-    "url": "/css/features/chatpage.css?v=65f02fb1062d",
+    "url": "/css/features/chatpage.css?v=33c6828d7c20",
     "component": "styles",
-    "integrity": "sha384-rboItB1tH3DxwxgTpH//tvroAi2rEvwXVTUJKqXnt9/J+/QqqatHzABr1OwS4gFn"
+    "integrity": "sha384-PIwt9WvwLKtrRkuLbXJHABOxskA8wXzy1yC5g1iWiq/xR6ZsQ8gIVNmxLjpRYpsJ"
    },
    "/css/features/content.css": {
-    "url": "/css/features/content.css?v=ec113a44dd7a",
+    "url": "/css/features/content.css?v=82bbc6b429ac",
     "component": "styles",
-    "integrity": "sha384-mm5kmkmu8IXqBCHEke9GTvb1FO1Oncn77FhTR124WDryVYQSw3d3JDKr5UVlgqE6"
+    "integrity": "sha384-phD7cjaoxVWblQsIBtQKfdQHxotMJ19H2wwv3Q5U2AUzHbksCK7k8Q51y6jBwSWY"
    },
    "/css/features/dashboard.css": {
-    "url": "/css/features/dashboard.css?v=7be97eb00032",
+    "url": "/css/features/dashboard.css?v=703fa6f65207",
     "component": "styles",
-    "integrity": "sha384-QyMypoE2YuYRNVvCRMrTvebvCd60HYrS6nqNG96Fp6VHWfYKzXVRIxJCZkZMsS0f"
+    "integrity": "sha384-YDWXlRZKg8wWoUeSRhItdnD9WJ0zTW2PPuIF/xSgQCqcEWYUXuDOzwm1OOQKiNhs"
    },
    "/css/features/docs.css": {
-    "url": "/css/features/docs.css?v=3e586537c2ed",
+    "url": "/css/features/docs.css?v=1cb069892959",
     "component": "styles",
-    "integrity": "sha384-ScMgltMdpbu/xxJE+0X3at8vA0aoMluHTa79n/Kj19npf8Ob07YedPxUZBbGBh2v"
+    "integrity": "sha384-MjM8RTOuEBFnjACfUhjlrubapqhbWWyvoPkBvfis9hvqZgti/J+G9SNFKXYzKtwr"
    },
    "/css/features/featured.css": {
-    "url": "/css/features/featured.css?v=06b2cfdc2603",
+    "url": "/css/features/featured.css?v=a0befa0f26b9",
     "component": "styles",
-    "integrity": "sha384-qxjHx5W7yoUfDcK9M8DcVBKQX2YcR+sHHeGwpKNYrg6zM9tjKFsrcXfB4FvHcuUC"
+    "integrity": "sha384-3rfeCvrBF0v0dH9nxcRx7gEYydPJ46aIQj//Q4g2L8+JR2PW0t2WJcFxGkAN54bJ"
    },
    "/css/features/home.css": {
-    "url": "/css/features/home.css?v=d4fb4e50c1d3",
+    "url": "/css/features/home.css?v=0ac7e4108846",
     "component": "styles",
-    "integrity": "sha384-6WQF/o3wq+zR2QOsW+iXykl5CZeA3lubRx0fUJ2EW4FSLegYw6DpijVA4MZOl2pU"
+    "integrity": "sha384-qTNw2lJkN+h/hBXoiUhgC88q/9b/lH/wILJGg9xTqld8L4DfQ5JgPgPsSTnQ8Ons"
+   },
+   "/css/features/pip.css": {
+    "url": "/css/features/pip.css?v=635e9ca348ca",
+    "component": "styles",
+    "integrity": "sha384-jasxvsGIwQ5esrdRscc5Rcn4aFHiYGAqM8NZd2ErcnvhqagiWWAhXyV8lRdRcknY"
    },
    "/css/features/rundown.css": {
-    "url": "/css/features/rundown.css?v=9aa61ad79fdd",
+    "url": "/css/features/rundown.css?v=394e98c1a0f2",
     "component": "styles",
-    "integrity": "sha384-z7dfQi4zoOZC4pc/3OZS4bpRPDDCkyY0wWX78vYCZYrLX2ssV5yvRBY/TNfvo57Q"
+    "integrity": "sha384-7s+SkuzCnC25/v1tDDVFZCjTK2FEKQAAnaYwlRHkiWt+IM7hXiyU5N2kvupVB1HW"
    },
    "/css/features/search.css": {
-    "url": "/css/features/search.css?v=b9783c21d650",
+    "url": "/css/features/search.css?v=e4c2b46f01b4",
     "component": "styles",
-    "integrity": "sha384-6HiV5ACm0bprsB0KiVrg0K/+aJN11CXf5Gn061lgZ3B4dPzAvp4jU+DoU4CqaL2o"
+    "integrity": "sha384-Z8NddMPf+vBfp9scDA1gBqT373TLP/wUCr1F76/eR+B7qELHS0wK5jw2quPngjxE"
    },
    "/css/features/stats.css": {
-    "url": "/css/features/stats.css?v=2a961c048564",
+    "url": "/css/features/stats.css?v=3ae2a16cd05c",
     "component": "styles",
-    "integrity": "sha384-co05CFmogKIEC8//6p0LnGwmYo6VJxA0+Rnnt8blBn4PW6PHVXxqZ846jYknfkCU"
+    "integrity": "sha384-CRjC4Xkc/Ct9FTczm1w1jYoZFpLOBpVwZzIj3KnXVJE3Zf+3Sfa8jONwjjm+rUQE"
    },
    "/css/features/viewer-places.css": {
-    "url": "/css/features/viewer-places.css?v=ef9a27dace05",
+    "url": "/css/features/viewer-places.css?v=112129b7872d",
     "component": "styles",
-    "integrity": "sha384-Nwq4Mp7DNBurJp/eY0erZJEoDFDKNKDHsRZSDdJTOHUJShR3enLy3qwdMW/vONpJ"
+    "integrity": "sha384-FbKFv7wpvSDHZXNgekgy1+1e6rcJ3iU1X0tYmpmgcs/Xgkn/ME1i4EwBsdZ6EIq2"
    },
    "/css/features/voice.css": {
-    "url": "/css/features/voice.css?v=c4f41c3754ff",
+    "url": "/css/features/voice.css?v=4088477e0743",
     "component": "styles",
-    "integrity": "sha384-edduqJl23ACpC3PVQR7Aq3MmP1rbhNKN5yNV4SmEesRZ/m4Ohvy0ndg1ONEMYVx/"
+    "integrity": "sha384-aqSISkgkMplmHeBL2jtGr3IUtLdrZf+raGiXpkSLvXM/i5x5fHUjcL6NM9LuXdgt"
    },
    "/css/home-fx.css": {
-    "url": "/css/home-fx.css?v=e663894c29e3",
+    "url": "/css/home-fx.css?v=f39717fe35da",
     "component": "styles",
-    "integrity": "sha384-U8Kz03V5TkIF/hK5+EHWbMVu0usivPRna4gmXlTtX3AElTtjbkDrivAYyINJJ81J"
+    "integrity": "sha384-4j9IhbDf4GaiCTUovB4uznIRl3HlQ431VHDwV16/0tJDTm7gGxt8LmBgfi1n+mmN"
    },
    "/css/home-tour.css": {
-    "url": "/css/home-tour.css?v=2bc40dd5f31d",
+    "url": "/css/home-tour.css?v=73ec876d6665",
     "component": "styles",
-    "integrity": "sha384-Y3HHdNToHtGMyqsZDCx9nnu+Z8zM/vt9nCLP2ExlJZxPDzL0WaJ/zbeNB9o+wcMy"
+    "integrity": "sha384-Hf6iOLFe/EZYeOQWM7B+6Ss/mHKMOTQJ1eoUFUyttXQGd+NRMmQ7rX4VzdJY5Exv"
    },
    "/css/i18n-star.css": {
-    "url": "/css/i18n-star.css?v=b41e507ae94b",
+    "url": "/css/i18n-star.css?v=bc2d4b1784f1",
     "component": "styles",
-    "integrity": "sha384-LX9BPR+aKwgjtJgS0+ZJj7ZTPOXsO2AHbl5HLx+znjCa9gMEazXKh1wI9PLnb8Rd"
+    "integrity": "sha384-z/QWA43YIYfXKEGLQpOCSEyHI23LLVJsJWpUZvjjyDxIP1YEkbhSIQ+jGCJRKd4H"
    },
    "/css/media-player.css": {
-    "url": "/css/media-player.css?v=331ec72f4ce3",
+    "url": "/css/media-player.css?v=e8c890de3f3d",
     "component": "styles",
-    "integrity": "sha384-N1vv/UVXNP12UV6aYhzPviLD7xOQv91ueKhncYMcJVOPV8uqyn+iBIB/P9bFSyZd"
+    "integrity": "sha384-V5/hnQaf6jlWOwMOO6BEjhXMJJ/U0R/HfMw3VPsiXrtW49GnZoc2XIdbwpugDjj4"
    },
    "/css/messenger.css": {
-    "url": "/css/messenger.css?v=9fc58d6cd285",
+    "url": "/css/messenger.css?v=393cc9a99c26",
     "component": "styles",
-    "integrity": "sha384-6dCjyBy+7gKTCNlpBZ+igu1AXgts+FwGPcRjrYKOHR/C2Dbak+6zQ7rEqpEilfIS"
+    "integrity": "sha384-F31dVk1aOXVTwzmrbRAn1II2pxqQNj+dVQe+wotqXkD08443eXOXChbzbwRdGr4V"
    },
    "/css/ov-guide.css": {
-    "url": "/css/ov-guide.css?v=89aa81350911",
+    "url": "/css/ov-guide.css?v=3b99aaa0ec2d",
     "component": "styles",
-    "integrity": "sha384-nnieycdDcszYFBj5XlBcBf++C6gvnJXtYi3WIRTGZ74ZJGp0TmiY+tQJ7VcsQC9Z"
+    "integrity": "sha384-TZyTqqewL1JHVZI3yKy+mt5gLWCuoleeUdyhvO0y9C+X7v3jAgrr6PAMA6xbdLJN"
    },
    "/css/recap.css": {
-    "url": "/css/recap.css?v=27c66cb1d30d",
+    "url": "/css/recap.css?v=0e243f8e1324",
     "component": "styles",
-    "integrity": "sha384-rZTD3ACP0c3jKGeJOC1tu+lBwJfYEFbMdMlgIOIH8O3tWMUVLv8kcttFxnxgWgQm"
+    "integrity": "sha384-tdDK9mI9y5jDWhXDGiF3yuwYvscOSrdwo8wHyQj3HU+xEMuPa4Xqstisb6AuIIZv"
    },
    "/css/style.css": {
-    "url": "/css/style.css?v=16d198a5019d",
+    "url": "/css/style.css?v=b3ffa00cdb05",
     "component": "styles",
-    "integrity": "sha384-BUN+BxOlHXNlTnXW3sbi2YhxUmdoaXlORVQXl/iOTqZimAL5JaM8Xu9NDyyRftLE"
-   },
-   "/css/vendor/fontawesome-6.5.1.min.css": {
-    "url": "/css/vendor/fontawesome-6.5.1.min.css?v=d6c948f648fd",
-    "component": "styles",
-    "integrity": "sha384-9ddrCrHYijelWEPj5YYYDDZX0rQI1lOUDIXD2CPZegU6il/rymCFoydiMC8HMCa8"
+    "integrity": "sha384-fH5NBkKiqksm05LyEVr8TpR3cE3x8Zn2eyGTcgBFldEPDXHUdAgAxY2Hwv1b3ywo"
    }
   },
   "schema_generation": null,
@@ -169,7 +174,7 @@
   "shell": null,
   "metrics_url": "/release-metrics"
  },
- "dynamic_calls": 43,
+ "dynamic_calls": 51,
  "calls": [
   {
    "method": "GET",
@@ -550,7 +555,6 @@
     "user.profile_color": "string",
     "user.created_at": "string",
     "user.capabilities": "object",
-    "user.capabilities.admin_panel": "boolean",
     "user.capabilities.moderate_global": "boolean",
     "user.capabilities.manage_users": "boolean",
     "user.capabilities.manage_site_bans": "boolean",
@@ -561,7 +565,6 @@
     "user.capabilities.is_owner": "boolean",
     "user.stream_key": "string",
     "capabilities": "object",
-    "capabilities.admin_panel": "boolean",
     "capabilities.moderate_global": "boolean",
     "capabilities.manage_users": "boolean",
     "capabilities.manage_site_bans": "boolean",
@@ -583,7 +586,7 @@
    "status": 401,
    "kind": "json",
    "from": [
-    "public/js/chat.js"
+    "public/js/chat-core.js"
    ]
   },
   {
@@ -596,7 +599,7 @@
     "chatSettings": "object"
    },
    "from": [
-    "public/js/chat.js"
+    "public/js/chat-core.js"
    ]
   },
   {
@@ -665,6 +668,26 @@
   },
   {
    "method": "GET",
+   "path": "/api/auth/user/1",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/app.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/auth/user/1",
+   "auth": "user",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/app.js"
+   ]
+  },
+  {
+   "method": "GET",
    "path": "/api/bench-stream/channel/n1star",
    "auth": "anon",
    "status": 200,
@@ -714,6 +737,26 @@
   },
   {
    "method": "GET",
+   "path": "/api/cam/settings",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/broadcast-workspace.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/cam/settings",
+   "auth": "user",
+   "status": 503,
+   "kind": "json",
+   "from": [
+    "public/js/broadcast-workspace.js"
+   ]
+  },
+  {
+   "method": "GET",
    "path": "/api/chat-ai/live-captions/n1star?after=0",
    "auth": "anon",
    "status": 200,
@@ -763,6 +806,7 @@
     "display_name": "string",
     "overview": "null",
     "chatInsight": "null",
+    "chatMemory": "null",
     "combinedOverview": "null",
     "sessionCount": "number",
     "momentCount": "number",
@@ -787,6 +831,7 @@
     "display_name": "string",
     "overview": "null",
     "chatInsight": "null",
+    "chatMemory": "null",
     "combinedOverview": "null",
     "sessionCount": "number",
     "momentCount": "number",
@@ -811,6 +856,7 @@
     "display_name": "string",
     "overview": "null",
     "chatInsight": "null",
+    "chatMemory": "null",
     "combinedOverview": "null",
     "sessionCount": "number",
     "momentCount": "number",
@@ -835,6 +881,7 @@
     "display_name": "string",
     "overview": "null",
     "chatInsight": "null",
+    "chatMemory": "null",
     "combinedOverview": "null",
     "sessionCount": "number",
     "momentCount": "number",
@@ -1080,7 +1127,6 @@
    "status": 401,
    "kind": "json",
    "from": [
-    "public/js/app.js",
     "public/js/dashboard.js"
    ]
   },
@@ -1094,7 +1140,6 @@
     "balance": "null"
    },
    "from": [
-    "public/js/app.js",
     "public/js/dashboard.js"
    ]
   },
@@ -1221,144 +1266,22 @@
   },
   {
    "method": "GET",
-   "path": "/api/cosmetics/catalog",
+   "path": "/api/content/feed?type=all&sort=top&window=week&limit=24",
    "auth": "anon",
    "status": 200,
    "kind": "json",
    "reads": {
-    "catalog": "object",
-    "catalog.name_effect": "array",
-    "catalog.name_effect[]": "object",
-    "catalog.name_effect[].itemId": "string",
-    "catalog.name_effect[].name": "string",
-    "catalog.name_effect[].emoji": "string",
-    "catalog.name_effect[].category": "string",
-    "catalog.name_effect[].tier": "number",
-    "catalog.name_effect[].cssClass": "string",
-    "catalog.name_effect[].desc": "string",
-    "catalog.particle": "array",
-    "catalog.particle[]": "object",
-    "catalog.particle[].itemId": "string",
-    "catalog.particle[].name": "string",
-    "catalog.particle[].emoji": "string",
-    "catalog.particle[].category": "string",
-    "catalog.particle[].tier": "number",
-    "catalog.particle[].cssClass": "string",
-    "catalog.particle[].chars": "string",
-    "catalog.particle[].desc": "string",
-    "catalog.hat": "array",
-    "catalog.hat[]": "object",
-    "catalog.hat[].itemId": "string",
-    "catalog.hat[].name": "string",
-    "catalog.hat[].emoji": "string",
-    "catalog.hat[].category": "string",
-    "catalog.hat[].tier": "number",
-    "catalog.hat[].hatChar": "string",
-    "catalog.hat[].desc": "string",
-    "catalog.hat[].animated": "string",
-    "catalog.voice": "array",
-    "catalog.voice[]": "object",
-    "catalog.voice[].itemId": "string",
-    "catalog.voice[].name": "string",
-    "catalog.voice[].emoji": "string",
-    "catalog.voice[].category": "string",
-    "catalog.voice[].tier": "number",
-    "catalog.voice[].desc": "string",
-    "catalog.voice[].pitch": "number",
-    "catalog.voice[].rate": "number"
-   },
-   "from": [
-    "public/js/cosmetics-ui.js"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/api/cosmetics/catalog",
-   "auth": "user",
-   "status": 200,
-   "kind": "json",
-   "reads": {
-    "catalog": "object",
-    "catalog.name_effect": "array",
-    "catalog.name_effect[]": "object",
-    "catalog.name_effect[].itemId": "string",
-    "catalog.name_effect[].name": "string",
-    "catalog.name_effect[].emoji": "string",
-    "catalog.name_effect[].category": "string",
-    "catalog.name_effect[].tier": "number",
-    "catalog.name_effect[].cssClass": "string",
-    "catalog.name_effect[].desc": "string",
-    "catalog.particle": "array",
-    "catalog.particle[]": "object",
-    "catalog.particle[].itemId": "string",
-    "catalog.particle[].name": "string",
-    "catalog.particle[].emoji": "string",
-    "catalog.particle[].category": "string",
-    "catalog.particle[].tier": "number",
-    "catalog.particle[].cssClass": "string",
-    "catalog.particle[].chars": "string",
-    "catalog.particle[].desc": "string",
-    "catalog.hat": "array",
-    "catalog.hat[]": "object",
-    "catalog.hat[].itemId": "string",
-    "catalog.hat[].name": "string",
-    "catalog.hat[].emoji": "string",
-    "catalog.hat[].category": "string",
-    "catalog.hat[].tier": "number",
-    "catalog.hat[].hatChar": "string",
-    "catalog.hat[].desc": "string",
-    "catalog.hat[].animated": "string",
-    "catalog.voice": "array",
-    "catalog.voice[]": "object",
-    "catalog.voice[].itemId": "string",
-    "catalog.voice[].name": "string",
-    "catalog.voice[].emoji": "string",
-    "catalog.voice[].category": "string",
-    "catalog.voice[].tier": "number",
-    "catalog.voice[].desc": "string",
-    "catalog.voice[].pitch": "number",
-    "catalog.voice[].rate": "number"
-   },
-   "from": [
-    "public/js/cosmetics-ui.js"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/api/cosmetics/inventory",
-   "auth": "anon",
-   "status": 401,
-   "kind": "json",
-   "from": [
-    "public/js/cosmetics-ui.js"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/api/cosmetics/inventory",
-   "auth": "user",
-   "status": 200,
-   "kind": "json",
-   "reads": {
-    "categories": "object",
-    "categories.name_effect": "array",
-    "categories.particle": "array",
-    "categories.hat": "array",
-    "categories.voice": "array",
-    "equipped": "object"
-   },
-   "from": [
-    "public/js/cosmetics-ui.js"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/api/easter-egg/daily",
-   "auth": "anon",
-   "status": 200,
-   "kind": "json",
-   "reads": {
-    "egg": "null"
+    "feed": "string",
+    "type": "string",
+    "sort": "string",
+    "window": "string",
+    "items": "array",
+    "next": "string",
+    "sources": "object",
+    "sources.vods": "string",
+    "sources.clips": "string",
+    "sources.pastes": "string",
+    "partial": "boolean"
    },
    "from": [
     "public/js/app-home.js"
@@ -1366,12 +1289,22 @@
   },
   {
    "method": "GET",
-   "path": "/api/easter-egg/daily",
+   "path": "/api/content/feed?type=all&sort=top&window=week&limit=24",
    "auth": "user",
    "status": 200,
    "kind": "json",
    "reads": {
-    "egg": "null"
+    "feed": "string",
+    "type": "string",
+    "sort": "string",
+    "window": "string",
+    "items": "array",
+    "next": "string",
+    "sources": "object",
+    "sources.vods": "string",
+    "sources.clips": "string",
+    "sources.pastes": "string",
+    "partial": "boolean"
    },
    "from": [
     "public/js/app-home.js"
@@ -1424,6 +1357,26 @@
    },
    "from": [
     "public/js/app-channel.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/home/daily-quest?time_zone=",
+   "auth": "anon",
+   "status": 204,
+   "kind": "empty",
+   "from": [
+    "public/js/app-home.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/home/daily-quest?time_zone=",
+   "auth": "user",
+   "status": 204,
+   "kind": "empty",
+   "from": [
+    "public/js/app-home.js"
    ]
   },
   {
@@ -1443,6 +1396,7 @@
     "stats.redemptions": "number",
     "stats.supporters": "number",
     "stats.vibesBought": "null",
+    "stats.economySince": "null",
     "stats.goalsActive": "number",
     "stats.goalsReached": "number",
     "stats.vods": "null",
@@ -1550,6 +1504,7 @@
     "stats.concurrency.viewersPeak24h": "number",
     "stats.concurrency.liveAvg24h": "number",
     "stats.concurrency.livePeak24h": "number",
+    "stats.concurrency.samples": "number",
     "stats.viewerTrend": "array",
     "media": "array",
     "media[]": "object",
@@ -1589,6 +1544,7 @@
     "stats.redemptions": "number",
     "stats.supporters": "number",
     "stats.vibesBought": "null",
+    "stats.economySince": "null",
     "stats.goalsActive": "number",
     "stats.goalsReached": "number",
     "stats.vods": "null",
@@ -1696,6 +1652,7 @@
     "stats.concurrency.viewersPeak24h": "number",
     "stats.concurrency.liveAvg24h": "number",
     "stats.concurrency.livePeak24h": "number",
+    "stats.concurrency.samples": "number",
     "stats.viewerTrend": "array",
     "media": "array",
     "media[]": "object",
@@ -1725,16 +1682,32 @@
    "status": 200,
    "kind": "json",
    "reads": {
+    "topStreamer": "object",
+    "topStreamer.username": "string",
+    "topStreamer.display_name": "string",
+    "topStreamer.avatar_url": "null",
+    "topStreamer.profile_color": "string",
+    "topStreamer.hours": "number",
+    "topStreamer.peak_viewers": "number",
+    "topFan": "null",
     "goals": "array",
-    "latestTip": "null",
-    "newestFollow": "object",
-    "newestFollow.created_at": "string",
-    "newestFollow.follower_username": "string",
-    "newestFollow.follower_display": "string",
-    "newestFollow.streamer_username": "string",
-    "newestFollow.streamer_display": "string",
-    "topSupporters": "array",
-    "topEarners": "array",
+    "liveNow": "object",
+    "liveNow.stream_id": "number",
+    "liveNow.viewer_count": "number",
+    "liveNow.username": "string",
+    "liveNow.display_name": "string",
+    "liveNow.avatar_url": "null",
+    "liveNow.profile_color": "string",
+    "busiestChat": "object",
+    "busiestChat.stream_id": "number",
+    "busiestChat.viewer_count": "number",
+    "busiestChat.username": "string",
+    "busiestChat.display_name": "string",
+    "busiestChat.avatar_url": "null",
+    "busiestChat.profile_color": "string",
+    "busiestChat.messages_per_minute": "number",
+    "busiestChat.window": "string",
+    "dailyFinished": "number",
     "moments": "array"
    },
    "from": [
@@ -1748,16 +1721,32 @@
    "status": 200,
    "kind": "json",
    "reads": {
+    "topStreamer": "object",
+    "topStreamer.username": "string",
+    "topStreamer.display_name": "string",
+    "topStreamer.avatar_url": "null",
+    "topStreamer.profile_color": "string",
+    "topStreamer.hours": "number",
+    "topStreamer.peak_viewers": "number",
+    "topFan": "null",
     "goals": "array",
-    "latestTip": "null",
-    "newestFollow": "object",
-    "newestFollow.created_at": "string",
-    "newestFollow.follower_username": "string",
-    "newestFollow.follower_display": "string",
-    "newestFollow.streamer_username": "string",
-    "newestFollow.streamer_display": "string",
-    "topSupporters": "array",
-    "topEarners": "array",
+    "liveNow": "object",
+    "liveNow.stream_id": "number",
+    "liveNow.viewer_count": "number",
+    "liveNow.username": "string",
+    "liveNow.display_name": "string",
+    "liveNow.avatar_url": "null",
+    "liveNow.profile_color": "string",
+    "busiestChat": "object",
+    "busiestChat.stream_id": "number",
+    "busiestChat.viewer_count": "number",
+    "busiestChat.username": "string",
+    "busiestChat.display_name": "string",
+    "busiestChat.avatar_url": "null",
+    "busiestChat.profile_color": "string",
+    "busiestChat.messages_per_minute": "number",
+    "busiestChat.window": "string",
+    "dailyFinished": "number",
     "moments": "array"
    },
    "from": [
@@ -1812,6 +1801,7 @@
     "concurrency.viewersPeak24h": "number",
     "concurrency.liveAvg24h": "number",
     "concurrency.livePeak24h": "number",
+    "concurrency.samples": "number",
     "recent": "object",
     "recent.users": "object",
     "recent.users.d": "number",
@@ -1870,6 +1860,7 @@
     "concurrency.viewersPeak24h": "number",
     "concurrency.liveAvg24h": "number",
     "concurrency.livePeak24h": "number",
+    "concurrency.samples": "number",
     "recent": "object",
     "recent.users": "object",
     "recent.users.d": "number",
@@ -1950,6 +1941,50 @@
    },
    "from": [
     "public/kiosk.html"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/me/elements",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/dashboard.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/me/elements",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "enabled": "boolean",
+    "elements": "array"
+   },
+   "from": [
+    "public/js/dashboard.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/me/layout",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/stream-pip.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/me/layout",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "from": [
+    "public/js/stream-pip.js"
    ]
   },
   {
@@ -1991,6 +2026,10 @@
     "live_stream.ai_title": "null",
     "live_stream.ai_category": "null",
     "live_stream.ai_tags": "null",
+    "live_stream.content_labels": "object",
+    "live_stream.content_labels.labels": "array",
+    "live_stream.content_labels.suggested": "array",
+    "live_stream.place_url": "null",
     "live_stream.username": "string",
     "live_stream.display_name": "string",
     "live_stream.avatar_url": "null",
@@ -2068,6 +2107,10 @@
     "live_stream.ai_title": "null",
     "live_stream.ai_category": "null",
     "live_stream.ai_tags": "null",
+    "live_stream.content_labels": "object",
+    "live_stream.content_labels.labels": "array",
+    "live_stream.content_labels.suggested": "array",
+    "live_stream.place_url": "null",
     "live_stream.username": "string",
     "live_stream.display_name": "string",
     "live_stream.avatar_url": "null",
@@ -2286,7 +2329,7 @@
   },
   {
    "method": "GET",
-   "path": "/api/pastes/by-user/n1star?limit=30&sort=",
+   "path": "/api/pastes/by-user/n1star?limit=12&offset=0&sort=",
    "auth": "anon",
    "status": 200,
    "kind": "json",
@@ -2301,7 +2344,7 @@
   },
   {
    "method": "GET",
-   "path": "/api/pastes/by-user/n1star?limit=30&sort=",
+   "path": "/api/pastes/by-user/n1star?limit=12&offset=0&sort=",
    "auth": "user",
    "status": 200,
    "kind": "json",
@@ -2376,7 +2419,7 @@
   },
   {
    "method": "GET",
-   "path": "/api/pastes?limit=5&offset=0&origin=user",
+   "path": "/api/pastes?limit=5&offset=0&origin=user&dedupe=consecutive",
    "auth": "anon",
    "status": 502,
    "kind": "json",
@@ -2386,7 +2429,7 @@
   },
   {
    "method": "GET",
-   "path": "/api/pastes?limit=5&offset=0&origin=user",
+   "path": "/api/pastes?limit=5&offset=0&origin=user&dedupe=consecutive",
    "auth": "user",
    "status": 502,
    "kind": "json",
@@ -2503,16 +2546,9 @@
    "reads": {
     "enabled": "boolean",
     "paymentsMaster": "boolean",
-    "packages": "array",
-    "packages[]": "object",
-    "packages[].bucks": "number",
-    "packages[].usd": "number",
-    "minPurchaseBucks": "number",
     "subPriceUsd": "number",
     "providers": "object",
-    "providers.paypal": "boolean",
     "providers.stripe": "boolean",
-    "providers.ccbill": "boolean",
     "providers.crypto": "boolean",
     "providers.powerchat": "boolean"
    },
@@ -2529,21 +2565,42 @@
    "reads": {
     "enabled": "boolean",
     "paymentsMaster": "boolean",
-    "packages": "array",
-    "packages[]": "object",
-    "packages[].bucks": "number",
-    "packages[].usd": "number",
-    "minPurchaseBucks": "number",
     "subPriceUsd": "number",
     "providers": "object",
-    "providers.paypal": "boolean",
     "providers.stripe": "boolean",
-    "providers.ccbill": "boolean",
     "providers.crypto": "boolean",
     "providers.powerchat": "boolean"
    },
    "from": [
     "public/js/vibes.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/payments/vibes-scale",
+   "auth": "anon",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "scale": "number"
+   },
+   "from": [
+    "public/js/app.js",
+    "public/obs/alerts.html"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/payments/vibes-scale",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "scale": "number"
+   },
+   "from": [
+    "public/js/app.js",
+    "public/obs/alerts.html"
    ]
   },
   {
@@ -2798,34 +2855,23 @@
   },
   {
    "method": "GET",
-   "path": "/api/rundown",
+   "path": "/api/rundown/day/today?limit=100",
    "auth": "anon",
    "status": 200,
    "kind": "json",
    "reads": {
-    "on_air": "array",
-    "on_air[]": "object",
-    "on_air[].stream_id": "number",
-    "on_air[].user": "object",
-    "on_air[].user.id": "number",
-    "on_air[].user.username": "string",
-    "on_air[].user.display_name": "string",
-    "on_air[].user.avatar_url": "null",
-    "on_air[].user.profile_color": "string",
-    "on_air[].stream_title": "string",
-    "on_air[].talking_about": "null",
-    "on_air[].topic": "null",
-    "lead": "null",
-    "streams": "array",
-    "streams_next": "null",
-    "trending": "array",
-    "voices": "array",
-    "latest": "array",
-    "next": "null",
-    "counts": "object",
-    "counts.topics": "number",
-    "counts.episodes": "number",
-    "counts.takes": "number"
+    "date": "string",
+    "summary": "object",
+    "summary.status": "string",
+    "summary.takes": "number",
+    "summary.sentences": "array",
+    "timeline": "object",
+    "timeline.items": "array",
+    "timeline.total": "number",
+    "timeline.offset": "number",
+    "timeline.limit": "number",
+    "timeline.next_offset": "null",
+    "today": "null"
    },
    "from": [
     "public/js/rundown.js"
@@ -2833,34 +2879,71 @@
   },
   {
    "method": "GET",
-   "path": "/api/rundown",
+   "path": "/api/rundown/day/today?limit=100",
    "auth": "user",
    "status": 200,
    "kind": "json",
    "reads": {
-    "on_air": "array",
-    "on_air[]": "object",
-    "on_air[].stream_id": "number",
-    "on_air[].user": "object",
-    "on_air[].user.id": "number",
-    "on_air[].user.username": "string",
-    "on_air[].user.display_name": "string",
-    "on_air[].user.avatar_url": "null",
-    "on_air[].user.profile_color": "string",
-    "on_air[].stream_title": "string",
-    "on_air[].talking_about": "null",
-    "on_air[].topic": "null",
-    "lead": "null",
-    "streams": "array",
-    "streams_next": "null",
-    "trending": "array",
-    "voices": "array",
-    "latest": "array",
-    "next": "null",
-    "counts": "object",
-    "counts.topics": "number",
-    "counts.episodes": "number",
-    "counts.takes": "number"
+    "date": "string",
+    "summary": "object",
+    "summary.status": "string",
+    "summary.takes": "number",
+    "summary.sentences": "array",
+    "timeline": "object",
+    "timeline.items": "array",
+    "timeline.total": "number",
+    "timeline.offset": "number",
+    "timeline.limit": "number",
+    "timeline.next_offset": "null",
+    "today": "null"
+   },
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/rundown/day/today?limit=100&offset=",
+   "auth": "anon",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "date": "string",
+    "summary": "object",
+    "summary.status": "string",
+    "summary.takes": "number",
+    "summary.sentences": "array",
+    "timeline": "object",
+    "timeline.items": "array",
+    "timeline.total": "number",
+    "timeline.offset": "number",
+    "timeline.limit": "number",
+    "timeline.next_offset": "null",
+    "today": "null"
+   },
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/rundown/day/today?limit=100&offset=",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "date": "string",
+    "summary": "object",
+    "summary.status": "string",
+    "summary.takes": "number",
+    "summary.sentences": "array",
+    "timeline": "object",
+    "timeline.items": "array",
+    "timeline.total": "number",
+    "timeline.offset": "number",
+    "timeline.limit": "number",
+    "timeline.next_offset": "null",
+    "today": "null"
    },
    "from": [
     "public/js/rundown.js"
@@ -2888,11 +2971,40 @@
   },
   {
    "method": "GET",
+   "path": "/api/rundown/options",
+   "auth": "anon",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "streamers": "array",
+    "topics": "array"
+   },
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/rundown/options",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "streamers": "array",
+    "topics": "array"
+   },
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "GET",
    "path": "/api/rundown/s/n1star",
    "auth": "anon",
    "status": 200,
    "kind": "json",
    "reads": {
+    "mine": "boolean",
     "user": "object",
     "user.id": "number",
     "user.username": "string",
@@ -2916,6 +3028,7 @@
    "status": 200,
    "kind": "json",
    "reads": {
+    "mine": "boolean",
     "user": "object",
     "user.id": "number",
     "user.username": "string",
@@ -2927,6 +3040,30 @@
     "topics": "array",
     "lines": "array",
     "crossovers": "array"
+   },
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/rundown/settings",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/rundown/settings",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "default_audience": "string",
+    "opted_out": "boolean"
    },
    "from": [
     "public/js/rundown.js"
@@ -2976,32 +3113,6 @@
    "auth": "user",
    "status": 404,
    "kind": "json",
-   "from": [
-    "public/js/rundown.js"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/api/rundown/topics?sort=&kind=${kind}",
-   "auth": "anon",
-   "status": 200,
-   "kind": "json",
-   "reads": {
-    "topics": "array"
-   },
-   "from": [
-    "public/js/rundown.js"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/api/rundown/topics?sort=&kind=${kind}",
-   "auth": "user",
-   "status": 200,
-   "kind": "json",
-   "reads": {
-    "topics": "array"
-   },
    "from": [
     "public/js/rundown.js"
    ]
@@ -3152,6 +3263,10 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
@@ -3159,6 +3274,7 @@
     "streams[].managed_stream_slug": "null",
     "streams[].browser_mode": "string",
     "streams[].streaming_method": "string",
+    "streams[].preview_url": "null",
     "streams[].channel": "object",
     "streams[].channel.id": "number",
     "streams[].channel.user_id": "number",
@@ -3175,6 +3291,7 @@
     "streams[].channel.updated_at": "string",
     "streams[].channel.weather_detail": "string",
     "streams[].channel.weather_show_location": "number",
+    "streams[].channel.force_nsfw": "number",
     "streams[].channel.offline_screen_type": "string",
     "streams[].channel.offline_screen_url": "null",
     "streams[].channel.offline_html": "null",
@@ -3186,7 +3303,8 @@
     "streams[].channel.ai_derivation_enabled": "number",
     "streams[].channel.social_links": "null",
     "streams[].external_viewer_count": "number",
-    "streams[].total_viewer_count": "number"
+    "streams[].total_viewer_count": "number",
+    "agents": "array"
    },
    "from": [
     "public/js/app-home.js"
@@ -3226,6 +3344,10 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
@@ -3233,6 +3355,7 @@
     "streams[].managed_stream_slug": "null",
     "streams[].browser_mode": "string",
     "streams[].streaming_method": "string",
+    "streams[].preview_url": "null",
     "streams[].channel": "object",
     "streams[].channel.id": "number",
     "streams[].channel.user_id": "number",
@@ -3249,6 +3372,7 @@
     "streams[].channel.updated_at": "string",
     "streams[].channel.weather_detail": "string",
     "streams[].channel.weather_show_location": "number",
+    "streams[].channel.force_nsfw": "number",
     "streams[].channel.offline_screen_type": "string",
     "streams[].channel.offline_screen_url": "null",
     "streams[].channel.offline_html": "null",
@@ -3260,10 +3384,139 @@
     "streams[].channel.ai_derivation_enabled": "number",
     "streams[].channel.social_links": "null",
     "streams[].external_viewer_count": "number",
-    "streams[].total_viewer_count": "number"
+    "streams[].total_viewer_count": "number",
+    "agents": "array"
    },
    "from": [
     "public/js/app-home.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/controls",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/controls",
+   "auth": "user",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/steps",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/steps",
+   "auth": "user",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1?k=${encodeURIComponent(k)}",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1?k=${encodeURIComponent(k)}",
+   "auth": "user",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/chapters",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/chapters",
+   "auth": "user",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/plays/worker",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent/1/plays/worker",
+   "auth": "user",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent?channel=n1star",
+   "auth": "anon",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "agents": "array",
+    "schedules": "array"
+   },
+   "from": [
+    "public/js/app-channel.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/agent?channel=n1star",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "agents": "array",
+    "schedules": "array"
+   },
+   "from": [
+    "public/js/app-channel.js"
    ]
   },
   {
@@ -3324,6 +3577,7 @@
     "weather_zip": "null",
     "weather_detail": "string",
     "weather_show_location": "number",
+    "force_nsfw": "number",
     "offline_screen_type": "string",
     "offline_screen_url": "null",
     "offline_html": "null",
@@ -3368,6 +3622,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -3404,6 +3659,13 @@
     "channel.mods_can_edit_about": "boolean",
     "channel.viewer_can_edit_about": "boolean",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -3435,15 +3697,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -3481,15 +3749,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -3525,6 +3799,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -3580,6 +3858,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -3631,6 +3910,13 @@
     "channel.social_links_editor.restreams_without_link": "array",
     "channel.social_links_editor.hidden_auto": "array",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -3662,15 +3948,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -3708,15 +4000,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -3752,6 +4050,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -3807,6 +4109,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -3843,6 +4146,13 @@
     "channel.mods_can_edit_about": "boolean",
     "channel.viewer_can_edit_about": "boolean",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -3874,15 +4184,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -3920,15 +4236,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -3964,6 +4286,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -4019,6 +4345,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -4070,6 +4397,13 @@
     "channel.social_links_editor.restreams_without_link": "array",
     "channel.social_links_editor.hidden_auto": "array",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -4101,15 +4435,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -4147,15 +4487,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -4191,6 +4537,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -4246,6 +4596,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -4282,6 +4633,13 @@
     "channel.mods_can_edit_about": "boolean",
     "channel.viewer_can_edit_about": "boolean",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -4313,15 +4671,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -4359,15 +4723,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -4403,6 +4773,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -4458,6 +4832,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -4509,6 +4884,13 @@
     "channel.social_links_editor.restreams_without_link": "array",
     "channel.social_links_editor.hidden_auto": "array",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -4540,15 +4922,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -4586,15 +4974,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -4630,6 +5024,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -4695,11 +5093,16 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean"
    },
@@ -4745,11 +5148,16 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean"
    },
@@ -4785,6 +5193,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -4821,6 +5230,8 @@
     "channel.mods_can_edit_about": "boolean",
     "channel.viewer_can_edit_about": "boolean",
     "channel.ai_overview": "null",
+    "last_session": "null",
+    "recent_starts": "array",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -4852,15 +5263,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -4898,15 +5315,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -4942,6 +5365,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -4998,6 +5425,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -5049,6 +5477,8 @@
     "channel.social_links_editor.restreams_without_link": "array",
     "channel.social_links_editor.hidden_auto": "array",
     "channel.ai_overview": "null",
+    "last_session": "null",
+    "recent_starts": "array",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -5080,15 +5510,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -5126,15 +5562,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -5170,6 +5612,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -5226,6 +5672,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -5262,6 +5709,13 @@
     "channel.mods_can_edit_about": "boolean",
     "channel.viewer_can_edit_about": "boolean",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -5293,15 +5747,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -5339,15 +5799,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -5383,6 +5849,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -5438,6 +5908,7 @@
     "channel.updated_at": "string",
     "channel.weather_detail": "string",
     "channel.weather_show_location": "number",
+    "channel.force_nsfw": "number",
     "channel.offline_screen_type": "string",
     "channel.offline_screen_url": "null",
     "channel.offline_html": "null",
@@ -5489,6 +5960,13 @@
     "channel.social_links_editor.restreams_without_link": "array",
     "channel.social_links_editor.hidden_auto": "array",
     "channel.ai_overview": "null",
+    "last_session": "object",
+    "last_session.title": "string",
+    "last_session.ended_at": "string",
+    "last_session.duration_seconds": "number",
+    "last_session.vod_id": "null",
+    "recent_starts": "array",
+    "recent_starts[]": "string",
     "language": "object",
     "language.code": "string",
     "language.name": "string",
@@ -5520,15 +5998,21 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
     "stream.profile_color": "string",
     "stream.managed_stream_slug": "null",
+    "stream.preview_url": "null",
     "stream.endpoint": "object",
     "stream.server_clip": "boolean",
     "stream.pip_overlays": "array",
     "stream.pip_overlay": "null",
+    "stream.counts": "null",
     "stream.external_viewer_count": "number",
     "stream.viewer_places": "object",
     "stream.viewer_places.total": "number",
@@ -5566,15 +6050,21 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
     "streams[].profile_color": "string",
     "streams[].managed_stream_slug": "null",
+    "streams[].preview_url": "null",
     "streams[].endpoint": "object",
     "streams[].server_clip": "boolean",
     "streams[].pip_overlays": "array",
     "streams[].pip_overlay": "null",
+    "streams[].counts": "null",
     "streams[].external_viewer_count": "number",
     "streams[].viewer_places": "object",
     "streams[].viewer_places.total": "number",
@@ -5610,6 +6100,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -5687,6 +6181,28 @@
    "from": [
     "public/obs/alerts.html",
     "public/obs/scene.html"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/channel/1?pollOnly=1",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/channel-embed.js",
+    "public/js/stream-popout.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/channel/1?pollOnly=1",
+   "auth": "user",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/channel-embed.js",
+    "public/js/stream-popout.js"
    ]
   },
   {
@@ -5801,6 +6317,29 @@
    },
    "from": [
     "public/js/app-channel.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/following",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/app-home.js"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/api/streams/following",
+   "auth": "user",
+   "status": 200,
+   "kind": "json",
+   "reads": {
+    "user_ids": "array"
+   },
+   "from": [
+    "public/js/app-home.js"
    ]
   },
   {
@@ -5850,6 +6389,10 @@
     "managed_streams[].slot_clip_notify_enabled": "number",
     "managed_streams[].slot_powerchat_relay": "number",
     "managed_streams[].slot_powerchat_count_rs_views": "number",
+    "managed_streams[].content_labels": "object",
+    "managed_streams[].content_labels.labels": "array",
+    "managed_streams[].content_labels.suggested": "array",
+    "managed_streams[].kind": "string",
     "managed_streams[].last_live_at": "string",
     "managed_streams[].is_currently_live": "number",
     "managed_streams[].live_session_id": "number",
@@ -5904,6 +6447,10 @@
     "managed_stream.slot_clip_notify_enabled": "number",
     "managed_stream.slot_powerchat_relay": "number",
     "managed_stream.slot_powerchat_count_rs_views": "number",
+    "managed_stream.content_labels": "object",
+    "managed_stream.content_labels.labels": "array",
+    "managed_stream.content_labels.suggested": "array",
+    "managed_stream.kind": "string",
     "managed_stream.username": "string",
     "managed_stream.display_name": "string",
     "managed_stream.avatar_url": "null",
@@ -6023,6 +6570,10 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
@@ -6078,6 +6629,10 @@
     "streams[].ai_title": "null",
     "streams[].ai_category": "null",
     "streams[].ai_tags": "null",
+    "streams[].content_labels": "object",
+    "streams[].content_labels.labels": "array",
+    "streams[].content_labels.suggested": "array",
+    "streams[].place_url": "null",
     "streams[].username": "string",
     "streams[].display_name": "string",
     "streams[].avatar_url": "null",
@@ -6086,7 +6641,9 @@
     "streams[].vod_id": "null",
     "streams[].vod_is_public": "null",
     "streams[].vod_thumbnail_url": "null",
-    "streams[].vod_duration": "null"
+    "streams[].vod_duration": "null",
+    "streams[].vod_preview_url": "null",
+    "streams[].vod_preview_webm_url": "null"
    },
    "from": [
     "public/js/broadcast.js"
@@ -6172,7 +6729,7 @@
     "streamers[].profile_color": "string",
     "streamers[].last_online_at": "string",
     "streamers[].ai_overview": "null",
-    "streamers[].ai_overview_short": "null",
+    "streamers[].ai_overview_short": "string",
     "streamers[].managed_streams": "array",
     "streamers[].managed_streams[]": "object",
     "streamers[].managed_streams[].managed_stream_id": "number",
@@ -6180,13 +6737,30 @@
     "streamers[].managed_streams[].title": "string",
     "streamers[].managed_streams[].protocol": "string",
     "streamers[].managed_streams[].last_live_at": "string",
-    "streamers[].managed_streams[].vod_thumbnail": "null",
     "streamers[].managed_streams[].is_live": "boolean",
-    "streamers[].managed_streams[].live_started_at": "string",
     "streamers[].live": "object",
     "streamers[].live.started_at": "string",
     "streamers[].live.viewer_count": "number",
     "streamers[].live.title": "string",
+    "streamers[].recent_facts": "object",
+    "streamers[].recent_facts.streams_this_week": "number",
+    "streamers[].recent_facts.hours_this_week": "number",
+    "streamers[].recent_facts.usual_time": "string",
+    "streamers[].recent_facts.days_in_a_row": "null",
+    "streamers[].recent_facts.last_stream_seconds": "number",
+    "streamers[].recent_facts.streams": "array",
+    "streamers[].recent_facts.streams[]": "object",
+    "streamers[].recent_facts.streams[].id": "number",
+    "streamers[].recent_facts.streams[].title": "string",
+    "streamers[].recent_facts.streams[].started_at": "string",
+    "streamers[].recent_facts.streams[].length_seconds": "number",
+    "streamers[].recent_facts.streams[].is_live": "boolean",
+    "streamers[].recent_facts.streams[].thumbnail_url": "null",
+    "streamers[].recent_facts.streams[].managed_stream_id": "number",
+    "streamers[].recent_facts.streams[].vod_id": "null",
+    "streamers[].recent_facts.streams[].audio_only": "null",
+    "streamers[].recent_facts.streams[].recorded": "null",
+    "streamers[].recent_facts.streams[].recorded_seconds": "null",
     "total": "number",
     "limit": "number",
     "offset": "number",
@@ -6212,7 +6786,7 @@
     "streamers[].profile_color": "string",
     "streamers[].last_online_at": "string",
     "streamers[].ai_overview": "null",
-    "streamers[].ai_overview_short": "null",
+    "streamers[].ai_overview_short": "string",
     "streamers[].managed_streams": "array",
     "streamers[].managed_streams[]": "object",
     "streamers[].managed_streams[].managed_stream_id": "number",
@@ -6220,13 +6794,30 @@
     "streamers[].managed_streams[].title": "string",
     "streamers[].managed_streams[].protocol": "string",
     "streamers[].managed_streams[].last_live_at": "string",
-    "streamers[].managed_streams[].vod_thumbnail": "null",
     "streamers[].managed_streams[].is_live": "boolean",
-    "streamers[].managed_streams[].live_started_at": "string",
     "streamers[].live": "object",
     "streamers[].live.started_at": "string",
     "streamers[].live.viewer_count": "number",
     "streamers[].live.title": "string",
+    "streamers[].recent_facts": "object",
+    "streamers[].recent_facts.streams_this_week": "number",
+    "streamers[].recent_facts.hours_this_week": "number",
+    "streamers[].recent_facts.usual_time": "string",
+    "streamers[].recent_facts.days_in_a_row": "null",
+    "streamers[].recent_facts.last_stream_seconds": "number",
+    "streamers[].recent_facts.streams": "array",
+    "streamers[].recent_facts.streams[]": "object",
+    "streamers[].recent_facts.streams[].id": "number",
+    "streamers[].recent_facts.streams[].title": "string",
+    "streamers[].recent_facts.streams[].started_at": "string",
+    "streamers[].recent_facts.streams[].length_seconds": "number",
+    "streamers[].recent_facts.streams[].is_live": "boolean",
+    "streamers[].recent_facts.streams[].thumbnail_url": "null",
+    "streamers[].recent_facts.streams[].managed_stream_id": "number",
+    "streamers[].recent_facts.streams[].vod_id": "null",
+    "streamers[].recent_facts.streams[].audio_only": "null",
+    "streamers[].recent_facts.streams[].recorded": "null",
+    "streamers[].recent_facts.streams[].recorded_seconds": "null",
     "total": "number",
     "limit": "number",
     "offset": "number",
@@ -6336,6 +6927,10 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
@@ -6360,6 +6955,7 @@
     "stream.channel.updated_at": "string",
     "stream.channel.weather_detail": "string",
     "stream.channel.weather_show_location": "number",
+    "stream.channel.force_nsfw": "number",
     "stream.channel.offline_screen_type": "string",
     "stream.channel.offline_screen_url": "null",
     "stream.channel.offline_html": "null",
@@ -6371,10 +6967,11 @@
     "stream.channel.ai_derivation_enabled": "number",
     "stream.channel.social_links": "null",
     "stream.pip_overlays": "array",
-    "stream.pip_overlay": "null"
+    "stream.pip_overlay": "null",
+    "stream.counts": "null"
    },
    "from": [
-    "public/popout-chat.html"
+    "public/js/app-channel.js"
    ]
   },
   {
@@ -6410,6 +7007,10 @@
     "stream.ai_title": "null",
     "stream.ai_category": "null",
     "stream.ai_tags": "null",
+    "stream.content_labels": "object",
+    "stream.content_labels.labels": "array",
+    "stream.content_labels.suggested": "array",
+    "stream.place_url": "null",
     "stream.username": "string",
     "stream.display_name": "string",
     "stream.avatar_url": "null",
@@ -6434,6 +7035,7 @@
     "stream.channel.updated_at": "string",
     "stream.channel.weather_detail": "string",
     "stream.channel.weather_show_location": "number",
+    "stream.channel.force_nsfw": "number",
     "stream.channel.offline_screen_type": "string",
     "stream.channel.offline_screen_url": "null",
     "stream.channel.offline_html": "null",
@@ -6445,10 +7047,11 @@
     "stream.channel.ai_derivation_enabled": "number",
     "stream.channel.social_links": "null",
     "stream.pip_overlays": "array",
-    "stream.pip_overlay": "null"
+    "stream.pip_overlay": "null",
+    "stream.counts": "null"
    },
    "from": [
-    "public/popout-chat.html"
+    "public/js/app-channel.js"
    ]
   },
   {
@@ -6469,6 +7072,7 @@
    "kind": "json",
    "reads": {
     "endpoint": "object",
+    "endpoint.signalingUrl": "string",
     "endpoint.whipUrlBase": "string",
     "endpoint.whipUrlSource": "string",
     "endpoint.whipUrlWarning": "string",
@@ -6719,7 +7323,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/style.core.css?v=67bf63d4fc88",
+   "path": "/css/style.core.css?v=3f059443f91e",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6730,7 +7334,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/style.css?v=16d198a5019d",
+   "path": "/css/style.css?v=b3ffa00cdb05",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6741,7 +7345,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/features/home.css?v=d4fb4e50c1d3",
+   "path": "/css/features/home.core.css?v=90d914c44ad1",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6752,7 +7356,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/home-fx.css?v=e663894c29e3",
+   "path": "/css/features/home.css?v=0ac7e4108846",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6763,7 +7367,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/home-tour.css?v=2bc40dd5f31d",
+   "path": "/css/home-fx.core.css?v=7bf08467dba6",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6774,7 +7378,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/i18n-star.css?v=b41e507ae94b",
+   "path": "/css/home-fx.css?v=f39717fe35da",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6785,7 +7389,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/chat-shared.css?v=f15d49698ef8",
+   "path": "/css/home-tour.css?v=73ec876d6665",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6796,7 +7400,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/broadcast.css?v=ed4c67008ce9",
+   "path": "/shared/items.css?v=ccb30dc20cd1",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6807,7 +7411,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/cosmetics.css?v=8e8bcdae308b",
+   "path": "/css/cosmetics.css?v=b99062575c46",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6818,7 +7422,18 @@
   },
   {
    "method": "GET",
-   "path": "/css/messenger.css?v=9fc58d6cd285",
+   "path": "/css/chat-shared.css?v=eb58a4d47ead",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "text",
+   "from": [
+    "page /"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/css/i18n-star.css?v=bc2d4b1784f1",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -6972,6 +7587,17 @@
   },
   {
    "method": "GET",
+   "path": "/content?sort=top&window=week",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "html",
+   "from": [
+    "page /"
+   ]
+  },
+  {
+   "method": "GET",
    "path": "/content?type=vods",
    "auth": "anon",
    "accept": "html",
@@ -7016,6 +7642,18 @@
   },
   {
    "method": "GET",
+   "path": "/api/auth/sso/login?next=%2F",
+   "auth": "anon",
+   "accept": "html",
+   "status": 302,
+   "kind": "html",
+   "location": "/oauth/authorize",
+   "from": [
+    "page /"
+   ]
+  },
+  {
+   "method": "GET",
    "path": "/live-notify.js",
    "auth": "anon",
    "accept": "html",
@@ -7027,7 +7665,18 @@
   },
   {
    "method": "GET",
-   "path": "/js/ov-skeleton.js?v=1e6a011f824c",
+   "path": "/js/ov-skeleton.js?v=c1d37169b25f",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/shared/ov-mark.js?v=11d39727515b",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7060,7 +7709,7 @@
   },
   {
    "method": "GET",
-   "path": "/shared/navbar.js?v=497377128ccb",
+   "path": "/shared/navbar.js?v=f0ea364df6eb",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7071,7 +7720,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/app.js?v=ddb8a69ea741",
+   "path": "/js/app.js?v=f309420dc20c",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7082,18 +7731,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/ov-navbar-live.js?v=e44756775969",
-   "auth": "anon",
-   "accept": "html",
-   "status": 200,
-   "kind": "other",
-   "from": [
-    "page /"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/js/chat-shared.js?v=045f792bf138",
+   "path": "/js/ov-navbar-live.js?v=28eddaebdfe7",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7115,7 +7753,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/chat.js?v=bc74fa863458",
+   "path": "/js/chat-core.js?v=ebfae5062a44",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7126,7 +7764,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/vibes.js?v=636a00a18df2",
+   "path": "/js/draggable-fab.js?v=2a662681d34a",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7137,40 +7775,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/opencoins.js?v=2e5a908601ff",
-   "auth": "anon",
-   "accept": "html",
-   "status": 200,
-   "kind": "other",
-   "from": [
-    "page /"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/js/draggable-fab.js?v=c5d841c19146",
-   "auth": "anon",
-   "accept": "html",
-   "status": 200,
-   "kind": "other",
-   "from": [
-    "page /"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/js/messenger.js?v=b1872df1ed31",
-   "auth": "anon",
-   "accept": "html",
-   "status": 200,
-   "kind": "other",
-   "from": [
-    "page /"
-   ]
-  },
-  {
-   "method": "GET",
-   "path": "/shared/footer.js?v=d901e4f858a8",
+   "path": "/shared/footer.js?v=155545783c57",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7192,7 +7797,7 @@
   },
   {
    "method": "GET",
-   "path": "/shared/theme-loader.js?v=4e7611149d12",
+   "path": "/shared/theme-loader.js?v=db5dad068b74",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7214,7 +7819,7 @@
   },
   {
    "method": "GET",
-   "path": "/shared/notification-ui.js?v=9e2661641c71",
+   "path": "/shared/kit-web.js?v=90b3b7fa8709",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7225,7 +7830,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/ov-rail.js?v=57c8cd1aca1e",
+   "path": "/js/ov-rail.js?v=5c19e80ce38c",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7247,7 +7852,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/app-home.js?v=1956744e79a3",
+   "path": "/js/card-preview.js?v=602235c29176",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7258,7 +7863,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/ov-odometer.js?v=3f6dee017f2f",
+   "path": "/js/app-home.js?v=79c34c6c43f3",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7269,7 +7874,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/ov-density.js?v=fc239b8c3986",
+   "path": "/js/ov-odometer.js?v=8ec3438ee91c",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7280,7 +7885,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/home-fx.js?v=b69411bb61ba",
+   "path": "/js/ov-density.js?v=88bab2254d98",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7291,7 +7896,7 @@
   },
   {
    "method": "GET",
-   "path": "/shared/tooltip.js?v=096488cf4948",
+   "path": "/js/home-fx.js?v=e81b52c64767",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7302,7 +7907,18 @@
   },
   {
    "method": "GET",
-   "path": "/css/features/viewer-places.css?v=ef9a27dace05",
+   "path": "/shared/tooltip.js?v=617ab5de30c7",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/css/features/pip.css?v=635e9ca348ca",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7313,7 +7929,7 @@
   },
   {
    "method": "GET",
-   "path": "/css/features/channel.css?v=3f0237080688",
+   "path": "/css/features/viewer-places.css?v=112129b7872d",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7324,7 +7940,40 @@
   },
   {
    "method": "GET",
-   "path": "/css/context-cards.css?v=07823a1b5eb5",
+   "path": "/css/features/channel.css?v=d92dfc0c234d",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "text",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/css/features/agent-stream.css?v=b16568f39efe",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "text",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/css/context-cards.css?v=756bf68bb700",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "text",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/shared/kit.css?v=bbdd9200f9d5",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7346,6 +7995,127 @@
   },
   {
    "method": "GET",
+   "path": "/js/vendor/mediasoup-client-3.18.7.min.js",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/@n1star?section=videos",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "html",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/@n1star?section=clips",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "html",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/@n1star?section=clips-taken",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "html",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/@n1star?section=pastes",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "html",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/chat-shared.js?v=ddf08763dbc3",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/shared/ov-composer.js?v=c60cb058a455",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/composer.js?v=610399793187",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/chat.js?v=55e44d5c6815",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/vibes.js?v=9c03c0a2abac",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/opencoins.js?v=73bab18e9c10",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
    "path": "/js/ov-clip-jobs.js?v=5fde560ae5c0",
    "auth": "anon",
    "accept": "html",
@@ -7357,7 +8127,7 @@
   },
   {
    "method": "GET",
-   "path": "/shared/loading.js?v=936afb661bfe",
+   "path": "/shared/loading.js?v=6362795cc90e",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7368,7 +8138,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/player-shape.js?v=59eaa343a31f",
+   "path": "/js/player-shape.js?v=0c59e22159f2",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7379,7 +8149,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/ov-viewer-health.js?v=773f13ba041a",
+   "path": "/js/ov-viewer-health.js?v=3aabb4dcd087",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7390,7 +8160,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/ov-mini-player.js?v=3adbfab5e605",
+   "path": "/js/ov-mini-player.js?v=217ee47c9ff4",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7401,7 +8171,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/stream-player.js?v=d864a05ec517",
+   "path": "/js/stream-player.js?v=105b9305f9f0",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7412,7 +8182,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/stream-pip.js?v=237256233aac",
+   "path": "/shared/ov-float.js?v=9ba3b25cfaf5",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7423,7 +8193,18 @@
   },
   {
    "method": "GET",
-   "path": "/js/context-cards.js?v=c5fd219fa47f",
+   "path": "/js/stream-pip.js?v=c5ac437a4daa",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/context-cards.js?v=b5e9c71b1139",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7445,7 +8226,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/emotes.js?v=b96d89da55f5",
+   "path": "/js/emotes.js?v=8fac31aca0ed",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7456,7 +8237,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/gif-picker.js?v=fde186491f4e",
+   "path": "/js/gif-picker.js?v=8f16ebb246b6",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7478,7 +8259,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/channel-uploads.js?v=5e4c26112cbf",
+   "path": "/js/channel-uploads.js?v=f5ada82d0dae",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7500,7 +8281,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/channel-socials.js?v=4444b3116395",
+   "path": "/js/channel-socials.js?v=61b0d482333b",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7511,7 +8292,7 @@
   },
   {
    "method": "GET",
-   "path": "/js/channel-chat-resize.js?v=3dfe687e2a68",
+   "path": "/js/channel-chat-resize.js?v=bb150f0a40f7",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7533,7 +8314,18 @@
   },
   {
    "method": "GET",
-   "path": "/js/app-channel.js?v=ddfa2834c54b",
+   "path": "/js/app-channel.js?v=44eed8aff0ae",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/viewer-deck.js?v=3e4f3f52c561",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7545,6 +8337,17 @@
   {
    "method": "GET",
    "path": "/js/bench-stream-watch.js?v=31660025ca3c",
+   "auth": "anon",
+   "accept": "html",
+   "status": 200,
+   "kind": "other",
+   "from": [
+    "page /@n1star"
+   ]
+  },
+  {
+   "method": "GET",
+   "path": "/js/agent-cards.js?v=a52c3f9b16eb",
    "auth": "anon",
    "accept": "html",
    "status": 200,
@@ -7655,6 +8458,16 @@
   },
   {
    "method": "POST",
+   "path": "/api/auth/avatar/object/1",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/settings.js"
+   ]
+  },
+  {
+   "method": "POST",
    "path": "/api/auth/logout",
    "auth": "anon",
    "status": 200,
@@ -7673,7 +8486,7 @@
    "status": 401,
    "kind": "json",
    "from": [
-    "public/js/chat.js"
+    "public/js/chat-core.js"
    ]
   },
   {
@@ -7751,6 +8564,16 @@
    "kind": "json",
    "from": [
     "public/js/app-channel.js"
+   ]
+  },
+  {
+   "method": "PUT",
+   "path": "/api/cam/settings",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/broadcast-workspace.js"
    ]
   },
   {
@@ -7905,46 +8728,6 @@
   },
   {
    "method": "POST",
-   "path": "/api/cosmetics/equip",
-   "auth": "anon",
-   "status": 401,
-   "kind": "json",
-   "from": [
-    "public/js/cosmetics-ui.js"
-   ]
-  },
-  {
-   "method": "POST",
-   "path": "/api/cosmetics/unequip",
-   "auth": "anon",
-   "status": 401,
-   "kind": "json",
-   "from": [
-    "public/js/cosmetics-ui.js"
-   ]
-  },
-  {
-   "method": "POST",
-   "path": "/api/easter-egg/reveal",
-   "auth": "anon",
-   "status": 403,
-   "kind": "json",
-   "from": [
-    "public/js/app-home.js"
-   ]
-  },
-  {
-   "method": "POST",
-   "path": "/api/easter-egg/solve",
-   "auth": "anon",
-   "status": 400,
-   "kind": "json",
-   "from": [
-    "public/js/app-home.js"
-   ]
-  },
-  {
-   "method": "POST",
    "path": "/api/funds/cashout",
    "auth": "anon",
    "status": 401,
@@ -8022,6 +8805,46 @@
    "kind": "json",
    "from": [
     "public/js/chat.js"
+   ]
+  },
+  {
+   "method": "PUT",
+   "path": "/api/me/elements/settings",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/dashboard.js"
+   ]
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/me/elements/1",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/dashboard.js"
+   ]
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/me/elements/1",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/dashboard.js"
+   ]
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/me/layout",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/stream-pip.js"
    ]
   },
   {
@@ -8354,16 +9177,6 @@
   },
   {
    "method": "POST",
-   "path": "/api/payments/bucks/checkout",
-   "auth": "anon",
-   "status": 401,
-   "kind": "json",
-   "from": [
-    "public/js/vibes.js"
-   ]
-  },
-  {
-   "method": "POST",
    "path": "/api/payments/subscribe",
    "auth": "anon",
    "status": 401,
@@ -8548,6 +9361,36 @@
    ]
   },
   {
+   "method": "POST",
+   "path": "/api/rundown/delete/all",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/rundown/delete/episode",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/rundown/delete/take",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
    "method": "PUT",
    "path": "/api/rundown/opt-out",
    "auth": "anon",
@@ -8569,6 +9412,26 @@
   },
   {
    "method": "POST",
+   "path": "/api/rundown/restore",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "PUT",
+   "path": "/api/rundown/settings",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/rundown.js"
+   ]
+  },
+  {
+   "method": "POST",
    "path": "/api/streams",
    "auth": "anon",
    "status": 401,
@@ -8576,6 +9439,106 @@
    "from": [
     "public/js/broadcast-cam-pip.js",
     "public/js/broadcast.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/agent/1/view-ticket",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/agent/1/control",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/agent/1/curtain",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/agent/1/end",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/agent/1/rotate-link",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "PUT",
+   "path": "/api/streams/agent/1/visibility",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "PUT",
+   "path": "/api/streams/agent/1/voice",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/agent/1/voice/mute",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/agent/1/clips",
+   "auth": "anon",
+   "status": 404,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
+   ]
+  },
+  {
+   "method": "PUT",
+   "path": "/api/streams/agent/1/plays",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/agent-stream.js"
    ]
   },
   {
@@ -8662,6 +9625,7 @@
    "from": [
     "public/js/app.js",
     "public/js/broadcast-cam-pip.js",
+    "public/js/broadcast-workspace.js",
     "public/js/guides-live.js"
    ]
   },
@@ -8698,6 +9662,16 @@
   {
    "method": "DELETE",
    "path": "/api/streams/managed/1",
+   "auth": "anon",
+   "status": 401,
+   "kind": "json",
+   "from": [
+    "public/js/broadcast-workspace.js"
+   ]
+  },
+  {
+   "method": "POST",
+   "path": "/api/streams/managed/1/title-ideas",
    "auth": "anon",
    "status": 401,
    "kind": "json",
@@ -8833,7 +9807,7 @@
    "status": 401,
    "kind": "json",
    "from": [
-    "public/js/dashboard.js"
+    "public/js/broadcast.js"
    ]
   },
   {
