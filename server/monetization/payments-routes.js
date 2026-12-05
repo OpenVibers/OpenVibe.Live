@@ -2,7 +2,7 @@
  * OpenVibe.Live — Payments & Subscriptions API  (mounted at /api/payments)
  *
  * OpenVibe.Billing is the money ledger (since the cutover of 2026-10-17). Every action here asks it
- * (billing-actions.js): buying Vibes (PayPal / Stripe / CCBill / crypto / PowerChat checkouts),
+ * (billing-actions.js): buying Vibes (PayPal / Stripe / crypto / PowerChat checkouts),
  * subscribing to a channel (tier 1, at the creator's price), cancelling and reading subscriptions.
  * Live keeps no money record. money_writes_frozen (money-authority.js) still refuses new money
  * actions. The old provider webhooks answer 410 with Billing's address: providers deliver there.
@@ -16,7 +16,7 @@ const money = require('./money-authority');
 const billingActions = require('./billing-actions');
 const billingClient = require('./billing-client');
 
-const BILLING_WEBHOOK = { stripe: 'stripe', paypal: 'paypal', ccbill: 'ccbill', crypto: 'nowpayments' };
+const BILLING_WEBHOOK = { stripe: 'stripe', paypal: 'paypal', crypto: 'nowpayments' };
 const router = express.Router();
 
 // ── Public config (which providers are live + pricing) ───────
@@ -54,7 +54,7 @@ router.post('/bucks/checkout', requireAuth, money.guardWrite, async (req, res) =
     const minBucks = await pay._num('bucks_min_purchase_bucks', 100);
     if (bucks < minBucks) return res.status(400).json({ error: `Minimum purchase is ${minBucks.toLocaleString()} Vibes` });
     if (bucks > 1_000_000) return res.status(400).json({ error: 'Amount too large' });
-    if (!['stripe', 'paypal', 'ccbill', 'crypto', 'powerchat'].includes(provider)) return res.status(400).json({ error: 'Unknown payment provider' });
+    if (!['stripe', 'paypal', 'crypto', 'powerchat'].includes(provider)) return res.status(400).json({ error: 'Unknown payment provider' });
     if (provider !== 'powerchat' && !(await pay.offered())[provider]) return res.status(403).json({ error: 'That way to pay is not available right now' });
     try {
         const r = await billingActions.checkout(req, { provider, bucks });
@@ -142,7 +142,7 @@ router.post('/subscriptions/:id/cancel', requireAuth, money.guardWrite, async (r
 
 // ── Provider webhooks: received by OpenVibe.Billing ──────────
 // A provider dashboard still pointing here learns where to deliver; Live credits nothing.
-for (const provider of ['stripe', 'paypal', 'ccbill', 'crypto']) {
+for (const provider of ['stripe', 'paypal', 'crypto']) {
     router.all(`/webhook/${provider}`, (req, res) => res.status(410).json({
         error: 'Payment webhooks are received by OpenVibe.Billing now.',
         webhook_url: `${billingClient.publicUrl()}/webhooks/${BILLING_WEBHOOK[provider]}`,
