@@ -3220,7 +3220,8 @@ function _applyBotEmbed(botEmbed, username) {
     _applyBotEmbed.setBar = setBar;
     function mountIn(container, mode, toggleSection) {
         stopFrame();
-        const frame = BotEmbed.mount(container, botEmbed, { mode: mode === 'panel' ? null : mode, toggleSection });
+        // The full panel without its activity feed: that has its own tab now (12-05).
+        const frame = BotEmbed.mount(container, botEmbed, { mode: mode === 'panel' ? 'panel-tabbed' : mode, toggleSection });
         if (frame && typeof BotEmbed.listen === 'function') {
             _botEmbedStop = BotEmbed.listen({
                 frame, botEmbed,
@@ -3298,7 +3299,10 @@ function _applyBotEmbed(botEmbed, username) {
         if (!pageEl || !pageEl.classList) return;
         // The Controllers tab sits where the panel does (under the video; a phone's Robot tab).
         const underVideo = mode === 'panel' || mode === 'controllers';
-        const robotPane = underVideo && _applyBotEmbed.tab !== 'chat';
+        const activityPane = !!mode && _applyBotEmbed.tab === 'activity';
+        const robotPane = underVideo && _applyBotEmbed.tab !== 'chat' && !activityPane;
+        pageEl.classList.toggle('ch-bot-activity', activityPane);
+        if (activityPane) mountActivity();
         pageEl.classList.toggle('ch-has-bot', !!mode);
         pageEl.classList.toggle('ch-bot-panel', underVideo);
         pageEl.classList.toggle('ch-bot-compact', mode === 'compact');
@@ -3306,11 +3310,47 @@ function _applyBotEmbed(botEmbed, username) {
         pageEl.classList.toggle('ch-bot-overlay', mode === 'overlay');
         pageEl.classList.toggle('ch-bot-chat', underVideo && !robotPane);
         if (tabs && tabs.querySelectorAll) {
-            for (const b of tabs.querySelectorAll('[data-bot-tab]')) b.setAttribute('aria-selected', String((b.dataset.botTab === 'robot') === robotPane));
+            for (const b of tabs.querySelectorAll('[data-bot-tab]')) {
+                const open = b.dataset.botTab === 'activity' ? activityPane : b.dataset.botTab === 'robot' ? robotPane : !robotPane && !activityPane;
+                b.setAttribute('aria-selected', String(open));
+                const word = b.querySelector('span');
+                if (word && !b.getAttribute('aria-label')) b.setAttribute('aria-label', word.textContent.trim());   // named when only the icon shows
+            }
+            moveInk();
         }
     }
+    // The open tab's pill slides to it (12-05); measured after the labels settle, and again when the bar resizes.
+    function moveInk() {
+        if (!tabs || !tabs.querySelector) return;
+        let ink = tabs.querySelector('.ch-bot-tabs-ink');
+        if (!ink) { ink = document.createElement('span'); ink.className = 'ch-bot-tabs-ink'; ink.setAttribute('aria-hidden', 'true'); tabs.prepend(ink); }
+        const place = () => {
+            const on = tabs.querySelector('[data-bot-tab][aria-selected="true"]');
+            if (!on || !on.offsetWidth) { ink.style.width = '0px'; return; }
+            ink.style.width = `${on.offsetWidth}px`;
+            ink.style.height = `${on.offsetHeight}px`;
+            ink.style.transform = `translate(${on.offsetLeft}px, ${on.offsetTop}px)`;
+        };
+        place();
+        setTimeout(place, 300);   // the labels' width change finishes at about 280 ms
+        if (!tabs._inkRo && typeof ResizeObserver === 'function') { tabs._inkRo = new ResizeObserver(place); tabs._inkRo.observe(tabs); }
+    }
+    // The robot's live activity as its own tab (12-05, the owner: "move" the Live activity out of the Robot panel): a
+    // small frame of Bot's ?mode=activity in the sheet, under its tabs, mounted the first time the tab opens.
+    function mountActivity() {
+        const sheet = tabs && tabs.closest ? tabs.closest('.chat-sidebar') : null;
+        if (!sheet || !botEmbed) return;
+        let box = sheet.querySelector(':scope > .ch-bot-activity');
+        if (!box) {
+            box = document.createElement('div');
+            box.className = 'ch-bot-activity';
+            const head = sheet.querySelector(':scope > .chat-header');
+            if (head && head.after) head.after(box); else sheet.append(box);
+        }
+        if (!box.firstChild) BotEmbed.mount(box, botEmbed, { mode: 'activity', toggleSection: false });
+    }
     function setTab(tab) {
-        _applyBotEmbed.tab = tab === 'chat' ? 'chat' : 'robot';
+        _applyBotEmbed.tab = tab === 'chat' ? 'chat' : tab === 'activity' ? 'activity' : 'robot';
         pageClasses(_applyBotEmbed.mode);
         // A folded chat comes back with its tab.
         if (pageEl && pageEl.classList && pageEl.classList.contains('chat-collapsed') && typeof toggleChannelChat === 'function') toggleChannelChat(false);
