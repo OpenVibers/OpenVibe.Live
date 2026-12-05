@@ -1189,6 +1189,14 @@ async function getManagedStreamByIdOrSlug(userId, idOrSlug) {
     return await getManagedStreamBySlug(userId, idOrSlug);
 }
 
+/** Every slot of a person follows the account's recording visibility (clears each slot's own). Returns how many slots. */
+async function followAccountVisibility(userId, { vod = true, clip = true } = {}) {
+    const sets = [vod && 'default_vod_visibility = NULL', clip && 'default_clip_visibility = NULL'].filter(Boolean);
+    if (!sets.length) return 0;
+    const r = await run(`UPDATE managed_streams SET ${sets.join(', ')}, updated_at = ov_now() WHERE user_id = ?`, [userId]);
+    return Number((r && (r.changes ?? r.rowCount)) || 0);
+}
+
 async function updateManagedStream(managedStreamId, userId, fields) {
     const allowed = new Set([
         'slug', 'title', 'description', 'category', 'tags', 'protocol',
@@ -1950,7 +1958,7 @@ async function updateChannel(userId, fields) {
     const updates = [];
     const params = [];
     for (const [key, val] of Object.entries(fields)) {
-        if (val !== undefined && ['title', 'description', 'category', 'tags', 'protocol', 'is_nsfw', 'force_nsfw', 'auto_record', 'vod_recording_enabled', 'force_vod_recording_disabled', 'offline_banner_url', 'panels', 'emote_sources', 'weather_zip', 'weather_detail', 'weather_show_location', 'offline_screen_type', 'offline_screen_url', 'offline_html', 'offline_css', 'hide_ai_overview', 'ai_overview_pref', 'chat_language', 'ai_derivation_enabled', 'social_links', 'bot_robot_id', 'bot_controls_mode'].includes(key)) {
+        if (val !== undefined && ['title', 'description', 'category', 'tags', 'protocol', 'is_nsfw', 'force_nsfw', 'auto_record', 'vod_recording_enabled', 'force_vod_recording_disabled', 'offline_banner_url', 'panels', 'emote_sources', 'weather_zip', 'weather_detail', 'weather_show_location', 'offline_screen_type', 'offline_screen_url', 'offline_html', 'offline_css', 'hide_ai_overview', 'ai_overview_pref', 'chat_language', 'ai_derivation_enabled', 'default_vod_visibility', 'default_clip_visibility', 'social_links', 'bot_robot_id', 'bot_controls_mode'].includes(key)) {
             updates.push(`${key} = ?`);
             params.push(['tags', 'panels', 'emote_sources'].includes(key) ? (typeof val === 'string' ? val : JSON.stringify(val)) : val);
         }
@@ -3801,7 +3809,7 @@ module.exports = {
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
-    updateManagedStream, deleteManagedStream,
+    updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,

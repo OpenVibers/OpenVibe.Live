@@ -498,6 +498,26 @@
                     </div>
                 </div>
 
+                <!-- Recordings: who can see new VODs and clips, for the whole account (12-05, the owner: "change this globally
+                     for your account … rather than just per stream slot"). Saving makes every slot follow it; a slot can still
+                     choose its own under Go live. -->
+                <div class="dash-card dash-card-wide" id="dash-card-recordings">
+                    <h3><i class="fa-solid fa-film"></i> Recordings</h3>
+                    <p class="muted" style="font-size:0.85rem;margin:0 0 12px">Who can see the VODs and clips your streams make, for every stream slot at once.</p>
+                    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+                        <div class="form-group" style="flex:1 1 200px;margin:0">
+                            <label for="dash-vod-visibility">New VODs</label>
+                            <select id="dash-vod-visibility" class="form-input"><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
+                        </div>
+                        <div class="form-group" style="flex:1 1 200px;margin:0">
+                            <label for="dash-clip-visibility">New clips</label>
+                            <select id="dash-clip-visibility" class="form-input"><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
+                        </div>
+                        <button class="btn btn-primary btn-small" style="min-height:44px" onclick="saveRecordingVisibility()"><i class="fa-solid fa-floppy-disk"></i> Save for every slot</button>
+                    </div>
+                    <span id="dash-recordings-status" class="muted" style="display:block;margin-top:8px;font-size:0.82rem" role="status"></span>
+                </div>
+
                 <!-- AI Moments from my streams: the channel's AI derivation switch (roadmap 33.7) -->
                 <div class="dash-card dash-card-wide" id="dash-card-ai-derivation">
                     <h3><i class="fa-solid fa-sparkles"></i> AI Moments from my streams</h3>

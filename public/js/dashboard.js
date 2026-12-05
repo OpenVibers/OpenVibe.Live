@@ -100,7 +100,7 @@ window.switchDashTab = switchDashTab;
 
 // Per-tab loaders (guarded so a missing fn never breaks the tab).
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
-window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
+window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
 window._dashTabLoaders.chatai = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); _call('loadAiViewers'); loadDashVibe(); };
 
 /* ── Vibe on stream (server/ai/vibe-voice.js, /api/vibe/settings) ─────────────────── */
@@ -846,6 +846,36 @@ async function loadDashAiClips() {
     } catch { list.innerHTML = '<p class="muted">Failed to load AI Moments</p>'; }
 }
 function dashAiClipsGoPage(page) { dashAiClipsPage = page; loadDashAiClips(); }
+
+/* ── Recordings: the account's VOD and clip visibility, for every slot ───────
+   channels.default_vod_visibility / default_clip_visibility; saving with apply_to_slots clears each slot's own choice
+   (managed_streams NULL = follow the account), so every slot follows. A slot can still pick its own under Go live. */
+async function loadRecordingVisibility() {
+    const vod = document.getElementById('dash-vod-visibility');
+    const clip = document.getElementById('dash-clip-visibility');
+    if (!vod || !clip) return;
+    try {
+        const data = await api('/streams/channel');
+        const ch = (data && data.channel) || data || {};
+        vod.value = ch.default_vod_visibility || 'public';
+        clip.value = ch.default_clip_visibility || 'public';
+    } catch { /* keep Public */ }
+}
+async function saveRecordingVisibility() {
+    const vod = document.getElementById('dash-vod-visibility');
+    const clip = document.getElementById('dash-clip-visibility');
+    const status = document.getElementById('dash-recordings-status');
+    if (!vod || !clip) return;
+    try {
+        const out = await api('/streams/channel', { method: 'PUT', body: { default_vod_visibility: vod.value, default_clip_visibility: clip.value, apply_to_slots: 1 } });
+        const n = Number(out && out.slots_following) || 0;
+        const said = `New VODs ${vod.options[vod.selectedIndex].text.toLowerCase()}, new clips ${clip.options[clip.selectedIndex].text.toLowerCase()}${n ? ` · all ${n} slot${n === 1 ? '' : 's'} follow this` : ''}.`;
+        if (status) status.textContent = said;
+        toast('Saved for every slot', 'success');
+    } catch (e) {
+        toast(e.message || 'Save failed', 'error');
+    }
+}
 
 /* ── AI Moments from my streams: the channel's AI derivation switch ──────────
    channels.ai_derivation_enabled (on by default). Off: the auto-clip, AI moments and caught-live

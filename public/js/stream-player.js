@@ -1321,6 +1321,10 @@ async function initWebRTC(stream) {
         // whether the picture is actually moving; a frozen picture is the ladder's business.
         const _resumeIfNeeded = (why) => {
             if (!player || _myGen !== _playerGen || _viewerIntentionalClose) return;
+            // A phone's browser pauses the video while the page is behind another app (and sometimes when a sheet or the
+            // keyboard opens): its decoder keeps counting frames, so the freeze watchdog saw nothing wrong while the picture
+            // stood still (the owner, 12-05: "when you … open chat or switch out of the browser app it freezes up").
+            _playIfBrowserPaused(why);
             if (!player.ws || player.ws.readyState !== WebSocket.OPEN) return;
             const state = player._sfuRecvTransport?.connectionState;
             if (state !== 'connected') {
@@ -1333,6 +1337,21 @@ async function initWebRTC(stream) {
             // The transport looks alive: ask the monitor to look at the decoder's numbers now.
             if (player._viewerHealth) { try { player._viewerHealth.poll(); } catch { /* */ } }
         };
+        // The browser paused it, not the viewer: play again (muted if sound is refused without a tap).
+        const _playIfBrowserPaused = (why) => {
+            const v = document.getElementById('video-element');
+            if (!v || !v.paused || v.ended || !v.srcObject || document.hidden || viewerWantsPaused()) return;
+            console.warn(`[Player] The video was paused by the browser (${why}) — playing again`);
+            const p = v.play();
+            if (p) p.catch(() => { v.muted = true; v.play().catch(() => {}); if (typeof showUnmuteOverlay === 'function') showUnmuteOverlay(v); });
+        };
+        const _videoEl = document.getElementById('video-element');
+        const _onBrowserPause = () => { setTimeout(() => _playIfBrowserPaused('a pause nobody asked for'), 400); };
+        if (_videoEl && !_videoEl._ovPauseGuard) { _videoEl._ovPauseGuard = true; _videoEl.addEventListener('pause', _onBrowserPause); }
+        const _onPageShow = () => _resumeIfNeeded('the page was shown again');
+        window.addEventListener('pageshow', _onPageShow);
+        window.addEventListener('focus', _onPageShow);
+        player._onPageShow = _onPageShow;
         const _onOnline = () => _resumeIfNeeded('the network came back');
         const _onVisible = () => { if (!document.hidden) _resumeIfNeeded('the tab came back to the front'); };
         window.addEventListener('online', _onOnline);
@@ -3696,6 +3715,7 @@ function destroyPlayer() {
     if (player) {
         if (player._onOnline) { window.removeEventListener('online', player._onOnline); player._onOnline = null; }
         if (player._onVisibility) { document.removeEventListener('visibilitychange', player._onVisibility); player._onVisibility = null; }
+        if (player._onPageShow) { window.removeEventListener('pageshow', player._onPageShow); window.removeEventListener('focus', player._onPageShow); player._onPageShow = null; }
         if (player._viewerHealth) { try { player._viewerHealth.stop(); } catch { /* */ } player._viewerHealth = null; }
         if (playerType === 'jsmpeg' && player.destroy) player.destroy();
         if (playerType === 'webrtc') {
