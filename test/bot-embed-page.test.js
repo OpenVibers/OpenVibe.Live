@@ -284,7 +284,7 @@ async function check(name, fn) {
             assert.strictEqual(p.dom.container.children.length, 1, 'one frame');
             const frame = p.dom.container.children[0];
             assert.strictEqual(frame.tagName, 'IFRAME');
-            assert.strictEqual(frame.getAttribute('src'), 'https://openvibe.bot/panel/rob_sim123/embed?video=0', 'panel src');
+            assert.strictEqual(frame.getAttribute('src'), 'https://openvibe.bot/panel/rob_sim123/embed?mode=panel-tabbed&video=0', 'panel src: the panel without its feed (the Activity tab shows it, 12-05)');
             assert.strictEqual(frame.getAttribute('sandbox'), SANDBOX, 'sandbox');
             assert.strictEqual(p.dom.section.hidden, false, 'section shown');
             assert.strictEqual(p.disposers.length, 1, 'one disposer');

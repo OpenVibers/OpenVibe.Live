@@ -40,7 +40,8 @@
 
     const SANDBOX = 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms';
 
-    const PANEL_MODES = ['panel', 'overlay', 'compact', 'controllers'];
+    // 'activity': the robot's live activity feed alone (the Activity tab, 12-05); 'panel-tabbed': the panel without it.
+    const PANEL_MODES = ['panel', 'overlay', 'compact', 'controllers', 'activity', 'panel-tabbed'];
     // 12-01, the owner: the row and the panel are one; pop-out and hide are icons. A stored 'compact' (the old row)
     // opens as the panel.
     const LEGACY_VIEWS = { compact: 'panel' };
