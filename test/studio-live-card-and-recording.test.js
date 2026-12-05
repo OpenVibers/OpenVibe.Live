@@ -42,10 +42,13 @@ assert.ok(/if \(pv && pv\.paused && pv\.srcObject && pv\.style\.display !== 'non
 
 const bc = read('js/broadcast.js');
 const ended = bc.slice(bc.indexOf('function _renderEndedStream('), bc.indexOf('/** Delete a recording from'));
-assert.ok(/class="bc-last-delete"/.test(ended) && /Replay<\/a><button/.test(ended), 'Delete sits beside Replay');
+assert.ok(/class="bc-act bc-act--delete"/.test(ended) && /Replay<\/span><\/a><button/.test(ended), 'Delete sits beside Replay');
+assert.ok(/aria-label="Replay \$\{name\}"/.test(ended) && /aria-label="Delete the recording of \$\{name\}"/.test(ended), 'icon-only, each still says what it does');
 assert.ok(/saving the recording…/.test(ended), 'a recording still being saved says so');
 assert.ok(/await api\(`\/vods\/\$\{encodeURIComponent\(id\)\}`, \{ method: 'DELETE' \}\)/.test(bc) && /if \(!confirm\(/.test(bc.slice(bc.indexOf('async function bcDeleteRecording('))), 'it asks, then deletes');
 assert.strictEqual((bc.match(/_bcRefreshEndedSoon\(\); toast\('Stream ended\. Its recording shows under Your last streams/g) || []).length, 2, 'both ways of ending list the stream again soon');
-assert.ok(/\.bc-last-delete \{/.test(read('css/features/broadcast.css')), 'it is styled');
+const bcss = read('css/features/broadcast.css');
+assert.ok(/\.bc-act-label \{ display: none; \}/.test(bcss) && /@container bc-active \(min-width: 520px\) \{\s*\.bc-act \{[^}]*\}\s*\.bc-act-label \{ display: inline; \}/.test(bcss), 'icons where the list is narrow, words where it is wide (12-05)');
+assert.ok(!/max-height: 520px;\s*overflow-y: auto;/.test(bcss.slice(bcss.indexOf('.bc-streams-list {'))), 'the list does not squeeze the live card');
 assert.ok(/onclick="deleteVod\('\$\{v\.id\}'\)" aria-label="Delete [^"]+"><i class="fa-solid fa-trash-can" aria-hidden="true"><\/i> Delete<\/button>/.test(read('js/dashboard.js')), 'the dashboard says Delete');
 console.log('studio: no self "is live" card in the way, the self-view plays, and a recording is one Delete away');

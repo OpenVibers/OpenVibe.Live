@@ -1301,9 +1301,12 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    max-height: 520px;
-    overflow-y: auto;
 }
+/* 12-05 (the owner: "wasted space … terrible design … redesign"): the list was capped at 520 px and scrolled, which
+   squeezed the live card (it hides its overflow) down to one clipped line; the box around the tab framed empty space. */
+.bc-streams-list > * { flex: none; }
+#bc-active-list { container: bc-active / inline-size; margin-bottom: 8px; }
+.bc-active-streams-section.bc-active-streams-section { background: none; border: 0; padding: 4px 0 0; margin-bottom: 16px; }
 
 .bc-stream-item {
     display: flex;
@@ -3105,57 +3108,88 @@ html[data-ov-motion=off] .bc-clip-name-timer{display: none}
     border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
 }
 
-/* ── Active Streams: a card per live stream, then the last few with their replays (broadcast.js) ── */
+/* ── Active Streams: a card per live stream, then the last few with their replays (broadcast.js) ──
+   Redesigned 12-05 (the owner: "the active streams tab needs a complete redesign … improve the icon sizes and buttons …
+   if there's no space for the labels … just put the icon … the full button on desktop"). One action language for the
+   whole tab: .bc-act is a 44 px round icon button that grows its label where the list is at least 520 px wide. */
 .bc-live-card {
-    position: relative; overflow: hidden; padding: 16px 18px 18px; border-radius: 18px;
-    background: radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, #e11d48 18%, transparent), transparent 60%),
-                color-mix(in srgb, var(--bg-secondary) 88%, transparent);
-    border: 1px solid color-mix(in srgb, #e11d48 45%, var(--border));
+    position: relative; overflow: hidden; padding: 16px; border-radius: 18px;
+    background: radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--live-red, #e11d48) 20%, transparent), transparent 62%),
+                color-mix(in srgb, var(--bg-secondary) 90%, transparent);
+    border: 1px solid color-mix(in srgb, var(--live-red, #e11d48) 50%, var(--border));
+    animation: bc-card-in .35s var(--ov-ease-out, cubic-bezier(.2,.8,.2,1)) both;
 }
-.bc-live-card + .bc-live-card { margin-top: 12px; }
+@keyframes bc-card-in { from { opacity: 0; translate: 0 calc(8px * var(--ov-move, 1)); } to { opacity: 1; translate: 0 0; } }
+html[data-ov-motion="off"] .bc-live-card { animation: none; }
+.bc-live-card + .bc-live-card { margin-top: 10px; }
 .bc-live-card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .bc-live-card-pill {
-    display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 12px; border-radius: 999px;
-    background: #e11d48; color: #fff; font-size: 0.8rem; font-weight: 800; font-variant-numeric: tabular-nums;
+    display: inline-flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 11px; border-radius: 999px;
+    background: var(--live-red, #e11d48); color: #fff; font-size: 0.82rem; font-weight: 800; letter-spacing: .02em;
 }
-.bc-live-card-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: bcs-pulse 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
-.bc-live-card-watch { font-size: 0.86rem; font-weight: 700; color: var(--text-secondary); }
-.bc-live-card-title { margin: 12px 0 2px; font-size: 1.2rem; line-height: 1.25; overflow-wrap: anywhere; }
-.bc-live-card-sub { margin: 0; font-size: 0.84rem; color: var(--text-muted); }
-.bc-live-card-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-.bc-live-card-acts .btn { min-height: 42px; display: inline-flex; align-items: center; gap: 7px; }
-.bc-live-card-main { flex: 1 1 180px; justify-content: center; font-size: 0.98rem; }
-.bc-last-streams { margin-top: 18px; }
-.bc-last-streams h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 0.8rem; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-muted); }
+.bc-live-card-dot { width: 8px; height: 8px; border-radius: 50%; background: #fff; animation: bcs-pulse 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
+.bc-live-card-watch { display: inline-flex; align-items: center; gap: 6px; font-size: 0.9rem; font-weight: 700; color: var(--text-secondary); }
+.bc-live-card-watch i { font-size: 1rem; }
+.bc-live-card-title { margin: 12px 0 2px; font-size: 1.25rem; line-height: 1.25; overflow-wrap: anywhere; }
+.bc-live-card-sub { margin: 0; font-size: 0.86rem; color: var(--text-muted); }
+.bc-live-card-acts { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+.bc-live-card-main {
+    flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-height: 48px; padding: 0 18px;
+    border: 0; border-radius: 999px; cursor: pointer; font: inherit; font-size: 1rem; font-weight: 800; white-space: nowrap;
+    color: var(--on-accent, #04201c); background: var(--accent);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 10px 22px -12px color-mix(in srgb, var(--accent) 90%, transparent);
+    transition: translate .15s ease, filter .15s ease;
+}
+.bc-live-card-main i { font-size: 1rem; }
+.bc-live-card-main:hover { filter: brightness(1.06); translate: 0 -1px; }
+.bc-live-card-main:active { translate: 0 0; scale: .98; }
+.bc-live-card-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.bc-act {
+    flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box;
+    min-width: 44px; height: 44px; padding: 0; border-radius: 999px; cursor: pointer; text-decoration: none;
+    font: inherit; font-size: 0.88rem; font-weight: 700; color: var(--text-primary);
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent); border: 1px solid var(--border);
+    transition: background-color .15s ease, border-color .15s ease, color .15s ease, scale .12s ease;
+}
+.bc-act i { width: 18px; font-size: 1.05rem; text-align: center; }
+.bc-act-label { display: none; }
+.bc-act:hover, .bc-act:focus-visible { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, transparent); outline: none; }
+.bc-act:active { scale: .95; }
+.bc-act:disabled { opacity: .55; cursor: default; }
+.bc-act--replay { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.bc-act--delete:hover, .bc-act--delete:focus-visible, .bc-act--end:hover, .bc-act--end:focus-visible {
+    color: #fecaca; border-color: color-mix(in srgb, #ef4444 60%, transparent); background: color-mix(in srgb, #ef4444 14%, transparent);
+}
+@container bc-active (min-width: 520px) {
+    .bc-act { padding: 0 16px 0 14px; }
+    .bc-act-label { display: inline; }
+}
+
+.bc-last-streams { margin-top: 20px; }
+.bc-last-streams h3 { margin: 0 0 8px; font-size: 0.95rem; font-weight: 800; color: var(--text-secondary); }
 .bc-last-item {
-    display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: 12px;
-    background: color-mix(in srgb, var(--bg-secondary) 70%, transparent); border: 1px solid var(--border);
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 12px;
+    padding: 8px 8px 8px 8px; border-radius: 14px;
+    background: color-mix(in srgb, var(--bg-secondary) 72%, transparent); border: 1px solid var(--border);
 }
-.bc-last-item + .bc-last-item { margin-top: 6px; }
+.bc-last-item + .bc-last-item { margin-top: 8px; }
 .bc-last-thumb {
-    flex: none; width: 76px; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; display: grid; place-items: center;
-    background: color-mix(in srgb, var(--bg-primary) 80%, #000); color: var(--text-muted);
+    position: relative; width: 104px; aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; display: grid; place-items: center;
+    background: radial-gradient(circle at 30% 20%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%), color-mix(in srgb, var(--bg-primary) 82%, #000);
+    color: var(--text-muted);
 }
-.bc-last-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.bc-last-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.bc-last-meta b { font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bc-last-meta small { font-size: 0.78rem; color: var(--text-muted); }
-.bc-last-replay {
-    flex: none; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border-radius: 999px;
-    font-size: 0.82rem; font-weight: 700; text-decoration: none; color: var(--text-primary);
-    background: color-mix(in srgb, var(--accent) 14%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+.bc-last-thumb i { font-size: 1.25rem; opacity: .8; }
+.bc-last-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.bc-last-len {
+    position: absolute; right: 4px; bottom: 4px; padding: 1px 5px; border-radius: 6px; font-size: 0.72rem; font-weight: 800;
+    font-variant-numeric: tabular-nums; color: #fff; background: rgba(0, 0, 0, .72);
 }
-.bc-last-replay:hover, .bc-last-replay:focus-visible { background: color-mix(in srgb, var(--accent) 24%, transparent); outline: none; }
-.bc-last-acts { flex: none; display: flex; align-items: center; gap: 6px; }
-.bc-last-delete {
-    display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border-radius: 999px; cursor: pointer;
-    font: inherit; font-size: 0.82rem; font-weight: 700; color: var(--text-secondary);
-    background: transparent; border: 1px solid var(--border);
-}
-.bc-last-delete:hover, .bc-last-delete:focus-visible { color: #fecaca; border-color: color-mix(in srgb, #ef4444 55%, transparent); background: color-mix(in srgb, #ef4444 12%, transparent); outline: none; }
-.bc-last-delete:disabled { opacity: 0.6; cursor: default; }
-@media (pointer: coarse) { .bc-last-replay, .bc-last-delete { min-height: 44px; } }
-@media (max-width: 480px) { .bc-last-item { flex-wrap: wrap; } .bc-last-acts { width: 100%; justify-content: flex-end; } }
+.bc-last-meta { min-width: 0; display: grid; gap: 3px; }
+.bc-last-meta b { font-size: 0.95rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bc-last-meta small { font-size: 0.8rem; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bc-last-acts { display: flex; align-items: center; gap: 6px; }
+@container bc-active (max-width: 340px) { .bc-last-thumb { width: 80px; } }
 /* The phone bar fades up instead of appearing (and it no longer shows before the page knows the streams). */
 .bcs-golive:not([hidden]) { animation: bcs-dock-in var(--ov-dur-2, 0.2s) var(--ov-ease-out, ease-out); }
 .bcs-golive-t { margin-left: 8px; }

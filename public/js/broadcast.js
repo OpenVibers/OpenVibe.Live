@@ -1246,7 +1246,7 @@ async function loadExistingStreams(excludeStreamId) {
         const live = all.filter(s => s.is_live);
         const ended = all.filter(s => !s.is_live).slice(0, 4);
         activeListEl.innerHTML = live.map(s => renderStreamItem(s)).join('')
-            + (ended.length ? `<div class="bc-last-streams"><h3><i class="fa-solid fa-clock-rotate-left"></i> Your last streams</h3>${ended.map(_renderEndedStream).join('')}</div>` : '');
+            + (ended.length ? `<div class="bc-last-streams"><h3>Your last streams</h3>${ended.map(_renderEndedStream).join('')}</div>` : '');
         window._bcMyLive = live;
         window._bcMyLoaded = true;
         _updateBroadcastTopTabs(live.length, live);
@@ -1274,14 +1274,19 @@ function _renderEndedStream(s) {
     const thumb = s.vod_thumbnail_url
         ? `<img src="${esc(s.vod_thumbnail_url)}" alt="" loading="lazy" onerror="this.remove()">`
         : '<i class="fa-solid fa-video" aria-hidden="true"></i>';
+    // Icon buttons where the row is narrow, with their words where there is room (a container query on the list): the
+    // labels wrapped under the row on a phone and doubled its height (the owner, 12-05: "terrible design … wasted space").
+    const name = esc(s.title || 'this stream');
     const acts = s.vod_id
-        ? `<span class="bc-last-acts"><a class="bc-last-replay" href="${esc(videoHref('vod', s.vod_id))}"><i class="fa-solid fa-play"></i> Replay</a><button type="button" class="bc-last-delete" data-vod="${esc(String(s.vod_id))}" data-title="${esc(s.title || 'Untitled')}" onclick="bcDeleteRecording(this)" aria-label="Delete the recording of ${esc(s.title || 'this stream')}"><i class="fa-solid fa-trash-can" aria-hidden="true"></i> Delete</button></span>`
+        ? `<span class="bc-last-acts"><a class="bc-act bc-act--replay" href="${esc(videoHref('vod', s.vod_id))}" aria-label="Replay ${name}" title="Replay"><i class="fa-solid fa-play" aria-hidden="true"></i><span class="bc-act-label">Replay</span></a><button type="button" class="bc-act bc-act--delete" data-vod="${esc(String(s.vod_id))}" data-title="${esc(s.title || 'Untitled')}" onclick="bcDeleteRecording(this)" aria-label="Delete the recording of ${name}" title="Delete"><i class="fa-solid fa-trash-can" aria-hidden="true"></i><span class="bc-act-label">Delete</span></button></span>`
         : '';
     // A stream ended in the last hour with no recording yet is still being saved by OpenVibe.Media.
     const t = Date.parse(String(s.ended_at || '').replace(' ', 'T') + (String(s.ended_at || '').includes('Z') ? '' : 'Z'));
     const saving = !s.vod_id && Number.isFinite(t) && Date.now() - t < 60 * 60 * 1000 ? ' · saving the recording…' : '';
-    return `<div class="bc-last-item"><span class="bc-last-thumb">${thumb}</span>
-        <span class="bc-last-meta"><b>${esc(s.title || 'Untitled')}</b><small>${esc(_bcAgo(s.ended_at || s.started_at))}${len ? ` · ${esc(len)}` : ''}${saving}</small></span>${acts}</div>`;
+    const lenBadge = len ? `<span class="bc-last-len">${esc(len)}</span>` : '';
+    const thumbHtml = s.vod_id ? `<a class="bc-last-thumb" href="${esc(videoHref('vod', s.vod_id))}" tabindex="-1" aria-hidden="true">${thumb}${lenBadge}</a>` : `<span class="bc-last-thumb">${thumb}${lenBadge}</span>`;
+    return `<div class="bc-last-item">${thumbHtml}
+        <span class="bc-last-meta"><b>${esc(s.title || 'Untitled')}</b><small>${esc(_bcAgo(s.ended_at || s.started_at))}${saving || (!s.vod_id ? ' · no recording' : '')}</small></span>${acts}</div>`;
 }
 
 /** Delete a recording from "Your last streams" (DELETE /api/vods/:id, the same call as the dashboard's). */
@@ -1380,9 +1385,9 @@ function _renderLiveStreamCard(s) {
         <h3 class="bc-live-card-title">${esc(s.title || 'Untitled')}</h3>
         <p class="bc-live-card-sub">${via ? `Streaming ${esc(via)}` : 'Streaming'}${here ? ' · on this page' : ''}</p>
         <div class="bc-live-card-acts">
-            <button class="btn btn-primary bc-live-card-main" onclick="resumeStream(${s.id})"><i class="fa-solid fa-play"></i> ${here ? 'Back to the stream' : 'Resume here'}</button>
-            <button class="btn btn-outline" onclick="endExistingStream(${s.id})"><i class="fa-solid fa-stop"></i> End</button>
-            ${user ? `<a class="btn btn-ghost" href="/@${encodeURIComponent(user)}" target="_blank" rel="noopener"><i class="fa-solid fa-arrow-up-right-from-square"></i> Channel</a>` : ''}
+            <button type="button" class="bc-live-card-main" onclick="resumeStream(${s.id})"><i class="fa-solid fa-play" aria-hidden="true"></i> ${here ? 'Back to the stream' : 'Resume here'}</button>
+            ${user ? `<a class="bc-act" href="/@${encodeURIComponent(user)}" target="_blank" rel="noopener" aria-label="Watch your channel" title="Watch"><i class="fa-solid fa-eye" aria-hidden="true"></i><span class="bc-act-label">Watch</span></a>` : ''}
+            <button type="button" class="bc-act bc-act--end" onclick="endExistingStream(${s.id})" aria-label="End ${esc(s.title || 'this stream')}" title="End"><i class="fa-solid fa-stop" aria-hidden="true"></i><span class="bc-act-label">End</span></button>
         </div>
     </div>`;
 }
