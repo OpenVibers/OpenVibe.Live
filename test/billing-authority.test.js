@@ -347,7 +347,7 @@ async function check(name, fn) {
         await db.setSetting('payments_enabled', 'true');
         pay._resetProviders();
         let cfg = (await call('GET', '/api/payments/config')).json;
-        assert.deepStrictEqual(cfg.providers, { paypal: false, stripe: true, ccbill: false, crypto: true, powerchat: cfg.providers.powerchat });
+        assert.deepStrictEqual(cfg.providers, { paypal: false, stripe: true, crypto: true, ccbill: false, powerchat: cfg.providers.powerchat });
         assert.ok(!('stripePublishableKey' in cfg), 'no provider key leaves Live');
         // Billing has no Stripe keys: the button goes, and a checkout or card subscription is refused before Billing.
         billing.state.providers = { powerchat: true, nowpayments: true };
@@ -411,10 +411,12 @@ async function check(name, fn) {
         const pc = await call('POST', '/api/powerchat/webhook', null, { type: 'donation.completed', data: { appExternalRef: 'pcorder:1', amountUsdCents: 500 } });
         assert.strictEqual(pc.status, 410);
         assert.strictEqual(pc.json.webhook_url, 'https://billing.openvibe.network/webhooks/powerchat');
-        for (const [p, name] of [['stripe', 'stripe'], ['paypal', 'paypal'], ['ccbill', 'ccbill'], ['crypto', 'nowpayments']]) {
+        for (const [p, name] of [['stripe', 'stripe'], ['paypal', 'paypal'], ['crypto', 'nowpayments']]) {
             const r = await call('POST', `/api/payments/webhook/${p}`, null, {});
             assert.strictEqual(r.status, 410, p); assert.strictEqual(r.json.webhook_url, `https://billing.openvibe.network/webhooks/${name}`);
         }
+        // CCBill is gone (12-05): no route answers for it, and no checkout names it.
+        assert.strictEqual((await call('POST', '/api/payments/webhook/ccbill', null, {})).status, 404, 'ccbill webhook gone');
     });
 
     await check('a missing Network grant fails clearly (misconfigured), nothing moves', async () => {

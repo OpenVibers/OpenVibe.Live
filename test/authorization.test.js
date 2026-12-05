@@ -170,10 +170,9 @@ async function check(name, fn) {
 
     await check('payments: a provider webhook reaching Live credits nothing and names OpenVibe.Billing', async () => {
         // Billing receives every payment webhook since the cutover (its own tests cover underpaid and replayed sales).
-        await db.setSetting('ccbill_webhook_secret', 'sek');
-        const r = await call('POST', `/api/payments/webhook/ccbill?secret=sek&${new URLSearchParams({ 'X-order': 1, eventType: 'NewSaleSuccess', billedInitialPrice: '100.00' })}`, null, {});
+        const r = await call('POST', `/api/payments/webhook/stripe?${new URLSearchParams({ type: 'checkout.session.completed', order: '1' })}`, null, {});
         assert.strictEqual(r.status, 410, r.text);
-        assert.match(r.json.webhook_url, /\/webhooks\/ccbill$/);
+        assert.match(r.json.webhook_url, /\/webhooks\/stripe$/);
     });
 
     await check('API tokens: scopes gate writes; money, staff and credential routes refuse tokens', () => {
