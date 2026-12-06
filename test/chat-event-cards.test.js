@@ -80,3 +80,21 @@ assert.deepStrictEqual([vodWords.kind, vodWords.title, vodWords.length], ['vod',
 assert.strictEqual(_chatEventOf({ message_type: 'system', message: '\u{1F4FC} x saved a broadcast: “y” (2 min) at https://evil.example/vod/1' }), null, 'another site is never a card link');
 
 console.log('chat event cards: ok');
+
+// One card per recording (12-06, the owner: the channel's "saved a broadcast" card and Global's copy of the same notice
+// under it): both copies make the same key, the card code skips a second card with a key it already shows (except
+// go-live, which folds by time above), and both Global ("crossfeed") paths turn a notice into a card, not a plain line.
+{
+    const chan = _chatEventOf({ id: 91704, message_type: 'system', message: '\u{1F4FC} Alex saved a broadcast: \u201cAdeept\u201d (37 min) at https://openvibe.live/vod/6872',
+        metadata: { kind: 'vod_link', url: 'https://openvibe.live/vod/6872' } });
+    const glob = _chatEventOf({ id: 91705, message_type: 'system', is_global: 1, message: '\u{1F4FC} Alex saved a broadcast: \u201cAdeept\u201d (37 min) at https://openvibe.live/vod/6872',
+        metadata: { kind: 'vod_link', url: 'https://openvibe.live/vod/6872' } });
+    assert.strictEqual(chan.key, glob.key, 'the channel copy and the Global copy share a key');
+    const card = src.slice(src.indexOf('function renderChatEventCard('), src.indexOf('function renderChatEventCard(') + 1200);
+    assert.ok(/ev\.kind !== 'live' && container\.querySelector\(`\[data-ev-key=/.test(card), 'a second card with the same key is skipped');
+    const hist = src.slice(src.indexOf('for (const it of combined)'), src.indexOf('for (const it of combined)') + 400);
+    assert.ok(/_chatEventOf\(it\.m\)/.test(hist) && /renderChatEventCard\(ev/.test(hist), 'history: a Global notice is a card');
+    const liveCf = src.slice(src.indexOf('const el = _buildCrossfeedEl(msg);') - 400, src.indexOf('const el = _buildCrossfeedEl(msg);'));
+    assert.ok(/_chatEventOf\(msg\)/.test(liveCf) && /renderChatEventCard\(ev/.test(liveCf), 'live: a Global notice is a card');
+}
+console.log('chat event cards: one card per recording ok');

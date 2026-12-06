@@ -3074,6 +3074,10 @@ function renderChatEventCard(ev, opts = {}) {
     if (!container || !ev) return;
     _chatEvCss();
     if (ev.id != null && container.querySelector(`[data-msg-id="${CSS.escape(String(ev.id))}"]`)) return;
+    // One recording, one Rundown episode: one card. Live posts the notice to the channel and to Global, and a stream's
+    // chat shows both (2026-12-06, the owner's phone: "Alex saved a broadcast" as a card and again as a clipped Global
+    // line under it). Both copies carry the same address, so the same key.
+    if (ev.kind !== 'live' && container.querySelector(`[data-ev-key="${CSS.escape(ev.key)}"]`)) return;
     const when = _chatEvTime(ev.at);
     const showTime = !!opts.isGlobal || !!chatSettings.showTimestamps;
     // The same person going live again within 15 minutes: the card they already have is brought up to date.
@@ -3939,7 +3943,12 @@ function _renderChatHistoryData(data, globalMsgs = []) {
     combined.sort((a, b) => tOf(a) - tOf(b));
 
     for (const it of combined) {
-        if (it.cf) { if (container) container.appendChild(_buildCrossfeedEl(it.m)); }
+        if (it.cf) {
+            // Global's copy of a go-live / recording / Rundown notice is the same card as the channel's (one per key)
+            const ev = _chatEventOf(it.m);
+            if (ev) renderChatEventCard(ev, { isGlobal: true });
+            else if (container) container.appendChild(_buildCrossfeedEl(it.m));
+        }
         else _renderHistoryMainMsg(it.m);
     }
 }
@@ -5473,6 +5482,10 @@ function _handleGlobalFeedMessage(msg) {
     // Render into the ACTIVE chat container (live sidebar, offline chat, or broadcast).
     const { messages: container } = getChatEl();
     if (!container) return;
+
+    // A notice (go-live, saved broadcast, Rundown) is a card here too, and the channel's own copy of it is not repeated
+    const ev = _chatEventOf(msg);
+    if (ev) { renderChatEventCard(ev, { isGlobal: true }); return; }
 
     const el = _buildCrossfeedEl(msg);
 
