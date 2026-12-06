@@ -4350,7 +4350,7 @@ function _renderOfflineScreen(ch, data) {
                     <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play"></i></span>
                     ${secs ? `<span class="ch-last-hero-dur">${esc(formatDuration(secs))}</span>` : ''}</span>
                 <span class="ch-last-hero-info">
-                    <span class="ch-last-hero-label">${isLast ? 'The last stream' : 'Latest recording'}</span>
+                    <span class="ch-last-hero-label">${isLast ? 'the last stream' : 'latest recording'}</span>
                     <b class="ch-last-hero-title">${esc(v.title || (isLast ? 'The last stream' : 'A recording'))}</b>
                     ${meta ? `<small class="ch-last-hero-meta">${meta}</small>` : ''}
                 </span>
