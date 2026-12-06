@@ -71,6 +71,20 @@ console.warn = () => {};
     assert.strictEqual(asked, 5, 'another 404: asked again after an hour');
     Date.now = realNow;
 
+    // A recording whose file is gone (Media's 404 media.unavailable, or its words "Media file unavailable" before it named
+    // the code) is remembered for a day too (2026-12-06: one such recording cost Media 172 jobs in a week, one an hour).
+    const gone = (body) => async () => { asked++; const err = new Error('gone'); Object.assign(err, { name: 'MediaApiError', status: 404, body }); throw err; };
+    media.generateThumbnail = gone({ error: 'Media file unavailable', code: 'media.unavailable' });
+    await post('/api/thumbnails/generate/clip/459');
+    media.generateThumbnail = gone({ error: 'Media file unavailable', job_id: 'mjob_y' });
+    await post('/api/thumbnails/generate/clip/460');
+    assert.strictEqual(asked, 7);
+    Date.now = () => realNow() + 2 * 60 * 60 * 1000;
+    await post('/api/thumbnails/generate/clip/459');
+    await post('/api/thumbnails/generate/clip/460');
+    assert.strictEqual(asked, 7, 'a gone file: still remembered after two hours, by code or by words');
+    Date.now = realNow;
+
     // A VOD still recording: no Media job (it fails on a file still being written), a quiet empty answer.
     media.getVod = async (id) => ({ id: Number(id), user_id: 1, visibility: 'public', thumbnail_url: null, is_recording: 1 });
     let jobs = 0;
