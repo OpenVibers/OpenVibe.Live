@@ -3696,12 +3696,14 @@ function _renderAboutView() {
         host.innerHTML = html;
         return;
     }
-    // The streamer's own words lead; the AI summary follows as a note; then links, panels, and something to watch.
+    // The streamer's own words lead and the AI summary follows as a note; then something to watch, before the links and
+    // panels (2026-12-06, the owner: the offline page "needs a bit of a redesign and layout/organization overhaul"; on a
+    // phone the latest videos and clips came after 616 px of link cards the header already lists, and the weather).
     if (_aboutBio) html += `<div class="ch-about-bio">${_linkify(esc(_aboutBio))}</div><div class="ch-about-bio-en" id="ch-about-bio-en"></div>`;
     html += aiHtml;
+    html += '<div id="ch-about-recent"></div>';
     html += '<section class="ch-socials" id="ch-about-socials" hidden></section>';
     if (_aboutPanels.length) html += '<div class="ch-about-panels">' + _aboutPanels.map((p, i) => _aboutPanelViewHTML(p, i)).join('') + '</div>';
-    html += '<div id="ch-about-recent"></div>';
     host.innerHTML = html;
     _renderAboutRecent();
     if (window.ChannelSocials) ChannelSocials.cards(document.getElementById('ch-about-socials'), _aboutSocials, currentChannelUsername);
