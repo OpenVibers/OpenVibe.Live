@@ -969,23 +969,20 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .off-cyc-ranges { display: inline-flex; gap: 4px; background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 999px; padding: 3px; }
 .off-cyc-chip { border: 0; background: transparent; color: var(--text-secondary); font-size: .75rem; font-weight: 600; padding: 4px 12px; border-radius: 999px; white-space: nowrap; cursor: pointer; transition: background var(--ov-dur-2, .15s), color var(--ov-dur-2, .15s); }
 .off-cyc-single-label { font-size: .75rem; color: var(--text-muted); }
-.off-cyc-nav { display: inline-flex; gap: 4px; margin-left: auto; }
-.off-cyc-arrow { width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-secondary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: border-color var(--ov-dur-2, .15s), color var(--ov-dur-2, .15s); }
-.off-cyc-arrow:hover { border-color: var(--accent); color: var(--text-primary); }
-.off-cyc-body { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-.off-cyc-body:has(.off-top-card:only-child) { grid-template-columns: minmax(0, 420px); justify-content: center; }
+/* One layout for every window (2026-12-06): two slots side by side at every width when the channel has a recording
+   and a clip, one when it has only one kind; titles keep two lines' room, so the block never changes height. */
+.off-cyc-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.off-cyc-body--n1 { grid-template-columns: minmax(0, 420px); justify-content: center; }
+.off-cyc-body--n1 + *, .off-cyc:has(.off-cyc-body--n1) { max-width: calc(420px + 2 * clamp(10px, 3vw, 24px)); }
 /* One card: the whole block narrows to it, so the "Most watched" heading sits over the card instead of far to its left. */
-.off-cyc:has(.off-top-card:only-child) { max-width: calc(420px + 2 * clamp(10px, 3vw, 24px)); }
 .off-cyc-fade { animation: offCycFade var(--ov-dur-3, .32s) var(--ov-ease-out, ease); }
 .off-top-card { display: flex; flex-direction: column; text-align: left; text-decoration: none; background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; transition: border-color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s), box-shadow var(--ov-dur-2, .15s); }
 .off-top-card:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: var(--shadow, 0 6px 20px rgba(0,0,0,.3)); }
 .off-top-info { padding: 10px 12px; }
-.off-top-title { font-size: 0.9rem; font-weight: 700; color: var(--text-primary); line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.off-top-title { font-size: 0.9rem; font-weight: 700; color: var(--text-primary); line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 2.6em; }
 .off-top-meta { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 0.75rem; color: var(--text-muted); }
 .off-top-dot { opacity: 0.6; }
 @media (max-width: 560px) {
-    .off-cyc-body { grid-template-columns: 1fr; }
-    .off-cyc-body:has(.off-top-card:only-child) { grid-template-columns: 1fr; }
 }
 .ch-offline-explore--over { margin-top: 0; }
 .ch-offline-overlay-close:hover { background: rgba(0,0,0,.82); border-color: var(--accent); }

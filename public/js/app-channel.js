@@ -4351,6 +4351,7 @@ function _renderOfflineScreen(ch, data) {
 let _offlineRanges = [];
 let _offlineIdx = 0;
 let _offlineCyclerTimer = null;
+let _offlineKinds = [];
 const _OFFLINE_RANGE_META = [
     { key: 'all', label: 'All time' },
     { key: 'month', label: 'This month' },
@@ -4442,31 +4443,28 @@ async function _fillOfflineExplore(username) {
         ? `<div class="off-cyc-ranges">${built.map((r, i) =>
             `<button class="off-cyc-chip${i === 0 ? ' active' : ''}" data-i="${i}" onclick="_offlineCyclerGo(${i}, true)">${esc(r.label)}</button>`).join('')}</div>`
         : `<span class="off-cyc-single-label">${esc(built[0].label)}</span>`;
-    const nav = built.length > 1
-        ? `<div class="off-cyc-nav">
-             <button class="off-cyc-arrow" onclick="_offlineCyclerStep(-1, true)" aria-label="Previous"><i class="fa-solid fa-chevron-left"></i></button>
-             <button class="off-cyc-arrow" onclick="_offlineCyclerStep(1, true)" aria-label="Next"><i class="fa-solid fa-chevron-right"></i></button>
-           </div>` : '';
+    // The kinds any window has (a recording, a clip): every window shows the same cards in the same places, so changing
+    // the window never changes the block's height (2026-12-06, the owner: the offline page "auto scrolls you to it and
+    // jumps the page around" — the block turned every 6.5 s between one card and two, 326 and 583 px on a phone).
+    _offlineKinds = ['vod', 'clip'].filter((k) => built.some((r) => r[k]));
 
     host.innerHTML = `
-        <div class="off-cyc" id="off-cyc" onmouseenter="_stopOfflineCycler()" onmouseleave="_startOfflineCycler()">
+        <div class="off-cyc" id="off-cyc">
             <div class="off-cyc-head">
-                <span class="off-cyc-title"><i class="fa-solid fa-fire"></i> Most watched</span>
+                <span class="off-cyc-title"><i data-ov-icon="fire" aria-hidden="true"></i> Most watched</span>
                 ${chips}
-                ${nav}
             </div>
-            <div class="off-cyc-body" id="off-cyc-body"></div>
+            <div class="off-cyc-body off-cyc-body--n${_offlineKinds.length}" id="off-cyc-body"></div>
         </div>`;
     _offlineCyclerRender();
     _startOfflineCycler();
     return discovered;
 }
 
+// The windows change only when the person picks one (2026-12-06: the 6.5 s turn moved the page under the reader; a
+// phone has no hover to pause it). Kept as a name the overlay's reopen still calls.
 function _startOfflineCycler() {
     _stopOfflineCycler();
-    if (_offlineRanges.length > 1 && document.getElementById('off-cyc-body')) {
-        _offlineCyclerTimer = setInterval(() => _offlineCyclerStep(1, false), 6500);
-    }
 }
 function _offlineCyclerStep(dir, userAction) {
     if (!_offlineRanges.length) return;
@@ -4478,15 +4476,16 @@ function _offlineCyclerGo(i, userAction) {
     document.querySelectorAll('.off-cyc-chip').forEach(c => c.classList.toggle('active', +c.dataset.i === _offlineIdx));
     _offlineCyclerRender();
     // A manual pick restarts the dwell timer so it doesn't jump again immediately.
-    if (userAction) _startOfflineCycler();
 }
 function _offlineCyclerRender() {
     const body = document.getElementById('off-cyc-body');
     if (!body) { _stopOfflineCycler(); return; } // navigated away — stop firing
     const r = _offlineRanges[_offlineIdx];
-    const cards = [];
-    if (r.vod) cards.push(_offlineTopCard('vod', r.vod));
-    if (r.clip) cards.push(_offlineTopCard('clip', r.clip));
+    // the same slots in every window: a window without a clip shows the clip of the nearest window that has one
+    const cards = _offlineKinds.map((k) => {
+        const item = r[k] || (_offlineRanges.find((x) => x[k]) || {})[k];
+        return item ? _offlineTopCard(k, item) : '';
+    });
     body.classList.remove('off-cyc-fade');
     body.innerHTML = cards.join('');
     // The fade starts again two frames on, once a frame was drawn without it: reading offsetWidth here made the browser
@@ -4509,7 +4508,7 @@ function _offlineTopCard(kind, item) {
         <div class="off-top-info">
             <div class="off-top-title">${esc(item.title || label)}</div>
             <div class="off-top-meta">
-                <span><i class="fa-solid fa-eye"></i> ${_fmtCount ? _fmtCount(item.view_count || 0) : (item.view_count || 0)}</span>
+                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(item.view_count || 0) : (item.view_count || 0)}</span>
                 <span class="off-top-dot">·</span>
                 <span>${timeAgo(item.created_at)}</span>
             </div>
