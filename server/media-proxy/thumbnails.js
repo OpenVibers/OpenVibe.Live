@@ -105,7 +105,11 @@ async function generateFor(kind, id, req, res) {
             const failed = err && err.name === 'MediaApiError' && err.status >= 500;
             if (!(err && err.name === 'MediaApiError' && (err.status === 404 || err.status === 429 || failed))) throw err;
             if (failed) console.warn(`[Thumbnails] Media's thumbnail job failed for ${key}: ${err.status}${err.body && err.body.job_id ? ` (${err.body.job_id})` : ''}`);
-            const noVideo = err.status === 404 && err.body && err.body.code === 'media.no_video';
+            // No video (audio only) and no file (gone for good: Media's media.unavailable, or its words before it named the
+            // code) will not change within the hour: asked again once a day (one recording whose file was gone cost Media
+            // 172 jobs in a week, one an hour, 2026-12-06).
+            const body = (err.status === 404 && err.body) || {};
+            const noVideo = body.code === 'media.no_video' || body.code === 'media.unavailable' || body.error === 'Media file unavailable';
             rememberNoPicture(key, noVideo ? NO_VIDEO_MS : err.status === 404 ? NO_PICTURE_MS : failed ? failedAgain(key) : MEDIA_BUSY_MS);
             return res.json({ thumbnail_url: null });
         }
