@@ -19,7 +19,7 @@ const ctx = {
     document: { getElementById: () => host, createElement: () => ({ setAttribute() {} }) },
     esc: (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
     timeAgo: () => '4d ago', formatDuration: (s) => `0:${String(s).padStart(2, '0')}`, videoHref: (k, id) => `https://openvibe.video/watch?v=${id}`,
-    _avatarInner: () => '', _stopOfflineCycler() {}, _fillOfflineExplore: () => null,
+    _avatarInner: () => '', _stopOfflineCycler() {}, _fillOfflineExplore: () => null, thumbImg: () => '<img alt="">',
 };
 vm.createContext(ctx);
 vm.runInContext(`${fnText('_lastLive')}\n${fnText('_renderOfflineScreen')}\nthis.render = _renderOfflineScreen;`, ctx);

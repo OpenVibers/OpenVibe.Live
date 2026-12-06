@@ -4335,6 +4335,30 @@ function _renderOfflineScreen(ch, data) {
         const isLast = Boolean(v && v.id && (!session || String(session.vod_id || '') === String(v.id)));
         const label = isLast ? 'the last stream' : 'latest recording';
         const lastStream = v && v.id ? `<a class="ch-last-stream" href="${videoHref('vod', v.id)}"><span class="ch-last-play" aria-hidden="true"><i class="fa-solid fa-play"></i></span><span class="ch-last-text"><b>${esc(v.title || (isLast ? 'The last stream' : 'A recording'))}</b><small>${secs ? `${esc(formatDuration(secs))} · ` : ''}${label}</small></span></a>` : '';
+        // With a recording to watch, the card leads with it: a big picture of the last stream, not the avatar and name the
+        // header right above already shows (2026-12-06, the owner: the offline page "needs a bit of a redesign and
+        // layout/organization overhaul"; on a phone the avatar, name and "Offline" pill took 230 px saying it twice).
+        if (v && v.id) {
+            const href = videoHref('vod', v.id);
+            const views = Number(v.view_count || 0);
+            const meta = [secs ? formatDuration(secs) : '', views ? `${typeof _fmtCount === 'function' ? _fmtCount(views) : views} ${views === 1 ? 'view' : 'views'}` : '',
+                (v.ended_at || v.created_at) ? timeAgo(v.ended_at || v.created_at) : ''].filter(Boolean).map((x) => esc(String(x))).join(' · ');
+            host.innerHTML = `<div class="ch-offline-default ch-offline-default--hero">
+            <p class="ch-offline-state"><span class="ch-offline-dot" aria-hidden="true"></span>Offline${when}</p>
+            <a class="ch-last-hero" href="${href}" onclick="return handleLinkClick(event, '${href}')">
+                <span class="ch-last-hero-thumb">${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`).replace('loading="lazy"', 'fetchpriority="high"')}
+                    <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play"></i></span>
+                    ${secs ? `<span class="ch-last-hero-dur">${esc(formatDuration(secs))}</span>` : ''}</span>
+                <span class="ch-last-hero-info">
+                    <span class="ch-last-hero-label">${isLast ? 'the last stream' : 'latest recording'}</span>
+                    <b class="ch-last-hero-title">${esc(v.title || (isLast ? 'The last stream' : 'A recording'))}</b>
+                    ${meta ? `<small class="ch-last-hero-meta">${meta}</small>` : ''}
+                </span>
+            </a>
+            <div class="ch-offline-explore" id="ch-offline-explore"></div>
+        </div>`;
+            return _fillOfflineExplore(ch && ch.username);
+        }
         host.innerHTML = `<div class="ch-offline-default">
             <div class="ch-offline-default-avatar">${av}</div>
             <div class="ch-offline-default-name">${name}</div>
