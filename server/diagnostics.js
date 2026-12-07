@@ -51,12 +51,13 @@ async function snapshot(services = {}) {
             liveEventStreams: await safe(() => require('./streaming/live-events').clientCount()),
         },
         streams: {
-            live: await safe(() => db.get('SELECT COUNT(*) AS n FROM streams WHERE is_live = 1').n),
+            live: await safe(async () => Number((await db.get('SELECT COUNT(*) AS n FROM streams WHERE is_live = 1')).n)),
             restreamSessions: await safe(() => services.restreamManager.sessions.size),
         },
         jobs: await safe(() => require('./utils/jobs').snapshot(), []),
         workQueues: await safe(() => require('./utils/limit').snapshot(), []),
-        migrations: await safe(async () => await require('./db/migrations').getStatus(db.getDb()), []),
+        // The newest first, from the table openvibe-sdk/db keeps. (It asked for ./db/migrations, gone with SQLite: always empty until 2026-12-06.)
+        migrations: await safe(() => db.all('SELECT id, name, phase, applied_at, duration_ms FROM ov_migrations ORDER BY id DESC LIMIT 20'), []),
     };
 }
 
