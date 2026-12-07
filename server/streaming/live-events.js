@@ -14,7 +14,14 @@ const HEARTBEAT_MS = 25000;
 const ONE_HOUR_MS = 3600 * 1000;
 
 // SSE subscribe handler (GET /api/live-events).
+// A crawler's renderer held this open for 26 s a page, 1,683 times in nine days, instead of reading the page (2026-12-06, crawlers
+// checked by their published addresses). 204 tells an EventSource to stop and not to come back (HTML standard).
 function subscribe(req, res) {
+    if (require('openvibe-shared/seo').isCrawler(req.headers && req.headers['user-agent'])) {
+        res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+    }
     res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
