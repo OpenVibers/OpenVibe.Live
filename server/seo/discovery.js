@@ -155,6 +155,8 @@ const _docsPresent = () => LLMS_DOCS.filter(([name]) => { try { return fs.exists
 // links as they are). The broadcaster is an app with no twin, so it is linked as HTML.
 async function llmsTxt() {
     const b = baseUrl();
+    // The owner's own channel is the example: a fixed name became a 404 when that account was renamed (2026-11-29).
+    const example = (process.env.OWNER_USERNAME || 'alex').toLowerCase();
     // Agent streams while they are live: their own page, never described as a person's stream. A failure here leaves
     // the rest of llms.txt intact.
     let agents = [];
@@ -175,7 +177,7 @@ async function llmsTxt() {
                 { title: 'Home', url: `${b}/`, note: 'who is live now, recent VODs and clips' },
                 { title: 'Content', url: `${b}/content`, note: `VODs, the clips people took, and pastes people wrote. JSON: ${b}/api/content/feed (cursor paging; ?type=vods|clips|pastes, ?sort=new|top)` },
                 // A real page, not a template (SEO-34: /@<username> as a link answered 404): every channel is at the same shape.
-                { title: 'Channel pages (for example @goosely)', url: `${b}/@goosely`, note: `every channel is at ${b}/@<username>, its videos in pages (?page=2)` },
+                { title: `Channel pages (for example @${example})`, url: `${b}/@${example}`, note: `every channel is at ${b}/@<username>, its videos in pages (?page=2)` },
                 { title: 'Recording pages', url: 'https://openvibe.video/watch?v=<watch_id>', note: 'the canonical watch page on OpenVibe.Video, with chapters, captions and chat replay; a moment: https://openvibe.video/watch?v=<watch_id>&t=<seconds> (the numbered /v/<id> and Live\'s /vod/<id> answer 301 there)' },
                 { title: 'Clip pages', url: 'https://openvibe.video/watch?v=<watch_id>', note: 'on OpenVibe.Video (the numbered /c/<id> and Live\'s /clip/<id> answer 301 there)' },
                 { title: 'Pastes', url: 'https://openvibe.community/p/<slug>', note: 'pastes live on OpenVibe.Community (Live\'s /p/<slug> redirects there)' },
