@@ -4,12 +4,14 @@ let _gifPickerTarget = 'chat-input';
 let _gifSearchDebounce = null;
 let _gifsEnabled = true;
 let _gifPickerEl = null;
-let _gifProviders = { tenor: false, giphy: false };
-let _gifProvider = 'tenor';
+// KLIPY first (12-07: Tenor's API closed in 2026 and OpenVibe.Chat answers with KLIPY; this picker knew only Tenor and Giphy,
+// so it said "GIF search is not configured yet" while search worked)
+let _gifProviders = { klipy: false, tenor: false, giphy: false };
+let _gifProvider = 'klipy';
 let _gifProvidersLoaded = false;
 let _gifProvidersPromise = null;
 
-const GIF_ALLOWED_DOMAINS = ['tenor.com', 'media.tenor.com', 'media1.tenor.com', 'c.tenor.com', 'giphy.com', 'media.giphy.com', 'media0.giphy.com', 'media1.giphy.com', 'media2.giphy.com', 'media3.giphy.com', 'media4.giphy.com', 'i.giphy.com'];
+const GIF_ALLOWED_DOMAINS = ['static.klipy.com', 'tenor.com', 'media.tenor.com', 'media1.tenor.com', 'c.tenor.com', 'giphy.com', 'media.giphy.com', 'media0.giphy.com', 'media1.giphy.com', 'media2.giphy.com', 'media3.giphy.com', 'media4.giphy.com', 'i.giphy.com'];
 const GIF_TAG_RE = /\[gif:(https?:\/\/[^\]]+)\]/g;
 
 /**
@@ -98,7 +100,7 @@ function _getGifPicker() {
 }
 
 function _getGifProviderLabel(provider) {
-    return provider === 'giphy' ? 'Giphy' : 'Tenor';
+    return provider === 'klipy' ? 'KLIPY' : provider === 'giphy' ? 'Giphy' : 'Tenor';
 }
 
 function _renderGifProviderButtons() {
@@ -132,13 +134,15 @@ async function loadGifProviders(force = false) {
             const res = await fetch('/api/chat/gif/providers', { credentials: 'same-origin' });
             const data = await res.json().catch(() => ({}));
             _gifProviders = {
+                klipy: !!data?.providers?.klipy,
                 tenor: !!data?.providers?.tenor,
                 giphy: !!data?.providers?.giphy,
             };
-            _gifProvider = data?.defaultProvider || (_gifProviders.tenor ? 'tenor' : (_gifProviders.giphy ? 'giphy' : 'tenor'));
+            const first = Object.keys(_gifProviders).find((k) => _gifProviders[k]) || 'klipy';
+            _gifProvider = _gifProviders[data?.defaultProvider] ? data.defaultProvider : first;
         } catch {
-            _gifProviders = { tenor: false, giphy: false };
-            _gifProvider = 'tenor';
+            _gifProviders = { klipy: false, tenor: false, giphy: false };
+            _gifProvider = 'klipy';
         }
         _gifProvidersLoaded = true;
         _renderGifProviderButtons();
@@ -188,7 +192,7 @@ async function toggleGifPicker(inputId) {
 
     const picker = _getGifPicker();
     await loadGifProviders();
-    if (!_gifProviders.tenor && !_gifProviders.giphy) {
+    if (!Object.values(_gifProviders).some(Boolean)) {
         _renderGifGrid('<p class="muted" style="padding:12px">GIF search is not configured yet</p>');
         picker.style.display = 'flex';
         _gifPickerOpen = true;
