@@ -2616,10 +2616,23 @@ async function loadUpdatesPage() {
     await shipped.log(container, { service: 'live', limit: 50, syncUrl: false });
 }
 
+// openvibe.live/#vibes (the menu's Vibes link, Network's wallet "Open the packs"): once the sign-in is known, the shared
+// Wallet opens and the hash goes, so a reload does not open it again; a guest signs in first and comes back to it.
+// 12-08 walk: a signed-out visitor got the plain feed, and js/vibes.js only ran on pages that load the money feature
+// (sometimes before the sign-in was known, when the bar's openWallet does nothing).
+function openVibesLink() {
+    if (location.hash !== '#vibes') return;
+    if (!currentUser) { location.assign('/api/auth/sso/login?next=' + encodeURIComponent('/#vibes')); return; }
+    try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* keep the hash */ }
+    if (window.OpenVibeNavbar && typeof window.OpenVibeNavbar.openWallet === 'function') window.OpenVibeNavbar.openWallet();
+    else location.assign('https://openvibe.network/wallet');
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
     await loadUser();
     _userLoaded = true;
     onAuthChange();
+    openVibesLink();
 
     // Start proactive token refresh timer
     startTokenRefreshTimer();

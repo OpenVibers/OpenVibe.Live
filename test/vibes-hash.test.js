@@ -1,6 +1,7 @@
 /**
- * openvibe-shared's account menu shows a person's Vibes on every OpenVibe site and links them to openvibe.live/#vibes.
- * Live opens the shared Wallet for that link, once: the hash goes, so a reload does not open it again.
+ * openvibe-shared's account menu and Network's wallet ("Open the packs") link to openvibe.live/#vibes. Once the sign-in
+ * is known, Live opens the shared Wallet for that link, once: the hash goes, so a reload does not open it again. A
+ * guest signs in first and comes back to it (12-08, the config agent's walk: a signed-out visitor got the plain feed).
  *
  *   node test/vibes-hash.test.js
  */
@@ -9,25 +10,30 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'vibes.js'), 'utf8');
-const block = src.slice(src.indexOf('(function openVibesFromLink()'));
+const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+const start = src.indexOf('function openVibesLink()');
+assert.ok(start > 0, 'app.js has openVibesLink');
+const block = src.slice(start, src.indexOf('\n}\n', start) + 3) + '\nopenVibesLink();';
+assert.ok(/onAuthChange\(\);\n\s+openVibesLink\(\);/.test(src), 'it runs right after the sign-in is known');
+assert.ok(!fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'vibes.js'), 'utf8').includes("location.hash !== '#vibes'"), 'one handler, not two');
 
-function run(hash) {
+function run(hash, currentUser) {
     const opened = [];
-    const replaced = [];
+    const went = [];
     const env = {
-        location: { hash, pathname: '/@alex', search: '?x=1', assign: (url) => replaced.push(url) },
-        history: { state: null, replaceState: (s, t, url) => replaced.push(url) },
-        document: { readyState: 'complete', addEventListener() {} },
-        setTimeout: (fn) => fn(),
+        currentUser,
+        location: { hash, pathname: '/@alex', search: '?x=1', assign: (url) => went.push(url) },
+        history: { state: null, replaceState: (s, t, url) => went.push(url) },
         window: { OpenVibeNavbar: { openWallet: () => opened.push('wallet') } },
     };
     // eslint-disable-next-line no-new-func
     new Function(...Object.keys(env), block)(...Object.values(env));
-    return { opened, replaced };
+    return { opened, went };
 }
 
-assert.deepStrictEqual(run('#vibes'), { opened: ['wallet'], replaced: ['/@alex?x=1'] }, 'the link opens the shared Wallet and drops the hash');
-assert.deepStrictEqual(run(''), { opened: [], replaced: [] }, 'nothing otherwise');
-assert.deepStrictEqual(run('#chat'), { opened: [], replaced: [] });
+const alex = { username: 'alex' };
+assert.deepStrictEqual(run('#vibes', alex), { opened: ['wallet'], went: ['/@alex?x=1'] }, 'signed in: the Wallet opens and the hash goes');
+assert.deepStrictEqual(run('#vibes', null), { opened: [], went: ['/api/auth/sso/login?next=%2F%23vibes'] }, 'a guest signs in and comes back to it');
+assert.deepStrictEqual(run('', alex), { opened: [], went: [] }, 'nothing otherwise');
+assert.deepStrictEqual(run('#chat', null), { opened: [], went: [] });
 console.log('vibes hash: all checks passed');
