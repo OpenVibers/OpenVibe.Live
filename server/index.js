@@ -626,6 +626,8 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
     require('./web/share-cards').register(app);
     // Serve only the files the package lists for sites (scripts, stylesheets, fonts, images: server/web/shared-files.js),
     // never the entire package, each with its own Content-Type.
+    // The tab icons Shared serves by itself (server/web/shared-favicon.js), before the file list below.
+    require('./web/shared-favicon').register(app);
     app.use('/shared', (req, res, next) => {
         const fileName = path.basename(req.path);
         const type = sharedFiles.typeOf(fileName);
