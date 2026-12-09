@@ -1242,6 +1242,8 @@ async function _glPreviewStart(key) {
         _glPv.stream = stream;
         _glPv.key = key;
         _glPv.failed = '';
+        // Test privately was pressed before the camera was on: it records now that the preview has it.
+        if (_glT.pending) { _glT.pending = false; setTimeout(_glTestPrivately, 400); }
         const box = document.getElementById('gl-preview');
         const v = document.getElementById('gl-preview-video');
         if (v) {
@@ -1374,7 +1376,7 @@ function _glPreviewWatch() {
 /* ── Test privately (golive-setup redesign, part 3): ten seconds of what the preview holds, recorded in this browser
    and played back in the card, so the camera and the microphone are heard and seen before anyone else does. Nothing
    is uploaded and nobody is told: the recording lives in this page's memory until Done. ── */
-const _glT = { rec: null, chunks: [], timer: 0, left: 0, url: '' };
+const _glT = { rec: null, chunks: [], timer: 0, left: 0, url: '', pending: false };
 
 function _glTestType(audioOnly) {
     const list = audioOnly ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
@@ -1390,6 +1392,18 @@ function _glTestPrivately() {
     const stream = _glPv.stream;
     const note = document.getElementById('gl-pv-note');
     if (!stream || !stream.getTracks().some((t) => t.readyState === 'live')) {
+        // Pressed before the camera was on (12-08, the config agent's walk: the note went to a preview the card was not
+        // showing, so nothing seemed to happen): this press is the person's own, so it turns the camera on, and the test
+        // starts once the preview shows. If the camera cannot open, the card's fix box says why and the label comes back.
+        const perm = document.getElementById('bc-perm-btn');
+        if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
+            _glT.pending = true;
+            _glTestLabel('Turning on the camera…');
+            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
+                if (_glT.pending) { _glT.pending = false; _glTestLabel('Test privately'); }
+            }, 8000));
+            return;
+        }
         if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to record a test.' : 'Allow the camera and microphone below, then record a test.';
         return;
     }
