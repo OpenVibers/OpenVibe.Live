@@ -307,7 +307,8 @@ let _gifProviderCache = null;
 // Slack-style category order — channel (the stream's own) emotes pinned at top.
 const EMOTE_CATEGORY_ORDER = [
     { key: 'channel', label: 'Channel Emotes', icon: 'fa-star' },
-    { key: 'global', label: 'Custom', icon: 'fa-face-grin-stars' },
+    // The global list starts with OpenVibe's own set (Chat's /api/emotes/ov, plan 6.1), then staff-made global emotes.
+    { key: 'global', label: 'OpenVibe', icon: 'fa-face-grin-stars' },
     { key: 'defaults', label: 'Popular', icon: 'fa-fire' },
     { key: 'ffz', label: 'FrankerFaceZ', icon: '' },
     { key: '7tv', label: '7TV', icon: '' },
