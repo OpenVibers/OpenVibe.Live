@@ -30,4 +30,12 @@ const panel = ws.slice(ws.indexOf('function _wsRenderPanel()'), ws.indexOf('\n}\
 assert.ok(/\$\{browserMode === 'screen' \? '' : `<button type="button" class="gl-test-btn" id="gl-test-btn" onclick="_glTestPrivately\(\)">/.test(panel), 'the button, except for a screen share');
 assert.ok(panel.indexOf('id="gl-test-btn"') > panel.indexOf('id="bc-ws-golive-btn"'), 'under Go live');
 
+// 12-08 walk: pressed before the camera was on, the test turns it on (the press is the person's own) and records once the
+// preview holds it; never twice, and the label comes back when the camera cannot open.
+assert.ok(/perm\.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT\.pending/.test(block), 'it turns the camera on itself, once');
+assert.ok(block.includes("_glTestLabel('Turning on the camera…')"), 'and says so');
+assert.ok(/if \(_glT\.pending\) \{ _glT\.pending = false; _glTestLabel\('Test privately'\); \}/.test(block), 'a camera that never opens gives the button back');
+const opened = ws.slice(ws.indexOf('_glPv.stream = stream;'), ws.indexOf('_glPv.stream = stream;') + 400);
+assert.ok(opened.includes('if (_glT.pending) { _glT.pending = false; setTimeout(_glTestPrivately, 400); }'), 'the test starts when the preview has the camera');
+
 console.log('golive-test-privately: all passed');
