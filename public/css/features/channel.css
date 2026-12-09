@@ -2170,6 +2170,23 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
     .ch-bot-tabs button:not([aria-selected="true"]) > span { max-width: 0; opacity: 0; }
 }
 html[data-ov-motion="off"] .ch-bot-tabs-ink { transition: none; }
+/* 12-09 (the owner, a phone with the robot live: the row circled, "improve"): every control in the sheet's head row is
+   its icon with its word under it, 48 px tall, like a tab bar: Chat, Robot, Activity, then People, Settings and Hide.
+   Before, only the open tab had its word (the others were 40 px icons: what the lightning and the people meant was a
+   guess). Six of them fit 336 px. Elsewhere the words stay hidden (.ch-act-l) and the row is as it was. */
+.ch-act-l { display: none; }
+@media (max-width: 768px) and (orientation: portrait) {
+    #page-channel.ch-is-live .chat-sidebar .chat-header { gap: 2px; padding-top: 4px; padding-bottom: 4px; }
+    #page-channel.ch-is-live .chat-sidebar .chat-header .ch-bot-tabs { gap: 2px; }
+    #page-channel.ch-is-live .chat-sidebar .chat-header :is(.ch-bot-tabs button, .chat-settings-btn) {
+        display: inline-flex; align-items: center; width: auto; height: auto;
+        flex-direction: column; justify-content: center; gap: 3px; min-width: 52px; min-height: 48px; padding: 4px 6px;
+        font-size: 11px; font-weight: 700; line-height: 1; letter-spacing: .01em; }
+    #page-channel.ch-is-live .chat-sidebar .chat-header .ch-bot-tabs button > span,
+    #page-channel.ch-is-live .chat-sidebar .chat-header .ch-bot-tabs button:not([aria-selected="true"]) > span { max-width: none; opacity: 1; }
+    #page-channel.ch-is-live .chat-sidebar .chat-header .ch-act-l { display: block; color: var(--text-secondary); }
+    #page-channel.ch-is-live .chat-sidebar .chat-header .chat-settings-btn > i:not(.ch-ic-side) { font-size: 17px; width: 20px; height: 20px; display: inline-grid; place-items: center; }
+}
 html[data-ov-motion="off"] .ch-bot-tabs button > :is(i, svg) { animation: none; }
 .ch-bot-switch { display: inline-flex; flex: none; gap: 2px; padding: 3px; border-radius: 12px; background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); }
 .ch-bot-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 36px; min-height: 34px; padding: 0 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text-secondary); font-size: .78rem; font-weight: 600; }

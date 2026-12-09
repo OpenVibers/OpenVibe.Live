@@ -197,7 +197,7 @@
                 <!-- Chat Sidebar -->
                 <div class="chat-sidebar" id="chat-sidebar">
                     <div class="chat-header">
-                        <button type="button" class="chat-settings-btn ch-chat-collapse" onclick="toggleChannelChat(true)" title="Hide chat" aria-label="Hide chat"><i class="fa-solid fa-angles-right ch-ic-side" aria-hidden="true"></i><i class="fa-solid fa-chevron-down ch-ic-sheet" aria-hidden="true"></i></button>
+                        <button type="button" class="chat-settings-btn ch-chat-collapse" onclick="toggleChannelChat(true)" title="Hide chat" aria-label="Hide chat"><i class="fa-solid fa-angles-right ch-ic-side" aria-hidden="true"></i><i class="fa-solid fa-chevron-down ch-ic-sheet" aria-hidden="true"></i><span class="ch-act-l">Hide</span></button>
                         <span class="ch-chat-title">STREAM CHAT</span>
                         <!-- A channel with a robot, on a phone: Chat and Robot share this sheet (app-channel.js _applyBotEmbed). -->
                         <div class="ch-bot-tabs" id="ch-bot-tabs" role="tablist" aria-label="Chat, robot or activity">
@@ -207,13 +207,13 @@
                         </div>
                         <div class="chat-header-actions">
                             <button class="chat-settings-btn" onclick="toggleChatUsers(this)" title="Users">
-                                <i class="fa-solid fa-users"></i>
+                                <i class="fa-solid fa-users"></i><span class="ch-act-l">People</span>
                             </button>
                             <button class="chat-settings-btn" onclick="popoutStreamChat()" title="Pop Out Chat">
                                 <i class="fa-solid fa-up-right-from-square"></i>
                             </button>
                             <button class="chat-settings-btn" onclick="toggleChatSettings(this)" title="Chat Settings">
-                                <i class="fa-solid fa-gear"></i>
+                                <i class="fa-solid fa-gear"></i><span class="ch-act-l">Settings</span>
                             </button>
                             <button class="mobile-chat-close" onclick="toggleMobileChat()" title="Close Chat">
                                 <i class="fa-solid fa-xmark"></i>
