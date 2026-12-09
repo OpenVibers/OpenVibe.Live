@@ -102,6 +102,21 @@ let server;
     assert.strictEqual(places.limitOf(row, Date.parse('2027-03-09T00:00:00Z')), 2, 'then the rank\'s places');
     assert.match(places.say(await places.allowanceOf(users[2], Date.parse('2026-12-09T00:00:00Z'))), /You keep the 4 you had until 2027-03-08\./);
 
+    // A membership (12-08): Plus gives 5 places past a late rank's 2; the real client has the call it uses.
+    const client = require('../server/monetization/billing-client');
+    assert.strictEqual(typeof client.api.entitlements, 'function', 'billing-client.api.entitlements exists');
+    const identity = require('../server/auth/identity-sync');
+    const realEnt = client.api.entitlements, realSubj = identity.subjectOf;
+    client.api.entitlements = async () => ({ entitlements: [{ kind: 'membership', scope: 'plus', active: true }] });
+    identity.subjectOf = async () => 'usr_01JAB2C3D4E5F6G7H8J9K0MEMB';
+    places._memberCache.clear();
+    const member = await places.allowanceOf(users[1]);
+    assert.strictEqual(member.membership, 'plus');
+    assert.strictEqual(member.limit, 5, 'a Plus member sends to 5 places');
+    assert.match(places.say(member), /^Plus member: 5 places\./);
+    assert.ok((await add(users[1], slotB, 3)).status < 300, 'the third place is now allowed');
+    client.api.entitlements = realEnt; identity.subjectOf = realSubj; places._memberCache.clear();
+
     // The Go live page says it, above the destinations (text only, never markup).
     const ws = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
     assert.ok(ws.includes("api('/restream/places')"), 'the page reads the places');

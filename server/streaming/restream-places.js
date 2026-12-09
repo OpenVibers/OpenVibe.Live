@@ -12,6 +12,26 @@
  */
 const db = require('../db/database');
 
+// A membership's places (the owner's 12-07 §10): Plus restreams to 5, Pro to every destination. Read from Billing's
+// entitlements, cached a minute a person; unreadable is no membership (the rank's places still hold).
+const MEMBER_PLACES = { plus: 5, pro: 10 };
+const memberCache = new Map();
+async function membershipOf(userId, { billing = require('../monetization/billing-client').api, subjectOf = require('../auth/identity-sync').subjectOf, nowMs = Date.now() } = {}) {
+    const hit = memberCache.get(userId);
+    if (hit && nowMs - hit.at < 60_000) return hit.plan;
+    let plan = null;
+    try {
+        const subject = await subjectOf(userId);
+        if (subject) {
+            const out = await billing.entitlements(subject);
+            const m = (out && out.entitlements || []).find((e) => e.kind === 'membership' && e.active !== false);
+            plan = m ? String(m.scope) : null;
+        }
+    } catch { plan = null; }
+    memberCache.set(userId, { plan, at: nowMs });
+    return plan;
+}
+
 const CAP = 10;                 // Live's limit of destinations a slot, whatever the places (restream-routes.js)
 const TIERS = [[10, 0], [110, 5], [610, 3]];
 const AFTER = 2;
@@ -60,11 +80,14 @@ async function allowanceOf(userId, nowMs = Date.now(), { take = true } = {}) {
     }
     if (!row) throw new Error('restream places could not be assigned');
     const rank = Number(row.rank);
+    const member = await membershipOf(userId, { nowMs });
+    const memberPlaces = member ? (MEMBER_PLACES[member] || 0) : 0;
     return {
         rank,
         places: Number(row.places),
-        free_for_all: Number(row.places) === 0,
-        limit: limitOf(row, nowMs),
+        free_for_all: Number(row.places) === 0 || memberPlaces >= CAP,
+        limit: Math.min(CAP, Math.max(limitOf(row, nowMs), memberPlaces)),
+        membership: member,
         grace_count: Number(row.grace_count) || 0,
         grace_until: row.grace_until || null,
         more: { price_usd_month: 5, note: 'More places for $5 a month are coming; a membership includes 5.' },
@@ -80,9 +103,10 @@ function say(a) {
     if (!a) return '';
     if (a.preview) return a.free_for_all ? `Restream now and you are the ${ordinal(a.rank)}: every destination free.` : `Restream now and you are the ${ordinal(a.rank)}: ${a.places} places free.`;
     const who = `You were the ${ordinal(a.rank)} person to restream`;
+    if (a.membership && a.limit > (a.places || 0) && a.places !== 0) return `${a.membership === 'pro' ? 'Pro' : 'Plus'} member: ${a.limit >= CAP ? 'every destination' : `${a.limit} places`}. ${who}.`;
     if (a.free_for_all) return `${who}: every destination is free.`;
     const base = `${who}: ${a.places} places free.`;
     return a.limit > a.places && a.grace_until ? `${base} You keep the ${a.limit} you had until ${a.grace_until.slice(0, 10)}.` : base;
 }
 
-module.exports = { placesForRank, limitOf, allowanceOf, say, CAP };
+module.exports = { placesForRank, limitOf, allowanceOf, say, membershipOf, CAP, _memberCache: memberCache };
