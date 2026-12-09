@@ -2154,7 +2154,9 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
    doesn't need its label"): the open tab is a pill that slides between the tabs (.ch-bot-tabs-ink, moved by
    app-channel.js), its icon pops; where the bar is narrow only the open tab shows its word, the others are their icon
    (each still named for screen readers); with room every tab shows its word. */
-.ch-bot-tabs { position: relative; container: ch-bot-tabs / inline-size; }
+.ch-bot-tabs { position: relative; container: ch-bot-tabs / inline-size;
+    /* Shared's ink (OVTabs.ink, ov-tabs.js) in this pill's colours. */
+    --ovtb-ink: color-mix(in srgb, var(--accent) 18%, transparent); --ovtb-edge: color-mix(in srgb, var(--accent) 30%, transparent); }
 .ch-bot-tabs button { position: relative; z-index: 1; }
 .ch-bot-tabs button[aria-selected="true"] { background: transparent; }
 .ch-bot-tabs-ink { position: absolute; z-index: 0; top: 0; left: 0; height: 0; width: 0; border-radius: 10px; pointer-events: none;

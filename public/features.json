@@ -167,6 +167,7 @@
         "/js/channel-chat-resize.js",
         "/js/channel-support.js",
         "/js/card-preview.js",
+        "/shared/ov-tabs.js",
         "/js/app-channel.js",
         "/js/viewer-deck.js",
         "/js/bench-stream-watch.js",
