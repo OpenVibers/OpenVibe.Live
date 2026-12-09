@@ -11,6 +11,32 @@
  */
 const inventory = require('./inventory-client');
 
+// ── A membership's looks (the owner's 12-07 §10: Plus and Pro include "look (colors/marks/emotes)") ──
+// While a person is a member, every look up to their plan's tier is theirs to wear: Plus up to tier 2, Pro up to tier 4,
+// never a one-of-a-kind item. Wearing one grants it as an Inventory lease that ends with the membership (Inventory
+// migration 0010), so it goes when the membership does unless they buy it. Read from Billing's entitlements, a minute
+// a person; unreadable is no membership.
+const MEMBER_TIER = { plus: 2, pro: 4 };
+const memberCache = new Map();
+async function membershipOf(userId) {
+    const hit = memberCache.get(userId);
+    if (hit && Date.now() - hit.at < 60_000) return hit.value;
+    let value = null;
+    try {
+        const subject = await require('../auth/identity-sync').subjectOf(userId);
+        if (subject) {
+            const out = await require('./billing-client').api.entitlements(subject);
+            const m = (out && out.entitlements || []).find((e) => e.kind === 'membership' && e.active !== false);
+            if (m && MEMBER_TIER[String(m.scope)] && m.expires_at && Date.parse(m.expires_at) > Date.now()) value = { plan: String(m.scope), expiresAt: new Date(Date.parse(m.expires_at)).toISOString() };
+        }
+    } catch { value = null; }
+    if (memberCache.size > 5000) memberCache.clear();
+    memberCache.set(userId, { value, at: Date.now() });
+    return value;
+}
+/** Does this membership include this look? */
+const includes = (member, cosmetic) => Boolean(member && cosmetic && !cosmetic.exclusive && Number(cosmetic.tier) <= MEMBER_TIER[member.plan]);
+
 const KIND = { name_effect: 'live.name_effect', particle: 'live.particle', hat: 'live.hat', voice: 'live.voice' };
 /** An Inventory outage in a read: nothing, never an error in chat. */
 const quietly = async (fn, fallback) => { try { return await fn(); } catch (err) { if (!(err instanceof inventory.InventoryUnavailable)) console.warn(`[Cosmetics] ${err.message}`); return fallback; } };
@@ -310,9 +336,18 @@ async function equipCosmetic(userId, itemId, { isAdmin = false } = {}) {
     const cosmetic = COSMETICS[itemId];
     if (!cosmetic) return { error: 'Unknown cosmetic' };
     if (!await ownsCosmetic(userId, itemId)) {
+        const member = isAdmin ? null : await membershipOf(userId);
         if (isAdmin) {
             // Admin bypass: auto-unlock the cosmetic, then equip
             await unlockCosmetic(userId, itemId);
+        } else if (includes(member, cosmetic)) {
+            // Included with the membership: a lease to the end of the paid period (renewing extends it).
+            try {
+                const subject = await inventory.subjectOf(userId);
+                if (!subject) return { error: 'This account has no OpenVibe subject yet; sign in again' };
+                await inventory.grant(subject, itemId, `live:member:${userId}:${itemId}:${member.expiresAt}`, { expiresAt: member.expiresAt, reason: `included with ${member.plan === 'pro' ? 'Pro' : 'Plus'} on OpenVibe.Live` });
+                inventory.forget(subject);
+            } catch (err) { return writeError(err); }
         } else {
             return { error: 'You don\'t own this cosmetic' };
         }
@@ -353,9 +388,18 @@ async function getFullInventory(userId) {
             equipped: equipped[CATEGORY_SLOT[c.category]] === u.item_id,
         });
     }
+    // A member also sees every look their plan includes, ready to wear (wearing one grants it as a lease).
+    const member = await membershipOf(userId);
+    if (member) {
+        const have = new Set(unlocked.map((u) => u.item_id));
+        for (const [itemId, c] of Object.entries(COSMETICS)) {
+            if (have.has(itemId) || !includes(member, c) || !categories[c.category]) continue;
+            categories[c.category].push({ ...c, itemId, equipped: false, included: member.plan });
+        }
+    }
     // Sort each by tier
     for (const cat of Object.values(categories)) cat.sort((a, b) => a.tier - b.tier);
-    return { categories, equipped };
+    return { categories, equipped, ...(member ? { membership: member.plan } : {}) };
 }
 
 module.exports = {
