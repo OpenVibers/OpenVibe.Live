@@ -428,16 +428,24 @@ router.put('/streams/:id/nsfw', async (req, res) => {
 });
 
 // ── List Bans ────────────────────────────────────────────────
+// What the admin's Bans list needs to name each ban (UI note #308, Codex 12-09: 15 of 28 rows read "user null", and
+// "Allow access again" could not say whose): its kind (an account, a network address, a guest, or an account since
+// deleted), the account's name, the channel for a channel's own ban, and for an address only its last part, never the
+// address itself. The ban's id lifts it (DELETE /api/mod/ban/:id: a site-wide one by the owner).
+const { banRow } = require('./ban-rows');
 router.get('/bans', async (req, res) => {
     try {
         const bans = await db.all(`
-            SELECT b.*, u.username as banned_username, m.username as banned_by_username
+            SELECT b.id, b.stream_id, b.user_id, b.ip_address, b.anon_id, b.reason, b.expires_at, b.created_at,
+                   u.username AS banned_username, m.username AS banned_by_username, s.title AS stream_title, o.username AS channel_username
             FROM bans b
             LEFT JOIN users u ON b.user_id = u.id
             LEFT JOIN users m ON b.banned_by = m.id
+            LEFT JOIN streams s ON b.stream_id = s.id
+            LEFT JOIN users o ON s.user_id = o.id
             ORDER BY b.created_at DESC LIMIT 100
         `);
-        res.json({ bans });
+        res.json({ bans: bans.map(banRow) });
     } catch (err) {
         res.status(500).json({ error: 'Failed to list bans' });
     }
