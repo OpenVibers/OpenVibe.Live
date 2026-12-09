@@ -61,6 +61,11 @@ const founders = require('../server/monetization/founders');
     assert.strictEqual(calls, 1, 'and does not ask again');
     assert.strictEqual(founders.status().full, true);
 
+    // The real client has the call the job makes, where the job looks for it (12-08: the first deploy looked in the
+    // wrong place and every call failed while the stand-in above passed).
+    assert.strictEqual(typeof require('../server/monetization/billing-client').api.founder, 'function', 'billing-client.api.founder exists');
+    assert.ok(/billing = require\('\.\/billing-client'\)\.api/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'monetization', 'founders.js'), 'utf8')), 'and the job uses .api');
+
     quiet('founders-grant: all checks passed');
     process.exit(0);
 })().catch((err) => { console.error = quiet; quiet(err); process.exit(1); });

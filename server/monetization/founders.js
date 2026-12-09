@@ -19,7 +19,8 @@ async function firstStreamers(limit = SEATS) {
         GROUP BY user_id ORDER BY first ASC, user_id ASC LIMIT ?`, [limit]);
 }
 
-async function run({ billing = require('./billing-client'), subjectOf = require('../auth/identity-sync').subjectOf } = {}) {
+// billing-client's calls are under .api (the first deploy passed the module itself: "billing.founder is not a function").
+async function run({ billing = require('./billing-client').api, subjectOf = require('../auth/identity-sync').subjectOf } = {}) {
     stats.lastRunAt = new Date().toISOString();
     if (full) return stats;
     for (const row of await firstStreamers()) {
@@ -37,6 +38,7 @@ async function run({ billing = require('./billing-client'), subjectOf = require(
             stats.lastError = String((err && err.message) || err).slice(0, 200);
         }
     }
+    if (stats.failed) console.warn(`[Founders] ${stats.failed} not named yet: ${stats.lastError}`);
     return stats;
 }
 
