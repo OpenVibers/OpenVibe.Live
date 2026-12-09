@@ -9920,3 +9920,11 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
 /* The admin voice editor: the voice list across the row; a robot voice's own sliders only for a robot voice. */
 .at-voice-grid .at-voice-wide { grid-column: 1 / -1; }
 .at-voice-grid label[hidden] { display: none; }
+
+/* The phone chat sheet sits above the app bar, never under it (12-09, UI note #385: with the chat open its last row,
+   Channel Points Rewards, was under the bar's Chat button and could not be tapped). Closed, it hides the bar's height
+   further down, so nothing of it shows. A live channel hides the bar (--ovnav-appbar-h: 0px), so there it is as before. */
+@media (max-width: 1180px) and (orientation: portrait) {
+    html.ov-has-appbar .chat-sidebar { bottom: var(--ovnav-appbar-h, 58px); }
+    html.ov-has-appbar .chat-sidebar:not(.mobile-chat-open) { transform: translateY(calc(100% + var(--ovnav-appbar-h, 58px))); }
+}
