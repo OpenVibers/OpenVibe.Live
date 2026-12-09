@@ -1,0 +1,18 @@
+'use strict';
+// The streamer dashboard's tabs are all in sight on a phone (Codex's UI note #99, 12-08): the shared .ch-tabs rule makes
+// one row that scrolls sideways under a hidden scrollbar, so Chat, Robot & API, Monetize and Points were out of reach.
+// The dashboard's own rule must win (more specific than .ch-tabs) and wrap.
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'style.css'), 'utf8');
+const rule = /\.ch-tabs\.dash-tabs\s*\{([^}]*)\}/.exec(css);
+assert.ok(rule, 'a .ch-tabs.dash-tabs rule (two classes: it outranks .ch-tabs wherever it sits)');
+assert.match(rule[1], /flex-wrap:\s*wrap/, 'the tabs wrap');
+assert.match(rule[1], /overflow-x:\s*visible/, 'nothing scrolls out of sight');
+assert.ok(!/(^|\n)\.dash-tabs\s*\{[^}]*flex-wrap/.test(css), 'no single-class rule the later .ch-tabs would override');
+const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'fragments', 'dashboard.html'), 'utf8');
+assert.match(html, /class="ch-tabs dash-tabs" id="dash-tabs"/, 'the dashboard\'s tab row carries both classes');
+for (const t of ['home', 'content', 'moderation', 'chatai', 'controls', 'money', 'points']) assert.ok(html.includes(`data-dtab="${t}"`), t);
+console.log('dashboard tabs: every tab in sight, the dashboard rule outranks the scrolling row');

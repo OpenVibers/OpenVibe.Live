@@ -3758,7 +3758,10 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     align-items: start;   /* short cards no longer stretch to a tall neighbour → no dead gaps */
 }
 /* Dashboard tabs (reuse the channel-tab look) + panels */
-.dash-tabs { margin-top: 18px; flex-wrap: wrap; }
+/* Every dashboard tab in sight (Codex's UI note #99, 12-08: on a phone the row stopped at Moderation and Chat, Robot & API,
+   Monetize and Points scrolled away under a hidden scrollbar). .ch-tabs below makes one row that scrolls; the dashboard's
+   seven tabs wrap instead: one row on a desktop, two rows of several on a phone. */
+.ch-tabs.dash-tabs { margin-top: 18px; flex-wrap: wrap; overflow-x: visible; row-gap: 4px; }
 .dash-tab-panel { display: none; }
 .dash-tab-panel.active { display: block; }
 .dash-tab-panel > .dash-grid { margin-top: 16px; }
