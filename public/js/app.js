@@ -659,6 +659,8 @@ function showModal(id) {
         'create-managed-stream': createManagedStreamModal,
     };
     content.innerHTML = typeof templates[id] === 'function' ? templates[id]() : (templates[id] || `<p>Unknown modal: ${id}</p>`);
+    // An icon field (the reward editor's) becomes openvibe-shared's icon picker where the page loaded it.
+    if (window.OVIconPicker) window.OVIconPicker.enhance(content);
     overlay.classList.add('show');
     if (id === 'donate' && typeof _loadDonateGoals === 'function') _loadDonateGoals();
     // Balance-first donate flow + the streamer's direct-PowerChat option.

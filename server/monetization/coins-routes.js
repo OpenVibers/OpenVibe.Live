@@ -98,8 +98,9 @@ router.put('/config', requireAuth, async (req, res) => {
         const fields = {};
         if (b.name !== undefined) fields.name = (String(b.name).trim().slice(0, 32)) || 'Channel Points';
         if (b.icon !== undefined) {
-            const ic = String(b.icon).trim();
-            if (!/^fa-[a-z0-9-]+$/.test(ic)) return res.status(400).json({ error: 'Icon must be a Font Awesome class like fa-coins' });
+            // An OpenVibe glyph from the dashboard's icon picker, or a channel's older Font Awesome class (points-icon.js).
+            const ic = require('./points-icon').pointsIconOf(b.icon);
+            if (!ic) return res.status(400).json({ error: 'Pick an icon from the list' });
             fields.icon = ic;
         }
         if (b.watch_interval_min !== undefined) fields.watch_interval_min = Math.max(1, Math.min(120, parseInt(b.watch_interval_min, 10) || 5));
@@ -124,8 +125,8 @@ router.post('/rewards', requireAuth, async (req, res) => {
         if (!Number.isFinite(cost) || cost < 1) {
             return res.status(400).json({ error: 'Cost must be an integer ≥ 1' });
         }
-        if (icon && !/^fa-[a-z0-9-]+$/.test(icon)) {
-            return res.status(400).json({ error: 'Invalid icon class' });
+        if (icon && !require('./points-icon').pointsIconOf(icon)) {
+            return res.status(400).json({ error: 'Pick an icon from the list' });
         }
         if (color && !/^#[0-9a-fA-F]{6}$/.test(color)) {
             return res.status(400).json({ error: 'Color must be a 6-digit hex color' });
@@ -174,8 +175,8 @@ router.put('/rewards/:id', requireAuth, async (req, res) => {
         if (req.body.requires_input !== undefined) {
             fields.requires_input = req.body.requires_input ? 1 : 0;
         }
-        if (fields.icon && !/^fa-[a-z0-9-]+$/.test(fields.icon)) {
-            return res.status(400).json({ error: 'Invalid icon class' });
+        if (fields.icon && !require('./points-icon').pointsIconOf(fields.icon)) {
+            return res.status(400).json({ error: 'Pick an icon from the list' });
         }
         if (fields.color && !/^#[0-9a-fA-F]{6}$/.test(fields.color)) {
             return res.status(400).json({ error: 'Color must be a 6-digit hex color' });

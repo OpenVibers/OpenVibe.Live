@@ -369,6 +369,7 @@
         "aiViewers"
       ],
       "js": [
+        "/shared/ov-icon-picker.js",
         "/js/settings.js",
         "/js/dashboard-moderation.js",
         "/js/powerchat.js",

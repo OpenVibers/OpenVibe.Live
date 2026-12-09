@@ -62,7 +62,7 @@ function _showBonusChest(streamId) {
     el.id = 'cp-bonus-chest';
     el.className = 'cp-bonus-chest';
     el.title = `Claim bonus ${channelPointsName()}!`;
-    el.innerHTML = `<i class="fa-solid ${_cpIcon}"></i>`;
+    el.innerHTML = cpIconHtml();
     el.onclick = async () => {
         el.disabled = true;
         try {
@@ -78,18 +78,42 @@ function _showBonusChest(streamId) {
 
 // Per-streamer channel-points branding (set from the rewards API response).
 let _cpName = 'Channel Points';
-let _cpIcon = 'fa-coins';
+let _cpIcon = 'coin';
 function channelPointsName() { return _cpName || 'Channel Points'; }
+// The points icon: an OpenVibe glyph name from the dashboard's icon picker, or a channel's older Font Awesome class
+// (fa-coins), which ov-glyphs.js still draws through its Font Awesome map. Both only ever hold [a-z0-9-] (the server
+// checks), and the glyph name is escaped all the same.
+const _CP_LEGACY = /^fa-[a-z0-9-]+$/;
+/** A channel icon (the points icon, a reward's): a glyph name, or an older Font Awesome class; `style` is escaped. */
+function channelIconHtml(value, fallback, { extraClass = '', style = '' } = {}) {
+    const v = String(value || fallback);
+    const st = style ? ` style="${esc(style)}"` : '';
+    return _CP_LEGACY.test(v)
+        ? `<i class="fa-solid ${v}${extraClass ? ' ' + extraClass : ''}"${st} aria-hidden="true"></i>`
+        : `<i data-ov-icon="${esc(v)}"${extraClass ? ` class="${extraClass}"` : ''}${st} aria-hidden="true"></i>`;
+}
+function cpIconHtml(extraClass = '') { return channelIconHtml(_cpIcon, 'coin', { extraClass }); }
+/** Point an existing icon element at the channel's icon (ov-glyphs.js redraws it when the attribute changes). */
+function _cpPaintIcon(el, keepClass) {
+    const v = String(_cpIcon || 'coin');
+    if (_CP_LEGACY.test(v)) {
+        el.removeAttribute('data-ov-icon');
+        el.className = 'fa-solid ' + (keepClass ? keepClass + ' ' : '') + v;
+    } else {
+        el.className = keepClass || '';
+        el.setAttribute('data-ov-icon', v);
+    }
+}
 
-// Apply a streamer's channel-points branding (name + FA icon) to the rewards panel,
+// Apply a streamer's channel-points branding (name + icon) to the rewards panel,
 // the in-chat points button, and any labelled elements.
 function _applyChannelPointsBranding(cfg) {
     if (!cfg) return;
     _cpName = cfg.name || 'Channel Points';
-    _cpIcon = cfg.icon || 'fa-coins';
+    _cpIcon = cfg.icon || 'coin';
     document.querySelectorAll('.rewards-cp-label').forEach(el => { el.textContent = _cpName; });
     document.querySelectorAll('.rewards-cp-icon, .chat-nickels-float > i').forEach(el => {
-        el.className = (el.classList.contains('rewards-cp-icon') ? 'fa-solid rewards-cp-icon ' : 'fa-solid ') + _cpIcon;
+        _cpPaintIcon(el, el.classList.contains('rewards-cp-icon') ? 'rewards-cp-icon' : '');
     });
     document.querySelectorAll('.chat-nickels-float').forEach(b => { b.title = _cpName + ' — this channel (click for rewards)'; });
 }
@@ -143,9 +167,9 @@ async function loadRewardsPanel() {
                 <button class="reward-btn" data-rid="${safeId}" data-title="${esc(r.title)}" data-cost="${safeCost}" data-input="${safeInput}"
                         onclick="rewardClick(+this.dataset.rid, this.dataset.title, +this.dataset.cost, +this.dataset.input)"
                         style="--reward-color:${esc(r.color || '#8b5cf6')}" title="${esc(r.description || r.title)}">
-                    <i class="fa-solid ${esc(r.icon || 'fa-star')}"></i>
+                    ${channelIconHtml(r.icon, 'star')}
                     <span class="reward-title">${esc(r.title)}</span>
-                    <span class="reward-cost"><i class="fa-solid ${esc(_cpIcon)}"></i> ${safeCost.toLocaleString()}</span>
+                    <span class="reward-cost">${cpIconHtml()} ${safeCost.toLocaleString()}</span>
                 </button>
             `; }).join('');
 
@@ -180,14 +204,14 @@ function showRedeemModal(rewardId, title, cost) {
     const overlay = document.getElementById('modal-overlay');
     const content = document.getElementById('modal-content');
     content.innerHTML = `
-        <h3><i class="fa-solid ${esc(_cpIcon)}"></i> ${esc(title)}</h3>
+        <h3>${cpIconHtml()} ${esc(title)}</h3>
         <p class="muted" style="margin-bottom:12px">Cost: <strong>${cost.toLocaleString()} ${esc(channelPointsName())}</strong></p>
         <div class="form-group">
             <label>Your Message</label>
             <input type="text" id="modal-redeem-input" class="form-input" placeholder="Type your message..." maxlength="200">
         </div>
         <button class="btn btn-primary btn-lg" onclick="doRedeem(${rewardId}, document.getElementById('modal-redeem-input').value)" style="width:100%;margin-top:8px">
-            <i class="fa-solid ${esc(_cpIcon)}"></i> Redeem
+            ${cpIconHtml()} Redeem
         </button>`;
     overlay.classList.add('show');
 }
@@ -235,7 +259,7 @@ function handleCoinEarned(msg) {
 function renderRedemption(msg, container) {
     const el = document.createElement('div');
     el.className = 'chat-msg redemption';
-    el.innerHTML = `<i class="fa-solid fa-gem" style="color:${esc(msg.reward_color || 'var(--accent)')}"></i> <strong>${esc(msg.username || 'Someone')}</strong> redeemed <strong>${esc(msg.reward_title || 'a reward')}</strong>${msg.user_input ? `: ${esc(msg.user_input)}` : ''} <span class="muted">(${(msg.cost || 0).toLocaleString()} ${esc(channelPointsName())})</span>`;
+    el.innerHTML = `${channelIconHtml(msg.reward_icon, 'gem', { style: 'color:' + (msg.reward_color || 'var(--accent)') })} <strong>${esc(msg.username || 'Someone')}</strong> redeemed <strong>${esc(msg.reward_title || 'a reward')}</strong>${msg.user_input ? `: ${esc(msg.user_input)}` : ''} <span class="muted">(${(msg.cost || 0).toLocaleString()} ${esc(channelPointsName())})</span>`;
     // Follow the live edge only if the reader was already there — measured before the append,
     // since scrollHeight counts the new row the moment it lands.
     const wasPinned = container.scrollHeight - container.scrollTop - container.clientHeight < 100;
@@ -262,19 +286,8 @@ function addRewardModal() {
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
             <div class="form-group">
-                <label>Icon (Font Awesome)</label>
-                <select id="modal-reward-icon" class="form-input">
-                    <option value="fa-star">⭐ Star</option>
-                    <option value="fa-music">🎵 Music</option>
-                    <option value="fa-microphone">🎤 Mic</option>
-                    <option value="fa-fire">🔥 Fire</option>
-                    <option value="fa-bolt">⚡ Bolt</option>
-                    <option value="fa-heart">❤️ Heart</option>
-                    <option value="fa-trophy">🏆 Trophy</option>
-                    <option value="fa-gamepad">🎮 Game</option>
-                    <option value="fa-circle-nodes">🕸️ Network</option>
-                    <option value="fa-skull">💀 Skull</option>
-                </select>
+                <label for="modal-reward-icon">Icon</label>
+                <input type="text" id="modal-reward-icon" class="form-input" data-ov-icon-picker value="star" aria-label="Reward icon">
             </div>
             <div class="form-group">
                 <label>Color</label>
@@ -333,7 +346,19 @@ async function loadDashPointsConfig() {
         const cp = data.config || {};
         nameEl.value = cp.name || 'Channel Points';
         const set = (id, v) => { const el = document.getElementById(id); if (el != null) el.value = v; };
-        set('dash-cp-icon', cp.icon || 'fa-coins');
+        // The picker holds a glyph name: a channel's older Font Awesome class opens on the glyph it is drawn with.
+        const icon = String(cp.icon || 'coin');
+        set('dash-cp-icon', /^fa-/.test(icon) ? ((window.OVGlyphs && window.OVGlyphs.fromFa && window.OVGlyphs.fromFa(icon)) || 'coin') : icon);
+        const field = document.getElementById('dash-cp-icon');
+        if (field && window.OVIconPicker) {
+            // enhance() paints the button from the value it finds, once: a second visit starts it again.
+            if (field.hasAttribute('data-ovip-done')) {
+                const btn = field.nextElementSibling;
+                if (btn && btn.classList.contains('ovip-btn')) btn.remove();
+                field.removeAttribute('data-ovip-done');
+            }
+            window.OVIconPicker.enhance(field.parentElement);
+        }
         set('dash-cp-interval', cp.watch_interval_min ?? 5);
         set('dash-cp-amount', cp.watch_amount ?? 10);
         set('dash-cp-game', cp.game_interval_min ?? 0);
@@ -344,7 +369,7 @@ async function saveDashPointsConfig(btn) {
     const g = (id) => document.getElementById(id);
     const payload = {
         name: g('dash-cp-name')?.value || 'Channel Points',
-        icon: (g('dash-cp-icon')?.value || 'fa-coins').trim(),
+        icon: (g('dash-cp-icon')?.value || 'coin').trim(),
         watch_interval_min: parseInt(g('dash-cp-interval')?.value) || 5,
         watch_amount: parseInt(g('dash-cp-amount')?.value) || 0,
         game_interval_min: parseInt(g('dash-cp-game')?.value) || 0,
@@ -374,7 +399,7 @@ async function loadDashRewards() {
 
         list.innerHTML = rewards.map(r => `
             <div class="dash-reward-card" style="--reward-color:${esc(r.color || '#8b5cf6')}">
-                <div class="dash-reward-icon"><i class="fa-solid ${esc(r.icon || 'fa-star')}"></i></div>
+                <div class="dash-reward-icon">${channelIconHtml(r.icon, 'star')}</div>
                 <div class="dash-reward-info">
                     <strong>${esc(r.title)}</strong>
                     <span class="muted">${r.cost.toLocaleString()} coins${r.description ? ' — ' + esc(r.description) : ''}</span>
@@ -430,7 +455,7 @@ async function loadDashRedemptions() {
         list.innerHTML = items.map(r => `
             <div class="redemption-item">
                 <div class="redemption-info">
-                    <i class="fa-solid ${esc(r.icon || 'fa-star')}" style="color:${esc(r.color || 'var(--accent)')}"></i>
+                    ${channelIconHtml(r.icon, 'star', { style: 'color:' + (r.color || 'var(--accent)') })}
                     <strong>${esc(r.display_name || r.username)}</strong> redeemed
                     <strong>${esc(r.reward_title)}</strong>
                     <span class="muted">(${r.cost} coins)</span>
