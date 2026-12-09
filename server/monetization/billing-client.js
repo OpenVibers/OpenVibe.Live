@@ -196,6 +196,8 @@ const api = {
     /** billing.entitlement.check */
     listSubscriptions: async (q, o) => await request('GET', `/subscriptions?${new URLSearchParams(Object.entries(q).filter(([, v]) => v != null))}`, o),
     entitlement: async (subject, streamer, o) => await request('GET', `/entitlements/${enc(subject)}?streamer=${enc(streamer)}`, o),
+    // Every entitlement a person holds now, a membership among them (kind 'membership', scope = the plan; 12-08).
+    entitlements: async (subject, o) => await request('GET', `/entitlements/${enc(subject)}`, o),
     // A creator's tier prices (contracts 0.201.0): Live sells tier 1, at the creator's price when they set one on VIP.
     tiers: async (streamer, o) => await request('GET', `/tiers/${enc(streamer)}`, o),
     // Network-wide money counts with no person in them, for the home (billing.stats.read, contracts 0.203.0).
