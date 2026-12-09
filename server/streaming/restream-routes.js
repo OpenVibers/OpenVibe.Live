@@ -11,6 +11,7 @@ const db = require('../db/database');
 const { can } = require('../auth/permissions');
 const { requireAuth } = require('../auth/auth');
 const restreamManager = require('./restream-manager');
+const restreamPlaces = require('./restream-places');
 const chatRelayService = require('../integrations/chat-relay-service');
 
 const router = express.Router();
@@ -198,6 +199,17 @@ router.get('/destinations', requireAuth, async (req, res) => {
     }
 });
 
+// ── GET /places — how many destinations this person may send a stream to, and why ───
+router.get('/places', requireAuth, async (req, res) => {
+    try {
+        const allowance = await restreamPlaces.allowanceOf(req.user.id, Date.now(), { take: false });
+        res.json({ ...allowance, text: restreamPlaces.say(allowance) });
+    } catch (err) {
+        console.error('[Restream] places error:', err.message);
+        res.status(500).json({ error: 'Failed to read your restream places' });
+    }
+});
+
 // ── POST /destinations — create a new restream destination ───
 router.post('/destinations', requireAuth, async (req, res) => {
     try {
@@ -229,6 +241,15 @@ router.post('/destinations', requireAuth, async (req, res) => {
             : (await db.getRestreamDestinationsByUserId(req.user.id) || []);
         if (existing.length >= MAX_DESTINATIONS) {
             return res.status(400).json({ error: `Maximum ${MAX_DESTINATIONS} restream destinations allowed` });
+        }
+        // Places by the order people first restream (the owner, 12-07): every destination for the first 10, then 5,
+        // 3 and 2; what a slot had on launch day is kept until 2027-03-08 (server/streaming/restream-places.js).
+        const allowance = await restreamPlaces.allowanceOf(req.user.id);
+        if (existing.length >= allowance.limit) {
+            return res.status(402).json({
+                error: `${restreamPlaces.say(allowance)} This stream already sends to ${existing.length}. More places for $5 a month are coming; a membership includes 5.`,
+                code: 'restream.places', places: allowance,
+            });
         }
 
         if (!stream_key || typeof stream_key !== 'string' || !stream_key.trim()) {

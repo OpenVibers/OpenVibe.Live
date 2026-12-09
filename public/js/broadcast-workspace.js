@@ -3103,16 +3103,26 @@ async function _wsLoadRestreamDests(managedStreamId) {
     const container = document.getElementById('bc-ws-restream-list');
     if (!container) return;
     try {
-        const [data, rsData] = await Promise.all([
+        const [data, rsData, places] = await Promise.all([
             api(`/restream/destinations?managed_stream_id=${managedStreamId}`),
             api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`).catch(() => null),
+            api('/restream/places').catch(() => null),
         ]);
         _wsRestreamDests = data.destinations || [];
         _wsSlotRsIntegration = (rsData && rsData.exists) ? rsData.integration : null;
         _wsRenderRestreamList(container);
+        _wsShowRestreamPlaces(container, places);
     } catch (err) {
         container.innerHTML = '<p class="muted" style="font-size:0.82rem"><i class="fa-solid fa-triangle-exclamation"></i> Failed to load restream destinations</p>';
     }
+}
+
+// How many places this person may send a stream to, and why (the owner, 12-07: by the order people first restream).
+function _wsShowRestreamPlaces(container, p) {
+    let line = container.parentElement ? container.parentElement.querySelector(':scope > .bc-ws-restream-places') : null;
+    if (!p || !p.text) { if (line) line.remove(); return; }
+    if (!line) { line = document.createElement('p'); line.className = 'bc-ws-restream-places'; container.before(line); }
+    line.textContent = p.text;
 }
 
 function _wsRenderSlotRsCard() {
