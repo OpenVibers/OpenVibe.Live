@@ -32,9 +32,23 @@ const until = (value) => {
     if (ms < 86400000) return `in ${Math.ceil(ms / 3600000)} h`;
     return `in ${Math.ceil(ms / 86400000)} d`;
 };
-const avatar = (user) => user.avatar_url
-    ? `<img class="digest-avatar" src="${esc(user.avatar_url)}" alt="" loading="lazy">`
-    : `<span class="digest-avatar digest-avatar--initial">${esc((user.display_name || user.username || '?').slice(0, 1).toUpperCase())}</span>`;
+// A picture from another platform (a Google or GitHub account's avatar) comes through Live's image proxy, as the
+// channel previews' do (server/social/preview.js): the viewer's browser never asks the platform, and the page's
+// img-src keeps its list (Codex's smoke of 12-09: lh3.googleusercontent.com and avatars.githubusercontent.com were
+// refused on the home, so those people showed no picture). OpenVibe's own image hosts stay direct.
+const FIRST_PARTY_IMAGES = new Set(['openvibe.network', 'openvibe.media', 'openvibe.community']);
+const avatarSrc = (u) => {
+    let url;
+    try { url = new URL(String(u || '')); } catch { return null; }
+    if (url.protocol !== 'https:') return null;
+    return FIRST_PARTY_IMAGES.has(url.hostname) ? url.href : `/api/img-proxy?url=${encodeURIComponent(url.href)}`;
+};
+const avatar = (user) => {
+    const src = avatarSrc(user.avatar_url);
+    return src
+        ? `<img class="digest-avatar" src="${esc(src)}" alt="" loading="lazy">`
+        : `<span class="digest-avatar digest-avatar--initial">${esc((user.display_name || user.username || '?').slice(0, 1).toUpperCase())}</span>`;
+};
 const name = (user) => esc(user.display_name || user.username);
 const delta = (value) => value > 0 ? `+${value}` : value < 0 ? `\u2212${-value}` : '\u00b10';
 // One cell of the strip (owner, 2026-11-11: "look at all that wasted space for those metrics"): the number with its
