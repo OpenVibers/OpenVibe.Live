@@ -162,11 +162,12 @@ async function equippedMany(list) {
 
 const forget = (subject) => equippedCache.delete(subject);
 
-async function grant(subject, alias, key) {
+/** Give an item; `expiresAt` makes it a lease (Inventory migration 0010: a membership's looks end with it). */
+async function grant(subject, alias, key, { expiresAt = null, reason = 'given on OpenVibe.Live' } = {}) {
     const { byAlias } = await catalog();
     const d = byAlias.get(alias);
     if (!d) throw Object.assign(new Error('Unknown cosmetic'), { status: 404 });
-    return (await call('POST', '/grants', { body: { definition_id: d.id, subject, idempotency_key: key, origin: 'granted', reason: 'given on OpenVibe.Live' } })).instance;
+    return (await call('POST', '/grants', { body: { definition_id: d.id, subject, idempotency_key: key, origin: 'granted', reason, ...(expiresAt ? { expires_at: expiresAt } : {}) } })).instance;
 }
 
 async function revoke(instanceId, reason) {
