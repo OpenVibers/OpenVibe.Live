@@ -190,6 +190,8 @@ const api = {
     requestCashout: async (body, o) => await request('POST', '/cashouts', { ...o, body }),
     /** billing.subscription.manage */
     subscribe: async (body, o) => await request('POST', '/subscriptions', { ...o, body }),
+    // Founders (12-07): name a person among the first 100 streamers; Billing holds the seats and the year.
+    founder: async (subject, o) => await request('POST', '/founders', { ...o, body: { subject } }),
     cancelSubscription: async (id, body, o) => await request('POST', `/subscriptions/${enc(id)}/cancel`, { ...o, body }),
     /** billing.entitlement.check */
     listSubscriptions: async (q, o) => await request('GET', `/subscriptions?${new URLSearchParams(Object.entries(q).filter(([, v]) => v != null))}`, o),
