@@ -2473,3 +2473,10 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
     #page-channel .ch-last-hero-info { padding: 18px 22px; gap: 8px; }
     #page-channel .ch-last-hero-title { font-size: 1.4rem; -webkit-line-clamp: 3; }
 }
+
+/* The owner's row (Share, Edit channel, Go live) wraps on a narrow phone instead of running off it: at 320 px Share and
+   Edit channel share a line and Go live takes the next one whole (UI note #184; Codex 12-09: Go live 12 px off screen). */
+@media (max-width: 700px) {
+    #page-channel .ch-actions--owner { flex-wrap: wrap; }
+    #page-channel .ch-actions--owner .ch-action { flex: 1 1 auto; }
+}

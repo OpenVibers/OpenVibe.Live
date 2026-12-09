@@ -1569,6 +1569,8 @@ function _setChannelOwnerActions(username) {
     const more = document.getElementById('ch-more');
     if (ask) ask.hidden = own;
     if (more) more.hidden = own;
+    // The owner's row wraps on a narrow phone (channel.css .ch-actions--owner; UI note #184).
+    for (const r of document.querySelectorAll('#ch-info-bar .ch-info-bar-right, #ch-offline-area .ch-actions')) r.classList.toggle('ch-actions--owner', own && r === row);
     if (!own || !row) return;
     for (const [id, label, icon, path, primary] of [
         ['ch-owner-edit', 'Edit channel', 'fa-pen', '/dashboard', false],

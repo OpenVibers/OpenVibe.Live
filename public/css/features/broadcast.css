@@ -3516,3 +3516,15 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 
 /* Restream places (12-08): the line above the destinations that says how many and why. */
 .bc-ws-restream-places { margin: 0 0 8px; font-size: .82rem; color: var(--text-muted); }
+
+/* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
+   off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address
+   wraps, and on a short screen the floating button leaves out its second line while it floats (the line is back when the
+   button is in its place), so it covers less of the card. */
+@media (max-width: 680px) {
+    .gl-title-row .gl-title { flex: 1 1 100%; width: 100%; max-width: 100%; }
+    .gl-chip--link .gl-chip-v { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+}
+@media (max-width: 680px) and (max-height: 640px) {
+    .bc-ws-golive-btn.ov-fab-floating .gl-go-sub { display: none; }
+}
