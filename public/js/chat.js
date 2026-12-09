@@ -6487,6 +6487,13 @@ const _origAddChatMessage = typeof addChatMessage === 'function' ? addChatMessag
         if (!_mobileChatOpen || !isMobileChatLayout()) return;
         const t = e.target;
         if (!t || !(t instanceof Element)) return;
+        // Inside or outside is read from the event's path, fixed when the tap happened (12-09, UI notes #287/#385: the
+        // chat button opened the chat and this closed it in the same tap, every time). Opening swaps the button's icon,
+        // the glyph script redraws it before the click reaches here, and the tapped icon is no longer in the page:
+        // t.closest() found no button. A tap on something that has left the page is never a tap on the scrim.
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+        if (path.some((n) => n instanceof Element && INSIDE.some((sel) => n.matches(sel)))) return;
+        if (!t.isConnected) return;
         if (INSIDE.some(sel => t.closest(sel))) return;
         // Only the scrim (the page behind the sheet) closes it.
         toggleMobileChat();
