@@ -1814,6 +1814,8 @@ async function start() {
     // 8d. User modules on Network (Contracts 0.41.0): live.profile and live.stats, written when they
     // change (server/auth/module-summaries.js). Off without OV_OAUTH_CLIENT_SECRET.
     try { require('./auth/module-summaries').init(); } catch (err) { console.warn('[Modules] summaries not started:', err.message); }
+    // Founders (12-07): the first 100 streamers keep 100 % for a year; Billing holds the seats (server/monetization/founders.js).
+    try { require('./monetization/founders').init(); } catch (err) { console.warn('[Founders] not started:', err.message); }
 
     // 9. Periodic registry refresh — re-syncs config with openvibe.network every 5 minutes.
     // This is a safety net: if the startup refresh failed (openvibe.network was temporarily
