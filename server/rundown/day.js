@@ -12,6 +12,25 @@ const validDate = (s) => {
 };
 const splitSentences = (s) => String(s || '').split(/(?<=[.!?])\s+(?=[A-Z])|(?<=\])\s+(?=[A-Z])/).map((x) => x.trim()).filter(Boolean);
 
+/** Media's public parts of the streams (media-proxy/lookups.js) as Map(vodId → watch id). */
+function watchIdMap(partsByStream) {
+    const out = new Map();
+    for (const parts of (partsByStream && partsByStream.values ? partsByStream.values() : [])) {
+        for (const v of parts || []) if (v && v.id != null && v.watch_id) out.set(Number(v.id), String(v.watch_id));
+    }
+    return out;
+}
+
+/**
+ * Each recording's watch id, so a take links Video's watch page itself and not /v/<id>, which only redirects there
+ * (plan-crawl-1206 item 7; Search Console counts a link to a redirect). Cached by the lookups, 2 s at most; Media down:
+ * the numbered address, as before.
+ */
+async function watchIds(streamIds) {
+    if (!streamIds.length) return new Map();
+    try { return watchIdMap(await require('../media-proxy/lookups').publicPartsForStreams(streamIds, { budgetMs: 2000 })); } catch { return new Map(); }
+}
+
 async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
     if (!validDate(date)) throw Object.assign(new Error('Date must be YYYY-MM-DD or today'), { status: 400 });
     const v = viewer || {};
@@ -30,11 +49,12 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
         ORDER BY s.said_at ASC, s.id ASC LIMIT ? OFFSET ?`, [date, v.userId || -1, Math.min(100, limit), Math.max(0, offset)]);
     const history = require('../streaming/stream-history');
     const offsets = await history.vodOffsets(query.map((r) => r.vod_id));
+    const watch = await watchIds([...new Set(query.filter((r) => r.vod_id != null).map((r) => Number(r.stream_id)))]);
     const all = query.map((r) => { const sec = Math.max(0, Math.floor(history.vodTime(Number(r.start_sec) || 0, r.vod_id ? offsets.get(Number(r.vod_id)) : 0))); return { id: Number(r.id), stream_id: Number(r.stream_id), take: r.take || null, what: r.what,
         time: r.said_at, channel: { id: r.channel_id == null ? (r.channel_id_fallback == null ? null : Number(r.channel_id_fallback)) : Number(r.channel_id), username: r.username },
         topic: r.topic_title ? { title: r.topic_title, slug: r.topic_slug } : null,
         // The recording's own page on OpenVibe.Video, not Live's /vod/ address that only redirects there (plan-crawl-1206 item 7).
-        vod: r.vod_id == null ? null : { id: Number(r.vod_id), sec, url: require('../web/video-url').videoUrl('vod', r.vod_id, sec) || `/vod/${Number(r.vod_id)}?t=${sec}` } }; });
+        vod: r.vod_id == null ? null : { id: Number(r.vod_id), sec, url: require('../web/video-url').videoUrl('vod', r.vod_id, sec, watch.get(Number(r.vod_id))) || `/vod/${Number(r.vod_id)}?t=${sec}` } }; });
     const countRow = await db.get(`SELECT COUNT(*) AS n FROM rundown_segments s JOIN streams st ON st.id=s.stream_id
         LEFT JOIN shares sh ON sh.service='live' AND sh.kind='rundown-episode' AND sh.resource_id=CAST(st.id AS text)
         LEFT JOIN rundown_visibility vis ON vis.stream_id=st.id
@@ -89,4 +109,4 @@ async function getDay(date, opts = {}) {
     return { date, summary: summaryData, timeline: { items: all, total, offset, limit, next_offset: offset + all.length < total ? offset + all.length : null } };
 }
 
-module.exports = { getDay, dayData, summary, validDate, splitSentences };
+module.exports = { getDay, dayData, summary, validDate, splitSentences, watchIdMap };
