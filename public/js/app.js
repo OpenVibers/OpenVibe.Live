@@ -2622,10 +2622,29 @@ async function loadUpdatesPage() {
 // (sometimes before the sign-in was known, when the bar's openWallet does nothing).
 function openVibesLink() {
     if (location.hash !== '#vibes') return;
-    if (!currentUser) { location.assign('/api/auth/sso/login?next=' + encodeURIComponent('/#vibes')); return; }
-    try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* keep the hash */ }
-    if (window.OpenVibeNavbar && typeof window.OpenVibeNavbar.openWallet === 'function') window.OpenVibeNavbar.openWallet();
-    else location.assign('https://openvibe.network/wallet');
+    const open = () => {
+        try { history.replaceState(history.state, '', location.pathname + location.search); } catch { /* keep the hash */ }
+        if (window.OpenVibeNavbar && typeof window.OpenVibeNavbar.openWallet === 'function') window.OpenVibeNavbar.openWallet();
+        else location.assign('https://openvibe.network/wallet');
+    };
+    if (currentUser) { open(); return; }
+    // A session can still arrive after this (a silent sign-in, a refreshed token: the 12-08 recheck, signed in, got the
+    // feed and no Wallet). Wait for the sign-in to settle; a guest goes to sign-in only when none came.
+    let settled = false;
+    const onAuth = (e) => {
+        if (settled || !(e && e.detail && e.detail.user)) return;
+        settled = true;
+        window.removeEventListener('openvibe-auth-changed', onAuth);
+        setTimeout(open, 300);   // the bar has the person once onAuthChange has synced it
+    };
+    window.addEventListener('openvibe-auth-changed', onAuth);
+    setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('openvibe-auth-changed', onAuth);
+        if (currentUser) open();
+        else location.assign('/api/auth/sso/login?next=' + encodeURIComponent('/#vibes'));
+    }, 4000);
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
