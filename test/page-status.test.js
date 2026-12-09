@@ -136,7 +136,7 @@ async function main() {
     await check('every real route answers 200', () => expectAll([
         '/', '/content', '/content/', '/moments', '/vods', '/vods/', '/clips', '/pastes', '/updates', '/documentation', '/settings', '/admin', '/themes', '/search',
         '/dashboard', '/dashboard/anything', '/broadcast', '/broadcast/slot-2', '/chat', '/chat/voice/lobby',
-        '/arena', '/arena/beef/4', '/arena/alice', '/rundown', '/rundown/topics', '/rundown/t/fridges', '/rundown/e/12', '/rundown/alice',
+        '/arena', '/arena/beef/4', '/arena/alice', '/rundown', '/rundown/topics', '/rundown/t/fridges', '/rundown/alice',
         '/@alice', '/@Alice', '/@alice/', '/@alice/main', '/@bob',
         '/vod/100', '/vod/103', '/clip/200', '/p/abc123',
         `/recap/${streamA}`, `/stream/${streamA}`,
@@ -148,6 +148,9 @@ async function main() {
         '/vod', '/vod/999', '/vod/abc', '/vod/100/extra', '/clip/999', '/clip/-1',
         '/p/missing', '/p/bad!slug', '/p/abc123/extra',
         '/recap/999999', '/recap/x', '/stream/999999', '/stream',
+        // A Rundown episode the API does not show (12-09, Search Console: /rundown/e/2715 answered 200 with "Nothing
+        // here"): the page asks the same read.episode the API answers from, so the two always agree.
+        '/rundown/e/999999', '/rundown/e/x',
     ], 404));
 
     await check('a channel is only ever /@<username>: a bare username is not a page, even for a user that exists', async () => {

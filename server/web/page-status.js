@@ -126,6 +126,17 @@ async function mediaItemStatus(req, kind, id) {
     return await access.canView(await visitor(req), row) ? OK : NOT_FOUND;
 }
 
+/** A Rundown episode (one stream written up): anyone's, else the signed-in visitor's own (a private one); else 404. */
+async function rundownEpisodeStatus(req, id) {
+    if (!/^\d{1,12}$/.test(id)) return NOT_FOUND;
+    const read = require('../rundown/read');
+    const found = await lookup(`rundown-e:${id}`, async () => ((await read.episode(id, { viewer: null })) ? true : MISSING), req.ovLookupDeadlineAt || null);
+    if (found !== MISSING) return OK;
+    const user = await visitor(req);
+    if (!user || !user.id) return NOT_FOUND;
+    try { return (await read.episode(id, { viewer: { key: null, userId: user.id, subject: null } })) ? OK : NOT_FOUND; } catch { return OK; }
+}
+
 async function pasteStatus(req, slug) {
     if (!SLUG_RE.test(slug)) return NOT_FOUND;
     const found = await lookup(`paste:${slug}`, async () => {
@@ -169,6 +180,9 @@ async function statusFor(req) {
         const [first, second] = segs;
         if (first === 'embed' && segs.length === 2) return await channelStatus(second.startsWith('@') ? second : `@${second}`);
         if (segs.length === 1 && EXACT.has(first)) return OK;
+        // A Rundown episode that does not exist is a 404, not a page saying "Nothing here" (12-09, Search Console: e.g.
+        // /rundown/e/2715). Its other pages route themselves.
+        if (first === 'rundown' && second === 'e' && segs.length === 3) return await rundownEpisodeStatus(req, segs[2]);
         if (PREFIX.has(first)) return OK;
         if (first.startsWith('@')) {
             if (segs.length === 3 && segs[1] === 'agents') return await agentStatus(first, segs[2]);
