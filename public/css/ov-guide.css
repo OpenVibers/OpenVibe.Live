@@ -176,4 +176,4 @@ body.ovg-lock { overflow: hidden; }
 .ovg-nooauth { display: flex; align-items: flex-start; gap: 7px; margin: 0 0 10px; }
 .ovg-nooauth i { color: var(--accent); margin-top: 2px; }
 /* Design rule 201: the intro is one line on a computer, at most two on a phone. */
-/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes #274, #153, 12-09). */
+/* Intros are never clamped on a phone: they wrap (design rule never-hide-content; UI notes 274 and 153, 12-09). */
