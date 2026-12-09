@@ -4139,6 +4139,9 @@ body :is(.modal-overlay), body :is(.bc-ws-confirm-overlay), body :is(.bc-modal),
     cursor: pointer;
     transition: background var(--ov-dur-2, 0.2s), transform var(--ov-dur-2, 0.2s);
 }
+/* Above the phone's app bar, never under it (Codex's UI note #268, 12-09: the bar covered the button and took its tap,
+   so a channel's chat and Rewards could not be opened). The player's own corner rule (channel.css) still wins there. */
+html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px) + 14px); }
 .mobile-chat-toggle:hover { background: var(--accent); }
 .mobile-chat-toggle:active { transform: scale(0.92); }
 .mobile-chat-badge {

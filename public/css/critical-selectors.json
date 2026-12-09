@@ -262,6 +262,7 @@
     ".mobile-chat-badge",
     ".mobile-chat-close",
     ".mobile-chat-toggle",
+    "html.ov-has-appbar .mobile-chat-toggle",
     ".modal-body",
     ".modal-body .form-group",
     ".modal-overlay",
