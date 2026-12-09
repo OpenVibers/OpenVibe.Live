@@ -33,7 +33,8 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
     const all = query.map((r) => { const sec = Math.max(0, Math.floor(history.vodTime(Number(r.start_sec) || 0, r.vod_id ? offsets.get(Number(r.vod_id)) : 0))); return { id: Number(r.id), stream_id: Number(r.stream_id), take: r.take || null, what: r.what,
         time: r.said_at, channel: { id: r.channel_id == null ? (r.channel_id_fallback == null ? null : Number(r.channel_id_fallback)) : Number(r.channel_id), username: r.username },
         topic: r.topic_title ? { title: r.topic_title, slug: r.topic_slug } : null,
-        vod: r.vod_id == null ? null : { id: Number(r.vod_id), sec, url: `/vod/${Number(r.vod_id)}?t=${sec}` } }; });
+        // The recording's own page on OpenVibe.Video, not Live's /vod/ address that only redirects there (plan-crawl-1206 item 7).
+        vod: r.vod_id == null ? null : { id: Number(r.vod_id), sec, url: require('../web/video-url').videoUrl('vod', r.vod_id, sec) || `/vod/${Number(r.vod_id)}?t=${sec}` } }; });
     const countRow = await db.get(`SELECT COUNT(*) AS n FROM rundown_segments s JOIN streams st ON st.id=s.stream_id
         LEFT JOIN shares sh ON sh.service='live' AND sh.kind='rundown-episode' AND sh.resource_id=CAST(st.id AS text)
         LEFT JOIN rundown_visibility vis ON vis.stream_id=st.id
