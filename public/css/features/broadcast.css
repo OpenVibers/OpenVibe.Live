@@ -3513,3 +3513,6 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 @media (max-width: 680px) {
     .bc-ws-golive-btn.ov-fab-floating, #bc-perm-btn.ov-fab-floating { box-shadow: 0 10px 28px rgba(0, 0, 0, .35), 0 -16px 22px 12px var(--bg-primary, #0b0f19); }
 }
+
+/* Restream places (12-08): the line above the destinations that says how many and why. */
+.bc-ws-restream-places { margin: 0 0 8px; font-size: .82rem; color: var(--text-muted); }
