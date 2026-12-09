@@ -3319,9 +3319,16 @@ function _applyBotEmbed(botEmbed, username) {
             moveInk();
         }
     }
-    // The open tab's pill slides to it (12-05); measured after the labels settle, and again when the bar resizes.
+    // The open tab's pill slides to it (12-05). One implementation on every site (plan 5.2): Shared's OVTabs.ink
+    // (ov-tabs.js) draws and moves it, watching aria-selected and the bar's size itself; this attaches it once. Without
+    // ov-tabs.js (an older Shared) the page's own pill below still slides.
     function moveInk() {
         if (!tabs || !tabs.querySelector) return;
+        if (window.OVTabs && typeof window.OVTabs.ink === 'function') {
+            if (!tabs._ovtb) tabs._ovtb = window.OVTabs.ink(tabs, { selector: '[data-bot-tab]', kind: 'pill', key: 'live-channel-tabs' });
+            else if (typeof tabs._ovtb.update === 'function') tabs._ovtb.update();
+            return;
+        }
         let ink = tabs.querySelector('.ch-bot-tabs-ink');
         if (!ink) { ink = document.createElement('span'); ink.className = 'ch-bot-tabs-ink'; ink.setAttribute('aria-hidden', 'true'); tabs.prepend(ink); }
         const place = () => {
