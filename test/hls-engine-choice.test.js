@@ -24,6 +24,12 @@ assert.match(src, /if \(player\._nativeOff\) player\._nativeOff\(\);/, 'destroyP
 const pages = fs.readFileSync(path.join(__dirname, '..', 'server', 'seo', 'pages.js'), 'utf8');
 assert.match(pages, /if\(typeof window\.MediaSource!=='function'&&document\.createElement\('video'\)\.canPlayType\('application\/vnd\.apple\.mpegurl'\)\)return;/, 'the preload hint decides the same way');
 
+// hls.js: a network error loads again, and without a backup feed it never stops trying (12-10); behind another app it
+// waits for the return.
+assert.match(src, /if \(data\.type === Hls\.ErrorTypes\.NETWORK_ERROR && \(netRetries < 3 \|\| !flvUrl\)\) \{/, 'no dead end without a backup feed');
+assert.match(src, /if \(window\.OVPlaybackLife && window\.OVPlaybackLife\.hidden\) \{ hlsOnShow = load; return; \}/, 'a hidden page loads on its return');
+assert.match(src, /onShow: \(\) => \{ const f = hlsOnShow; hlsOnShow = null; if \(f\) f\(\); \},/, 'and the return runs it');
+
 // _startNativeHls as written, on a fake video
 const fnSrc = src.slice(src.indexOf('function _startNativeHls('), src.indexOf('\nfunction _attachMediaElementLife('));
 assert.ok(fnSrc.length > 500, 'found _startNativeHls');

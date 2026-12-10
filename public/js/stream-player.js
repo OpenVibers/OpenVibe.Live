@@ -2417,7 +2417,7 @@ function _startHlsJs(hlsUrl, flvUrl, video) {
         liveMaxLatencyDurationCount: 4,
         maxLiveSyncPlaybackRate: 1.5,
     });
-    let netRetries = 0, mediaRecoveries = 0, retryTimer = 0;
+    let netRetries = 0, mediaRecoveries = 0, retryTimer = 0, hlsOnShow = null;
     hls.loadSource(hlsUrl);
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -2436,11 +2436,18 @@ function _startHlsJs(hlsUrl, flvUrl, video) {
     hls.on(Hls.Events.ERROR, (event, data) => {
         if (!data.fatal || gen !== _playerGen) return;
         _pushPlayerDiagnostic('hls.fatal', `${data.type || 'unknown'}:${data.details || 'unknown'}`);
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 3) {
-            const wait = 2000 * Math.pow(2, netRetries++);
+        // A network error loads again: three times, then the backup feed if there is one; without one it keeps trying
+        // (every 30 s at most, and behind another app on the return), never a dead end.
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && (netRetries < 3 || !flvUrl)) {
+            const wait = Math.min(30000, 2000 * Math.pow(2, Math.min(netRetries++, 4)));
             console.warn(`[HLS] Network error (${data.details}); loading again in ${wait} ms`);
             clearTimeout(retryTimer);
-            retryTimer = setTimeout(() => { if (gen === _playerGen) { try { hls.startLoad(); } catch { /* */ } } }, wait);
+            const load = () => {
+                if (gen !== _playerGen) return;
+                if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) { hlsOnShow = load; return; }
+                try { hls.startLoad(); } catch { /* */ }
+            };
+            retryTimer = setTimeout(load, wait);
             return;
         }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
@@ -2473,7 +2480,8 @@ function _startHlsJs(hlsUrl, flvUrl, video) {
             if (Number.isFinite(live) && video.currentTime < live - 6) { video.currentTime = live; return true; }
             return window.OVPlaybackLife.catchUp(video, 8);
         },
-        onNetwork: () => { try { hls.startLoad(); } catch { /* */ } },
+        onShow: () => { const f = hlsOnShow; hlsOnShow = null; if (f) f(); },
+        onNetwork: () => { hlsOnShow = null; try { hls.startLoad(); } catch { /* */ } },
     });
 }
 
@@ -2560,12 +2568,6 @@ function _destroyFlv(f) {
 }
 
 /**
- * The page-life adapter for a method that plays in the <video> element (HLS, native HLS, HTTP-FLV): the browser keeps
- * audible media playing behind other apps; back in front it plays again if the browser paused it (a muted video is
- * paused behind other apps) and goes back to the live edge, so the return is never minutes behind. `extra` may give
- * catchUp() and onShow()/onNetwork() of the method's own.
- */
-/**
  * The browser's own HLS player (an iPhone), with the recovery it lacks: an error or a dead source reloads the playlist
  * after 2, 4, 8, 16 then 30 s (back to 2 s once it plays), never while the page is behind another app (then on return),
  * and at once when the network comes back.
@@ -2620,6 +2622,12 @@ function _startNativeHls(hlsUrl, video) {
     });
 }
 
+/**
+ * The page-life adapter for a method that plays in the <video> element (HLS, native HLS, HTTP-FLV): the browser keeps
+ * audible media playing behind other apps; back in front it plays again if the browser paused it (a muted video is
+ * paused behind other apps) and goes back to the live edge, so the return is never minutes behind. `extra` may give
+ * catchUp() and onShow()/onNetwork() of the method's own.
+ */
 function _attachMediaElementLife(kind, video, extra = {}) {
     if (!window.OVPlaybackLife || !player) return;
     const owner = player;
