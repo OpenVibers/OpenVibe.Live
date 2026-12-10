@@ -2482,6 +2482,12 @@ function _startHlsJs(hlsUrl, flvUrl, video) {
         },
         onShow: () => { const f = hlsOnShow; hlsOnShow = null; if (f) f(); },
         onNetwork: () => { hlsOnShow = null; try { hls.startLoad(); } catch { /* */ } },
+        restart: () => {
+            const b = video.buffered;
+            const ahead = b && b.length ? b.end(b.length - 1) - video.currentTime : 0;
+            if (ahead > 1) { try { hls.recoverMediaError(); } catch { /* */ } video.play().catch(() => {}); }
+            else { try { hls.stopLoad(); hls.startLoad(-1); } catch { /* */ } }
+        },
     });
 }
 
@@ -2554,6 +2560,15 @@ function tryFlvPlayer(flvUrl, video, attempt = 0) {
             // flv.js keeps appending while the element is paused: back in front, jump to just behind the newest media.
             catchUp: () => window.OVPlaybackLife.catchUp(video, 3),
             onShow: () => { const f = player && player._flvRetryOnShow; if (f) { player._flvRetryOnShow = null; f(); } },
+            // A rebuilt connection is judged from its start (the first one may be slow to begin).
+            judgeFromStart: attempt > 0,
+            // A connection that went quiet (no error, no data): a new one, at the live edge.
+            restart: () => {
+                if (gen !== _playerGen || failed) return;
+                failed = true;
+                _destroyFlv(flvPlayer);
+                tryFlvPlayer(flvUrl, video, attempt + 1);
+            },
         });
     };
     if (typeof flvjs !== 'undefined') start();
@@ -2619,6 +2634,7 @@ function _startNativeHls(hlsUrl, video) {
     _attachMediaElementLife('hls-native', video, {
         onShow: () => { if (me._nativeOnShow || dead()) { me._nativeOnShow = false; reload('back in front'); } },
         onNetwork: () => { if (dead()) reload('the network came back'); },
+        restart: () => reload('the picture stood still'),
     });
 }
 
@@ -2655,13 +2671,39 @@ function _attachMediaElementLife(kind, video, extra = {}) {
         media: video,
         audible: () => !video.paused && !video.muted && video.volume > 0,
         onHide: () => {},
-        onShow: (away) => resume(`back in front after ${Math.round(away / 1000)} s`),
-        onNetwork: () => { if (extra.onNetwork) { try { extra.onNetwork(); } catch { /* */ } } resume('the network came back'); },
+        onShow: (away) => { owner._ovFastUntil = Date.now() + 10000; resume(`back in front after ${Math.round(away / 1000)} s`); },
+        onNetwork: () => { owner._ovFastUntil = Date.now() + 10000; if (extra.onNetwork) { try { extra.onNetwork(); } catch { /* */ } } resume('the network came back'); },
         play: () => { setViewerPausedIntent(false); resume('play from the phone\'s controls'); if (video.paused) video.play().catch(() => {}); },
         pause: () => { setViewerPausedIntent(true); video.pause(); },
     };
     owner._ovLife = life;
     window.OVPlaybackLife.attach(life);
+    // A picture that stands still (12-10, the rig: HTTP-FLV back from a frozen page played its buffer out and stopped,
+    // with no error; HLS and FLV had no watchdog at all, only WebRTC did). While the page is in front, the video is not
+    // paused and it is live, no progress for 5 s starts the feed again the method's own way (extra.restart); still
+    // stuck, the next try waits longer (5, 10 … 25 s).
+    if (extra.restart) {
+        let lastT = -1, stillSince = 0, tries = 0, moved = !!extra.judgeFromStart;
+        owner._ovStillWatch = setInterval(() => {
+            if (player !== owner) { clearInterval(owner._ovStillWatch); owner._ovStillWatch = 0; return; }
+            const t = video.currentTime;
+            // Judged only once the picture has moved: a first connection that is slow is the method's own start-up.
+            if (!moved || document.visibilityState !== 'visible' || video.paused || viewerWantsPaused() || !dvrState.isLive || t !== lastT) {
+                if (t !== lastT && lastT >= 0 && !video.paused) { tries = 0; moved = true; }
+                lastT = t; stillSince = 0;
+                return;
+            }
+            const now = Date.now();
+            if (!stillSince) { stillSince = now; return; }
+            // Just back in front (or the network just back), a stall is a dead connection: 2 s, not 5.
+            const limit = now < (owner._ovFastUntil || 0) && !tries ? 2000 : 5000 * Math.min(1 + tries, 5);
+            if (now - stillSince < limit) return;
+            stillSince = 0;
+            tries++;
+            console.warn(`[Player] ${kind}: the picture stood still — starting the feed again (try ${tries})`);
+            try { extra.restart(tries); } catch (e) { console.warn('[Player] restart failed:', e && e.message); }
+        }, 1000);
+    }
 }
 
 /* ── DVR (Live Stream Seeking via Server-Side VOD) ───────────── */
@@ -3969,6 +4011,7 @@ function destroyPlayer() {
         // The page-life adapter (ov-playback-life.js) and a JSMpeg's background decode timer go with the session.
         if (player._ovLife && window.OVPlaybackLife) { try { window.OVPlaybackLife.detach(player._ovLife); } catch { /* */ } player._ovLife = null; }
         if (player._ovHiddenTimer) { clearInterval(player._ovHiddenTimer); player._ovHiddenTimer = 0; }
+        if (player._ovStillWatch) { clearInterval(player._ovStillWatch); player._ovStillWatch = 0; }
         if (playerType === 'jsmpeg' && player.destroy) player.destroy();
         if (playerType === 'webrtc') {
             if (player.ws) player.ws.close();
