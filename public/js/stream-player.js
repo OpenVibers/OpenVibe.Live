@@ -768,7 +768,15 @@ function sendPlayerSignal(msg) {
     if (!player?.ws || player.ws.readyState !== WebSocket.OPEN) return false;
     if (player.ws.bufferedAmount > PLAYER_SIGNALING_MAX_BUFFERED_AMOUNT) return false;
     player.ws.send(JSON.stringify(msg));
+    // When this socket last asked to watch (12-10): a second ask right behind the first makes the server build a second
+    // transport and drop the first one mid-setup ("Transport not found", ~3 s lost on a return to the page).
+    if (msg && msg.type === 'watch') player._watchSentAt = { ws: player.ws, at: Date.now() };
     return true;
+}
+/** This socket asked to watch less than `ms` ago (12-10). */
+function _watchedJustNow(ms = 3000) {
+    const w = player && player._watchSentAt;
+    return !!(w && w.ws === player.ws && Date.now() - w.at < ms);
 }
 
 function isValidIceServerUrl(url) {
@@ -1382,6 +1390,8 @@ async function initWebRTC(stream) {
                 _viewerRewatchTimer = null;
                 if (!player?.ws || player.ws.readyState !== WebSocket.OPEN) return;
                 if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) return;   // the return watches again
+                // Another path asked a moment ago: its answer is on the way (and if none comes, the timeout asks again).
+                if (_watchedJustNow(2000)) { startWatchOfferTimeout(); return; }
                 _rewatchCount++;
                 player.watchSent = false;
                 sendPlayerSignal({ type: 'watch' });
@@ -1411,6 +1421,8 @@ async function initWebRTC(stream) {
             if (!player.ws || player.ws.readyState !== WebSocket.OPEN) return;
             const state = player._sfuRecvTransport?.connectionState;
             if (state !== 'connected') {
+                // A socket that just opened asks by itself (its open handler), and an ask a moment ago is being answered.
+                if (_viewerRewatchTimer || _watchedJustNow()) return;
                 console.warn(`[Player] SFU viewer resuming after ${why} (transport=${state || 'none'}) — watching again`);
                 player.watchSent = false;
                 sendPlayerSignal({ type: 'watch' });
