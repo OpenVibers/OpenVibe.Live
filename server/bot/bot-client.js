@@ -13,6 +13,9 @@
  *                                                         stage (a poll's vote, a stage button's chat word; Bot's
  *                                                         POST /api/v1/robots/:id/stage/chat); handled false: not
  *                                                         the stage's
+ *   stageRelay(robotId, { platform, name }, word)       → { handled, ok, message }: a Kick/Twitch/YouTube viewer's
+ *                                                         !word through the chat relay, played as a guest player (no
+ *                                                         X-OV-Subject: they have no OpenVibe account)
  *   controlTicket(robotId, subject)                     → { ticket, robot_id, role, expires_in }: a one-time Drive
  *                                                         ticket for the robot's panel framed on the channel page,
  *                                                         so a viewer signed in here drives with no popup or second
@@ -65,7 +68,7 @@ async function post(robotId, route, subject, body) {
     try {
         res = await fetch(`${baseUrl()}/api/v1/robots/${encodeURIComponent(robotId)}/${route}`, {
             method: 'POST',
-            headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${await client.getToken()}`, 'X-OV-Subject': subject },
+            headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${await client.getToken()}`, ...(subject ? { 'X-OV-Subject': subject } : {}) },
             body: JSON.stringify(body),
             signal: AbortSignal.timeout(TIMEOUT_MS),
         });
@@ -83,6 +86,7 @@ const controlTicket = (robotId, subject) => post(robotId, 'control-ticket', subj
 const speech = (robotId, subject, { id, text, audio_b64, mime, from, skip }) => post(robotId, 'speech', subject, skip ? { skip: true } : { id, text, audio_b64, mime, from });
 // The robot's stage from chat (12-03): a vote, or a stage button's chat word, as the viewer.
 const stageChat = (robotId, subject, word, name) => post(robotId, 'stage/chat', subject, { word, ...(name ? { name: String(name).slice(0, 40) } : {}) });
+const stageRelay = (robotId, relay, word) => post(robotId, 'stage/chat', null, { word, relay: { platform: String(relay.platform || ''), name: String(relay.name || '').slice(0, 40) } });
 // A robot's line, as the viewer (Bot's POST /robots/:id/queue/join|leave, 11-23): their own view of it back.
 const queue = (robotId, subject, action) => post(robotId, `queue/${action === 'leave' ? 'leave' : 'join'}`, subject, {});
 
@@ -116,4 +120,4 @@ async function role(robotId, subject) {
     return value;
 }
 
-module.exports = { command, controlTicket, speech, queue, stageChat, role, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };
+module.exports = { command, controlTicket, speech, queue, stageChat, stageRelay, role, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };
