@@ -1275,6 +1275,19 @@ function _attachJsmpegLife(jp) {
             stopDriver();
             if (wasDriven) { jp.animationId = 0; jp.play(); }
             else if (jp._ovRested && !viewerWantsPaused()) { jp._ovRested = false; jp.play(); }
+            // The relay socket (12-10, the rig: back from a frozen page JSMpeg waited out its own 5 s reconnect). A
+            // closed one is opened again now; an open one that brought no new frame within 1.5 s is replaced.
+            const src = jp.source;
+            if (!src || typeof src.start !== 'function') return;
+            const fresh = () => { clearTimeout(src.reconnectTimeoutId); try { if (src.socket) { src.socket.onclose = null; src.socket.onerror = null; src.socket.close(); } } catch { /* */ } try { src.start(); } catch { /* */ } };
+            if (src.socket && src.socket.readyState > 1) { console.log('[JSMPEG] Relay closed while away — reconnecting now'); fresh(); return; }
+            const t0 = jp.video ? jp.video.currentTime : 0;
+            setTimeout(() => {
+                if (player !== jp || jp.paused || document.visibilityState !== 'visible') return;
+                if (jp.video && jp.video.currentTime > t0) return;
+                console.warn('[JSMPEG] No new frame since the return — a new relay connection');
+                fresh();
+            }, 1500);
         },
         onNetwork: () => { /* JSMpeg's websocket source reconnects by itself every 5 s */ },
         play: () => { setViewerPausedIntent(false); if (player === jp) { stopDriver(); jp.animationId = 0; jp.play(); } },

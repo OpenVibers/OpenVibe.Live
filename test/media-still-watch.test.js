@@ -25,6 +25,10 @@ assert.ok(fnSrc.includes('_ovStillWatch'), 'found the watchdog');
 assert.match(src, /if \(player\._ovStillWatch\) \{ clearInterval\(player\._ovStillWatch\); player\._ovStillWatch = 0; \}/, 'destroyPlayer stops it');
 // HTTP-FLV back in front: the buffer must grow within 1.5 s, or a new connection now (a frozen page's connection sends
 // nothing; the rig, 12-10).
+// JSMpeg back in front: a closed relay socket opens again now; an open one that brings no new frame within 1.5 s is
+// replaced (the rig, 12-10: back from a frozen page it waited out its own 5 s reconnect).
+assert.match(src, /if \(src\.socket && src\.socket\.readyState > 1\) \{ console\.log\('\[JSMPEG\] Relay closed while away — reconnecting now'\); fresh\(\); return; \}/, 'JSMpeg reconnects a closed relay on return');
+assert.match(src, /console\.warn\('\[JSMPEG\] No new frame since the return — a new relay connection'\);\s*fresh\(\);/, 'and replaces a silent one');
 assert.match(src, /if \(end\(\) > before \+ 0\.3\) return;\s*console\.warn\('\[FLV\] Nothing arrived since the return — a new connection'\);\s*restartFlv\(\);/, 'FLV checks that media arrives after a return');
 
 function rig(extraOver = {}) {
