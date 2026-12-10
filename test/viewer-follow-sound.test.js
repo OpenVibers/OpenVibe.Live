@@ -122,7 +122,8 @@ console.warn = () => {};
     assert.deepStrictEqual([p.video.muted, p.store.openvibe_player_muted], [false, '0'], 'one tap on it turns the sound on');
 
     // HLS and FLV start muted, then turn the sound on when they may (no more silent playback with no pill).
-    assert.strictEqual((player.match(/playThenSound\(video, \(\) => (video|flvPlayer)\.play\(\)\)/g) || []).length, 4);
+    // One HLS start and one HTTP-FLV start (12-10: the two copies of each, for a preloaded and a fetched library, are one).
+    assert.strictEqual((player.match(/playThenSound\(video, \(\) => (video|flvPlayer)\.play\(\)\)/g) || []).length, 2);
     assert.ok(!/video\.muted = true;\n\s*video\.play\(\)\.catch\(\(\) => \{\n\s*showUnmuteOverlay\(video\);/.test(player), 'no start path left that stays muted without a word');
 
     quiet('viewer follow + sound: all checks passed');

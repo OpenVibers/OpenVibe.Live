@@ -47,6 +47,7 @@ function load({ streaming = false } = {}) {
         refreshFeedCard: () => Promise.resolve(),
         hydrateActiveChatHistory: () => Promise.resolve(),
         CHAT_RECONNECT_BASE: 1000,
+        _chatGuard: (ws) => ws,   // the connect timeout (12-10): a pass-through here
         console,
     };
     const names = ['chatWs', 'chatStreamId', 'chatChannelUserId', 'chatRenderTargetId', '_chatActive',

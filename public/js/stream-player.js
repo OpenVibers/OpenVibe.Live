@@ -758,6 +758,12 @@ function _hideReconnectingIndicator() {
     document.getElementById('reconnecting-indicator')?.remove();
 }
 
+/** A WebSocket that is closed when it is still connecting after 10 s, so its own close handler retries (ov-playback-life.js,
+ *  12-10: a phone that changed networks behind another app left sockets connecting for minutes). */
+function _guardSocket(ws) {
+    return window.OVPlaybackLife ? window.OVPlaybackLife.guardSocket(ws) : ws;
+}
+
 function sendPlayerSignal(msg) {
     if (!player?.ws || player.ws.readyState !== WebSocket.OPEN) return false;
     if (player.ws.bufferedAmount > PLAYER_SIGNALING_MAX_BUFFERED_AMOUNT) return false;
@@ -1007,6 +1013,17 @@ function initPlayer(stream) {
     try { window.streamPip?.attach(stream); } catch (e) { console.warn('[PiP] attach failed:', e.message); }
     setViewerPausedIntent(false); // fresh stream — always start playing
     streamRef = stream; // Store for clip recording across all protocols
+    // What the phone's media controls show for this stream (lock screen, notification; ov-playback-life.js, 12-10).
+    try {
+        if (window.OVPlaybackLife) {
+            const abs = (u) => { try { return u ? new URL(u, location.href).href : ''; } catch { return ''; } };
+            window.OVPlaybackLife.setMeta({
+                title: String(stream.title || 'Live').slice(0, 120),
+                artist: String(stream.display_name || stream.username || '').slice(0, 80),
+                artwork: [stream.avatar_url, stream.thumbnail_url].map(abs).filter(Boolean).map((src) => ({ src })),
+            });
+        }
+    } catch { /* the controls are a courtesy: never stop playback */ }
     // Content labels (L1): each viewer's own choice covers or hides the player (Shared ov-labels.js), and the chips
     // under the title say what it carries.
     try {
@@ -1121,6 +1138,8 @@ function startJSMPEG(wsUrl, canvas, placeholder, bufferProfile = getJsmpegBuffer
             canvas: canvas,
             autoplay: true,
             audio: true,
+            // Behind another app OVPlaybackLife decides (12-10): with sound it keeps decoding, without it rests.
+            pauseWhenHidden: false,
             videoBufferSize: bufferProfile.videoBufferSize,
             audioBufferSize: bufferProfile.audioBufferSize,
             preserveDrawingBuffer: true,
@@ -1135,9 +1154,7 @@ function startJSMPEG(wsUrl, canvas, placeholder, bufferProfile = getJsmpegBuffer
                 });
                 _hidePlayerPlaceholder('canvas');
                 const audioPrefs = getSavedPlayerAudioState();
-                if (player && player.audioOut && player.audioOut.gain) {
-                    player.audioOut.gain.value = audioPrefs.muted ? 0 : audioPrefs.volume;
-                }
+                _jsmpegSetVolume(player, audioPrefs.muted ? 0 : audioPrefs.volume);
                 // Check if AudioContext is suspended (autoplay policy)
                 const audioCtx = player?.audioOut?.context || player?.audioOut?.destination?.context;
                 if (audioCtx && audioCtx.state === 'suspended' && !audioPrefs.muted) {
@@ -1196,11 +1213,67 @@ function startJSMPEG(wsUrl, canvas, placeholder, bufferProfile = getJsmpegBuffer
                 showStreamEnded();
             },
         });
+        _attachJsmpegLife(player);
     } catch (e) {
         console.error('JSMPEG init failed:', e);
         canvas.style.display = 'none';
         showStreamError('Failed to connect to the JSMPEG live relay.');
     }
+}
+
+/** JSMpeg's volume (0..1). It keeps it in audioOut.volume and applies it to the gain on every audio chunk; the player
+ *  used to write audioOut.gain.value, a property nothing reads, so a JSMpeg viewer's volume and mute never applied
+ *  (found 12-10). */
+function _jsmpegSetVolume(jp, v) {
+    if (!jp) return;
+    const vol = Math.max(0, Math.min(1, Number(v) || 0));
+    try { jp.volume = vol; } catch { if (jp.audioOut) jp.audioOut.volume = vol; }
+}
+/** Sound is coming out: an audio output that runs, at a volume above zero. */
+function _jsmpegAudible(jp) {
+    const out = jp && jp.audioOut;
+    if (!out || !out.context || out.context.state !== 'running') return false;
+    return Number(out.volume) > 0;
+}
+/**
+ * JSMpeg behind another app (12-10, the owner: background play for every method). It decodes from
+ * requestAnimationFrame, which a hidden page never runs, so its sound stopped the moment the viewer switched apps. With
+ * sound on, a timer drives the same update while hidden (each tick's animation request is cancelled so none pile up for
+ * the return); without sound it rests, as JSMpeg did itself, and its source keeps only the newest media, so the return
+ * is at the live edge. Back in front the animation loop takes over again.
+ */
+function _attachJsmpegLife(jp) {
+    if (!window.OVPlaybackLife || !jp) return;
+    const stopDriver = () => { if (jp._ovHiddenTimer) { clearInterval(jp._ovHiddenTimer); jp._ovHiddenTimer = 0; } };
+    const adapter = {
+        kind: 'jsmpeg',
+        media: null,
+        audible: () => _jsmpegAudible(jp),
+        paused: () => !!jp.paused,
+        onHide: () => {
+            if (player !== jp || jp.paused) return;
+            if (!_jsmpegAudible(jp)) { jp._ovRested = true; jp.pause(); return; }
+            if (jp._ovHiddenTimer) return;
+            if (jp.animationId) { cancelAnimationFrame(jp.animationId); jp.animationId = 0; }
+            jp._ovHiddenTimer = setInterval(() => {
+                if (player !== jp) { stopDriver(); return; }
+                try { jp.update(); } catch (e) { /* one bad chunk; the next tick goes on */ }
+                if (jp.animationId) { cancelAnimationFrame(jp.animationId); jp.animationId = 0; }
+            }, 1000 / 30);
+        },
+        onShow: () => {
+            if (player !== jp) return;
+            const wasDriven = !!jp._ovHiddenTimer;
+            stopDriver();
+            if (wasDriven) { jp.animationId = 0; jp.play(); }
+            else if (jp._ovRested && !viewerWantsPaused()) { jp._ovRested = false; jp.play(); }
+        },
+        onNetwork: () => { /* JSMpeg's websocket source reconnects by itself every 5 s */ },
+        play: () => { setViewerPausedIntent(false); if (player === jp) { stopDriver(); jp.animationId = 0; jp.play(); } },
+        pause: () => { setViewerPausedIntent(true); if (player === jp) { stopDriver(); jp.pause(); } },
+    };
+    jp._ovLife = adapter;
+    window.OVPlaybackLife.attach(adapter);
 }
 
 /* ── WebRTC (Browser Broadcast via Signaling Relay) ───────────── */
@@ -1250,7 +1323,7 @@ async function initWebRTC(stream) {
             ? stream.endpoint.signalingUrl : null;
         const wsUrl = openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
 
-        const ws = new WebSocket(wsUrl);
+        const ws = _guardSocket(new WebSocket(wsUrl));
         player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _serverIceServers: null, _viewerRestarts: 0 };
         const _myGen = _playerGen; // this session's generation; stale once destroyPlayer bumps it
         let _broadcasterDisconnectTimer = null;
@@ -1286,23 +1359,29 @@ async function initWebRTC(stream) {
                     });
                     scheduleViewerRewatch(500);
                 } else {
-                    console.error('[Player] Max rewatch attempts reached — stream may be unavailable');
-                    showStreamError('Stream is not responding. Try refreshing the page.');
+                    // Never "refresh the page" (the owner's rule, 2026-10-31): after the quick attempts it keeps trying
+                    // every 15 s while the viewer is looking (12-10).
+                    console.warn('[Player] No watch response after the quick attempts — retrying every 15 s');
+                    _updateStatus('Still trying to reach the stream', {
+                        phase: 'reconnect',
+                        detail: 'The stream service has not answered yet. Trying again every 15 seconds.',
+                        showDiagnostics: true,
+                    });
+                    scheduleViewerRewatch(15000);
                 }
             }, 6000);
         };
 
         const scheduleViewerRewatch = (delay = 1500) => {
             if (_viewerIntentionalClose || !player || _myGen !== _playerGen) return;
-            if (_rewatchCount >= MAX_REWATCH_ATTEMPTS) {
-                console.error('[Player] Max rewatch attempts reached, giving up');
-                showStreamError('Could not connect to stream. Try refreshing the page.');
-                return;
-            }
+            // Past the quick attempts, one every 15 s at most, and none while the page is behind another app (its return
+            // resumes the session): never a give-up that asks for a reload (12-10).
+            if (_rewatchCount >= MAX_REWATCH_ATTEMPTS) delay = Math.max(delay, 15000);
             if (_viewerRewatchTimer) clearTimeout(_viewerRewatchTimer);
             _viewerRewatchTimer = setTimeout(() => {
                 _viewerRewatchTimer = null;
                 if (!player?.ws || player.ws.readyState !== WebSocket.OPEN) return;
+                if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) return;   // the return watches again
                 _rewatchCount++;
                 player.watchSent = false;
                 sendPlayerSignal({ type: 'watch' });
@@ -1325,6 +1404,10 @@ async function initWebRTC(stream) {
             // keyboard opens): its decoder keeps counting frames, so the freeze watchdog saw nothing wrong while the picture
             // stood still (the owner, 12-05: "when you … open chat or switch out of the browser app it freezes up").
             _playIfBrowserPaused(why);
+            // A socket that closed while the page was away waits out a backoff of up to 30 s; back in front the viewer
+            // is looking at a black player, so it reconnects now (12-10). One still connecting is the guard's: it is
+            // closed after 10 s and retried.
+            if (player.ws && player.ws.readyState >= WebSocket.CLOSING) { _reconnectSignaling(0); return; }
             if (!player.ws || player.ws.readyState !== WebSocket.OPEN) return;
             const state = player._sfuRecvTransport?.connectionState;
             if (state !== 'connected') {
@@ -1349,15 +1432,37 @@ async function initWebRTC(stream) {
         const _onBrowserPause = () => { setTimeout(() => _playIfBrowserPaused('a pause nobody asked for'), 400); };
         if (_videoEl && !_videoEl._ovPauseGuard) { _videoEl._ovPauseGuard = true; _videoEl.addEventListener('pause', _onBrowserPause); }
         const _onPageShow = () => _resumeIfNeeded('the page was shown again');
-        window.addEventListener('pageshow', _onPageShow);
         window.addEventListener('focus', _onPageShow);
         player._onPageShow = _onPageShow;
-        const _onOnline = () => _resumeIfNeeded('the network came back');
-        const _onVisible = () => { if (!document.hidden) _resumeIfNeeded('the tab came back to the front'); };
-        window.addEventListener('online', _onOnline);
-        document.addEventListener('visibilitychange', _onVisible);
-        player._onOnline = _onOnline;
-        player._onVisibility = _onVisible;
+        if (window.OVPlaybackLife) {
+            // The page's life in one place for every method (ov-playback-life.js, 12-10): back in front, the network back,
+            // the phone's media controls. The browser keeps audible WebRTC playing behind other apps; the health
+            // monitor waits while the page is hidden.
+            const life = {
+                kind: 'webrtc',
+                media: video,
+                audible: () => !video.paused && !video.muted && video.volume > 0,
+                onHide: () => {},
+                onShow: (away) => _resumeIfNeeded(`the tab came back to the front after ${Math.round(away / 1000)} s`),
+                onNetwork: () => _resumeIfNeeded('the network came back'),
+                play: () => {
+                    setViewerPausedIntent(false);
+                    const p = video.play();
+                    if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); });
+                },
+                pause: () => { setViewerPausedIntent(true); video.pause(); },
+            };
+            player._ovLife = life;
+            window.OVPlaybackLife.attach(life);
+        } else {
+            window.addEventListener('pageshow', _onPageShow);
+            const _onOnline = () => _resumeIfNeeded('the network came back');
+            const _onVisible = () => { if (!document.hidden) _resumeIfNeeded('the tab came back to the front'); };
+            window.addEventListener('online', _onOnline);
+            document.addEventListener('visibilitychange', _onVisible);
+            player._onOnline = _onOnline;
+            player._onVisibility = _onVisible;
+        }
 
         ws.onopen = () => {
             console.log('[Player] Broadcast signaling connected');
@@ -1580,24 +1685,34 @@ async function initWebRTC(stream) {
                 // Jittered so every viewer dropped by one server restart does not reconnect in lockstep.
                 const delay = _viewerReconnectDelay * (0.75 + Math.random() * 0.5);
                 _viewerReconnectDelay = Math.min(_viewerReconnectDelay * 1.5, 30000);
-                console.log(`[Player] Reconnecting signaling in ${Math.round(delay)}ms`);
-                _viewerReconnectTimer = setTimeout(() => {
-                    _viewerReconnectTimer = null;
-                    if (!player || _viewerIntentionalClose || _myGen !== _playerGen) return;
-                    try {
-                        const newWs = new WebSocket(wsUrl);
-                        player.ws = newWs;
-                        // Re-attach all handlers to the new WS
-                        newWs.onopen = ws.onopen;
-                        newWs.onmessage = ws.onmessage;
-                        newWs.onerror = ws.onerror;
-                        newWs.onclose = ws.onclose;
-                    } catch (err) {
-                        console.error('[Player] Signaling reconnect failed:', err);
-                    }
-                }, delay);
+                _reconnectSignaling(delay);
             }
         };
+        // A new signaling socket with this session's handlers, after `delay` ms (0 = now; a pending one is replaced).
+        // Behind another app it waits: a hidden page's timers are throttled and the socket would only die again, so the
+        // return reconnects at once instead (_resumeIfNeeded).
+        function _reconnectSignaling(delay) {
+            if (_viewerReconnectTimer) { clearTimeout(_viewerReconnectTimer); _viewerReconnectTimer = null; }
+            if (!player || _viewerIntentionalClose || _myGen !== _playerGen) return;
+            console.log(`[Player] Reconnecting signaling in ${Math.round(delay)}ms`);
+            _viewerReconnectTimer = setTimeout(() => {
+                _viewerReconnectTimer = null;
+                if (!player || _viewerIntentionalClose || _myGen !== _playerGen) return;
+                if (player.ws && player.ws.readyState <= WebSocket.OPEN) return;   // another path reconnected already
+                if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) return;   // the return reconnects
+                try {
+                    const newWs = _guardSocket(new WebSocket(wsUrl));
+                    player.ws = newWs;
+                    // Re-attach all handlers to the new WS
+                    newWs.onopen = ws.onopen;
+                    newWs.onmessage = ws.onmessage;
+                    newWs.onerror = ws.onerror;
+                    newWs.onclose = ws.onclose;
+                } catch (err) {
+                    console.error('[Player] Signaling reconnect failed:', err);
+                }
+            }, Math.max(0, delay));
+        }
     } catch (e) {
         console.error('[Player] WebRTC init failed:', e);
         showStreamError('WebRTC not available');
@@ -2232,56 +2347,14 @@ function initHLS(endpoint, stream) {
             video.play().catch(() => {
                 showUnmuteOverlay(video);
             });
+            player = { native: true, video };
+            _attachMediaElementLife('hls-native', video);
             return;
         }
 
-        if (typeof Hls !== 'undefined') {
-            const hls = new Hls({
-                enableWorker: true,
-                lowLatencyMode: true,
-                backBufferLength: 30,
-                liveSyncDurationCount: 2,
-                liveMaxLatencyDurationCount: 4,
-                maxLiveSyncPlaybackRate: 1.5,
-            });
-            hls.loadSource(hlsUrl);
-            hls.attachMedia(video);
-            hls.on(Hls.Events.MANIFEST_PARSED, () => {
-                _setPlayerStatus({
-                    protocol: 'hls',
-                    phase: 'buffer',
-                    title: 'Loading the live feed',
-                    detail: 'The live playlist loaded. Waiting for enough media to start smoothly.',
-                    hint: 'If buffering never finishes, the RTMP/HLS relay may not be producing clean segments yet.',
-                    showDiagnostics: true,
-                });
-                video.playsInline = true;
-                playThenSound(video, () => video.play());
-            });
-            hls.on(Hls.Events.ERROR, (event, data) => {
-                if (data.fatal) {
-                    console.warn('[HLS] Fatal error, trying HTTP-FLV fallback');
-                    _pushPlayerDiagnostic('hls.fatal', `${data.type || 'unknown'}:${data.details || 'unknown'}`);
-                    hls.destroy();
-                    if (flvUrl) {
-                        _setPlayerStatus({
-                            protocol: 'flv',
-                            phase: 'transport',
-                            title: 'Trying the backup feed',
-                            detail: 'The HLS path failed, so the player is trying the direct live relay instead.',
-                            hint: 'If this also fails, copy the playback log so we can compare both relay attempts.',
-                            showDiagnostics: true,
-                        });
-                        tryFlvPlayer(flvUrl, video);
-                    }
-                    else showStreamError('HLS stream not available yet. Make sure your RTMP software is streaming.');
-                }
-            });
-            player = { hls, video };
-            return;
-        }
-
-        // Load HLS.js dynamically
+        // hls.js, loaded now if the page does not have it yet (one start for both; 12-10: the two copies had drifted).
+        const start = () => _startHlsJs(hlsUrl, flvUrl, video);
+        if (typeof Hls !== 'undefined') { start(); return; }
         _setPlayerStatus({
             protocol: 'hls',
             phase: 'engine',
@@ -2289,49 +2362,7 @@ function initHLS(endpoint, stream) {
             detail: 'Fetching the HLS playback engine for this browser.',
             hint: 'If this hangs, a CDN issue or browser extension may be blocking the player script.',
         });
-        loadExternalScriptOnce('/js/vendor/hls-1.7.4.min.js').then(() => {
-            const hls = new Hls({
-                enableWorker: true,
-                lowLatencyMode: true,
-                backBufferLength: 30,
-                liveSyncDurationCount: 2,
-                liveMaxLatencyDurationCount: 4,
-                maxLiveSyncPlaybackRate: 1.5,
-            });
-            hls.loadSource(hlsUrl);
-            hls.attachMedia(video);
-            hls.on(Hls.Events.MANIFEST_PARSED, () => {
-                _setPlayerStatus({
-                    protocol: 'hls',
-                    phase: 'buffer',
-                    title: 'Loading the live feed',
-                    detail: 'The live playlist loaded. Waiting for enough media to begin playback.',
-                    hint: 'If this never resolves, the RTMP/HLS relay may not be producing healthy live segments yet.',
-                    showDiagnostics: true,
-                });
-                video.playsInline = true;
-                playThenSound(video, () => video.play());
-            });
-            hls.on(Hls.Events.ERROR, (event, data) => {
-                if (data.fatal) {
-                    _pushPlayerDiagnostic('hls.fatal', `${data.type || 'unknown'}:${data.details || 'unknown'}`);
-                    hls.destroy();
-                    if (flvUrl) {
-                        _setPlayerStatus({
-                            protocol: 'flv',
-                            phase: 'transport',
-                            title: 'Trying the backup feed',
-                            detail: 'The HLS path failed, so the player is trying the direct live relay instead.',
-                            hint: 'If this also fails, copy the playback log so we can compare both relay attempts.',
-                            showDiagnostics: true,
-                        });
-                        tryFlvPlayer(flvUrl, video);
-                    }
-                    else showStreamError('HLS stream not ready. Make sure your RTMP software is streaming.');
-                }
-            });
-            player = { hls, video };
-        }).catch(() => {
+        loadExternalScriptOnce('/js/vendor/hls-1.7.4.min.js').then(start).catch(() => {
             if (flvUrl) tryFlvPlayer(flvUrl, video);
             else showStreamError('HLS.js failed to load');
         });
@@ -2340,18 +2371,98 @@ function initHLS(endpoint, stream) {
     }
 }
 
-function tryFlvPlayer(flvUrl, video) {
+/**
+ * HLS through hls.js. A fatal error is not the end (12-10: a phone back from another app had a failed segment load,
+ * which destroyed the player and fell to the backup feed at once): a network error reloads, three times with a growing
+ * wait; a media error asks hls.js to recover, then to swap the audio codec; only then the HTTP-FLV backup.
+ */
+function _startHlsJs(hlsUrl, flvUrl, video) {
+    const gen = _playerGen;
+    const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: true,
+        backBufferLength: 30,
+        liveSyncDurationCount: 2,
+        liveMaxLatencyDurationCount: 4,
+        maxLiveSyncPlaybackRate: 1.5,
+    });
+    let netRetries = 0, mediaRecoveries = 0, retryTimer = 0;
+    hls.loadSource(hlsUrl);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        _setPlayerStatus({
+            protocol: 'hls',
+            phase: 'buffer',
+            title: 'Loading the live feed',
+            detail: 'The live playlist loaded. Waiting for enough media to start smoothly.',
+            hint: 'If buffering never finishes, the RTMP/HLS relay may not be producing clean segments yet.',
+            showDiagnostics: true,
+        });
+        video.playsInline = true;
+        playThenSound(video, () => video.play());
+    });
+    hls.on(Hls.Events.FRAG_LOADED, () => { netRetries = 0; });
+    hls.on(Hls.Events.ERROR, (event, data) => {
+        if (!data.fatal || gen !== _playerGen) return;
+        _pushPlayerDiagnostic('hls.fatal', `${data.type || 'unknown'}:${data.details || 'unknown'}`);
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 3) {
+            const wait = 2000 * Math.pow(2, netRetries++);
+            console.warn(`[HLS] Network error (${data.details}); loading again in ${wait} ms`);
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(() => { if (gen === _playerGen) { try { hls.startLoad(); } catch { /* */ } } }, wait);
+            return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+            console.warn(`[HLS] Media error (${data.details}); recovering`);
+            if (mediaRecoveries++ === 1) { try { hls.swapAudioCodec(); } catch { /* */ } }
+            try { hls.recoverMediaError(); } catch { /* */ }
+            return;
+        }
+        console.warn('[HLS] Fatal error, trying HTTP-FLV fallback');
+        clearTimeout(retryTimer);
+        if (player && player.hls === hls && player._ovLife && window.OVPlaybackLife) window.OVPlaybackLife.detach(player._ovLife);
+        hls.destroy();
+        if (flvUrl) {
+            _setPlayerStatus({
+                protocol: 'flv',
+                phase: 'transport',
+                title: 'Trying the backup feed',
+                detail: 'The HLS path failed, so the player is trying the direct live relay instead.',
+                hint: 'If this also fails, copy the playback log so we can compare both relay attempts.',
+                showDiagnostics: true,
+            });
+            tryFlvPlayer(flvUrl, video);
+        } else showStreamError('HLS stream not available yet. Make sure your RTMP software is streaming.');
+    });
+    player = { hls, video };
+    _attachMediaElementLife('hls', video, {
+        // Back at the live edge: hls.js knows where live is; behind it by more than three segments, jump there.
+        catchUp: () => {
+            const live = hls.liveSyncPosition;
+            if (Number.isFinite(live) && video.currentTime < live - 6) { video.currentTime = live; return true; }
+            return window.OVPlaybackLife.catchUp(video, 8);
+        },
+        onNetwork: () => { try { hls.startLoad(); } catch { /* */ } },
+    });
+}
+
+/**
+ * HTTP-FLV through flv.js, the backup feed. An error rebuilds it with a growing wait (2 s to 30 s) and never gives up
+ * while the viewer is looking (12-10: an error used to end on "HTTP-FLV playback failed" for good); behind another app
+ * it waits for the return.
+ */
+function tryFlvPlayer(flvUrl, video, attempt = 0) {
     _setPlayerStatus({
         protocol: 'flv',
         phase: 'transport',
-        title: 'Connecting the backup feed',
+        title: attempt ? 'Reconnecting the backup feed' : 'Connecting the backup feed',
         detail: 'Opening the backup live relay for browsers that cannot use HLS right now.',
         hint: 'If this stalls, the backup relay may be offline or still starting.',
         showDiagnostics: true,
     });
-
-    // Attempt to play HTTP-FLV via flv.js if available
-    if (typeof flvjs !== 'undefined' && flvjs.isSupported()) {
+    const start = () => {
+        if (typeof flvjs === 'undefined' || !flvjs.isSupported()) { showStreamError('Your browser does not support FLV playback'); return; }
+        const gen = _playerGen;
         const flvPlayer = flvjs.createPlayer(
             { type: 'flv', url: flvUrl, isLive: true },
             {
@@ -2364,10 +2475,29 @@ function tryFlvPlayer(flvUrl, video) {
             }
         );
         flvPlayer.attachMediaElement(video);
+        let failed = false;
         flvPlayer.on?.(flvjs.Events.ERROR, (type, detail, info) => {
+            if (failed || gen !== _playerGen) return;
+            failed = true;
             _pushPlayerDiagnostic('flv.error', `${type || 'unknown'}:${detail || 'unknown'}:${info ? JSON.stringify(info) : ''}`);
-            showStreamError('HTTP-FLV playback failed while trying to load the live relay.');
+            const wait = Math.min(30000, 2000 * Math.pow(2, Math.min(attempt, 4)));
+            console.warn(`[FLV] ${type || 'error'} (${detail || ''}); rebuilding in ${wait} ms`);
+            _setPlayerStatus({
+                protocol: 'flv',
+                phase: 'reconnect',
+                title: 'Reconnecting the backup feed',
+                detail: 'The live relay dropped. Trying again automatically.',
+                showDiagnostics: true,
+            });
+            const again = () => {
+                if (gen !== _playerGen) return;
+                if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) { player._flvRetryOnShow = again; return; }
+                _destroyFlv(flvPlayer);
+                tryFlvPlayer(flvUrl, video, attempt + 1);
+            };
+            setTimeout(again, wait);
         });
+        flvPlayer.on?.(flvjs.Events.STATISTICS_INFO, () => { if (attempt) attempt = 0; });
         flvPlayer.load();
         _setPlayerStatus({
             protocol: 'flv',
@@ -2379,43 +2509,65 @@ function tryFlvPlayer(flvUrl, video) {
         });
         video.playsInline = true;
         playThenSound(video, () => flvPlayer.play());
+        if (player && player._ovLife && window.OVPlaybackLife) window.OVPlaybackLife.detach(player._ovLife);
         player = { flv: flvPlayer, video };
-    } else {
-        loadExternalScriptOnce('/js/vendor/flv-1.6.2.min.js').then(() => {
-            if (flvjs.isSupported()) {
-                const flvPlayer = flvjs.createPlayer(
-                    { type: 'flv', url: flvUrl, isLive: true },
-                    {
-                        enableStashBuffer: false,
-                        stashInitialSize: 128,
-                        lazyLoad: false,
-                        autoCleanupSourceBuffer: true,
-                        autoCleanupMaxBackwardDuration: 30,
-                        autoCleanupMinBackwardDuration: 10,
-                    }
-                );
-                flvPlayer.attachMediaElement(video);
-                flvPlayer.on?.(flvjs.Events.ERROR, (type, detail, info) => {
-                    _pushPlayerDiagnostic('flv.error', `${type || 'unknown'}:${detail || 'unknown'}:${info ? JSON.stringify(info) : ''}`);
-                    showStreamError('HTTP-FLV playback failed while trying to load the live relay.');
-                });
-                flvPlayer.load();
-                _setPlayerStatus({
-                    protocol: 'flv',
-                    phase: 'buffer',
-                    title: 'Loading the backup feed',
-                    detail: 'The HTTP-FLV relay is connected. Waiting for enough media to begin playback.',
-                    hint: 'If this never starts, the backup relay may not be producing usable frames yet.',
-                    showDiagnostics: true,
-                });
-                video.playsInline = true;
-                playThenSound(video, () => flvPlayer.play());
-                player = { flv: flvPlayer, video };
-            } else {
-                showStreamError('Your browser does not support FLV playback');
-            }
-        }).catch(() => showStreamError('Failed to load FLV player'));
-    }
+        _attachMediaElementLife('flv', video, {
+            // flv.js keeps appending while the element is paused: back in front, jump to just behind the newest media.
+            catchUp: () => window.OVPlaybackLife.catchUp(video, 3),
+            onShow: () => { const f = player && player._flvRetryOnShow; if (f) { player._flvRetryOnShow = null; f(); } },
+        });
+    };
+    if (typeof flvjs !== 'undefined') start();
+    else loadExternalScriptOnce('/js/vendor/flv-1.6.2.min.js').then(start).catch(() => showStreamError('Failed to load FLV player'));
+}
+
+function _destroyFlv(f) {
+    try { f.pause(); } catch { /* */ }
+    try { f.unload(); } catch { /* */ }
+    try { f.detachMediaElement(); } catch { /* */ }
+    try { f.destroy(); } catch { /* */ }
+}
+
+/**
+ * The page-life adapter for a method that plays in the <video> element (HLS, native HLS, HTTP-FLV): the browser keeps
+ * audible media playing behind other apps; back in front it plays again if the browser paused it (a muted video is
+ * paused behind other apps) and goes back to the live edge, so the return is never minutes behind. `extra` may give
+ * catchUp() and onShow()/onNetwork() of the method's own.
+ */
+function _attachMediaElementLife(kind, video, extra = {}) {
+    if (!window.OVPlaybackLife || !player) return;
+    const owner = player;
+    const catchUp = extra.catchUp || (() => {
+        // Native HLS: the seekable range's end is live.
+        try {
+            const sk = video.seekable;
+            if (sk && sk.length) { const end = sk.end(sk.length - 1); if (end - video.currentTime > 8) { video.currentTime = end - 3; return true; } }
+        } catch { /* */ }
+        return false;
+    });
+    const resume = (why) => {
+        if (player !== owner) return;
+        if (extra.onShow) { try { extra.onShow(); } catch { /* */ } }
+        if (player !== owner) return;   // onShow may have rebuilt the session
+        if (viewerWantsPaused() || !dvrState.isLive) return;
+        if (catchUp()) console.log(`[Player] Back at the live edge (${why})`);
+        if (video.paused && !video.ended) {
+            const p = video.play();
+            if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); if (typeof showUnmuteOverlay === 'function') showUnmuteOverlay(video); });
+        }
+    };
+    const life = {
+        kind,
+        media: video,
+        audible: () => !video.paused && !video.muted && video.volume > 0,
+        onHide: () => {},
+        onShow: (away) => resume(`back in front after ${Math.round(away / 1000)} s`),
+        onNetwork: () => { if (extra.onNetwork) { try { extra.onNetwork(); } catch { /* */ } } resume('the network came back'); },
+        play: () => { setViewerPausedIntent(false); resume('play from the phone\'s controls'); if (video.paused) video.play().catch(() => {}); },
+        pause: () => { setViewerPausedIntent(true); video.pause(); },
+    };
+    owner._ovLife = life;
+    window.OVPlaybackLife.attach(life);
 }
 
 /* ── DVR (Live Stream Seeking via Server-Side VOD) ───────────── */
@@ -2870,6 +3022,9 @@ function jumpToLive() {
                     console.warn('[DVR] FLV re-attach failed, re-initializing:', err.message);
                     if (streamRef) initHLS(streamRef.endpoint || {}, streamRef);
                 }
+            } else if (streamRef) {
+                // The browser's own HLS (Safari) has no player object to re-attach: start it again.
+                initHLS(streamRef.endpoint || {}, streamRef);
             }
         } else if (streamRef) {
             // Fallback: re-initialize the live player from scratch
@@ -3647,7 +3802,7 @@ function setVolume(v) {
     const volume = Math.max(0, Math.min(1, Number(v) || 0));
     const muted = options.muted ?? (volume === 0);
     if (playerType === 'jsmpeg' && player && player.audioOut && dvrState.isLive) {
-        player.audioOut.gain.value = muted ? 0 : volume;
+        _jsmpegSetVolume(player, muted ? 0 : volume);
     } else {
         const vid = document.getElementById('video-element');
         if (vid) {
@@ -3717,6 +3872,9 @@ function destroyPlayer() {
         if (player._onVisibility) { document.removeEventListener('visibilitychange', player._onVisibility); player._onVisibility = null; }
         if (player._onPageShow) { window.removeEventListener('pageshow', player._onPageShow); window.removeEventListener('focus', player._onPageShow); player._onPageShow = null; }
         if (player._viewerHealth) { try { player._viewerHealth.stop(); } catch { /* */ } player._viewerHealth = null; }
+        // The page-life adapter (ov-playback-life.js) and a JSMpeg's background decode timer go with the session.
+        if (player._ovLife && window.OVPlaybackLife) { try { window.OVPlaybackLife.detach(player._ovLife); } catch { /* */ } player._ovLife = null; }
+        if (player._ovHiddenTimer) { clearInterval(player._ovHiddenTimer); player._ovHiddenTimer = 0; }
         if (playerType === 'jsmpeg' && player.destroy) player.destroy();
         if (playerType === 'webrtc') {
             if (player.ws) player.ws.close();
@@ -3823,7 +3981,7 @@ function unlockSound() {
     const vol = savedVol > 0 ? savedVol / 100 : 0.75;
     const ctx = player && player.audioOut && (player.audioOut.context || (player.audioOut.destination && player.audioOut.destination.context));
     if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
-    if (player && player.audioOut && player.audioOut.gain) player.audioOut.gain.value = vol;
+    if (player && player.audioOut) _jsmpegSetVolume(player, vol);
     const video = document.getElementById('video-element');
     if (video && (video.srcObject || video.currentSrc)) {
         video.volume = vol;

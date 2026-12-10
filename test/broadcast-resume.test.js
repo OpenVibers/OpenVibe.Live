@@ -93,6 +93,8 @@ function harness({ track, frames, mic, switchFails = false }) {
     assert.ok(src.includes("if (document.hidden && isMobileBroadcaster()) {"), 'a recovery is not started from the background');
     // Chat reconnects the moment the tab is in front.
     const chat = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'chat.js'), 'utf8');
-    assert.ok(/visibilitychange[\s\S]{0,500}_chatReconnectDelay = CHAT_RECONNECT_BASE;\s*_reconnectChatWs\(chatStreamId \?\? null\);/.test(chat), 'chat reconnects on return');
+    // 12-10: and after a minute or more away it reconnects even a socket that looks open (it may be dead).
+    assert.ok(/visibilitychange[\s\S]{0,1600}_chatReconnectDelay = CHAT_RECONNECT_BASE;[\s\S]{0,400}_reconnectChatWs\(chatStreamId \?\? null\);/.test(chat), 'chat reconnects on return');
+    assert.ok(/if \(open && away < CHAT_STALE_AFTER_MS\) return;/.test(chat), 'a socket open after a short absence is kept');
     console.log('broadcast resume: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });
