@@ -1282,6 +1282,30 @@ html[data-ov-motion=off] .star-petals{display: none}
     .cta-btn { width: 100%; }
     .cta-checks { gap: 4px 12px; font-size: 0.8rem; }
 }
+/* 12-10 (the owner, a screenshot of this band: "weird linebreaks, weird offset / misaligned … needs overall
+   improvements too"). The lede was pushed left: a later .cta-lede rule set margin 0 and undid the centring (its lines
+   ran 353-1070 on a 1600 px page), and its last line was an orphan ("mystery bans."). Now it is centred under the
+   heading, no wider than it, its lines balanced. The two actions are one pair (same height, each with its mark), what
+   you do not need is one even row of checks, and "See what makes it different" is a quiet disclosure, not a third
+   button. */
+.home-cta-banner .cta-lede { max-width: 42rem; margin: 2px auto 0; line-height: 1.65; text-wrap: balance; }
+.home-cta-banner .cta-actions { gap: 12px; margin: 26px 0 16px; }
+.home-cta-banner .cta-btn { min-height: 52px; padding: 0 26px; font-size: 1.02rem; }
+.home-cta-banner .cta-btn-ghost { color: #f4f2ef; background: color-mix(in srgb, #fff 6%, transparent); border-color: color-mix(in srgb, #fff 18%, transparent); }
+.home-cta-banner .cta-btn-ghost i { color: var(--accent-light, #60a5fa); }
+.home-cta-banner .cta-btn-ghost:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 16%, transparent); border-color: color-mix(in srgb, var(--accent, #3b82f6) 55%, transparent); }
+.home-cta-banner .cta-checks { gap: 8px 22px; margin: 0 0 8px; font-size: 0.9rem; color: #cfccc8; }
+.home-cta-banner .cta-checks li { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.home-cta-banner .cta-checks i { margin: 0; font-size: 0.95em; }
+.home-cta-banner .home-about-toggle { display: inline-flex; min-height: 44px; margin: 6px auto 0; padding: 0 14px; gap: 8px; background: transparent; border: 0; border-radius: 10px; color: var(--accent-light, #60a5fa); font-size: 0.92rem; font-weight: 700; }
+.home-cta-banner .home-about-toggle:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 12%, transparent); }
+.home-cta-banner .home-about-toggle i { font-size: 0.8em; transition: transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease); }
+.home-cta-banner .home-about-toggle:hover i { transform: translateY(calc(2px * var(--ov-move, 1))); }
+@media (max-width: 520px) {
+    .home-cta-banner .cta-lede { text-wrap: pretty; }
+    .home-cta-banner .cta-btn { width: 100%; }
+    .home-cta-banner .cta-checks { display: grid; grid-template-columns: repeat(2, max-content); justify-content: center; gap: 8px 18px; font-size: 0.85rem; }
+}
 
 /* ── A phone on its side: Go live stays in view (2026-10-25) ─────────────────────
    At 844x390 the title, a two-line tagline and the quip put the Go live button at y 352, below the 334px under the
