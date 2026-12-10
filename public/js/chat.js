@@ -970,7 +970,8 @@ function queueFullscreenChatEntry(entry) {
 function buildFullscreenChatEntry(msg) {
     const badge = chatSettings.showBadges ? getBadgeHTML(msg.role) : '';
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
-    if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
+    // The fullscreen overlay is dark in every theme (.fullscreen-chat-msg): names are judged on it, always (12-10).
+    nameColor = ensureReadableColor(nameColor, [12, 15, 24]);
     const displayName = esc(msg.username || msg.displayName || `anon${msg.anonId || ''}`);
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || msg.displayName || '').platform || '').toLowerCase();
     const _relayBadge = relayBadgeHTML(_relayPlatform);
@@ -6306,34 +6307,78 @@ function playMentionSound() {
 function _chatLightTheme() {
     try { return document.documentElement.getAttribute('data-theme-mode') === 'light'; } catch { return false; }
 }
-function ensureReadableColor(hex) {
-    // Dark themes: a minimum brightness (0.4). Light themes: a maximum (0.45), about 4.5:1 on white.
+// A name's colour readable on the chat it is shown in (12-10, UI note #443: on light chat surfaces #8155e4 was 4.14:1,
+// #8d6e44 4.05:1, #4c7f98 3.76:1, because the old rule judged brightness against pure white, not contrast against the
+// chat's own background). WCAG contrast against the surface: under 4.5:1 the colour is darkened (a light surface) or
+// lightened (a dark one), the least that reaches 4.5:1, its hue kept; a chosen colour is never refused. The surface is
+// the chat list's own background (read at most once a second), or one given (the fullscreen overlay is always dark).
+const _readableNames = new Map();
+let _chatSurface = null, _chatSurfaceAt = 0;
+function _rgbOfCss(css) {
+    const v = String(css || '').trim();
+    let m = /^#([0-9a-f]{3})$/i.exec(v);
+    if (m) return [...m[1]].map((x) => parseInt(x + x, 16)).concat(1);
+    m = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(v);
+    if (m) return [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)).concat(m[2] ? parseInt(m[2], 16) / 255 : 1);
+    m = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(v);
+    if (m) {
+        const a = m[4] === undefined ? 1 : (m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]));
+        return [Math.round(+m[1]), Math.round(+m[2]), Math.round(+m[3]), a];
+    }
+    return null;
+}
+function _relLum([r, g, b]) {
+    const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+function _contrastRatio(a, b) {
+    const x = _relLum(a), y = _relLum(b);
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+function _chatSurfaceRgb() {
+    const now = Date.now();
+    if (_chatSurface && now - _chatSurfaceAt < 1000) return _chatSurface;
+    _chatSurfaceAt = now;
+    let found = null;
     try {
-        let r, g, b;
-        if (hex.startsWith('#')) {
-            const c = hex.slice(1);
-            r = parseInt(c.substring(0, 2), 16);
-            g = parseInt(c.substring(2, 4), 16);
-            b = parseInt(c.substring(4, 6), 16);
-        } else {
-            return hex;
+        for (const id of ['chat-messages', 'global-chat-messages', 'bc-chat-messages', 'offline-chat-messages']) {
+            let el = document.getElementById(id);
+            if (!el || !el.isConnected) continue;
+            while (el && el.nodeType === 1) {
+                const c = _rgbOfCss(getComputedStyle(el).backgroundColor);
+                if (c && c[3] > 0.5) { found = c.slice(0, 3); break; }
+                el = el.parentElement;
+            }
+            if (found) break;
         }
-        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        if (_chatLightTheme()) {
-            if (lum <= 0.45) return hex;
-            const k = 0.45 / lum;
-            r = Math.round(r * k); g = Math.round(g * k); b = Math.round(b * k);
-            return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+    } catch { /* no document: the default below */ }
+    _chatSurface = found || (_chatLightTheme() ? [255, 255, 255] : [16, 20, 29]);
+    return _chatSurface;
+}
+function ensureReadableColor(hex, surface) {
+    try {
+        const fg = _rgbOfCss(hex);
+        if (!fg) return hex;
+        const bg = (surface || _chatSurfaceRgb()).slice(0, 3);
+        const key = `${hex}|${bg.join(',')}`;
+        const known = _readableNames.get(key);
+        if (known) return known;
+        let out = hex;
+        const rgb = fg.slice(0, 3);
+        if (_contrastRatio(rgb, bg) < 4.5) {
+            const lightSurface = _relLum(bg) > 0.4;
+            // t = 0 is the colour itself; t = 1 is black (a light surface) or white (a dark one). The least t that reads.
+            const at = (t) => rgb.map((c) => Math.round(lightSurface ? c * (1 - t) : c + (255 - c) * t));
+            let lo = 0, hi = 1;
+            for (let i = 0; i < 14; i++) {
+                const mid = (lo + hi) / 2;
+                if (_contrastRatio(at(mid), bg) >= 4.5) hi = mid; else lo = mid;
+            }
+            out = `#${at(hi).map((v) => v.toString(16).padStart(2, '0')).join('')}`;
         }
-        if (lum < 0.4) {
-            // Brighten the color while keeping the hue
-            const boost = 0.4 / Math.max(lum, 0.01);
-            r = Math.min(255, Math.round(r * boost));
-            g = Math.min(255, Math.round(g * boost));
-            b = Math.min(255, Math.round(b * boost));
-            return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
-        }
-        return hex;
+        if (_readableNames.size > 500) _readableNames.clear();
+        _readableNames.set(key, out);
+        return out;
     } catch { return hex; }
 }
 
