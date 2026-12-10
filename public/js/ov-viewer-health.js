@@ -43,6 +43,7 @@
         silentMs: 20000,         // no video packets at all for this long = the transport may be dead: climb the ladder
         telemetryMs: 5000,       // one telemetry message every five seconds
         pollMs: 1000,            // how often the decoder's numbers are read
+        stuckMs: 4000,           // frames decode but none reaches the screen for this long, on screen = a stuck picture
     };
 
     const STAGE_LABEL = {
@@ -344,6 +345,15 @@
         const isHidden = typeof opts.isHidden === 'function' ? opts.isHidden
             : () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
         let away = false;
+        // A picture stuck on the screen (12-10, the owner's phone: "stuck on this", a still frame while the stream ran for
+        // everyone else, and no freeze ever reported): the decoder's count kept rising, so the ladder saw nothing. A frame
+        // that reaches the screen (requestVideoFrameCallback, markPresented) is a second signal: decoded frames with none
+        // presented for 4 s while the video is on screen re-attach the picture (opts.repaint); a third time rebuilds the
+        // session. And a picture the browser paused (not the viewer) plays again (opts.ensurePlaying).
+        let lastDecodedAt = 0;
+        let presentedAt = null;   // no frame presented yet (or no requestVideoFrameCallback)
+        let lastRepaintAt = 0;
+        let repaints = 0;
 
         const note = (step) => {
             steps.push(`${new Date(now()).toISOString()} — ${step}`);
@@ -356,6 +366,30 @@
             ladder.markFrame();
             hideFreezeNotice();
             if (opts.onFrame) { try { opts.onFrame(); } catch { /* the caller's bookkeeping never breaks playback */ } }
+        };
+
+        const checkPicture = () => {
+            if (opts.ensurePlaying) {
+                try { if (opts.ensurePlaying()) note('the browser had paused the picture: playing it again'); } catch { /* */ }
+            }
+            if (presentedAt === null || !opts.repaint) return;
+            let onScreen = true;
+            try { onScreen = opts.onScreen ? !!opts.onScreen() : true; } catch { onScreen = false; }
+            const t = now();
+            if (!onScreen) { presentedAt = t; return; }   // off screen or paused: nothing is presented, and that is fine
+            if (t - lastDecodedAt > 2000 || t - presentedAt < T.stuckMs || t - lastRepaintAt < T.stuckMs) return;
+            lastRepaintAt = t;
+            repaints++;
+            if (repaints > 2 && opts.rebuild) {
+                repaints = 0;
+                note('the picture stayed stuck on screen after two re-attaches: rebuilt the viewer session');
+                if (opts.onStage) opts.onStage(3, { action: 'rebuild', reason: 'stuck-picture' });
+                opts.rebuild();
+                return;
+            }
+            note('frames decode but the picture stood still on screen: attached it again');
+            if (opts.onStage) opts.onStage('repaint', { action: 'repaint', reason: 'stuck-picture' });
+            try { opts.repaint(); } catch { /* */ }
         };
 
         const readReceiverStats = async () => {
@@ -389,6 +423,9 @@
                 away = false;
                 note('the page is back in front: the freeze count starts again');
                 if (ladder.connected) { ladder.setConnected(false); ladder.setConnected(true); }
+                // Nothing is presented behind another app: the stuck-picture count starts again too.
+                if (presentedAt !== null) presentedAt = now();
+                lastRepaintAt = 0;
             }
             polling = true;
             try {
@@ -402,10 +439,12 @@
                 if (pr !== null) lastPacketsReceived = pr;
                 const fd = num(sample.framesDecoded);
                 if (fd !== null && fd !== lastFramesDecoded) {
+                    if (lastFramesDecoded !== null) lastDecodedAt = now();
                     lastFramesDecoded = fd;
                     noteFrame();
                 }
                 const step = ladder.tick();
+                if (step.action === 'none') checkPicture();
                 if (step.action === 'keyframe') {
                     note('asked for a keyframe');
                     if (opts.onStage) opts.onStage(1, step);
@@ -479,6 +518,8 @@
             disconnected() { ladder.setConnected(false); },
             /** A new frame arrived outside the stats (requestVideoFrameCallback): the picture moved. */
             markFrame() { noteFrame(); },
+            /** A frame reached the screen (requestVideoFrameCallback): the picture moved where the viewer sees it. */
+            markPresented() { presentedAt = now(); repaints = 0; noteFrame(); },
             start() {
                 if (timer || stopped) return;
                 timer = setInterval(() => { poll().catch(() => {}); }, T.pollMs);

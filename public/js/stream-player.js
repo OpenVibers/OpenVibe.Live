@@ -2045,7 +2045,33 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 send: (m) => sendPlayerSignal(m),
                 notice: () => document.getElementById('ov-mini-player') || document.getElementById('video-container') || document.body,
                 onFrame: () => { if (player) player._viewerRestarts = 0; },
+                // A picture stuck on the screen while frames decode (12-10): the stream attached again, and a picture the
+                // browser paused (not the viewer) played again. Judged only while the video is on screen.
+                onScreen: () => {
+                    if (video.paused || !video.srcObject || document.visibilityState !== 'visible') return false;
+                    const r = video.getBoundingClientRect();
+                    return r.width > 40 && r.height > 40 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+                },
+                repaint: () => {
+                    if (!player || player._sfuRecvTransport !== recvTransport) return;
+                    const ms = video.srcObject || mediaStream;
+                    video.srcObject = null;
+                    video.srcObject = ms;
+                    const p = video.play();
+                    if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
+                    armPresented();
+                },
+                ensurePlaying: () => {
+                    if (!player || player._sfuRecvTransport !== recvTransport || !video.paused || !video.srcObject) return false;
+                    if (document.visibilityState !== 'visible' || viewerWantsPaused() || !dvrState.isLive) return false;
+                    // The iPhone's own fullscreen player and the floating window have their own pause buttons.
+                    if (video.webkitDisplayingFullscreen || document.pictureInPictureElement === video) return false;
+                    const p = video.play();
+                    if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
+                    return true;
+                },
                 onStage: (stage) => {
+                    if (stage === 'repaint') console.warn('[Player] SFU picture stuck on screen while frames decode — attaching it again');
                     if (stage === 1) console.warn('[Player] SFU video frozen — asking for a keyframe');
                     if (stage === 2) console.warn('[Player] SFU video still frozen — restarting the receive transport');
                     if (stage === 3) console.warn('[Player] SFU video still frozen — rebuilding the viewer session');
@@ -2080,17 +2106,23 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             // the decoder keeps running. The monitor's primary signal is the decoded-frame count,
             // which keeps rising in a background tab; rVFC is only an extra, faster "a frame was
             // presented" signal.
-            if (typeof video.requestVideoFrameCallback === 'function') {
-                const _onFrame = () => {
-                    if (!player || player._viewerHealth !== health) return;
-                    health.markFrame();
-                    if (player._sfuRecvTransport === recvTransport && video.srcObject) {
-                        try { video.requestVideoFrameCallback(_onFrame); } catch { /* */ }
-                    }
-                };
-                try { video.requestVideoFrameCallback(_onFrame); } catch { /* not supported */ }
-            }
+            armPresented();
         };
+        // Frames that reach the screen (requestVideoFrameCallback): one chain at a time, armed again after a re-attach
+        // (a new srcObject may drop the pending callback).
+        let _presentedChain = 0;
+        function armPresented() {
+            if (typeof video.requestVideoFrameCallback !== 'function') return;
+            const chain = ++_presentedChain;
+            const _onFrame = () => {
+                if (chain !== _presentedChain || !player || player._viewerHealth !== health || !health) return;
+                if (health.markPresented) health.markPresented(); else health.markFrame();
+                if (player._sfuRecvTransport === recvTransport && video.srcObject) {
+                    try { video.requestVideoFrameCallback(_onFrame); } catch { /* */ }
+                }
+            };
+            try { video.requestVideoFrameCallback(_onFrame); } catch { /* not supported */ }
+        }
         startViewerHealth();
 
         startClipRecordingIfNeeded(mediaStream, streamRef?.id);

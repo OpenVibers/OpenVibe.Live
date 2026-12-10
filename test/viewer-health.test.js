@@ -477,6 +477,82 @@ function hiddenRig({ framesMove }) {
         for (let i = 0; i < 10; i++) await r.step(1000);
         assert.equal(r.asks() + r.restarts + r.rebuilds, 0, 'frames moving after the return: no recovery at all');
     });
+    // ── I. A picture stuck on screen while frames decode (12-10, the owner's phone: a still frame while the stream ran
+    // for everyone else, and the monitor saw nothing because the decoder's count kept rising).
+    const stuckRig = (over = {}) => {
+        const r = { t: 0, hidden: false, packets: 0, frames: 10, sent: [], restarts: 0, rebuilds: 0, repaints: 0, onScreen: true, resumes: 0, paused: false };
+        r.mon = VH.createMonitor(Object.assign({
+            now: () => r.t,
+            isHidden: () => r.hidden,
+            getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: r.packets, framesDecoded: r.frames }]]) }),
+            send: (m) => r.sent.push(m),
+            restartTransport: () => { r.restarts++; },
+            rebuild: () => { r.rebuilds++; },
+            repaint: () => { r.repaints++; },
+            onScreen: () => r.onScreen,
+            ensurePlaying: () => { if (!r.paused) return false; r.resumes++; r.paused = false; return true; },
+        }, over));
+        r.step = async (ms, presented) => { r.t += ms; r.packets += 50; if (!r.hidden) r.frames += 30; if (presented) r.mon.markPresented(); await r.mon.poll(); };
+        return r;
+    };
+    await checkAsync('I1 frames decode, none reach the screen: re-attached after 4 s, again after 4 more, then rebuilt', async () => {
+        const r = stuckRig();
+        r.mon.connected();
+        await r.step(0, true);
+        await r.step(1000, true);
+        for (let i = 0; i < 3; i++) await r.step(1000, false);
+        assert.equal(r.repaints, 0, 'not before 4 s');
+        await r.step(1000, false);
+        assert.equal(r.repaints, 1, 'a stuck picture is attached again');
+        for (let i = 0; i < 4; i++) await r.step(1000, false);
+        assert.equal(r.repaints, 2, 'once more after another 4 s');
+        for (let i = 0; i < 4; i++) await r.step(1000, false);
+        assert.equal(r.rebuilds, 1, 'the third time rebuilds the session');
+        assert.equal(r.repaints, 2);
+        assert.equal(r.sent.filter((m) => m && m.type === 'sfu-viewer-keyframe').length, 0, 'the decoder was fine: no keyframe asks');
+    });
+    await checkAsync('I2 a picture that moves again resets the count', async () => {
+        const r = stuckRig();
+        r.mon.connected();
+        await r.step(0, true);
+        for (let i = 0; i < 4; i++) await r.step(1000, false);
+        assert.equal(r.repaints, 1);
+        for (let i = 0; i < 10; i++) await r.step(1000, true);
+        for (let i = 0; i < 4; i++) await r.step(1000, false);
+        assert.equal(r.repaints, 2, 'a new stuck spell starts from one');
+        assert.equal(r.rebuilds, 0);
+    });
+    await checkAsync('I3 off screen, hidden, or without the frame signal: nothing', async () => {
+        const off = stuckRig();
+        off.mon.connected();
+        await off.step(0, true);
+        off.onScreen = false;
+        for (let i = 0; i < 12; i++) await off.step(1000, false);
+        off.onScreen = true;
+        await off.step(1000, false);
+        assert.equal(off.repaints, 0, 'scrolled away or paused: frames are not presented, and that is fine');
+        const hid = stuckRig();
+        hid.mon.connected();
+        await hid.step(0, true);
+        hid.hidden = true;
+        for (let i = 0; i < 12; i++) await hid.step(1000, false);
+        hid.hidden = false;
+        await hid.step(1000, false);
+        assert.equal(hid.repaints, 0, 'back from another app: the count starts again');
+        const none = stuckRig();
+        none.mon.connected();
+        for (let i = 0; i < 12; i++) await none.step(1000, false);
+        assert.equal(none.repaints, 0, 'a browser without requestVideoFrameCallback never presents: not judged');
+    });
+    await checkAsync('I4 a picture the browser paused plays again', async () => {
+        const r = stuckRig();
+        r.mon.connected();
+        await r.step(0, true);
+        r.paused = true;
+        await r.step(1000, true);
+        assert.equal(r.resumes, 1);
+        assert.ok(r.mon.steps.some((x) => /paused the picture/.test(x)), 'noted for the report');
+    });
     if (failures) {
         console.log(`\n${failures} check(s) failed`);
         process.exit(1);
