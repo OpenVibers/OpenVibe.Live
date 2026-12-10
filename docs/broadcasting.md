@@ -156,6 +156,36 @@ checked every 10 seconds. Live thumbnails, the ones the live cards show too, are
 2 minutes: the server grabs a frame from RTMP, JSMPEG and WebRTC/WHIP streams, and a browser broadcaster
 with a visible tab posts its own.
 
+## What viewers get, whatever the method
+
+The viewer's player is the same for every way of going live; only the engine underneath differs: WebRTC through the
+SFU, HLS through hls.js (the browser's own HLS player only on an iPhone, which has no MediaSource), HTTP-FLV through
+flv.js as HLS's backup feed, and JSMPEG on a canvas with Web Audio. One module, `public/js/ov-playback-life.js`, follows
+the page's life for all of them (hidden and shown, frozen and resumed, back from the back/forward cache, the network
+back), and each method plugs in an adapter.
+
+- **Behind another app or tab** a stream with sound keeps playing, so it can be listened to with the screen off.
+  A muted one may rest (JSMPEG stops decoding; a phone's browser pauses muted video behind other apps) and is playing
+  again the moment the page is back, at the live edge rather than behind it.
+- **The phone's media controls** (lock screen, notification) show the stream's title, the channel and its picture,
+  with play and pause; a pause there is the viewer's own and is kept. Desktop Chrome can float the video on its own
+  when the tab is left (picture-in-picture), where the browser offers it.
+- **Coming back** never asks for a reload: a signaling or relay connection that died while the page was away is
+  opened again at once, a receive transport that failed is rebuilt, and HLS/FLV jump back to the live edge.
+  Nothing is retried while the page is hidden (a hidden page's timers are throttled); the return does it.
+- **A network that drops** is retried with growing waits up to 30 s, for as long as the viewer is there: hls.js
+  reloads, recovers media errors and falls back to HTTP-FLV; HTTP-FLV opens a new connection; the iPhone's player loads
+  the playlist again; WebRTC watches again on a fresh transport. A socket stuck connecting is closed after 10 s and
+  retried.
+- **A frozen picture** is caught: WebRTC's watchdog (`ov-viewer-health.js`) asks for a keyframe, then restarts the
+  transport, then rebuilds the session; a picture stuck on the screen while frames still decode is attached again;
+  a video the browser paused is played again. HLS and FLV start the feed again after 5 s without progress (2 s just
+  after a return).
+
+Every case above is exercised on a playback rig (a real channel page in Chrome, its stream pointed at a local live
+source): switching away for 25 s with and without sound, a 20 s network drop while away, and the page frozen and
+resumed, each method with the old and the new player.
+
 ## Multi-Stream
 You can run multiple simultaneous streams (e.g., different cameras). Each gets its own tab in the broadcast page with independent controls and viewer counts.
 
