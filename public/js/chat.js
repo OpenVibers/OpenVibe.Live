@@ -7033,7 +7033,9 @@ function renderChatUsersList(users) {
     let listHtml = '<div class="chat-users-list">';
     for (const u of logged) {
         const avatar = u.avatar_url
-            ? `<img src="${esc(ovImgW(u.avatar_url, 64))}" data-full="${esc(u.avatar_url)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}">`
+            // A picture that fails twice (the resized copy, then the original) becomes the plain avatar, never the
+            // browser's broken-image mark (12-10, Maticus: Alfio's row showed one for days).
+            ? `<img src="${esc(ovImgW(u.avatar_url, 64))}" data-full="${esc(u.avatar_url)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.outerHTML='&lt;div class=&quot;chat-users-avatar chat-users-avatar-default&quot;&gt;&lt;i class=&quot;fa-solid fa-user&quot;&gt;&lt;/i&gt;&lt;/div&gt;'">`
             : `<div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user"></i></div>`;
         const badge = getBadgeHTML(u.role);
         listHtml += `<div class="chat-users-row"><a href="/@${esc(u.username)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name">${esc(u.display_name)}</span>${badge}</a></div>`;
