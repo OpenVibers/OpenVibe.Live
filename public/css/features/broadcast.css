@@ -1214,7 +1214,7 @@
     font-size: 0.75rem;
     font-weight: 700;
     color: #fff;
-    background: var(--live-red, #e53935);
+    background: var(--live-red-fill);
     padding: 2px 7px;
     border-radius: 10px;
     display: inline-flex;
@@ -2107,7 +2107,7 @@
     height: 18px;
     padding: 0 5px;
     border-radius: 9px;
-    background: var(--live-red, #e74c3c);
+    background: var(--live-red-fill);
     color: #fff;
     font-size: .75rem;
     font-weight: 700;
@@ -3125,7 +3125,7 @@ html[data-ov-motion="off"] .bc-live-card { animation: none; }
 .bc-live-card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .bc-live-card-pill {
     display: inline-flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 11px; border-radius: 999px;
-    background: var(--live-red, #e11d48); color: #fff; font-size: 0.82rem; font-weight: 800; letter-spacing: .02em;
+    background: var(--live-red-fill); color: #fff; font-size: 0.82rem; font-weight: 800; letter-spacing: .02em;
 }
 .bc-live-card-dot { width: 8px; height: 8px; border-radius: 50%; background: #fff; animation: bcs-pulse 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
 .bc-live-card-watch { display: inline-flex; align-items: center; gap: 6px; font-size: 0.9rem; font-weight: 700; color: var(--text-secondary); }
@@ -3287,7 +3287,7 @@ html[data-ov-motion=off] .bcs-gl-burst{display: none}
 .gl-slot.is-on { color: var(--text-primary); background: color-mix(in srgb, var(--accent) 14%, var(--bg-card)); border-color: color-mix(in srgb, var(--accent) 60%, var(--border)); }
 .gl-slot.is-on i { color: var(--accent); }
 .gl-slot-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.gl-slot-live { flex: none; padding: 2px 7px; border-radius: 999px; font-size: .75rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; background: var(--live-red, #e11d48); color: #fff; }
+.gl-slot-live { flex: none; padding: 2px 7px; border-radius: 999px; font-size: .75rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; background: var(--live-red-fill); color: #fff; }
 /* A live slot looks live (12-05, the owner: "make it so that tab looks like it's live, so the user knows"): a red edge,
    a soft red wash, and a dot that breathes in its Live pill; selected, the red stays and the accent frame goes. */
 .gl-slot-live { display: inline-flex; align-items: center; gap: 5px; }

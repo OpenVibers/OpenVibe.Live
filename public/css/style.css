@@ -25,6 +25,11 @@
     --on-accent: #ffffff; /* readable text/icon color on top of --accent; every theme sets its own */
 
     --live-red: #ef4444;
+    /* A red that carries white text (12-10, UI note #442: white on --live-red was 3.76:1 in light themes, and a theme's
+       own red can be lighter still): the theme's red with its lightness held at or under 0.55 (OKLCH), which keeps white
+       text at 4.5:1 or more in every theme; #dc2626 (4.83:1) where relative colours are not supported. Badges, the
+       Follow button and live pills fill with it; --live-red stays for red text and dots. */
+    --live-red-fill: #dc2626;
     --success: #22c55e;
     --warning: #f59e0b;
     --danger: #ef4444;
@@ -69,6 +74,9 @@
     --glass-strong: rgba(18, 18, 24, 0.92);
     --shadow-soft: 0 12px 40px rgba(0,0,0,0.28);
     --ring-accent: 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent), 0 18px 40px rgba(0,0,0,0.28);
+}
+@supports (color: oklch(from red l c h)) {
+    :root { --live-red-fill: oklch(from var(--live-red) min(l, 0.55) c h); }
 }
 
 /* ── Reset ────────────────────────────────────────────────────── */
@@ -310,7 +318,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 .btn-success:hover { background: #27ae60; transform: translateY(-1px); }
 .btn-lg { padding: 12px 24px; font-size: 1rem; }
 .btn-small { padding: 4px 8px; font-size: 0.8rem; }
-.btn-follow { background: var(--live-red); color: #fff; }
+.btn-follow { background: var(--live-red-fill); color: #fff; }
 .btn-follow.following { background: var(--bg-hover); color: var(--text-secondary); }
 .btn-subscribe { background: var(--accent); color: #000; }
 .btn-openvibe-bucks {
@@ -636,7 +644,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 .section-header > * { min-width: 0; }
 .section-header h2 { font-size: 1.2rem; }
 .badge {
-    background: var(--live-red); color: #fff;
+    background: var(--live-red-fill); color: #fff;
     padding: 2px 8px; border-radius: 10px;
     font-size: 0.75rem; font-weight: 600;
 }
@@ -777,7 +785,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 .stream-card-live {
     position: absolute; top: 8px; left: 8px; z-index: 2;
     display: inline-flex; align-items: center; gap: 6px;
-    background: var(--live-red); color: #fff;
+    background: var(--live-red-fill); color: #fff;
     padding: 4px 9px 4px 8px; border-radius: 8px;
     font-size: .8rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums;
     box-shadow: 0 2px 10px color-mix(in srgb, var(--live-red) 45%, transparent);
@@ -3809,7 +3817,7 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .dash-ms-key-input { flex: 1; min-width: 120px; font-size: 0.8rem; padding: 4px 8px; }
 .dash-ms-actions { display: flex; gap: 6px; }
 .badge-live {
-    background: var(--danger, #e53935); color: #fff;
+    background: var(--live-red-fill); color: #fff;
     padding: 2px 8px; border-radius: 6px; font-size: .75rem; font-weight: 700;
 }
 
@@ -4147,7 +4155,7 @@ html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px
 .mobile-chat-badge {
     position: absolute; top: -4px; right: -4px;
     min-width: 20px; height: 20px;
-    background: var(--live-red); color: #fff;
+    background: var(--live-red-fill); color: #fff;
     font-size: .75rem; font-weight: 700;
     border-radius: 10px; padding: 0 5px;
     display: flex; align-items: center; justify-content: center;
@@ -5702,11 +5710,11 @@ body.theme-light .btn-outline:hover {
     background: var(--border);
 }
 .call-ctrl-btn.active {
-    background: #ef4444;
+    background: var(--live-red-fill);
     color: #fff;
 }
 .call-ctrl-leave {
-    background: #ef4444;
+    background: var(--live-red-fill);
     color: #fff;
 }
 .call-ctrl-leave:hover {
@@ -7369,7 +7377,7 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
     position: absolute;
     top: -4px;
     right: -4px;
-    background: #ef4444;
+    background: var(--live-red-fill);
     color: #fff;
     font-size: .75rem;
     min-width: 18px;

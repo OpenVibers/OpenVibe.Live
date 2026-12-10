@@ -119,7 +119,7 @@ a.rd-use:hover b { color: var(--accent); }
 .rd-issue-meta { margin: 0 0 2px; font-size: 0.86rem; color: var(--text-secondary); }
 .rd-issue-meta time { color: var(--text-muted); }
 .rd-issue-head .rd-logline { margin: 4px 0 0; font-size: 0.96rem; color: var(--text-secondary); }
-.rd-live-tag { display: inline-block; padding: 1px 7px; border-radius: 6px; background: var(--live-red, #ef4444); color: #fff; font-size: .75rem; font-weight: 900;
+.rd-live-tag { display: inline-block; padding: 1px 7px; border-radius: 6px; background: var(--live-red-fill); color: #fff; font-size: .75rem; font-weight: 900;
   letter-spacing: 0.08em; text-transform: uppercase; vertical-align: 1px; }
 .rd-briefs { padding: 4px 16px; }
 .rd-brief { display: grid; grid-template-columns: 4.6em minmax(0, 1fr); gap: 10px; padding: 12px 0; border-top: 1px dashed var(--border); }

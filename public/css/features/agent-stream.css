@@ -152,7 +152,7 @@
 .agent-card-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .agent-card-media .agent-card-noimg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #7c848d; font-size: 0.78rem; }
 .agent-card-media .agent-label { position: absolute; top: 8px; left: 8px; background: rgba(7, 8, 10, 0.82); color: #cfc7ff; }
-.agent-card-live { position: absolute; top: 8px; right: 8px; padding: 1px 8px; border-radius: 999px; background: var(--live-red, #e0245e); color: #fff; font-size: .75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; }
+.agent-card-live { position: absolute; top: 8px; right: 8px; padding: 1px 8px; border-radius: 999px; background: var(--live-red-fill); color: #fff; font-size: .75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; }
 .agent-card-body { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 12px; }
 .agent-card-title { margin: 0; font-size: 0.92rem; font-weight: 700; overflow-wrap: anywhere; }
 .agent-card-task { margin: 0; color: var(--text-muted); font-size: 0.78rem; overflow-wrap: anywhere; }

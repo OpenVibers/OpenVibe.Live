@@ -271,7 +271,7 @@
     color: #ff4444;
 }
 .cosmetic-btn-unequip:hover {
-    background: #ff4444;
+    background: var(--live-red-fill);
     color: #fff;
 }
 
