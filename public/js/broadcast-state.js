@@ -245,7 +245,8 @@ async function acquireWakeLock() {
             console.log('[Broadcast] Wake Lock released by system');
             _wakeLockSentinel = null;
             // Re-acquire if still broadcasting
-            if (isStreaming()) acquireWakeLock();
+            // isStreaming lives in broadcast.js, which a page may not have loaded yet (12-10, RUM: "isStreaming is not defined").
+            if (typeof isStreaming === 'function' && isStreaming()) acquireWakeLock();
         });
     } catch (err) {
         console.warn('[Broadcast] Wake Lock request failed:', err.message);

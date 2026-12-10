@@ -63,6 +63,63 @@
         } catch (e) { return ''; }
     };
     watch('event', (e) => { if (e.interactionId && e.duration > m.inp) { m.inp = e.duration; m.inpOn = `${e.name} ${what(e.target)}`.trim(); } }, { durationThreshold: 40 });
+    // Hangs (12-10: a viewer kept getting "Page Unresponsive" on a live channel, and nothing said what froze it). Every
+    // frame over 50 ms is a long-animation-frame entry (Chrome 123+) naming the scripts that ran in it. The visit's
+    // longest frame goes in the beacon; a frame of 2 s or more is sent at once on its own (three a page at most), so a
+    // hang is known even when the person never leaves: the script that ran longest (its file name, function name and
+    // how it was called: never a path, a query or any words) and how much of the frame was style and layout.
+    let loaf = false;
+    try { loaf = (PerformanceObserver.supportedEntryTypes || []).indexOf('long-animation-frame') >= 0; } catch (e) { loaf = false; }
+    const scriptOn = (s) => {
+        let file = '';
+        try {
+            // A script inside the page's own HTML has the page's address: "page", never the path (a channel's name).
+            const u = s.sourceURL ? new URL(String(s.sourceURL), location.href) : null;
+            file = !u ? '' : u.pathname === location.pathname ? 'page' : u.pathname.split('/').pop() || '';
+        } catch (e) { file = ''; }
+        if (!/^[\w.-]{1,60}$/.test(file)) file = '';
+        const fn = /^[\w$.]{1,60}$/.test(String(s.sourceFunctionName || '')) ? String(s.sourceFunctionName) : '';
+        const how = /^[a-z-]{2,24}$/.test(String(s.invokerType || '')) ? String(s.invokerType) : '';
+        return ((file ? file + (fn ? ':' + fn : '') : '') + (how ? ' ' + how : '')).trim();
+    };
+    let hangsSent = 0;
+    if (loaf) {
+        m.hang = 0;
+        watch('long-animation-frame', (e) => {
+            if (e.duration > m.hang) m.hang = e.duration;
+            if (e.duration < 2000 || hangsSent >= 3) return;
+            hangsSent++;
+            let top = null, forced = 0;
+            (e.scripts || []).forEach((s) => { forced += s.forcedStyleAndLayoutDuration || 0; if (!top || s.duration > top.duration) top = s; });
+            const render = e.renderStart > 0 ? Math.max(0, e.startTime + e.duration - e.renderStart) : 0;
+            const body = { kind: 'hang', path: location.pathname, w: innerWidth, hang: Math.round(e.duration), hang_layout: Math.round(forced + render), hang_live: liveNow() ? 1 : 0 };
+            const on = top ? scriptOn(top) : '';
+            if (on) body.hang_on = on;
+            try { navigator.sendBeacon('/api/rum', JSON.stringify(body)); } catch (err) { /* */ }
+        });
+    }
+    // A page that died while showing (12-10): "Page Unresponsive" → Exit, or a crash, ends it with no pagehide, so no
+    // beacon goes. While the page is visible it keeps a heartbeat in this tab's sessionStorage (every 2 s); hiding or
+    // leaving clears it. The tab's next load that finds one reports a death for that page. A page the browser
+    // discarded in the background was hidden, so it left no heartbeat (and document.wasDiscarded says so anyway).
+    const BEAT = 'ov_rum_beat';
+    try {
+        const prev = JSON.parse(sessionStorage.getItem(BEAT) || 'null');
+        sessionStorage.removeItem(BEAT);
+        if (prev && typeof prev.p === 'string' && !document.wasDiscarded && Date.now() - Number(prev.t) < 3600000) {
+            navigator.sendBeacon('/api/rum', JSON.stringify({ kind: 'died', path: prev.p, w: Number(prev.w) || innerWidth, died_live: prev.l ? 1 : 0 }));
+        }
+    } catch (e) { /* storage refused */ }
+    let beatTimer = 0;
+    const beat = () => { try { sessionStorage.setItem(BEAT, JSON.stringify({ t: Date.now(), p: location.pathname, w: innerWidth, l: liveNow() ? 1 : 0 })); } catch (e) { /* */ } };
+    const unbeat = () => { clearInterval(beatTimer); beatTimer = 0; try { sessionStorage.removeItem(BEAT); } catch (e) { /* */ } };
+    const beatState = () => { unbeat(); if (document.visibilityState === 'visible') { beat(); beatTimer = setInterval(beat, 2000); } };
+    try {
+        addEventListener('visibilitychange', beatState);
+        addEventListener('pagehide', unbeat);
+        addEventListener('pageshow', (e) => { if (e.persisted) beatState(); });
+        beatState();
+    } catch (e) { /* the heartbeat never stops the measurements */ }
     // "ResizeObserver loop completed with undelivered notifications" is the browser deferring a resize callback to the
     // next frame, not a failure (and the only "error" in the 10-20 snapshot): it is not counted.
     const err = (msg) => { if (m.errs.length < 3 && !/^ResizeObserver loop/.test(String(msg))) m.errs.push(String(msg).slice(0, 140)); };
@@ -95,6 +152,7 @@
             fcp: r(m.fcp), lcp: r(m.lcp), cls: Math.round(m.cls * 1000) / 1000, inp: r(m.inp), tbt: r(m.tbt), errs: early ? early.filter((x) => !/^ResizeObserver loop/.test(x)).slice(0, 3) : m.errs,
         };
         if (m.inpOn) body.inp_on = m.inpOn;
+        if (loaf) body.hang = r(m.hang);
         // What moved, for a shift worth naming: a text node is named by its element (tag, id or first class, never words).
         // What the largest paint was, for a slow one (2026-11-28: a phone's channel page had LCP p75 8.9 s and nothing said
         // whether it waited on the video, the chat or a picture): its element as a tag with its id or first class.
