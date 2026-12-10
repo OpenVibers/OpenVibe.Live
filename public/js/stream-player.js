@@ -2330,25 +2330,12 @@ function initHLS(endpoint, stream) {
 
     // Try HLS first
     if (hlsUrl) {
-        if (video.canPlayType('application/vnd.apple.mpegurl')) {
-            // Native HLS (Safari)
-            _setPlayerStatus({
-                protocol: 'hls',
-                phase: 'buffer',
-                title: 'Loading the live feed',
-                detail: 'Your browser can play HLS natively. Waiting for the first live segments.',
-                hint: 'If this never starts, the HLS relay may not be producing segments yet.',
-                showDiagnostics: true,
-            });
-            video.playsInline = true;
-            video.autoplay = true;
-            video.muted = true;
-            video.src = hlsUrl;
-            video.play().catch(() => {
-                showUnmuteOverlay(video);
-            });
-            player = { native: true, video };
-            _attachMediaElementLife('hls-native', video);
+        // The browser's own HLS player only where hls.js cannot run: an iPhone (no classic MediaSource). 12-10: Chrome
+        // answers "maybe" for HLS now (Android for years, desktop since 141), so every Chrome viewer got the native
+        // player, which has no retry: on the rig a 20 s network drop left the picture in error 4 for good, while hls.js
+        // retries, recovers its media errors and keeps to the live edge.
+        if (typeof window.MediaSource !== 'function' && video.canPlayType('application/vnd.apple.mpegurl')) {
+            _startNativeHls(hlsUrl, video);
             return;
         }
 
@@ -2534,6 +2521,61 @@ function _destroyFlv(f) {
  * paused behind other apps) and goes back to the live edge, so the return is never minutes behind. `extra` may give
  * catchUp() and onShow()/onNetwork() of the method's own.
  */
+/**
+ * The browser's own HLS player (an iPhone), with the recovery it lacks: an error or a dead source reloads the playlist
+ * after 2, 4, 8, 16 then 30 s (back to 2 s once it plays), never while the page is behind another app (then on return),
+ * and at once when the network comes back.
+ */
+function _startNativeHls(hlsUrl, video) {
+    _setPlayerStatus({
+        protocol: 'hls',
+        phase: 'buffer',
+        title: 'Loading the live feed',
+        detail: 'Your browser can play HLS natively. Waiting for the first live segments.',
+        hint: 'If this never starts, the HLS relay may not be producing segments yet.',
+        showDiagnostics: true,
+    });
+    video.playsInline = true;
+    video.autoplay = true;
+    video.muted = true;
+    video.src = hlsUrl;
+    video.play().catch(() => {
+        showUnmuteOverlay(video);
+    });
+    const me = { native: true, video, _nativeTimer: 0, _nativeAttempt: 0, _nativeOnShow: false };
+    player = me;
+    const dead = () => !!video.error || video.networkState === 3;   // NETWORK_NO_SOURCE
+    const reload = (why) => {
+        if (player !== me) return;
+        clearTimeout(me._nativeTimer); me._nativeTimer = 0;
+        if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) { me._nativeOnShow = true; return; }
+        console.log(`[HLS] Native player: loading the live feed again (${why})`);
+        video.src = hlsUrl;
+        video.load();
+        const p = video.play();
+        if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); });
+    };
+    const onError = () => {
+        if (player !== me || me._nativeTimer) return;
+        const delay = Math.min(30000, 2000 * Math.pow(2, Math.min(me._nativeAttempt, 4)));
+        me._nativeAttempt++;
+        console.warn(`[HLS] Native player error ${video.error ? video.error.code : ''}; again in ${delay / 1000} s`);
+        me._nativeTimer = setTimeout(() => { me._nativeTimer = 0; reload('after an error'); }, delay);
+    };
+    const onPlaying = () => { me._nativeAttempt = 0; };
+    video.addEventListener('error', onError);
+    video.addEventListener('playing', onPlaying);
+    me._nativeOff = () => {
+        clearTimeout(me._nativeTimer); me._nativeTimer = 0;
+        video.removeEventListener('error', onError);
+        video.removeEventListener('playing', onPlaying);
+    };
+    _attachMediaElementLife('hls-native', video, {
+        onShow: () => { if (me._nativeOnShow || dead()) { me._nativeOnShow = false; reload('back in front'); } },
+        onNetwork: () => { if (dead()) reload('the network came back'); },
+    });
+}
+
 function _attachMediaElementLife(kind, video, extra = {}) {
     if (!window.OVPlaybackLife || !player) return;
     const owner = player;
@@ -3880,6 +3922,7 @@ function destroyPlayer() {
             if (player.ws) player.ws.close();
         }
         if (playerType === 'hls') {
+            if (player._nativeOff) player._nativeOff();
             if (player.hls) player.hls.destroy();
             if (player.flv) { player.flv.pause(); player.flv.unload(); player.flv.detachMediaElement(); player.flv.destroy(); }
         }
