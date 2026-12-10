@@ -2556,19 +2556,34 @@ function tryFlvPlayer(flvUrl, video, attempt = 0) {
         playThenSound(video, () => flvPlayer.play());
         if (player && player._ovLife && window.OVPlaybackLife) window.OVPlaybackLife.detach(player._ovLife);
         player = { flv: flvPlayer, video };
+        const restartFlv = () => {
+            if (gen !== _playerGen || failed) return;
+            failed = true;
+            _destroyFlv(flvPlayer);
+            tryFlvPlayer(flvUrl, video, attempt + 1);
+        };
         _attachMediaElementLife('flv', video, {
             // flv.js keeps appending while the element is paused: back in front, jump to just behind the newest media.
             catchUp: () => window.OVPlaybackLife.catchUp(video, 3),
-            onShow: () => { const f = player && player._flvRetryOnShow; if (f) { player._flvRetryOnShow = null; f(); } },
+            onShow: () => {
+                const f = player && player._flvRetryOnShow;
+                if (f) { player._flvRetryOnShow = null; f(); return; }
+                // Is media still arriving? A page the phone froze comes back with a connection that sends nothing (the
+                // rig, 12-10): it played its buffer out and stood still. 1.5 s after the return the buffer must have
+                // grown; if not, a new connection now rather than after the stall.
+                const end = () => { const b = video.buffered; return b && b.length ? b.end(b.length - 1) : 0; };
+                const before = end();
+                setTimeout(() => {
+                    if (gen !== _playerGen || failed || document.visibilityState !== 'visible' || viewerWantsPaused()) return;
+                    if (end() > before + 0.3) return;
+                    console.warn('[FLV] Nothing arrived since the return — a new connection');
+                    restartFlv();
+                }, 1500);
+            },
             // A rebuilt connection is judged from its start (the first one may be slow to begin).
             judgeFromStart: attempt > 0,
             // A connection that went quiet (no error, no data): a new one, at the live edge.
-            restart: () => {
-                if (gen !== _playerGen || failed) return;
-                failed = true;
-                _destroyFlv(flvPlayer);
-                tryFlvPlayer(flvUrl, video, attempt + 1);
-            },
+            restart: () => restartFlv(),
         });
     };
     if (typeof flvjs !== 'undefined') start();

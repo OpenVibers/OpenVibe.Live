@@ -23,6 +23,9 @@ const start = src.indexOf('function _attachMediaElementLife(');
 const fnSrc = src.slice(start, src.indexOf('\n}\n', start) + 2);
 assert.ok(fnSrc.includes('_ovStillWatch'), 'found the watchdog');
 assert.match(src, /if \(player\._ovStillWatch\) \{ clearInterval\(player\._ovStillWatch\); player\._ovStillWatch = 0; \}/, 'destroyPlayer stops it');
+// HTTP-FLV back in front: the buffer must grow within 1.5 s, or a new connection now (a frozen page's connection sends
+// nothing; the rig, 12-10).
+assert.match(src, /if \(end\(\) > before \+ 0\.3\) return;\s*console\.warn\('\[FLV\] Nothing arrived since the return — a new connection'\);\s*restartFlv\(\);/, 'FLV checks that media arrives after a return');
 
 function rig(extraOver = {}) {
     const r = { now: 1e6, ticks: null, restarts: 0, life: null, hidden: false, wantsPaused: false, live: true };
