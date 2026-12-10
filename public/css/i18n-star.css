@@ -100,7 +100,7 @@
 .star-badge i, .star-badge svg { width: 1em; height: 1em; vertical-align: -0.12em; margin-right: 2px; }
 .star-live-pill {
     position: absolute; top: -4px; right: -6px; padding: 2px 8px; border-radius: 999px;
-    background: var(--live-red); color: #fff; font-size: .75rem; font-weight: 900; letter-spacing: 0.08em;
+    background: var(--live-red-fill); color: #fff; font-size: .75rem; font-weight: 900; letter-spacing: 0.08em;
     animation: i18nBlink 1.4s var(--ov-ease-in-out, ease-in-out) infinite;
 }
 .star-kicker i { animation: starTwinkle 1.8s var(--ov-ease-in-out, ease-in-out) infinite; }

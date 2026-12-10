@@ -21,6 +21,9 @@ async function loadGlobalChatAi() {
     if (!strip || !panel) return;
     let insight = null;
     try { insight = (await api('/chat/ai/global')).insight; } catch { /* silent */ }
+    // The AI's words go through the same friendly filter as the chat they summarise (12-10, Maticus).
+    try { if (typeof window.ovFriendlyReady === 'function') await window.ovFriendlyReady(); } catch { /* the words as they are */ }
+    const ft = (t) => (typeof window.ovFriendlyText === 'function' ? window.ovFriendlyText(t) : String(t || ''));
     // A read older than 12 hours is not "now": the strip steps aside (the panel keeps the notes and the timeline). The
     // owner, 11-13: Global's line was three days old.
     if (insight && insight.updated_at && _gaiAgeMs(insight.updated_at) > 12 * 3600e3) insight = { ...insight, overview: '' };
@@ -34,11 +37,11 @@ async function loadGlobalChatAi() {
     // Header strip (compact)
     const stripText = document.getElementById('global-ai-strip-text');
     strip.style.display = 'flex';
-    if (stripText) _gaiTicker(stripText, insight.overview);
+    if (stripText) _gaiTicker(stripText, ft(insight.overview));
 
     // Full panel
     const ov = document.getElementById('global-ai-overview');
-    if (ov) ov.textContent = insight.overview;
+    if (ov) ov.textContent = ft(insight.overview);
     const meta = document.getElementById('global-ai-meta');
     if (meta) {
         const bits = [];
@@ -50,9 +53,12 @@ async function loadGlobalChatAi() {
     // Initialise once so polling doesn't clobber the user's scroll/search.
     if (document.getElementById('global-ai-timeline') && !_gaiTlInited) { _gaiTlInited = true; _gaiTlInit(); }
     const mem = document.getElementById('global-ai-memory');
-    if (mem) mem.textContent = insight.memory || '';
+    if (mem) mem.textContent = ft(insight.memory || '');
     if (mem && !insight.memory) { mem.innerHTML = '<span class="gai-empty">Still building a picture of the community…</span>'; }
 }
+
+/** The friendly filter over an AI line (12-10): the words it folds out of chat, masked, while it is on. */
+function _gaiFt(t) { return typeof window.ovFriendlyText === 'function' ? window.ovFriendlyText(t) : String(t || ''); }
 
 /** How old a read is; Chat's times are UTC with no zone ("2026-11-10 08:38:23"). */
 function _gaiAgeMs(ts) {
@@ -166,8 +172,8 @@ function _gaiTlRenderGroups(events) {
         if (dayKey !== _gaiTl.lastDay) { _gaiTl.lastDay = dayKey; html += `<div class="gai-tl-day">${esc(_gaiTlDayLabel(d))}</div>`; }
         html += `<div class="gai-tl-item">
             <div class="gai-tl-when">${esc(_aiTimeAgo(e.ts))}</div>
-            <div class="gai-tl-label">${esc(e.label || '')}</div>
-            ${e.detail ? `<div class="gai-tl-detail">${esc(e.detail)}</div>` : ''}
+            <div class="gai-tl-label">${esc(_gaiFt(e.label || ''))}</div>
+            ${e.detail ? `<div class="gai-tl-detail">${esc(_gaiFt(e.detail))}</div>` : ''}
         </div>`;
     }
     return html;

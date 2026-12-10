@@ -2682,7 +2682,8 @@ function _renderHomeStar(data) {
     const path = channelPath(s.username);
     const initial = esc(String(s.display_name || s.username || '?').charAt(0).toUpperCase());
     const avatar = s.avatar_url
-        ? `<img src="${esc(ovImgW(s.avatar_url, 160))}" data-full="${esc(s.avatar_url)}" alt="${name}" loading="lazy" onerror="${OV_IMG_RETRY}">`
+        // Failing twice, the picture gives way to the initial (12-10: never the broken-image mark).
+        ? `<img src="${esc(ovImgW(s.avatar_url, 160))}" data-full="${esc(s.avatar_url)}" alt="${name}" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.replaceWith(document.createTextNode('${/^[\p{L}\p{N}]$/u.test(String(s.display_name || s.username || '?').charAt(0)) ? String(s.display_name || s.username).charAt(0).toUpperCase() : '?'}'))">`
         : initial;
     const bioSrc = (s.bio || '').trim();
     const bioEn = (s.bio_en || '').trim();

@@ -22,7 +22,7 @@
 .hf-live {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 4px 10px; border-radius: 999px; font-size: .75rem; font-weight: 800; letter-spacing: 0.08em; color: #fff;
-    background: #ef4444; box-shadow: 0 4px 14px rgba(239, 68, 68, 0.45);
+    background: var(--live-red-fill); box-shadow: 0 4px 14px rgba(239, 68, 68, 0.45);
 }
 .hf-live i { font-size: 0.5rem; animation: hfBlink 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes hfBlink { 50% { opacity: 0.35; } }

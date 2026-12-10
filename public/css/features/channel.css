@@ -2312,7 +2312,7 @@ html[data-ov-motion="off"] .ch-bot-tabs button > :is(i, svg) { animation: none; 
 /* A recording in progress: the stream's own picture as a live card (style.css .stream-card.is-live), a Recording pill
    whose dot breathes, the clock that runs, and a play mark on hover. */
 #page-channel .ch-rec-card { border-width: 1px; }
-#page-channel .ch-rec-pill { position: absolute; top: 8px; left: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px 0 8px; border-radius: 999px; background: var(--live-red, #e5484d); color: #fff; font-size: .75rem; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
+#page-channel .ch-rec-pill { position: absolute; top: 8px; left: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px 0 8px; border-radius: 999px; background: var(--live-red-fill); color: #fff; font-size: .75rem; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
 #page-channel .ch-rec-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: chRecBreathe 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes chRecBreathe { 50% { opacity: .35; transform: scale(.8); } }
 html[data-ov-motion="off"] #page-channel .ch-rec-dot { animation: none; }
