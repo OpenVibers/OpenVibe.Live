@@ -43,7 +43,7 @@ async function page(req, res) {
     const db = require('../db/database');
     const channel = await db.getChannelByUsername(username).catch(() => null) || await db.getUserByUsername(username).catch(() => null);
     if (!channel) return res.sendStatus(404);
-    res.set('Content-Security-Policy', `default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors ${(await frameSites()).join(' ')}; base-uri 'none'; form-action 'none'`);
+    res.set('Content-Security-Policy', `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors ${(await frameSites()).join(' ')}; base-uri 'none'; form-action 'none'`);
     res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html').send(html(await frameSites()));
 }
 /**
@@ -101,7 +101,7 @@ async function popout(req, res) {
             : await db.get('SELECT id, slug, title FROM managed_streams WHERE user_id = ? AND lower(slug) = lower(?)', [user.id, slotParam]).catch(() => null);
         if (!slot) return res.sendStatus(404);
     }
-    res.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors *; base-uri 'none'; form-action 'none'");
+    res.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors *; base-uri 'none'; form-action 'none'");
     res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html')
         .send(popoutHtml({ username: user.username, slot, title: slot ? slot.title : (user.display_name || user.username) }));
 }

@@ -394,7 +394,10 @@ app.use(helmet({
     contentSecurityPolicy: {
         directives: {
             defaultSrc: ["'self'"],
-            scriptSrc: ["'self'", "'unsafe-inline'", "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "https://openvibe.network", "https://jsmpeg.com", "https://static.cloudflareinsights.com"],
+            // 'wasm-unsafe-eval' compiles WebAssembly and nothing else (no JavaScript eval): JSMPEG's decoder is WebAssembly,
+            // and without it every JSMPEG stream showed no picture at all (12-10, the playback rig: "WebAssembly.instantiate()
+            // violates the following Content Security policy directive").
+            scriptSrc: ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "https://openvibe.network", "https://jsmpeg.com", "https://static.cloudflareinsights.com"],
             // mediasoup-client is Live's own (/js/vendor/, 2026-11-19; esm.sh is no longer allowed). No other site's script
             // runs the camera: the go-live page's capture is Live's own copy of the shared core (/shared/ov-capture.js, 11-12).
             styleSrc: ["'self'", "'unsafe-inline'", "cdnjs.cloudflare.com", "fonts.googleapis.com"],
