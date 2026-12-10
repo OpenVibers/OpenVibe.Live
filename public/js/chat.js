@@ -2390,6 +2390,26 @@ function _friendlyEnsureRules() {
     }
     return _friendlyRules ? Promise.resolve(_friendlyRules) : _friendlyRulesLoading;
 }
+/**
+ * A line of text with the words the friendly filter folds out of chat masked (12-10, Maticus: global chat's AI summary
+ * showed the very words the filter hides from a newcomer). The first letter stays, the rest are dots; nothing changes
+ * when the filter is off for this viewer. Global chat's AI strip, panel and timeline use it (app-chatpage.js).
+ */
+function friendlyText(text) {
+    const s = String(text == null ? '' : text);
+    if (!_friendlyOn() || !_friendlyRules) return s;
+    let out = s;
+    for (const c of _friendlyRules) {
+        for (const re of c.res) {
+            const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+            out = out.replace(g, (m) => m.charAt(0) + '\u2022'.repeat(Math.max(2, m.length - 1)));
+        }
+    }
+    return out;
+}
+window.ovFriendlyText = friendlyText;
+window.ovFriendlyReady = () => _friendlyEnsureRules();
+
 function _friendlyHides(msg) {
     if (!_friendlyOn() || !_friendlyRules || !msg) return false;
     const type = msg.message_type || 'chat';
