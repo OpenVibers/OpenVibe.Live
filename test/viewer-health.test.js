@@ -428,8 +428,58 @@ check('G2 a telemetry message that arrives too fast is ignored', () => {
     }
 });
 
-if (failures) {
-    console.log(`\n${failures} check(s) failed`);
-    process.exit(1);
+// ── H. Behind another app (12-10, the owner: "often never recovers … especially if you switch apps") ──
+// A phone stops decoding a hidden page's video while packets keep arriving: the ladder must wait, not climb to a rebuild
+// that cannot finish in the background.
+async function checkAsync(name, fn) {
+    try { await fn(); console.log('  ✓', name); }
+    catch (e) { failures++; console.log('  ✗', name, '\n     ', e.message); }
 }
-console.log('\nviewer health: all checks passed');
+function hiddenRig({ framesMove }) {
+    const rig = { t: 0, hidden: false, packets: 0, frames: 10, sent: [], restarts: 0, rebuilds: 0 };
+    rig.mon = VH.createMonitor({
+        now: () => rig.t,
+        isHidden: () => rig.hidden,
+        getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: rig.packets, framesDecoded: rig.frames }]]) }),
+        send: (m) => rig.sent.push(m),
+        restartTransport: () => { rig.restarts++; },
+        rebuild: () => { rig.rebuilds++; },
+    });
+    rig.step = async (ms) => { rig.t += ms; rig.packets += 50; if (framesMove && !rig.hidden) rig.frames += 30; await rig.mon.poll(); };
+    rig.asks = () => rig.sent.filter((m) => m && m.type === 'sfu-viewer-keyframe').length;
+    return rig;
+}
+(async () => {
+    await checkAsync('H1 behind another app the ladder waits: 30 s of packets with no frames asks for nothing', async () => {
+        const r = hiddenRig({ framesMove: false });
+        r.mon.connected();
+        await r.step(0);
+        r.hidden = true;
+        for (let i = 0; i < 30; i++) await r.step(1000);
+        assert.equal(r.mon.away, true, 'the monitor knows the page is away');
+        assert.equal(r.asks(), 0, 'no keyframe asks while hidden');
+        assert.equal(r.restarts + r.rebuilds, 0, 'no restart and no rebuild while hidden');
+        r.hidden = false;
+        await r.step(500);
+        assert.equal(r.mon.away, false, 'back in front');
+        assert.equal(r.asks(), 0, 'back in front: the usual grace before the first ask');
+        await r.step(1600);
+        assert.equal(r.asks(), 1, 'still frozen after the grace: one keyframe ask (a resumed decoder needs one)');
+        assert.equal(r.restarts + r.rebuilds, 0, 'no restart yet');
+    });
+    await checkAsync('H2 a picture that comes back with the page asks for nothing', async () => {
+        const r = hiddenRig({ framesMove: true });
+        r.mon.connected();
+        await r.step(0);
+        r.hidden = true;
+        for (let i = 0; i < 20; i++) await r.step(1000);
+        r.hidden = false;
+        for (let i = 0; i < 10; i++) await r.step(1000);
+        assert.equal(r.asks() + r.restarts + r.rebuilds, 0, 'frames moving after the return: no recovery at all');
+    });
+    if (failures) {
+        console.log(`\n${failures} check(s) failed`);
+        process.exit(1);
+    }
+    console.log('\nviewer health: all checks passed');
+})();

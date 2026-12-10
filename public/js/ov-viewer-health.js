@@ -336,6 +336,14 @@
         let lastSampleAt = 0;
         let stopped = false;
         let polling = false;
+        // Behind another app (12-10, the owner: "often never recovers … especially if you switch apps"): a phone stops
+        // decoding a hidden page's video while the packets keep coming, which is this ladder's own picture of a frozen
+        // decoder. It climbed to a rebuild while the page was hidden and throttled, the rebuild never finished, and the
+        // viewer came back to a black player. While the page is hidden nothing is judged; back in front, the count starts
+        // again from that moment (a decoder that needs a keyframe gets one asked for after the usual grace).
+        const isHidden = typeof opts.isHidden === 'function' ? opts.isHidden
+            : () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        let away = false;
 
         const note = (step) => {
             steps.push(`${new Date(now()).toISOString()} — ${step}`);
@@ -369,6 +377,19 @@
             // getStats() can take longer than the 1 s tick under load; a second poll must not
             // tick the same ladder twice and ask for two keyframes.
             if (stopped || polling) return;
+            if (isHidden()) {
+                if (!away) {
+                    away = true;
+                    note('the page went behind another app: no freeze checks until it is back');
+                    hideFreezeNotice();
+                }
+                return;
+            }
+            if (away) {
+                away = false;
+                note('the page is back in front: the freeze count starts again');
+                if (ladder.connected) { ladder.setConnected(false); ladder.setConnected(true); }
+            }
             polling = true;
             try {
                 const sample = await readReceiverStats();
@@ -469,6 +490,8 @@
             },
             /** One poll by hand (the test drives it, and a page that comes back to the front polls at once). */
             poll,
+            /** True while the page is hidden and the ladder waits (12-10). */
+            get away() { return away; },
             report() {
                 return buildDebugReport({
                     streamId: opts.streamId,
