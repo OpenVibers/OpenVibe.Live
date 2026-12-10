@@ -354,9 +354,11 @@
 .streamer-group-goal .goal-bar { flex: 1; }
 .sgg-title { color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 42%; }
 .sgg-pct { font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+/* The secondary text at full strength (12-09, UI note #444, Codex's light-theme walk: muted at 0.8 opacity read about
+   3.5:1 on the pale hero). */
 .hero-slogan-timer {
     margin: -14px 0 22px; font-size: .75rem; letter-spacing: 0.02em;
-    color: var(--text-muted); opacity: 0.8;
+    color: var(--text-secondary);
 }
 .hero-slogan-timer[hidden] { display: none; }
 
