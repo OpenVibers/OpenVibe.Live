@@ -31,6 +31,9 @@ const METRICS = {
     // Before the first paint (2026-11-20): the HTML in (thtml), the last render-blocking stylesheet in (tcss), and the
     // browser's coarse round-trip estimate (rtt, Chrome's Network Information).
     thtml: 60000, tcss: 60000, rtt: 10000,
+    // The longest animation frame of the visit (12-10, ov-rum.js, Chrome's long-animation-frame): 0 is real (none over
+    // 50 ms); sent only by a browser that measures it.
+    hang: 600000,
 };
 const KEEP = 400;            // samples per reservoir (the newest)
 const MAX_ERRORS = 100;      // distinct error messages kept
@@ -39,7 +42,9 @@ const PER_MINUTE = 20;       // beacons per address per minute (held in memory f
 function pageKind(path) {
     const p = String(path || '/');
     if (p === '/') return 'home';
-    if (/^\/@[^/]+\/?$/.test(p)) return 'channel';
+    // A channel and its stream slots (/@alex/irl, 12-10: slot pages were counted as "other", the owner's own channel
+    // included); /@user/agents/<id> stays other.
+    if (/^\/@[^/]+(\/(?!agents(\/|$))[^/]+)?\/?$/.test(p)) return 'channel';
     if (/^\/vod\//.test(p)) return 'vod';
     if (/^\/clip\//.test(p)) return 'clip';
     if (/^\/(chat|broadcast|dashboard|moments|content|rundown|search)(\/|$)/.test(p)) return p.split('/')[1];
@@ -72,6 +77,40 @@ function createRum({ now = () => Date.now() } = {}) {
     const paints = new Map();    // "page|device|on" -> { n, worst }
     const MAX_PAINTS = 200;
     const ON_RE = /^[a-z][a-z0-9]{0,15}([#.][A-Za-z][\w-]{0,40})?$/;
+    // Hangs (12-10: a viewer kept getting "Page Unresponsive" on a live channel and nothing said why): a frame of 2 s or
+    // more, sent at once by ov-rum.js with the script that ran longest in it ("chat.js:render event-listener": a file
+    // name, a function name and how it was called, never a path or query), by page, device class and that script.
+    // Counts, the worst, how many were on a live channel and the most style and layout one took. And deaths: a page
+    // that ended while showing with no pagehide (the dialog's Exit, a crash), reported by the tab's next load.
+    const hangs = new Map();     // "page|device|on" -> { n, worst, live, layout }
+    const MAX_HANGS = 200;
+    const HANG_ON_RE = /^(?=.)([\w.-]{1,60}(:[\w$.]{1,60})?)?( ?[a-z-]{2,24})?$/;
+    const deaths = new Map();    // "page|device" -> { n, live }
+    function recordEvent(body) {
+        const key = `${pageKind(body.path)}|${deviceClass(Number(body.w))}`;
+        if (body.kind === 'died') {
+            const d = deaths.get(key) || (deaths.size < 100 ? { n: 0, live: 0 } : null);
+            if (!d) return false;
+            d.n++;
+            if (body.died_live) d.live++;
+            deaths.set(key, d);
+            return true;
+        }
+        const ms = Number(body.hang);
+        if (!(ms >= 2000 && ms <= METRICS.hang)) return false;
+        const raw = String(body.hang_on || '').trim();
+        const on = HANG_ON_RE.test(raw) ? raw : '?';
+        const k = `${key}|${on}`;
+        const h = hangs.get(k) || (hangs.size < MAX_HANGS ? { n: 0, worst: 0, live: 0, layout: 0 } : null);
+        if (!h) return false;
+        h.n++;
+        h.worst = Math.max(h.worst, Math.round(ms));
+        if (body.hang_live) h.live++;
+        const lay = Number(body.hang_layout);
+        if (Number.isFinite(lay) && lay >= 0 && lay <= ms) h.layout = Math.max(h.layout, Math.round(lay));
+        hangs.set(k, h);
+        return true;
+    }
 
     // Each sample's time (11-29): the reservoir is the newest 400, which on a phone channel is ~2-3 days at today's
     // traffic, so a fix shipped this morning is a small part of its p75. summary({ since }) reads only what came after.
@@ -79,6 +118,7 @@ function createRum({ now = () => Date.now() } = {}) {
 
     function record(body) {
         if (!body || typeof body !== 'object') return false;
+        if (body.kind === 'hang' || body.kind === 'died') return recordEvent(body);
         const key = `${pageKind(body.path)}|${deviceClass(Number(body.w))}`;
         let b = buckets.get(key);
         if (!b) { b = newBucket(); buckets.set(key, b); }
@@ -87,7 +127,7 @@ function createRum({ now = () => Date.now() } = {}) {
         for (const [m, max] of Object.entries(METRICS)) {
             const v = Number(body[m]);
             if (!Number.isFinite(v) || v < 0 || v > max) continue;
-            if (m !== 'cls' && m !== 'tbt' && m !== 'inp' && v === 0) continue;   // not measured (0 is real only for these)
+            if (m !== 'cls' && m !== 'tbt' && m !== 'inp' && m !== 'hang' && v === 0) continue;   // not measured (0 is real only for these)
             const arr = b.samples[m];
             const when = b.at[m] || (b.at[m] = []);
             arr.push(v);
@@ -214,7 +254,11 @@ function createRum({ now = () => Date.now() } = {}) {
             .map(([k, s]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: s.n, worst: s.worst, recent: (s.recent || []).map(([cls, at, dy, live]) => ({ cls, at, dy, live: !!live })) }; });
         const painted = [...paints.entries()].sort((a, b) => b[1].n - a[1].n || b[1].worst - a[1].worst).slice(0, 25)
             .map(([k, s]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: s.n, worst: s.worst }; });
-        return { pages, errors: errs, slow: slowTaps, shifts: moved, lcp: painted };
+        const hung = [...hangs.entries()].sort((a, b) => b[1].n - a[1].n || b[1].worst - a[1].worst).slice(0, 25)
+            .map(([k, h]) => { const [page, device, ...on] = k.split('|'); return { page, device, on: on.join('|'), count: h.n, worst: h.worst, live: h.live, layout: h.layout }; });
+        const died = [...deaths.entries()].sort((a, b) => b[1].n - a[1].n)
+            .map(([k, d]) => { const [page, device] = k.split('|'); return { page, device, count: d.n, live: d.live }; });
+        return { pages, errors: errs, slow: slowTaps, shifts: moved, lcp: painted, hangs: hung, died };
     }
 
     function p75Gauge() {
@@ -234,13 +278,23 @@ function createRum({ now = () => Date.now() } = {}) {
         return [...errors.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([message, count]) => ({ labels: { message: message.slice(0, 100) }, value: count }));
     }
 
+    /** Hangs of 2 s or more by page, device and the script that ran longest (the ten most frequent), and deaths. */
+    function hangsGauge() {
+        return [...hangs.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, 10)
+            .map(([k, h]) => { const [page, device, ...on] = k.split('|'); return { labels: { page, device, on: on.join('|').slice(0, 100) }, value: h.n }; });
+    }
+    function diedGauge() {
+        return [...deaths.entries()].map(([k, d]) => { const [page, device] = k.split('|'); return { labels: { page, device }, value: d.n }; });
+    }
+
     /** The reservoirs and error counts as plain numbers, to survive a restart (server/index.js keeps them in app_state). */
     function state() {
         // What moved and the slow taps are kept too (11-28: Live deploys several times a day, and a restart emptied them
         // before a tablet's shifts could be read).
         return { v: 1, at: now(), pages: Object.fromEntries(buckets), errors: [...errors].map(([m, c]) => [m, c, errorLast.get(m) || null]),
             shifts: [...shifts].map(([k, s]) => [k, s.n, s.worst, s.recent || []]), slow: [...slow].map(([k, s]) => [k, s.n, s.worst]),
-            lcp: [...paints].map(([k, s]) => [k, s.n, s.worst]) };
+            lcp: [...paints].map(([k, s]) => [k, s.n, s.worst]),
+            hangs: [...hangs].map(([k, h]) => [k, h.n, h.worst, h.live, h.layout]), died: [...deaths].map(([k, d]) => [k, d.n, d.live]) };
     }
     /** Put a saved state back under what arrived since boot (a beacon can land before the read). Older than 14 days,
      *  malformed or out-of-range parts are left out. */
@@ -293,10 +347,33 @@ function createRum({ now = () => Date.now() } = {}) {
         }
         putBack(slow, s.slow, MAX_SLOW, (k) => /^[a-z]+\|[a-z]{2,20}( [a-z][a-z0-9]{0,15}([#.][A-Za-z][\w-]{0,40})?)?$/.test(k), METRICS.inp);
         putBack(paints, s.lcp, MAX_PAINTS, (k) => { const p = k.split('|'); return p.length === 3 && /^[a-z]+$/.test(p[0]) && /^(phone|tablet|desktop)$/.test(p[1]) && ON_RE.test(p[2]); }, METRICS.lcp);
+        const pageDevice = (page, device) => /^[a-z]+$/.test(page) && /^(phone|tablet|desktop)$/.test(device);
+        for (const [k, n, worst, live, layout] of Array.isArray(s.hangs) ? s.hangs.slice(0, MAX_HANGS) : []) {
+            if (typeof k !== 'string' || !(Number(n) > 0)) continue;
+            const [page, device, ...rest] = k.split('|');
+            const on = rest.join('|');
+            if (!pageDevice(page, device) || !(on === '?' || HANG_ON_RE.test(on))) continue;
+            const cur = hangs.get(k) || (hangs.size < MAX_HANGS ? { n: 0, worst: 0, live: 0, layout: 0 } : null);
+            if (!cur) continue;
+            cur.n += Math.round(Number(n));
+            cur.worst = Math.max(cur.worst, Math.min(METRICS.hang, Number(worst) || 0));
+            cur.live += Math.max(0, Math.min(Math.round(Number(n)), Math.round(Number(live) || 0)));
+            cur.layout = Math.max(cur.layout, Math.min(cur.worst, Number(layout) || 0));
+            hangs.set(k, cur);
+        }
+        for (const [k, n, live] of Array.isArray(s.died) ? s.died.slice(0, 100) : []) {
+            if (typeof k !== 'string' || !(Number(n) > 0)) continue;
+            const [page, device, extra] = k.split('|');
+            if (extra !== undefined || !pageDevice(page, device)) continue;
+            const cur = deaths.get(k) || { n: 0, live: 0 };
+            cur.n += Math.round(Number(n));
+            cur.live += Math.max(0, Math.min(Math.round(Number(n)), Math.round(Number(live) || 0)));
+            deaths.set(k, cur);
+        }
         return true;
     }
 
-    return { router, record, snapshot, summary, p75Gauge, errorsGauge, state, restore };
+    return { router, record, snapshot, summary, p75Gauge, errorsGauge, hangsGauge, diedGauge, state, restore };
 }
 
 module.exports = { createRum, pageKind, deviceClass };

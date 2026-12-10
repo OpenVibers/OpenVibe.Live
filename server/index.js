@@ -394,7 +394,10 @@ app.use(helmet({
     contentSecurityPolicy: {
         directives: {
             defaultSrc: ["'self'"],
-            scriptSrc: ["'self'", "'unsafe-inline'", "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "https://openvibe.network", "https://jsmpeg.com", "https://static.cloudflareinsights.com"],
+            // 'wasm-unsafe-eval' compiles WebAssembly and nothing else (no JavaScript eval): JSMPEG's decoder is WebAssembly,
+            // and without it every JSMPEG stream showed no picture at all (12-10, the playback rig: "WebAssembly.instantiate()
+            // violates the following Content Security policy directive").
+            scriptSrc: ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "https://openvibe.network", "https://jsmpeg.com", "https://static.cloudflareinsights.com"],
             // mediasoup-client is Live's own (/js/vendor/, 2026-11-19; esm.sh is no longer allowed). No other site's script
             // runs the camera: the go-live page's capture is Live's own copy of the shared core (/shared/ov-capture.js, 11-12).
             styleSrc: ["'self'", "'unsafe-inline'", "cdnjs.cloudflare.com", "fonts.googleapis.com"],
@@ -1022,6 +1025,8 @@ observability.registerDomainGauges(metricsRegistry, {
     outboxStatus: async () => await require('./events/stream-events').counts(),
 });
 metricsRegistry.gauge({ name: 'live_rum_p75', help: 'Real-user p75 per page kind and device class (ms; cls unitless), from the newest beacons', labelNames: ['metric', 'page', 'device'], collect: () => rum.p75Gauge() });
+metricsRegistry.gauge({ name: 'live_rum_hangs', help: 'Frames of 2 s or more visitors had, by page kind, device class and the script that ran longest in them (the ten most frequent)', labelNames: ['page', 'device', 'on'], collect: () => rum.hangsGauge() });
+metricsRegistry.gauge({ name: 'live_rum_died', help: 'Pages that ended while showing with no pagehide (a hang\'s Exit, a crash), reported by the tab\'s next load', labelNames: ['page', 'device'], collect: () => rum.diedGauge() });
 metricsRegistry.gauge({ name: 'live_rum_errors', help: 'Script errors visitors reported since this process started: the ten most frequent messages', labelNames: ['message'], collect: () => rum.errorsGauge() });
 app.get('/api/admin/rum', requireAuth, permissions.requireAdmin, (req, res) => { res.set('Cache-Control', 'no-store'); res.json(rum.snapshot()); });
 // The same snapshot for the host, direct loopback only like /metrics (nginx refuses /metrics* from outside).

@@ -18,8 +18,9 @@ const express = require('express');
 const { createRum, pageKind, deviceClass } = require('../server/web/rum');
 
 (async () => {
-    assert.deepStrictEqual(['/', '/@goosely', '/vod/5', '/clip/9', '/chat', '/broadcast', '/dashboard', '/docs/whip', '/@a/b'].map(pageKind),
-        ['home', 'channel', 'vod', 'clip', 'chat', 'broadcast', 'dashboard', 'other', 'other']);
+    // 12-10: a stream slot (/@alex/irl) is a channel page; an agent stream under a channel is not.
+    assert.deepStrictEqual(['/', '/@goosely', '/vod/5', '/clip/9', '/chat', '/broadcast', '/dashboard', '/docs/whip', '/@a/b', '/@alex/irl/', '/@a/agents/ags_1', '/@a/agents', '/@a/b/c'].map(pageKind),
+        ['home', 'channel', 'vod', 'clip', 'chat', 'broadcast', 'dashboard', 'other', 'channel', 'channel', 'other', 'other', 'other']);
     assert.deepStrictEqual([390, 800, 1440, 0].map(deviceClass), ['phone', 'tablet', 'desktop', 'desktop']);
 
     let t = 0;
@@ -202,6 +203,7 @@ const { createRum, pageKind, deviceClass } = require('../server/web/rum');
             navigator: { sendBeacon: (url, body) => { sent.push(JSON.parse(body)); return true; }, webdriver: false, userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/140 Mobile' },
             document: { visibilityState: 'visible' },
             location: { pathname: '/@goosely' }, innerWidth: 390, window: {},
+            setInterval: () => 1, clearInterval: () => {},   // the death heartbeat (12-10, rum-hangs.test.js tests it)
             performance: {
                 now: () => 30000,
                 getEntriesByType: (t) => (t === 'visibility-state' ? visibility : t === 'navigation' ? [{ name: 'https://openvibe.live/@goosely', responseStart: 120, activationStart: 0 }] : []),

@@ -49,4 +49,10 @@ for (const [host, file] of hosts) {
     assert.ok(reportOnly.split(' ').some((x) => x === host || x === bare), `${file} loads a script from ${host}: the report-only script-src-elem must allow it`);
 }
 assert.ok(!scriptSrc.includes('openvibe.cam') && !styleSrc.includes('openvibe.cam'), 'and the policy no longer lets one');
+// 12-10: JSMPEG's decoder is WebAssembly; without 'wasm-unsafe-eval' no JSMPEG stream showed a picture. WebAssembly only:
+// never 'unsafe-eval'.
+assert.ok(scriptSrc.includes(`"'wasm-unsafe-eval'"`), 'script-src lets WebAssembly compile (JSMPEG)');
+assert.ok(!/'unsafe-eval'/.test(scriptSrc.replace(/'wasm-unsafe-eval'/g, '')), 'and never JavaScript eval');
+const embed = fs.readFileSync(path.join(root, 'server/streaming/channel-embed.js'), 'utf8');
+assert.strictEqual((embed.match(/script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'/g) || []).length, 2, 'the channel embeds play JSMPEG too');
 console.log(`csp script hosts: ${hosts.size} third-party script host(s) allowed`);

@@ -318,6 +318,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         await db.run("INSERT INTO streams (user_id, title, protocol, is_live, started_at, last_heartbeat) VALUES (7, 'Lap one', 'rtmp', 1, ov_now(), ov_now())");
         const rtmpHead = head((await get('/@dave')).body);
         assert.ok(rtmpHead.includes("canPlayType('application/vnd.apple.mpegurl')") && rtmpHead.includes("l.href='/js/vendor/hls-1.7.4.min.js'"), 'a live RTMP channel preloads hls.js where it will be used');
+        // 12-10: as the player decides, the browser's own HLS only without MediaSource (an iPhone); Chrome says it plays HLS.
+        assert.ok(rtmpHead.includes("typeof window.MediaSource!=='function'&&document.createElement('video').canPlayType("), 'native HLS skips the preload only without MediaSource');
         assert.ok(!rtmpHead.includes('modulepreload'), 'and not the WebRTC library');
         await db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE user_id = 7');
         assert.ok(!(await get('/sitemap.xml')).body.includes('<video:live>'), 'ended stream is absent from the sitemap');

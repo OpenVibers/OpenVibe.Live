@@ -936,10 +936,11 @@ function oneGraph(nodes) {
 
 // The live player's library per stream protocol (public/js/stream-player.js loads the same files; vendor-players.test.js
 // checks the names match). WebRTC imports mediasoup-client as a module; an RTMP stream plays as HLS through hls.js,
-// except where the browser plays HLS itself (the player's own canPlayType test), so that hint is a two-line script.
+// except where the browser plays HLS itself and has no MediaSource (an iPhone: the player's own test, 12-10: Chrome says
+// it plays HLS now and still gets hls.js), so that hint is a two-line script.
 const PLAYER_PRELOAD = {
     webrtc: '<link rel="modulepreload" href="/js/vendor/mediasoup-client-3.18.7.min.js">',
-    rtmp: `<script>(function(){try{if(document.createElement('video').canPlayType('application/vnd.apple.mpegurl'))return;var l=document.createElement('link');l.rel='preload';l.as='script';l.href='/js/vendor/hls-1.7.4.min.js';document.head.appendChild(l)}catch(e){}})()</script>`,
+    rtmp: `<script>(function(){try{if(typeof window.MediaSource!=='function'&&document.createElement('video').canPlayType('application/vnd.apple.mpegurl'))return;var l=document.createElement('link');l.rel='preload';l.as='script';l.href='/js/vendor/hls-1.7.4.min.js';document.head.appendChild(l)}catch(e){}})()</script>`,
 };
 
 // A channel page's first two questions (public/js/app-channel.js loadChannelPage: the channel with its first videos and

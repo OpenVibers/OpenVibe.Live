@@ -1486,7 +1486,7 @@ function initChat(streamId, channelUserId = null) {
     if (streamId) params.set('stream', streamId);
     const wsUrl = `${protocol}://${host}:${port}/ws/chat?${params.toString()}`;
 
-    const ws = new WebSocket(wsUrl);
+    const ws = _chatGuard(new WebSocket(wsUrl));
     ws._authToken = token || null;
     chatWs = ws;
 
@@ -1619,11 +1619,25 @@ window.addEventListener('online', () => {
 });
 // Back in front: a socket that dropped while the phone was in another app reconnects now, not after a backoff that
 // kept growing in the background (up to 30 s of "Reconnecting…" on the live studio, 2026-10-27).
+// 12-10 (the owner, on a phone: "Reconnecting…" that "often never recovers … especially if you switch apps"): a socket
+// can also come back looking open but dead (a phone that changed networks behind another app keeps no route for it),
+// or still connecting with nothing to end it. After a minute or more away, the return reconnects whatever it looks like,
+// keeping the messages and refilling what was missed; a socket still connecting is _chatGuard's.
+let _chatHiddenAt = document.visibilityState === 'hidden' ? Date.now() : 0;
+const CHAT_STALE_AFTER_MS = 60000;
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible' || _chatIntentionalClose || !_chatActive) return;
-    if (chatWs && chatWs.readyState <= WebSocket.OPEN) return;
+    if (document.visibilityState === 'hidden') { if (!_chatHiddenAt) _chatHiddenAt = Date.now(); return; }
+    const away = _chatHiddenAt ? Date.now() - _chatHiddenAt : 0;
+    _chatHiddenAt = 0;
+    if (_chatIntentionalClose || !_chatActive) return;
+    const open = chatWs && chatWs.readyState === WebSocket.OPEN;
+    const connecting = chatWs && chatWs.readyState === WebSocket.CONNECTING;
+    if (connecting) return;
+    if (open && away < CHAT_STALE_AFTER_MS) return;
     if (_chatReconnectTimer) { clearTimeout(_chatReconnectTimer); _chatReconnectTimer = null; }
     _chatReconnectDelay = CHAT_RECONNECT_BASE;
+    // Messages sent while the page was away are only in the history: the reconnect refills it (onopen, outage > 1.5 s).
+    if (open && !_chatConnDropAt) _chatConnDropAt = Date.now() - away;
     _reconnectChatWs(chatStreamId ?? null);
 });
 // Mobile browsers freeze the page (and often the socket) in the background; on return, the widget
@@ -1634,6 +1648,14 @@ document.addEventListener('visibilitychange', () => {
     _fcwRefreshIfRelevant('focus');
 });
 window.addEventListener('offline', () => { if (_chatActive && !_chatIntentionalClose) _chatConnState('offline'); });
+
+/** A chat socket still connecting after 10 s is closed, so its own onclose schedules the retry (12-10: one that hung while
+ *  connecting kept "Reconnecting…" up for good, and nothing retried it). */
+function _chatGuard(ws) {
+    const t = setTimeout(() => { if (ws.readyState === WebSocket.CONNECTING) { try { ws.close(); } catch { /* */ } } }, 10000);
+    try { ws.addEventListener('open', () => clearTimeout(t), { once: true }); ws.addEventListener('close', () => clearTimeout(t), { once: true }); } catch { /* */ }
+    return ws;
+}
 
 /**
  * Reconnect just the WebSocket without clearing the chat UI.
@@ -1657,7 +1679,7 @@ function _reconnectChatWs(streamId) {
     if (streamId) params.set('stream', streamId);
     const wsUrl = `${protocol}://${host}:${port}/ws/chat?${params.toString()}`;
 
-    const ws = new WebSocket(wsUrl);
+    const ws = _chatGuard(new WebSocket(wsUrl));
     ws._authToken = token || null;
     chatWs = ws;
     _chatIntentionalClose = false;
