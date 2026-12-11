@@ -3642,3 +3642,13 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 @media (max-width: 899px) {
     #page-broadcast .bc-page-subtitle { display: none; }
 }
+
+/* Settings with the kit (12-11): rows of what it does and its control; a control too wide for the row goes under it. */
+.gl-switches, .gl-q, #bc-ws-aiv { display: grid; border-radius: 12px; overflow: hidden; border: 1px solid var(--border); }
+.gl-switches .ovk-set-row:first-child, .gl-q .ovk-set-row:first-child, #bc-ws-aiv .aiv-slot-head + .ovk-set-row { border-top: 0; }
+.ovk-set-row.gl-set-stack { flex-direction: column; align-items: stretch; gap: 8px; cursor: default; }
+.ovk-set-row b output { margin-left: 6px; color: var(--accent); font-weight: 800; }
+.gl-seg { align-self: flex-start; }
+.gl-q-range { width: 100%; accent-color: var(--accent); }
+#bc-ws-aiv .aiv-slot-head { padding: 10px 14px; }
+#bc-ws-aiv .ai-bot-actions, #bc-ws-aiv > .muted { padding: 0 14px 12px; }

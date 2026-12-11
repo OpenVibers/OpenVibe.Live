@@ -71,6 +71,7 @@ async function _wsLoadManagedStreams() {
         _wsState.managedStreams = data.managed_streams || [];
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
         const c = (ch && (ch.channel || ch)) || {};
+        _wsState.channel = c;
         _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
     } catch {
         _wsState.managedStreams = [];
@@ -530,10 +531,20 @@ function _wsRenderPanel() {
                 </div>
                 <!-- 18+ (the owner, 11-13: "add like a 18+ to the description drop down"): the one label a streamer sets by
                      hand; the rest are noticed by the AI as the stream runs (server/ai/stream-memory-job.js). -->
-                <label class="gl-adult">
-                    <input type="checkbox" id="gl-adult" role="switch" ${_glLabelsOf(ms).labels.includes('18+') ? 'checked' : ''} onchange="_glSetAdult(this.checked)">
-                    <span class="gl-adult-t"><b>18+</b><small>Keeps it off the home page; viewers choose to see it</small></span>
-                </label>
+                <div class="gl-switches" role="group" aria-label="Who sees what">
+                    <label class="ovk-set-row ovk-set-switch">
+                        <span class="ovk-set-text"><b>18+</b><small>Keeps it off the home page; viewers choose to see it</small></span>
+                        <input type="checkbox" class="ovk-switch" id="gl-adult" role="switch" ${_glLabelsOf(ms).labels.includes('18+') ? 'checked' : ''} onchange="_glSetAdult(this.checked)">
+                    </label>
+                    <label class="ovk-set-row ovk-set-switch">
+                        <span class="ovk-set-text"><b>AI summary in your About</b><small>The AI's write-up of your past streams, beside your own words</small></span>
+                        <input type="checkbox" class="ovk-switch" id="gl-ai-about" role="switch" ${_glChannelFlag('ai_about') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_about', this)">
+                    </label>
+                    <label class="ovk-set-row ovk-set-switch">
+                        <span class="ovk-set-text"><b>AI Moments from your streams</b><small>Highlights the AI finds and posts; off leaves it to your own clips</small></span>
+                        <input type="checkbox" class="ovk-switch" id="gl-ai-moments" role="switch" ${_glChannelFlag('ai_moments') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_moments', this)">
+                    </label>
+                </div>
                 </div>
             </details>
             <!-- Restream Destinations -->
@@ -726,33 +737,27 @@ function _wsRenderPanel() {
                 <div id="bc-ws-quality-wrap" style="${method === 'browser' ? '' : 'display:none'}">
                 <details class="gl-fold bc-ws-quality" id="gl-quality">
                     <summary><i class="fa-solid fa-film"></i><span class="bc-sum-title">Video quality</span><small class="bc-sum-val">${_wsQualitySummaryHTML(p.resolution || '720', p.fps || '30', p.bitrate || 2500)}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
-                    <div class="bc-ws-quality-inner bc-ws-row">
-                        <div class="form-group" style="margin:0;flex:1">
-                            <label style="font-size:0.82rem">Resolution</label>
-                            <select id="bc-ws-resolution" class="form-input form-input-sm" onchange="_wsMarkDirty()">
-                                ${['360', '480', '720', '1080', '1440'].map(r =>
-                                    `<option value="${r}"${(p.resolution || '720') === r ? ' selected' : ''}>${r}p</option>`).join('')}
-                            </select>
+                    <div class="gl-q">
+                        <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Picture</b><small>How sharp: higher needs a faster connection</small></span>
+                            <div class="ovk-seg gl-seg" role="radiogroup" aria-label="Resolution">${['360', '480', '720', '1080', '1440'].map((r) => `<label><input type="radio" name="gl-q-res" value="${r}"${(p.resolution || '720') === r ? ' checked' : ''} onchange="_glQSet('bc-ws-resolution', this.value)"><span>${r}p</span></label>`).join('')}</div>
                         </div>
-                        <div class="form-group" style="margin:0;flex:1">
-                            <label style="font-size:0.82rem">FPS</label>
-                            <select id="bc-ws-fps" class="form-input form-input-sm" onchange="_wsMarkDirty()">
-                                ${['24', '30', '60'].map(f =>
-                                    `<option value="${f}"${(p.fps || '30') === f ? ' selected' : ''}>${f}</option>`).join('')}
-                            </select>
+                        <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Smoothness</b><small>Frames a second: 60 for games and fast motion</small></span>
+                            <div class="ovk-seg gl-seg" role="radiogroup" aria-label="Frames a second">${['24', '30', '60'].map((f) => `<label><input type="radio" name="gl-q-fps" value="${f}"${(p.fps || '30') === f ? ' checked' : ''} onchange="_glQSet('bc-ws-fps', this.value)"><span>${f} fps</span></label>`).join('')}</div>
                         </div>
-                        <div class="form-group" style="margin:0;flex:2">
-                            <label style="font-size:0.82rem">Bitrate (kbps)</label>
-                            <input type="number" id="bc-ws-bitrate" class="form-input form-input-sm"
-                                value="${p.bitrate || 2500}" min="500" max="10000" step="100"
-                                oninput="_wsMarkDirty()">
+                        <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Bitrate <output id="gl-q-kbps">${(p.bitrate || 2500) >= 1000 ? ((p.bitrate || 2500) / 1000) + ' Mbps' : (p.bitrate || 2500) + ' kbps'}</output></b><small>More detail in motion; your upload must keep up</small></span>
+                            <input type="range" id="gl-q-range" class="gl-q-range" min="500" max="10000" step="100" value="${p.bitrate || 2500}" aria-label="Bitrate in kbps" oninput="_glQSet('bc-ws-bitrate', this.value)">
+                            <div class="ovk-seg gl-seg" role="radiogroup" aria-label="Bitrate presets">${[[1500, 'Light'], [2500, 'Good'], [4500, 'Sharp'], [6000, 'Max']].map(([k, n]) => `<label><input type="radio" name="gl-q-preset" value="${k}"${Number(p.bitrate || 2500) === k ? ' checked' : ''} onchange="_glQSet('bc-ws-bitrate', this.value)"><span>${n}</span></label>`).join('')}</div>
+                        </div>
+                        <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Battery saver on this device</b><small>480p at 30 fps whatever is set above: a cooler phone, a longer stream</small></span>
+                            <input type="checkbox" class="ovk-switch" role="switch" id="bc-ws-battery-saver"${typeof batterySaverOn === 'function' && batterySaverOn() ? ' checked' : ''}
+                                onchange="setBatterySaver(this.checked); if (broadcastState.activeStreamId) applyBroadcastQuality().catch(() => {})">
+                        </label>
+                        <div class="bc-visually-hidden" aria-hidden="true">
+                            <select id="bc-ws-resolution" tabindex="-1" onchange="_wsMarkDirty()">${['360', '480', '720', '1080', '1440'].map((r) => `<option value="${r}"${(p.resolution || '720') === r ? ' selected' : ''}>${r}p</option>`).join('')}</select>
+                            <select id="bc-ws-fps" tabindex="-1" onchange="_wsMarkDirty()">${['24', '30', '60'].map((f) => `<option value="${f}"${(p.fps || '30') === f ? ' selected' : ''}>${f}</option>`).join('')}</select>
+                            <input type="number" id="bc-ws-bitrate" tabindex="-1" value="${p.bitrate || 2500}" min="500" max="10000" step="100" oninput="_wsMarkDirty()">
                         </div>
                     </div>
-                    <label class="bc-ws-saver">
-                        <input type="checkbox" id="bc-ws-battery-saver"${typeof batterySaverOn === 'function' && batterySaverOn() ? ' checked' : ''}
-                            onchange="setBatterySaver(this.checked); if (broadcastState.activeStreamId) applyBroadcastQuality().catch(() => {})">
-                        <span><b>Battery saver on this device</b><small>480p at 30 fps, whatever is set above: a cooler phone and a longer stream. Change it while live under More, then Video.</small></span>
-                    </label>
                 </details>
                 </div>
 
@@ -955,6 +960,7 @@ function _wsRenderPanel() {
 
     _glSyncSummaries();
     _glPreviewWatch();
+    ['bc-ws-resolution', 'bc-ws-fps', 'bc-ws-bitrate'].forEach((id) => document.getElementById(id)?.addEventListener('change', _glQSync));
     _glAutoTitleLoad(ms);
 
     // Async post-render: check device permissions
@@ -1116,6 +1122,53 @@ function _glAutoTitleHow() {
         (_glAuto.history || []).length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
         (_glAuto.history || []).length ? list : null,
     );
+}
+
+/* Channel switches in Details (12-11): the AI summary in About (ai_overview_pref: on by default; off hides it) and the
+   AI's Moments (ai_derivation_enabled, on by default). Saved at once, through PUT /api/streams/channel. */
+function _glChannelFlag(kind) {
+    const c = _wsState.channel || {};
+    if (kind === 'ai_about') return (c.ai_overview_pref || (Number(c.hide_ai_overview) ? 'hide' : 'auto')) !== 'hide';
+    if (kind === 'ai_moments') return !(c.ai_derivation_enabled === 0 || c.ai_derivation_enabled === '0' || c.ai_derivation_enabled === false);
+    return false;
+}
+
+async function _glSetChannelFlag(kind, input) {
+    const on = !!input.checked;
+    const body = kind === 'ai_about' ? { ai_overview_pref: on ? 'show' : 'hide', hide_ai_overview: on ? 0 : 1 } : { ai_derivation_enabled: on ? 1 : 0 };
+    input.disabled = true;
+    try {
+        await api('/streams/channel', { method: 'PUT', body });
+        Object.assign(_wsState.channel = _wsState.channel || {}, body);
+        toast(kind === 'ai_about' ? (on ? 'The AI summary shows in your About' : 'The AI summary is hidden from your About')
+            : (on ? 'The AI may make Moments from your streams' : 'No AI Moments from your streams'), 'success');
+    } catch (err) {
+        input.checked = !on;
+        toast((err && err.message) || 'Could not save that', 'error');
+    } finally { input.disabled = false; }
+}
+
+/* Video quality with the kit's controls (12-11, the owner: "The video quality section looks terrible. Redo that design
+   completely"): the native fields stay (other code reads them), hidden; the choices drive them. */
+function _glQSet(id, value) {
+    const el = document.getElementById(id);
+    if (!el || String(el.value) === String(value)) { _glQSync(); return; }
+    el.value = String(value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    _glQSync();
+}
+
+function _glQSync() {
+    const v = (id) => String(document.getElementById(id)?.value || '');
+    document.querySelectorAll('#gl-quality input[name="gl-q-res"]').forEach((r) => { r.checked = r.value === v('bc-ws-resolution'); });
+    document.querySelectorAll('#gl-quality input[name="gl-q-fps"]').forEach((r) => { r.checked = r.value === v('bc-ws-fps'); });
+    const kbps = Number(v('bc-ws-bitrate')) || 2500;
+    const range = document.getElementById('gl-q-range');
+    if (range && Number(range.value) !== kbps) range.value = String(kbps);
+    const out = document.getElementById('gl-q-kbps');
+    if (out) out.textContent = kbps >= 1000 ? `${(kbps / 1000).toFixed(kbps % 1000 ? 1 : 0)} Mbps` : `${kbps} kbps`;
+    document.querySelectorAll('#gl-quality input[name="gl-q-preset"]').forEach((r) => { r.checked = Number(r.value) === kbps; });
 }
 
 /** ✨ Suggest: three titles for the next stream (server/streaming/title-ideas.js); a tap puts one in the title. */

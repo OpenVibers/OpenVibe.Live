@@ -310,6 +310,7 @@
       ],
       "fragment": "broadcast",
       "css": [
+        "/shared/kit.css",
         "/css/features/broadcast.css",
         "/css/broadcast.css"
       ],
