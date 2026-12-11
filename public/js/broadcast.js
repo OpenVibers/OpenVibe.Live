@@ -5225,6 +5225,10 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) { _bcHiddenAt = Date.now(); return; }
     const away = _bcHiddenAt ? Date.now() - _bcHiddenAt : 0;
     _bcHiddenAt = 0;
+    // 12-11 (the owner: "when I went back to the tab after switching apps, I can't hear tts from chat anymore"): Chrome
+    // on Android can leave its speech engine stuck after the tab was hidden, an utterance "speaking" that never plays,
+    // so every later message was cut silently. Back in the tab, the engine starts over and the queue goes on.
+    if (away) _bcResetSpeech();
     if (!away || !isStreaming() || _bcResuming) return;
     // A moment for the browser to hand the camera back before judging it.
     _bcResuming = new Promise((r) => setTimeout(r, 400))
@@ -5693,6 +5697,14 @@ function copyToClipboard(text) {
 }
 
 /* ── TTS System ──────────────────────────────────────────────── */
+function _bcResetSpeech() {
+    const speech = (typeof window !== 'undefined' && window.speechSynthesis) || null;
+    if (!speech) return;
+    try { speech.cancel(); } catch { /* */ }
+    try { speech.resume(); } catch { /* */ }
+    // The broadcast queue's own flag: the cut utterance's end may never come back now.
+    if (typeof ttsSpeaking !== 'undefined' && ttsSpeaking) { ttsSpeaking = false; setTimeout(() => { try { processTTSQueue(); } catch { /* */ } }, 300); }
+}
 let ttsQueue = [];
 let ttsSpeaking = false;
 let _bcTtsAudioQueue = [];

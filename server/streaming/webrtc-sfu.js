@@ -181,7 +181,10 @@ class WebRTCSFU extends EventEmitter {
         const transport = room.transports.get(`${peerId}-${transportId}`);
         if (!transport) throw new Error('Transport not found');
 
-        const producer = await transport.produce({ kind, rtpParameters });
+        // At most one keyframe request every 2 s reaches the broadcaster (mediasoup's default passes every one): each new
+        // viewer, recorder, restream and relay asked at once, 8 to 12 keyframes in 10 s from a phone (12-11), and a
+        // phone's hardware H.264 encoder is the one that suffers.
+        const producer = await transport.produce({ kind, rtpParameters, ...(kind === 'video' ? { keyFrameRequestDelay: 2000 } : {}) });
 
         room.producers.set(producer.id, { producer, peerId, transportId });
         console.log(`[WebRTC] Producer created: ${producer.id} (${kind}) in room ${roomId} on transport ${transportId}`);

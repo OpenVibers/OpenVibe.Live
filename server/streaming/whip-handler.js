@@ -1111,7 +1111,8 @@ async function runWhipOffer(req, res, { stream, userId, agent = null, ticket = n
 
             let producer;
             try {
-                producer = await transport.produce({ kind: media.type, rtpParameters: rtpParams });
+                // At most one keyframe request every 2 s reaches the encoder (webrtc-sfu.js says why).
+                producer = await transport.produce({ kind: media.type, rtpParameters: rtpParams, ...(media.type === 'video' ? { keyFrameRequestDelay: 2000 } : {}) });
             } catch (err) {
                 console.warn(`[WHIP] Producer creation failed for ${media.type} in stream ${streamId}:`, err.message);
                 logWhipStage('producer_creation', streamId, { kind: media.type, success: false, error: err.message });
