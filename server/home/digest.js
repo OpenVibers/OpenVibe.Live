@@ -81,7 +81,7 @@ const whole = (s, max = 220) => {
 const ACROSS_ICONS = {
     blog: 'fa-pen-nib', deals: 'fa-tag', design: 'fa-palette', quest: 'fa-flag-checkered', work: 'fa-briefcase', network: 'fa-user-plus',
     news: 'fa-newspaper', community: 'fa-comments', wiki: 'fa-book-open', games: 'fa-gamepad', video: 'fa-film', markets: 'fa-chart-line',
-    trade: 'fa-chart-line', meme: 'fa-face-laugh-squint', space: 'fa-rocket', codes: 'fa-code', music: 'fa-music', cam: 'fa-camera',
+    trade: 'fa-chart-line', meme: 'fa-face-grin-squint', space: 'fa-rocket', codes: 'fa-code', music: 'fa-music', cam: 'fa-camera',
 };
 const FRAME_SITES = { 'new-pages': ['wiki', 'Wiki'], 'hot-threads': ['community', 'Community'], 'top-stories': ['news', 'News'], 'new-worlds': ['games', 'Games'] };
 const THUMB_OK = /^https:\/\/(openvibe\.media|openvibe\.network|openvibe\.community)\//;
