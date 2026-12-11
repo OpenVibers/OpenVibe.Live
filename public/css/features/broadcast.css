@@ -3673,8 +3673,21 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 .bcs-test-lvl { gap: 6px; }
 .bcs-test-lvl-bar { position: relative; display: block; width: 46px; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, .25); overflow: hidden; }
 .bcs-test-lvl-fill { position: absolute; inset: 0 auto 0 0; width: 0; background: #22c55e; transition: width .08s linear; }
-.bcs-test-note { position: fixed; left: max(12px, env(safe-area-inset-left, 0px)); right: 96px; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); z-index: 1221; margin: 0; padding: 8px 14px;
-    width: fit-content; max-width: calc(100% - 108px); border-radius: 14px; background: rgba(8, 12, 20, .72); color: #fff; font-size: .86rem; font-weight: 650; pointer-events: none; }
+/* The test's foot (12-11): what it is for, and Go live now within the thumb's reach, left of the rail. */
+.bcs-test-foot { position: fixed; left: max(12px, env(safe-area-inset-left, 0px)); right: 96px; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); z-index: 1221;
+    display: flex; flex-direction: column; align-items: flex-start; gap: 10px; pointer-events: none; }
+.bcs-test-foot .bcs-test-go { pointer-events: auto; }
+.bcs-test-note { margin: 0; padding: 8px 14px; width: fit-content; max-width: 100%; border-radius: 14px; background: rgba(8, 12, 20, .72); color: #fff; font-size: .86rem; font-weight: 650; pointer-events: none; }
+.bcs-test-go { display: inline-flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 22px; border: 0; border-radius: 999px; cursor: pointer;
+    font: inherit; font-size: 1rem; font-weight: 800; color: #fff; background: var(--live-red-fill, #dc2626);
+    box-shadow: 0 10px 28px -10px rgba(220, 38, 38, .8), inset 0 1px 0 rgba(255, 255, 255, .18);
+    transition: transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease), filter var(--ov-dur-2, .2s); }
+.bcs-test-go:hover { filter: brightness(1.08); }
+.bcs-test-go:active { transform: scale(.97); }
+.bcs-test-go:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+.bcs-test-go[disabled] { cursor: progress; filter: saturate(.7); }
+.bcs-test.is-going .bcs-rail, .bcs-test.is-going .bcs-test-note, .bcs-test.is-going .bcs-end, .bcs-test.is-going .bcs-test-only, .bcs-test.is-going .bcs-test-lvl { opacity: .35; pointer-events: none; }
+.bcs-test.is-going .bcs-test-pill { background: var(--live-red-fill, #dc2626); }
 /* The camera sheet opens over the test. */
 body.bc-testing #bc-device-selects { z-index: 1300; }
 /* The test owns the screen, as the live studio does. */
