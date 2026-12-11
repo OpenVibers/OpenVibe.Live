@@ -782,32 +782,27 @@ function _wsRenderPanel() {
                 <!-- Chat Overlay -->
                 <details class="gl-fold">
                     <summary><i class="fa-solid fa-closed-captioning" aria-hidden="true"></i><span class="bc-sum-title">Chat overlay</span><small class="bc-sum-val">An OBS browser source</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
-                    <div class="bc-ws-slot-settings-inner">
-                        <p class="muted" style="font-size:0.82rem;margin-bottom:8px">
-                            Add this URL as a Browser Source in OBS to display chat on stream.
-                            This overlay shows chat for this stream slot only, including relayed restream chats.
-                        </p>
-                        <div class="form-group">
-                            <label>Slot Chat Overlay URL</label>
-                            <div style="display:flex;gap:6px;align-items:center">
-                                <input type="text" class="form-input form-input-sm" readonly
-                                    id="bc-ws-overlay-url"
-                                    value="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
-                                <button class="btn btn-small" onclick="_wsCopyOverlayUrl()" title="Copy URL">
-                                    <i class="fa-solid fa-copy"></i>
-                                </button>
-                                <button class="btn btn-small" onclick="_wsPreviewOverlay()" title="Preview">
-                                    <i class="fa-solid fa-external-link"></i>
-                                </button>
-                            </div>
+                    <div class="bc-ws-slot-settings-inner gl-ov" data-ov-base="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                        <p class="gl-ov-lede">A browser source for OBS: this slot's chat, restream chat included, over your stream.</p>
+                        <div class="gl-ov-url">
+                            <input type="text" readonly id="bc-ws-overlay-url" aria-label="Chat overlay address"
+                                value="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                            <button type="button" class="gl-ov-btn" onclick="_wsCopyOverlayUrl()" title="Copy the address" aria-label="Copy the address"><i class="fa-solid fa-copy" aria-hidden="true"></i></button>
+                            <button type="button" class="gl-ov-btn" onclick="_wsPreviewOverlay()" title="Open it" aria-label="Open the overlay"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></button>
                         </div>
-                        <details style="margin-top:6px">
-                            <summary style="font-size:0.82rem;color:var(--text-secondary);cursor:pointer"><i class="fa-solid fa-sliders"></i> Customize</summary>
-                            <p class="muted" style="font-size:0.78rem;margin-top:6px">
-                                Add query params: <code>?fade=30</code> (seconds, 0 = never), <code>&amp;max=40</code> (max messages),
-                                <code>&amp;fontsize=32</code> (px), <code>&amp;bg=1</code> (dark background), <code>&amp;shadow=0</code> (turn off text outline).
-                            </p>
-                        </details>
+                        <div class="gl-q gl-ov-opts" role="group" aria-label="How the overlay looks">
+                            <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Messages fade after</b><small>Each message leaves the screen after this long</small></span>
+                                <div class="ovk-seg gl-seg" role="radiogroup" aria-label="Fade after">${[['0', 'Never'], ['15', '15 s'], ['30', '30 s'], ['60', '60 s']].map(([v, l]) => `<label><input type="radio" name="gl-ov-fade" value="${v}"${v === '30' ? ' checked' : ''} onchange="_glOverlayUrl()"><span>${l}</span></label>`).join('')}</div>
+                            </div>
+                            <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>At most <output id="gl-ov-max-v">40</output> messages</b><small>The oldest leave first</small></span>
+                                <input type="range" class="gl-q-range" id="gl-ov-max" min="5" max="80" step="5" value="40" oninput="_glOverlayUrl()"></label>
+                            <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Text size <output id="gl-ov-size-v">32 px</output></b><small>On a 1080p canvas, 32 px reads well</small></span>
+                                <input type="range" class="gl-q-range" id="gl-ov-size" min="16" max="56" step="2" value="32" oninput="_glOverlayUrl()"></label>
+                            <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Dark background</b><small>A translucent band behind the chat</small></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" id="gl-ov-bg" onchange="_glOverlayUrl()"></label>
+                            <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Text outline</b><small>Keeps words readable over a busy picture</small></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" id="gl-ov-shadow" checked onchange="_glOverlayUrl()"></label>
+                        </div>
                     </div>
                 </details>
 
@@ -1172,6 +1167,29 @@ function _glSource(src) {
     if (ms.streaming_method !== 'browser') { _wsSelectMethod('browser'); return; }
     _wsMarkDirty();
     _wsRenderPanel();
+}
+
+/* The chat overlay's address follows its controls (12-11, the owner: "the customized drop down … looks crappy"): only
+   what differs from the overlay's own defaults goes in (public/obs/chat.html: fade 30 s, 40 messages, 32 px, no
+   background, an outline). The old help said bg=1 for a dark background; the overlay takes a colour. */
+function _glOverlayUrl() {
+    const box = document.querySelector('.gl-ov');
+    const input = document.getElementById('bc-ws-overlay-url');
+    if (!box || !input) return;
+    const fade = box.querySelector('input[name="gl-ov-fade"]:checked')?.value || '30';
+    const max = document.getElementById('gl-ov-max')?.value || '40';
+    const size = document.getElementById('gl-ov-size')?.value || '32';
+    const bg = !!document.getElementById('gl-ov-bg')?.checked;
+    const outline = document.getElementById('gl-ov-shadow')?.checked !== false;
+    const q = new URLSearchParams();
+    if (fade !== '30') q.set('fade', fade);
+    if (max !== '40') q.set('max', max);
+    if (size !== '32') q.set('fontsize', size);
+    if (bg) q.set('bg', '0b0f17b3');
+    if (!outline) q.set('shadow', '0');
+    input.value = box.dataset.ovBase + (q.toString() ? `?${q}` : '');
+    const mv = document.getElementById('gl-ov-max-v'); if (mv) mv.textContent = max;
+    const sv = document.getElementById('gl-ov-size-v'); if (sv) sv.textContent = `${size} px`;
 }
 
 /* Channel switches in Details (12-11): the AI summary in About (ai_overview_pref: on by default; off hides it) and the

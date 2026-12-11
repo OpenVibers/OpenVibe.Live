@@ -3679,3 +3679,25 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 body.bc-testing #bc-device-selects { z-index: 1300; }
 /* The test owns the screen, as the live studio does. */
 body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-appbar, body.bc-testing .gl-go-bar { display: none !important; }
+
+/* The chat overlay (12-11): its address as a field with two buttons, and how it looks as kit rows. */
+.gl-ov { display: grid; gap: 10px; }
+.gl-ov-lede { margin: 0; color: var(--text-secondary); font-size: .86rem; }
+.gl-ov-url { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gl-ov-url input { flex: 1 1 auto; min-width: 0; min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-input, var(--bg-primary));
+    color: var(--text-primary); font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; text-overflow: ellipsis; }
+.gl-ov-btn { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); cursor: pointer; }
+.gl-ov-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+/* Your server and key, in the card when the source is App (12-11, the owner: "style and behavior terrible"): the key a
+   field like the overlay's address, show and copy as square buttons, a new key a quieter warning button under it on a
+   phone. */
+.gl-card .bc-ws-endpoint-section { display: grid; gap: 10px; }
+.gl-card .bc-ws-endpoint-hd h3 { margin: 0; font-size: .95rem; display: flex; align-items: center; gap: 8px; }
+.gl-card .bc-ws-endpoint-note { margin: 0; color: var(--text-secondary); font-size: .84rem; }
+.gl-card .bc-ws-key-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gl-card .bc-ws-key-display { flex: 1 1 240px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gl-card .bc-ws-key-display .bc-ws-key-input { flex: 1 1 auto; min-width: 0; min-height: 40px; border-radius: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .82rem; }
+.gl-card .bc-ws-key-display .btn { flex: none; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); }
+.gl-card .bc-ws-key-display .btn:hover { border-color: var(--accent); color: var(--accent); }
+.gl-card .bc-ws-regen-btn { min-height: 40px; border-radius: 10px; border-color: color-mix(in srgb, var(--warning, #f59e0b) 45%, var(--border)); color: var(--warning-text, var(--warning, #f59e0b)); background: transparent; }
