@@ -16,6 +16,7 @@
       "stubs": [
         "sendChat",
         "toggleChatTTS",
+        "toggleFullscreenChatPanel",
         "toggleChatSettings",
         "toggleChatUsers",
         "toggleChatLimitsPopover",
