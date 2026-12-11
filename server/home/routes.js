@@ -649,7 +649,9 @@ router.get('/digest', optionalAuth, async (req, res) => {
             nextStream = await one(`SELECT a.title, a.starts_at, u.username, u.display_name FROM agent_stream_schedules a JOIN users u ON u.id = a.user_id
                 WHERE a.state = 'scheduled' AND a.visibility = 'public' AND a.starts_at > ? AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0 ORDER BY a.starts_at LIMIT 1`, [new Date(now).toISOString()]);
         }
-        const digest = { since, signed_in: !!uid, liveNow, streamed, stats, topics, newPeople, changes, nextStream, across };
+        // No since from the browser: a first visit (or a cleared one) sees the last two days, said as such (12-11: a new
+        // browser was told "Since you were here · 2 d ago").
+        const digest = { since, first: !(req.query.since && !Number.isNaN(Date.parse(req.query.since))), signed_in: !!uid, liveNow, streamed, stats, topics, newPeople, changes, nextStream, across };
         res.set('Cache-Control', uid ? 'private, max-age=30' : 'public, max-age=60');
         res.json({ ...digest, html: renderDigest(digest) });
     } catch (err) {
