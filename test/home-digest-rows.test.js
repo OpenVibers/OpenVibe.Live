@@ -33,4 +33,9 @@ assert.ok(quotes[1].length <= 240 && long.startsWith(quotes[1]) && /^[,.;!?]/.te
 assert.ok(/class="digest-new-more"[^>]*>\+4</.test(html), 'three faces and +4 for the rest');
 assert.ok(html.includes('Stoon: classic cartoons'), 'what a live person streams');
 assert.ok(!html.includes("Wojciech Kuraś's stream"), 'a default title says nothing the name does not');
+// A first visit (no since from the browser): the last two days, not "since you were here" (12-11).
+assert.ok(html.includes('Since you were here'), 'a returning visit says since you were here');
+const first = render({ since: ago(2880), first: true, stats: { streams: 0, takes: 0, new_follows: 0, chat_lines: 0, new_members: 0 }, changes: {}, newPeople: [], topics: [], liveNow: [], streamed: [], across: [] });
+assert.ok(first.includes('The last two days') && !first.includes('Since you were here'), first.slice(0, 200));
+assert.ok(first.includes('Nothing new in the last two days'), 'and says nothing came in the same words');
 console.log('digest rows: whole words, faces with +N, a take with its headline and quote, what each streamed');

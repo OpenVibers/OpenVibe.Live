@@ -136,9 +136,12 @@ const acrossCard = (x) => `<a class="dac${x.thumb ? ' has-thumb' : ''}" href="${
 function render(d) {
     const active = d.stats.streams || d.stats.takes || d.stats.new_follows || d.stats.chat_lines || d.stats.new_members || d.liveNow.length || d.streamed.length || d.topics.length || d.across.length;
     const since = age(d.since);
+    // A first visit has no "since you were here": the window is the last two days, said in those words.
+    const head = d.first ? 'The last two days' : `Since you were here <span>· ${esc(since)}</span>`;
+    const nothing = d.first ? 'Nothing new in the last two days' : `Nothing new since ${esc(since)}`;
     if (!active) {
         const next = d.nextStream;
-        return `<div class="digest-head"><h2 class="digest-title">Since you were here <span>· ${esc(since)}</span></h2></div><p class="digest-empty">Nothing new since ${esc(since)}${next ? `. Next up: <a href="${profile(next)}">${whole(next.title, 70)} with ${name(next)}</a> ${esc(until(next.starts_at))}` : '.'}</p>`;
+        return `<div class="digest-head"><h2 class="digest-title">${head}</h2></div><p class="digest-empty">${nothing}${next ? `. Next up: <a href="${profile(next)}">${whole(next.title, 70)} with ${name(next)}</a> ${esc(until(next.starts_at))}` : '.'}</p>`;
     }
     const st = d.stats;
     const third = ['fa-heart', 'New follows', st.new_follows, d.changes.new_follows];
@@ -178,7 +181,7 @@ function render(d) {
     }).join('');
     const across = d.across.length ? `<section class="digest-section digest-across"><h3>Across OpenVibe</h3><div class="dac-row">${d.across.map(acrossCard).join('')}`
         + '<button type="button" class="dac dac-more" data-ov-menu="feed"><span class="dac-glyph" aria-hidden="true"><i class="fa-solid fa-layer-group"></i></span><span class="dac-title">Everything new, in the Feed</span></button></div></section>' : '';
-    return `<div class="digest-head"><h2 class="digest-title">Since you were here <span>· ${esc(since)}</span></h2></div><div class="digest-tiles">${tiles}</div>${topics ? `<section class="digest-section"><h3>What they talked about</h3>${topics}</section>` : ''}${people ? `<section class="digest-section"><h3>Who streamed</h3>${people}</section>` : ''}${across}`;
+    return `<div class="digest-head"><h2 class="digest-title">${head}</h2></div><div class="digest-tiles">${tiles}</div>${topics ? `<section class="digest-section"><h3>What they talked about</h3>${topics}</section>` : ''}${people ? `<section class="digest-section"><h3>Who streamed</h3>${people}</section>` : ''}${across}`;
 }
 
 module.exports = { render, selectTopics, pickAcross };
