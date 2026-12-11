@@ -903,21 +903,67 @@ function renderFullscreenChatRecent() {
     const { messages } = getFullscreenChatEls();
     if (!messages) return;
     messages.innerHTML = '';
-    _fullscreenChatRecent.slice(-FULLSCREEN_CHAT_MAX_MESSAGES).forEach(entry => {
+    _fullscreenChatRecent.slice(-(_fsPortrait() ? FULLSCREEN_CHAT_MAX_MESSAGES * 6 : FULLSCREEN_CHAT_MAX_MESSAGES)).forEach(entry => {
         const el = document.createElement('div');
         el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
         el.innerHTML = entry.html;
         messages.appendChild(el);
         scheduleFullscreenChatFade(el);
     });
+    // Upright the list has its own space and scrolls: it opens at the newest, as the chat beside the player does.
+    if (_fsPortrait()) messages.scrollTop = messages.scrollHeight;
 }
+
+/* 12-11 (the owner on a phone: "Chat needs to be more aware of other elements"; "there's space on mobile to just have
+   the chat at the bottom"; "in full screen there should be like a button … to make it appear"; "controls are kind of
+   massive"). Held upright, the picture sits at the top at the stream's own shape and the chat fills the space under it:
+   its messages stay and scroll (no fading), the composer at the bottom, never over the player's bar. Held sideways on a
+   phone, the chat waits behind a Chat button on the bar (a count of new messages on it); on a computer it is as before. */
+const _fsPortrait = () => !!(window.matchMedia && window.matchMedia('(orientation: portrait)').matches);
+const _fsPhoneSideways = () => !!(window.matchMedia && window.matchMedia('(orientation: landscape) and (pointer: coarse)').matches);
+let _fsChatNew = 0;
+
+function _fsSyncShape() {
+    const { container } = getFullscreenChatEls();
+    const v = document.getElementById('video-element');
+    if (!container) return;
+    const ar = v && v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : 16 / 9;
+    container.style.setProperty('--fs-ar', String(Math.max(0.5, Math.min(3, ar))));
+}
+
+function _fsChatNewCount(n) {
+    _fsChatNew = n;
+    const badge = document.getElementById('fs-chat-new');
+    if (badge) { badge.hidden = !n; badge.textContent = n > 99 ? '99+' : String(n); }
+}
+
+function toggleFullscreenChatPanel(force) {
+    const { container } = getFullscreenChatEls();
+    const btn = document.getElementById('btn-fs-chat');
+    if (!container) return;
+    const show = force === undefined ? container.classList.contains('fs-chat-hidden') : !!force;
+    container.classList.toggle('fs-chat-hidden', !show);
+    if (btn) { btn.setAttribute('aria-pressed', show ? 'true' : 'false'); btn.setAttribute('aria-label', show ? 'Hide chat' : 'Show chat'); }
+    if (show) { _fsChatNewCount(0); renderFullscreenChatRecent(); markFullscreenChatActivity(); }
+}
+window.toggleFullscreenChatPanel = toggleFullscreenChatPanel;
 
 function updateFullscreenChatOverlayState() {
     const { container, overlay, input } = getFullscreenChatEls();
     if (!container || !overlay) return;
 
     const active = isFullscreenChatActive();
+    const was = container.classList.contains('fs-chat-enabled');
     container.classList.toggle('fs-chat-enabled', active);
+    if (active) {
+        _fsSyncShape();
+        // Entering full screen sideways on a phone: the chat waits behind its button; upright it is always there.
+        if (!was) toggleFullscreenChatPanel(!_fsPhoneSideways());
+        else if (_fsPortrait()) toggleFullscreenChatPanel(true);
+    } else {
+        container.classList.remove('fs-chat-hidden');
+        _fsChatNewCount(0);
+    }
     if (!active) {
         container.classList.remove('fs-chat-idle');
         overlay.setAttribute('aria-hidden', 'true');
@@ -933,6 +979,8 @@ function updateFullscreenChatOverlayState() {
 
 function scheduleFullscreenChatFade(el) {
     if (!el) return;
+    // Upright, the chat has its own space under the picture: its messages stay, like the chat beside the player.
+    if (_fsPortrait()) return;
     if (el._fadeTimer) clearTimeout(el._fadeTimer);
     if (el._removeTimer) clearTimeout(el._removeTimer);
     el.classList.remove('is-fading');
@@ -945,6 +993,7 @@ function scheduleFullscreenChatFade(el) {
 }
 
 function queueFullscreenChatEntry(entry) {
+    { const { container } = getFullscreenChatEls(); if (container && container.classList.contains('fs-chat-hidden') && isFullscreenChatActive()) _fsChatNewCount(_fsChatNew + 1); }
     if (!entry?.html) return;
     _fullscreenChatRecent.push(entry);
     if (_fullscreenChatRecent.length > FULLSCREEN_CHAT_MAX_MESSAGES * 2) {
@@ -958,11 +1007,16 @@ function queueFullscreenChatEntry(entry) {
     const el = document.createElement('div');
     el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
     el.innerHTML = entry.html;
+    // Upright: follow the newest unless the viewer scrolled up to read.
+    const upright = _fsPortrait();
+    const atEnd = !upright || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
     messages.appendChild(el);
 
-    while (messages.children.length > FULLSCREEN_CHAT_MAX_MESSAGES) {
+    const keep = upright ? FULLSCREEN_CHAT_MAX_MESSAGES * 6 : FULLSCREEN_CHAT_MAX_MESSAGES;
+    while (messages.children.length > keep) {
         messages.firstElementChild?.remove();
     }
+    if (upright && atEnd) messages.scrollTop = messages.scrollHeight;
 
     scheduleFullscreenChatFade(el);
 }
@@ -987,6 +1041,9 @@ function buildFullscreenChatEntry(msg) {
 
 function setupFullscreenChatOverlay() {
     document.addEventListener('fullscreenchange', updateFullscreenChatOverlayState);
+    // Turning the phone moves the chat (under the picture, or behind its button); a new stream shape moves the picture.
+    try { window.matchMedia('(orientation: portrait)').addEventListener('change', updateFullscreenChatOverlayState); } catch { /* an older browser */ }
+    document.getElementById('video-element')?.addEventListener('resize', () => { if (isFullscreenChatActive()) _fsSyncShape(); });
     document.addEventListener('keydown', () => {
         if (isFullscreenChatActive()) markFullscreenChatActivity();
     }, { passive: true });

@@ -2497,3 +2497,70 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
     #page-channel .ch-actions--owner { flex-wrap: wrap; }
     #page-channel .ch-actions--owner .ch-action { flex: 1 1 auto; }
 }
+
+/* ── Full screen on a phone (12-11; the owner: "Chat needs to be more aware of other elements", "there's space on mobile
+   to just have the chat at the bottom", "a button … to make it appear", "controls are kind of massive"). chat.js
+   sets --fs-ar to the stream's shape. ── */
+#page-channel .vc-fs-chat { display: none; position: relative; }
+#page-channel .video-container:fullscreen.fs-chat-enabled .vc-fs-chat { display: inline-flex; }
+#page-channel .vc-fs-chat-new {
+    position: absolute; top: 2px; right: 0; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+    background: var(--accent); color: #fff; font-size: 0.62rem; font-weight: 800; line-height: 16px; text-align: center;
+}
+#page-channel .video-container:fullscreen.fs-chat-hidden .fullscreen-chat-overlay { display: none; }
+@media (orientation: portrait) {
+    #page-channel .video-container:fullscreen.fs-chat-enabled {
+        --fs-top: env(safe-area-inset-top, 0px);
+        --fs-video-h: min(calc(100vw / var(--fs-ar, 1.7778)), 62vh);
+    }
+    /* Upright the chat is always there: no button. */
+    #page-channel .video-container:fullscreen.fs-chat-enabled .vc-fs-chat { display: none; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled #video-element,
+    #page-channel .video-container:fullscreen.fs-chat-enabled #video-canvas {
+        position: absolute; top: var(--fs-top); left: 0; width: 100%; height: var(--fs-video-h);
+    }
+    /* The player's bar stays on the picture, under its bottom edge's gradient. */
+    #page-channel .video-container:fullscreen.fs-chat-enabled .video-overlay {
+        top: var(--fs-top); bottom: auto; height: var(--fs-video-h);
+        display: flex; flex-direction: column; justify-content: flex-end;
+    }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-overlay {
+        inset: auto 0 0 0; top: calc(var(--fs-top) + var(--fs-video-h));
+        padding: 10px max(12px, env(safe-area-inset-left, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-right, 0px));
+        align-items: stretch; justify-content: flex-end; gap: 8px;
+        background: linear-gradient(180deg, rgba(6, 8, 14, 0.72), rgba(6, 8, 14, 0.9));
+    }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-messages {
+        width: 100%; flex: 1 1 auto; min-height: 0; margin: 0; gap: 6px;
+        overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; scrollbar-width: none;
+    }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-messages > :first-child { margin-top: auto; }
+    /* One line a message, as in the chat beside the player: the name, then the words. */
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-msg {
+        padding: 4px 8px; border-radius: 10px; box-shadow: none; font-size: 0.9rem; line-height: 1.4;
+        background: transparent; border-color: transparent; backdrop-filter: none;
+    }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-meta { display: inline-flex; margin: 0 6px 0 0; vertical-align: baseline; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-text { display: inline; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-msg.donation { background: rgba(96, 70, 22, 0.5); }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-msg.is-fading { opacity: 1; transform: none; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-chrome,
+    #page-channel .video-container:fullscreen.fs-chat-enabled.fs-chat-idle .fullscreen-chat-chrome { width: 100%; margin: 0; opacity: 1; transform: none; pointer-events: auto; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-header { display: none; }
+}
+/* Sideways on a phone, the chat that was asked for is a narrower panel at the right; the bar keeps its width. */
+@media (orientation: landscape) and (pointer: coarse) {
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-overlay { padding: 10px max(10px, env(safe-area-inset-right, 0px)) 64px 10px; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-messages,
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-chrome { width: min(340px, 42vw); }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-header { display: none; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-msg { padding: 5px 9px; border-radius: 10px; font-size: 0.86rem; line-height: 1.35; box-shadow: none; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-meta { display: inline-flex; margin: 0 6px 0 0; }
+    #page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-text { display: inline; }
+}
+/* The bar in full screen on a phone: smaller buttons and glyphs, the same reach. */
+@media (pointer: coarse) {
+    #page-channel .video-container:fullscreen .video-controls { gap: 2px; padding-block: 4px; }
+    #page-channel .video-container:fullscreen .vc-btn { width: 40px; height: 40px; min-width: 40px; font-size: 0.92rem; }
+    #page-channel .video-container:fullscreen .viewer-badge, #page-channel .video-container:fullscreen .uptime-badge { font-size: 0.76rem; }
+}
