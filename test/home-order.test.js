@@ -35,6 +35,12 @@ check('Live Now is the first section after the hero', () => {
     }
 });
 
+check('the Live Now header sits above the featured stream (the owner, 12-11: "header should go above feature")', () => {
+    const header = at('<span id="live-count"');
+    assert.ok(header < at('id="home-featured"'), 'the Live Now header before the featured stream');
+    assert.ok(at('id="home-featured"') < at('id="stream-grid-live"'), 'the featured stream before the Live Now grid');
+});
+
 check('the creator rows sit above the introduction (tour and About banner)', () => {
     const intro = Math.min(at('id="home-tour-mount"'), at('id="home-cta-banner"'));
     for (const id of ['stream-grid-recent', 'home-recent-vods-grid', 'home-clips-grid', 'home-pastes-list']) {
