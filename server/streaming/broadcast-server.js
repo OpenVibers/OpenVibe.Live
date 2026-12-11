@@ -587,22 +587,26 @@ class BroadcastServer extends EventEmitter {
             };
             last = { at, video: h.video, audio: h.audio };
             this.safeSend(ws, report);
-            // 12-11 (the owner on a phone: "freezes on first frame anytime I try and go live"): Android stops a browser
-            // tab's camera while the streamer is in another app and keeps its microphone, so viewers sat on a frozen
-            // picture with sound and no word why (streams 3293 and 3294: 18, 24 and 45 s at a time). Video that stops
-            // while sound flows is a paused picture: the players say so, and say when it is back.
-            const vk = report.video.kbps;
-            const ak = report.audio.kbps;
-            if (vk != null) {
-                const paused = !!(report.video.present && vk < 1 && ak != null && ak > 0);
-                if (paused !== !!room._videoPaused) {
-                    room._videoPaused = paused;
-                    console.log(`[Broadcast] stream ${streamId}: the picture ${paused ? 'paused (no video, the sound goes on)' : 'is back'}`);
-                    for (const [, viewerWs] of room.viewers) this.safeSend(viewerWs, { type: 'video-paused', paused });
-                }
-            }
+            this._notePicturePause(streamId, room, report);
         }, 5000);
         if (room._ingestTimer.unref) room._ingestTimer.unref();
+    }
+
+    /**
+     * 12-11 (the owner on a phone: "freezes on first frame anytime I try and go live"): Android stops a browser tab's
+     * camera while the streamer is in another app and keeps its microphone, so viewers sat on a frozen picture with sound
+     * and no word why (streams 3293 and 3294: 18, 24 and 45 s at a time). Video that stops as sound flows on is a paused
+     * picture: the players say so, and say when it is back.
+     */
+    _notePicturePause(streamId, room, report) {
+        const vk = report.video.kbps;
+        const ak = report.audio.kbps;
+        if (vk == null) return;
+        const paused = !!(report.video.present && vk < 1 && ak != null && ak > 0);
+        if (paused === !!room._videoPaused) return;
+        room._videoPaused = paused;
+        console.log(`[Broadcast] stream ${streamId}: the picture ${paused ? 'paused (no video, the sound goes on)' : 'is back'}`);
+        room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'video-paused', paused }));
     }
 
     _stopIngestHealth(room) {
