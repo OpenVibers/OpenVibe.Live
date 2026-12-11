@@ -44,9 +44,9 @@ async function main() {
 
         await t.aggregate();
         const hour = await d.maybe("SELECT pageviews, api_calls, bot_hits, error_count FROM analytics_hourly WHERE service = 'live' ORDER BY hour DESC LIMIT 1");
-        assert.deepStrictEqual([hour.pageviews, hour.api_calls, hour.bot_hits, hour.error_count].map(Number), [1, 3, 3, 1], 'the hour keeps the raw rollup\'s counters');
+        assert.deepStrictEqual([hour.pageviews, hour.api_calls, hour.bot_hits, hour.error_count].map(Number), [0, 3, 3, 1], 'the hour keeps the raw rollup\'s counters (page views are people\'s only since openvibe-shared 4.397.0; the bot\'s is in bot_hits)');
         const day = await d.maybe("SELECT pageviews, api_calls, bot_hits, error_count FROM analytics_daily WHERE service = 'live' ORDER BY date DESC LIMIT 1");
-        assert.deepStrictEqual([day.pageviews, day.api_calls, day.bot_hits, day.error_count].map(Number), [1, 3, 3, 1], 'the day too');
+        assert.deepStrictEqual([day.pageviews, day.api_calls, day.bot_hits, day.error_count].map(Number), [0, 3, 3, 1], 'the day too');
 
         const stats = await t.getStats({ hours: 6 });
         // A sub-day summary's pageviews are people's only; bots are in total_bot_hits, including the counted API calls.
