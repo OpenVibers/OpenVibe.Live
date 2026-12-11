@@ -5752,8 +5752,8 @@ function speakTTS(text, voiceFX, username) {
     if (cleanText.length > _ttsMax) cleanText = cleanText.slice(0, _ttsMax);
     // 12-11: openvibe-shared's speech engine where the navbar has loaded it (pieces under Chrome's 15-second cut, a stuck
     // end given up, the engine opened by the first tap); the browser's own otherwise.
-    if (window.OVCompat && OVCompat.speech && OVCompat.speech.available) {
-        OVCompat.speech.speak(cleanText, { rate: voiceFX?.rate || 1, pitch: voiceFX?.pitch || 1, volume: (chatSettings.ttsVolume || 80) / 100 });
+    if (window.OVCompat && window.OVCompat.speech && window.OVCompat.speech.available) {
+        window.OVCompat.speech.speak(cleanText, { rate: voiceFX?.rate || 1, pitch: voiceFX?.pitch || 1, volume: (chatSettings.ttsVolume || 80) / 100 });
         return;
     }
     const utter = new SpeechSynthesisUtterance(cleanText);

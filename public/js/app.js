@@ -518,7 +518,7 @@ function toast(msg, type = 'info') {
 
 /**
  * Copy words on every browser (12-11: copy buttons called navigator.clipboard bare, and did nothing where it is missing
- * or refused: an app's built-in browser, an older WebView, an embed without the permission). openvibe-shared's OVCompat
+ * or refused: an app's built-in browser, an older WebView, an embed without the permission). openvibe-shared's window.OVCompat
  * when the navbar has loaded it, else the Clipboard API, else the copy command. With `said`, a toast says what happened.
  * → Promise<boolean>
  */
@@ -535,7 +535,7 @@ function copyWords(text, said) {
         } catch { return false; }
     };
     let p;
-    if (window.OVCompat && typeof OVCompat.copy === 'function') p = OVCompat.copy(s);
+    if (window.OVCompat && typeof window.OVCompat.copy === 'function') p = window.OVCompat.copy(s);
     else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext !== false) {
         p = navigator.clipboard.writeText(s).then(() => true, () => legacy());
     } else p = Promise.resolve(legacy());

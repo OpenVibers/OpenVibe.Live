@@ -1730,7 +1730,7 @@ function _goLiveErrorWords(e) {
     if (name === 'NotReadableError' || name === 'AbortError') return 'Another app is using your camera or microphone. Close it, then try again.';
     // 12-11: an app's built-in browser (Instagram, TikTok …) or an old WebView has no camera API at all.
     if (name === 'NotSupportedError' || !(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function')) {
-        const app = window.OVCompat && OVCompat.inApp ? OVCompat.inApp() : '';
+        const app = window.OVCompat && window.OVCompat.inApp ? window.OVCompat.inApp() : '';
         return app ? `${app === 'an app' ? 'This app' : app}'s built-in browser can't use your camera or microphone. Open openvibe.live in Chrome or Safari to go live.`
             : "This browser can't use a camera or microphone. Open openvibe.live in a current Chrome, Firefox, Edge or Safari to go live.";
     }
@@ -5821,10 +5821,10 @@ function processTTSQueue() {
     // 12-11: openvibe-shared's speech engine where the navbar has loaded it: long messages in pieces under Chrome's
     // 15-second cut, an end that never comes given up (the queue stalled for good on some Android browsers), and the
     // engine opened by the first tap.
-    if (window.OVCompat && OVCompat.speech && OVCompat.speech.available) {
-        const cap = dur > 0 ? setTimeout(() => OVCompat.speech.cancel(), dur * 1000) : null;
+    if (window.OVCompat && window.OVCompat.speech && window.OVCompat.speech.available) {
+        const cap = dur > 0 ? setTimeout(() => window.OVCompat.speech.cancel(), dur * 1000) : null;
         const vi = parseInt(s.ttsVoice);
-        OVCompat.speech.speak(text, { volume: s.ttsVolume / 1000, pitch: s.ttsPitch / 100, rate: s.ttsRate / 10, voice: isNaN(vi) ? undefined : vi })
+        window.OVCompat.speech.speak(text, { volume: s.ttsVolume / 1000, pitch: s.ttsPitch / 100, rate: s.ttsRate / 10, voice: isNaN(vi) ? undefined : vi })
             .then(() => { if (cap) clearTimeout(cap); ttsSpeaking = false; processTTSQueue(); });
         return;
     }
