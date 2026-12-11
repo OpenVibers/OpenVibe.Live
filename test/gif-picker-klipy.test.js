@@ -28,6 +28,10 @@ const src = fs.readFileSync(path.join(root, 'public', 'js', 'gif-picker.js'), 'u
     assert.strictEqual(vm.runInContext('Object.values(_gifProviders).some(Boolean)', ctx), true, 'so the picker is configured');
     assert.strictEqual(vm.runInContext("_getGifProviderLabel('klipy')", ctx), 'KLIPY', 'the footer says Powered by KLIPY');
     assert.strictEqual(vm.runInContext("isAllowedGifUrl('https://static.klipy.com/ii/abc/1e/07/x.gif')", ctx), true, "KLIPY's pictures render in chat");
+    // 12-11: a pasted Tenor or Giphy link becomes a [gif:] of their media file (OpenVibe.Chat gif-links.js); the page lets it load.
+    const csp = require('fs').readFileSync(require('path').join(__dirname, '../server/index.js'), 'utf8');
+    assert.ok(csp.includes('"https://*.tenor.com", "https://*.giphy.com"'), 'Tenor and Giphy pictures may load in chat');
+    assert.strictEqual(vm.runInContext("isAllowedGifUrl('https://media1.tenor.com/m/qyJeguT5F4IAAAAC/smoking-crackhead.gif')", ctx), true);
     assert.strictEqual(vm.runInContext("isAllowedGifUrl('https://evil.example/x.gif')", ctx), false, 'other hosts still do not');
 
     // a server that names a provider it has not enabled: the first enabled one is used instead

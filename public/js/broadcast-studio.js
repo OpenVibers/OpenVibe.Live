@@ -377,7 +377,7 @@
         const copy = el('button', { type: 'button', class: 'bcs-gl-copy' }, icon('fa-copy'), el('span', { text: ' Copy link' }));
         const close = el('button', { type: 'button', class: 'bcs-gl-x', 'aria-label': 'Close' }, icon('fa-xmark'));
         const sub = el('p', { class: 'bcs-gl-sub', text: 'Share this link. It always opens your stream:' });
-        const code = el('code', { text: url.replace(/^https?:\/\//, '') });
+        const code = el('code', { text: (window.brandedAddress || ((u) => String(u).replace(/^https?:\/\//, '')))(url) });
         const bar = el('i');
         const card = el('div', { class: 'bcs-livecard', role: 'status', 'aria-live': 'polite' },
             el('div', { class: 'bcs-gl-burst', 'aria-hidden': 'true' }, ...Array.from({ length: 10 }, (_, i) => el('i', { style: `--a:${i * 36}deg;--d:${(i % 3) * 50}ms` }))),
@@ -791,7 +791,7 @@
         const sheet = el('div', { class: 'bcs-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'bcs-sheet-title' },
             el('div', { class: 'bcs-grab', 'aria-hidden': 'true' }),
             el('div', { class: 'bcs-sheet-head' },
-                el('div', { class: 'bcs-sheet-who' }, el('b', { id: 'bcs-sheet-title', text: title }), user ? el('small', { text: `openvibe.live/@${user}` }) : null),
+                el('div', { class: 'bcs-sheet-who' }, el('b', { id: 'bcs-sheet-title', text: title }), user ? el('small', { text: `OpenVibe.Live/@${user}` }) : null),
                 el('button', { type: 'button', class: 'bcs-chip bcs-chip-strong', onclick: share }, icon('fa-link'), ' Copy link'),
                 el('button', { type: 'button', class: 'bcs-x', 'aria-label': 'Close', onclick: closeSheet }, icon('fa-xmark'))),
             grid, typeof applyBroadcastQuality === 'function' ? videoSection() : null, voice, st.parked.length ? restreams : null);
