@@ -1190,7 +1190,7 @@ async function resumeStreamView(stream) {
         setNavLiveIndicator(true);
         updateWorkspaceLiveStatus();
         showBrowserBroadcast();
-        populateDeviceLists(); populateTTSVoices(); syncSettingsUI();
+        _bcOptional(populateDeviceLists, populateTTSVoices, syncSettingsUI);
         ensureBroadcastChat(stream.id);
         if (typeof refreshChatTTSContext === 'function') refreshChatTTSContext();
         startHeartbeat(stream.id);
@@ -1642,7 +1642,7 @@ async function createNewStream() {
                 saveBroadcastSettings();
             }
 
-            showBrowserBroadcast(); populateDeviceLists(); populateTTSVoices(); syncSettingsUI();
+            showBrowserBroadcast(); _bcOptional(populateDeviceLists, populateTTSVoices, syncSettingsUI);
             _syncScreenShareUI();
             ensureBroadcastChat(streamData.id);
 
@@ -1692,7 +1692,7 @@ async function createNewStream() {
             toast('Stream created — start FFmpeg with the command below', 'success');
         }
     } catch (e) {
-        toast(e.message || 'Failed to create stream', 'error');
+        toast(_goLiveErrorWords(e), 'error');
         // Diagnostic: log the error to server so we can see it in logs
         fetch('/api/streams/diag-log', {
             method: 'POST',
@@ -1713,6 +1713,23 @@ async function createNewStream() {
             api(`/streams/${_diagStreamId}`, { method: 'DELETE' }).catch(() => {});
         }
     }
+}
+
+/** Panel setup that a stream does not need (device lists, voices, the settings form): each runs on its own, and a browser
+ *  that lacks something it uses loses that one panel, never the stream (12-11). */
+function _bcOptional(...steps) {
+    for (const step of steps) { try { step(); } catch (e) { console.warn('[Broadcast] optional setup failed:', step.name, e && e.message); } }
+}
+
+/** What a failed go-live says to the person (12-11: "speechSynthesis is not defined" was shown seven times): the camera's
+ *  own refusals in plain words, anything of ours as ours. */
+function _goLiveErrorWords(e) {
+    const name = e && e.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') return 'Your browser blocked the camera or microphone. Allow them for openvibe.live in the site settings, then try again.';
+    if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'No camera or microphone was found. Plug one in or pick another in the settings, then try again.';
+    if (name === 'NotReadableError' || name === 'AbortError') return 'Another app is using your camera or microphone. Close it, then try again.';
+    if (name === 'ReferenceError' || name === 'TypeError' || name === 'SyntaxError' || !e || !e.message) return 'Going live stopped because of a problem on our page in this browser. We have been told about it. Try again, or use Chrome or Firefox.';
+    return e.message;
 }
 
 /* ── Show Method-Specific Panels ─────────────────────────────── */
@@ -2033,11 +2050,16 @@ async function endSetupStream() {
 
 /* Device enumeration functions → broadcast-devices.js */
 /* ── TTS Voice Population ─────────────────────────────────────── */
+// The browser's speech engine, or null where it has none (12-11: @thedonald's Android browser has no speechSynthesis; the
+// bare global threw "speechSynthesis is not defined" while going live, seven times, and each stream ended in a second).
+function _bcSpeech() { return (typeof window !== 'undefined' && window.speechSynthesis) || null; }
 function populateTTSVoices() {
     const select = document.getElementById('bc-ttsVoice');
     if (!select) return;
+    const speech = _bcSpeech();
+    if (!speech) { select.innerHTML = '<option value="">Not available in this browser</option>'; select.disabled = true; return; }
     const loadVoices = () => {
-        const voices = speechSynthesis.getVoices();
+        const voices = speech.getVoices();
         select.innerHTML = '';
         voices.forEach((v, i) => {
             const opt = document.createElement('option'); opt.value = i;
@@ -2046,7 +2068,7 @@ function populateTTSVoices() {
         if (broadcastState.settings.ttsVoice) select.value = broadcastState.settings.ttsVoice;
     };
     loadVoices();
-    if (speechSynthesis.onvoiceschanged !== undefined) speechSynthesis.onvoiceschanged = loadVoices;
+    if (speech.onvoiceschanged !== undefined) speech.onvoiceschanged = loadVoices;
 }
 
 /* ── Sync Settings UI ────────────────────────────────────────── */
@@ -5696,7 +5718,7 @@ function testTTS() {
     }
 }
 function cancelTTS() {
-    speechSynthesis.cancel(); ttsQueue = []; ttsSpeaking = false;
+    const speech = _bcSpeech(); if (speech) speech.cancel(); ttsQueue = []; ttsSpeaking = false;
     _bcTtsAudioQueue = []; _bcTtsAudioPlaying = false;
     toast('TTS reset', 'info');
 }
@@ -5788,17 +5810,19 @@ function _processBcTtsAudioQueue() {
 
 function processTTSQueue() {
     if (ttsSpeaking || ttsQueue.length === 0) return;
+    const speech = _bcSpeech();
+    if (!speech || typeof SpeechSynthesisUtterance === 'undefined') { ttsQueue = []; return; }   // no speech engine: nothing is read aloud
     ttsSpeaking = true;
     const text = ttsQueue.shift(); const s = broadcastState.settings;
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.volume = s.ttsVolume / 1000; utterance.pitch = s.ttsPitch / 100; utterance.rate = s.ttsRate / 10;
-    const voices = speechSynthesis.getVoices(); const voiceIdx = parseInt(s.ttsVoice);
+    const voices = speech.getVoices(); const voiceIdx = parseInt(s.ttsVoice);
     if (!isNaN(voiceIdx) && voices[voiceIdx]) utterance.voice = voices[voiceIdx];
     const dur = parseInt(s.ttsDuration) || 0; let timeout = null;
-    if (dur > 0) timeout = setTimeout(() => speechSynthesis.cancel(), dur * 1000);
+    if (dur > 0) timeout = setTimeout(() => speech.cancel(), dur * 1000);
     utterance.onend = () => { if (timeout) clearTimeout(timeout); ttsSpeaking = false; processTTSQueue(); };
     utterance.onerror = () => { if (timeout) clearTimeout(timeout); ttsSpeaking = false; processTTSQueue(); };
-    speechSynthesis.speak(utterance);
+    speech.speak(utterance);
 }
 
 function cancelSounds() { toast('Sounds reset', 'info'); }
