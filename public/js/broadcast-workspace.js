@@ -487,7 +487,7 @@ function _wsRenderPanel() {
                     <small class="gl-go-sub" id="gl-go-sub"${browserMode !== 'screen' && !window._glCameraAllowed ? '' : ' hidden'}>${browserMode === 'mic_only' ? 'Turns on your microphone first' : 'Turns on your camera first'}</small>
                 </button>
                 ${browserMode === 'screen' ? '' : `<button type="button" class="gl-test-btn" id="gl-test-btn" onclick="_glTestPrivately()">
-                    <i class="fa-solid fa-circle-dot" aria-hidden="true"></i><span id="gl-test-label">Test privately</span><small>10 seconds, only on this device</small>
+                    <i class="fa-solid fa-circle-dot" aria-hidden="true"></i><span id="gl-test-label">Test privately</span><small>30 seconds, only you see it</small>
                 </button>`}
                 </div>
                 <p class="bc-create-reassurance" style="margin-top:6px;font-size:0.82rem">
@@ -1576,9 +1576,98 @@ function _glTestType(audioOnly) {
 
 function _glTestLabel(text) { const l = document.getElementById('gl-test-label'); if (l) l.textContent = text; }
 
+/* ── Test privately in the studio (12-11; the owner: "make the test privately thing actually use the main UI … it full
+   screens it … give them like 30 [seconds] … they can stop it early in the top right … the end stream button becomes the
+   end test button … if they adjust their settings or camera … in that test mode, it will save … so that when they go live,
+   it'll be like the correct setting"). On a phone the test is the live studio's own look, full screen, for 30 s: the
+   picture as viewers will get it, a microphone meter, Flip, Mute, Camera and Settings acting on the card's camera (so
+   every change is the one going live uses), and End test where End is. Nothing is sent anywhere. ── */
+const _GL_TEST_SECONDS = 30;
+let _glTS = null;   // { root, video, timer, left, meter, poll }
+const _glTestOnPhone = () => !!(window.matchMedia && window.matchMedia('(max-width: 760px), (pointer: coarse) and (max-height: 520px)').matches);
+
+function _glTestStudio() {
+    if (_glTS) { _glTestStudioEnd(); return; }
+    const stream = _glPv.stream;
+    const e = (tag, attrs = {}, ...kids) => {
+        const n = document.createElement(tag);
+        Object.entries(attrs).forEach(([k, v]) => { if (k === 'text') n.textContent = v; else if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v); });
+        kids.filter(Boolean).forEach((k) => n.append(k));
+        return n;
+    };
+    const ic = (name) => e('i', { class: `fa-solid ${name}`, 'aria-hidden': 'true' });
+    const btn = (act, icon, label, fn) => e('button', { type: 'button', class: 'bcs-btn', 'data-act': act, onclick: fn }, e('span', { class: 'bcs-ico' }, ic(icon)), e('span', { class: 'bcs-lbl', text: label }));
+    const video = e('video', { class: 'bcs-test-video', muted: '', playsinline: '', autoplay: '', 'aria-label': 'Your camera, as viewers will get it' });
+    video.muted = true;
+    const left = e('span', { class: 'bcs-live-t', text: `0:${String(_GL_TEST_SECONDS).padStart(2, '0')}` });
+    const level = e('span', { class: 'bcs-test-lvl-fill' });
+    const top = e('div', { class: 'bcs-top' },
+        e('div', { class: 'bcs-top-l' },
+            e('span', { class: 'bcs-live bcs-test-pill', role: 'status' }, e('span', { class: 'bcs-live-dot', 'aria-hidden': 'true' }), e('span', { text: 'Test' }), left),
+            e('span', { class: 'bcs-pill bcs-test-only' }, ic('fa-lock'), e('b', { text: 'Only you' }))),
+        e('div', { class: 'bcs-top-r' },
+            e('span', { class: 'bcs-pill bcs-test-lvl', title: 'Your microphone', 'aria-label': 'Microphone level' }, ic('fa-microphone'), e('span', { class: 'bcs-test-lvl-bar' }, level)),
+            e('button', { type: 'button', class: 'bcs-end', onclick: () => _glTestStudioEnd() }, 'End test')));
+    const track = (kind) => (_glPv.stream ? (kind === 'audio' ? _glPv.stream.getAudioTracks() : _glPv.stream.getVideoTracks())[0] : null);
+    const toggle = (kind, b) => { const t = track(kind); if (!t) return; t.enabled = !t.enabled; b.classList.toggle('is-off', !t.enabled); };
+    const rail = e('div', { class: 'bcs-rail', role: 'toolbar', 'aria-label': 'Test controls', 'aria-orientation': 'vertical' },
+        btn('flip', 'fa-camera-rotate', 'Flip', () => _glPreviewControl('flip')),
+        btn('mic', 'fa-microphone', 'Mic', (ev) => toggle('audio', ev.currentTarget)),
+        btn('cam', 'fa-video', 'Camera', (ev) => toggle('video', ev.currentTarget)),
+        btn('more', 'fa-sliders', 'Settings', () => _glPreviewControl('more')));
+    const note = e('p', { class: 'bcs-test-note', text: 'Change anything here: Go live uses it.' });
+    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Test privately' }, top, rail, note);
+    document.body.append(video, root);
+    document.body.classList.add('bc-testing');
+    _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0 };
+    // The picture follows the card's camera (Flip and Settings reopen it); mirrored as the preview is.
+    const follow = () => {
+        if (!_glTS) return;
+        if (video.srcObject !== _glPv.stream) {
+            video.srcObject = _glPv.stream || null;
+            video.play().catch(() => {});
+            if (_glTS.meter) { try { _glTS.meter(); } catch { /* */ } _glTS.meter = null; }
+            if (_glPv.stream && window.OVCapture && typeof OVCapture.meter === 'function') {
+                try { _glTS.meter = OVCapture.meter(_glPv.stream, (v) => { level.style.width = `${Math.round(Math.min(1, v * 1.6) * 100)}%`; }); } catch { /* no meter */ }
+            }
+        }
+        const facing = document.getElementById('bc-create-camera')?.selectedOptions[0]?.dataset.facing || 'user';
+        let mirror = false;
+        try { mirror = localStorage.getItem('ov_bc_mirror_preview') === '1' && facing === 'user'; } catch { /* */ }
+        video.classList.toggle('bcs-mirror', mirror);
+    };
+    follow();
+    _glTS.poll = setInterval(follow, 500);
+    _glTS.timer = setInterval(() => {
+        if (!_glTS) return;
+        _glTS.left -= 1;
+        left.textContent = `0:${String(Math.max(0, _glTS.left)).padStart(2, '0')}`;
+        if (_glTS.left <= 0) _glTestStudioEnd();
+    }, 1000);
+    if (!stream) _glTestLabel('Turning on the camera…');
+}
+
+function _glTestStudioEnd() {
+    if (!_glTS) return;
+    clearInterval(_glTS.timer);
+    clearInterval(_glTS.poll);
+    if (_glTS.meter) { try { _glTS.meter(); } catch { /* */ } }
+    ['audio', 'video'].forEach((k) => { const t = _glPv.stream && (k === 'audio' ? _glPv.stream.getAudioTracks() : _glPv.stream.getVideoTracks())[0]; if (t) t.enabled = true; });
+    _glTS.video.srcObject = null;
+    _glTS.video.remove();
+    _glTS.root.remove();
+    _glTS = null;
+    document.body.classList.remove('bc-testing');
+    _glCloseDeviceSheet();
+    _glTestLabel('Test privately');
+    if (typeof toast === 'function') toast('Test done. Your camera and settings stay as you left them for going live.', 'success');
+}
+
 function _glTestPrivately() {
+    if (_glTS) { _glTestStudioEnd(); return; }
     if (_glT.rec) { _glTestStop(); return; }
     const stream = _glPv.stream;
+    if (_glTestOnPhone() && stream && stream.getTracks().some((t) => t.readyState === 'live')) { _glTestStudio(); return; }
     const note = document.getElementById('gl-pv-note');
     if (!stream || !stream.getTracks().some((t) => t.readyState === 'live')) {
         // Pressed before the camera was on (12-08, the config agent's walk: the note went to a preview the card was not
@@ -1609,7 +1698,7 @@ function _glTestPrivately() {
     rec.start(1000);
     const btn = document.getElementById('gl-test-btn');
     if (btn) btn.classList.add('is-rec');
-    _glT.left = 10;
+    _glT.left = _GL_TEST_SECONDS;
     _glTestLabel(`Recording · ${_glT.left} s · tap to stop`);
     _glT.timer = setInterval(() => {
         _glT.left -= 1;

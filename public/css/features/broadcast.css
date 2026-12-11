@@ -3663,3 +3663,19 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 .gl-app-pick { margin: 0 0 10px; }
 .gl-card > .gl-source { grid-column: 1 / -1; }
 @media (max-width: 360px) { .gl-source-seg span i { display: none; } }
+
+/* Test privately on a phone (12-11): the studio's look, full screen, for 30 s; nothing is sent. */
+.bcs-test-video { position: fixed; inset: 0; z-index: 1215; width: 100vw; height: 100dvh; object-fit: cover; background: #000; }
+.bcs-test-video.bcs-mirror { transform: scaleX(-1); }
+.bcs.bcs-test { z-index: 1220; }
+.bcs-test-pill { background: #b45309; gap: 6px; }
+.bcs-test-only i { font-size: .78rem; }
+.bcs-test-lvl { gap: 6px; }
+.bcs-test-lvl-bar { position: relative; display: block; width: 46px; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, .25); overflow: hidden; }
+.bcs-test-lvl-fill { position: absolute; inset: 0 auto 0 0; width: 0; background: #22c55e; transition: width .08s linear; }
+.bcs-test-note { position: fixed; left: max(12px, env(safe-area-inset-left, 0px)); right: 96px; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); z-index: 1221; margin: 0; padding: 8px 14px;
+    width: fit-content; max-width: calc(100% - 108px); border-radius: 14px; background: rgba(8, 12, 20, .72); color: #fff; font-size: .86rem; font-weight: 650; pointer-events: none; }
+/* The camera sheet opens over the test. */
+body.bc-testing #bc-device-selects { z-index: 1300; }
+/* The test owns the screen, as the live studio does. */
+body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-appbar, body.bc-testing .gl-go-bar { display: none !important; }
