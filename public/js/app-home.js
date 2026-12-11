@@ -229,38 +229,43 @@ function animateHeightChange(wrap, mutate, opts = {}) {
     }, duration + 40);
 }
 
+/* The pair under a tile (12-11, the owner on the home stats: "1.1k what? Like how much time? … these percentages look
+   weird … fill up the bottom space half and half … make it all consistent"). Every tile ends in the same two equal
+   halves across its width, flat: on the left what happened (the 7 days' gain, "7 days", or the 24-hour average), on
+   the right how it compares (an arrow and a percentage, "new", "quiet"). The legend under the strip says it in words
+   once; the tooltip spells out both numbers. */
+function _heroHalf(cls, html) { return { cls, html }; }
+function _heroPairHTML(tip, left, right) {
+    const half = (h) => `<span class="hsp ${h.cls}">${h.html}</span>`;
+    return `<span class="hero-stat-delta hero-stat-pair" title="${esc(tip)}">${half(left)}${right ? half(right) : ''}</span>`;
+}
+/** The comparison half: an arrow and a percentage against the seven days before; null when there is no week before. */
+function _heroTrendHalf(w, pw) {
+    w = Number(w); pw = Number(pw);
+    if (!Number.isFinite(w) || !Number.isFinite(pw)) return null;
+    if (pw === 0) return w > 0 ? _heroHalf('is-new', 'new') : null;
+    const pct = Math.round(((w - pw) / pw) * 100);
+    if (pct === 0) return _heroHalf('is-flat', '<i></i>0%');
+    return _heroHalf(pct > 0 ? 'is-up' : 'is-down', `<i></i>${Math.abs(pct)}%`);
+}
+
 function _baselineDeltaHTML(now, avg, peak, window = '24h') {
     const n = Number(now) || 0;
     const a = Number(avg);
     const fmtAvg = (v) => (v < 10 ? String(Math.round(v * 10) / 10) : _fmtCount(Math.round(v)));
     if (!Number.isFinite(a) || a <= 0) {
-        const tip = n > 0 ? `${_fmtCount(n)} right now — nothing recorded in the last ${window}`
-            : `Nothing in the last ${window}`;
-        return `<span class="hero-stat-delta ${n > 0 ? 'is-up' : 'is-flat'}" title="${esc(tip)}"><b>${n > 0 ? 'first today' : 'quiet'}</b></span>`;
+        const tip = n > 0 ? `${_fmtCount(n)} right now — nothing recorded in the last ${window}` : `Nothing in the last ${window}`;
+        return _heroPairHTML(tip, _heroHalf('is-flat', '24 h'), _heroHalf(n > 0 ? 'is-up' : 'is-flat', n > 0 ? 'first' : 'quiet'));
     }
-    // Nobody right now is not a crash: "-100%" in red read as broken on a quiet hour.
-    if (n === 0) {
-        return `<span class="hero-stat-delta is-flat" title="${esc(`Nobody right now · ${fmtAvg(a)} on average over the last ${window}`)}"><b>quiet now</b></span>`;
-    }
-    const pct = Math.round(((n - a) / a) * 100);
     const bits = [`${_fmtCount(n)} right now`, `${fmtAvg(a)} on average over the last ${window}`];
     if (Number.isFinite(Number(peak))) bits.push(`peak ${_fmtCount(Math.round(peak))}`);
-    const cls = pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat';
-    return `<span class="hero-stat-delta ${cls}" title="${esc(bits.join(' · '))}">`
-        + `<b>${pct > 0 ? '+' : ''}${pct}%</b><em>vs ${window}</em></span>`;
+    const left = _heroHalf('is-flat', `avg ${fmtAvg(a)}`);
+    // Nobody right now is not a crash: "-100%" in red read as broken on a quiet hour.
+    if (n === 0) return _heroPairHTML(bits.join(' · '), left, _heroHalf('is-flat', 'quiet'));
+    const pct = Math.round(((n - a) / a) * 100);
+    return _heroPairHTML(bits.join(' · '), left, _heroHalf(pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat', `<i></i>${Math.abs(pct)}%`));
 }
 
-/**
- * The change against the seven days before, as a small arrow and a percentage ('' when there is no previous week).
- * The triangle is drawn in CSS rather than set as an icon glyph, so it stays crisp and tiny at this size.
- */
-function _heroTrendBits(w, pw) {
-    if (!Number.isFinite(pw)) return '';
-    if (pw === 0) return w > 0 ? '<span class="hero-stat-trend is-new">new</span>' : '';
-    const pct = Math.round(((w - pw) / pw) * 100);
-    if (pct === 0) return '<span class="hero-stat-trend is-flat"><i></i>flat</span>';
-    return `<span class="hero-stat-trend ${pct > 0 ? 'is-up' : 'is-down'}"><i></i>${Math.abs(pct)}%</span>`;
-}
 /**
  * The pill of a number that already is a seven-day window (people who chatted this week): only how it compares with
  * the week before. "+66 7d" under a chip reading 66 said the same number twice.
@@ -268,10 +273,20 @@ function _heroTrendBits(w, pw) {
 function _heroWindowDeltaHTML(w, pw) {
     w = Number(w); pw = Number(pw);
     if (!Number.isFinite(w) || !Number.isFinite(pw)) return '';
-    const trend = _heroTrendBits(w, pw);
+    const trend = _heroTrendHalf(w, pw);
     if (!trend) return '';
-    const cls = pw === 0 ? 'is-up' : w > pw ? 'is-up' : w < pw ? 'is-down' : 'is-flat';
-    return `<span class="hero-stat-delta is-window ${cls}" title="${esc(`${_fmtCount(w)} in the last 7 days, against ${_fmtCount(pw)} the seven days before`)}"><em>7d</em>${trend}</span>`;
+    return _heroPairHTML(`${_fmtCount(w)} in the last 7 days, against ${_fmtCount(pw)} the seven days before`, _heroHalf('is-flat', '7 days'), trend);
+}
+/** A running total's pair: what the last 7 days added, and how that compares with the 7 days before. */
+function _heroRecentDeltaHTML(rec, u = '') {
+    if (!rec) return '';
+    const w = Number(rec.w), pw = Number(rec.pw);
+    if (!Number.isFinite(w)) return '';
+    if (w === 0 && !Number.isFinite(pw)) return '';
+    const prev = Number.isFinite(pw) ? `, against ${_fmtCount(pw)}${u} the seven days before` : '';
+    const amount = w === 0 ? '0' : `${w > 0 ? '+' : '-'}${_fmtCount(Math.abs(w))}${u}`;
+    return _heroPairHTML(`${_fmtCount(Math.abs(w))}${u} in the last 7 days${prev}`,
+        _heroHalf(w === 0 ? 'is-flat' : w > 0 ? 'is-up' : 'is-down', `<b>${amount}</b>`), _heroTrendHalf(w, pw));
 }
 
 function _heroStatFmt(n) {
@@ -421,7 +436,6 @@ function _renderHeroStats(stats) {
      * `rec` is { w, pw }: this window and the one before it. Either may be absent, and the pill
      * degrades to whichever half it has rather than disappearing.
      */
-    const trendBits = _heroTrendBits;
     /**
      * The two instantaneous readings — streams live and people watching — against what's normal.
      *
@@ -429,19 +443,7 @@ function _renderHeroStats(stats) {
      * five-minute sampler has a week of history to compare against. Averages ignore samples where
      * nothing was happening, so an empty night doesn't make every afternoon look like a record.
      */
-    const recDelta = (rec, u = '') => {
-        if (!rec) return '';
-        const w = Number(rec.w), pw = Number(rec.pw);
-        if (!Number.isFinite(w)) return '';
-        if (w === 0 && !Number.isFinite(pw)) return '';
-        const up = w > 0;
-        const prevText = Number.isFinite(pw) ? `, against ${_fmtCount(pw)} the seven days before` : '';
-        const tip = `${_fmtCount(Math.abs(w))} in the last 7 days${prevText}`;
-        return `<span class="hero-stat-delta ${w === 0 ? 'is-flat' : up ? 'is-up' : 'is-down'}" title="${esc(tip)}">`
-            + `<b>${w === 0 ? '0' : (up ? '+' : '-') + _fmtCount(Math.abs(w))}${u}</b><em>7d</em>`
-            + trendBits(w, pw)
-            + '</span>';
-    };
+    const recDelta = _heroRecentDeltaHTML;
     const chip = (r) => {
         if (r.html) return r.html; // pre-rendered chips (the sparkline)
         const sub = r.sub || recSub(r.recent, r.unit || '');
@@ -480,6 +482,7 @@ function _renderHeroStats(stats) {
     const open = false;
     wrap.innerHTML = `
         <div class="hero-stat-strip">${HEADLINE.map(chip).join('')}</div>
+        <p class="hero-stat-legend"><span><b>+</b> new in 7 days</span> · <span><b>%</b> vs the 7 days before</span> · <span><b>avg</b> over 24 h</span></p>
         <button type="button" class="hero-stat-more" id="hero-stat-more" aria-expanded="${open}" aria-controls="hero-stat-full">
             <span class="hero-stat-more-icon" aria-hidden="true"><i class="fa-solid fa-chart-simple"></i></span><span class="hero-stat-more-text"></span><i class="fa-solid fa-chevron-down hero-stat-more-chev" aria-hidden="true"></i>
         </button>
@@ -612,16 +615,9 @@ function _startHeroStatsLive() {
                 });
             }
             for (const [key, rec] of Object.entries(DELTA_FOR)) {
-                const w = rec && Number(rec.w);
-                if (!Number.isFinite(w)) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => {
-                    const b = el.querySelector('b');
-                    const txt = w === 0 ? '0' : `${w > 0 ? '+' : '-'}${_fmtCount(Math.abs(w))}`;
-                    if (b && b.textContent !== txt) b.textContent = txt;
-                    el.classList.toggle('is-up', w > 0);
-                    el.classList.toggle('is-down', w < 0);
-                    el.classList.toggle('is-flat', w === 0);
-                });
+                const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
+                if (!html) continue;
+                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
             }
             for (const [key, value] of Object.entries(d || {})) {
                 if (key === 'recent') continue;

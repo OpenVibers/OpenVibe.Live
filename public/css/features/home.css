@@ -1714,3 +1714,63 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
     .empty-state .ovg-firstlive { font-size: 0.86rem; padding: 8px 13px 8px 8px; gap: 9px; }
     .empty-state .ovg-firstlive > i:first-of-type { width: 29px; height: 29px; font-size: 0.8rem; }
 }
+
+/* ── The home stats, flat (12-11, the owner: "make it more flat … fill up the bottom space half and half … make it all
+   consistent … hide the background on show all 23 stats … a cool link with a text shadow, without the bordering").
+   Tiles lose their border and lift; every tile ends in two equal halves across its width (_heroPairHTML); a legend
+   says what the halves mean; "Show all" is a plain glowing link. */
+#page-home .hero-stats .hero-stat { border-color: transparent; box-shadow: none; background: color-mix(in srgb, var(--bg-secondary) 72%, transparent); }
+#page-home .hero-stats .hero-stat > i { border-color: transparent; }
+#page-home .hero-stats .hero-stat:hover { border-color: transparent; background: color-mix(in srgb, var(--bg-secondary) 72%, color-mix(in srgb, var(--accent) 10%, transparent)); }
+#page-home .hero-stats .hero-stat--clickable:hover { transform: none; }
+#page-home .hero-stats .hero-stat-pair {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px;
+    justify-self: stretch; width: 100%; padding: 0; margin: 2px 0 0; overflow: visible;
+    background: none; border: 0; border-radius: 0;
+}
+#page-home .hero-stats .hsp {
+    display: flex; align-items: center; justify-content: center; gap: 3px; min-width: 0; min-height: 20px;
+    padding: 1px 4px; border-radius: 6px; white-space: nowrap;
+    font-size: .75rem; font-weight: 800; letter-spacing: 0; font-variant-numeric: tabular-nums;
+    color: var(--text-secondary); background: color-mix(in srgb, var(--text-muted) 10%, transparent);
+}
+#page-home .hero-stats .hsp:only-child { grid-column: 1 / -1; }
+#page-home .hero-stats .hsp b { font-weight: 800; }
+#page-home .hero-stats .hsp.is-up { color: var(--success-text, #4ade80); background: color-mix(in srgb, #4ade80 11%, transparent); }
+#page-home .hero-stats .hsp.is-down { color: var(--danger-text, #f87171); background: color-mix(in srgb, #f87171 11%, transparent); }
+#page-home .hero-stats .hsp.is-new { color: var(--warning-text, #fbbf24); background: color-mix(in srgb, #fbbf24 11%, transparent); text-transform: uppercase; letter-spacing: .04em; }
+#page-home .hero-stats .hsp > i { width: 0; height: 0; border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; }
+#page-home .hero-stats .hsp.is-up > i { border-bottom: 5px solid currentColor; }
+#page-home .hero-stats .hsp.is-down > i { border-top: 5px solid currentColor; }
+#page-home .hero-stats .hsp.is-flat > i { width: 6px; height: 2px; border: 0; background: currentColor; border-radius: 1px; }
+/* Tablet rows (icon · number + label · pair on the right): the pair keeps its two halves at their own width. */
+@media (min-width: 1024px) and (max-width: 1279px) {
+    #page-home .hero-stats .hero-stat-strip .hero-stat-pair { width: auto; grid-template-columns: repeat(2, auto); justify-self: end; }
+}
+.hero-stat-legend { margin: 8px auto 0; text-align: center; font-size: .75rem; color: var(--text-muted); line-height: 1.35; }
+.hero-stat-legend b { color: var(--text-secondary); font-weight: 800; }
+.hero-stat-legend span { white-space: nowrap; }
+.hero-stat-strip[hidden] + .hero-stat-legend { display: none; }
+#page-home .hero-stat-more, #page-home .hero-stat-more:hover {
+    background: none; border: 0; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
+    padding: 10px 8px; min-height: 44px; transform: none;
+    color: color-mix(in srgb, var(--accent) 82%, var(--text-primary)); font-size: .85rem; font-weight: 800; letter-spacing: .01em;
+    text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent), 0 1px 2px rgba(0, 0, 0, .55);
+}
+#page-home .hero-stat-more:hover { color: var(--accent); text-shadow: 0 0 20px color-mix(in srgb, var(--accent) 75%, transparent), 0 1px 2px rgba(0, 0, 0, .55); }
+#page-home .hero-stat-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+#page-home .hero-stat-more .hero-stat-more-icon, #page-home .hero-stat-more:hover .hero-stat-more-icon {
+    width: auto; height: auto; background: none; box-shadow: none; transform: none; color: inherit; border-radius: 0;
+    filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent) 60%, transparent));
+}
+#page-home .hero-stat-more .hero-stat-more-text { background: none; -webkit-background-clip: border-box; background-clip: border-box; color: inherit; }
+#page-home .hero-stat-more .hero-stat-more-chev { color: inherit; transition: transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease); }
+#page-home .hero-stat-more:hover .hero-stat-more-chev { transform: translateY(2px); }
+#page-home .hero-stat-more.is-open .hero-stat-more-chev { transform: rotate(180deg); }
+/* Room kept for the strip, its legend and the link before the numbers arrive (measured 12-11 at 360-1920 px with the
+   halves and the legend; production was already ~40 px over its 256 px on phones), so nothing below jumps. */
+#page-home .hero-stats { min-height: 202px; }
+@media (max-width: 1279px) { #page-home .hero-stats { min-height: 268px; } }
+@media (max-width: 1023px) { #page-home .hero-stats { min-height: 296px; } }
+@media (max-width: 699px) { #page-home .hero-stats { min-height: 366px; } }
+@media (max-height: 520px) and (orientation: landscape) { #page-home .hero-stats { min-height: 0; } }
