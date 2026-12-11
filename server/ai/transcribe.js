@@ -473,6 +473,9 @@ async function transcribeMedia(mediaPath, opts = {}) {
  * The slot is held for the whole decode and always released, including on throw.
  */
 async function transcribeWavDetailed(wavPath, opts = {}) {
+    // A segment with no audio in it (a 44-byte header or nothing: a stream that went quiet or a capture that ended) is
+    // silence, not a failure: no engine is asked (12-11: 8 a day went to Parakeet as "the segment is 0 bytes", then Whisper).
+    try { if (wavPath && fs.statSync(wavPath).size <= 44) return { text: '', segments: [], ok: true, engine: 'none', empty: true }; } catch { /* missing: the engines say so */ }
     const lane = opts && opts.live ? 'live' : 'batch';
     await _acquire(lane);
     try {

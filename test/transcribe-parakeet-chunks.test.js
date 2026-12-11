@@ -37,3 +37,20 @@ try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); } catch { ffmpe
     assert.ok(!fs.readdirSync(os.tmpdir()).some((n) => n.startsWith('openvibe-pk-') && fs.existsSync(path.join(os.tmpdir(), n, 'p0000.wav'))), 'pieces are cleaned up');
     console.log('transcribe-parakeet-chunks: ok');
 })().catch((e) => { console.error(e); process.exit(1); }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+// 12-11: a segment with no audio is silence: answered empty and ok, no engine asked (8 a day went to Parakeet, then Whisper).
+(async () => {
+    const fsx = require('fs');
+    const osx = require('os');
+    const pathx = require('path');
+    const t = require('../server/ai/transcribe');
+    const dir = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'ov-empty-wav-'));
+    const empty = pathx.join(dir, 'empty.wav');
+    fsx.writeFileSync(empty, Buffer.alloc(0));
+    const header = pathx.join(dir, 'header.wav');
+    fsx.writeFileSync(header, Buffer.alloc(44));
+    const a = await t.transcribeWavDetailed(empty, { live: true });
+    const b = await t.transcribeWavDetailed(header, { live: true });
+    require('assert').deepStrictEqual([a.ok, a.text, a.empty, b.ok, b.text, b.empty], [true, '', true, true, '', true]);
+    console.log('transcribe: an empty segment is silence, no engine asked');
+})().catch((e) => { console.error(e); process.exit(1); });
