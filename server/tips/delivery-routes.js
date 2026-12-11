@@ -113,7 +113,7 @@ router.post('/deliveries', guard('live.tips_delivery.write'), express.json({ lim
             };
             const line = {
                 stream_id: streamId, channel_user_id: userId, user_id: null, username: name,
-                message: String(b.text || `${name} ${amount == null ? 'sent a tip' : `tipped ${amount.toLocaleString()} Vibes`}${message ? ': ' + message : ''}`).slice(0, 1000),
+                message: String(b.text || `${name} ${amount == null ? 'sent a tip' : `tipped ${require('../monetization/vibes-scale').text(amount, await require('../monetization/vibes-scale').current())} Vibes`}${message ? ': ' + message : ''}`).slice(0, 1000),
                 message_type: 'donation',
                 metadata: { kind: 'donation', amount, message, username: name, source: 'tips', interaction_id: i.id || null, paid_message: event.paid_message, highlight_seconds: event.highlight_seconds, test: !!b.test },
             };

@@ -146,8 +146,10 @@ class MediaQueue {
             try {
                 return await billingActions.chargeMedia({ userId, streamerId, streamId, cost, label, requestId });
             } catch (e) {
-                const live = billingActions.toLive(e, { insufficient: `Not enough Vibes — this costs ${cost}.` });
-                const err = new Error(live ? live.body.error : (e?.message || `Could not charge ${cost} Vibes.`));
+                const vs = require('../monetization/vibes-scale');
+                const costText = vs.text(cost, await vs.current());
+                const live = billingActions.toLive(e, { insufficient: `Not enough Vibes — this costs ${costText}.` });
+                const err = new Error(live ? live.body.error : (e?.message || `Could not charge ${costText} Vibes.`));
                 // Billing never answered: the request row stays ('unknown') for the staff money
                 // page, which resolves the billing action keyed live:media_charge:<request id>.
                 if (e && e.kind === 'unknown') err.outcomeUnknown = true;

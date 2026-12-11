@@ -189,7 +189,8 @@ async function buildBillingPurchaseLink(intent) {
     const bits = Number(intent.bits) || 0;
     const link = await mintCheckoutLink(site.username, intent.checkout_ref, {
         purpose: 'vibes', amountCents: intent.amount_cents, returnTo: true,
-        itemName: bits ? `${bits.toLocaleString()} Vibes` : 'Vibes',
+        // At Billing's scale (12-11: 500 units read 5.00 Vibes, a dollar each).
+        itemName: bits ? `${require('../monetization/vibes-scale').text(bits, await require('../monetization/vibes-scale').current())} Vibes` : 'Vibes',
     });
     return { url: link.url, mode: 'site', minted: link.minted, expiresAt: link.expiresAt };
 }

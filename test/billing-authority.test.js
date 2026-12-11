@@ -303,7 +303,8 @@ async function check(name, fn) {
         const n = billing.calls.length;
         const r = await call('POST', '/api/payments/bucks/checkout', 2, { provider: 'powerchat', bucks: 500 });
         assert.strictEqual(r.status, 200, r.text);
-        const c = callsSince(n);
+        // Billing's public rates may be read for the item name's amount (vibes-scale, 12-11): one intent is the one write.
+        const c = callsSince(n).filter((x) => !/\/rates$/.test(String(x.path)));
         assert.strictEqual(c.length, 1); assert.strictEqual(c[0].path, '/intents'); assert.strictEqual(c[0].cap, 'billing.intent.create');
         assert.deepStrictEqual({ kind: c[0].body.kind, bits: c[0].body.bits, provider: c[0].body.provider, subject: c[0].body.subject }, { kind: 'purchase', bits: 500, provider: 'powerchat', subject: { type: 'user', id: SID.ann } });
         const intent = billing.intents[billing.intents.length - 1];
@@ -405,7 +406,7 @@ async function check(name, fn) {
         assert.strictEqual(r.key, `live:media_refund:${reqId}`);
         assert.strictEqual((await db.getMediaRequestById(reqId)).refunded, 1);
         assert.strictEqual(await mediaQueue.refund(reqId), 0, 'a second refund is a no-op');
-        await assert.rejects(mediaQueue.charge({ currency: 'vibes', cost: 999999, userId: 2, streamerId: 3, streamId: streamB, label: 'x', requestId: reqId + 1000 }), /Not enough Vibes — this costs 999999/);
+        await assert.rejects(mediaQueue.charge({ currency: 'vibes', cost: 999999, userId: 2, streamerId: 3, streamId: streamB, label: 'x', requestId: reqId + 1000 }), /Not enough Vibes — this costs (999,999|9,999\.99)\./);
     });
 
     await check('webhooks moved: PowerChat and card webhooks on Live answer 410 with Billing\'s URL', async () => {
