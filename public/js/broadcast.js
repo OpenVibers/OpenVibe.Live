@@ -1728,6 +1728,12 @@ function _goLiveErrorWords(e) {
     if (name === 'NotAllowedError' || name === 'SecurityError') return 'Your browser blocked the camera or microphone. Allow them for openvibe.live in the site settings, then try again.';
     if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'No camera or microphone was found. Plug one in or pick another in the settings, then try again.';
     if (name === 'NotReadableError' || name === 'AbortError') return 'Another app is using your camera or microphone. Close it, then try again.';
+    // 12-11: an app's built-in browser (Instagram, TikTok …) or an old WebView has no camera API at all.
+    if (name === 'NotSupportedError' || !(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function')) {
+        const app = window.OVCompat && OVCompat.inApp ? OVCompat.inApp() : '';
+        return app ? `${app === 'an app' ? 'This app' : app}'s built-in browser can't use your camera or microphone. Open openvibe.live in Chrome or Safari to go live.`
+            : "This browser can't use a camera or microphone. Open openvibe.live in a current Chrome, Firefox, Edge or Safari to go live.";
+    }
     if (name === 'ReferenceError' || name === 'TypeError' || name === 'SyntaxError' || !e || !e.message) return 'Going live stopped because of a problem on our page in this browser. We have been told about it. Try again, or use Chrome or Firefox.';
     return e.message;
 }
@@ -4880,7 +4886,7 @@ function _refreshVerticalPreview() {
             // Permission still comes only from the "Turn on camera / microphone" press (requestMediaPermissions).
             await refreshDeviceLists().catch(() => {});
             // The Go Live card follows too (a camera or headset plugged in or out), so it needs no refresh button.
-            if (document.getElementById('bc-create-camera')) {
+            if (document.getElementById('bc-create-camera') && navigator.mediaDevices) {
                 await navigator.mediaDevices.enumerateDevices().then(_populateCreateDeviceDropdowns).catch(() => {});
             }
             await _checkActiveDevicePresence();
@@ -5683,10 +5689,7 @@ function _stopCallStatusPoll() {
 
 /* ── Clipboard Helper ─────────────────────────────────────────── */
 function copyToClipboard(text) {
-    navigator.clipboard.writeText(text).then(() => toast('Copied to clipboard!', 'success')).catch(() => {
-        const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
-        toast('Copied!', 'success');
-    });
+    return copyWords(text, 'Copied to clipboard!');
 }
 
 /* ── TTS System ──────────────────────────────────────────────── */
@@ -5814,14 +5817,29 @@ function processTTSQueue() {
     if (!speech || typeof SpeechSynthesisUtterance === 'undefined') { ttsQueue = []; return; }   // no speech engine: nothing is read aloud
     ttsSpeaking = true;
     const text = ttsQueue.shift(); const s = broadcastState.settings;
+    const dur = parseInt(s.ttsDuration) || 0;
+    // 12-11: openvibe-shared's speech engine where the navbar has loaded it: long messages in pieces under Chrome's
+    // 15-second cut, an end that never comes given up (the queue stalled for good on some Android browsers), and the
+    // engine opened by the first tap.
+    if (window.OVCompat && OVCompat.speech && OVCompat.speech.available) {
+        const cap = dur > 0 ? setTimeout(() => OVCompat.speech.cancel(), dur * 1000) : null;
+        const vi = parseInt(s.ttsVoice);
+        OVCompat.speech.speak(text, { volume: s.ttsVolume / 1000, pitch: s.ttsPitch / 100, rate: s.ttsRate / 10, voice: isNaN(vi) ? undefined : vi })
+            .then(() => { if (cap) clearTimeout(cap); ttsSpeaking = false; processTTSQueue(); });
+        return;
+    }
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.volume = s.ttsVolume / 1000; utterance.pitch = s.ttsPitch / 100; utterance.rate = s.ttsRate / 10;
     const voices = speech.getVoices(); const voiceIdx = parseInt(s.ttsVoice);
     if (!isNaN(voiceIdx) && voices[voiceIdx]) utterance.voice = voices[voiceIdx];
-    const dur = parseInt(s.ttsDuration) || 0; let timeout = null;
+    let timeout = null;
     if (dur > 0) timeout = setTimeout(() => speech.cancel(), dur * 1000);
-    utterance.onend = () => { if (timeout) clearTimeout(timeout); ttsSpeaking = false; processTTSQueue(); };
-    utterance.onerror = () => { if (timeout) clearTimeout(timeout); ttsSpeaking = false; processTTSQueue(); };
+    // An end that never comes must not hold the queue for good (12-11).
+    let finished = false;
+    const next = () => { if (finished) return; finished = true; if (timeout) clearTimeout(timeout); clearTimeout(stall); ttsSpeaking = false; processTTSQueue(); };
+    const stall = setTimeout(() => { try { speech.cancel(); } catch { /* */ } next(); }, Math.max(8000, (text.length * 90) / Math.max(0.1, s.ttsRate / 10) + 5000));
+    utterance.onend = next;
+    utterance.onerror = next;
     speech.speak(utterance);
 }
 

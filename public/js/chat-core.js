@@ -24,6 +24,17 @@ function _onReady(fn) {
     else fn();
 }
 
+// copyWords (app.js) for the chat pages that load without app.js (the pop-out chat, 12-11).
+if (typeof window.copyWords !== 'function') {
+    window.copyWords = function (text, said) {
+        const s = text == null ? '' : String(text);
+        const legacy = () => { try { const ta = document.createElement('textarea'); ta.value = s; ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0'; document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove(); return !!ok; } catch { return false; } };
+        const p = window.OVCompat ? window.OVCompat.copy(s)
+            : navigator.clipboard && typeof navigator.clipboard.writeText === 'function' ? navigator.clipboard.writeText(s).then(() => true, () => legacy()) : Promise.resolve(legacy());
+        return p.then((ok) => { if (said) toast(ok ? said : 'Copy did not work in this browser: select it and copy it by hand', ok ? 'success' : 'error'); return ok; });
+    };
+}
+
 function toast(message, type = 'info') {
     // Delegate to the app-level toast saved in app.js (loaded before this file).
     // Do NOT use window.toast here — this file's own function declaration overwrites

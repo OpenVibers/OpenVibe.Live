@@ -19,7 +19,7 @@ assert.ok(!/\bpopulateTTSVoices\(\); syncSettingsUI\(\);/.test(src), 'no go-live
 const pick = (name) => { const m = new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`).exec(src); assert.ok(m, name); return m[0]; };
 const select = { innerHTML: 'x', disabled: false, value: '', appendChild() {} };
 const toasts = [];
-const sandbox = { window: {}, document: { getElementById: () => select }, broadcastState: { settings: {} }, toast: (m) => toasts.push(m), console };
+const sandbox = { window: {}, navigator: { mediaDevices: { getUserMedia() {} } }, document: { getElementById: () => select }, broadcastState: { settings: {} }, toast: (m) => toasts.push(m), console };
 vm.createContext(sandbox);
 vm.runInContext(['_bcSpeech', 'populateTTSVoices', '_bcOptional', '_goLiveErrorWords'].map(pick).join('\n') + '\nthis.populateTTSVoices = populateTTSVoices; this._bcOptional = _bcOptional; this._goLiveErrorWords = _goLiveErrorWords;', sandbox);
 assert.doesNotThrow(() => sandbox.populateTTSVoices(), 'no speech engine: no throw');

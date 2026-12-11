@@ -2250,7 +2250,8 @@ function _wsCopyStreamKey() {
 }
 
 function _wsCopyText(text, message) {
-    navigator.clipboard.writeText(text).then(() => {
+    copyWords(text).then((ok) => {
+        if (!ok) throw new Error('copy');
         toast(message || 'Copied!', 'success');
     }).catch(() => {
         prompt('Copy the value manually:', text);
@@ -3867,8 +3868,7 @@ function _wsRestreamPlatformChanged() {
 function _wsCopyOverlayUrl() {
     const input = document.getElementById('bc-ws-overlay-url');
     if (!input) return;
-    navigator.clipboard.writeText(input.value).then(() => toast('Overlay URL copied!', 'success'))
-        .catch(() => { prompt('Copy manually:', input.value); });
+    copyWords(input.value).then((ok) => { if (ok) toast('Overlay URL copied!', 'success'); else prompt('Copy manually:', input.value); });
 }
 
 function _wsPreviewOverlay() {

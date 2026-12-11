@@ -4798,8 +4798,7 @@ function _setupChannelMore(ch) {
         if (!action) return;
         menu.open = false;
         if (action === 'copy') {
-            try { await navigator.clipboard.writeText(`${location.origin}${channelPath(username)}`); toast('Channel link copied', 'success'); }
-            catch { toast('Could not copy channel link', 'error'); }
+            await copyWords(`${location.origin}${channelPath(username)}`, 'Channel link copied');
         } else if (action === 'ban' && staff) {
             banChannelUser(ch.user_id, username);
         } else if (action === 'timeout' && !group.hidden) {

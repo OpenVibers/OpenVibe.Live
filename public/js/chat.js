@@ -4827,7 +4827,7 @@ function renderAdminToolsUser(container, data, username) {
         <div class="at-section">
             <h4><i class="fa-solid fa-globe"></i> Current IP</h4>
             <div class="at-ip-card at-ip-current">
-                <span class="at-ip-address" title="Click to copy" onclick="navigator.clipboard.writeText('${esc(currentIp)}');toast('IP copied','success')">${esc(currentIp)}</span>
+                <span class="at-ip-address" title="Click to copy" onclick="copyWords('${esc(currentIp)}', 'IP copied')">${esc(currentIp)}</span>
                 ${live_ip ? '<span class="at-live-badge">● LIVE</span>' : ''}
                 ${formatGeoLine(currentGeo)}
             </div>
@@ -4843,7 +4843,7 @@ function renderAdminToolsUser(container, data, username) {
                     ${ips.map(ip => `
                         <div class="at-ip-card">
                             <div class="at-ip-row">
-                                <span class="at-ip-address" title="Click to copy" onclick="navigator.clipboard.writeText('${esc(ip.ip_address)}');toast('IP copied','success')">${esc(ip.ip_address)}</span>
+                                <span class="at-ip-address" title="Click to copy" onclick="copyWords('${esc(ip.ip_address)}', 'IP copied')">${esc(ip.ip_address)}</span>
                                 <span class="at-ip-hits">${ip.hit_count} hits</span>
                             </div>
                             ${formatGeoLine(ip)}
@@ -4924,7 +4924,7 @@ function renderAdminToolsAnon(container, data, username) {
         <div class="at-section">
             <h4><i class="fa-solid fa-globe"></i> IP Address</h4>
             <div class="at-ip-card at-ip-current">
-                <span class="at-ip-address" title="Click to copy" onclick="navigator.clipboard.writeText('${esc(current_ip || 'unknown')}');toast('IP copied','success')">${esc(current_ip || 'Unknown')}</span>
+                <span class="at-ip-address" title="Click to copy" onclick="copyWords('${esc(current_ip || 'unknown')}', 'IP copied')">${esc(current_ip || 'Unknown')}</span>
                 ${geo ? formatGeoFromObj(geo) : '<span class="at-geo">No geo data</span>'}
             </div>
         </div>
@@ -5750,6 +5750,12 @@ function speakTTS(text, voiceFX, username) {
     // Cap TTS to the streamer's max TTS length.
     const _ttsMax = _ttsMaxLen();
     if (cleanText.length > _ttsMax) cleanText = cleanText.slice(0, _ttsMax);
+    // 12-11: openvibe-shared's speech engine where the navbar has loaded it (pieces under Chrome's 15-second cut, a stuck
+    // end given up, the engine opened by the first tap); the browser's own otherwise.
+    if (window.OVCompat && OVCompat.speech && OVCompat.speech.available) {
+        OVCompat.speech.speak(cleanText, { rate: voiceFX?.rate || 1, pitch: voiceFX?.pitch || 1, volume: (chatSettings.ttsVolume || 80) / 100 });
+        return;
+    }
     const utter = new SpeechSynthesisUtterance(cleanText);
     utter.rate = voiceFX?.rate || 1;
     utter.pitch = voiceFX?.pitch || 1;

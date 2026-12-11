@@ -114,7 +114,8 @@
     function _copyLinkUrl(btn) {
         const code = btn.parentElement.querySelector('.link-trust-url');
         if (!code) return;
-        navigator.clipboard.writeText(code.textContent).then(() => {
+        copyWords(code.textContent).then((ok) => {
+            if (!ok) return;
             const icon = btn.querySelector('i');
             if (icon) { icon.className = 'fa-solid fa-check'; setTimeout(() => { icon.className = 'fa-regular fa-copy'; }, 1500); }
         }).catch(() => { });
@@ -198,7 +199,7 @@
 
     function _linkCtxCopy(url, btn) {
         _dismissLinkMenu();
-        navigator.clipboard.writeText(url).catch(() => { });
+        copyWords(url, 'Link copied');
     }
 
     function _linkCtxPreview(url) {
@@ -220,7 +221,7 @@
                     <div class="link-preview-url-bar">
                         <i class="fa-solid fa-globe"></i>
                         <span class="link-preview-url-text" title="${esc(url)}">${esc(url)}</span>
-                        <button class="link-preview-copy" title="Copy URL" onclick="event.stopPropagation(); navigator.clipboard.writeText('${esc(url)}')">
+                        <button class="link-preview-copy" title="Copy URL" onclick="event.stopPropagation(); copyWords('${esc(url)}', 'Link copied')">
                             <i class="fa-regular fa-copy"></i>
                         </button>
                     </div>
