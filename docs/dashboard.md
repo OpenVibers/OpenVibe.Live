@@ -87,7 +87,7 @@ On the **Home** tab, *Let OpenVibe's AI make Moments from my streams* (on by def
 
 ## Currency System
 
-- **Vibes** — Real money donations. Cash out when ready.
+- **Vibes** — Tips from viewers, in credit (1.00 Vibes is $1.00 of credit; viewers spend their Vibes balance on OpenVibe's goods and services). The tips you receive can be cashed out when you're ready.
 - **OpenVibe Nickels** — Free loyalty currency earned by viewers for watching and chatting.
 - **Coin Rewards** — Create custom rewards viewers can redeem with Nickels (TTS, sound effects, chat highlights, etc.)
 - **Redemption Queue** — Fulfill or reject viewer reward redemptions.
