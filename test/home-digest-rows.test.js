@@ -1,0 +1,36 @@
+'use strict';
+/**
+ * Since you were here (12-11, the owner on a phone: "one of the avatars is offset and not aligned with the others …
+ * stacked", "What they talked about … improve the layout and styling … avoid those dots at the end. Make it show a
+ * little more info"): faces in one row with +N, a take as the person, the whole topic, its headline and their own words,
+ * text that ends where a thought ends (never "…"), and what each person streamed.
+ */
+const assert = require('assert');
+const { render } = require('../server/home/digest');
+
+const ago = (m) => new Date(Date.now() - m * 60000).toISOString();
+const long = 'The shrimp only grow if you keep the water warm. That is the whole trick, and everyone who tried it the cold way lost the whole tank in a week, which is why I keep two heaters running all night long and check them every hour, even on the nights when the whole stream is asleep and nobody is watching the tank at all';
+const html = render({
+    since: ago(360), stats: { streams: 10, takes: 8, new_follows: 0, chat_lines: 0, new_members: 7 },
+    changes: { streams: 6, takes: 0, new_follows: 0, new_members: -4 },
+    newPeople: [{ username: 'kiwi', display_name: 'Kiwi' }, { username: 'maru', display_name: 'Maru' }, { username: 'teddy', display_name: 'Teddy' }],
+    topics: [
+        { id: 1, stream_id: 3289, topic: 'Spending time with the people you love', kind: 'culture', headline: 'You choose how long you stay', quote: 'You want to choose how long you spend with someone.', text: 'x', said_at: ago(60), username: 'alex', display_name: 'Alex' },
+        { id: 2, stream_id: 3279, topic: 'Shrimp farming', kind: 'games', headline: null, quote: long, text: long, said_at: ago(200), username: 'Maticus', display_name: 'Maticus' },
+    ],
+    liveNow: [{ user_id: 1, username: 'AlaBen', display_name: 'AlaBen', title: 'Stoon: classic cartoons', viewer_count: 1 }],
+    streamed: [{ user_id: 3, username: 'Wojciech_Kura', display_name: 'Wojciech Kuraś', sessions: 1, hours: 0.03, peak_viewers: 2, last_title: "Wojciech Kuraś's stream" }],
+    across: [],
+});
+
+assert.ok(!html.includes('…') && !html.includes('...'), 'no dots at the end of anything');
+assert.ok(html.includes('Spending time with the people you love'), 'the whole topic');
+assert.ok(html.includes('<strong>You choose how long you stay</strong>'), "the take's headline");
+assert.ok(html.includes('<q>You want to choose how long you spend with someone.</q>'), 'their own words');
+const shrimp = /<q>([^<]*)<\/q>/g;
+const quotes = [...html.matchAll(shrimp)].map((m) => m[1]);
+assert.ok(quotes[1].length <= 240 && long.startsWith(quotes[1]) && /^[,.;!?]/.test(long.slice(quotes[1].length)), 'a long quote ends where a clause ends: ' + quotes[1]);
+assert.ok(/class="digest-new-more"[^>]*>\+4</.test(html), 'three faces and +4 for the rest');
+assert.ok(html.includes('Stoon: classic cartoons'), 'what a live person streams');
+assert.ok(!html.includes("Wojciech Kuraś's stream"), 'a default title says nothing the name does not');
+console.log('digest rows: whole words, faces with +N, a take with its headline and quote, what each streamed');

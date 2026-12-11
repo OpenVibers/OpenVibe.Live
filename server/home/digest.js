@@ -8,8 +8,8 @@ function selectTopics(rows) {
     return (rows || []).map((r) => {
         let quote = null;
         try { quote = JSON.parse(r.quotes_json || '[]')[0] || null; } catch { /* use the headline */ }
-        return { id: r.id, stream_id: r.stream_id, text: quote?.text || r.title, topic: r.topic, kind: r.kind,
-            said_at: r.said_at, username: r.username, display_name: r.display_name, avatar_url: r.avatar_url };
+        return { id: r.id, stream_id: r.stream_id, text: quote?.text || r.title, headline: r.title || null, quote: quote?.text || null,
+            topic: r.topic, kind: r.kind, said_at: r.said_at, username: r.username, display_name: r.display_name, avatar_url: r.avatar_url };
     }).filter((r) => {
         if (!frontPageOk(r.text) || !frontPageOk(r.topic) || seen.has(r.topic)) return false;
         seen.add(r.topic);
@@ -60,6 +60,19 @@ const tile = (icon, label, value, change, extra = '') => {
 const validProfile = (username) => /^[a-z0-9_-]{1,64}$/i.test(String(username || ''));
 const profile = (u) => validProfile(u.username) ? `/@${encodeURIComponent(u.username)}` : '/';
 const text = (s, max = 145) => esc(String(s || '').slice(0, max));
+/**
+ * Words that end where a thought ends (12-11, the owner: "avoid those dots at the end"): the whole text when it fits,
+ * else up to the last sentence end, else the last comma or dash, else the last space, inside the limit; never "…".
+ */
+const whole = (s, max = 220) => {
+    const t = String(s || '').replace(/\s+/g, ' ').trim();
+    if (t.length <= max) return esc(t);
+    const part = t.slice(0, max + 1);
+    let cut = Math.max(part.lastIndexOf('. '), part.lastIndexOf('! '), part.lastIndexOf('? '));
+    if (cut < max * 0.45) cut = Math.max(cut, part.lastIndexOf(', '), part.lastIndexOf('; '), part.lastIndexOf(' - '), part.lastIndexOf(' – '));
+    if (cut < max * 0.45) cut = part.lastIndexOf(' ');
+    return esc(t.slice(0, cut > 0 ? cut + 1 : max).replace(/[,;:\s–-]+$/, '').trim());
+};
 
 function render(d) {
     const active = d.stats.streams || d.stats.takes || d.stats.new_follows || d.stats.chat_lines || d.stats.new_members || d.liveNow.length || d.streamed.length || d.topics.length || d.across.length;
@@ -70,11 +83,20 @@ function render(d) {
     }
     const st = d.stats;
     const third = ['fa-heart', 'New follows', st.new_follows, d.changes.new_follows];
-    const faces = d.newPeople.map((p) => `<a href="${profile(p)}" aria-label="${name(p)} joined OpenVibe" title="${name(p)}">${avatar(p)}</a>`).join('');
+    const shown = d.newPeople.slice(0, 5);
+    const more = Math.max(0, Number(st.new_members || 0) - shown.length);
+    const faces = shown.map((p) => `<a href="${profile(p)}" aria-label="${name(p)} joined OpenVibe" title="${name(p)}">${avatar(p)}</a>`).join('')
+        + (shown.length && more ? `<span class="digest-new-more" title="${more} more joined">+${more > 99 ? '99' : more}</span>` : '');
     const tiles = [tile('fa-tower-broadcast', 'Streams', st.streams, d.changes.streams), tile('fa-newspaper', 'Rundown takes', st.takes, d.changes.takes), tile(...third), tile('fa-user-plus', 'New here', st.new_members, d.changes.new_members, faces ? `<span class="digest-new-faces">${faces}</span>` : '')].join('');
     const topics = d.topics.map((t) => {
         const link = `/rundown/e/${Number(t.stream_id)}#rd-take-${Number(t.id)}`;
-        return `<a class="digest-topic-row" href="${link}"><span class="digest-topic-chip digest-topic-chip--${esc(t.kind || 'other')}">${text(t.topic, 40)}</span><span class="digest-topic-text">${avatar(t)}<span><strong>${text(t.text)}</strong><small>in ${name(t)}'s stream · ${esc(age(t.said_at))}</small></span></span></a>`;
+        const headline = t.headline && t.quote && t.headline.trim() !== t.quote.trim() ? t.headline : null;
+        const said = t.quote || t.text;
+        return `<a class="digest-topic-row" href="${link}">${avatar(t)}<span class="digest-topic-body">`
+            + `<span class="digest-topic-top"><span class="digest-topic-chip digest-topic-chip--${esc(t.kind || 'other')}">${whole(t.topic, 60)}</span><small>${name(t)} · ${esc(age(t.said_at))}</small></span>`
+            + (headline ? `<strong>${whole(headline, 140)}</strong>` : '')
+            + `<q>${whole(said, headline ? 200 : 240)}</q>`
+            + '</span></a>';
     }).join('');
     // One row a person: someone live on two slots is one row that says so, not the same face twice (2026-11-11).
     const live = [];
@@ -90,7 +112,10 @@ function render(d) {
             : `Streamed ${Number(u.sessions) === 1 ? 'once' : `${Number(u.sessions)} times`} · ${mins >= 90 ? `${Math.round(mins / 6) / 10} h` : `${mins} min`} · peak ${Number(u.peak_viewers || 0)}`;
         // The two ways in are icons with their names on them, so the person's name and line keep the row's width.
         const who = name(u);
-        return `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small></span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
+        const raw = String((u.live ? u.title : u.last_title) || '').trim();
+        // A default title ("Alex's stream") says nothing the name does not.
+        const title = /^(.+)'s (live )?stream$/i.test(raw) ? '' : raw;
+        return `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
     }).join('');
     const across = d.across.length ? `<div class="digest-across"><strong>Across OpenVibe</strong>${d.across.map((x) => `<a href="${esc(x.url)}"><i class="fa-solid ${esc(x.icon)}" aria-hidden="true"></i><span>${text(x.title, 62)} <small>· ${esc(x.site)}</small></span></a>`).join('')}</div>` : '';
     return `<div class="digest-head"><h2 class="digest-title">Since you were here <span>· ${esc(since)}</span></h2></div><div class="digest-tiles">${tiles}</div>${topics ? `<section class="digest-section"><h3>What they talked about</h3>${topics}</section>` : ''}${people ? `<section class="digest-section"><h3>Who streamed</h3>${people}</section>` : ''}${across}`;
