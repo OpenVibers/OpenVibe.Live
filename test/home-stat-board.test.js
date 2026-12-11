@@ -19,16 +19,37 @@ const fnSource = (name) => {
     return src.slice(start, i + 1);
 };
 // eslint-disable-next-line no-new-func
-const windowDelta = new Function('_fmtCount', 'esc', `${fnSource('_heroTrendBits')}\n${fnSource('_heroWindowDeltaHTML')}; return _heroWindowDeltaHTML;`)(String, (s) => String(s));
+const PAIR = ['_heroHalf', '_heroPairHTML', '_heroTrendHalf'].map(fnSource).join('\n');
+const build = (name) => new Function('_fmtCount', 'esc', `${PAIR}\n${fnSource(name)}; return ${name};`)((n) => String(n), (s) => String(s));
+const windowDelta = build('_heroWindowDeltaHTML');
+const recentDelta = build('_heroRecentDeltaHTML');
+const baseline = build('_baselineDeltaHTML');
+const halves = (html) => [...html.matchAll(/<span class="hsp ([a-z-]+)">(.*?)<\/span>/g)].map((m) => `${m[1]}:${m[2].replace(/<[^>]+>/g, '')}`);
 
-// "+66 7d" under a chip reading 66 said the number twice: the pill is only the comparison.
+// 12-11, the owner: "1.1k what? … these percentages look weird … fill up the bottom space half and half … make it all
+// consistent". Every tile ends in two equal halves: what happened, and how it compares.
+// A seven-day figure (Chatted): "7 days" and the change, never its own number again.
 const pill = windowDelta(66, 68);
-assert.match(pill, /is-window is-down/);
-assert.match(pill, /<em>7d<\/em><span class="hero-stat-trend is-down"><i><\/i>3%<\/span>/);
-assert.ok(!/\+66/.test(pill), 'the week\'s own number is not repeated');
-assert.match(windowDelta(5, 0), /is-new/, 'nothing the week before: new');
+assert.deepStrictEqual(halves(pill), ['is-flat:7 days', 'is-down:3%']);
+assert.ok(!/66/.test(halves(pill).join()), 'the week\'s own number is not repeated');
+assert.match(pill, /title="66 in the last 7 days, against 68 the seven days before"/);
+assert.deepStrictEqual(halves(windowDelta(5, 0)), ['is-flat:7 days', 'is-new:new'], 'nothing the week before: new');
 assert.strictEqual(windowDelta(5, undefined), '', 'no previous week: no pill');
-assert.match(windowDelta(4, 4), /is-flat/);
+assert.deepStrictEqual(halves(windowDelta(4, 4)), ['is-flat:7 days', 'is-flat:0%']);
+// A running total (Messages): the 7 days' gain, and how it compares with the 7 days before.
+assert.deepStrictEqual(halves(recentDelta({ w: 1100, pw: 2750 })), ['is-up:+1100', 'is-down:60%']);
+assert.match(recentDelta({ w: 1100, pw: 2750 }), /title="1100 in the last 7 days, against 2750 the seven days before"/);
+assert.deepStrictEqual(halves(recentDelta({ w: 123, pw: 112 }, 'h')), ['is-up:+123h', 'is-up:10%'], 'hours keep their unit');
+assert.deepStrictEqual(halves(recentDelta({ w: 4 })), ['is-up:+4'], 'no week before: the gain alone');
+assert.strictEqual(recentDelta({ w: 0 }), '', 'nothing and no week before: no pill');
+// Live and Watching: the 24-hour average, and now against it; nobody now is "quiet", not -100%.
+assert.deepStrictEqual(halves(baseline(0, 0.4, 3)), ['is-flat:avg 0.4', 'is-flat:quiet']);
+assert.deepStrictEqual(halves(baseline(3, 2, 5)), ['is-flat:avg 2', 'is-up:50%']);
+assert.deepStrictEqual(halves(baseline(2, 0, 0)), ['is-flat:24 h', 'is-up:first']);
+// One builder for the board and the poller, and a legend in words.
+assert.match(src, /const recDelta = _heroRecentDeltaHTML;/, 'the board uses the shared builder');
+assert.match(src, /const html = _heroRecentDeltaHTML\(rec, key === 'hoursWatched' \? 'h' : ''\);/, 'the poller rebuilds the same pair');
+assert.match(src, /<p class="hero-stat-legend"><span><b>\+<\/b> new in 7 days<\/span> · <span><b>%<\/b> vs the 7 days before<\/span> · <span><b>avg<\/b> over 24 h<\/span><\/p>/, 'the legend says what the halves mean');
 
 // The board: each chart metric once, and visitors are one chip (the same table was "Visitors" and "Anons").
 // (The 24-hour viewers line opens the Watching chart too: it is a picture of that metric, not another number.)
