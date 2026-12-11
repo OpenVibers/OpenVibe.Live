@@ -79,6 +79,15 @@ const { createRum, pageKind, deviceClass } = require('../server/web/rum');
     assert.ok(g.some((x) => x.labels.metric === 'lcp' && x.labels.page === 'home' && x.labels.device === 'phone' && x.value === 8000));
     assert.ok(!g.some((x) => x.labels.page === 'channel'), 'one channel sample is not a p75');
     assert.deepStrictEqual(rum.errorsGauge().map((x) => [x.labels.message, x.value]), [['TypeError: x is undefined', 1], ['b', 1], ['c', 1]]);
+    // 12-11: each error says where it last happened (the page kind, the browser family), so it can be placed.
+    assert.deepStrictEqual([rum.errorsGauge()[0].labels.page, rum.errorsGauge()[0].labels.browser], ['home', 'other'], 'a beacon from node is "other"');
+    const { browserOf } = require('../server/web/rum');
+    assert.deepStrictEqual([
+        browserOf('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36'),
+        browserOf('Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0'),
+        browserOf('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1'),
+        browserOf('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0'),
+    ], ['chrome-android 157', 'firefox 146', 'safari-ios 26', 'edge 157']);
 
     // A flood from one address: 20 a minute, then dropped until the next minute.
     const before = rum.snapshot().pages['clip|phone'];
