@@ -39,6 +39,17 @@ const KEEP = 400;            // samples per reservoir (the newest)
 const MAX_ERRORS = 100;      // distinct error messages kept
 const PER_MINUTE = 20;       // beacons per address per minute (held in memory for that minute only)
 
+/** The browser family and major version of a beacon (12-11: an error count without where it happened could not be placed). */
+function browserOf(ua) {
+    const u = String(ua || '');
+    const m = /Edg\/(\d+)/.exec(u) || null;
+    if (m) return `edge ${m[1]}`;
+    const f = /Firefox\/(\d+)/.exec(u); if (f) return `firefox ${f[1]}`;
+    const c = /(?:Chrome|CriOS)\/(\d+)/.exec(u); if (c) return `${/Android/.test(u) ? 'chrome-android' : /CriOS/.test(u) ? 'chrome-ios' : 'chrome'} ${c[1]}`;
+    const s = /Version\/(\d+)[^ ]* (?:Mobile\/\S+ )?Safari/.exec(u); if (s) return `${/iPhone|iPad/.test(u) ? 'safari-ios' : 'safari'} ${s[1]}`;
+    return 'other';
+}
+
 function pageKind(path) {
     const p = String(path || '/');
     if (p === '/') return 'home';
@@ -116,7 +127,8 @@ function createRum({ now = () => Date.now() } = {}) {
     // traffic, so a fix shipped this morning is a small part of its p75. summary({ since }) reads only what came after.
     const newBucket = () => ({ n: 0, samples: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])), at: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])) });
 
-    function record(body) {
+    const errorWhere = new Map();    // message → { page, browser } of its last occurrence
+    function record(body, { ua = '' } = {}) {
         if (!body || typeof body !== 'object') return false;
         if (body.kind === 'hang' || body.kind === 'died') return recordEvent(body);
         const key = `${pageKind(body.path)}|${deviceClass(Number(body.w))}`;
@@ -168,11 +180,13 @@ function createRum({ now = () => Date.now() } = {}) {
             if (!msg) continue;
             errors.set(msg, (errors.get(msg) || 0) + 1);
             errorLast.set(msg, now());
+            errorWhere.set(msg, { page: pageKind(body.path), browser: browserOf(ua) });
             if (errors.size > MAX_ERRORS) {
                 let least = null;
                 for (const [k, c] of errors) if (k !== msg && (!least || c < errors.get(least))) least = k;
                 errors.delete(least);
                 errorLast.delete(least);
+                errorWhere.delete(least);
             }
         }
         return true;
@@ -232,7 +246,7 @@ function createRum({ now = () => Date.now() } = {}) {
         if (!allowed(addr)) return;
         let body = null;
         try { body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body; } catch { body = null; }
-        record(body);
+        record(body, { ua: req.headers['user-agent'] });
     });
 
     function snapshot() {
@@ -275,7 +289,11 @@ function createRum({ now = () => Date.now() } = {}) {
     }
 
     function errorsGauge() {
-        return [...errors.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([message, count]) => ({ labels: { message: message.slice(0, 100) }, value: count }));
+        // Where its last occurrence was (page kind, browser family): one series per message still.
+        return [...errors.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([message, count]) => {
+            const w = errorWhere.get(message) || {};
+            return { labels: { message: message.slice(0, 100), page: w.page || 'unknown', browser: w.browser || 'unknown' }, value: count };
+        });
     }
 
     /** Hangs of 2 s or more by page, device and the script that ran longest (the ten most frequent), and deaths. */
@@ -376,4 +394,4 @@ function createRum({ now = () => Date.now() } = {}) {
     return { router, record, snapshot, summary, p75Gauge, errorsGauge, hangsGauge, diedGauge, state, restore };
 }
 
-module.exports = { createRum, pageKind, deviceClass };
+module.exports = { browserOf, createRum, pageKind, deviceClass };
