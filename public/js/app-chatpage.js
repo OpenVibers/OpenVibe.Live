@@ -6,6 +6,100 @@
    ═══════════════════════════════════════════════════════════════ */
 /* ── Global Chat Page ──────────────────────────────────────── */
 function loadChatPage() {
+    // OpenVibe.Chat's own app, signed in as you, with the voice channels above it (12-11). Live's own chat is the way
+    // back when the frame cannot sign in (a browser that keeps no cookie in a frame) or does not answer.
+    if (_chatAppMount()) return;
+    _loadLiveChatPage();
+}
+
+/* ── OpenVibe.Chat in the page (the owner, 2026-12-11: "Just use openvibe.chat … make sure that it just uses the same
+   code unified from openvibe.chat … On openvibe.live, you should use the same freaking thing, but also have a voice
+   channel at the top"). Chat's /embed/app (OpenVibe.Chat server/web/app-embed-pages.js) says hello from every page it
+   opens; the answer is your Network token, posted only to Chat's origin, so the frame is signed in as you (a
+   Partitioned cookie, kept only under openvibe.live). ?classic=1 keeps Live's own chat. ── */
+const CHAT_APP_ORIGIN = (typeof window !== 'undefined' && window.OV_CHAT_APP_ORIGIN) || 'https://openvibe.chat';
+const CHAT_APP_WAIT_MS = 12000;
+let _chatApp = null;   // { wrap, frame, timer, sent, refresh }
+
+function _chatAppToken() {
+    try { return typeof getStoredAuthToken === 'function' ? (getStoredAuthToken() || null) : null; } catch { return null; }
+}
+
+function _chatAppMount() {
+    if (/[?&]classic=1(?:&|$)/.test(location.search || '')) return false;
+    const layout = document.querySelector('#page-chat .chat-voice-layout');
+    const main = layout && layout.querySelector('.global-chat-main');
+    if (!layout || !main) return false;
+    if (_chatApp && _chatApp.failed) return false;
+    if (_chatApp && _chatApp.wrap.isConnected) return true;
+    const wrap = document.createElement('div');
+    wrap.className = 'chat-app-frame';
+    const frame = document.createElement('iframe');
+    frame.title = 'OpenVibe.Chat';
+    frame.setAttribute('allow', 'microphone; camera; display-capture; autoplay; clipboard-write; fullscreen');
+    frame.referrerPolicy = 'origin';
+    frame.src = `${CHAT_APP_ORIGIN}/embed/app?path=${encodeURIComponent('/')}`;
+    const wait = document.createElement('p');
+    wait.className = 'chat-app-wait';
+    wait.setAttribute('role', 'status');
+    wait.textContent = 'Opening OpenVibe.Chat…';
+    wrap.append(frame, wait);
+    layout.insertBefore(wrap, main);
+    layout.classList.add('is-app');
+    main.hidden = true;
+    _chatApp = { wrap, frame, sent: false, failed: false, timer: setTimeout(() => _chatAppFallback('no answer'), CHAT_APP_WAIT_MS), refresh: null };
+    if (!window._chatAppListening) {
+        window._chatAppListening = true;
+        window.addEventListener('message', _chatAppOnMessage);
+        // Another account (or signing out): the frame opens again as that person.
+        window.addEventListener('openvibe-auth-changed', () => { if (_chatApp && !_chatApp.failed && _chatApp.frame.isConnected) _chatApp.frame.src = _chatApp.frame.src; });
+    }
+    // The token Chat holds lasts an hour: a fresh one every half hour, besides the one each page gets when it opens.
+    _chatApp.refresh = setInterval(() => _chatAppSendToken(), 30 * 60 * 1000);
+    return true;
+}
+
+function _chatAppSendToken(target) {
+    if (!_chatApp || _chatApp.failed) return;
+    const win = target || (_chatApp.frame && _chatApp.frame.contentWindow);
+    if (!win) return;
+    const token = _chatAppToken();
+    _chatApp.sent = !!token;
+    try { win.postMessage({ type: 'ov-chat-token', token }, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
+}
+
+function _chatAppOnMessage(e) {
+    if (!_chatApp || _chatApp.failed || e.origin !== CHAT_APP_ORIGIN || !e.data || typeof e.data !== 'object') return;
+    if (_chatApp.frame && e.source !== _chatApp.frame.contentWindow) return;
+    if (e.data.type === 'ov-chat-hello') {
+        clearTimeout(_chatApp.timer);
+        _chatAppSendToken(e.source);
+        return;
+    }
+    if (e.data.type === 'ov-chat-ready') {
+        // Sent a token but the frame is not signed in: this browser keeps no cookie in a frame. Live's own chat, then.
+        if (_chatApp.sent && !e.data.signed_in) { _chatAppFallback('not signed in'); return; }
+        _chatApp.wrap.classList.add('is-ready');
+    }
+}
+
+function _chatAppFallback(why) {
+    if (!_chatApp || _chatApp.failed) return;
+    _chatApp.failed = true;
+    clearTimeout(_chatApp.timer);
+    clearInterval(_chatApp.refresh);
+    const layout = _chatApp.wrap.parentElement;
+    _chatApp.wrap.remove();
+    if (layout) {
+        layout.classList.remove('is-app');
+        const main = layout.querySelector('.global-chat-main');
+        if (main) main.hidden = false;
+    }
+    console.info('[chat] OpenVibe.Chat frame:', why, '- Live chat instead');
+    _loadLiveChatPage();
+}
+
+function _loadLiveChatPage() {
     // Connect to global chat (no streamId). initChat loads the history itself — this page used to
     // load and render all 500 rows a second time right after it.
     withChatUi(() => initChat(null));
