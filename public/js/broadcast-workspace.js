@@ -368,10 +368,15 @@ function _wsRenderPanel() {
         <div class="gl">
         <section class="gl-card${isBrowser ? ' is-browser' : ''}" aria-label="Your stream, ready to go live">
             <div class="gl-title-row">
-                <input type="text" id="bc-title" class="gl-title" aria-label="Title"
-                    value="${esc(placeHandoff?.title || ms.title || '')}"
-                    placeholder="What are you streaming?" maxlength="200"
-                    oninput="_wsMarkDirty()">
+                <label class="gl-title-field" for="bc-title">
+                    <span class="gl-title-k">Title</span>
+                    <input type="text" id="bc-title" class="gl-title"
+                        value="${esc(placeHandoff?.title || ms.title || '')}"
+                        placeholder="What are you streaming?" maxlength="200"
+                        oninput="_wsMarkDirty()">
+                    <i class="fa-solid fa-pen gl-title-pen" aria-hidden="true"></i>
+                </label>
+                <div class="gl-title-tools">
                 <button type="button" class="gl-suggest gl-auto" id="gl-auto-title" role="switch" aria-checked="false" onclick="_glAutoTitleToggle(this)" title="Auto title: the AI keeps your title up to date with what happens on stream, in your style">
                     <i class="fa-solid fa-sparkles" aria-hidden="true"></i><span>Auto title</span><b class="gl-auto-state" id="gl-auto-state">off</b>
                 </button>
@@ -379,6 +384,7 @@ function _wsRenderPanel() {
                     <i class="fa-solid fa-sliders" aria-hidden="true"></i><span>Your style</span>
                 </button>
                 <span id="bc-ws-save-status" class="bc-ws-save-status" role="status" aria-live="polite"></span>
+                </div>
             </div>
             ${placeHandoff ? `<p class="gl-place-handoff">From <a href="${esc(placeHandoff.url)}" rel="noopener">${esc(placeHandoff.name)} on OpenVibe.Tours</a>. Your stream will be linked to this place after you choose Go live.</p><input type="hidden" id="bc-place-name" value="${esc(placeHandoff.name)}"><input type="hidden" id="bc-place-url" value="${esc(placeHandoff.url)}">` : ''}
             <div class="gl-ideas gl-auto-panel" id="gl-ideas" role="group" aria-label="Auto title" hidden></div>
@@ -472,6 +478,7 @@ function _wsRenderPanel() {
 
                 ${_wsPreflight(browserMode)}
 
+                <div class="gl-go-bar" id="gl-go-bar">
                 <button class="btn btn-primary btn-lg bc-ws-golive-btn${browserMode !== 'screen' && !window._glCameraAllowed ? ' is-waiting' : ''}"
                     onclick="goLiveFromWorkspace()" id="bc-ws-golive-btn">
                     <span class="gl-go-main"><i class="fa-solid fa-tower-broadcast"></i> Go Live</span>
@@ -480,9 +487,10 @@ function _wsRenderPanel() {
                 ${browserMode === 'screen' ? '' : `<button type="button" class="gl-test-btn" id="gl-test-btn" onclick="_glTestPrivately()">
                     <i class="fa-solid fa-circle-dot" aria-hidden="true"></i><span id="gl-test-label">Test privately</span><small>10 seconds, only on this device</small>
                 </button>`}
+                </div>
                 <p class="bc-create-reassurance" style="margin-top:6px;font-size:0.82rem">
                     <i class="fa-solid fa-circle-info"></i>
-                    Live at <strong>openvibe.live${channelPath(currentUser?.username || 'your-channel', ms.slug || ms.id)}</strong>
+                    Live at <strong>OpenVibe.Live${channelPath(currentUser?.username || 'your-channel', ms.slug || ms.id)}</strong>
                 </p>
             </div>
             ` : `
@@ -526,7 +534,6 @@ function _wsRenderPanel() {
                     <input type="checkbox" id="gl-adult" role="switch" ${_glLabelsOf(ms).labels.includes('18+') ? 'checked' : ''} onchange="_glSetAdult(this.checked)">
                     <span class="gl-adult-t"><b>18+</b><small>Keeps it off the home page; viewers choose to see it</small></span>
                 </label>
-                    <button type="button" class="gl-danger-link" onclick="_wsConfirmDelete(${ms.id})"><i class="fa-solid fa-trash" aria-hidden="true"></i> Delete this slot</button>
                 </div>
             </details>
             <!-- Restream Destinations -->
@@ -767,7 +774,7 @@ function _wsRenderPanel() {
 
                 <!-- Chat Overlay -->
                 <details class="gl-fold">
-                    <summary><i class="fa-solid fa-closed-captioning" aria-hidden="true"></i><span class="bc-sum-title">Chat on stream</span><small class="bc-sum-val">An OBS browser source</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
+                    <summary><i class="fa-solid fa-closed-captioning" aria-hidden="true"></i><span class="bc-sum-title">Chat overlay</span><small class="bc-sum-val">An OBS browser source</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
                     <div class="bc-ws-slot-settings-inner">
                         <p class="muted" style="font-size:0.82rem;margin-bottom:8px">
                             Add this URL as a Browser Source in OBS to display chat on stream.
@@ -934,6 +941,9 @@ function _wsRenderPanel() {
                     </div>
                 </div>
             </details>
+            <div class="gl-end">
+                <button type="button" class="gl-danger-btn" onclick="_wsConfirmDelete(${ms.id})"><i class="fa-solid fa-trash" aria-hidden="true"></i><span>Delete this slot</span></button>
+            </div>
         </div>
         </div>
 
@@ -1021,7 +1031,7 @@ function _glSyncSummaries() {
     if (nsfw) set('gl-mature-v', nsfw.checked ? 'on' : 'off');
     const slug = (document.getElementById('bc-slug')?.value ?? ms.slug ?? '').trim().toLowerCase();
     const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) || '';
-    if (user && typeof channelPath === 'function') set('gl-link', esc(`openvibe.live${channelPath(user, slug || ms.id)}`));
+    if (user && typeof channelPath === 'function') set('gl-link', esc(`OpenVibe.Live${channelPath(user, slug || ms.id)}`));
 }
 
 /** Restreams in the chip and its fold: the names of those that start with the stream. */

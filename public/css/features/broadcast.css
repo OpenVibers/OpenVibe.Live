@@ -3313,7 +3313,6 @@ html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
 .gl { display: grid; gap: 12px; align-items: start; min-width: 0; }
 @container bcws (min-width: 900px) {
     .gl { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 18px; }
-    .gl-card { position: sticky; top: 8px; }
 }
 
 .gl-card { min-width: 0; padding: 16px; border-radius: 18px; border: 1px solid var(--border);
@@ -3542,3 +3541,104 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-auto-k { margin: 2px 0 0; font-size: .78rem; font-weight: 700; color: var(--text-secondary); }
 .gl-auto-history { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: .82rem; }
 .gl-auto-history small { color: var(--text-muted); }
+
+/* ── The go-live card, 12-11 (the owner: "the studio thing needs to be completely redesigned … a waste of space … not
+   super mobile optimal … improve the title input so it's clear you can click on that and change it … the go live button
+   … tries to follow you around the page"). ── */
+/* The title is a field: a label, a box, a pencil; Auto title and Your style sit under it. */
+.gl-title-row { display: grid; gap: 8px; }
+.gl-title-field {
+    position: relative; display: grid; gap: 2px; min-width: 0; padding: 8px 42px 10px 12px; cursor: text;
+    border: 1px solid color-mix(in srgb, var(--text-primary) 14%, var(--border)); border-radius: 12px;
+    background: var(--bg-input, var(--bg-primary)); transition: border-color var(--ov-dur-2, .15s), box-shadow var(--ov-dur-2, .15s);
+}
+.gl-title-field:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.gl-title-field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.gl-title-k { font-size: .7rem; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); }
+.gl-title-row .gl-title-field .gl-title, .gl-title-field .gl-title {
+    flex: none; width: 100%; max-width: none; min-width: 0; margin: 0; padding: 0; border: 0; background: transparent; outline: none;
+    field-sizing: fixed; font: inherit; font-size: 1.15rem; font-weight: 800; line-height: 1.3; color: var(--text-primary);
+}
+.gl-card .gl-title-field .gl-title:focus-visible { outline: none; }
+.gl-title-pen { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: .9rem; color: var(--text-muted); pointer-events: none; }
+.gl-title-field:focus-within .gl-title-pen { color: var(--accent); }
+.gl-title-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.gl-title-tools .bc-ws-save-status { margin-left: auto; }
+
+/* The chips: one line each, small; the address a row of its own. */
+.gl-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.gl-chips .gl-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border-radius: 999px; grid-template-columns: none; grid-template-rows: none; }
+.gl-chips .gl-chip .gl-chip-i { width: auto; height: auto; background: none; border-radius: 0; font-size: .9rem; }
+.gl-chips .gl-chip .gl-chip-k { font-size: .82rem; font-weight: 650; color: var(--text-secondary); }
+.gl-chips .gl-chip .gl-chip-v { font-size: .82rem; font-weight: 800; }
+.gl-chips .gl-chip--link { flex: 1 1 100%; border-radius: 12px; }
+.gl-chips .gl-chip--link .gl-chip-k { display: none; }
+.gl-chips .gl-chip--link .gl-chip-v { flex: 1 1 auto; font-size: .9rem; }
+.gl-chips .gl-chip--link .gl-chip-end, .gl-chips .gl-chip--wide .gl-chip-end { margin-left: auto; }
+
+/* Go Live and Test, one bar. In the card on a wide screen. */
+.gl-go-bar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 12px; }
+.gl-go-bar .bc-ws-golive-btn { margin: 0; }
+/* On a phone or a narrow window: fixed at the bottom above the tab bar and the keyboard, always the same place. */
+@media (max-width: 899px) {
+    #page-broadcast .gl-go-bar {
+        position: fixed; z-index: 1050; left: 0; right: 0; margin: 0;
+        bottom: max(var(--ovnav-appbar-h, 0px), var(--gl-keyboard, 0px));
+        grid-template-columns: auto minmax(0, 1fr); align-items: stretch; gap: 8px;
+        padding: 10px max(14px, env(safe-area-inset-right, 0px)) calc(10px + max(0px, env(safe-area-inset-bottom, 0px) - var(--ovnav-appbar-h, 0px))) max(14px, env(safe-area-inset-left, 0px));
+        background: color-mix(in srgb, var(--bg-primary, #0b0b10) 90%, transparent); backdrop-filter: blur(14px);
+        border-top: 1px solid color-mix(in srgb, var(--text-primary) 8%, transparent);
+    }
+    #page-broadcast .gl-go-bar .bc-ws-golive-btn { order: 2; min-height: 52px; border-radius: 14px; }
+    #page-broadcast .gl-go-bar .gl-test-btn { order: 1; width: auto; min-height: 52px; padding: 0 14px; border-radius: 14px; }
+    #page-broadcast .gl-go-bar .gl-test-btn small { display: none; }
+    #page-broadcast .gl-go-bar .gl-go-sub { display: none; }
+    /* The page's last lines are never under the bar. */
+    #page-broadcast .gl { padding-bottom: 92px; }
+}
+/* Live, the studio owns the screen: no bar. */
+body.bc-studio-on .gl-go-bar { display: none !important; }
+
+/* A phone held sideways: the picture at the left, the title and chips at the right. */
+@media (orientation: landscape) and (max-height: 520px) {
+    .gl-card { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); column-gap: 16px; align-items: start; }
+    .gl-card > .gl-title-row, .gl-card > .gl-ideas, .gl-card > .gl-chips, .gl-card > .gl-place-handoff { grid-column: 2; }
+    .gl-card > .bc-ws-golive-section { grid-column: 1; grid-row: 1 / span 6; }
+    .gl-card .gl-preview { max-height: calc(100dvh - 160px); margin-bottom: 8px; }
+    .gl-card .gl-chips { margin: 8px 0 0; }
+}
+
+/* Deleting a slot: its own button at the end, never next to the settings. */
+.gl-end { display: flex; justify-content: center; padding: 18px 0 8px; }
+.gl-danger-btn {
+    display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 12px; cursor: pointer;
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 8%, transparent);
+    color: var(--danger-text, var(--danger)); font: inherit; font-weight: 750;
+}
+.gl-danger-btn:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+
+/* The preview's overlays never collide (12-11, the owner circled them: "shitty design"): the device chips stack at the
+   bottom left, the round controls sit at the bottom right. */
+.gl-preview .gl-pv-chips { right: auto; bottom: 10px; left: 10px; max-width: calc(100% - 210px); flex-direction: column; flex-wrap: nowrap; align-items: flex-start; gap: 4px; }
+.gl-preview .gl-pv-chip { max-width: 100%; }
+.gl-preview .gl-pv-controls { left: auto; right: 8px; bottom: 8px; transform: none; gap: 4px; }
+.gl-preview .gl-pv-controls button { width: 40px; height: 40px; }
+@container (max-width: 360px) { .gl-preview .gl-pv-chips { max-width: calc(100% - 190px); } }
+
+/* What viewers will get: one line, the explanation only where there is room. */
+.gl-card .bc-preflight { margin: 8px 0 0; padding: 8px 12px; border-style: solid; border-radius: 12px; }
+.gl-card .bc-preflight-h { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.gl-card .bc-preflight ul { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; }
+.gl-card .bc-preflight li { font-size: .84rem; }
+.gl-card .bc-preflight-note { display: none; }
+@media (min-width: 900px) { .gl-card .bc-preflight-note { display: block; } }
+
+/* Sideways on a phone the screen is short: a slimmer bar, and the page's heading without its explanation. */
+@media (orientation: landscape) and (max-height: 520px) {
+    #page-broadcast .gl-go-bar { padding-top: 6px; padding-bottom: calc(6px + max(0px, env(safe-area-inset-bottom, 0px) - var(--ovnav-appbar-h, 0px))); }
+    #page-broadcast .gl-go-bar .bc-ws-golive-btn, #page-broadcast .gl-go-bar .gl-test-btn { min-height: 44px; }
+    #page-broadcast .gl { padding-bottom: 72px; }
+}
+@media (max-width: 899px) {
+    #page-broadcast .bc-page-subtitle { display: none; }
+}
