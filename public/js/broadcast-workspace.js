@@ -1384,6 +1384,7 @@ function _glPreviewStop() {
     _glPv.raf = 0;
     if (_glPv.ctx) { try { _glPv.ctx.close(); } catch { /* */ } _glPv.ctx = null; }
     if (_glPv.stopMeter) { _glPv.stopMeter(); _glPv.stopMeter = null; }
+    if (_glPv.guard) { try { _glPv.guard.stop(); } catch { /* */ } _glPv.guard = null; }
     if (_glPv.stream) { _glPv.stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* */ } }); _glPv.stream = null; }
     _glPv.key = '';
     const v = document.getElementById('gl-preview-video');
@@ -1468,10 +1469,8 @@ async function _glPreviewStart(key) {
         if (box) box.dataset.state = 'on';
         const note = document.getElementById('gl-pv-note');
         if (note) note.textContent = '';
-        if (mode !== 'camera_only' && stream.getAudioTracks().length) _glPv.stopMeter = OVCapture.meter(stream, (level) => {
-            const bar = document.getElementById('gl-pv-lvl');
-            if (bar) bar.style.transform = `scaleX(${level.toFixed(3)})`;
-        });
+        _glPvMeter(stream, mode);
+        _glPvGuard(stream, mode);
     } catch (err) {
         _glPv.failed = key;
         const note = document.getElementById('gl-pv-note');
@@ -1481,6 +1480,46 @@ async function _glPreviewStart(key) {
         _glPv.starting = false;
         if (_glPv.pending) { _glPv.pending = false; _glPreviewSync(); }
     }
+}
+
+/** The preview's microphone meter, on the stream the preview shows now. */
+function _glPvMeter(stream, mode) {
+    if (_glPv.stopMeter) { _glPv.stopMeter(); _glPv.stopMeter = null; }
+    if (mode === 'camera_only' || !stream.getAudioTracks().length) return;
+    _glPv.stopMeter = OVCapture.meter(stream, (level) => {
+        const bar = document.getElementById('gl-pv-lvl');
+        if (bar) bar.style.transform = `scaleX(${level.toFixed(3)})`;
+    });
+}
+
+/* The preview's camera comes back by itself (12-11, the owner: "the camera just freezes randomly"; openvibe.design rule
+   a-camera-comes-back-by-itself). A phone takes a page's camera away in another app; back on the card the preview
+   stayed on its last frame, because the same choice is not opened again. OpenVibe's camera keep-alive (openvibe-shared
+   OVCapture.guard) opens it again the way it was opened: a camera that ended, stays muted, or shows no new frame for
+   8 s on screen. Off screen (scrolled away, or under Test privately) Chrome pauses a muted video, so the frame check
+   gets no preview there and only an ended or muted camera counts. The microphone usually survives and is kept. */
+function _glPvGuard(stream, mode) {
+    if (_glPv.guard) { try { _glPv.guard.stop(); } catch { /* */ } _glPv.guard = null; }
+    if (!window.OVCapture || typeof OVCapture.guard !== 'function' || !stream.getVideoTracks().length) return;
+    _glPv.guard = OVCapture.guard(stream, {
+        everyMs: 8000,
+        video: () => {
+            const v = document.getElementById('gl-preview-video');
+            if (!v || document.body.classList.contains('bc-testing')) return null;
+            const r = v.getBoundingClientRect();
+            return r.width > 0 && r.bottom > 0 && r.top < (window.innerHeight || 0) ? v : null;
+        },
+        onReplace: (fresh) => {
+            const was = _glPv.stream;
+            const mic = fresh.getAudioTracks().length ? fresh.getAudioTracks() : (was ? was.getAudioTracks().filter((t) => t.readyState === 'live') : []);
+            const next = new MediaStream([...fresh.getVideoTracks(), ...mic]);
+            _glPv.stream = next;
+            const v = document.getElementById('gl-preview-video');
+            if (v) { v.srcObject = next; v.play().catch(() => { /* muted autoplay: allowed */ }); }
+            if (fresh.getAudioTracks().length) _glPvMeter(next, mode);
+            console.log('[Go live] The preview camera came back');
+        },
+    });
 }
 
 /** The network in a word: navigator.connection where the browser has it, and offline everywhere. */
