@@ -59,7 +59,6 @@ const tile = (icon, label, value, change, extra = '') => {
 };
 const validProfile = (username) => /^[a-z0-9_-]{1,64}$/i.test(String(username || ''));
 const profile = (u) => validProfile(u.username) ? `/@${encodeURIComponent(u.username)}` : '/';
-const text = (s, max = 145) => esc(String(s || '').slice(0, max));
 /**
  * Words that end where a thought ends (12-11, the owner: "avoid those dots at the end"): the whole text when it fits,
  * else up to the last sentence end, else the last comma or dash, else the last space, inside the limit; never "…".
@@ -74,12 +73,72 @@ const whole = (s, max = 220) => {
     return esc(t.slice(0, cut > 0 ? cut + 1 : max).replace(/[,;:\s–-]+$/, '').trim());
 };
 
+/* Across OpenVibe (12-11, the owner: "there's not enough shit in there. It's like just one thing … not interactive enough,
+   engaging enough … avoid …"): what the other sites did since the visit, from Network's feed, newest first and one per
+   site before any site's second, with the site, how many it had, the time and a picture where OpenVibe hosts one
+   (Live's img-src); the frame's lists (Wiki, Community, News, Games) fill in what the feed lacks. Six at most. Live and
+   Report are left out: the digest and the stats say those. */
+const ACROSS_ICONS = {
+    blog: 'fa-pen-nib', deals: 'fa-tag', design: 'fa-palette', quest: 'fa-flag-checkered', work: 'fa-briefcase', network: 'fa-user-plus',
+    news: 'fa-newspaper', community: 'fa-comments', wiki: 'fa-book-open', games: 'fa-gamepad', video: 'fa-film', markets: 'fa-chart-line',
+    trade: 'fa-chart-line', meme: 'fa-face-laugh-squint', space: 'fa-rocket', codes: 'fa-code', music: 'fa-music', cam: 'fa-camera',
+};
+const FRAME_SITES = { 'new-pages': ['wiki', 'Wiki'], 'hot-threads': ['community', 'Community'], 'top-stories': ['news', 'News'], 'new-worlds': ['games', 'Games'] };
+const THUMB_OK = /^https:\/\/(openvibe\.media|openvibe\.network|openvibe\.community)\//;
+function pickAcross({ feed = [], frame = [], sinceMs = 0, now = Date.now(), max = 6 } = {}) {
+    const fresh = [];
+    const add = (siteId, site, title, href, at, thumb) => {
+        if (!title || !Number.isFinite(at) || at <= sinceMs || at > now + 60000) return;
+        let url;
+        try { url = new URL(href); } catch { return; }
+        if (url.protocol !== 'https:' || !/^([a-z0-9-]+\.)?openvibe\.[a-z]+$/.test(url.hostname)) return;
+        fresh.push({ siteId, site, icon: ACROSS_ICONS[siteId] || 'fa-globe', title: String(title).slice(0, 200), url: url.href,
+            at: new Date(at).toISOString(), thumb: typeof thumb === 'string' && THUMB_OK.test(thumb) ? thumb : null });
+    };
+    for (const it of Array.isArray(feed) ? feed : []) {
+        if (!it || !it.site || it.site === 'live' || it.site === 'report') continue;
+        add(String(it.site), String(it.site_name || it.site), it.title, it.url, Date.parse(it.at), it.media && it.media.thumb);
+    }
+    for (const card of Array.isArray(frame) ? frame : []) {
+        const [siteId, site] = FRAME_SITES[card && card.id] || [];
+        if (!siteId) continue;
+        for (const item of (card.items || []).slice(0, 4)) {
+            // Frame's refresh time is not an item's creation time: only an item that says its age counts.
+            const m = String(item.meta || '').match(/(?:^|· |\s)(\d+)\s*([mhd])\s*ago\b/i);
+            if (!m) continue;
+            add(siteId, site, item.title, item.url, now - Number(m[1]) * { m: 60000, h: 3600000, d: 86400000 }[m[2].toLowerCase()]);
+        }
+    }
+    const seen = new Set();
+    const unique = fresh.sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).filter((x) => (seen.has(x.url) ? false : seen.add(x.url)));
+    const count = new Map();
+    unique.forEach((x) => count.set(x.siteId, (count.get(x.siteId) || 0) + 1));
+    const picks = [];
+    const per = new Map();
+    for (const round of [1, 2]) {
+        for (const x of unique) {
+            if (picks.length >= max) break;
+            if (picks.includes(x) || (per.get(x.siteId) || 0) >= round) continue;
+            per.set(x.siteId, (per.get(x.siteId) || 0) + 1);
+            picks.push(x);
+        }
+    }
+    picks.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+    const named = new Set();
+    // The site's count on its first card only ("Design · 10 new").
+    return picks.map((x) => ({ ...x, n: named.has(x.siteId) ? 0 : (named.add(x.siteId), count.get(x.siteId) || 0) }));
+}
+const acrossCard = (x) => `<a class="dac${x.thumb ? ' has-thumb' : ''}" href="${esc(x.url)}">`
+    + (x.thumb ? `<img src="${esc(x.thumb)}" alt="" loading="lazy" decoding="async">` : `<span class="dac-glyph" aria-hidden="true"><i class="fa-solid ${esc(x.icon)}"></i></span>`)
+    + `<span class="dac-site"><i class="fa-solid ${esc(x.icon)}" aria-hidden="true"></i>${esc(x.site)}${x.n > 1 ? `<b>${x.n} new</b>` : ''}</span>`
+    + `<span class="dac-title">${whole(x.title, 96)}</span><small>${esc(age(x.at))}</small></a>`;
+
 function render(d) {
     const active = d.stats.streams || d.stats.takes || d.stats.new_follows || d.stats.chat_lines || d.stats.new_members || d.liveNow.length || d.streamed.length || d.topics.length || d.across.length;
     const since = age(d.since);
     if (!active) {
         const next = d.nextStream;
-        return `<div class="digest-head"><h2 class="digest-title">Since you were here <span>· ${esc(since)}</span></h2></div><p class="digest-empty">Nothing new since ${esc(since)}${next ? `. Next up: <a href="${profile(next)}">${text(next.title, 70)} with ${name(next)}</a> ${esc(until(next.starts_at))}` : '.'}</p>`;
+        return `<div class="digest-head"><h2 class="digest-title">Since you were here <span>· ${esc(since)}</span></h2></div><p class="digest-empty">Nothing new since ${esc(since)}${next ? `. Next up: <a href="${profile(next)}">${whole(next.title, 70)} with ${name(next)}</a> ${esc(until(next.starts_at))}` : '.'}</p>`;
     }
     const st = d.stats;
     const third = ['fa-heart', 'New follows', st.new_follows, d.changes.new_follows];
@@ -117,8 +176,9 @@ function render(d) {
         const title = /^(.+)'s (live )?stream$/i.test(raw) ? '' : raw;
         return `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
     }).join('');
-    const across = d.across.length ? `<div class="digest-across"><strong>Across OpenVibe</strong>${d.across.map((x) => `<a href="${esc(x.url)}"><i class="fa-solid ${esc(x.icon)}" aria-hidden="true"></i><span>${text(x.title, 62)} <small>· ${esc(x.site)}</small></span></a>`).join('')}</div>` : '';
+    const across = d.across.length ? `<section class="digest-section digest-across"><h3>Across OpenVibe</h3><div class="dac-row">${d.across.map(acrossCard).join('')}`
+        + '<button type="button" class="dac dac-more" data-ov-menu="feed"><span class="dac-glyph" aria-hidden="true"><i class="fa-solid fa-layer-group"></i></span><span class="dac-title">Everything new, in the Feed</span></button></div></section>' : '';
     return `<div class="digest-head"><h2 class="digest-title">Since you were here <span>· ${esc(since)}</span></h2></div><div class="digest-tiles">${tiles}</div>${topics ? `<section class="digest-section"><h3>What they talked about</h3>${topics}</section>` : ''}${people ? `<section class="digest-section"><h3>Who streamed</h3>${people}</section>` : ''}${across}`;
 }
 
-module.exports = { render, selectTopics };
+module.exports = { render, selectTopics, pickAcross };

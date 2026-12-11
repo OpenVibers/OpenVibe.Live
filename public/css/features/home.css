@@ -311,7 +311,7 @@
 #page-home .digest-topic-top small { color: var(--text-muted); font-size: .75rem; }
 #page-home .digest-topic-body strong { font-size: .86rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
 #page-home .digest-topic-body q { display: block; color: var(--text-secondary); font-size: .8rem; font-style: italic; line-height: 1.45; overflow-wrap: anywhere; quotes: '\201C' '\201D'; }
-#page-home .digest-topic-row:hover, #page-home .digest-person-actions a:hover, #page-home .digest-across a:hover { color: var(--accent); }
+#page-home .digest-topic-row:hover, #page-home .digest-person-actions a:hover { color: var(--accent); }
 #page-home .digest-topic-chip { max-width: 100%; flex: 0 1 auto; padding: 2px 8px; border-radius: 999px; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; font-size: .75rem; font-weight: 700; background: color-mix(in srgb, var(--accent) 15%, var(--bg-tertiary)); color: var(--accent); }
 #page-home .digest-topic-chip--games, #page-home .digest-topic-chip--gaming { background: color-mix(in srgb, #aa79fa 16%, var(--bg-tertiary)); color: #aa79fa; }
 #page-home .digest-topic-chip--tech { background: color-mix(in srgb, #48bcb4 16%, var(--bg-tertiary)); color: #238e88; }
@@ -331,13 +331,6 @@
 #page-home .digest-person-actions a.is-go { color: #fff; border-color: transparent; background: var(--accent); }
 #page-home .digest-person.is-live .digest-person-actions a.is-go { background: var(--live-red-fill); }
 #page-home .digest-person-actions a.is-go i { margin-left: 2px; }
-#page-home .digest-across { display: flex; align-items: center; gap: 6px 12px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); }
-#page-home .digest-across strong { flex: none; font-size: .75rem; }
-#page-home .digest-across a { min-width: 0; display: flex; align-items: center; color: var(--text-secondary); text-decoration: none; font-size: .75rem; }
-/* Across OpenVibe: each item in full on two lines at most (it was cut mid-word on a phone). */
-#page-home .digest-across a span { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.35; }
-#page-home .digest-across i { color: var(--accent); margin-right: 3px; }
-#page-home .digest-across small { color: var(--text-muted); }
 #page-home .digest-empty { margin: 0; font-size: .84rem; color: var(--text-secondary); }
 #page-home .digest-empty a { color: var(--accent); }
 @media (min-width: 701px) {
@@ -348,12 +341,9 @@
 @media (max-width: 700px) {
     #page-home .digest-tile { padding: 7px 7px 6px; }
     #page-home .digest-tile-label i { display: none; }
-    #page-home .digest-across { align-items: flex-start; flex-wrap: wrap; }
-    #page-home .digest-across strong { width: 100%; }
-    #page-home .digest-across a { max-width: 48%; }
 }
 @media (pointer: coarse) {
-    #page-home .digest-topic-row, #page-home .digest-person, #page-home .digest-across a { min-height: 44px; }
+    #page-home .digest-topic-row, #page-home .digest-person { min-height: 44px; }
     #page-home .digest-person-actions a { width: 44px; height: 44px; }
     #page-home .digest-new-faces a { min-width: 32px; min-height: 32px; }
 }
@@ -1774,3 +1764,36 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 @media (max-width: 1023px) { #page-home .hero-stats { min-height: 296px; } }
 @media (max-width: 699px) { #page-home .hero-stats { min-height: 366px; } }
 @media (max-height: 520px) and (orientation: landscape) { #page-home .hero-stats { min-height: 0; } }
+/* Across OpenVibe as a row of cards (12-11): the site and how many it had, the title in whole words (never "…"), the
+   time, a picture where there is one; the row swipes on a phone and wraps into three columns on a wide screen; the
+   last card opens the Feed. */
+#page-home .digest-across { display: block; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+#page-home .dac-row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(168px, 46%); gap: 8px; overflow-x: auto; overflow-y: hidden;
+    scroll-snap-type: x mandatory; padding-bottom: 6px; scrollbar-width: thin; overscroll-behavior-x: contain; }
+#page-home .dac { scroll-snap-align: start; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 10px; border-radius: 12px;
+    color: var(--text-primary); text-decoration: none; text-align: left; font: inherit; cursor: pointer;
+    background: color-mix(in srgb, var(--bg-tertiary, var(--bg-secondary)) 70%, transparent); border: 1px solid transparent;
+    transition: border-color var(--ov-dur-2, .2s), transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease), background var(--ov-dur-2, .2s); }
+#page-home .dac:hover { border-color: color-mix(in srgb, var(--accent) 40%, transparent); transform: translateY(-2px); }
+#page-home .dac:active { transform: scale(.98); }
+#page-home .dac:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#page-home .dac img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; background: var(--bg-secondary); }
+#page-home .dac-glyph { display: grid; place-items: center; width: 100%; aspect-ratio: 12 / 5; border-radius: 8px; font-size: 1.6rem; color: var(--accent);
+    background: radial-gradient(120% 120% at 20% 10%, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent) 6%, transparent)); }
+#page-home .dac-site { display: flex; align-items: center; gap: 5px; font-size: .75rem; font-weight: 800; color: var(--accent); }
+#page-home .dac-site b { margin-left: auto; padding: 1px 6px; border-radius: 999px; font-size: .75rem; color: var(--text-secondary); background: color-mix(in srgb, var(--text-muted) 14%, transparent); }
+#page-home .dac-title { font-size: .86rem; font-weight: 700; line-height: 1.3; overflow-wrap: anywhere; }
+#page-home .dac small { margin-top: auto; font-size: .75rem; color: var(--text-muted); }
+#page-home .dac-more { justify-content: flex-start; border: 1px dashed color-mix(in srgb, var(--accent) 40%, transparent); }
+#page-home .dac-more .dac-title { color: var(--accent); }
+@media (min-width: 701px) {
+    #page-home .dac-row { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-columns: auto; overflow: visible; }
+}
+@media (prefers-reduced-motion: reduce) { #page-home .dac, #page-home .dac:hover { transition: none; transform: none; } }
+
+/* A section header's sentence on a phone (12-11, the owner on Star of OpenVibe: "who actua showed up … missing letter"):
+   it took the whole width plus its 34 px indent, so each line's last 34 px were outside the section and cut. It takes
+   the width less the indent. */
+@media (max-width: 560px) {
+    .section-header > span.muted { flex: 1 1 calc(100% - 34px); max-width: calc(100% - 34px); min-width: 0; }
+}

@@ -531,7 +531,7 @@ if (!require('../drill').enabled) setTimeout(_refreshLatestUpdate, 1500).unref?.
 // Site-wide activity since then: who's live, who streamed (followed channels first for signed-in
 // users), the numbers, and the best Rundown takes.
 const { requireAuth, optionalAuth } = require('../auth/auth');
-let acrossCache = { at: 0, frame: [], report: null };
+let acrossCache = { at: 0, frame: [], feed: [] };
 let acrossLoading = null;
 // Network's frame and Report's numbers, asked over this host's own addresses (through the public names each read went
 // out through Cloudflare and back: 0.28 s against 2 ms, 2026-11-19), kept five minutes and refreshed behind the page:
@@ -545,44 +545,18 @@ function loadAcross() {
         } catch { return null; }
     };
     const network = String(process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
-    const report = String(process.env.OV_REPORT_INTERNAL_URL || 'http://127.0.0.1:5080').replace(/\/+$/, '');
     acrossLoading = Promise.all([
         read(`${network}/api/frame?host=openvibe.live`),
-        read(`${report}/api/v1/stats?days=7`),
-    ]).then(([frame, stats]) => {
-        acrossCache = { at: Date.now(), frame: Array.isArray(frame?.cards) ? frame.cards : [], report: stats };
+        read(`${network}/api/v1/feed?limit=40`),
+    ]).then(([frame, feed]) => {
+        acrossCache = { at: Date.now(), frame: Array.isArray(frame?.cards) ? frame.cards : [], feed: Array.isArray(feed?.items) ? feed.items : [] };
     }).finally(() => { acrossLoading = null; });
     return acrossLoading;
 }
 async function acrossOpenVibe(sinceMs) {
     if (!acrossCache.at) await loadAcross();
     else if (Date.now() - acrossCache.at > 5 * 60_000) loadAcross();   // never awaited: this digest has the last ones
-    const picks = [];
-    for (const card of acrossCache.frame) {
-        if (!['new-pages', 'hot-threads', 'top-stories', 'new-worlds'].includes(card.id)) continue;
-        const site = { 'new-pages': 'Wiki', 'hot-threads': 'Community', 'top-stories': 'News', 'new-worlds': 'Games' }[card.id];
-        const icon = { Wiki: 'fa-book-open', Community: 'fa-comments', News: 'fa-newspaper', Games: 'fa-gamepad' }[site];
-        for (const item of (card.items || []).slice(0, 3)) {
-            const match = String(item.meta || '').match(/(?:^|· |\s)(\d+)\s*([mhd])\s*ago\b/i);
-            if (!match) continue; // Frame's refresh time is not an item's creation time.
-            const unit = { m: 60000, h: 3600000, d: 86400000 }[match[2].toLowerCase()];
-            if ((Number(match[1]) + 1) * unit > Date.now() - sinceMs) continue;
-            let url;
-            try { url = new URL(item.url); } catch { continue; }
-            if (url.protocol !== 'https:' || !/^openvibe\.(wiki|community|news|games)$/.test(url.hostname)) continue;
-            picks.push({ title: String(item.title || '').slice(0, 100), url: url.href, site, icon });
-            break;
-        }
-    }
-    const daily = acrossCache.report?.accounts?.daily;
-    if (Array.isArray(daily) && daily.length > 1) {
-        const today = daily[daily.length - 1], yesterday = daily[daily.length - 2];
-        if (Number(today.n) > 0 && sinceMs <= Date.parse(`${today.day}T00:00:00Z`)) {
-            const change = Number(today.n) - Number(yesterday.n || 0);
-            picks.push({ title: `${today.n} people joined today${change ? ` (${change > 0 ? '+' : ''}${change} vs yesterday)` : ''}`, url: 'https://openvibe.report/', site: 'Report', icon: 'fa-chart-line' });
-        }
-    }
-    return picks.slice(0, 3);
+    return require('./digest').pickAcross({ feed: acrossCache.feed, frame: acrossCache.frame, sinceMs });
 }
 
 router.get('/daily-quest', optionalAuth, async (req, res) => {
