@@ -32,7 +32,7 @@
       ]
     },
     "home": {
-      "fragment": "home",
+      "ready": "loadHome", "fragment": "home",
       "css": [
         "/css/features/home.css",
         "/css/home-fx.css",
