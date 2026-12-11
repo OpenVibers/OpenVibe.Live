@@ -36,8 +36,9 @@ async function main() {
         const counters = await d.many(`SELECT endpoint_group, status_class, bot_family, SUM(hits)::bigint AS hits
             FROM analytics_bot_api_hourly WHERE service = 'live' GROUP BY 1, 2, 3 ORDER BY 1, 2`);
         assert.deepStrictEqual(counters.map((r) => [r.endpoint_group, r.status_class, r.bot_family, Number(r.hits)]), [
-            ['/api/j3/streams', '2xx', 'known_crawler', 1],
-            ['/api/j3/streams', '4xx', 'known_crawler', 1],
+            // curl is a script, not a crawler (openvibe-shared 4.396.0+ tells them apart).
+            ['/api/j3/streams', '2xx', 'script', 1],
+            ['/api/j3/streams', '4xx', 'script', 1],
         ]);
         assert.strictEqual(Number(await d.value("SELECT SUM(hits) FROM analytics_bot_api_daily WHERE service = 'live'")), 2);
 
@@ -50,9 +51,9 @@ async function main() {
         const stats = await t.getStats({ hours: 6 });
         // A sub-day summary's pageviews are people's only; bots are in total_bot_hits, including the counted API calls.
         assert.deepStrictEqual([stats.summary.total_pageviews, stats.summary.total_bot_hits, stats.summary.total_errors].map(Number), [0, 3, 1]);
-        assert.deepStrictEqual(stats.botBreakdown.map((r) => [r.bot_type, Number(r.hits)]), [['known_crawler', 3]]);
+        assert.deepStrictEqual(stats.botBreakdown.map((r) => [r.bot_type, Number(r.hits)]), [['script', 3]]);
         const bots = await t.getBotAnalysis(7);
-        assert.deepStrictEqual(bots.botTypes.map((r) => [r.bot_type, Number(r.hits)]), [['known_crawler', 3]]);
+        assert.deepStrictEqual(bots.botTypes.map((r) => [r.bot_type, Number(r.hits)]), [['script', 3]]);
         assert.deepStrictEqual(bots.botApi.map((r) => [r.endpoint_group, r.status_class, Number(r.hits)]), [['/api/j3/streams', '2xx', 1], ['/api/j3/streams', '4xx', 1]]);
 
         // Option off keeps the old behaviour: a raw row, no counter.
