@@ -157,4 +157,6 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
 assert.match(css, /\.chat-voice-layout\.is-app \{ flex-direction: column;/);
 assert.match(css, /\.chat-voice-layout\.is-app \.vc-channel-list \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;/);
 assert.match(css, /\.chat-app-frame \{[^}]*flex: 1 1 auto;[^}]*min-height: 0;/);
+// Live's own chat is display: flex, which beats [hidden]: the app layout hides it by class (12-11: it squeezed the frame).
+assert.match(css, /\.chat-voice-layout\.is-app > \.global-chat-main \{ display: none; \}/);
 console.log('✅ the voice channels are a strip above the frame, which fills the rest');

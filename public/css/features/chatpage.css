@@ -404,7 +404,14 @@ html[data-ov-motion="off"] .global-ai-strip .gai-t { animation: none !important;
     color: var(--text-muted); font-size: .9rem; transition: opacity var(--ov-dur-2, .2s) ease;
 }
 .chat-app-frame.is-ready .chat-app-wait { opacity: 0; }
+/* Live's own chat is display: flex, which beats [hidden]: under the frame it is gone (12-11, it squeezed the frame to
+   half the phone). */
+.chat-voice-layout.is-app > .global-chat-main { display: none; }
 @media (max-width: 768px) {
     .chat-voice-layout.is-app { gap: 6px; }
-    .chat-voice-layout.is-app .vc-sidebar-header h3 span, .chat-voice-layout.is-app .vc-sidebar-header h3 { font-size: .82rem; }
+    /* A phone: the strip's label is its glyph (the channels are the point), the name stays for screen readers. */
+    .chat-voice-layout.is-app .vc-sidebar-header { padding: 6px 4px 6px 10px; gap: 6px; }
+    .chat-voice-layout.is-app .vc-sidebar-header h3 { font-size: 0; display: flex; align-items: center; }
+    .chat-voice-layout.is-app .vc-sidebar-header h3 i { font-size: 1.05rem; }
+    .chat-voice-layout.is-app .vc-channel-item { padding: 6px 10px; }
 }
