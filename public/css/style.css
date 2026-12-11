@@ -4672,6 +4672,17 @@ html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px
 /* Let hourly cells stretch to fill the wider row instead of clumping left */
 
 /* ── Player stats overlay ────────────────────────────────── */
+/* The streamer's camera paused while the sound goes on (stream-player.js _showCameraPausedNote, 12-11). */
+.camera-paused-note {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 24;
+    display: flex; align-items: center; gap: 10px; max-width: min(88%, 420px);
+    padding: 10px 16px; border-radius: 12px; background: rgba(8, 10, 16, 0.78); color: #f1f5f9;
+    font-size: 0.88rem; line-height: 1.35; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); backdrop-filter: blur(6px);
+    animation: cameraPausedIn 0.24s ease-out;
+}
+.camera-paused-note i { color: #fbbf24; font-size: 1.05rem; flex: none; }
+@keyframes cameraPausedIn { from { opacity: 0; transform: translate(-50%, calc(-50% + 6px)); } }
+html[data-ov-motion="off"] .camera-paused-note { animation: none; }
 .stream-stats-panel {
     position: absolute; top: 12px; right: 12px; z-index: 12;
     width: 268px; max-width: calc(100% - 24px);

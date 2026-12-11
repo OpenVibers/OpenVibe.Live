@@ -758,6 +758,28 @@ function _hideReconnectingIndicator() {
     document.getElementById('reconnecting-indicator')?.remove();
 }
 
+/* ── Camera paused (the server: video stopped, the sound goes on) ── */
+function _showCameraPausedNote() {
+    if (document.getElementById('camera-paused-note')) return;
+    const container = document.getElementById('video-container');
+    if (!container) return;
+    const el = document.createElement('div');
+    el.id = 'camera-paused-note';
+    el.className = 'camera-paused-note';
+    el.setAttribute('role', 'status');
+    const icon = document.createElement('i');
+    icon.className = 'fa-solid fa-video-slash';
+    icon.setAttribute('aria-hidden', 'true');
+    const words = document.createElement('span');
+    words.textContent = 'Camera paused: the streamer stepped into another app. The sound goes on.';
+    el.append(icon, words);
+    container.appendChild(el);
+}
+
+function _hideCameraPausedNote() {
+    document.getElementById('camera-paused-note')?.remove();
+}
+
 /** A WebSocket that is closed when it is still connecting after 10 s, so its own close handler retries (ov-playback-life.js,
  *  12-10: a phone that changed networks behind another app left sockets connecting for minutes). */
 function _guardSocket(ws) {
@@ -1613,6 +1635,10 @@ async function initWebRTC(stream) {
                         _hideReconnectingIndicator();
                         _viewerIntentionalClose = true; // don't reconnect on explicit end
                         showStreamEnded();
+                        break;
+                    case 'video-paused':
+                        // The streamer's camera paused (a phone in another app) while the sound goes on (12-11).
+                        if (msg.paused) _showCameraPausedNote(); else _hideCameraPausedNote();
                         break;
                     case 'viewer-count':
                         // The channel's count adds the restream platforms' viewers to it (app-channel.js).
