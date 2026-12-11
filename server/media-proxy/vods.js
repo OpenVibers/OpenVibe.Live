@@ -35,6 +35,10 @@ const router = express.Router();
 
 const MAX_UPLOAD_MB = parseInt(process.env.MAX_VOD_SIZE_MB || '2048', 10);
 const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024 } });
+// A browser clip is a 30-second buffer (stream-player.js CLIP_BUFFER_SECONDS): 128 MB is far above it, where 2 GB in this
+// process's memory was one request away from stopping Live (12-11).
+const clipUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 128 * 1024 * 1024, files: 1 } });
+const { pieceStorage } = require('./piece-storage');
 
 // ── In-memory anti-abuse state for clip creation (was DB-backed pre-split) ──
 const CLIP_USER_COOLDOWN_MS = 10000;
@@ -801,44 +805,63 @@ router.get('/:id/file', (req, res) => {
     res.redirect(302, media.vodPlaybackUrl(id));
 });
 
-router.post('/upload', requireAuth, memUpload.single('video'), async (req, res) => {
-    try {
-        if (!req.file) return res.status(400).json({ error: 'No video file uploaded' });
-        const { stream_id, title } = req.body;
-        if (stream_id) {
-            const stream = await db.getStreamById(stream_id);
-            if (stream && stream.user_id !== req.user.id && !permissions.can(req.user, 'staff.streams.manage')) {
-                return res.status(403).json({ error: 'Not your stream' });
+// A recording uploaded whole (POST /api/vods/upload, multipart: stream_id and title before the video part). It is never
+// held in this process (12-11: up to 2 GB went into memory): the bytes go on to Media in 8 MB pieces as they arrive, each
+// appended to the VOD's file in order (Media's /vods/:id/chunks), and the VOD is finished after the last one. A failed or
+// cut upload deletes the VOD it started.
+const streamedUpload = multer({
+    storage: pieceStorage({
+        async start({ file, req }) {
+            const { stream_id, title } = req.body || {};
+            const uStream = stream_id ? await db.getStreamById(parseInt(stream_id, 10)) : null;
+            if (uStream && uStream.user_id !== req.user.id && !permissions.can(req.user, 'staff.streams.manage')) {
+                throw Object.assign(new Error('Not your stream'), { status: 403 });
             }
-        }
-        const uStream = stream_id ? await db.getStreamById(parseInt(stream_id)) : null;
-        const visibility = uStream
-            ? await db.resolveStreamVodVisibility(uStream)
-            : ((await db.getChannelByUserId(req.user.id))?.default_vod_visibility || 'public');
-        const { id } = await media.createVod({
-            title: title || 'Stream Recording',
-            stream_id: stream_id ? parseInt(stream_id) : undefined,
-            user_id: req.user.id,
-            meta: { uploaded: true, visibility },
-        });
-        await media.uploadVodChunk(id, {
-            buffer: req.file.buffer,
-            filename: req.file.originalname || 'upload.webm',
-            contentType: req.file.mimetype || 'video/webm',
-        });
-        await media.finalizeVod(id);
-        const vod = await media.getVod(id).catch(() => ({ id, status: 'processing' }));
-        res.status(201).json({ vod });
-    } catch (err) {
-        mediaErr(res, err, 'Failed to upload VOD');
+            const visibility = uStream
+                ? await db.resolveStreamVodVisibility(uStream)
+                : ((await db.getChannelByUserId(req.user.id))?.default_vod_visibility || 'public');
+            const { id } = await media.createVod({
+                title: title || 'Stream Recording',
+                stream_id: uStream ? uStream.id : undefined,
+                user_id: req.user.id,
+                meta: { uploaded: true, visibility },
+            });
+            req.uploadVodId = id;
+            req.uploadType = file.mimetype || 'video/webm';
+        },
+        async send(piece, { index, file, req }) {
+            await media.uploadVodChunk(req.uploadVodId, {
+                buffer: piece,
+                filename: index ? `piece-${index}.part` : (file.originalname || 'upload.webm'),
+                contentType: req.uploadType,
+            });
+        },
+        async end({ req }) {
+            await media.finalizeVod(req.uploadVodId);
+            return req.uploadVodId;
+        },
+    }),
+    limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024, files: 1, fields: 8 },
+}).single('video');
+
+router.post('/upload', requireAuth, (req, res) => streamedUpload(req, res, async (err) => {
+    if (err) {
+        if (req.uploadVodId) await media.deleteVod(req.uploadVodId).catch(() => null);
+        if (err.status === 403) return res.status(403).json({ error: err.message });
+        if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: `The video is over ${MAX_UPLOAD_MB} MB` });
+        return mediaErr(res, err, 'Failed to upload VOD');
     }
-});
+    if (!req.file) return res.status(400).json({ error: 'No video file uploaded' });
+    const id = req.uploadVodId;
+    const vod = await media.getVod(id).catch(() => ({ id, status: 'processing' }));
+    res.status(201).json({ vod });
+}));
 
 // ══════════════════════════════════════════════════════════════
 //  CLIP CREATION (/api/vods/clips — also see media-proxy/clips.js)
 // ══════════════════════════════════════════════════════════════
 
-router.post('/clips', requireAuth, memUpload.single('video'), async (req, res) => {
+router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) => {
     try {
         const { vod_id, stream_id, title } = req.body;
         const parsedStreamId = stream_id ? parseInt(stream_id, 10) : null;
