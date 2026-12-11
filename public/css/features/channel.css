@@ -2564,3 +2564,9 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
     #page-channel .video-container:fullscreen .vc-btn { width: 40px; height: 40px; min-width: 40px; font-size: 0.92rem; }
     #page-channel .video-container:fullscreen .viewer-badge, #page-channel .video-container:fullscreen .uptime-badge { font-size: 0.76rem; }
 }
+
+/* A stream's titles over time, on its timeline card (12-11, Auto title). The rows are the timeline's moment rows. */
+.ai-tl-titles { margin: 6px 0 2px; }
+.ai-tl-titles-h { font-size: .72rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); margin-bottom: 2px; }
+.ai-tl-title-ai { flex: none; align-self: center; padding: 1px 6px; border-radius: 999px; font-size: .7rem; font-weight: 700;
+    color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }

@@ -2789,6 +2789,33 @@ function _aiSessionTitle(s) {
     return t || null;
 }
 
+/* The titles a stream had, on its card in the channel's timeline (12-11, the owner on Auto title: the titles over time
+   are kept and shown on the timeline). GET /api/streams/channel/:username/titles gives the newest 200 changes; each
+   stream's are listed oldest first with the time into the stream, linking into its replay there. A stream that kept
+   one title shows nothing more. AI marks the titles Auto title chose. */
+function _aiTlTitlesBySession(rows) {
+    const out = {};
+    (Array.isArray(rows) ? rows : []).forEach((r) => {
+        if (!r || r.stream_id == null || !r.title) return;
+        (out[r.stream_id] ||= []).push(r);
+    });
+    Object.values(out).forEach((list) => list.sort((a, b) => String(a.at || '').localeCompare(String(b.at || ''))));
+    return out;
+}
+function _aiTlTitlesHTML(s, when) {
+    const list = (_aiTl && _aiTl.titlesBySid && _aiTl.titlesBySid[s.id]) || [];
+    if (list.length < 2) return '';
+    const started = when ? Date.parse(String(when).includes('T') ? when : `${String(when).replace(' ', 'T')}Z`) : NaN;
+    const row = (t) => {
+        const at = Date.parse(t.at || '');
+        const into = Number.isFinite(started) && Number.isFinite(at) ? Math.max(0, Math.floor((at - started) / 1000)) : null;
+        const href = s.vod_id && into != null ? videoHref('vod', s.vod_id, into) : '';
+        const ai = t.source === 'auto' || t.source === 'start';
+        const inner = `${into != null ? `<span class="ai-tl-ts">${esc(_aiTimeFmt(into))}</span>` : ''}<span class="ai-tl-cm-text">${esc(t.title)}</span>${ai ? '<span class="ai-tl-title-ai" title="Chosen by Auto title">AI</span>' : ''}`;
+        return `<li>${href ? `<a class="ai-tl-cm" href="${esc(href)}" title="Watch from here">${inner}</a>` : `<span class="ai-tl-cm">${inner}</span>`}</li>`;
+    };
+    return `<div class="ai-tl-titles"><div class="ai-tl-titles-h">${list.length} titles</div><ol class="ai-tl-cms">${list.map(row).join('')}</ol></div>`;
+}
 function _aiTimelineSessionHTML(s) {
     const when = s.started_at || s.created_at;
     const dateStr = when ? new Date((String(when).includes('T') ? when : when.replace(' ', 'T') + 'Z')).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : '';
@@ -2821,6 +2848,7 @@ function _aiTimelineSessionHTML(s) {
             <div class="ai-tl-session-meta">${meta.join('<span class="ai-tl-dot">·</span>')}</div>
         </div>
         ${ov ? `<div class="ai-tl-session-overview">${_collapsibleOverview(ov)}</div>` : ''}
+        ${_aiTlTitlesHTML(s, when)}
         <div class="ai-tl-session-actions">${momentsBtn}${transcriptBtn}</div>
         <div class="ai-tl-moments" hidden></div>
         <div class="ai-tl-transcript" hidden></div>
@@ -3026,9 +3054,13 @@ async function loadChannelAiTimeline(username) {
     if (!wrap) return;
     try { _aiTl?.io?.disconnect(); } catch { /* */ }
     wrap.innerHTML = '<div class="loading">Loading AI timeline…</div>';
-    _aiTl = { username, offset: 0, limit: 12, hasMore: false, loading: false, moments: {}, vodBySid: {}, index: null, io: null };
+    _aiTl = { username, offset: 0, limit: 12, hasMore: false, loading: false, moments: {}, vodBySid: {}, index: null, io: null, titlesBySid: {} };
     try {
-        const data = await api(`/chat-ai/timeline/${encodeURIComponent(username)}?offset=0&limit=12`);
+        const [data, titles] = await Promise.all([
+            api(`/chat-ai/timeline/${encodeURIComponent(username)}?offset=0&limit=12`),
+            api(`/streams/channel/${encodeURIComponent(username)}/titles?limit=200`).catch(() => null),
+        ]);
+        _aiTl.titlesBySid = _aiTlTitlesBySession(titles && titles.titles);
         const sessions = data.sessions || [];
         const dn = esc(data.display_name || username);
         const streamerOv = data.overview && (data.overview.overview || data.overview.overview_short);
