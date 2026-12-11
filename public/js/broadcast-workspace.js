@@ -368,6 +368,7 @@ function _wsRenderPanel() {
 
         <div class="gl">
         <section class="gl-card${isBrowser ? ' is-browser' : ''}" aria-label="Your stream, ready to go live">
+            ${_glSourceHTML(method, browserMode)}
             <div class="gl-title-row">
                 <label class="gl-title-field" for="bc-title">
                     <span class="gl-title-k">Title</span>
@@ -495,6 +496,7 @@ function _wsRenderPanel() {
                 </p>
             </div>
             ` : `
+            ${_glAppPickHTML(method)}
             <div class="gl-wait" id="bc-ws-golive-section"${liveSessionId ? ' style="display:none"' : ''}>
                 <span class="gl-wait-dot" aria-hidden="true"></span>
                 <div>
@@ -565,7 +567,7 @@ function _wsRenderPanel() {
 
 
             <details class="gl-fold" id="gl-how">
-                <summary><i class="fa-solid fa-${_glMethodIcon(method, browserMode)}" aria-hidden="true"></i><span class="bc-sum-title">How you stream</span><small class="bc-sum-val" id="gl-how-sum">${esc(_glHowSummary(method, browserMode))}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
+                <summary><i class="fa-solid fa-${_glMethodIcon(method, browserMode)}" aria-hidden="true"></i><span class="bc-sum-title">Capture options</span><small class="bc-sum-val" id="gl-how-sum">${esc(_glHowSummary(method, browserMode))}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
                 <div class="gl-fold-body bc-ws-col--method">
                 <!-- ═══ Streaming Method ═══ -->
                 <div class="form-group">
@@ -933,7 +935,7 @@ function _wsRenderPanel() {
 
 
             ${isBrowser ? `
-            <details class="gl-fold" id="gl-endpoint">
+            <details class="gl-fold" id="gl-endpoint"${isBrowser ? ' hidden' : ''}>
                 <summary><i class="fa-solid fa-plug" aria-hidden="true"></i><span class="bc-sum-title">Stream from an app instead</span><small class="bc-sum-val">OBS, WHIP or FFmpeg, with your key</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
                 <div class="gl-fold-body">${endpoint}</div>
             </details>` : ''}
@@ -1122,6 +1124,54 @@ function _glAutoTitleHow() {
         (_glAuto.history || []).length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
         (_glAuto.history || []).length ? list : null,
     );
+}
+
+/* ── Where the stream comes from, first in the card (12-11) ──
+   Camera, Screen and Audio go live from this browser (method browser, modes camera, screen, mic_only); App is an
+   encoder (OBS over RTMP, WHIP, FFmpeg), whose address and key the card then shows. Camera without a microphone, screen
+   quality and the audio-only picture stay under Capture options. */
+const _GL_SOURCES = [
+    ['camera', 'fa-video', 'Camera'], ['screen', 'fa-display', 'Screen'], ['audio', 'fa-microphone', 'Audio'], ['app', 'fa-plug', 'App'],
+];
+function _glSourceOf(method, mode) {
+    if (method && method !== 'browser') return 'app';
+    return mode === 'screen' ? 'screen' : mode === 'mic_only' ? 'audio' : 'camera';
+}
+function _glSourceHTML(method, mode) {
+    const now = _glSourceOf(method, mode);
+    const canScreen = typeof _wsCanShareScreen !== 'function' || _wsCanShareScreen();
+    return `<div class="gl-source" role="radiogroup" aria-label="Go live with">
+        <span class="gl-source-k">Go live with</span>
+        <div class="ovk-seg gl-seg gl-source-seg">${_GL_SOURCES.map(([id, icon, label]) => {
+            const off = id === 'screen' && !canScreen;
+            return `<label${off ? ' class="is-off" title="This browser cannot share a screen"' : ''}><input type="radio" name="gl-source" value="${id}"${now === id ? ' checked' : ''}${off ? ' disabled' : ''} onchange="_glSource(this.value)"><span><i class="fa-solid ${icon}" aria-hidden="true"></i> ${label}</span></label>`;
+        }).join('')}</div>
+    </div>`;
+}
+function _glAppPickHTML(method) {
+    const now = ['rtmp', 'whip', 'cli'].includes(method) ? method : 'rtmp';
+    const apps = [['rtmp', 'OBS · RTMP'], ['whip', 'WHIP'], ['cli', 'FFmpeg']];
+    return `<div class="gl-app-pick" role="radiogroup" aria-label="Your app sends with">
+        <div class="ovk-seg gl-seg">${apps.map(([id, label]) => `<label><input type="radio" name="gl-app" value="${id}"${now === id ? ' checked' : ''} onchange="_wsSelectMethod(this.value)"><span>${label}</span></label>`).join('')}</div>
+    </div>`;
+}
+function _glSource(src) {
+    const ms = _wsState.selectedMs;
+    if (!ms) return;
+    if (src === 'app') {
+        if (!['rtmp', 'whip', 'cli'].includes(ms.streaming_method)) _wsSelectMethod(['rtmp', 'whip', 'cli'].includes(_wsState.lastAppMethod) ? _wsState.lastAppMethod : 'rtmp');
+        return;
+    }
+    if (['rtmp', 'whip', 'cli'].includes(ms.streaming_method)) _wsState.lastAppMethod = ms.streaming_method;
+    const mode = src === 'screen' ? 'screen' : src === 'audio' ? 'mic_only' : 'camera';
+    // Keep the title being typed: the card is drawn again.
+    const typed = document.getElementById('bc-title');
+    if (typed) ms.title = typed.value;
+    _wsState.profile.browserMode = mode;
+    ms.browser_mode = mode;
+    if (ms.streaming_method !== 'browser') { _wsSelectMethod('browser'); return; }
+    _wsMarkDirty();
+    _wsRenderPanel();
 }
 
 /* Channel switches in Details (12-11): the AI summary in About (ai_overview_pref: on by default; off hides it) and the
