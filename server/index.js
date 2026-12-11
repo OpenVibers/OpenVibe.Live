@@ -1027,7 +1027,7 @@ observability.registerDomainGauges(metricsRegistry, {
 metricsRegistry.gauge({ name: 'live_rum_p75', help: 'Real-user p75 per page kind and device class (ms; cls unitless), from the newest beacons', labelNames: ['metric', 'page', 'device'], collect: () => rum.p75Gauge() });
 metricsRegistry.gauge({ name: 'live_rum_hangs', help: 'Frames of 2 s or more visitors had, by page kind, device class and the script that ran longest in them (the ten most frequent)', labelNames: ['page', 'device', 'on'], collect: () => rum.hangsGauge() });
 metricsRegistry.gauge({ name: 'live_rum_died', help: 'Pages that ended while showing with no pagehide (a hang\'s Exit, a crash), reported by the tab\'s next load', labelNames: ['page', 'device'], collect: () => rum.diedGauge() });
-metricsRegistry.gauge({ name: 'live_rum_errors', help: 'Script errors visitors reported since this process started: the ten most frequent messages', labelNames: ['message'], collect: () => rum.errorsGauge() });
+metricsRegistry.gauge({ name: 'live_rum_errors', help: 'Script errors visitors reported since this process started: the ten most frequent messages', labelNames: ['message', 'page', 'browser'], collect: () => rum.errorsGauge() });
 app.get('/api/admin/rum', requireAuth, permissions.requireAdmin, (req, res) => { res.set('Cache-Control', 'no-store'); res.json(rum.snapshot()); });
 // The same snapshot for the host, direct loopback only like /metrics (nginx refuses /metrics* from outside).
 app.get('/metrics/rum', (req, res) => {
