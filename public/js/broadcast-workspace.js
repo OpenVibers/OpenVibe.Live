@@ -372,13 +372,16 @@ function _wsRenderPanel() {
                     value="${esc(placeHandoff?.title || ms.title || '')}"
                     placeholder="What are you streaming?" maxlength="200"
                     oninput="_wsMarkDirty()">
-                <button type="button" class="gl-suggest" id="gl-suggest" onclick="_glSuggestTitles(this)" title="Three title ideas from your last streams on this slot">
-                    <i class="fa-solid fa-sparkles" aria-hidden="true"></i><span>Suggest</span>
+                <button type="button" class="gl-suggest gl-auto" id="gl-auto-title" role="switch" aria-checked="false" onclick="_glAutoTitleToggle(this)" title="Auto title: the AI keeps your title up to date with what happens on stream, in your style">
+                    <i class="fa-solid fa-sparkles" aria-hidden="true"></i><span>Auto title</span><b class="gl-auto-state" id="gl-auto-state">off</b>
+                </button>
+                <button type="button" class="gl-auto-how" id="gl-auto-how" onclick="_glAutoTitleHow()" aria-expanded="false" title="How Auto title writes your titles, and your past titles">
+                    <i class="fa-solid fa-sliders" aria-hidden="true"></i><span>Your style</span>
                 </button>
                 <span id="bc-ws-save-status" class="bc-ws-save-status" role="status" aria-live="polite"></span>
             </div>
             ${placeHandoff ? `<p class="gl-place-handoff">From <a href="${esc(placeHandoff.url)}" rel="noopener">${esc(placeHandoff.name)} on OpenVibe.Tours</a>. Your stream will be linked to this place after you choose Go live.</p><input type="hidden" id="bc-place-name" value="${esc(placeHandoff.name)}"><input type="hidden" id="bc-place-url" value="${esc(placeHandoff.url)}">` : ''}
-            <div class="gl-ideas" id="gl-ideas" role="group" aria-label="Title ideas" hidden></div>
+            <div class="gl-ideas gl-auto-panel" id="gl-ideas" role="group" aria-label="Auto title" hidden></div>
             <div class="gl-chips">
                 <button type="button" class="gl-chip gl-chip--link" onclick="_glCopyLink()" title="Copy your stream's address">
                     <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-link"></i></span><span class="gl-chip-k">Address</span><span class="gl-chip-v" id="gl-link">${esc(link)}</span><i class="fa-regular fa-copy gl-chip-end" aria-hidden="true"></i>
@@ -942,6 +945,7 @@ function _wsRenderPanel() {
 
     _glSyncSummaries();
     _glPreviewWatch();
+    _glAutoTitleLoad(ms);
 
     // Async post-render: check device permissions
     // Corner/size selects are derived from the stored {x,y,w} fractions.
@@ -1030,6 +1034,78 @@ function _glSyncRestreams() {
     const names = on.length > 2 ? `${on.slice(0, 2).join(', ')} +${on.length - 2}` : on.join(', ');
     if (chip) chip.textContent = on.length ? names : 'none';
     if (sum) sum.textContent = on.length ? `${on.length} on · ${names}` : 'None yet';
+}
+
+/* ── Auto title (12-11; the owner: "replace this whole thing with … an auto title AI feature … refresh it every so often
+   … historical titles … adjust your own prompt"): server/streaming/auto-title.js. The switch turns it on for this slot;
+   "Your style" holds the streamer's own instructions, how often it looks, and the titles the stream has had. ── */
+let _glAuto = null;   // { msId, enabled, instructions, every_minutes, history }
+
+function _glAutoTitlePaint() {
+    const btn = document.getElementById('gl-auto-title');
+    const state = document.getElementById('gl-auto-state');
+    if (!btn || !_glAuto) return;
+    btn.setAttribute('aria-checked', _glAuto.enabled ? 'true' : 'false');
+    btn.classList.toggle('is-on', !!_glAuto.enabled);
+    if (state) state.textContent = _glAuto.enabled ? `every ${_glAuto.every_minutes} min` : 'off';
+}
+
+async function _glAutoTitleLoad(ms) {
+    if (!ms || !ms.id) return;
+    try {
+        const r = await api(`/streams/managed/${ms.id}/auto-title`);
+        _glAuto = { msId: ms.id, enabled: !!r.enabled, instructions: r.instructions || '', every_minutes: r.every_minutes || 10, history: r.history || [] };
+    } catch { _glAuto = { msId: ms.id, enabled: false, instructions: '', every_minutes: 10, history: [] }; }
+    _glAutoTitlePaint();
+}
+
+async function _glAutoTitleSave(patch) {
+    if (!_glAuto) return null;
+    const r = await api(`/streams/managed/${_glAuto.msId}/auto-title`, { method: 'PUT', body: patch });
+    Object.assign(_glAuto, { enabled: !!r.enabled, instructions: r.instructions || '', every_minutes: r.every_minutes || 10 });
+    _glAutoTitlePaint();
+    return r;
+}
+
+async function _glAutoTitleToggle(btn) {
+    if (!_glAuto || btn.getAttribute('aria-busy') === 'true') return;
+    btn.setAttribute('aria-busy', 'true');
+    try {
+        await _glAutoTitleSave({ enabled: !_glAuto.enabled });
+        toast(_glAuto.enabled
+            ? `Auto title is on: a title in your style when you go live, then one that follows the stream every ${_glAuto.every_minutes} minutes. Your own edit wins for a while.`
+            : 'Auto title is off: your title stays as you write it.', 'info');
+    } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
+    finally { btn.removeAttribute('aria-busy'); }
+}
+
+function _glAutoTitleHow() {
+    const box = document.getElementById('gl-ideas');
+    const how = document.getElementById('gl-auto-how');
+    if (!box || !_glAuto) return;
+    const open = box.hidden;
+    box.hidden = !open;
+    if (how) how.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open) return;
+    const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter(Boolean)); return n; };
+    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions });
+    const every = el('select', { id: 'gl-auto-every', 'aria-label': 'How often' });
+    [5, 10, 15, 30, 60].forEach((m) => every.append(el('option', { value: String(m), textContent: `every ${m} min`, selected: m === _glAuto.every_minutes })));
+    const save = el('button', { type: 'button', className: 'ovk-btn', textContent: 'Save' });
+    save.onclick = async () => {
+        try { await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) }); toast('Saved: Auto title writes your next title this way', 'success'); }
+        catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
+    };
+    const when = (iso) => { try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch { return ''; } };
+    const words = { streamer: 'you', start: 'Auto title, at the start', auto: 'Auto title' };
+    const list = el('ol', { className: 'gl-auto-history' }, ...(_glAuto.history || []).slice(0, 8).map((h) => el('li', {}, el('b', { textContent: h.title }), el('small', { textContent: ` · ${words[h.source] || h.source} · ${when(h.at)}` }))));
+    box.replaceChildren(
+        el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-instructions', textContent: 'Your style, in your words' }), area,
+        el('div', { className: 'gl-auto-row' }, every, save),
+        el('p', { className: 'gl-ideas-note', textContent: 'It reads what you say, what the camera shows and your chat, and writes in the style of your past titles. When you go live it starts from those titles.' }),
+        (_glAuto.history || []).length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
+        (_glAuto.history || []).length ? list : null,
+    );
 }
 
 /** ✨ Suggest: three titles for the next stream (server/streaming/title-ideas.js); a tap puts one in the title. */

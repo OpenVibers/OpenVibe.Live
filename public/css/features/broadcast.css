@@ -3530,3 +3530,15 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 @media (max-width: 680px) and (max-height: 640px) {
     .bc-ws-golive-btn.ov-fab-floating .gl-go-sub { display: none; }
 }
+
+/* Auto title (12-11): the switch beside the title, and its panel (your words, how often, the titles it had). */
+.gl-auto[aria-checked="true"], .gl-auto.is-on { border-color: color-mix(in srgb, var(--accent) 60%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.gl-auto .gl-auto-state { margin-left: 6px; font-weight: 600; font-size: .78em; color: var(--text-muted); }
+.gl-auto.is-on .gl-auto-state { color: var(--accent); }
+.gl-auto-how { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-secondary); font: inherit; font-size: .82rem; cursor: pointer; }
+.gl-auto-panel { display: grid; gap: 8px; }
+.gl-auto-panel textarea { width: 100%; box-sizing: border-box; min-height: 72px; resize: vertical; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); padding: 8px 10px; font: inherit; }
+.gl-auto-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.gl-auto-k { margin: 2px 0 0; font-size: .78rem; font-weight: 700; color: var(--text-secondary); }
+.gl-auto-history { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: .82rem; }
+.gl-auto-history small { color: var(--text-muted); }
