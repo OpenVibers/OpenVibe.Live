@@ -20,8 +20,8 @@ const fn = (name) => {
     return src.slice(start, i + 1);
 };
 
-function harness({ track, frames, mic, switchFails = false }) {
-    const calls = { switched: [], recovery: [], signalling: 0, played: 0, mix: [], status: [] };
+function harness({ track, frames, mic, switchFails = false, streaming = true }) {
+    const calls = { switched: [], recovery: [], signalling: 0, played: 0, mix: [], status: [], toasts: [] };
     const preview = { srcObject: {}, paused: true, offsetParent: {}, play: async () => { calls.played++; } };
     const env = {
         WebSocket: { OPEN: 1 },
@@ -38,6 +38,8 @@ function harness({ track, frames, mic, switchFails = false }) {
         _getUserMediaWithTimeout: async () => ({ getAudioTracks: () => [{ readyState: 'live' }] }),
         buildAudioConstraints: () => ({}),
         _mixSetSource: (ss, key) => calls.mix.push(key),
+        isStreaming: () => streaming,
+        toast: (m) => calls.toasts.push(m),
     };
     const ss = {
         localStream: { getVideoTracks: () => [track] },
@@ -52,6 +54,20 @@ function harness({ track, frames, mic, switchFails = false }) {
 }
 
 (async () => {
+    // 12-11 (the owner: "I started stream, ended stream … and then when it went back out it froze again"): the preview's
+    // camera comes back too, with nothing a live stream needs (no signalling, no full restart).
+    let p = harness({ streaming: false, track: { readyState: 'ended', enabled: true, getSettings: () => ({ deviceId: 'cam-front' }) }, frames: false });
+    await p.run(20000);
+    assert.deepStrictEqual(p.calls.switched, [['cam-front', { force: true, quiet: true }]], 'the preview camera is opened again');
+    assert.strictEqual(p.calls.signalling, 0, 'no stream socket before going live');
+    assert.ok(!p.calls.status.includes('from-connections'));
+    p = harness({ streaming: false, switchFails: true, track: { readyState: 'ended', enabled: true, getSettings: () => ({ deviceId: 'cam-front' }) }, frames: false });
+    await p.run(20000);
+    assert.deepStrictEqual(p.calls.recovery, [], 'no live media recovery for a preview');
+    assert.ok(/Turn on camera/.test(p.calls.toasts[0] || ''), 'it says how to open it again');
+    const handler = require('fs').readFileSync(require('path').join(__dirname, '../public/js/broadcast.js'), 'utf8');
+    assert.ok(/if \(!away \|\| _bcResuming\) return;\s*\n\s*if \(!isStreaming\(\) && !\(getActiveStreamState\(\) && getActiveStreamState\(\)\.localStream\)\) return;/.test(handler), 'the return to the page checks the preview too');
+
     // A track that ended: the same camera is opened again in place, quietly; the signalling socket comes back now.
     let h = harness({ track: { readyState: 'ended', enabled: true, getSettings: () => ({ deviceId: 'cam-back' }) }, frames: false });
     await h.run(20000);
