@@ -30,7 +30,12 @@ assert.ok(html.includes('<q>You want to choose how long you spend with someone.<
 const shrimp = /<q>([^<]*)<\/q>/g;
 const quotes = [...html.matchAll(shrimp)].map((m) => m[1]);
 assert.ok(quotes[1].length <= 240 && long.startsWith(quotes[1]) && /^[,.;!?]/.test(long.slice(quotes[1].length)), 'a long quote ends where a clause ends: ' + quotes[1]);
-assert.ok(/class="digest-new-more"[^>]*>\+4</.test(html), 'three faces and +4 for the rest');
+assert.ok(/class="digest-new-more is-wide"[^>]*>\+4</.test(html), 'three faces and +4 for the rest');
+assert.ok(!/is-narrow/.test(html), 'three faces need no phone count');
+// Five faces (12-11): a phone shows three and the count of the rest for its width; the wide count stays for a computer.
+const five = render({ since: ago(360), stats: { streams: 1, takes: 0, new_follows: 0, chat_lines: 0, new_members: 12 }, changes: {},
+    newPeople: ['a', 'b', 'c', 'd', 'e'].map((u) => ({ username: u, display_name: u.toUpperCase() })), topics: [], liveNow: [], streamed: [], across: [] });
+assert.ok(/class="digest-new-more is-wide"[^>]*>\+7</.test(five) && /class="digest-new-more is-narrow"[^>]*>\+9</.test(five), 'twelve new, five faces: +7 wide, +9 on a phone');
 assert.ok(html.includes('Stoon: classic cartoons'), 'what a live person streams');
 assert.ok(!html.includes("Wojciech Kuraś's stream"), 'a default title says nothing the name does not');
 // A first visit (no since from the browser): the last two days, not "since you were here" (12-11).

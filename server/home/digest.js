@@ -147,8 +147,13 @@ function render(d) {
     const third = ['fa-heart', 'New follows', st.new_follows, d.changes.new_follows];
     const shown = d.newPeople.slice(0, 5);
     const more = Math.max(0, Number(st.new_members || 0) - shown.length);
+    // A phone's tile has room for three faces (12-11): the fourth and fifth hide there, and the count beside them says the
+    // rest for that width (is-narrow) or for the wide one (is-wide); one of the two shows.
+    const moreNarrow = Math.max(0, Number(st.new_members || 0) - Math.min(shown.length, 3));
+    const chip = (n, cls) => `<span class="digest-new-more ${cls}" title="${n} more joined">+${n > 99 ? '99' : n}</span>`;
     const faces = shown.map((p) => `<a href="${profile(p)}" aria-label="${name(p)} joined OpenVibe" title="${name(p)}">${avatar(p)}</a>`).join('')
-        + (shown.length && more ? `<span class="digest-new-more" title="${more} more joined">+${more > 99 ? '99' : more}</span>` : '');
+        + (shown.length && more ? chip(more, 'is-wide') : '')
+        + (shown.length > 3 && moreNarrow ? chip(moreNarrow, 'is-narrow') : '');
     const tiles = [tile('fa-tower-broadcast', 'Streams', st.streams, d.changes.streams), tile('fa-newspaper', 'Rundown takes', st.takes, d.changes.takes), tile(...third), tile('fa-user-plus', 'New here', st.new_members, d.changes.new_members, faces ? `<span class="digest-new-faces">${faces}</span>` : '')].join('');
     const topics = d.topics.map((t) => {
         const link = `/rundown/e/${Number(t.stream_id)}#rd-take-${Number(t.id)}`;
