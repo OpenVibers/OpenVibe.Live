@@ -24,4 +24,6 @@ assert.ok(html.includes('https://openvibe.design/create?kind=element') && html.i
 const card = js.slice(js.indexOf('function _dashElNode'), js.indexOf('async function loadDashElements'));
 assert.ok(!/innerHTML\s*=\s*`[^`]*\$\{e\./.test(card) && !/innerHTML\s*=\s*[^;]*\be\.(name|look|description)/.test(card), 'no element text goes in as markup');
 assert.ok(css.includes('.dash-el-row') && css.includes('.dash-el-del { display: grid; place-items: center; width: 44px; height: 44px;'), 'the rows and a 44 px remove button');
+// The Schedule card spans the Profile column like the cards beside it (UI note #472, 12-11).
+assert.ok(/<div class="dash-card dash-card-wide" id="dash-card-schedule">/.test(html), 'the Schedule card is wide');
 console.log('dashboard-elements: the streamer sees, turns on and removes the buttons viewers press');
