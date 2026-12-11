@@ -288,30 +288,42 @@
 #page-home .digest-delta { font-weight: 650; font-size: .75rem; color: var(--text-muted); }
 #page-home .digest-delta.is-up { color: var(--success, #22c55e); }
 #page-home .digest-delta.is-down { color: color-mix(in srgb, var(--danger, #ef4444) 80%, var(--text-muted)); }
-#page-home .digest-new-faces { display: flex; margin-top: 3px; }
-#page-home .digest-new-faces a { margin-right: -6px; border-radius: 50%; }
-#page-home .digest-new-faces .digest-avatar { width: 20px; height: 20px; font-size: .75rem; }
+/* 12-11 (the owner: "one of the avatars is offset and not aligned … stacked"): the faces overlap in one row on one line,
+   each ringed in the strip's colour, the rest as +N. */
+#page-home .digest-new-faces { display: flex; align-items: center; margin-top: 4px; padding-left: 6px; }
+#page-home .digest-new-faces a, #page-home .digest-new-more { display: block; flex: none; margin-left: -6px; line-height: 0; border-radius: 50%; }
+#page-home .digest-new-faces .digest-avatar, #page-home .digest-new-more { width: 22px; height: 22px; box-shadow: 0 0 0 2px var(--bg-tertiary); }
+#page-home .digest-new-faces .digest-avatar { display: block; font-size: .7rem; line-height: 22px; text-align: center; }
+#page-home .digest-new-faces a:hover { position: relative; z-index: 1; transform: translateY(-1px); }
+#page-home .digest-new-more { display: grid; place-items: center; background: var(--bg-secondary); border: 1px solid var(--border); color: var(--text-secondary); font-size: .66rem; font-weight: 750; line-height: 1; box-sizing: border-box; }
 #page-home .digest-avatar { width: 28px; height: 28px; flex: none; border-radius: 50%; object-fit: cover; background: var(--bg-tertiary); border: 1px solid var(--border); }
 #page-home .digest-avatar--initial { display: inline-grid; place-items: center; font-size: .75rem; font-weight: 800; color: var(--text-primary); }
 #page-home .digest-section { margin-top: 11px; padding-top: 9px; border-top: 1px solid var(--border); }
 #page-home .digest-section h3 { margin: 0 0 6px; font-size: .76rem; font-weight: 800; color: var(--text-secondary); }
-#page-home .digest-topic-row { min-height: 49px; display: flex; align-items: center; gap: 8px; padding: 4px 0; color: var(--text-primary); text-decoration: none; border-radius: 6px; }
+/* 12-11 (the owner: "improve the layout … how it's even listed, and avoid those dots at the end … show a little more
+   info"): a row is the person, then the topic and when, the take's headline and their own words, all wrapped whole. */
+#page-home .digest-topic-row { min-height: 49px; display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: start; gap: 10px; padding: 9px 6px; margin: 0 -6px; color: var(--text-primary); text-decoration: none; border-radius: 10px; transition: background-color .16s ease; }
+#page-home .digest-topic-row + .digest-topic-row { border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent); border-radius: 0 0 10px 10px; }
+#page-home .digest-topic-row:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+#page-home .digest-topic-row > .digest-avatar { width: 32px; height: 32px; margin-top: 1px; }
+#page-home .digest-topic-body { min-width: 0; display: grid; gap: 4px; }
+#page-home .digest-topic-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+#page-home .digest-topic-top small { color: var(--text-muted); font-size: .75rem; }
+#page-home .digest-topic-body strong { font-size: .86rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
+#page-home .digest-topic-body q { display: block; color: var(--text-secondary); font-size: .8rem; font-style: italic; line-height: 1.45; overflow-wrap: anywhere; quotes: '\201C' '\201D'; }
 #page-home .digest-topic-row:hover, #page-home .digest-person-actions a:hover, #page-home .digest-across a:hover { color: var(--accent); }
-#page-home .digest-topic-chip { max-width: 95px; flex: 0 0 auto; padding: 3px 6px; border-radius: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .75rem; font-weight: 700; background: color-mix(in srgb, var(--accent) 15%, var(--bg-tertiary)); color: var(--accent); }
+#page-home .digest-topic-chip { max-width: 100%; flex: 0 1 auto; padding: 2px 8px; border-radius: 999px; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; font-size: .75rem; font-weight: 700; background: color-mix(in srgb, var(--accent) 15%, var(--bg-tertiary)); color: var(--accent); }
 #page-home .digest-topic-chip--games, #page-home .digest-topic-chip--gaming { background: color-mix(in srgb, #aa79fa 16%, var(--bg-tertiary)); color: #aa79fa; }
 #page-home .digest-topic-chip--tech { background: color-mix(in srgb, #48bcb4 16%, var(--bg-tertiary)); color: #238e88; }
 #page-home .digest-topic-chip--culture { background: color-mix(in srgb, #e0a342 16%, var(--bg-tertiary)); color: #ae711e; }
-#page-home .digest-topic-text { min-width: 0; display: flex; align-items: center; gap: 7px; }
-#page-home .digest-topic-text > span { min-width: 0; }
-#page-home .digest-topic-text strong, #page-home .digest-topic-text small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#page-home .digest-topic-text strong { font-size: .79rem; font-weight: 600; }
-#page-home .digest-topic-text small { margin-top: 2px; color: var(--text-muted); font-size: .75rem; }
+
 /* A person: face, name (whole, wrapping before it is ever cut) and one line, then two round icons. */
 #page-home .digest-person { display: flex; align-items: center; gap: 10px; min-height: 46px; padding: 3px 0; }
 #page-home .digest-person.is-live .digest-avatar { box-shadow: 0 0 0 2px var(--bg-secondary), 0 0 0 3.5px var(--live, #ef4444); }
 #page-home .digest-person-main { min-width: 0; flex: 1; display: grid; gap: 1px; }
 #page-home .digest-person-main a { color: var(--text-primary); font-size: .84rem; font-weight: 750; line-height: 1.25; text-decoration: none; overflow-wrap: anywhere; }
 #page-home .digest-person-main small { color: var(--text-muted); font-size: .75rem; line-height: 1.35; }
+#page-home .digest-person-title { color: var(--text-secondary); font-size: .78rem; line-height: 1.35; overflow-wrap: anywhere; }
 #page-home .digest-person.is-live .digest-person-main small { color: color-mix(in srgb, var(--live, #ef4444) 70%, var(--text-secondary)); font-weight: 600; }
 #page-home .digest-person-actions { flex: none; display: flex; align-items: center; gap: 6px; }
 #page-home .digest-person-actions a { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--border); border-radius: 50%; color: var(--text-secondary); font-size: .8rem; text-decoration: none; transition: color var(--ov-dur-2, .15s), border-color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s) var(--ov-ease-spring, ease); }
@@ -339,11 +351,6 @@
     #page-home .digest-across { align-items: flex-start; flex-wrap: wrap; }
     #page-home .digest-across strong { width: 100%; }
     #page-home .digest-across a { max-width: 48%; }
-}
-@media (max-width: 400px) {
-    #page-home .digest-topic-row { display: block; padding: 6px 0; }
-    #page-home .digest-topic-chip { display: inline-block; width: max-content; max-width: 100%; margin-bottom: 4px; }
-    #page-home .digest-topic-text strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
 }
 @media (pointer: coarse) {
     #page-home .digest-topic-row, #page-home .digest-person, #page-home .digest-across a { min-height: 44px; }

@@ -632,7 +632,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
                 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0 AND ${rundownRead.VISIBLE('s')}`, { since: sinceSql, viewer: null }),
             ]).then(([streams, hours, chat_lines, new_follows, new_members, takes]) => ({ streams, hours, chat_lines, new_follows, new_members, takes })),
             digestChanges(now),
-            db.all('SELECT username, display_name, avatar_url FROM users WHERE created_at >= ? AND COALESCE(is_banned, 0) = 0 AND COALESCE(is_test, 0) = 0 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 3', [sinceSql]).then((rows) => rows || []),
+            db.all('SELECT username, display_name, avatar_url FROM users WHERE created_at >= ? AND COALESCE(is_banned, 0) = 0 AND COALESCE(is_test, 0) = 0 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 5', [sinceSql]).then((rows) => rows || []),
             // A take is shown only when the stream is in this visit's window, the topic is live, and Rundown allows everyone to see it.
             (async () => {
                 try {
