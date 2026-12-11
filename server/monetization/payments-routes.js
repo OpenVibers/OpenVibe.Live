@@ -34,13 +34,9 @@ router.get('/config', async (req, res) => {
 // ── The Vibes scale (one currency, D13) ─────────────────────
 // 2 at par (from 2026-12-11), when 100 units read 1.00 Vibes; 0 before. Billing decides (its public rates, vibes_scale);
 // Live asks at most every five minutes and keeps the last answer when Billing is away (0 until it first answers).
-const _vibesScale = { value: 0, at: 0 };
+const vibesScale = require('./vibes-scale');
 router.get('/vibes-scale', async (_req, res) => {
-    if (Date.now() - _vibesScale.at > 300_000) {
-        _vibesScale.at = Date.now();
-        try { const r = await billingClient.api.rates(); _vibesScale.value = Number(r && r.vibes_scale) === 2 ? 2 : 0; } catch { /* the last answer stands */ }
-    }
-    res.set('Cache-Control', 'public, max-age=300').json({ scale: _vibesScale.value });
+    res.set('Cache-Control', 'public, max-age=300').json({ scale: await vibesScale.current() });
 });
 
 // ── Buy Vibes ───────────────────────────────────────────
@@ -52,7 +48,7 @@ router.post('/bucks/checkout', requireAuth, money.guardWrite, async (req, res) =
     let bucks;
     try { bucks = openvibeBucks.normalizeBucks(req.body.bucks); } catch (e) { return res.status(400).json({ error: e.message }); }
     const minBucks = await pay._num('bucks_min_purchase_bucks', 100);
-    if (bucks < minBucks) return res.status(400).json({ error: `Minimum purchase is ${minBucks.toLocaleString()} Vibes` });
+    if (bucks < minBucks) return res.status(400).json({ error: `Minimum purchase is ${vibesScale.text(minBucks, await vibesScale.current())} Vibes` });
     if (bucks > 1_000_000) return res.status(400).json({ error: 'Amount too large' });
     if (!['stripe', 'paypal', 'crypto', 'powerchat'].includes(provider)) return res.status(400).json({ error: 'Unknown payment provider' });
     if (provider !== 'powerchat' && !(await pay.offered())[provider]) return res.status(403).json({ error: 'That way to pay is not available right now' });
