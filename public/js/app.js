@@ -1206,7 +1206,12 @@ function whenRouteReady(pageId, render) {
         try { render(); _recordHistory(pageId); }
         catch (err) {
             console.error(`[route] ${path} failed to render:`, err);
-            if (window.ov) ov.showRouteError(`page-${pageId}`, err, () => whenRouteReady(pageId, render));
+            // A function the route's own script defines is missing (12-11, UI note #478: "loadHome is not defined"):
+            // that script did not arrive (a dropped connection, a deploy in between), and the runtime counts a tag the
+            // server sent as loaded even when it failed, so rendering again can never work. Try again reloads the
+            // page, which fetches the script fresh.
+            const missing = !!err && err.name === 'ReferenceError';
+            if (window.ov) ov.showRouteError(`page-${pageId}`, err, missing ? () => location.reload() : () => whenRouteReady(pageId, render));
         }
         _ovNavEnd();
     };
