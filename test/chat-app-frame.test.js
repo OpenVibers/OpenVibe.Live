@@ -1,0 +1,160 @@
+/**
+ * /chat is OpenVibe.Chat's own app in a frame, with Live's voice channels above it (public/js/app-chatpage.js
+ * _chatAppMount; the owner, 2026-12-11: "Just use openvibe.chat … On openvibe.live, you should use the same freaking
+ * thing, but also have a voice channel at the top"):
+ *   - the frame opens Chat's /embed/app, and Live's own chat stays hidden and unconnected;
+ *   - the person's token goes only to Chat's origin, only when the frame itself says hello;
+ *   - a frame that cannot keep the sign-in, or never answers, gives way to Live's own chat;
+ *   - ?classic=1 keeps Live's own chat.
+ *
+ *   node test/chat-app-frame.test.js
+ */
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-chatpage.js'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'chatpage.css'), 'utf8');
+
+/** Just enough DOM for the chat page's frame code. */
+function el(tag) {
+    const node = {
+        tagName: tag.toUpperCase(), children: [], parentElement: null, attrs: {}, hidden: false, textContent: '', isConnected: false,
+        classList: {
+            set: new Set(),
+            add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, contains(c) { return this.set.has(c); },
+        },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        append(...kids) { for (const k of kids) { k.parentElement = this; k.isConnected = this.isConnected; this.children.push(k); } },
+        insertBefore(k, ref) { k.parentElement = this; k.isConnected = this.isConnected; const i = this.children.indexOf(ref); this.children.splice(i < 0 ? this.children.length : i, 0, k); },
+        remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((c) => c !== this); this.parentElement = null; this.isConnected = false; },
+        querySelector(sel) {
+            const cls = sel.replace(/^.*\./, '');
+            const walk = (n) => { for (const c of n.children) { if (c.classList.contains(cls)) return c; const f = walk(c); if (f) return f; } return null; };
+            return walk(this);
+        },
+    };
+    Object.defineProperty(node, 'className', { get() { return [...node.classList.set].join(' '); }, set(v) { node.classList.set = new Set(String(v).split(/\s+/).filter(Boolean)); } });
+    return node;
+}
+
+function setup({ search = '', token = 'tok.en.1' } = {}) {
+    const layout = el('div'); layout.className = 'chat-voice-layout'; layout.isConnected = true;
+    const voice = el('div'); voice.className = 'vc-sidebar';
+    const main = el('div'); main.className = 'global-chat-main';
+    layout.append(voice, main);
+    const posted = [];
+    const listeners = {};
+    const timers = [];
+    const calls = { initChat: 0, ai: 0 };
+    const frameWin = { postMessage: (msg, origin) => posted.push({ msg, origin }) };
+    const document = {
+        querySelector: (sel) => (sel === '#page-chat .chat-voice-layout' ? layout : null),
+        createElement: (tag) => {
+            const n = el(tag);
+            if (tag === 'iframe') n.contentWindow = frameWin;
+            return n;
+        },
+    };
+    const window = {
+        addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
+    };
+    const ctx = vm.createContext({
+        window, document, location: { search }, console: { info() {}, log() {}, warn() {}, error() {} },
+        getStoredAuthToken: () => token,
+        withChatUi: (fn) => fn(),
+        initChat: () => { calls.initChat++; },
+        api: async () => ({}),
+        setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+        clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
+        setInterval: () => 0, clearInterval: () => {},
+    });
+    vm.runInContext(src, ctx);
+    // The AI strip's poll is not what this test is about.
+    ctx.loadGlobalChatAi = () => { calls.ai++; };
+    return { ctx, layout, main, posted, listeners, timers, calls, frameWin, fire: (type, e) => (listeners[type] || []).forEach((fn) => fn(e)) };
+}
+
+// The frame opens Chat's app; Live's chat stays hidden and unconnected.
+{
+    const t = setup();
+    t.ctx.loadChatPage();
+    const wrap = t.layout.children.find((c) => c.classList.contains('chat-app-frame'));
+    assert.ok(wrap, 'the frame is in the page');
+    const frame = wrap.children.find((c) => c.tagName === 'IFRAME');
+    assert.strictEqual(frame.src, 'https://openvibe.chat/embed/app?path=%2F');
+    assert.match(frame.attrs.allow, /microphone/, 'calls inside Chat can use the microphone');
+    assert.ok(t.layout.classList.contains('is-app'));
+    assert.strictEqual(t.main.hidden, true);
+    assert.strictEqual(t.calls.initChat, 0, "Live's own chat is not connected");
+    assert.ok(t.layout.children.indexOf(wrap) > t.layout.children.findIndex((c) => c.classList.contains('vc-sidebar')), 'the voice channels stay above it');
+    t.ctx.loadChatPage();
+    assert.strictEqual(t.layout.children.filter((c) => c.classList.contains('chat-app-frame')).length, 1, 'coming back does not add a second frame');
+    console.log('✅ /chat opens OpenVibe.Chat in a frame under the voice channels; Live chat stays unconnected');
+
+    // The token: only to Chat's origin, only to the frame itself.
+    t.fire('message', { origin: 'https://evil.example', source: t.frameWin, data: { type: 'ov-chat-hello' } });
+    t.fire('message', { origin: 'https://openvibe.chat', source: {}, data: { type: 'ov-chat-hello' } });
+    assert.strictEqual(t.posted.length, 0, 'another site, or another window, gets nothing');
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
+    assert.strictEqual(JSON.stringify(t.posted), JSON.stringify([{ msg: { type: 'ov-chat-token', token: 'tok.en.1' }, origin: 'https://openvibe.chat' }]));
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: true } });
+    assert.ok(wrap.classList.contains('is-ready'));
+    assert.strictEqual(t.calls.initChat, 0);
+    console.log('✅ the token goes only to openvibe.chat, only when the frame itself asks');
+}
+
+// A frame that cannot keep the sign-in (no cookie in a frame): Live's own chat.
+{
+    const t = setup();
+    t.ctx.loadChatPage();
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: false } });
+    assert.ok(!t.layout.children.some((c) => c.classList.contains('chat-app-frame')), 'the frame is gone');
+    assert.ok(!t.layout.classList.contains('is-app'));
+    assert.strictEqual(t.main.hidden, false);
+    assert.strictEqual(t.calls.initChat, 1, "Live's own chat connects instead");
+    t.ctx.loadChatPage();
+    assert.strictEqual(t.calls.initChat, 2, 'and stays the chat on this visit');
+    console.log('✅ a frame that keeps no sign-in gives way to Live chat');
+}
+
+// Signed out: the frame opens read-only and stays.
+{
+    const t = setup({ token: null });
+    t.ctx.loadChatPage();
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
+    assert.strictEqual(JSON.stringify(t.posted[0].msg), JSON.stringify({ type: 'ov-chat-token', token: null }));
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: false } });
+    assert.ok(t.layout.classList.contains('is-app'), 'signed out, Chat is still the chat (Global is public to read)');
+    console.log('✅ signed out: Chat opens to read, no fallback');
+}
+
+// No answer at all: Live's own chat after the wait.
+{
+    const t = setup();
+    t.ctx.loadChatPage();
+    const wait = t.timers.find((x) => x.ms === 12000);
+    assert.ok(wait, 'a 12 s wait for the hello');
+    wait.fn();
+    assert.strictEqual(t.calls.initChat, 1);
+    assert.strictEqual(t.main.hidden, false);
+    console.log('✅ a frame that never answers gives way to Live chat after 12 s');
+}
+
+// ?classic=1 keeps Live's own chat.
+{
+    const t = setup({ search: '?classic=1' });
+    t.ctx.loadChatPage();
+    assert.strictEqual(t.calls.initChat, 1);
+    assert.ok(!t.layout.classList.contains('is-app'));
+    console.log('✅ ?classic=1 keeps Live chat');
+}
+
+// The layout: voice channels as a strip above the frame, the frame fills the rest.
+assert.match(css, /\.chat-voice-layout\.is-app \{ flex-direction: column;/);
+assert.match(css, /\.chat-voice-layout\.is-app \.vc-channel-list \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;/);
+assert.match(css, /\.chat-app-frame \{[^}]*flex: 1 1 auto;[^}]*min-height: 0;/);
+console.log('✅ the voice channels are a strip above the frame, which fills the rest');
