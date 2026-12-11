@@ -316,7 +316,7 @@ function toggleKeyVisibility() {
 function copyStreamKey() {
     const key = document.getElementById('dash-stream-key').value;
     if (!key) return toast('No stream key', 'error');
-    navigator.clipboard.writeText(key).then(() => toast('Stream key copied!', 'success'));
+    copyWords(key, 'Stream key copied!');
 }
 
 function getDashObsOverlayUrl() {
@@ -355,7 +355,7 @@ function updateDashScenes() {
         const row = document.createElement('div'); row.className = 'key-display';
         const input = document.createElement('input'); input.type = 'text'; input.readOnly = true; input.className = 'form-input'; input.value = dashSceneUrl(kind); input.setAttribute('aria-label', `${label} scene URL`);
         const copy = document.createElement('button'); copy.className = 'btn btn-small'; copy.title = `Copy the ${label} URL`; copy.innerHTML = '<i class="fa-solid fa-copy" aria-hidden="true"></i> Copy';
-        copy.addEventListener('click', () => navigator.clipboard.writeText(input.value).then(() => toast(`${label} URL copied`, 'success')));
+        copy.addEventListener('click', () => copyWords(input.value, `${label} URL copied`));
         const open = document.createElement('a'); open.className = 'btn btn-small'; open.href = input.value; open.target = '_blank'; open.rel = 'noopener'; open.title = `Preview ${label}`; open.innerHTML = '<i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Preview';
         row.append(input, copy, open);
         li.append(name, row);
@@ -372,7 +372,7 @@ function updateDashObsOverlayUrl() {
 function copyDashObsOverlayUrl() {
     const url = getDashObsOverlayUrl();
     if (!url) return toast('Overlay URL unavailable', 'error');
-    navigator.clipboard.writeText(url).then(() => toast('Overlay URL copied!', 'success'));
+    copyWords(url, 'Overlay URL copied!');
 }
 
 function openDashObsOverlay() {
@@ -1308,7 +1308,7 @@ function showCreateTokenModal() {
                 <p style="font-weight:700;color:var(--accent);margin-bottom:6px"><i class="fa-solid fa-triangle-exclamation"></i> Copy this token now — it will not be shown again!</p>
                 <div style="display:flex;gap:6px">
                     <input type="text" id="token-raw-value" class="form-input" readonly style="font-family:monospace;font-size:0.82rem">
-                    <button class="btn btn-small btn-primary" onclick="navigator.clipboard.writeText(document.getElementById('token-raw-value').value);toast('Token copied!','success')"><i class="fa-solid fa-copy"></i></button>
+                    <button class="btn btn-small btn-primary" onclick="copyWords(document.getElementById('token-raw-value').value, 'Token copied!')"><i class="fa-solid fa-copy"></i></button>
                 </div>
             </div>
         </div>

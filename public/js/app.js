@@ -515,6 +515,35 @@ function toast(msg, type = 'info') {
         } catch { fallback(); }
     });
 }
+
+/**
+ * Copy words on every browser (12-11: copy buttons called navigator.clipboard bare, and did nothing where it is missing
+ * or refused: an app's built-in browser, an older WebView, an embed without the permission). openvibe-shared's window.OVCompat
+ * when the navbar has loaded it, else the Clipboard API, else the copy command. With `said`, a toast says what happened.
+ * → Promise<boolean>
+ */
+function copyWords(text, said) {
+    const s = text == null ? '' : String(text);
+    const legacy = () => {
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = s; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+            document.body.appendChild(ta); ta.select();
+            const ok = document.execCommand('copy');
+            ta.remove();
+            return !!ok;
+        } catch { return false; }
+    };
+    let p;
+    if (window.OVCompat && typeof window.OVCompat.copy === 'function') p = window.OVCompat.copy(s);
+    else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext !== false) {
+        p = navigator.clipboard.writeText(s).then(() => true, () => legacy());
+    } else p = Promise.resolve(legacy());
+    return p.then((ok) => {
+        if (said && typeof toast === 'function') toast(ok ? said : 'Copy did not work in this browser: select it and copy it by hand', ok ? 'success' : 'error');
+        return ok;
+    });
+}
 // Expose app-level toast under a stable name so chat.js (loaded after this file)
 // can delegate to it without triggering infinite recursion.
 window._appToast = toast;
@@ -2571,7 +2600,7 @@ function toggleModalKeyVis() {
 }
 function copyModalKey() {
     const v = document.getElementById('modal-key-val').value;
-    navigator.clipboard.writeText(v).then(() => toast('Copied!', 'success'));
+    copyWords(v, 'Copied!');
 }
 async function doRegenerateKey() {
     try {

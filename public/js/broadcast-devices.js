@@ -464,6 +464,10 @@ function _withCameraZoom(constraints) {
  *  - OverconstrainedError gets retried with relaxed constraints
  */
 function _getUserMediaWithTimeout(constraints, timeoutMs = 15000) {
+    // 12-11: an app's built-in browser or an old WebView has no camera API: say so (_goLiveErrorWords has the words).
+    if (!(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function')) {
+        return window.OVCompat ? window.OVCompat.media(constraints) : Promise.reject(Object.assign(new Error("This browser can't use a camera or microphone"), { name: 'NotSupportedError' }));
+    }
     const asked = _withCameraZoom(constraints);
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Camera/mic request timed out — try tapping Allow in the browser prompt')), timeoutMs);

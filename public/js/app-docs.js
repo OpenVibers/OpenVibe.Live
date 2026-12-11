@@ -95,7 +95,7 @@ function _docsCopy(text, btnId, label) {
         if (toast) { toast.style.display = 'block'; setTimeout(() => { toast.style.display = 'none'; }, 4000); }
         if (btn) { const orig = btn.innerHTML; btn.innerHTML = `<i class="fa-solid fa-check"></i> ${label}`; setTimeout(() => { btn.innerHTML = orig; }, 3000); }
     };
-    navigator.clipboard.writeText(text).then(flash).catch(() => {
+    copyWords(text).then((ok) => { if (!ok) throw new Error('copy'); flash(); }).catch(() => {
         const ta = document.createElement('textarea');
         ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
         document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);

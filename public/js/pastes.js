@@ -436,7 +436,8 @@ function copyPasteContent() {
     const container = document.getElementById('paste-viewer-content');
     const text = container?._pasteContent || '';
     const slug = container?._pasteSlug || '';
-    navigator.clipboard.writeText(text).then(() => {
+    copyWords(text).then((ok) => {
+        if (!ok) { toast('Copy did not work in this browser: select it and copy it by hand', 'error'); return; }
         toast('Copied to clipboard!', 'success');
         // Track copy on server
         if (slug) {

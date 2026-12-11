@@ -129,7 +129,7 @@
         }
 
         // Desktop notification (if enabled + permission granted)
-        if (settings.desktopNotifs && Notification.permission === 'granted') {
+        if (settings.desktopNotifs && typeof Notification === 'function' && Notification.permission === 'granted') {
             try {
                 const n = new Notification(senderName || 'New message', {
                     body: messageText?.slice(0, 100) || '',
@@ -789,6 +789,12 @@
 
         document.getElementById('msg-set-desktop').addEventListener('change', async e => {
             if (e.target.checked) {
+                // 12-11: iPhone Safari tabs have no Notification; the bare call threw and the switch stuck on.
+                if (typeof Notification !== 'function') {
+                    toast(/iPhone|iPad/.test(navigator.userAgent) ? 'Add OpenVibe to your Home Screen to get desktop notifications on this device' : 'This browser cannot show desktop notifications', 'error');
+                    e.target.checked = false;
+                    return;
+                }
                 if (Notification.permission === 'default') {
                     const perm = await Notification.requestPermission();
                     if (perm !== 'granted') { e.target.checked = false; return; }
