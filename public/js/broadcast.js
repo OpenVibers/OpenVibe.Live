@@ -5180,8 +5180,9 @@ async function _bcResumeAfterBackground(awayMs) {
     const streamId = broadcastState.activeStreamId;
     const ss = getActiveStreamState();
     if (!ss || !ss.localStream || ss.mediaRecoveryInProgress) return;
-    // The socket that carries the stream: back now, not after a backoff that grew while the phone was away.
-    if (!ss.signalingIntentionalClose && (!ss.signalingWs || ss.signalingWs.readyState > WebSocket.OPEN)) {
+    // The socket that carries the stream: back now, not after a backoff that grew while the phone was away. (Only while
+    // live: the camera below is reopened for the preview too.)
+    if (isStreaming() && !ss.signalingIntentionalClose && (!ss.signalingWs || ss.signalingWs.readyState > WebSocket.OPEN)) {
         if (ss.signalingReconnectTimer) { clearTimeout(ss.signalingReconnectTimer); ss.signalingReconnectTimer = null; }
         ss.signalingReconnectDelay = 3000;
         connectSignaling(streamId);
@@ -5214,8 +5215,14 @@ async function _bcResumeAfterBackground(awayMs) {
     if (typeof updateBroadcastStatus === 'function') updateBroadcastStatus('checking');
     try {
         await _switchActiveCamera(deviceId, { force: true, quiet: true });
-        updateBroadcastStatusFromConnections(streamId);
+        if (isStreaming()) updateBroadcastStatusFromConnections(streamId);
     } catch (err) {
+        if (!isStreaming()) {
+            // The preview: say so, and the camera button opens it again.
+            console.warn('[Broadcast] Reopening the preview camera failed:', err.message);
+            toast('Your camera did not come back from the other app. Tap Turn on camera to open it again.', 'warning');
+            return;
+        }
         console.warn('[Broadcast] Reopening the camera failed, restarting the media:', err.message);
         ss._lastRecoveryCompletedAt = 0;   // not a spurious event: let the full recovery run now
         scheduleMediaRecovery(streamId, 'camera lost while away');
@@ -5229,7 +5236,10 @@ document.addEventListener('visibilitychange', () => {
     // on Android can leave its speech engine stuck after the tab was hidden, an utterance "speaking" that never plays,
     // so every later message was cut silently. Back in the tab, the engine starts over and the queue goes on.
     if (away) _bcResetSpeech();
-    if (!away || !isStreaming() || _bcResuming) return;
+    // 12-11 (the owner: "I started stream, ended stream … and then when it went back out it froze again"): the camera
+    // comes back for the preview too, not only while live; a phone's camera is taken away in another app either way.
+    if (!away || _bcResuming) return;
+    if (!isStreaming() && !(getActiveStreamState() && getActiveStreamState().localStream)) return;
     // A moment for the browser to hand the camera back before judging it.
     _bcResuming = new Promise((r) => setTimeout(r, 400))
         .then(() => _bcResumeAfterBackground(away))
