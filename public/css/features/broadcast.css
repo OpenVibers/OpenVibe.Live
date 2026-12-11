@@ -3642,3 +3642,24 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 @media (max-width: 899px) {
     #page-broadcast .bc-page-subtitle { display: none; }
 }
+
+/* Settings with the kit (12-11): rows of what it does and its control; a control too wide for the row goes under it. */
+.gl-switches, .gl-q, #bc-ws-aiv { display: grid; border-radius: 12px; overflow: hidden; border: 1px solid var(--border); }
+.gl-switches .ovk-set-row:first-child, .gl-q .ovk-set-row:first-child, #bc-ws-aiv .aiv-slot-head + .ovk-set-row { border-top: 0; }
+.ovk-set-row.gl-set-stack { flex-direction: column; align-items: stretch; gap: 8px; cursor: default; }
+.ovk-set-row b output { margin-left: 6px; color: var(--accent); font-weight: 800; }
+.gl-seg { align-self: flex-start; }
+.gl-q-range { width: 100%; accent-color: var(--accent); }
+#bc-ws-aiv .aiv-slot-head { padding: 10px 14px; }
+#bc-ws-aiv .ai-bot-actions, #bc-ws-aiv > .muted { padding: 0 14px 12px; }
+
+/* Where the stream comes from, first in the card (12-11): one segmented choice; App shows its own send method under it. */
+.gl-source { display: grid; gap: 6px; margin: 0 0 12px; }
+.gl-source-k { font-size: .7rem; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); }
+.gl-source .ovk-seg.gl-source-seg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; box-sizing: border-box; }
+.gl-source-seg label { min-width: 0; }
+.gl-source .gl-source-seg span { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 6px 2px; font-size: .84rem; text-align: center; white-space: nowrap; }
+.gl-source-seg .is-off span { opacity: .45; cursor: not-allowed; }
+.gl-app-pick { margin: 0 0 10px; }
+.gl-card > .gl-source { grid-column: 1 / -1; }
+@media (max-width: 360px) { .gl-source-seg span i { display: none; } }
