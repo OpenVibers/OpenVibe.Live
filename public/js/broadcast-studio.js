@@ -905,6 +905,13 @@
     // back. Each is attached once; a page without OVFloat.action keeps the old dock.
     const floatHandles = {};
     function floatActions() {
+        // 12-11 (the owner: "the go live button … how it tries to follow you around the page … it doesn't really work"):
+        // the card's Go Live and Test sit in one bar (#gl-go-bar), fixed at the bottom on a phone. Nothing glides; any float
+        // still attached from an older card goes.
+        if ($('gl-go-bar')) {
+            for (const id of Object.keys(floatHandles)) { try { floatHandles[id].destroy(); } catch { /* gone */ } delete floatHandles[id]; }
+            return true;
+        }
         const F = window.OVFloat;
         if (!F || typeof F.action !== 'function') return false;
         for (const id of ['bc-perm-btn', 'bc-ws-golive-btn']) {
