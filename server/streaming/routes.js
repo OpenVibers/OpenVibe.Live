@@ -2128,6 +2128,28 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });
 
+// How a live stream reaches OpenVibe and whether its sound does (12-11; the owner: "see like what streaming method people
+// are using … debug shit"; AlaBen's stream was silent and nobody could tell). The player's Stream stats read it. Public:
+// the way in, which tracks the server receives, and the sound state; never a key, an address or a session id.
+router.get('/:id/health', optionalAuth, async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    const stream = Number.isFinite(id) ? await db.get('SELECT id, protocol, is_live FROM streams WHERE id = ?', [id]) : null;
+    if (!stream) return res.status(404).json({ error: 'Stream not found' });
+    let ingest = stream.protocol || 'unknown';
+    let tracks = null;
+    if (stream.is_live && ['webrtc', 'browser', 'screen'].includes(stream.protocol)) {
+        try {
+            if (await openreMirror.hasLiveSession(stream.id)) ingest = 'openrestream';
+            else if (require('./whip-handler').hasActiveSessionsForStream(stream.id)) ingest = 'whip';
+            else ingest = 'browser';
+            const h = await webrtcSFU.ingestHealth(`stream-${stream.id}`);
+            tracks = { video: !!h.video.present, audio: !!h.audio.present, video_score: h.video.score, audio_score: h.audio.score };
+        } catch { /* the way in stays the protocol */ }
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json({ id: stream.id, live: !!stream.is_live, ingest, tracks, audio: require('./audio-health').stateOf(stream.id) });
+});
+
 router.get('/:id/history', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);

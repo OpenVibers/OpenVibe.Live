@@ -4766,6 +4766,9 @@ function _wireChannelMoreLayer(menu) {
     const summary = menu.querySelector('summary');
     let surface = null;
     menu.addEventListener('toggle', () => {
+        // Stream stats while something plays (the gauge in the player bar steps aside on a phone).
+        const stats = document.getElementById('ch-menu-stats');
+        if (stats && menu.open) stats.hidden = !(typeof currentStreamId !== 'undefined' && currentStreamId) || typeof toggleStreamStats !== 'function';
         if (!window.OVSurfaces || !pop || !summary) return;
         if (!surface) surface = window.OVSurfaces.popover({ el: menu, trigger: summary, pop, place: 'bottom-end', close: () => { menu.open = false; } });
         if (menu.open) surface.open(); else surface.close();
@@ -4797,7 +4800,9 @@ function _setupChannelMore(ch) {
         const action = event.target.closest('[data-ch-action]')?.dataset.chAction;
         if (!action) return;
         menu.open = false;
-        if (action === 'copy') {
+        if (action === 'stats') {
+            if (typeof toggleStreamStats === 'function') toggleStreamStats(true);
+        } else if (action === 'copy') {
             await copyWords(`${location.origin}${channelPath(username)}`, 'Channel link copied');
         } else if (action === 'ban' && staff) {
             banChannelUser(ch.user_id, username);

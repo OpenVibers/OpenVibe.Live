@@ -4259,6 +4259,32 @@ window.stopPlayerStatsPoll = function stopPlayerStatsPoll() {
     if (_statsPoll) { clearInterval(_statsPoll); _statsPoll = null; }
 };
 let _statsPrev = null;        // { id, ts, bytes } for the chosen video inbound-rtp
+// The server's word on the stream (GET /api/streams/:id/health, 12-11): how it comes in and whether its sound does.
+// Asked at most every 10 s while the panel is open.
+let _statsHealth = null;      // { id, at, data }
+const _INGEST_WORDS = { whip: 'WHIP (OBS or another app)', rtmp: 'RTMP (OBS or another app)', browser: 'Browser (WebRTC)', webrtc: 'WebRTC', jsmpeg: 'JSMPEG', openrestream: 'OpenRestream', screen: 'Screen share' };
+async function _streamHealthRows() {
+    const sid = typeof currentStreamId !== 'undefined' ? currentStreamId : null;
+    if (!sid) return [];
+    if (!_statsHealth || _statsHealth.id !== sid || Date.now() - _statsHealth.at > 10000) {
+        _statsHealth = { id: sid, at: Date.now(), data: _statsHealth && _statsHealth.id === sid ? _statsHealth.data : null };
+        try {
+            const r = await fetch(`/api/streams/${encodeURIComponent(sid)}/health`, { credentials: 'same-origin' });
+            if (r.ok) _statsHealth.data = await r.json();
+        } catch { /* the last answer stands */ }
+    }
+    const h = _statsHealth.data;
+    if (!h) return [];
+    const rows = [['Sent with', _INGEST_WORDS[h.ingest] || String(h.ingest || 'Unknown')]];
+    if (h.tracks) rows.push(['Tracks in', [h.tracks.video ? 'video' : null, h.tracks.audio ? 'audio' : null].filter(Boolean).join(' + ') || 'none yet']);
+    const a = h.audio || {};
+    if (a.state === 'silent') {
+        const m = Math.round((a.silent_for_s || 0) / 60);
+        rows.push(['Sound', m >= 1 ? `None from the streamer for ${m} min` : 'None from the streamer']);
+    } else if (a.state === 'sound') rows.push(['Sound', `Heard (peak ${Math.round(a.peak_db)} dB)`]);
+    else if (h.tracks && !h.tracks.audio) rows.push(['Sound', 'No audio track']);
+    return rows;
+}
 let _statsPrevFrames = null;  // totalVideoFrames for the HLS/JSMPEG fps fallback
 
 function toggleStreamStats(force) {
@@ -4291,11 +4317,12 @@ async function _updateStreamStats() {
     const rows = [];
     let method = 'Unknown';
     try { method = (typeof _getPlayerProtocolLabel === 'function') ? _getPlayerProtocolLabel(playerType) : (typeof playerType !== 'undefined' ? playerType : 'Unknown'); } catch { /* */ }
-    rows.push(['Method', method || 'Unknown']);
+    rows.push(['Watching with', method || 'Unknown']);
+    for (const r of await _streamHealthRows()) rows.push(r);
     let haveRes = false;
     if (vid && vid.videoWidth) { rows.push(['Resolution', `${vid.videoWidth}×${vid.videoHeight}`]); haveRes = true; }
 
-    let codec = null, fps = null, kbps = null, loss = null, jitter = null;
+    let codec = null, fps = null, kbps = null, loss = null, jitter = null, level = null;
     const src = _getStatsSource();
     if (src) {
         try {
@@ -4310,6 +4337,8 @@ async function _updateStreamStats() {
                 if (isVideo && (st.bytesReceived || 0) > bestBytes) { inbound = st; bestBytes = st.bytesReceived || 0; }
             });
             if (!inbound) report.forEach(st => { if (st.type === 'inbound-rtp' && (st.bytesReceived || 0) > bestBytes) { inbound = st; bestBytes = st.bytesReceived || 0; } });
+            // What this viewer's audio receives (0 to 1): 0 for a long time means the streamer's sound is not coming.
+            report.forEach(st => { if (st.type === 'inbound-rtp' && (st.kind === 'audio' || st.mediaType === 'audio') && typeof st.audioLevel === 'number') level = st.audioLevel; });
             if (inbound) {
                 if (inbound.framesPerSecond) fps = Math.round(inbound.framesPerSecond);
                 if (!haveRes && inbound.frameWidth) { rows.push(['Resolution', `${inbound.frameWidth}×${inbound.frameHeight}`]); haveRes = true; }
@@ -4337,6 +4366,7 @@ async function _updateStreamStats() {
     if (fps != null) rows.push(['FPS', String(fps)]);
     if (loss != null) rows.push(['Packets lost', String(loss)]);
     if (jitter != null) rows.push(['Jitter', jitter + ' ms']);
+    if (level != null) rows.push(['Audio level', level > 0.001 ? `${Math.round(20 * Math.log10(level))} dB` : 'silent']);
     if (navigator.connection && navigator.connection.effectiveType) rows.push(['Network', navigator.connection.effectiveType]);
     const esc2 = (s) => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     body.innerHTML = rows.map(([k, v]) => `<span class="ssp-k">${esc2(k)}</span><span class="ssp-v">${esc2(v)}</span>`).join('');
