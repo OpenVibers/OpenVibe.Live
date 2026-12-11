@@ -64,6 +64,17 @@ let currentUser = null;
 // showPage() of a direct visit is not a "change" and does not hide and fade in a page that is already painted.
 let currentPage = ((document.querySelector('section.page.active') || {}).id || 'page-home').replace(/^page-/, '');
 let currentStreamId = null;
+
+/**
+ * An OpenVibe address as people read it (12-11, the owner: "make it capitalized, like 'OpenVibe.' not 'openvibe.' … for
+ * instance 'OpenVibe.Live'"): OpenVibe.Live/@alex/irl. No scheme, no www; the path keeps its case. Display only: a link's
+ * href stays the real address (a host is the same in any case, so a copied OpenVibe.Live/@alex opens too).
+ */
+function brandedAddress(url) {
+    const s = String(url == null ? '' : url).trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '');
+    return s.replace(/^openvibe\.([a-z]+)(?=[/?#:]|$)/i, (_, tld) => `OpenVibe.${tld.charAt(0).toUpperCase()}${tld.slice(1).toLowerCase()}`);
+}
+window.brandedAddress = brandedAddress;
 let currentStreamData = null; // increments each stream switch; guards against fast-switch races
 let openvibeAppMetaData = null;
 let openvibeAppMetaPromise = null;
@@ -1484,7 +1495,7 @@ function showNotFound({ title = 'Page not found', message = 'Nothing lives at th
                 a.addEventListener('click', (e) => handleLinkClick(e, href));
                 links.querySelectorAll('.btn-primary').forEach((b) => b.classList.replace('btn-primary', 'btn-outline'));
                 links.prepend(a);
-                p.textContent = `Channels live at openvibe.live/@name. Looking for @${u.username}?`;
+                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.username}?`;
             }).catch(() => {});
         }
     }
@@ -2423,7 +2434,7 @@ function createManagedStreamModal() {
             <input type="text" id="cms-slug" class="form-input" placeholder="my-stream"
                 maxlength="32" pattern="[a-z][a-z0-9_-]*"
                 title="2-32 chars, start with a letter, alphanumeric/hyphens/underscores">
-            <small class="muted">openvibe.live/@${currentUser?.username || 'username'}/<strong>slug</strong></small>
+            <small class="muted">OpenVibe.Live/@${currentUser?.username || 'username'}/<strong>slug</strong></small>
         </div>
         <div style="display:flex;gap:8px;margin-top:16px">
             <button class="btn btn-primary" onclick="_cmsCreate()" id="cms-create-btn" style="flex:1">

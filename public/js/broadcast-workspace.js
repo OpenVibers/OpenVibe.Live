@@ -290,8 +290,8 @@ function _wsRenderPanel() {
     const browserMode = ms.browser_mode || p.browserMode || 'camera';
 
     const link = currentUser?.username
-        ? `openvibe.live${channelPath(currentUser.username, ms.slug || ms.id)}`
-        : (ms.slug ? `openvibe.live/${ms.slug}` : `Stream #${ms.id}`);
+        ? `OpenVibe.Live${channelPath(currentUser.username, ms.slug || ms.id)}`
+        : (ms.slug ? `OpenVibe.Live/${ms.slug}` : `Stream #${ms.id}`);
     const isBrowser = method === 'browser';
     const endpoint = `            <div class="bc-ws-endpoint-section">
                 <div class="bc-ws-endpoint-hd">
@@ -511,7 +511,7 @@ function _wsRenderPanel() {
                 <div class="form-group">
                     <label>URL Slug <span class="muted">(optional)</span></label>
                     <div style="display:flex;align-items:center;gap:6px">
-                        <span class="muted" style="font-size:0.82rem;white-space:nowrap">openvibe.live/@${esc(currentUser?.username || '')}/</span>
+                        <span class="muted" style="font-size:0.82rem;white-space:nowrap">OpenVibe.Live/@${esc(currentUser?.username || '')}/</span>
                         <input type="text" id="bc-slug" class="form-input form-input-sm"
                             value="${esc(ms.slug || '')}" placeholder="my-stream" maxlength="32"
                             oninput="_wsMarkDirty()">
