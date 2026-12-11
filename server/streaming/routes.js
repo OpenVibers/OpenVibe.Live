@@ -1623,6 +1623,8 @@ router.get('/channel/:username/resolve/:ref', optionalAuth, async (req, res) => 
 
 // ✨ Suggest on the go-live card: three titles for the slot's next stream (title-ideas.js).
 require('./title-ideas').mount(router, { requireAuth, db });
+// Auto title (12-11): the AI keeps a live stream's title current in the streamer's style; every title is kept.
+require('./auto-title').mount(router, { requireAuth, staffMayModerate });
 
 // Get past stream sessions for a managed stream (workspace history panel)
 router.get('/managed/:managedStreamId/history', requireAuth, async (req, res) => {
@@ -1976,6 +1978,13 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         }
 
         await db.updateManagedStream(msId, ms.user_id, fields);
+        // The streamer's own title goes into the slot's title history (auto-title.js), and wins over Auto title for a while.
+        if (hasOwn(req.body, 'title') && fields.title && fields.title !== ms.title) {
+            try {
+                const live = await db.get('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 ORDER BY id DESC LIMIT 1', [msId]);
+                await require('./auto-title').record({ userId: ms.user_id, msId, streamId: live ? live.id : null, title: fields.title, source: 'streamer' });
+            } catch { /* the history is not the save */ }
+        }
         // The one PIP an older page sets (pip_source_msid, pip_defaults) becomes the slot's whole PIP list (stream_pips).
         if (hasOwn(req.body, 'pip_source_msid')) {
             let d = {};
@@ -2425,6 +2434,9 @@ router.put('/:id', requireAuth, async (req, res) => {
         if (updates.length > 0) {
             params.push(req.params.id);
             await db.run(`UPDATE streams SET ${updates.join(', ')} WHERE id = ?`, params);
+        }
+        if (title && title !== stream.title) {
+            try { await require('./auto-title').record({ userId: stream.user_id, msId: stream.managed_stream_id || null, streamId: stream.id, title, source: 'streamer' }); } catch { /* the history is not the save */ }
         }
 
         const updated = await db.getStreamById(req.params.id);

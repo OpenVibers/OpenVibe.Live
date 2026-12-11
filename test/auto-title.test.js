@@ -1,0 +1,72 @@
+'use strict';
+/**
+ * Auto title (12-11; the owner: "replace this whole thing [Suggest] with an auto title AI feature … ingest all that and
+ * come up with a title and refresh it every so often … historical titles … adjust your own prompt … when you first go
+ * live … consider all your previous titles … the vibe or the style"): server/streaming/auto-title.js.
+ *   - off until turned on; settings per slot (instructions, how often), clamped;
+ *   - the start title: from past titles and the streamer's instructions, before anything happened;
+ *   - then a title from what is happening now (speech, the camera, chat), never a reword, never over the streamer's
+ *     fresh edit, never more often than chosen;
+ *   - every title kept, the streamer's own too, and shown on the channel (public).
+ */
+const assert = require('assert');
+const db = require('../server/db/database');
+const auto = require('../server/streaming/auto-title');
+
+(async () => {
+    await db.initDb();
+    await db.createUser({ username: 'titler', email: 'titler@x', password_hash: 'x', display_name: 'Titler', stream_key: 'titler'.padEnd(32, '0') });
+    const uid = (await db.get('SELECT id FROM users WHERE username = ?', ['titler'])).id;
+    const msId = (await db.createManagedStream({ user_id: uid, channel_id: null, slug: 'irl', title: 'Water Piping', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: 'k'.repeat(32), is_nsfw: 0 })).lastInsertRowid;
+    const past = (await db.run("INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at, ended_at, duration_seconds) VALUES (?, ?, 'kitchen cleaning w/ the goose', 0, '2026-12-10 10:00:00', '2026-12-10 12:00:00', 7200) RETURNING id", [uid, msId])).lastInsertRowid;
+    void past;
+    const started = new Date(Date.now() - 20 * 60000).toISOString().replace('T', ' ').slice(0, 19);
+    const sid = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, msId, 'Water Piping', started])).lastInsertRowid;
+
+    // Off until turned on; the settings are clamped.
+    assert.strictEqual((await auto.settingsOf(msId)).enabled, false);
+    assert.strictEqual(await auto.tick({}), 0, 'nothing runs while off');
+    const saved = await auto.saveSettings(msId, uid, { enabled: true, instructions: '  lowercase, always mention the goose  ', every_minutes: 1 });
+    assert.deepStrictEqual([saved.enabled, saved.instructions, saved.every_minutes], [true, 'lowercase, always mention the goose', 3]);
+
+    // The start: past titles and the instructions, nothing from the stream yet.
+    const asked = [];
+    const llm = (title) => ({ complete: async (o) => { asked.push(o); return { json: { title } }; } });
+    const stream = () => db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid]);
+    assert.strictEqual(await auto.runFor(await stream(), { llm: llm('fixing the pipes w/ the goose'), wordFilter: null }), 'start');
+    assert.ok(/just starting/.test(asked[0].system), 'the start prompt');
+    assert.ok(/kitchen cleaning w\/ the goose/.test(asked[0].user), "the streamer's past titles are the style");
+    assert.ok(/always mention the goose/.test(asked[0].user), 'their own instructions');
+    assert.strictEqual(asked[0].ownerUserId, uid, "on the streamer's own AI budget");
+    assert.strictEqual((await stream()).title, 'fixing the pipes w/ the goose', 'the live title');
+    assert.strictEqual((await db.getManagedStreamById(msId)).title, 'fixing the pipes w/ the goose', "and the slot's");
+    assert.strictEqual(await auto.runFor(await stream(), { llm: llm('x'), wordFilter: null }), 'not-due', 'not again before its interval');
+
+    // Then from what is happening now; a reword is no change.
+    await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', msId]);
+    const now = { speech: 'ok the leak is under the sink, grab the wrench', picture: 'A man under a kitchen sink with a wrench', sounds: 'water', chat: 'lol the goose', any: true };
+    asked.length = 0;
+    assert.strictEqual(await auto.runFor(await stream(), { llm: llm('Fixing the pipes with the goose'), wordFilter: null, now, styles: [] }), 'same', 'a reword of the title is no change');
+    assert.ok(/under the sink/.test(asked[0].user) && /kitchen sink with a wrench/.test(asked[0].user) && /lol the goose/.test(asked[0].user), 'speech, the camera and chat go in');
+    await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', msId]);
+    assert.strictEqual(await auto.runFor(await stream(), { llm: llm('the leak under the sink'), wordFilter: null, now, styles: [] }), 'auto');
+    assert.strictEqual((await stream()).title, 'the leak under the sink');
+
+    // The streamer's own edit wins for two intervals.
+    await auto.record({ userId: uid, msId, streamId: sid, title: 'my own title', source: 'streamer' });
+    await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', msId]);
+    assert.strictEqual(await auto.runFor(await stream(), { llm: llm('something else entirely here'), wordFilter: null, now, styles: [] }), 'streamer-edited');
+
+    // Every title kept, newest first, and the channel shows them.
+    const h = await auto.historyOf({ userId: uid });
+    assert.deepStrictEqual(h.map((x) => [x.title, x.source]), [['my own title', 'streamer'], ['the leak under the sink', 'auto'], ['fixing the pipes w/ the goose', 'start']]);
+    assert.ok(/^\d{4}-\d\d-\d\dT/.test(h[0].at) && h[0].at.endsWith('Z'));
+    assert.strictEqual(await auto.record({ userId: uid, msId, streamId: sid, title: 'my own title', source: 'streamer' }), false, 'not twice in a row');
+
+    assert.ok(auto.similar('Fixing the pipes with the goose', 'fixing the pipes w/ the goose'));
+    assert.ok(!auto.similar('the leak under the sink', 'fixing the pipes w/ the goose'));
+    const ws = require('fs').readFileSync(require('path').join(__dirname, '../public/js/broadcast-workspace.js'), 'utf8');
+    assert.ok(/id="gl-auto-title" role="switch"/.test(ws) && !/onclick="_glSuggestTitles/.test(ws), 'the go-live card has Auto title instead of Suggest');
+    console.log('auto title: a start title in their style, then what is happening, their edits win, every title kept');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
