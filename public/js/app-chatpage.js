@@ -76,6 +76,11 @@ function _chatAppOnMessage(e) {
         _chatAppSendToken(e.source);
         return;
     }
+    // "Sign in" inside Chat: Live's own sign-in, then the frame gets the token (12-11, never a sign-in inside the frame).
+    if (e.data.type === 'ov-chat-signin') {
+        if (typeof doLogin === 'function') doLogin();
+        return;
+    }
     if (e.data.type === 'ov-chat-ready') {
         // Sent a token but the frame is not signed in: this browser keeps no cookie in a frame. Live's own chat, then.
         if (_chatApp.sent && !e.data.signed_in) { _chatAppFallback('not signed in'); return; }
