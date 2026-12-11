@@ -35,7 +35,7 @@ Your dashboard (accessible when logged in) includes:
 - **Chat Logs** — View and manage your stream's chat history
 - **Emotes** — Upload custom channel emotes
 - **VODs & Clips** — Manage recordings and clips
-- **Vibes / Nickels** — Currency and rewards system
+- **Vibes, OpenCoins and channel points** — your credit balance, the network's free loyalty points, and each channel's own points for its rewards
 - **Coin Rewards** — Create viewer rewards
 
 ## 5. Chat Features
