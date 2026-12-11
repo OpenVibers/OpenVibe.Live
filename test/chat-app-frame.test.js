@@ -106,6 +106,19 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     console.log('✅ the token goes only to openvibe.chat, only when the frame itself asks');
 }
 
+// "Sign in" inside Chat is Live's own sign-in.
+{
+    const t = setup({ token: null });
+    let logins = 0;
+    t.ctx.doLogin = () => { logins++; };
+    t.ctx.loadChatPage();
+    t.fire('message', { origin: 'https://evil.example', source: t.frameWin, data: { type: 'ov-chat-signin' } });
+    assert.strictEqual(logins, 0, 'only Chat may ask');
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-signin' } });
+    assert.strictEqual(logins, 1);
+    console.log("✅ Chat's Sign in is Live's own sign-in");
+}
+
 // A frame that cannot keep the sign-in (no cookie in a frame): Live's own chat.
 {
     const t = setup();
