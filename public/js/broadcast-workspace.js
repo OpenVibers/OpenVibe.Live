@@ -1673,7 +1673,8 @@ function _glTestStudio() {
         btn('cam', 'fa-video', 'Camera', (ev) => toggle('video', ev.currentTarget)),
         btn('more', 'fa-sliders', 'Settings', () => _glPreviewControl('more')));
     const note = e('p', { class: 'bcs-test-note', text: 'Change anything here: Go live uses it.' });
-    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Test privately' }, top, rail, note);
+    const go = e('button', { type: 'button', class: 'bcs-test-go', onclick: () => _glTestGoLive() }, ic('fa-tower-broadcast'), e('span', { text: 'Go live now' }));
+    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Test privately' }, top, rail, e('div', { class: 'bcs-test-foot' }, note, go));
     document.body.append(video, root);
     document.body.classList.add('bc-testing');
     _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0 };
@@ -1704,7 +1705,53 @@ function _glTestStudio() {
     if (!stream) _glTestLabel('Turning on the camera…');
 }
 
-function _glTestStudioEnd() {
+/* Go live from the test (12-11, the owner: "other than just end test, you should be able to just start the official
+   stream … on that page, and then it doesn't have to lag and reload the whole controls"). The test's screen stays up on
+   the camera's last frame, saying "Going live", while the studio takes the camera over (a phone cannot open one camera
+   twice), and gives way the moment the live studio is on; when nothing started (a refusal, no slot), straight back to
+   the card. Everything changed in the test is what goes live: it is the card's own camera and settings. */
+async function _glTestGoLive() {
+    if (!_glTS || _glTS.going) return;
+    const ts = _glTS;
+    ts.going = true;
+    clearInterval(ts.timer);
+    clearInterval(ts.poll);
+    ts.root.classList.add('is-going');
+    const v = ts.video;
+    try {
+        const c = document.createElement('canvas');
+        c.width = v.videoWidth || 0;
+        c.height = v.videoHeight || 0;
+        if (c.width && c.height) { c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); v.poster = c.toDataURL('image/jpeg', 0.72); }
+    } catch { /* the frame could not be kept: the screen goes dark for a moment */ }
+    v.srcObject = null;
+    const pill = ts.root.querySelector('.bcs-test-pill');
+    if (pill) pill.replaceChildren(Object.assign(document.createElement('span'), { className: 'bcs-live-dot' }), document.createTextNode('Going live'));
+    const button = ts.root.querySelector('.bcs-test-go');
+    if (button) { button.disabled = true; button.querySelector('span').textContent = 'Starting…'; }
+    let settled = false;
+    const studioOn = () => document.body.classList.contains('bc-studio-on');
+    const done = () => {
+        if (settled) return;
+        settled = true;
+        watch.disconnect();
+        clearTimeout(limit);
+        if (_glTS === ts) _glTestStudioEnd({ quiet: true });
+    };
+    const watch = new MutationObserver(() => { if (studioOn()) done(); });
+    watch.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    const limit = setTimeout(done, 25000);
+    try {
+        await goLiveFromWorkspace();
+    } catch (err) {
+        done();
+        throw err;
+    }
+    const started = typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0;
+    if (studioOn() || !started) done();
+}
+
+function _glTestStudioEnd({ quiet = false } = {}) {
     if (!_glTS) return;
     clearInterval(_glTS.timer);
     clearInterval(_glTS.poll);
@@ -1717,7 +1764,7 @@ function _glTestStudioEnd() {
     document.body.classList.remove('bc-testing');
     _glCloseDeviceSheet();
     _glTestLabel('Test privately');
-    if (typeof toast === 'function') toast('Test done. Your camera and settings stay as you left them for going live.', 'success');
+    if (!quiet && typeof toast === 'function') toast('Test done. Your camera and settings stay as you left them for going live.', 'success');
 }
 
 function _glTestPrivately() {

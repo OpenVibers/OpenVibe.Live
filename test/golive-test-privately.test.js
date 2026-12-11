@@ -39,3 +39,16 @@ const opened = ws.slice(ws.indexOf('_glPv.stream = stream;'), ws.indexOf('_glPv.
 assert.ok(opened.includes('if (_glT.pending) { _glT.pending = false; setTimeout(_glTestPrivately, 400); }'), 'the test starts when the preview has the camera');
 
 console.log('golive-test-privately: all passed');
+
+// 12-11, the owner: "other than just end test, you should be able to just start the official stream … on that page".
+{
+    const wsSrc = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
+    const studio = wsSrc.slice(wsSrc.indexOf('function _glTestStudio()'), wsSrc.indexOf('function _glTestGoLive()'));
+    require('assert').ok(/class: 'bcs-test-go', onclick: \(\) => _glTestGoLive\(\)/.test(studio), 'the test has Go live now');
+    const go = wsSrc.slice(wsSrc.indexOf('async function _glTestGoLive()'), wsSrc.indexOf('function _glTestStudioEnd('));
+    require('assert').ok(/await goLiveFromWorkspace\(\);/.test(go), 'it goes live the way the card does');
+    require('assert').ok(/classList\.contains\('bc-studio-on'\)/.test(go) && /_glTestStudioEnd\(\{ quiet: true \}\)/.test(go), 'the test gives way when the live studio is on, without the test toast');
+    require('assert').ok(/if \(studioOn\(\) \|\| !started\) done\(\);/.test(go), 'nothing started: back to the card at once');
+    require('assert').ok(/v\.poster = c\.toDataURL\('image\/jpeg', 0\.72\)/.test(go), 'the last frame stays while the camera changes hands');
+    console.log('golive-test-privately: Go live now from the test');
+}
