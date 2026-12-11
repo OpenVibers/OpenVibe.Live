@@ -4675,6 +4675,8 @@ html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px
 .stream-stats-panel {
     position: absolute; top: 12px; right: 12px; z-index: 12;
     width: 268px; max-width: calc(100% - 24px);
+    /* 12-11: on a phone the video is about 200 px tall; the panel scrolls inside it instead of being cut off. */
+    max-height: calc(100% - 24px); overflow-y: auto; overscroll-behavior: contain;
     background: rgba(15,15,18,0.92); backdrop-filter: blur(6px);
     border: 1px solid rgba(255,255,255,0.12); border-radius: 10px;
     color: #eee; font-size: 0.8rem; overflow: hidden;

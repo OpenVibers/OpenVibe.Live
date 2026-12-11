@@ -49,6 +49,9 @@ async function timelineEnabled() {
 async function _processSegment(stream, seg) {
     const transcribe = require('./transcribe');
     let events = [];
+    // Is any sound reaching us? (server/streaming/audio-health.js, 12-11: a stream ran 22 minutes in digital silence and
+    // nobody was told.) The peak of this segment, before the transcriber reads it; never fails the segment.
+    try { require('../streaming/audio-health').noteSegment(stream, seg); } catch { /* measured next time */ }
 
     // ── Speech ────────────────────────────────────────────────────────────────
     // offsetSec shifts whisper's file-relative timestamps into absolute stream time,
