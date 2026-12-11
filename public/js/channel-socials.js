@@ -24,6 +24,9 @@
         const ordered = [...(links || [])].sort((a, b) => (a.kind === 'openvibe' ? -1 : 0) - (b.kind === 'openvibe' ? -1 : 0));
         host.innerHTML = ordered.map((l) => `<a class="ch-social-pill" style="--sc:${escH(l.color)}" href="${escH(l.url)}" target="_blank" rel="noopener me" title="${escH(l.name)}${l.auto ? ' (connected)' : ''}${l.kind === 'openvibe' ? ` ${escH(label(l))}` : ''}"><i class="${escH(l.icon)}" aria-hidden="true"></i><span>${escH(text(l))}</span></a>`).join('');
         host.hidden = !(links || []).length;
+        // A rail drawn again keeps the element, and with it where it was scrolled (UI note #505, 12-11: /@alex opened with
+        // the rail at its end and Network profile cut off on the left): every drawing starts at the first link.
+        host.scrollLeft = 0;
         const fold = () => {
             if (host.hidden || !host.getClientRects().length) return;
             host.querySelector('.ch-social-more')?.remove();

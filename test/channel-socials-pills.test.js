@@ -14,7 +14,7 @@ const sandbox = { window: {}, document: {}, console };
 vm.runInNewContext(src, sandbox);
 const { pills } = sandbox.window.ChannelSocials;
 
-const host = { innerHTML: '', hidden: true };
+const host = { innerHTML: '', hidden: true, scrollLeft: 37 };   // left at its end by an earlier drawing (UI note #505)
 pills(host, [
     { kind: 'openvibe', url: 'https://openvibe.network/@JapaneseOldGuy', handle: 'JapaneseOldGuy', name: 'OpenVibe', icon: 'fa-solid fa-id-card', color: '#3b82f6', auto: true },
     { kind: 'x', url: 'https://x.com/jog', handle: 'jog', name: 'X', icon: 'fa-brands fa-x-twitter', color: '#000' },
@@ -24,4 +24,5 @@ const spans = [...host.innerHTML.matchAll(/<span>([^<]*)<\/span>/g)].map((m) => 
 assert.deepStrictEqual(spans, ['Network profile', 'Network profile', '@jog']);
 assert.match(host.innerHTML, /href="https:\/\/openvibe\.network\/@JapaneseOldGuy"/, 'the link is unchanged');
 assert.match(host.innerHTML, /title="OpenVibe \(connected\) @JapaneseOldGuy"/, 'the handle stays in its title');
+assert.strictEqual(host.scrollLeft, 0, 'a rail drawn again starts at its first link');
 console.log('channel social pills: Network links name their destination; other handles stay');
