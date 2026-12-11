@@ -16,7 +16,7 @@ assert.ok(start > 0 && block.length > 500, 'the Test privately block');
 
 assert.ok(!/\bapi\(|fetch\(|XMLHttpRequest|sendBeacon|WebSocket/.test(block), 'nothing is sent anywhere');
 assert.ok(block.includes('new MediaRecorder(stream'), 'it records the preview the card already holds (no second camera)');
-assert.ok(/_glT\.left = 10;/.test(block), 'ten seconds');
+assert.ok(/_glT\.left = _GL_TEST_SECONDS;/.test(block) && /const _GL_TEST_SECONDS = 30;/.test(ws), 'thirty seconds (12-11, the owner: "give them like 30")');
 assert.ok(block.includes('URL.revokeObjectURL(_glT.url)'), 'Done frees the recording');
 assert.ok(block.includes("rec.onstop = null"), 'a discarded test is never played back');
 

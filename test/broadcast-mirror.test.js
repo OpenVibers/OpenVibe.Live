@@ -42,7 +42,8 @@ walk('public');
 // The studio's preview, and the go-live card's preview (which mirrors only when the same choice is on and the camera
 // faces the person: broadcast-workspace.js _glPreviewStart). Nothing else flips a video.
 const lineOf = (needle) => 'public/css/features/broadcast.css:' + css.slice(0, css.indexOf(needle)).split('\n').length;
-assert.deepStrictEqual(flips, [lineOf('#bc-video-preview.bcs-mirror'), lineOf('.gl-preview video.is-mirror')],
+// 12-11: Test privately on a phone shows the same self-view full screen (.bcs-test-video), mirrored by the same choice.
+assert.deepStrictEqual(flips, [lineOf('#bc-video-preview.bcs-mirror'), lineOf('.gl-preview video.is-mirror'), lineOf('.bcs-test-video.bcs-mirror')],
     `only the previews' own rules may mirror a video: ${flips.join(', ')}`);
 
 console.log('broadcast-mirror: the preview is the true picture unless the person mirrors it; nothing else flips a video');
