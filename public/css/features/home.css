@@ -342,10 +342,21 @@
     #page-home .digest-tile { padding: 7px 7px 6px; }
     #page-home .digest-tile-label i { display: none; }
 }
+/* A phone (12-11, "lots of layout improvements"): four tiles in one row were 74 px each at 360 px, the labels broke over
+   lines and the new people's faces were cut at the tile's edge. Two by two, with room inside each; a last odd one spans. */
+@media (max-width: 520px) {
+    #page-home .digest-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #page-home .digest-tile { padding: 10px 12px 9px; }
+    #page-home .digest-tile:nth-child(2n+1) { border-left: 0; }
+    #page-home .digest-tile:nth-child(n+3) { border-top: 1px solid var(--border); }
+    #page-home .digest-tile:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    #page-home .digest-new-faces a:nth-of-type(n+4), #page-home .digest-new-more.is-wide:has(+ .is-narrow) { display: none; }
+}
+@media (min-width: 521px) { #page-home .digest-new-more.is-narrow { display: none; } }
 @media (pointer: coarse) {
     #page-home .digest-topic-row, #page-home .digest-person { min-height: 44px; }
     #page-home .digest-person-actions a { width: 44px; height: 44px; }
-    #page-home .digest-new-faces a { min-width: 32px; min-height: 32px; }
+    #page-home .digest-new-faces a { min-width: 32px; min-height: 32px; display: grid; place-items: center; }
 }
 .streamer-group-goal { display: flex; align-items: center; gap: 8px; margin: 6px 5px 2px; font-size: 0.76rem; }
 .streamer-group-goal .goal-bar { flex: 1; }
