@@ -335,7 +335,7 @@
 #page-home .digest-empty a { color: var(--accent); }
 @media (min-width: 701px) {
     #page-home .home-digest { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
-    #page-home .digest-head, #page-home .digest-tiles, #page-home .digest-across, #page-home .digest-empty { grid-column: 1 / -1; }
+    #page-home .digest-head, #page-home .digest-summary, #page-home .digest-empty { grid-column: 1 / -1; }
     #page-home .digest-section { min-width: 0; }
 }
 @media (max-width: 700px) {
@@ -1680,6 +1680,8 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 .home-feed-glimpse-list .ovfd-list > * { min-width: 0; }
 .home-feed-glimpse-list .ovfd-post > .ovfd-card { min-width: 0; width: auto; }
 .home-feed-glimpse-list .ovfd-more { position: relative; z-index: 1; margin: -64px auto 0; display: flex; justify-content: center; }
+/* 12-12 (the owner's shot: the pill covered the middle cards): on a wide screen the peek is one whole row, so nothing fades
+   and the pill sits under the row, never on it. */
 .home-feed-glimpse-list .ovfd-glimpse-more {
     width: auto; min-width: 0; padding-inline: 22px; border-radius: 999px;
     background: color-mix(in srgb, var(--accent) 20%, var(--bg-primary));
@@ -1690,9 +1692,9 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 @media (min-width: 700px) {
     .home-feed-glimpse-list .ovfd-list {
         display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; align-items: start;
-        max-height: 280px; -webkit-mask-image: linear-gradient(to bottom, #000 45%, transparent 96%);
-        mask-image: linear-gradient(to bottom, #000 45%, transparent 96%);
+        max-height: none; -webkit-mask-image: none; mask-image: none;
     }
+    .home-feed-glimpse-list .ovfd-more { margin: 12px 0 0; justify-content: flex-end; }
 }
 
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
@@ -1781,32 +1783,14 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* 12-12: on a phone the legend is one line and the gaps 4 px (the owner: "too much spacing"): strip 239 + legend 16 + link 44 + gaps. */
 @media (max-width: 640px) { #page-home .hero-stats { min-height: 308px; } }
 @media (max-height: 520px) and (orientation: landscape) { #page-home .hero-stats { min-height: 0; } }
-/* Across OpenVibe as a row of cards (12-11): the site and how many it had, the title in whole words (never "…"), the
-   time, a picture where there is one; the row swipes on a phone and wraps into three columns on a wide screen; the
-   last card opens the Feed. */
-#page-home .digest-across { display: block; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
-#page-home .dac-row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(168px, 46%); gap: 8px; overflow-x: auto; overflow-y: hidden;
-    scroll-snap-type: x mandatory; padding-bottom: 6px; scrollbar-width: thin; overscroll-behavior-x: contain; }
-#page-home .dac { scroll-snap-align: start; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 10px; border-radius: 12px;
-    color: var(--text-primary); text-decoration: none; text-align: left; font: inherit; cursor: pointer;
-    background: color-mix(in srgb, var(--bg-tertiary, var(--bg-secondary)) 70%, transparent); border: 1px solid transparent;
-    transition: border-color var(--ov-dur-2, .2s), transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease), background var(--ov-dur-2, .2s); }
-#page-home .dac:hover { border-color: color-mix(in srgb, var(--accent) 40%, transparent); transform: translateY(-2px); }
-#page-home .dac:active { transform: scale(.98); }
-#page-home .dac:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#page-home .dac img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; background: var(--bg-secondary); }
-#page-home .dac-glyph { display: grid; place-items: center; width: 100%; aspect-ratio: 12 / 5; border-radius: 8px; font-size: 1.6rem; color: var(--accent);
-    background: radial-gradient(120% 120% at 20% 10%, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent) 6%, transparent)); }
-#page-home .dac-site { display: flex; align-items: center; gap: 5px; font-size: .75rem; font-weight: 800; color: var(--accent); }
-#page-home .dac-site b { margin-left: auto; padding: 1px 6px; border-radius: 999px; font-size: .75rem; color: var(--text-secondary); background: color-mix(in srgb, var(--text-muted) 14%, transparent); }
-#page-home .dac-title { font-size: .86rem; font-weight: 700; line-height: 1.3; overflow-wrap: anywhere; }
-#page-home .dac small { margin-top: auto; font-size: .75rem; color: var(--text-muted); }
-#page-home .dac-more { justify-content: flex-start; border: 1px dashed color-mix(in srgb, var(--accent) 40%, transparent); }
-#page-home .dac-more .dac-title { color: var(--accent); }
-@media (min-width: 701px) {
-    #page-home .dac-row { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-columns: auto; overflow: visible; }
-}
-@media (prefers-reduced-motion: reduce) { #page-home .dac, #page-home .dac:hover { transition: none; transform: none; } }
+/* Since you were here in one sentence (12-12, the owner: "seems redundant … improve these, it's confusing as heck"): what
+   happened, only what is more than none, as quiet chips with the new faces after them; the other sites' news is the
+   feed strip above (Shared's OpenVibeHome.feed), not a second set of cards here. */
+#page-home .digest-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 10px; }
+#page-home .digest-summary > span:not(.digest-new-faces) { display: inline-flex; align-items: center; min-height: 28px; padding: 0 11px;
+    border-radius: 999px; font-size: .84rem; font-weight: 650; color: var(--text-primary);
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-tertiary, var(--bg-secondary))); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent); }
+#page-home .digest-summary .digest-new-faces { margin: 0 0 0 4px; }
 
 /* A section header's sentence on a phone (12-11, the owner on Star of OpenVibe: "who actua showed up … missing letter"):
    it took the whole width plus its 34 px indent, so each line's last 34 px were outside the section and cut. It takes

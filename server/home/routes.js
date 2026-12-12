@@ -531,34 +531,6 @@ if (!require('../drill').enabled) setTimeout(_refreshLatestUpdate, 1500).unref?.
 // Site-wide activity since then: who's live, who streamed (followed channels first for signed-in
 // users), the numbers, and the best Rundown takes.
 const { requireAuth, optionalAuth } = require('../auth/auth');
-let acrossCache = { at: 0, frame: [], feed: [] };
-let acrossLoading = null;
-// Network's frame and Report's numbers, asked over this host's own addresses (through the public names each read went
-// out through Cloudflare and back: 0.28 s against 2 ms, 2026-11-19), kept five minutes and refreshed behind the page:
-// only the first digest after boot waits for them.
-function loadAcross() {
-    if (acrossLoading) return acrossLoading;
-    const read = async (url) => {
-        try {
-            const r = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(1300) });
-            return r.ok ? await r.json() : null;
-        } catch { return null; }
-    };
-    const network = String(process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
-    acrossLoading = Promise.all([
-        read(`${network}/api/frame?host=openvibe.live`),
-        read(`${network}/api/v1/feed?limit=40`),
-    ]).then(([frame, feed]) => {
-        acrossCache = { at: Date.now(), frame: Array.isArray(frame?.cards) ? frame.cards : [], feed: Array.isArray(feed?.items) ? feed.items : [] };
-    }).finally(() => { acrossLoading = null; });
-    return acrossLoading;
-}
-async function acrossOpenVibe(sinceMs) {
-    if (!acrossCache.at) await loadAcross();
-    else if (Date.now() - acrossCache.at > 5 * 60_000) loadAcross();   // never awaited: this digest has the last ones
-    return require('./digest').pickAcross({ feed: acrossCache.feed, frame: acrossCache.frame, sinceMs });
-}
-
 router.get('/daily-quest', optionalAuth, async (req, res) => {
     const token = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
     const data = await require('./daily-quest').readDailyQuest({ token, timeZone: String(req.query.time_zone || 'UTC'), more: true });
@@ -579,7 +551,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
         // Every read here is independent of the others, so they run together (2026-11-19: about 25 queries one after
         // another made the digest 0.9 s on average at the origin). The day-over-day changes are site-wide and kept a
         // minute; the other sites' cards refresh behind the page.
-        const [followed, liveRows, streamedAll, stats, changes, newPeople, topics, across] = await Promise.all([
+        const [followed, liveRows, streamedAll, stats, changes, newPeople, topics] = await Promise.all([
             uid ? db.all('SELECT streamer_id FROM follows WHERE follower_id = ?', [uid]).then((rows) => new Set((rows || []).map(r => r.streamer_id))) : new Set(),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.title, s.viewer_count, s.started_at
             FROM streams s JOIN users u ON u.id = s.user_id WHERE s.is_live = 1 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
@@ -621,7 +593,6 @@ router.get('/digest', optionalAuth, async (req, res) => {
                     return selectTopics(rows);
                 } catch { return []; }
             })(),
-            acrossOpenVibe(sinceMs),
         ]);
         const liveNow = (liveRows || []).map(r => ({ ...r, followed: followed.has(r.user_id) }));
         const liveIds = new Set(liveNow.map(r => r.user_id));
@@ -651,7 +622,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
         }
         // No since from the browser: a first visit (or a cleared one) sees the last two days, said as such (12-11: a new
         // browser was told "Since you were here · 2 d ago").
-        const digest = { since, first: !(req.query.since && !Number.isNaN(Date.parse(req.query.since))), signed_in: !!uid, liveNow, streamed, stats, topics, newPeople, changes, nextStream, across };
+        const digest = { since, first: !(req.query.since && !Number.isNaN(Date.parse(req.query.since))), signed_in: !!uid, liveNow, streamed, stats, topics, newPeople, changes, nextStream };
         res.set('Cache-Control', uid ? 'private, max-age=30' : 'public, max-age=60');
         res.json({ ...digest, html: renderDigest(digest) });
     } catch (err) {
