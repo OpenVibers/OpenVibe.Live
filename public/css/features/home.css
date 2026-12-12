@@ -1825,3 +1825,29 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
     #page-home .hero .hero-stat-legend { margin: 4px 0 0; font-size: .75rem; line-height: 1.35; }   /* over the hero's paragraph rule (16 px, 24 px under) */
     #page-home .hero-stat-more, #page-home .hero-stat-more:hover { padding-top: 4px; padding-bottom: 4px; }
 }
+
+/* The key under the stats (12-12, the owner: "improve the key cards so they match the things they are trying to
+   represent … visually clear and intuitive"): each is the tiles' own pill (the same .hsp, same colours), then what it
+   means, in a small card. One row on a computer; two by two on a phone. */
+#page-home .hero-stats .hero-stat-key { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 6px auto 0; text-align: left; }
+#page-home .hero-stats .hsk {
+    display: inline-flex; align-items: center; gap: 7px; min-width: 0; padding: 3px 10px 3px 3px; border-radius: 9px;
+    border: 1px solid color-mix(in srgb, var(--text-muted) 16%, transparent); background: color-mix(in srgb, var(--bg-secondary) 70%, transparent);
+    font-size: .75rem; line-height: 1.2; color: var(--text-secondary); white-space: nowrap;
+}
+#page-home .hero-stats .hsk > .hsp { min-width: 40px; }
+#page-home .hero-stats .hsk .hsp b { color: inherit; }   /* not the old legend's grey (.hero-stat-legend b) */
+#page-home .hero-stats .hsk-pair { display: inline-flex; gap: 3px; }
+#page-home .hero-stats .hsk-pair > .hsp { min-width: 34px; }
+#page-home .hero-stats .hsk-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 640px) {
+    #page-home .hero .hero-stats .hero-stat-key { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin: 4px 0 0; }
+    #page-home .hero-stats .hsk { gap: 6px; padding-right: 8px; }
+    /* Two rows of key under the strip (was one line of words): the reserve follows. */
+    #page-home .hero-stats { min-height: 356px; }
+}
+/* Measured 12-12 with the key (natural + 2 px): 354-355 on a phone, 339 at 680, 282 at 760-900, 252 at 1100, 186 wide. */
+@media (min-width: 641px) and (max-width: 699px) { #page-home .hero-stats { min-height: 340px; } }
+@media (min-width: 700px) and (max-width: 1023px) { #page-home .hero-stats { min-height: 284px; } }
+@media (min-width: 1024px) and (max-width: 1279px) { #page-home .hero-stats { min-height: 254px; } }
+@media (min-width: 1280px) { #page-home .hero-stats { min-height: 188px; } }

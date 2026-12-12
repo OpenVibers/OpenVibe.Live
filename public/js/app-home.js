@@ -482,7 +482,12 @@ function _renderHeroStats(stats) {
     const open = false;
     wrap.innerHTML = `
         <div class="hero-stat-strip">${HEADLINE.map(chip).join('')}</div>
-        <p class="hero-stat-legend"><span><b>+</b> in 7 days</span> · <span><b>%</b> vs the week before</span> · <span><b>avg</b> per 24 h</span></p>
+        <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
+            <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+12</b></span><span class="hsk-t">this week</span></span>
+            <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsk-pair"><span class="hsp is-up"><i></i>8%</span><span class="hsp is-down"><i></i>8%</span></span><span class="hsk-t">vs before</span></span>
+            <span class="hsk" role="listitem" title="The average over the last 24 hours"><span class="hsp is-flat">avg 3</span><span class="hsk-t">24 h average</span></span>
+            <span class="hsk" role="listitem" title="Nobody right now"><span class="hsp is-flat">quiet</span><span class="hsk-t">none right now</span></span>
+        </div>
         <button type="button" class="hero-stat-more" id="hero-stat-more" aria-expanded="${open}" aria-controls="hero-stat-full">
             <span class="hero-stat-more-icon" aria-hidden="true"><i class="fa-solid fa-chart-simple"></i></span><span class="hero-stat-more-text"></span><i class="fa-solid fa-chevron-down hero-stat-more-chev" aria-hidden="true"></i>
         </button>
