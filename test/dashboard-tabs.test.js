@@ -20,4 +20,8 @@ const sub = /\.ch-tabs\.dash-subtabs\s*\{([^}]*)\}/.exec(css);
 assert.ok(sub && /flex-wrap:\s*wrap/.test(sub[1]) && /overflow-x:\s*visible/.test(sub[1]), 'the Content sub-tabs wrap, outranking .ch-tabs');
 assert.ok(!/(^|\n)\.dash-subtabs\s*\{[^}]*flex-wrap/.test(css), 'no single-class sub-tab rule the later .ch-tabs would override');
 assert.match(html, /class="ch-tabs dash-subtabs" id="dash-content-subtabs"/);
+// A phone: rows fill their width, so no tab is stranded alone (12-12, UI note 563); the bulk row's action stays readable (564).
+assert.match(css, /@media \(max-width: 640px\) \{ \.ch-tabs\.dash-tabs > \.ch-tab, \.ch-tabs\.dash-subtabs > \.ch-tab \{ flex: 1 1 auto; justify-content: center; \} \}/);
+assert.match(css, /\.dash-bulk-row > select \{ flex: none; min-width: 9\.5rem; \}/);
+assert.match(html, /<label class="dash-bulk-row"[^>]*>\s*<select id="dash-bulk-action"/);
 console.log('dashboard tabs: every tab in sight, the dashboard rule outranks the scrolling row');
