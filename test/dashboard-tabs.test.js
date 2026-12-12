@@ -15,4 +15,9 @@ assert.ok(!/(^|\n)\.dash-tabs\s*\{[^}]*flex-wrap/.test(css), 'no single-class ru
 const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'fragments', 'dashboard.html'), 'utf8');
 assert.match(html, /class="ch-tabs dash-tabs" id="dash-tabs"/, 'the dashboard\'s tab row carries both classes');
 for (const t of ['home', 'content', 'moderation', 'chatai', 'controls', 'money', 'points']) assert.ok(html.includes(`data-dtab="${t}"`), t);
+// The Content sub-tabs too (12-12, Codex's phone walk, UI note 581: AI Moments sat past the screen's edge).
+const sub = /\.ch-tabs\.dash-subtabs\s*\{([^}]*)\}/.exec(css);
+assert.ok(sub && /flex-wrap:\s*wrap/.test(sub[1]) && /overflow-x:\s*visible/.test(sub[1]), 'the Content sub-tabs wrap, outranking .ch-tabs');
+assert.ok(!/(^|\n)\.dash-subtabs\s*\{[^}]*flex-wrap/.test(css), 'no single-class sub-tab rule the later .ch-tabs would override');
+assert.match(html, /class="ch-tabs dash-subtabs" id="dash-content-subtabs"/);
 console.log('dashboard tabs: every tab in sight, the dashboard rule outranks the scrolling row');
