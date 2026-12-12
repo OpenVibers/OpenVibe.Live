@@ -702,6 +702,33 @@ async function bumpClipTranscriptAttempt(id) {
 // ── One-time cleanup: earlier builds stored raw (often malformed) model JSON like
 // `{"description":"…","tags":[…]}` directly into text columns. Extract just the
 // human description so cards/overviews stop showing JSON. Idempotent; cheap to re-run.
+/**
+ * An AI answer stored as its JSON (12-12, the owner's About tab: 'AI summary' read {"line":"Kitchen cooking…",
+ * "overview":"Alex streams IRL from home … In the living room, fri.): the prose inside it. Whole JSON or cut off mid
+ * string, the first of overview, description, text, summary is taken and decoded; a cut-off string ends at its last full
+ * sentence. Anything not shaped like JSON comes back as it was. → { text, line } (line: its "line", when it had one).
+ */
+function _aiTextFromJson(raw) {
+    const t = String(raw == null ? '' : raw).trim();
+    if (!/^[{[]/.test(t) || !/"(?:overview|description|text|summary|line)"\s*:/.test(t)) return { text: raw, line: null };
+    const keys = ['overview', 'description', 'text', 'summary'];
+    try {
+        const o = JSON.parse(t);
+        const hit = o && typeof o === 'object' ? keys.map((k) => o[k]).find((v) => typeof v === 'string' && v.trim()) : null;
+        if (hit) return { text: hit.trim(), line: typeof o.line === 'string' ? o.line.trim() : null };
+    } catch { /* cut off: read the fields one by one below */ }
+    const field = (k) => {
+        const m = new RegExp(`"${k}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)("?)`).exec(t);
+        if (!m) return null;
+        let s = m[1].replace(/\\$/, '');
+        try { s = JSON.parse(`"${s}"`); } catch { s = s.replace(/\\n/g, ' ').replace(/\\"/g, '"'); }
+        s = s.trim();
+        if (!m[2]) { const end = Math.max(s.lastIndexOf('. '), s.lastIndexOf('! '), s.lastIndexOf('? ')); s = end > 40 ? s.slice(0, end + 1) : s; }
+        return s || null;
+    };
+    const text = keys.map(field).find(Boolean) || '';
+    return { text, line: field('line') };
+}
 function _extractDescFromMaybeJson(text) {
     if (!text || typeof text !== 'string') return text;
     const t = text.trim();
@@ -730,12 +757,15 @@ async function cleanupMalformedAiText() {
             }
         } catch { /* table/column may not exist on older DBs */ }
     }
-    // streamer_overviews uses different column names.
+    // streamer_overviews uses different column names; any overview stored as JSON (whole or cut off, 12-12) is its prose.
     try {
-        const rows = await all(`SELECT user_id AS k, overview AS v FROM streamer_overviews WHERE overview ILIKE '{%"description"%'`);
+        const rows = await all(`SELECT user_id AS k, overview AS v FROM streamer_overviews WHERE overview LIKE '{%' OR overview LIKE '[%'`);
         for (const r of rows) {
-            const clean = _extractDescFromMaybeJson(r.v);
-            if (clean && clean !== r.v) { await run('UPDATE streamer_overviews SET overview = ? WHERE user_id = ?', [clean, r.k]); fixed++; }
+            const u = _aiTextFromJson(r.v);
+            if (u.text && u.text !== r.v) {
+                await run('UPDATE streamer_overviews SET overview = ?, overview_short = ? WHERE user_id = ?', [_plainProse(u.text), await _shapedChannelLine(r.k, u.text, u.line), r.k]);
+                fixed++;
+            }
         }
     } catch { /* */ }
     // Streamer overviews written as a list ("- Streamer handle: …") before the
@@ -941,6 +971,9 @@ async function getStreamTranscriptSegments(streamId) {
 // countAutoClipsSince() removed — the media subsystem (vods/clips/pastes writes) moved to OpenVibe.Media.
 
 async function upsertStreamerOverview(userId, { overview, line = null, model = null, sources = null }) {
+    const unwrapped = _aiTextFromJson(overview || '');
+    overview = unwrapped.text;
+    if (!line && unwrapped.line) line = unwrapped.line;
     // The card line: the AI's own line when it passes (server/ai/channel-line.js humanLine, ask 363), else the overview
     // in the one channel shape; rows the job has not rewritten yet are shaped on read (GET /api/streams/recently-online).
     const short = await _shapedChannelLine(userId, overview, line);
@@ -3792,6 +3825,7 @@ async function addToDonationGoal(id, amount) {
 }
 
 module.exports = {
+    aiTextFromJson: _aiTextFromJson,
     // Startup repair that initDb() defers by a few seconds; exported so tests can run it directly.
     adoptOrphanedTimelineRows,
     publicStream,
