@@ -61,13 +61,52 @@ function channelEmbed(channel) {
 }
 
 /**
+ * What a stream slot shows of Bot (managed_streams.bot_attach, 12-12): undefined = the channel's robot (as before);
+ * null = none on this slot; 'rob_…' = that robot. Takes a slot row, or a stream row with managed_stream_bot_attach.
+ */
+function slotRobot(ms) {
+    if (!ms) return undefined;
+    let a = Object.prototype.hasOwnProperty.call(ms, 'managed_stream_bot_attach') ? ms.managed_stream_bot_attach : ms.bot_attach;
+    if (typeof a === 'string') { try { a = JSON.parse(a); } catch { a = null; } }
+    if (!a || typeof a !== 'object' || !Object.prototype.hasOwnProperty.call(a, 'robot_id')) return undefined;
+    return validRobotId(a.robot_id) ? a.robot_id : null;
+}
+
+/** The robot a slot (or its stream) shows: its own choice, else the channel's. */
+function robotFor(channel, ms) {
+    const own = slotRobot(ms);
+    if (own !== undefined) return own;
+    return channel && validRobotId(channel.bot_robot_id) ? channel.bot_robot_id : null;
+}
+
+/** A stream's `bot_embed` (channelEmbed's shape): its slot's robot, the channel's controls default. */
+function streamEmbed(channel, ms) {
+    if (!enabled()) return undefined;
+    const id = robotFor(channel, ms);
+    const own = slotRobot(ms) !== undefined;
+    return { enabled: true, robot_id: id, url: id ? embedUrl(id) : null, controls_mode: controlMode(channel && channel.bot_controls_mode), ...(own ? { per_stream: true } : {}) };
+}
+
+/**
+ * A slot's choice from a request (PUT /api/streams/managed/:id { bot }): 'channel' or null → the column's NULL (follow the
+ * channel); 'none' → { robot_id: null }; 'rob_…' → { robot_id }. → { ok, value } with value the JSON to store, or null.
+ */
+function attachFromBody(v) {
+    if (v === null || v === undefined || v === '' || v === 'channel') return { ok: true, value: null };
+    if (v === 'none') return { ok: true, value: JSON.stringify({ robot_id: null }) };
+    if (validRobotId(v)) return { ok: true, value: JSON.stringify({ robot_id: v }) };
+    return { ok: false };
+}
+
+/**
  * The robot's stage as it is now, for a live channel's card (Maticus, 12-04: "homepage thumbnails show the raw camera
  * only"): Bot's tape player in its live mode, drawn over the card's picture. Null without the flag or a robot. Bot
  * shows nothing when the robot's stage has no game running or is not on its stream.
  */
-function stageLiveUrl(channel) {
-    if (!enabled() || !channel || !validRobotId(channel.bot_robot_id)) return null;
-    return `${botOrigin()}/stage/tape/${encodeURIComponent(channel.bot_robot_id)}?live=1`;
+function stageLiveUrl(channel, stream = null) {
+    if (!enabled() || !channel) return null;
+    const id = robotFor(channel, stream);
+    return id ? `${botOrigin()}/stage/tape/${encodeURIComponent(id)}?live=1` : null;
 }
 
-module.exports = { enabled, botOrigin, validRobotId, embedUrl, channelEmbed, stageLiveUrl, controlMode, CONTROL_MODES, DEFAULT_BOT_URL };
+module.exports = { enabled, botOrigin, validRobotId, embedUrl, channelEmbed, stageLiveUrl, controlMode, CONTROL_MODES, DEFAULT_BOT_URL, slotRobot, robotFor, streamEmbed, attachFromBody };

@@ -185,8 +185,8 @@ async function check(name, fn) {
         assert.match(frag, /<div id="ch-bot-container"><\/div>/);
         assert.ok(!/<iframe/i.test(frag), 'no iframe in the markup');
         const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-channel.js'), 'utf8');
-        assert.strictEqual((app.match(/_applyBotEmbed\(/g) || []).length, 3, 'defined once, called for the channel and after binding');
-        assert.ok(app.includes('_applyBotEmbed(data.bot_embed, username);'));
+        assert.strictEqual((app.match(/_applyBotEmbed\(/g) || []).length, 4, 'defined once, called for the channel, after binding, and on switching to a stream with another robot (12-12)');
+        assert.ok(app.includes('_applyBotEmbed(_botEmbedForLoad(data, liveStreams, managedStreamRef, preferredStreamId, username), username);'), 'the stream it plays picks the robot (12-12); offline, data.bot_embed');
         assert.ok(app.includes('onBound: (be) => _applyBotEmbed(be, username)'));
     });
 

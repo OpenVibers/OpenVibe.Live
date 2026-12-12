@@ -578,6 +578,12 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         delete publicChannel.bot_robot_id;
         delete publicChannel.bot_controls_mode;
         const botEmbed = require('../bot/embed').channelEmbed(channel);
+        // Each live stream shows its slot's robot, or none, or the channel's (12-12, per-stream robots): the page uses the
+        // stream it plays. The slot's own row stays the owner's.
+        for (const s of liveStreams) {
+            if (botEmbed !== undefined) s.bot_embed = require('../bot/embed').streamEmbed(channel, s);
+            delete s.managed_stream_bot_attach;
+        }
 
         // Counts for tab badges. Owner/mods see hidden ones too. Pastes are counted by
         // OpenVibe.Community and taken clips by OpenVibe.Media (media-proxy/lookups.js).
@@ -1256,7 +1262,7 @@ router.get('/', optionalAuth, async (req, res) => {
             // key of every broadcasting channel — enough to take over their stream.
             // publicStream drops both ingest keys and the channel's home ZIP.
             // A channel bound to a robot: its stage game, live, over the card's picture (server/bot/embed.js).
-            const stageLive = require('../bot/embed').stageLiveUrl(channel);
+            const stageLive = require('../bot/embed').stageLiveUrl(channel, s);
             return publicStream({
                 ...s,
                 channel: channel || null,
@@ -1833,6 +1839,30 @@ router.post('/managed', requireAuth, async (req, res) => {
 });
 
 // Update a managed stream
+// The streamer's own robots on OpenVibe.Bot, for Go live's "Robot on this stream" (12-12): Bot's list for the signed-in
+// streamer's own subject (Network grant bot.robot.read), and the channel's robot. 404 with LIVE_BOT_EMBED off.
+router.get('/my-robots', requireAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const embed = require('../bot/embed');
+    if (!embed.enabled()) return res.status(404).json({ error: 'Not found' });
+    try {
+        const channel = await db.getChannelByUserId(req.user.id);
+        const channelRobot = channel && embed.validRobotId(channel.bot_robot_id) ? channel.bot_robot_id : null;
+        const subject = await require('../auth/identity-sync').subjectOf(req.user.id);
+        let robots = [];
+        let reachable = true;
+        if (subject) {
+            try { robots = await require('../bot/bot-client').robotsOf(subject); } catch { reachable = false; }
+        }
+        // The channel's robot stays pickable even when Bot is unreachable or it belongs to someone else.
+        if (channelRobot && !robots.some((r) => r.id === channelRobot)) robots.unshift({ id: channelRobot, name: null });
+        res.json({ robots, channel_robot_id: channelRobot, bot_reachable: reachable });
+    } catch (err) {
+        console.error('[BotEmbed] my-robots error:', err.message);
+        res.status(500).json({ error: 'Could not list your robots' });
+    }
+});
+
 router.put('/managed/:id', requireAuth, async (req, res) => {
     try {
         const msId = parseInt(req.params.id);
@@ -1975,6 +2005,13 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         }
         if (hasOwn(req.body, 'mic_only_image')) {
             fields.mic_only_image = req.body.mic_only_image ? String(req.body.mic_only_image).trim().slice(0, 500) : null;
+        }
+        if (hasOwn(req.body, 'bot')) {
+            // The robot this slot shows (12-12): 'channel' (the channel's, the default), 'none', or a Bot robot id.
+            // Like the channel's binding, Live never asks Bot here: the robot owner's switches decide what it shows.
+            const attach = require('../bot/embed').attachFromBody(req.body.bot);
+            if (!attach.ok) return res.status(400).json({ error: "bot must be 'channel', 'none' or a Bot robot id (rob_…)" });
+            fields.bot_attach = attach.value;
         }
 
         await db.updateManagedStream(msId, ms.user_id, fields);

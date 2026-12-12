@@ -120,4 +120,27 @@ async function role(robotId, subject) {
     return value;
 }
 
-module.exports = { command, controlTicket, speech, queue, stageChat, stageRelay, role, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };
+/**
+ * A person's own robots (Go live's "Robot on this stream", 12-12): Bot's GET /api/v1/robots?owner=<subject> with Live's
+ * token (Network grant bot.robot.read). → [{ id, name, online }]; Bot unreachable or refusing throws BotUnavailable.
+ */
+async function robotsOf(subject) {
+    if (!subject) return [];
+    if (drill()) throw new BotUnavailable('restore drill: nothing is sent');
+    const tokens = serviceTokens();
+    if (!tokens) throw new BotUnavailable('OV_OAUTH_CLIENT_SECRET is not set');
+    let res;
+    try {
+        res = await fetch(`${baseUrl()}/api/v1/robots?owner=${encodeURIComponent(subject)}`, {
+            headers: { Accept: 'application/json', Authorization: `Bearer ${await tokens.getToken()}` },
+            signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+    } catch (err) { note(err); throw new BotUnavailable(err.message); }
+    if (res.status === 401) { tokens.invalidate && tokens.invalidate(); }
+    if (!res.ok) throw new BotUnavailable(`answered ${res.status}`);
+    const out = await res.json().catch(() => ({}));
+    return (Array.isArray(out.robots) ? out.robots : []).filter((r) => r && typeof r.id === 'string')
+        .map((r) => ({ id: r.id, name: typeof r.name === 'string' ? r.name.slice(0, 80) : null, online: !!(r.online || r.connected) }));
+}
+
+module.exports = { command, controlTicket, speech, queue, stageChat, stageRelay, role, robotsOf, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };

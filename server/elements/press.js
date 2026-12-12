@@ -56,10 +56,11 @@ async function roleOf(channel, user, hints = {}, need = 'owner') {
     try { if (await permissions.isChannelModerator(user, channel.user_id)) return { role: 'operator', signedIn: true }; } catch { /* Chat may be unreachable; fall through */ }
     // A channel bound to a robot: Bot's own operators are the People Operators the design names. Bot
     // answers this with the control capability, and the command itself is still Bot's decision.
-    if (channel.bot_robot_id) {
+    const roleRobot = await require('../bot/slot-robots').chatRobotFor(channel).catch(() => channel.bot_robot_id || null);
+    if (roleRobot) {
         try {
             const subject = await identity.subjectOf(user.id);
-            const held = subject ? await bot.role(channel.bot_robot_id, subject) : null;
+            const held = subject ? await bot.role(roleRobot, subject) : null;
             if (held === 'owner' || held === 'operator') return { role: 'operator', signedIn: true };
         } catch { /* Bot is unreachable; a channel moderator still counts */ }
     }
@@ -140,7 +141,7 @@ async function send({ channel, presser, user, row, element, live, action, pressI
             return id ? { ok: true, result: { message_id: id } } : { ok: false, message: 'Chat is not available right now.' };
         }
         case 'robot.drive_pulse': {
-            const robotId = channel.bot_robot_id;
+            const robotId = await require('../bot/slot-robots').chatRobotFor(channel).catch(() => channel.bot_robot_id || null);
             if (!robotId) return { ok: false, message: 'This channel has no robot bound.' };
             if (!user || !user.id) return { ok: false, message: 'Sign in to drive the robot.' };
             const subject = await subjectOf(user);
@@ -155,7 +156,7 @@ async function send({ channel, presser, user, row, element, live, action, pressI
             return await robotCommand(robotId, subject, { kind: 'drive', value, ms: action.ms });
         }
         case 'robot.head_preset': {
-            const robotId = channel.bot_robot_id;
+            const robotId = await require('../bot/slot-robots').chatRobotFor(channel).catch(() => channel.bot_robot_id || null);
             if (!robotId) return { ok: false, message: 'This channel has no robot bound.' };
             if (!user || !user.id) return { ok: false, message: 'Sign in to move the robot.' };
             const subject = await subjectOf(user);
@@ -165,7 +166,7 @@ async function send({ channel, presser, user, row, element, live, action, pressI
             return await robotCommand(robotId, subject, { kind: 'actuator', value: { name: 'head', value: angle } });
         }
         case 'robot.headlight': {
-            const robotId = channel.bot_robot_id;
+            const robotId = await require('../bot/slot-robots').chatRobotFor(channel).catch(() => channel.bot_robot_id || null);
             if (!robotId) return { ok: false, message: 'This channel has no robot bound.' };
             if (!user || !user.id) return { ok: false, message: 'Sign in to use the robot\'s lights.' };
             const subject = await subjectOf(user);
@@ -175,7 +176,7 @@ async function send({ channel, presser, user, row, element, live, action, pressI
             return await robotCommand(robotId, subject, { kind: 'headlight', value: { on: !!action.on } });
         }
         case 'robot.say': {
-            const robotId = channel.bot_robot_id;
+            const robotId = await require('../bot/slot-robots').chatRobotFor(channel).catch(() => channel.bot_robot_id || null);
             if (!robotId) return { ok: false, message: 'This channel has no robot bound.' };
             if (!user || !user.id) return { ok: false, message: 'Sign in to make the robot speak.' };
             const subject = await subjectOf(user);

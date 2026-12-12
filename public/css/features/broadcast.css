@@ -3660,6 +3660,11 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 .ovk-set-row.gl-set-stack { flex-direction: column; align-items: stretch; gap: 8px; cursor: default; }
 .ovk-set-row b output { margin-left: 6px; color: var(--accent); font-weight: 800; }
 .gl-seg { align-self: flex-start; }
+/* The robot this stream shows (12-12): as many choices as the streamer has robots, so they wrap; a long name ellipsizes. */
+.gl-bot-seg { display: flex; flex-wrap: wrap; max-width: 100%; min-width: 0; }
+.gl-bot-seg span { display: block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gl-bot-seg[aria-busy="true"] { opacity: .6; pointer-events: none; }
+.gl-bot-hint { font-size: .78rem; margin: 8px 0 0; }
 .gl-q-range { width: 100%; accent-color: var(--accent); }
 #bc-ws-aiv .aiv-slot-head { padding: 10px 14px; }
 #bc-ws-aiv .ai-bot-actions, #bc-ws-aiv > .muted { padding: 0 14px 12px; }
