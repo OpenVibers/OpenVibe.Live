@@ -519,6 +519,32 @@ function leaveBroadcastCall() {
     if (panel) panel.style.display = 'none';
 }
 
+// A microphone that never answers (UI note #547, Firefox on Linux, 12-12: the browser showed the microphone in use, no
+// call socket ever opened and the channel said "Connecting…" for good): the join waits this long, then goes on as a
+// listener and says so; "Enable microphone" asks again.
+const CALL_MIC_WAIT_MS = 8000;
+
+/** getUserMedia, or a TimeoutError once CALL_MIC_WAIT_MS has passed (a stream that turns up later is stopped). */
+function _openMic(constraints) {
+    return new Promise((resolve, reject) => {
+        let done = false;
+        const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            const err = new Error('The microphone did not answer');
+            err.name = 'TimeoutError';
+            reject(err);
+        }, CALL_MIC_WAIT_MS);
+        navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+            if (done) { try { stream.getTracks().forEach((tr) => tr.stop()); } catch { /* */ } return; }
+            done = true; clearTimeout(timer); resolve(stream);
+        }, (err) => {
+            if (done) return;
+            done = true; clearTimeout(timer); reject(err);
+        });
+    });
+}
+
 /** Join the group call */
 async function joinCall() {
     if (callState.joined || callState.connecting || !(callState.channelId || callState.streamId)) return;
@@ -589,13 +615,14 @@ async function joinCall() {
             }
 
             try {
-                callState.localStream = await navigator.mediaDevices.getUserMedia(constraints);
+                callState.localStream = await _openMic(constraints);
                 callState.noMic = false;
             } catch (err) {
                 console.warn('[Call] getUserMedia failed — joining without mic:', err.message);
                 callState.noMic = true;
                 callState.mediaErrorType = err.name;
                 callState.localStream = new MediaStream(); // empty stream — still connect as listener
+                if (err.name === 'TimeoutError') _callSystemMessage('Your microphone did not answer, so you joined listening. Choose Enable Mic to try again.');
             }
         }
     }
@@ -902,7 +929,7 @@ async function requestMicAccess() {
         const constraints = {
             audio: { deviceId: callState.selectedMic !== 'default' ? { exact: callState.selectedMic } : undefined }
         };
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        const stream = await _openMic(constraints);
         const audioTrack = stream.getAudioTracks()[0];
         if (!callState.localStream) callState.localStream = new MediaStream();
         callState.localStream.addTrack(audioTrack);
@@ -940,7 +967,9 @@ async function requestMicAccess() {
         if (btn) { btn.disabled = false; btn.textContent = 'Enable Mic'; }
         const msg = err.name === 'NotAllowedError'
             ? 'Mic permission denied — check your browser address bar to allow microphone access'
-            : `Mic error: ${err.message}`;
+            : err.name === 'TimeoutError'
+                ? 'Your microphone did not answer. Close other apps or tabs using it, then try again.'
+                : `Mic error: ${err.message}`;
         _callSystemMessage(msg, 'error');
         _renderCallUI();
     }
