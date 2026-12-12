@@ -165,6 +165,10 @@ async function check(name, fn) {
             const sheet = read('public/js/vod-delete.js');
             assert.match(sheet, /b\.setAttribute\('role', 'switch'\);/, 'switches, not bare checkboxes');
             assert.match(sheet, /other people made from it stay theirs\./);
+            // 12-12 (plan 10m F): keep a copy first: the video's own download (the signed link for a private one).
+            assert.match(sheet, /'Download a copy first'/);
+            assert.match(sheet, /window\.api\(`\/vods\/\$\{encodeURIComponent\(vodId\)\}\/download-url\?name=/, 'from the download route the Video menu uses');
+            assert.match(sheet, /form\.append\(h, lead, goes, also, keep, copy, actions\);/, 'above the two answers');
             assert.match(read('public/css/features/vod-delete.css'), /@media \(max-width: 600px\) \{\n\s+dialog\.vod-del \{ width: 100%; margin: auto 0 0;/, 'a sheet from the bottom on a phone');
         });
     } finally {

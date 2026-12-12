@@ -31,13 +31,29 @@
             also.append(wait);
             const keep = el('p', 'vod-del-keep');
             keep.hidden = true;
+            // 12-12 (plan 10m F: "an export … offered before a delete"): keep a copy first. The file comes from Media as a
+            // download (GET /api/vods/:id/download-url, signed for a private video), named after the video; the sheet stays.
+            const copy = el('button', 'btn btn-outline vod-del-copy', 'Download a copy first');
+            copy.type = 'button';
+            copy.addEventListener('click', async () => {
+                copy.disabled = true; copy.textContent = 'Getting the file…';
+                try {
+                    const r = await window.api(`/vods/${encodeURIComponent(vodId)}/download-url?name=${encodeURIComponent(opts.title || h.textContent.replace(/^Delete “|”\?$/g, '') || 'video')}`);
+                    if (!r || !r.url) throw new Error('no link');
+                    const a = document.createElement('a'); a.href = r.url; a.rel = 'noopener'; a.download = '';
+                    document.body.append(a); a.click(); a.remove();
+                    copy.textContent = 'Downloading: delete when it has saved';
+                } catch {
+                    copy.textContent = 'Could not get the file: try again'; copy.disabled = false;
+                }
+            });
             const actions = el('div', 'vod-del-actions');
             const cancel = el('button', 'btn btn-outline', 'Keep it');
             cancel.type = 'button';
             const go = el('button', 'btn btn-danger', 'Delete');
             go.type = 'submit';
             actions.append(cancel, go);
-            form.append(h, lead, goes, also, keep, actions);
+            form.append(h, lead, goes, also, keep, copy, actions);
             dlg.append(form);
             document.body.append(dlg);
             const boxes = [];
