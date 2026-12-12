@@ -763,9 +763,53 @@ router.post('/bulk', requireAuth, async (req, res) => {
     }
 });
 
+// What came from a VOD (12-12, the owner: "When deleting a VOD, it should check for any related clips, AI analysis,
+// transcripts, timelines, thumbnails, pastes, feed, etc related to that VOD and then ask the user with a list of related
+// stuff they can additionally delete along with it"). Its comments, AI state (analysis, transcript, chapters), search
+// document and Rundown segments always go with it (purge.js). What may go too, on request: the clips its streamer and the
+// AI made from it (other people's stay theirs), and the stream's AI moments when this is the stream's only recording.
+// Read before the delete: Media lists clips by the VOD while it still has it.
+async function relatedOf(vod) {
+    let ownerId = Number(vod.user_id) || null;
+    if (!ownerId && vod.stream_id) { const s = await db.getStreamById(vod.stream_id).catch(() => null); ownerId = s ? Number(s.user_id) : null; }
+    const clips = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
+    const theirs = (c) => !(c.auto_generated === true || Number(c.auto_generated) === 1) && !(ownerId && Number(c.user_id) === ownerId);
+    const mine = clips.filter((c) => !theirs(c));
+    let moments = 0;
+    if (vod.stream_id) {
+        // Another recording of the same stream keeps them: they are the stream's, not this part's.
+        let parts = [];
+        try { const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, limit: 5 }, { timeoutMs: 8000 }); parts = Array.isArray(r) ? r : ((r && (r.vods || r.items)) || []); } catch { parts = [vod]; }
+        if (!parts.some((p) => p && Number(p.id) !== Number(vod.id))) {
+            const n = await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?', [vod.stream_id]).catch(() => null);
+            moments = Number(n && n.n) || 0;
+        }
+    }
+    let ai = false;
+    try { ai = !!(await db.get('SELECT 1 AS x FROM vod_ai_state WHERE vod_id = ? LIMIT 1', [vod.id])); } catch { /* */ }
+    return { mine, others: clips.length - mine.length, moments, ai };
+}
+
+router.get('/:id/related', requireAuth, async (req, res) => {
+    const vod = await ownVodOrModerator(req, res);
+    if (!vod) return;
+    res.set('Cache-Control', 'no-store');
+    const r = await relatedOf(vod);
+    res.json({
+        title: vod.title || null,
+        clips: { yours: r.mine.length, others: r.others },
+        moments: r.moments,
+        // Always removed with it (server/media-proxy/purge.js).
+        goes_with_it: { comments: true, ai: r.ai, rundown: true },
+    });
+});
+
 router.delete('/:id', requireAuth, async (req, res) => {
     const vod = await ownVodOrModerator(req, res);
     if (!vod) return;
+    // { with: ['clips', 'moments'] }: what came from it goes too (the delete sheet, public/js/vod-delete.js).
+    const wanted = new Set(Array.isArray(req.body && req.body.with) ? req.body.with.map(String) : []);
+    const related = wanted.has('clips') || wanted.has('moments') ? await relatedOf(vod).catch(() => null) : null;
     try {
         await media.deleteVod(req.params.id);
         await purge.afterDelete('vod', req.params.id);
@@ -777,7 +821,18 @@ router.delete('/:id', requireAuth, async (req, res) => {
             await db.run('UPDATE streams SET replay_removed_at = ov_now(), replay_removed_by = ? WHERE id = ?', [by, vod.stream_id])
                 .catch((err) => console.warn('[VOD] could not note the deleted replay on its stream:', err.message));
         }
-        res.json({ message: 'VOD deleted' });
+        const removed = {};
+        if (related && wanted.has('clips') && related.mine.length) {
+            let n = 0;
+            for (const c of related.mine.slice(0, 500)) {
+                try { await media.deleteClip(c.id); await purge.afterDelete('clip', c.id); n++; } catch { /* one clip that will not go does not stop the rest */ }
+            }
+            removed.clips = n;
+        }
+        if (related && wanted.has('moments') && related.moments && vod.stream_id) {
+            try { await db.run('DELETE FROM stream_memories WHERE stream_id = ?', [vod.stream_id]); removed.moments = related.moments; } catch (err) { console.warn('[VOD] could not drop the stream\'s AI moments:', err.message); }
+        }
+        res.json({ message: 'VOD deleted', removed });
     } catch (err) {
         mediaErr(res, err, 'Failed to delete VOD');
     }

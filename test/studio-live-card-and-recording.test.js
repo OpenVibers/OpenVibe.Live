@@ -45,7 +45,7 @@ const ended = bc.slice(bc.indexOf('function _renderEndedStream('), bc.indexOf('/
 assert.ok(/class="bc-act bc-act--delete"/.test(ended) && /Replay<\/span><\/a><button/.test(ended), 'Delete sits beside Replay');
 assert.ok(/aria-label="Replay \$\{name\}"/.test(ended) && /aria-label="Delete the recording of \$\{name\}"/.test(ended), 'icon-only, each still says what it does');
 assert.ok(/saving the recording…/.test(ended), 'a recording still being saved says so');
-assert.ok(/await api\(`\/vods\/\$\{encodeURIComponent\(id\)\}`, \{ method: 'DELETE' \}\)/.test(bc) && /if \(!confirm\(/.test(bc.slice(bc.indexOf('async function bcDeleteRecording('))), 'it asks, then deletes');
+assert.ok(/await api\(`\/vods\/\$\{encodeURIComponent\(id\)\}`, \{ method: 'DELETE', body: \{ with: choice\.with \} \}\)/.test(bc) && /choice = await window\.VodDelete\.ask\(id/.test(bc.slice(bc.indexOf('async function bcDeleteRecording('))), 'it asks (the delete sheet, with what came from it, 12-12), then deletes');
 assert.strictEqual((bc.match(/_bcRefreshEndedSoon\(\); toast\('Stream ended\. Its recording shows under Your last streams/g) || []).length, 2, 'both ways of ending list the stream again soon');
 const bcss = read('css/features/broadcast.css');
 assert.ok(/\.bc-act-label \{ display: none; \}/.test(bcss) && /@container bc-active \(min-width: 520px\) \{\s*\.bc-act \{[^}]*\}\s*\.bc-act-label \{ display: inline; \}/.test(bcss), 'icons where the list is narrow, words where it is wide (12-05)');

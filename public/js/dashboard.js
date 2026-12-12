@@ -647,10 +647,13 @@ async function unpublishVod(vodId) {
 }
 
 async function deleteVod(vodId) {
-    if (!confirm('Delete this video forever?')) return;
+    // The sheet (feature vodDelete, 12-12) offers what came from it as well; without it, the old question.
+    let choice = null;
+    try { await ov.load('vodDelete'); choice = await window.VodDelete.ask(vodId); } catch { choice = confirm('Delete this video forever?') ? { with: [] } : null; }
+    if (!choice) return;
     try {
-        await api(`/vods/${vodId}`, { method: 'DELETE' });
-        toast('Video deleted', 'success');
+        const r = await api(`/vods/${vodId}`, { method: 'DELETE', body: { with: choice.with } });
+        toast(window.VodDelete ? window.VodDelete.said(r) : 'Video deleted', 'success');
         loadDashVods();
     } catch (e) { toast(e.message, 'error'); }
 }
