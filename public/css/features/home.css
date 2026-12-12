@@ -1851,3 +1851,6 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 @media (min-width: 700px) and (max-width: 1023px) { #page-home .hero-stats { min-height: 284px; } }
 @media (min-width: 1024px) and (max-width: 1279px) { #page-home .hero-stats { min-height: 254px; } }
 @media (min-width: 1280px) { #page-home .hero-stats { min-height: 188px; } }
+
+/* 12-12: the empty Live Now when only 18+ streams are live (the home leaves them out, L1): a quiet line under it. */
+#no-live-streams .live-left-out { margin: -4px auto 12px; max-width: 34ch; color: var(--text-muted, #8b98ab); font-size: 13.5px; line-height: 1.45; text-wrap: balance; }

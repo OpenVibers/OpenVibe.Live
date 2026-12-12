@@ -1236,7 +1236,11 @@ router.get('/', optionalAuth, async (req, res) => {
         // The home page is the owner's one clean page (L1): nothing labelled 18+ is listed there, whatever a
         // viewer's prefs say. Every other surface shows it with its chips; this is the only place a label hides.
         // A browser stream is listed once its picture or sound has reached us (media-seen.js, 11-28).
-        let streams = require('./media-seen').withMedia((await db.getLiveStreams()).filter((s) => !contentLabels.labelsOf(s).labels.includes('18+')));
+        // 12-12 (the owner's home: "LIVE 1" over "No one is streaming right now", the live slot labelled 18+): how many
+        // were left out is said (a count only, never who), so a page can tell the truth instead of looking broken.
+        const withMediaNow = require('./media-seen').withMedia(await db.getLiveStreams());
+        let streams = withMediaNow.filter((s) => !contentLabels.labelsOf(s).labels.includes('18+'));
+        const leftOutAdult = withMediaNow.length - streams.length;
         require('../media-proxy/live-preview').attach(streams);
         require('./live-thumb-cadence').markListed(streams.map((x) => x.id));
         // Filters narrow the list in place, so its order (viewer_count DESC, started_at DESC) is untouched.
@@ -1280,7 +1284,7 @@ router.get('/', optionalAuth, async (req, res) => {
             const rows = await require('../agent-streams/service').listPublic({ liveOnly: true, limit: 24 });
             agents = rows.map(require('../agent-streams/service').cardView);
         } catch { agents = []; }
-        res.json({ streams: enriched, agents });
+        res.json({ streams: enriched, agents, left_out: { adult: leftOutAdult } });
     } catch (err) {
         console.error('[Streams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list streams' });

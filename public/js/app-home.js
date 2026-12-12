@@ -1457,6 +1457,7 @@ async function loadHome() {
             document.getElementById('live-count').textContent = streams.length;
             const noLiveEl = document.getElementById('no-live-streams');
             if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
+            _homeLeftOut(liveData, streams.length);
             renderStreamGrid('stream-grid-live', streams, true);
             _homeTopicsSync(streams);
             _homeFeaturedSync(streams.length > 0);
@@ -2165,6 +2166,21 @@ function _homeFeaturedSync(hasLive) {
     }
 }
 
+/**
+ * The home lists nothing labelled 18+ (L1, the owner's one clean page); the stats count every live stream. 12-12 (the
+ * owner: "LIVE 1" over "No one is streaming right now", "BROKEN"): when the only streams live are 18+, the empty Live Now
+ * says so instead of saying nobody is streaming. A count only: the home still names none of them.
+ */
+function _homeLeftOut(data, shown) {
+    const el = document.getElementById('live-left-out');
+    const main = el && el.previousElementSibling;
+    const n = Number(data && data.left_out && data.left_out.adult) || 0;
+    if (!el) return;
+    el.hidden = !(n > 0 && !shown);
+    if (main) main.textContent = n > 0 && !shown ? `${n === 1 ? 'One stream is' : `${n} streams are`} live right now, labelled 18+` : 'No one is streaming right now';
+    el.textContent = n > 0 && !shown ? 'The home page leaves 18+ streams out. Their channels show them, with their labels.' : '';
+}
+
 function renderStreamGrid(containerId, streams, isLive) {
     const c = document.getElementById(containerId);
     if (!c) return;
@@ -2341,7 +2357,8 @@ async function refreshHomeLive() {
     // skips in that case; this one polled /api/streams forever regardless.
     if (document.hidden) return;
     let streams, agents;
-    try { const d = await api('/streams'); streams = d.streams || []; agents = d.agents || []; } catch { return; }
+    let d;
+    try { d = await api('/streams'); streams = d.streams || []; agents = d.agents || []; } catch { return; }
     renderHomeAgents(agents);
     const grid = document.getElementById('stream-grid-live');
     if (!grid) return;
@@ -2349,6 +2366,7 @@ async function refreshHomeLive() {
     if (countEl) countEl.textContent = streams.length;
     const noLiveEl = document.getElementById('no-live-streams');
     if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
+    _homeLeftOut(d, streams.length);
 
     const existing = new Map();
     grid.querySelectorAll('.stream-card[data-stream-id]').forEach(el => existing.set(el.dataset.streamId, el));

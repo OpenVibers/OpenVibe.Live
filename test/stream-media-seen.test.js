@@ -58,7 +58,7 @@ const sfuWith = (rooms) => ({ findProducerByKind: (room, kind) => ((rooms[room] 
 {
     // Every public list reads it: Live now, the home's rails and hero, the menu card, the crawler home.
     const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
-    assert.ok(read('server/streaming/routes.js').includes("let streams = require('./media-seen').withMedia((await db.getLiveStreams())"), 'Live now');
+    assert.ok(read('server/streaming/routes.js').includes("const withMediaNow = require('./media-seen').withMedia(await db.getLiveStreams());"), 'Live now (12-12: kept whole, so the 18+ it leaves out can be counted)');
     assert.strictEqual((read('server/home/routes.js').match(/require\('\.\.\/streaming\/media-seen'\)\.withMedia\(await db\.getLiveStreams\(\)/g) || []).length, 3, 'the home: hero, live rail, the signed-in rail');
     assert.ok(read('server/menu-card.js').includes("require('./streaming/media-seen').withMedia(await db.getLiveStreams())"), 'the menu card');
     assert.ok(read('server/seo/pages.js').includes("require('../streaming/media-seen').withMedia(await db.getLiveStreams()"), 'the crawler home');
