@@ -213,7 +213,7 @@
         } catch { return null; }
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, video = null, win = typeof window !== 'undefined' ? window : null }) {
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, video = null, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -373,6 +373,8 @@
             }
             // The robot's stage has a game (OpenVibe.Bot public/stage-view.js, 12-03): it is played over the video.
             if (d.type === 'ov-bot-stage') { onStage({ game: d.game === true }); return; }
+            // The stage's chips faded while its player sits still (12-12, plan 10j): the page's own bar fades with them.
+            if (d.type === 'ov-bot-idle') { onIdle(d.idle === true); return; }
             if (d.type === 'ov-bot-blur-controls') { onFocusPlayer(); return; }
             if (d.type === 'ov-bot-embed-refused') { onRefused(); return; }
             if (d.type === 'ov-bot-controls') { setControls(d); return; }

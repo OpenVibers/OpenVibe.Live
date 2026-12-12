@@ -466,6 +466,15 @@ async function check(name, fn) {
             await send({ type: 'ov-bot-stage', robot_id: 'rob_sim123', game: true });
             assert.deepStrictEqual(told, [{ game: true }]);
             stop();
+            // Its chips faded while its player sits still (12-12): the page hears it, for this robot only.
+            const idle = [];
+            const stop2 = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), onIdle: (on) => idle.push(on) });
+            await send({ type: 'ov-bot-idle', robot_id: 'rob_other', idle: true });
+            await send({ type: 'ov-bot-idle', robot_id: 'rob_sim123', idle: true }, 'https://evil.example');
+            await send({ type: 'ov-bot-idle', robot_id: 'rob_sim123', idle: true });
+            await send({ type: 'ov-bot-idle', robot_id: 'rob_sim123', idle: false });
+            assert.deepStrictEqual(idle, [true, false]);
+            stop2();
             const page = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-channel.js'), 'utf8');
             assert.match(page, /if \(!stored && mode === 'panel' && _applyBotEmbed\.stageGame === robotId\) mode = 'overlay';/, 'over the video for a viewer who has not chosen');
             // A game is drawn to the video's bottom edge: its layer reaches it (under the player's bar), and only its.
@@ -473,6 +482,8 @@ async function check(name, fn) {
             assert.match(page, /_applyBotEmbed\.stageGame !== robotId\) slot\.classList\.remove\('is-stage-game'\)/);
             const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'channel.css'), 'utf8');
             assert.match(css, /\.ch-bot-overlay-slot\.is-stage-game \{ bottom: 0; \}/);
+            assert.match(css, /#video-container\.is-stage-idle \.video-overlay, #video-container\.is-stage-idle:hover \.video-overlay \{ opacity: 0; pointer-events: none; \}/, 'the bar fades with the stage and lets presses through');
+            assert.match(page, /v\.classList\.toggle\('is-stage-idle', !!on && _applyBotEmbed\.mode === 'overlay'\)/);
             assert.match(css, /\.ch-bot-overlay-slot \{[^}]*z-index: 4/, 'below the player\'s bar (5), which keeps its presses');
         });
 
