@@ -292,10 +292,10 @@
    each ringed in the strip's colour, the rest as +N. */
 #page-home .digest-new-faces { display: flex; align-items: center; margin-top: 4px; padding-left: 6px; }
 #page-home .digest-new-faces a, #page-home .digest-new-more { display: block; flex: none; margin-left: -6px; line-height: 0; border-radius: 50%; }
-#page-home .digest-new-faces .digest-avatar, #page-home .digest-new-more { width: 22px; height: 22px; box-shadow: 0 0 0 2px var(--bg-tertiary); }
-#page-home .digest-new-faces .digest-avatar { display: block; font-size: .7rem; line-height: 22px; text-align: center; }
+#page-home .digest-new-faces .digest-avatar, #page-home .digest-new-more { width: 24px; height: 24px; box-shadow: 0 0 0 2px var(--bg-tertiary); }
+#page-home .digest-new-faces .digest-avatar { display: block; font-size: .75rem; line-height: 24px; text-align: center; }
 #page-home .digest-new-faces a:hover { position: relative; z-index: 1; transform: translateY(-1px); }
-#page-home .digest-new-more { display: grid; place-items: center; background: var(--bg-secondary); border: 1px solid var(--border); color: var(--text-secondary); font-size: .66rem; font-weight: 750; line-height: 1; box-sizing: border-box; }
+#page-home .digest-new-more { display: grid; place-items: center; background: var(--bg-secondary); border: 1px solid var(--border); color: var(--text-secondary); font-size: .75rem; font-weight: 750; line-height: 1; box-sizing: border-box; }
 #page-home .digest-avatar { width: 28px; height: 28px; flex: none; border-radius: 50%; object-fit: cover; background: var(--bg-tertiary); border: 1px solid var(--border); }
 #page-home .digest-avatar--initial { display: inline-grid; place-items: center; font-size: .75rem; font-weight: 800; color: var(--text-primary); }
 #page-home .digest-section { margin-top: 11px; padding-top: 9px; border-top: 1px solid var(--border); }

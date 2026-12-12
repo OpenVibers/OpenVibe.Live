@@ -2481,7 +2481,7 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
 #page-channel .ch-last-hero-dur { position: absolute; right: 10px; bottom: 10px; padding: 3px 8px; border-radius: 8px; background: rgba(0, 0, 0, .72); color: #fff;
     font-size: .8rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 #page-channel .ch-last-hero-info { display: grid; align-content: center; gap: 4px; padding: 12px 16px 14px; min-width: 0; }
-#page-channel .ch-last-hero-label { font-size: .72rem; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); }
+#page-channel .ch-last-hero-label { font-size: .75rem; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); }
 #page-channel .ch-last-hero-title { font-size: 1.15rem; font-weight: 800; line-height: 1.3; color: var(--text-primary); overflow: hidden; display: -webkit-box;
     -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 #page-channel .ch-last-hero-meta { color: var(--text-muted); font-size: .85rem; }
