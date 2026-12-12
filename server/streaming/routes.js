@@ -1218,6 +1218,24 @@ router.get('/channel/:username/weather', async (req, res) => {
     }
 });
 
+/**
+ * Is a slot 18+ after this save? Mature (is_nsfw) and the 18+ label are one setting: the one the save changed wins; a
+ * save that changes neither leaves them as they are (null). Both changed and disagreeing: the label wins.
+ */
+function adultAfter(stored, nsfwIn, labelsIn) {
+    const was = { nsfw: !!Number(stored && stored.is_nsfw), label: contentLabels.labelsOf(stored).labels.includes('18+') };
+    const nsfw = nsfwIn === undefined ? null : !!Number(nsfwIn);
+    const label = labelsIn ? contentLabels.labelsOf({ content_labels: labelsIn }).labels.includes('18+') : null;
+    const nsfwChanged = nsfw !== null && nsfw !== was.nsfw;
+    const labelChanged = label !== null && label !== was.label;
+    if (labelChanged) return label;
+    if (nsfwChanged) return nsfw;
+    if (nsfw !== null && label !== null) return nsfw || label;
+    if (nsfw !== null) return nsfw;
+    if (label !== null) return label;
+    return null;
+}
+
 // ── List Live Streams ────────────────────────────────────────
 router.get('/', optionalAuth, async (req, res) => {
     const wantedTags = parseTagFilter(req.query.tag);
@@ -1912,6 +1930,17 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             const labels = contentLabels.parseLabels(req.body.labels);
             if (labels === null) return res.status(400).json({ error: 'Invalid labels' });
             fields.content_labels = contentLabels.confirmed(ms.content_labels, labels);
+        }
+        // Mature (is_nsfw) and the 18+ label are one setting (12-12, the owner's slot had 18+ while Mature said off):
+        // a save that changes one sets the other to match.
+        const adult = adultAfter(ms, hasOwn(req.body, 'is_nsfw') ? fields.is_nsfw : undefined, fields.content_labels);
+        if (adult !== null) {
+            fields.is_nsfw = adult ? 1 : 0;
+            const now = contentLabels.labelsOf(fields.content_labels ? { content_labels: fields.content_labels } : ms);
+            if (now.labels.includes('18+') !== adult) {
+                fields.content_labels = contentLabels.confirmed(fields.content_labels || ms.content_labels,
+                    adult ? [...now.labels, '18+'] : now.labels.filter((l) => l !== '18+'));
+            }
         }
         if (hasOwn(req.body, 'pip_source_msid')) {
             // null / '' clears the overlay. Anything else must be one of this user's own
