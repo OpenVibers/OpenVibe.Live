@@ -1293,13 +1293,17 @@ function _renderEndedStream(s) {
 async function bcDeleteRecording(btn) {
     const id = btn && btn.dataset.vod;
     if (!id) return;
-    if (!confirm(`Delete the recording of "${btn.dataset.title || 'this stream'}"? It is removed from your channel and OpenVibe.Video for good.`)) return;
+    // The sheet (feature vodDelete, 12-12) offers what came from it as well; without it, the old question.
+    let choice = null;
+    try { await ov.load('vodDelete'); choice = await window.VodDelete.ask(id, { title: btn.dataset.title || '' }); }
+    catch { choice = confirm(`Delete the recording of "${btn.dataset.title || 'this stream'}"? It is removed from your channel and OpenVibe.Video for good.`) ? { with: [] } : null; }
+    if (!choice) return;
     btn.disabled = true;
     try {
-        await api(`/vods/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        const r = await api(`/vods/${encodeURIComponent(id)}`, { method: 'DELETE', body: { with: choice.with } });
         const item = btn.closest('.bc-last-item');
         if (item) item.remove();
-        toast('Recording deleted', 'success');
+        toast(window.VodDelete ? window.VodDelete.said(r).replace(/^Video/, 'Recording') : 'Recording deleted', 'success');
     } catch (e) { btn.disabled = false; toast(e.message || 'Could not delete the recording', 'error'); }
 }
 window.bcDeleteRecording = bcDeleteRecording;

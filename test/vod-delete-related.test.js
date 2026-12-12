@@ -1,0 +1,157 @@
+/**
+ * Deleting a video takes what came from it, if you want (12-12, the owner: "When deleting a VOD, it should check for any
+ * related clips, AI analysis, transcripts, timelines, thumbnails, pastes, feed, etc related to that VOD and then ask the
+ * user with a list of related stuff they can additionally delete along with it").
+ *
+ * GET /api/vods/:id/related counts the clips the streamer and the AI made from it (other people's stay theirs) and the
+ * stream's AI moments (only when this is the stream's only recording); DELETE /api/vods/:id { with } deletes those too
+ * and answers what went. Without `with`, the delete is what it was. The dashboard and Go live ask with the sheet.
+ *
+ *   node test/vod-delete-related.test.js
+ */
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-vod-del-'));
+process.env.DATA_DIR = tmp;
+process.env.NODE_ENV = 'test';
+const quiet = console.log;
+console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
+console.warn = () => {};
+
+let failures = 0;
+async function check(name, fn) {
+    try { await fn(); quiet('  ✓', name); } catch (e) { failures++; quiet('  ✗', name, '\n     ', e.stack || e.message); }
+}
+
+(async () => {
+    const db = require('../server/db/database');
+    await db.initDb();
+    const raw = db.getDb();
+
+    const auth = require('../server/auth/auth');
+    const signIn = async (req) => {
+        const id = Number(req.headers['x-test-user'] || 0);
+        const u = id ? await db.getUserById(id) : null;
+        if (u) { req.user = u; req.authSource = 'network'; }
+        return u;
+    };
+    auth.requireAuth = async (req, res, next) => ((await signIn(req)) ? next() : res.status(401).json({ error: 'Authentication required' }));
+    auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
+
+    const addUser = (id, username, role) => raw.prepare(
+        `INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
+         VALUES (?, ?, ?, ?, 'x', ?, '2025-01-01 00:00:00')`).run(id, username, username, `${username}@x`, role);
+    await addUser(3, 'alice', 'streamer');
+    await addUser(7, 'bob', 'streamer');
+    await db.ensureChannel(3);
+    const chan = await db.getChannelByUserId(3);
+    const streamOne = Number((await db.createStream({ user_id: 3, channel_id: chan.id, title: 'one part', protocol: 'webrtc' })).lastInsertRowid);
+    const streamTwo = Number((await db.createStream({ user_id: 3, channel_id: chan.id, title: 'two parts', protocol: 'webrtc' })).lastInsertRowid);
+    await raw.prepare('UPDATE streams SET is_live = 0 WHERE id IN (?, ?)').run(streamOne, streamTwo);
+    let at = 0;
+    for (const s of [streamOne, streamOne, streamOne, streamTwo]) await raw.prepare("INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description) VALUES (?, 3, ?, 'a moment')").run(s, at += 30);
+
+    const media = require('../server/media-client');
+    const VODS = {
+        500: { id: 500, user_id: 3, stream_id: streamOne, title: 'The big one', visibility: 'public', is_public: 1, status: 'ready' },
+        501: { id: 501, user_id: 3, stream_id: streamTwo, title: 'Part 1', visibility: 'public', is_public: 1, status: 'ready' },
+        502: { id: 502, user_id: 3, stream_id: streamTwo, title: 'Part 2', visibility: 'public', is_public: 1, status: 'ready' },
+        503: { id: 503, user_id: 3, stream_id: null, title: 'Plain', visibility: 'public', is_public: 1, status: 'ready' },
+    };
+    const CLIPS = {
+        900: { id: 900, vod_id: 500, stream_id: streamOne, user_id: 3, auto_generated: 0 },   // alice's own
+        901: { id: 901, vod_id: 500, stream_id: streamOne, user_id: 3, auto_generated: 1 },   // the AI's
+        902: { id: 902, vod_id: 500, stream_id: streamOne, user_id: 7, auto_generated: 0 },   // bob's: stays his
+    };
+    const missing = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
+    media.getVod = async (id) => { const v = VODS[Number(id)]; if (!v) throw missing('VOD'); return { ...v }; };
+    media.deleteVod = async (id) => { delete VODS[Number(id)]; };
+    const deletedClips = [];
+    media.deleteClip = async (id) => { deletedClips.push(Number(id)); delete CLIPS[Number(id)]; };
+    media.listVods = async (q) => ({ vods: Object.values(VODS).filter((v) => q.stream_id && v.stream_id === Number(q.stream_id)) });
+    media.listClips = async (q) => ({ clips: Object.values(CLIPS).filter((c) => (q.vod_id && c.vod_id === Number(q.vod_id)) || (q.stream_id && c.stream_id === Number(q.stream_id))) });
+    require('../server/comments-client').hideThreadOf = () => Promise.resolve();
+    require('../server/events/search-media-documents').touchLater = () => {};
+
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/vods', require('../server/media-proxy/vods'));
+    const server = http.createServer(app).listen(0);
+    if (!server.listening) await new Promise((r) => server.once('listening', r));
+    const call = (method, p, user, body) => new Promise((resolve, reject) => {
+        const data = body ? JSON.stringify(body) : null;
+        const headers = { 'content-type': 'application/json' };
+        if (data) headers['content-length'] = Buffer.byteLength(data);
+        if (user) headers['x-test-user'] = String(user);
+        const req = http.request({ port: server.address().port, path: p, method, headers }, (res) => {
+            let text = '';
+            res.on('data', (c) => { text += c; });
+            res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* */ } resolve({ status: res.statusCode, json, text }); });
+        });
+        req.on('error', reject);
+        if (data) req.write(data);
+        req.end();
+    });
+    const moments = async (s) => Number((await raw.prepare('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?').get(s)).n);
+
+    try {
+        await check('the sheet\'s counts: the streamer\'s and the AI\'s clips, other people\'s apart, the stream\'s moments', async () => {
+            const r = await call('GET', '/api/vods/500/related', 3);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.clips, { yours: 2, others: 1 });
+            assert.strictEqual(r.json.moments, 3);
+            assert.strictEqual(r.json.title, 'The big one');
+            assert.strictEqual(r.json.goes_with_it.comments, true);
+            assert.strictEqual((await call('GET', '/api/vods/500/related', 7)).status, 403, 'someone else\'s video: not theirs to count');
+        });
+
+        await check('one recording of a stream with two keeps the stream\'s moments out of it', async () => {
+            const r = await call('GET', '/api/vods/501/related', 3);
+            assert.strictEqual(r.json.moments, 0);
+        });
+
+        await check('deleted with what came from it: its clips and moments go, other people\'s clips stay', async () => {
+            const r = await call('DELETE', '/api/vods/500', 3, { with: ['clips', 'moments'] });
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.removed, { clips: 2, moments: 3 });
+            assert.deepStrictEqual(deletedClips.sort(), [900, 901]);
+            assert.ok(CLIPS[902], 'bob\'s clip stays');
+            assert.strictEqual(await moments(streamOne), 0);
+            assert.ok(!VODS[500]);
+        });
+
+        await check('without `with`, the delete is what it was', async () => {
+            const before = deletedClips.length;
+            const r = await call('DELETE', '/api/vods/503', 3);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.removed, {});
+            assert.strictEqual(deletedClips.length, before);
+            assert.strictEqual(await moments(streamTwo), 1, 'another stream\'s moments untouched');
+        });
+
+        await check('the pages ask with the sheet, and keep the old question if it cannot load', async () => {
+            const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
+            const dash = read('public/js/dashboard.js');
+            assert.match(dash, /await ov\.load\('vodDelete'\); choice = await window\.VodDelete\.ask\(vodId\);/);
+            assert.match(dash, /method: 'DELETE', body: \{ with: choice\.with \}/);
+            assert.match(read('public/js/broadcast.js'), /choice = await window\.VodDelete\.ask\(id, \{ title: btn\.dataset\.title \|\| '' \}\);/);
+            const feats = JSON.parse(read('public/features.json'));
+            assert.deepStrictEqual((feats.features || feats).vodDelete, { css: ['/css/features/vod-delete.css'], js: ['/js/vod-delete.js'] });
+            const sheet = read('public/js/vod-delete.js');
+            assert.match(sheet, /b\.setAttribute\('role', 'switch'\);/, 'switches, not bare checkboxes');
+            assert.match(sheet, /other people made from it stay theirs\./);
+            assert.match(read('public/css/features/vod-delete.css'), /@media \(max-width: 600px\) \{\n\s+dialog\.vod-del \{ width: 100%; margin: auto 0 0;/, 'a sheet from the bottom on a phone');
+        });
+    } finally {
+        server.close();
+    }
+    if (failures) { quiet(`${failures} failed`); process.exit(1); }
+    quiet('vod delete with what came from it: all passed');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

@@ -480,6 +480,14 @@
         "/js/agent-stream.js",
         "/shared/ov-share.js"
       ]
+    },
+    "vodDelete": {
+      "css": [
+        "/css/features/vod-delete.css"
+      ],
+      "js": [
+        "/js/vod-delete.js"
+      ]
     }
   },
   "routes": [

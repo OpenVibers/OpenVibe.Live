@@ -1,0 +1,99 @@
+/*
+   OpenVibe.Live — deleting a video, and what came from it (feature "vodDelete", 12-12; the owner: "When deleting a VOD,
+   it should check for any related clips, AI analysis, transcripts, timelines, thumbnails, pastes, feed, etc related to
+   that VOD and then ask the user with a list of related stuff they can additionally delete along with it").
+
+     VodDelete.ask(vodId, { title })  → Promise<{ with: ['clips', 'moments'] } | null>   null: kept
+     VodDelete.said(answer)           → the toast's words for DELETE /api/vods/:id's answer
+
+   The sheet says what always goes with the video (comments, AI notes, transcript and chapters, the Rundown's notes) and
+   offers what may go too, counted by GET /api/vods/:id/related: the clips the streamer and the AI made from it, and the
+   stream's AI moments. Clips other people made stay theirs, and it says so. A phone gets it as a sheet from the bottom.
+*/
+(function () {
+    'use strict';
+    function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+    const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+    function ask(vodId, opts = {}) {
+        return new Promise((resolve) => {
+            const dlg = el('dialog', 'vod-del');
+            dlg.setAttribute('aria-labelledby', 'vod-del-h');
+            const form = el('form', 'vod-del-form');
+            const h = el('h2', 'vod-del-h', `Delete ${opts.title ? `“${opts.title}”` : 'this video'}?`);
+            h.id = 'vod-del-h';
+            const lead = el('p', 'vod-del-lead', 'It goes from your channel and OpenVibe.Video for good.');
+            const goes = el('p', 'vod-del-goes', 'Goes with it: its comments, its AI notes, transcript and chapters, and what the Rundown wrote from it.');
+            const also = el('fieldset', 'vod-del-also');
+            also.append(el('legend', 'vod-del-legend', 'Also delete'));
+            const wait = el('p', 'vod-del-wait', 'Looking for what came from it…');
+            also.append(wait);
+            const keep = el('p', 'vod-del-keep');
+            keep.hidden = true;
+            const actions = el('div', 'vod-del-actions');
+            const cancel = el('button', 'btn btn-outline', 'Keep it');
+            cancel.type = 'button';
+            const go = el('button', 'btn btn-danger', 'Delete');
+            go.type = 'submit';
+            actions.append(cancel, go);
+            form.append(h, lead, goes, also, keep, actions);
+            dlg.append(form);
+            document.body.append(dlg);
+            const boxes = [];
+            let done = false;
+            const finish = (v) => {
+                if (done) return;
+                done = true;
+                try { dlg.close(); } catch { /* */ }
+                dlg.remove();
+                resolve(v);
+            };
+            cancel.addEventListener('click', () => finish(null));
+            dlg.addEventListener('cancel', (e) => { e.preventDefault(); finish(null); });
+            dlg.addEventListener('click', (e) => { if (e.target === dlg) finish(null); });   // a tap outside the card
+            form.addEventListener('submit', (e) => { e.preventDefault(); finish({ with: boxes.filter((b) => b.checked).map((b) => b.value) }); });
+            try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); }
+            cancel.focus();
+
+            const add = (value, label, sub) => {
+                const l = el('label', 'vod-del-opt');
+                const b = document.createElement('input');
+                b.type = 'checkbox';
+                b.className = 'vod-del-switch';
+                b.setAttribute('role', 'switch');
+                b.value = value;
+                b.checked = true;
+                boxes.push(b);
+                const t = el('span', 'vod-del-opt-t');
+                t.append(el('b', '', label));
+                if (sub) t.append(el('small', '', sub));
+                l.append(t, b);
+                also.append(l);
+            };
+            (async () => {
+                let r = null;
+                try { r = await window.api(`/vods/${encodeURIComponent(vodId)}/related`); } catch { /* the delete still works without the list */ }
+                if (done) return;
+                wait.remove();
+                if (r && r.title && !opts.title) h.textContent = `Delete “${r.title}”?`;
+                const yours = r && r.clips ? Number(r.clips.yours) || 0 : 0;
+                if (yours) add('clips', `${plural(yours, 'clip', 'clips')} made from it`, 'Yours and the AI’s: each one goes from your channel and OpenVibe.Video too.');
+                const moments = r ? Number(r.moments) || 0 : 0;
+                if (moments) add('moments', `${plural(moments, 'AI moment', 'AI moments')} from the stream`, 'The timeline of what happened, with its pictures.');
+                if (!boxes.length) also.append(el('p', 'vod-del-none', r ? 'Nothing else came from it.' : 'Could not check what came from it: only the video goes.'));
+                const others = r && r.clips ? Number(r.clips.others) || 0 : 0;
+                if (others) { keep.textContent = `${plural(others, 'clip', 'clips')} other people made from it stay theirs.`; keep.hidden = false; }
+            })();
+        });
+    }
+
+    function said(answer) {
+        const rm = (answer && answer.removed) || {};
+        const bits = [];
+        if (rm.clips) bits.push(plural(rm.clips, 'clip', 'clips'));
+        if (rm.moments) bits.push(plural(rm.moments, 'AI moment', 'AI moments'));
+        return bits.length ? `Video deleted, with ${bits.join(' and ')}` : 'Video deleted';
+    }
+
+    window.VodDelete = { ask, said };
+})();
