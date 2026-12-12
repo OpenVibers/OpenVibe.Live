@@ -22,7 +22,7 @@ assert.ok(!/ov-home\.js/.test(html), 'no ov-home.js in the first paint');
 const fn = js.slice(js.indexOf('function loadHomeFeedGlimpse()'), js.indexOf('/* ── Community pulse'));
 assert.ok(fn.length > 200, 'the loader is there');
 assert.match(fn, /new IntersectionObserver\([\s\S]*rootMargin: '800px 0px'/, 'asked for when it comes near');
-assert.match(fn, /sc\.src = '\/shared\/ov-home\.js'/);
+assert.match(fn, /sc\.src = \(window\.ov && ov\.url\) \? ov\.url\('\/shared\/ov-home\.js'\)/, 'by its content hash (12-12)');
 assert.match(fn, /if \(OpenVibeHome\.glimpse !== true\) \{ section\.hidden = true; return; \}/, 'an older Shared draws nothing');
 // 11-23 (the owner: "fade out really early and bring people to the actual feed menu"): a peek that fades out, and two
 // ways into the menu's Feed: the button over the fade, and the fade itself.
