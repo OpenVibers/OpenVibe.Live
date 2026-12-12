@@ -9964,3 +9964,8 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
     html.ov-has-appbar .chat-sidebar { bottom: var(--ovnav-appbar-h, 58px); }
     html.ov-has-appbar .chat-sidebar:not(.mobile-chat-open) { transform: translateY(calc(100% + var(--ovnav-appbar-h, 58px))); }
 }
+
+/* 18+ before Shared's ov-gate.js arrives (12-12): a picture labelled 18+ is blurred from its first paint on a device
+   that has not confirmed (app.js marks html.ov-adult-ok from the gate's own record); once ov-gate runs it owns the
+   cover, the badge and the prompt, and a confirmed person sees it clear. */
+html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) [data-ov-labels-media] > :not(.ov-gate-cover) { filter: blur(24px) saturate(.65) brightness(.8); }

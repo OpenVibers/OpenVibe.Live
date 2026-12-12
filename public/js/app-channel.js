@@ -2180,59 +2180,8 @@ function activateChannelStream(stream) {
         const next = (stream.bot_embed && stream.bot_embed.robot_id) || null;
         if (next !== _applyBotEmbed.robotNow) _applyBotEmbed(stream.bot_embed, stream.username);
     }
-    // NSFW age gate — block player init until viewer confirms
-    if (stream.is_nsfw && !sessionStorage.getItem('nsfw-ok-stream-' + stream.id)) {
-        currentStreamId = stream.id;
-        currentStreamData = stream;
-        document.getElementById('ch-stream-title').textContent = stream.title || 'Untitled Stream';
-        const container = document.getElementById('video-container');
-        if (container) {
-            const existingGate = container.querySelector('#stream-nsfw-gate-overlay');
-            if (existingGate) existingGate.remove();
-
-            container.classList.add('nsfw-gated');
-
-            const gate = document.createElement('div');
-            gate.id = 'stream-nsfw-gate-overlay';
-            gate.className = 'stream-nsfw-gate-overlay';
-            gate.innerHTML = `
-                <div class="stream-nsfw-gate-card">
-                    <i class="fa-solid fa-triangle-exclamation"></i>
-                    <h2>NSFW Content (18+)</h2>
-                    <p>This stream has been marked as containing content that may not be suitable for all audiences. You must be 18 or older to view.</p>
-                    <div class="stream-nsfw-gate-actions">
-                        <button class="btn btn-outline" id="nsfw-stream-back-btn">Go Back</button>
-                        <button class="btn btn-primary" id="nsfw-stream-continue-btn">I'm 18+ - Continue</button>
-                    </div>
-                </div>`;
-            container.appendChild(gate);
-
-            const backBtn = gate.querySelector('#nsfw-stream-back-btn');
-            const continueBtn = gate.querySelector('#nsfw-stream-continue-btn');
-            if (backBtn) backBtn.addEventListener('click', () => navigate('/'));
-            if (continueBtn) {
-                continueBtn.addEventListener('click', () => {
-                    sessionStorage.setItem('nsfw-ok-stream-' + stream.id, '1');
-                    gate.remove();
-                    container.classList.remove('nsfw-gated');
-                    activateChannelStream(stream);
-                });
-            }
-
-            if (typeof destroyPlayer === 'function') {
-                try { destroyPlayer(); } catch { /* ignore */ }
-            }
-            startStreamStatusPoll(stream);
-        }
-        return;
-    }
-
-    const container = document.getElementById('video-container');
-    if (container) {
-        const existingGate = container.querySelector('#stream-nsfw-gate-overlay');
-        if (existingGate) existingGate.remove();
-        container.classList.remove('nsfw-gated');
-    }
+    // 18+ (labelled or the older Mature switch): the player carries the label (ovMarkLabels, opened) and Shared's
+    // ov-gate covers it, asks once and keeps the answer on the account and the device (12-12); no prompt of our own.
 
     // Avoid no-op reactivation of same stream (prevents double-init bugs)
     const isSameStream = currentStreamId === stream.id;
