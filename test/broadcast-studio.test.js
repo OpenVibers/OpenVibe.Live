@@ -188,7 +188,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         assert.ok(/opts\.live && !_broadcastingHere\(\) \? '<button type="button" class="chat-deploy-reload"/.test(chat), 'no "Reload to update" for the broadcaster');
         assert.ok(/if \(_broadcastingHere\(\)\) \{[^}]*Reloading would end your stream/.test(chat), 'and a reload click is refused while broadcasting');
         const viewer = extract(bc, 'openViewerPreview');
-        assert.ok(/bcStudio\.phone\(\) && getStreamState\(streamId\)\?\.localStream\) return bcStudio\.showViewer\(url\)/.test(viewer), 'the viewer preview opens in the page on a phone');
+        assert.ok(/bcStudio\.phone\(\) && getStreamState\(streamId\)\?\.localStream\) \{[\s\S]{0,260}return bcStudio\.showViewer\(player\);/.test(viewer), 'the viewer preview opens in the page on a phone (the player alone, 12-12)');
         const show = extract(studioSrc, 'showViewer');
         assert.ok(/m\.muted = true/.test(show), 'with its sound off (the mic would hear it)');
         assert.ok(!/navigator\.share/.test(studioSrc), 'Copy link, not the system share sheet');

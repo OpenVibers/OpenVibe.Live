@@ -413,10 +413,11 @@
     /** What viewers see, over the page: the channel in a frame, its sound off (the phone's mic would hear it). */
     function showViewer(url) {
         closeViewer();
+        document.querySelectorAll('.bcs-livecard').forEach((n) => n.remove());   // the "You're live" card is done by now
         const frame = el('iframe', { class: 'bcs-viewer-frame', src: url, title: 'Your stream, as viewers see it' });
         const box = el('div', { class: 'bcs-viewer', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'What viewers see' },
             el('div', { class: 'bcs-viewer-head' },
-                el('div', null, el('b', { text: 'What viewers see' }), el('small', { text: 'A few seconds behind you, sound off' })),
+                el('div', null, el('b', { text: 'What viewers see' }), el('small', { text: 'A few seconds behind you, sound off. It plays your stream a second time: close it to save battery.' })),
                 el('button', { type: 'button', class: 'bcs-x', 'aria-label': 'Close', onclick: closeViewer }, icon('fa-xmark'))),
             frame);
         st.viewer = el('div', { class: 'bcs-sheet-wrap bcs-center', onclick: (e) => { if (e.target === st.viewer) closeViewer(); } }, box);
@@ -771,6 +772,9 @@
     /** The full page, optionally scrolled to `target` (a selector); a button brings the studio back. */
     function leave(target) {
         st.dismissedFor = activeId();
+        // Leaving for the whole page takes the "You're live" card along (12-12, Maticus: "full page is broken": it stayed
+        // over the page, on the warnings and the controls).
+        document.querySelectorAll('.bcs-livecard').forEach((n) => n.remove());
         unmount();
         ensureReturn();
         syncDesktopButtons();

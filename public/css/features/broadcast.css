@@ -2924,6 +2924,9 @@ body.bc-golive-dock-on #page-broadcast { padding-bottom: calc(104px + max(var(--
 .bcs-viewer-head > div { display: grid; }
 .bcs-viewer-head small { color: var(--text-secondary, #a1a1aa); font-size: 0.76rem; }
 .bcs-viewer-frame { flex: 1; width: 100%; border: 0; background: #000; }
+/* Only the player now (the stream's embed, 12-12): a 16:9 card, not a tall page. */
+.bcs-viewer { height: auto; }
+.bcs-viewer-frame { flex: none; aspect-ratio: 16 / 9; height: auto; }
 
 /* "Clip saved: name it" card (public/js/broadcast.js _offerClipName): at the top, clear of the studio's controls and of
    the phone keyboard; Skip, Escape or 20 s untouched close it (the thin line shows the time left). */
