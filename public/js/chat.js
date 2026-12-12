@@ -5821,6 +5821,77 @@ function speakTTS(text, voiceFX, username) {
     speechSynthesis.speak(utter);
 }
 
+// ── One player for chat's sounds and voices (12-12, Maticus: "mobile cuts off soundbytes audio before they finish playing
+// and maybe tts too"). Each clip made its own AudioContext and closed it the moment its element said "ended"; on a phone
+// the clip's last part is still on its way out then (phone speakers and Bluetooth hold 0.1-0.5 s, the pitch shifter
+// another 0.1 s), and closing the context threw it away. Now one context for the page, woken by any tap; a clip lets go
+// of its nodes only after that tail has played, and the next clip waits for it. A context that cannot run yet (no tap)
+// plays the clip straight from its element rather than silently.
+let _sfxCtx = null;
+function _sfxContext() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!_sfxCtx || _sfxCtx.state === 'closed') { try { _sfxCtx = new AC(); } catch { _sfxCtx = null; } }
+    return _sfxCtx;
+}
+function _sfxWake() { if (_sfxCtx && _sfxCtx.state === 'suspended') _sfxCtx.resume().catch(() => {}); }
+for (const t of ['pointerdown', 'keydown', 'touchend']) document.addEventListener(t, _sfxWake, { capture: true, passive: true });
+/** Milliseconds a clip's last sound is still on its way out after its element ends. */
+function _sfxTailMs(ctx, shifted) {
+    const lat = Math.max(0, Number(ctx && ctx.outputLatency) || 0) + Math.max(0, Number(ctx && ctx.baseLatency) || 0);
+    return Math.round((Math.min(1.2, lat) + (shifted ? 0.2 : 0) + 0.25) * 1000);
+}
+/**
+ * Play one clip at a volume (0-1) and a pitch shift (units, 100 = +1 octave); done(err) once, after its sound has really
+ * finished. err: null; a NotAllowedError (no tap yet: the caller requeues); or { kind: 'media' } (its source refused).
+ */
+function _sfxPlay(audio, { volume = 1, pitchShift = 0 } = {}, done) {
+    let over = false;
+    const finish = (err, afterMs = 0) => { if (over) return; over = true; setTimeout(() => done(err || null), afterMs); };
+    const mediaErr = () => Object.assign(new Error('the clip did not load'), { kind: 'media' });
+    const direct = () => {
+        try { audio.volume = Math.max(0, Math.min(1, volume)); } catch { /* read-only on iOS */ }
+        audio.onended = () => finish(null, 150);
+        audio.onerror = () => finish(mediaErr());
+        audio.play().catch((e) => finish(e || new Error('play')));
+    };
+    const ctx = _sfxContext();
+    if (!ctx) { direct(); return; }
+    let started = false;
+    const go = () => {
+        if (started) return;
+        started = true;
+        if (ctx.state !== 'running') { direct(); return; }
+        const nodes = [];
+        let shifter = null;
+        const release = () => { if (shifter) shifter.stop(); for (const n of nodes) { try { n.disconnect(); } catch { /* */ } } };
+        try {
+            const source = ctx.createMediaElementSource(audio);
+            nodes.push(source);
+            const gain = ctx.createGain();
+            gain.gain.value = volume;
+            nodes.push(gain);
+            if (pitchShift) {
+                try {
+                    shifter = _createJunglePitchShifter(ctx);
+                    shifter.setPitchOffset(pitchShift / 100);
+                    source.connect(shifter.input);
+                    shifter.output.connect(gain);
+                } catch { if (shifter) shifter.stop(); shifter = null; source.connect(gain); }
+            } else {
+                source.connect(gain);
+            }
+            gain.connect(ctx.destination);
+        } catch { release(); direct(); return; }
+        audio.onended = () => { const ms = _sfxTailMs(ctx, !!shifter); setTimeout(release, ms); finish(null, ms); };
+        audio.onerror = () => { release(); finish(mediaErr()); };
+        audio.play().catch((e) => { release(); finish(e || new Error('play')); });
+    };
+    if (ctx.state === 'running') go();
+    else { ctx.resume().then(go, go); setTimeout(go, 400); }
+}
+// ── end of the one player
+
 /** Server-synthesized TTS audio playback queue */
 let _ttsAudioQueue = [];
 let _ttsAudioPlaying = false;
@@ -5911,6 +5982,10 @@ function _createJunglePitchShifter(context) {
 
     return {
         input, output,
+        stop() {
+            for (const s of [mod1, mod2, mod3, mod4, fade1, fade2]) { try { s.stop(); } catch { /* */ } }
+            try { input.disconnect(); output.disconnect(); } catch { /* */ }
+        },
         setPitchOffset(mult) {
             const up = mult > 0;
             mod1Gain.gain.value = up ? 0 : 1;
@@ -5989,12 +6064,6 @@ function _processTTSAudioQueue() {
         const url = msg._forceDataUrl ? `data:${msg.mimeType};base64,${msg.audio}` : URL.createObjectURL(blob);
         const _revoke = () => { if (!msg._forceDataUrl) URL.revokeObjectURL(url); };
         const audio = new Audio(url);
-        audio.onerror = () => {
-            _revoke();
-            _ttsAudioPlaying = false;
-            if (!msg._forceDataUrl) { msg._forceDataUrl = true; _ttsAudioQueue.unshift(msg); }
-            _processTTSAudioQueue();
-        };
         // Sound clips (!sound / soundboard) use the independent sound volume; TTS uses TTS volume.
         const _isSoundClip = msg.type === 'soundboard-audio' || msg.message_type === 'channel-sound' || msg.message_type === 'soundboard';
         const _volPref = _isSoundClip ? chatSettings.soundVolume : chatSettings.ttsVolume;
@@ -6003,37 +6072,15 @@ function _processTTSAudioQueue() {
         const speedMod = msg.speed || 1.0;
         const pitchShift = Number(msg.pitchShift || 0);
         _setSoundSpeed(audio, speedMod);
-        // Use Web Audio API GainNode for volume — Audio.volume is unreliable on PipeWire/Steam Deck
-        try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
-            const source = ctx.createMediaElementSource(audio);
-            const gain = ctx.createGain();
-            gain.gain.value = volume;
-            if (pitchShift) {
-                try {
-                    const shifter = _createJunglePitchShifter(ctx);
-                    shifter.setPitchOffset(pitchShift / 100);
-                    source.connect(shifter.input);
-                    shifter.output.connect(gain).connect(ctx.destination);
-                } catch { source.connect(gain).connect(ctx.destination); }
-            } else {
-                source.connect(gain).connect(ctx.destination);
-            }
-            const cleanup = () => { _revoke(); try { ctx.close(); } catch { } _ttsAudioPlaying = false; _processTTSAudioQueue(); };
-            audio.onended = cleanup;
-            audio.play().catch((err) => {
-                if (err && err.name === 'NotAllowedError') { try { ctx.close(); } catch { } _handleTtsPlayBlocked(msg, url); return; }
-                cleanup();
-            });
-        } catch {
-            // Fallback to Audio.volume if Web Audio API unavailable
-            audio.volume = volume;
-            audio.onended = () => { _revoke(); _ttsAudioPlaying = false; _processTTSAudioQueue(); };
-            audio.play().catch((err) => {
-                if (err && err.name === 'NotAllowedError') { _handleTtsPlayBlocked(msg, url); return; }
-                _revoke(); _ttsAudioPlaying = false; _processTTSAudioQueue();
-            });
-        }
+        // The page's one player (Web Audio gain: Audio.volume is unreliable on PipeWire/Steam Deck), to the clip's real end.
+        _sfxPlay(audio, { volume, pitchShift }, (err) => {
+            if (err && err.name === 'NotAllowedError') { _handleTtsPlayBlocked(msg, url); return; }
+            _revoke();
+            // A source the element refused (some browsers/shields block blob audio) is tried once more as a data: URL.
+            if (err && err.kind === 'media' && !msg._forceDataUrl) { msg._forceDataUrl = true; _ttsAudioQueue.unshift(msg); }
+            _ttsAudioPlaying = false;
+            _processTTSAudioQueue();
+        });
     } catch {
         _ttsAudioPlaying = false;
         _processTTSAudioQueue();
