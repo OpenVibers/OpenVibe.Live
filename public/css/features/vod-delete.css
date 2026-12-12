@@ -36,3 +36,6 @@ dialog.vod-del::backdrop { background: rgba(0, 0, 0, .55); }
     .vod-del-actions .btn { flex: 1 1 0; }
 }
 @media (prefers-reduced-motion: reduce) { .vod-del-switch, .vod-del-switch::before { transition: none; } }
+
+/* 12-12: keep a copy first, quiet, above the two answers. */
+.vod-del .vod-del-copy { width: 100%; margin: 4px 0 12px; min-height: 44px; }
