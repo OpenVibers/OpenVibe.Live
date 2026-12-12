@@ -2,10 +2,13 @@
    download them. Loaded with the feature (public/features.json), directly after style.css in the cascade.
    Split by class/id ownership with cascade-order checks; edit freely. */
 /*  ── from style.css ──  */
+/* The page fills from the navbar to the screen's foot (12-12, the owner: "chat doesnt reach to bottom": a fixed 48 px
+   left a band under it on a desktop and pushed it under the app bar on a phone): what is under it is Shared's measured
+   --ovb-dock (the app bar and a small player above it on phones, 0 on a desktop). */
 .chat-voice-layout {
     display: flex; gap: 0;
-    height: calc(100vh - var(--navbar-h, 56px) - 48px);
-    height: calc(100dvh - var(--navbar-h, 56px) - 48px);
+    height: calc(100vh - var(--navbar-h, 56px) - var(--ovb-dock, var(--ovnav-appbar-h, 0px)));
+    height: calc(100dvh - var(--navbar-h, 56px) - var(--ovb-dock, var(--ovnav-appbar-h, 0px)));
     max-width: 1400px; margin: 0 auto; padding: 16px;
 }
 .global-ai-strip {
@@ -325,8 +328,8 @@ html[data-ov-motion="off"] .global-ai-strip .gai-t { animation: none !important;
         flex-direction: column;
         padding: 4px;
         gap: 0;
-        height: calc(100vh - var(--navbar-h, 56px) - 48px);
-        height: calc(100dvh - var(--navbar-h, 56px) - 48px);
+        height: calc(100vh - var(--navbar-h, 56px) - var(--ovb-dock, var(--ovnav-appbar-h, 0px)));
+        height: calc(100dvh - var(--navbar-h, 56px) - var(--ovb-dock, var(--ovnav-appbar-h, 0px)));
     }
     .vc-sidebar {
         width: 100%;
