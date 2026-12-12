@@ -33,10 +33,16 @@
             const chips = [...host.querySelectorAll('.ch-social-pill')];
             chips.forEach((chip) => { chip.hidden = false; });
             if (!chips.length) return;
+            // Two lines where the pills wrap; one line on a phone's offline header, where they do not (12-12, Codex's phone
+            // walk, UI note 562: that line scrolled sideways with no sign of it, Kick cut at the right and, once
+            // scrolled, Network profile at the left). What does not fit waits behind +N either way.
+            const oneLine = getComputedStyle(host).flexWrap === 'nowrap';
+            const limit = host.getBoundingClientRect().right - (parseFloat(getComputedStyle(host).paddingRight) || 0);
             const firstTop = chips[0].offsetTop;
-            const secondTop = chips.find((chip) => chip.offsetTop > firstTop + 2)?.offsetTop;
-            if (secondTop == null) return;
-            let hidden = chips.filter((chip) => chip.offsetTop > secondTop + 2);
+            const secondTop = oneLine ? null : chips.find((chip) => chip.offsetTop > firstTop + 2)?.offsetTop;
+            if (!oneLine && secondTop == null) return;
+            const beyond = (el) => (oneLine ? el.getBoundingClientRect().right > limit + 1 : el.offsetTop > secondTop + 2);
+            let hidden = chips.filter(beyond);
             if (!hidden.length) return;
             const more = document.createElement('button');
             more.type = 'button';
@@ -46,7 +52,7 @@
                 hidden.forEach((chip) => { chip.hidden = true; });
                 more.textContent = `+${hidden.length}`;
                 more.setAttribute('aria-label', `Show ${hidden.length} more profile links`);
-                if (more.offsetTop <= secondTop + 2) break;
+                if (!beyond(more)) break;
                 const last = chips.filter((chip) => !chip.hidden).pop();
                 if (!last) break;
                 hidden.unshift(last);
@@ -61,6 +67,9 @@
             more.onclick = () => sheet.showModal();
         };
         if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fold);
+        // The pills grow when their icons arrive (~1.4 s): fold again then (the line itself keeps its width).
+        if (document.fonts && document.fonts.ready) document.fonts.ready.then(fold);
+        if (typeof setTimeout === 'function') setTimeout(fold, 1600);
         if (!host._resizeObserver && window.ResizeObserver) {
             host._resizeObserver = new ResizeObserver(fold);
             host._resizeObserver.observe(host);
