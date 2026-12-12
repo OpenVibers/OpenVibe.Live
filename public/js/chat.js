@@ -2759,9 +2759,10 @@ function buildChatMessageEl(msg, opts = {}) {
     // ── Cosmetic rendering ───────────────────────────────
     // Hat emoji before name
     let hatHtml = '';
-    // A community badge (the Workshop): its reviewed image on OpenVibe.Media, before the hat and the name.
+    // A community badge (the Workshop): its reviewed image on OpenVibe.Media, before the hat and the name. Media's 96 px
+    // raster (12-12): the SVG originals were invalid XML (a doubled xmlns, SDK 0.206 fixes new ones) and showed broken.
     if (msg.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(msg.badgeFX.mediaId || ''))) {
-        hatHtml += `<img class="chat-ws-badge" src="https://openvibe.media/o/${msg.badgeFX.mediaId}" alt="" width="16" height="16" loading="lazy" aria-hidden="true">`;
+        hatHtml += `<img class="chat-ws-badge" src="https://openvibe.media/o/${msg.badgeFX.mediaId}?w=96" alt="" width="16" height="16" loading="lazy" aria-hidden="true">`;
     }
     if (msg.hatFX && msg.hatFX.hatChar) {
         const animClass = msg.hatFX.animated ? ` hat-${esc(msg.hatFX.animated)}` : '';
