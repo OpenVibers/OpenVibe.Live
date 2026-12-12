@@ -176,6 +176,26 @@
     }
 
     /** Tell the frame the pointer is moving on the page (the overlay wakes from its idle fade). */
+    /**
+     * Where the picture is drawn inside the frame (12-12, Maticus: on a PC the stage "hugs the top but stops short of the
+     * sides and bottom"): the video element's box, the picture in it by its object-fit (contain letterboxes; cover fills the
+     * box and crops the rest; fill stretches), as a rect in the frame's own coordinates, clipped to the frame. null when
+     * there is nothing to measure.
+     */
+    function drawnRect(vr, fr, natW, natH, fit) {
+        if (!vr || !fr || !(natW > 0) || !(natH > 0) || !(vr.width > 0) || !(vr.height > 0)) return null;
+        let x = vr.left, y = vr.top, w = vr.width, h = vr.height;
+        if (fit !== 'cover' && fit !== 'fill') {
+            const s = Math.min(vr.width / natW, vr.height / natH);
+            w = natW * s; h = natH * s;
+            x = vr.left + (vr.width - w) / 2; y = vr.top + (vr.height - h) / 2;
+        }
+        const x0 = Math.max(x, fr.left), y0 = Math.max(y, fr.top);
+        const x1 = Math.min(x + w, fr.left + fr.width), y1 = Math.min(y + h, fr.top + fr.height);
+        if (x1 - x0 < 8 || y1 - y0 < 8) return null;
+        return { x: Math.round(x0 - fr.left), y: Math.round(y0 - fr.top), w: Math.round(x1 - x0), h: Math.round(y1 - y0) };
+    }
+
     function notifyActivity(frame, botEmbed) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !frame.contentWindow) return false;
@@ -403,10 +423,18 @@
             const w = videoEl ? Number(videoEl.videoWidth) : 0;
             const h = videoEl ? Number(videoEl.videoHeight) : 0;
             if (!(w > 0 && h > 0)) return;
-            const text = `${w}x${h}`;
+            // The picture as drawn (12-12): the stage lays its play area on exactly that, not a guess from the shape.
+            let rect = null;
+            try {
+                if (typeof frame.getBoundingClientRect === 'function' && typeof videoEl.getBoundingClientRect === 'function') {
+                    const fit = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(videoEl).objectFit : 'contain';
+                    rect = drawnRect(videoEl.getBoundingClientRect(), frame.getBoundingClientRect(), w, h, fit);
+                }
+            } catch { rect = null; }
+            const text = `${w}x${h}${rect ? `@${rect.x},${rect.y},${rect.w},${rect.h}` : ''}`;
             if (text === shapeSent) return;
             shapeSent = text;
-            reply({ type: 'ov-bot-video', width: w, height: h });
+            reply(Object.assign({ type: 'ov-bot-video', width: w, height: h }, rect ? { rect } : {}));
         };
         // How much of the frame's foot the page's own controls cover (12-12, Maticus: a stage's join card sat under the
         // player's scrub bar): the stage keeps its sheets and chips above it. Sent with the shape, when it changes.
@@ -423,11 +451,15 @@
         const shapeTimer = (video || safeBottom) && typeof win.setInterval === 'function' ? win.setInterval(() => { sendShape(); sendSafe(); }, 2000) : 0;   // a new <video> after a reconnect; the bar's height
         if (video) sendShape();
         sendSafe();
+        // A new size of the window moves the drawn picture: say it again at once (the interval is the fallback).
+        const onWinResize = () => { if (video) sendShape(); sendSafe(); };
+        if (typeof win.addEventListener === 'function') win.addEventListener('resize', onWinResize);
         return () => {
             deactivate();
             win.removeEventListener('message', onMessage);
             if (deckWanted) win.removeEventListener('ov-viewer-deck', onDeck);
             if (shapeTimer && typeof win.clearInterval === 'function') win.clearInterval(shapeTimer);
+            if (typeof win.removeEventListener === 'function') win.removeEventListener('resize', onWinResize);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', shapeLoad);
             if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onLoad);
@@ -438,5 +470,5 @@
         };
     }
 
-    return { iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
+    return { drawnRect, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
 });

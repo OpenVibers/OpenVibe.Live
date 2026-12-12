@@ -460,6 +460,30 @@ async function check(name, fn) {
             stop();
         });
 
+        await check('drawnRect: the picture as drawn in the frame, by its object-fit (Maticus, 12-12: gaps at the sides and foot on a PC)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            // A 16:9 stream in a 1280x800 box: contain letterboxes top and bottom.
+            assert.deepStrictEqual(BotEmbed.drawnRect(R(0, 0, 1280, 800), R(0, 0, 1280, 800), 1920, 1080, 'contain'), { x: 0, y: 40, w: 1280, h: 720 });
+            // A 4:3 phone stream in a 16:9 player: pillarboxed at the sides.
+            assert.deepStrictEqual(BotEmbed.drawnRect(R(0, 0, 1280, 720), R(0, 0, 1280, 720), 1440, 1080, 'contain'), { x: 160, y: 0, w: 960, h: 720 });
+            // cover: the picture fills the box (its overflow is cropped), so the play area is the box.
+            assert.deepStrictEqual(BotEmbed.drawnRect(R(0, 0, 390, 219), R(0, 0, 390, 219), 1080, 1920, 'cover'), { x: 0, y: 0, w: 390, h: 219 });
+            // In the frame's own coordinates, clipped to it.
+            assert.deepStrictEqual(BotEmbed.drawnRect(R(100, 50, 1280, 720), R(100, 50, 1280, 700), 1920, 1080, 'contain'), { x: 0, y: 0, w: 1280, h: 700 });
+            assert.strictEqual(BotEmbed.drawnRect(R(0, 0, 0, 0), R(0, 0, 10, 10), 1920, 1080, 'contain'), null, 'nothing to measure');
+            // The message carries it when the page can measure.
+            const sent = [];
+            const panel = { postMessage: (m, origin) => sent.push([m, origin]) };
+            const frame = { contentWindow: panel, style: {}, closest: () => null, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => R(0, 0, 1280, 800) };
+            const video = { videoWidth: 1920, videoHeight: 1080, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => R(0, 0, 1280, 800) };
+            const win = { addEventListener: () => {}, removeEventListener: () => {}, setInterval: () => 1, clearInterval: () => {}, getComputedStyle: () => ({ objectFit: 'contain' }) };
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), video: () => video });
+            const shape = sent.filter(([m]) => m.type === 'ov-bot-video').pop();
+            assert.ok(shape, 'a shape was sent');
+            assert.strictEqual(JSON.stringify(shape[0].rect), JSON.stringify({ x: 0, y: 40, w: 1280, h: 720 }));
+            stop();
+        });
+
         await check('listen(): the stage hears how much of its foot the player\'s controls cover, again when it changes (Maticus, 12-12)', async () => {
             const timers = [];
             const win = { addEventListener: () => {}, removeEventListener: () => {}, setInterval: (f) => { timers.push(f); return 1; }, clearInterval: () => {} };
