@@ -1918,8 +1918,9 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
     #page-channel .ch-meta > .ch-alert-chip span { display: none; }
     /* One line of links that scrolls sideways, always 36 px tall (12-06: the pills wrapped from one line to two when
        their icons loaded, ~1.4 s after load, and pushed the whole page down 42 px: layout shift 0.22) */
-    #page-channel .ch-offline-header .ch-social-pills { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
-        scroll-snap-type: x proximity; min-height: 44px; margin: -2px -2px 4px; padding: 4px 2px; position: relative; }
+    #page-channel .ch-offline-header .ch-social-pills { flex-wrap: nowrap; overflow: hidden; scrollbar-width: none;
+        min-height: 44px; margin: -2px -2px 4px; padding: 4px 2px; position: relative; }   /* no scrolling: what does not fit is behind +N (UI note 562) */
+    #page-channel .ch-offline-header .ch-social-more { flex: none; }
     #page-channel .ch-offline-header .ch-social-pills::-webkit-scrollbar { display: none; }
     #page-channel .ch-offline-header .ch-social-pill { flex: none; scroll-snap-align: start; }
 }
