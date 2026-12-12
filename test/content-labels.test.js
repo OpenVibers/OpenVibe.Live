@@ -64,12 +64,13 @@ console.warn = () => {};
         assert.deepStrictEqual(labelsOf(plainLive.body.stream).labels, ['language'], 'a live session copies the slot labels');
         assert.deepStrictEqual(labelsOf(adultLive.body.stream).labels, ['18+']);
 
-        // The home list (GET /api/streams, what the home live rail polls) skips 18+; the channel page does not.
+        // The home list (GET /api/streams, what the home live rail polls) lists 18+ too, with its label: the page blurs it
+        // and Shared's ov-gate asks once (12-12, the owner: "they fully show just blurred thumbnails"; it was left out).
         const home = await call('GET', '');
         const homeIds = home.body.streams.map((s) => Number(s.id));
         assert.ok(homeIds.includes(Number(plainLive.body.stream.id)), 'the plain stream is on the home list');
-        assert.ok(!homeIds.includes(Number(adultLive.body.stream.id)), 'nothing labelled 18+ is on the home list');
-        assert.ok(!JSON.stringify(home.body).includes('An adult stream'), 'the 18+ stream is not in the home payload at all');
+        assert.ok(homeIds.includes(Number(adultLive.body.stream.id)), 'an 18+ stream is on the home list');
+        assert.deepStrictEqual(labelsOf(home.body.streams.find((s) => Number(s.id) === Number(adultLive.body.stream.id))).labels, ['18+'], 'labelled, so the page gates it');
         const onChannel = await call('GET', '/channel/labels/live');
         const shown = onChannel.body.streams.find((s) => Number(s.id) === Number(adultLive.body.stream.id));
         assert.ok(shown, 'the channel page still shows it');
@@ -89,7 +90,7 @@ console.warn = () => {};
         assert.strictEqual(r.status, 200);
         assert.deepStrictEqual(labelsOf(r.body.stream), { labels: ['language', 'nudity', '18+'], suggested: [] }, 'confirming applies and clears the suggestion');
         r = await call('GET', '');
-        assert.ok(!r.body.streams.some((s) => Number(s.id) === streamId), 'a newly labelled 18+ stream leaves the home list');
+        assert.ok(labelsOf(r.body.streams.find((s) => Number(s.id) === streamId) || {}).labels.includes('18+'), 'a newly labelled 18+ stream stays listed, with the label that gates it');
         assert.strictEqual((await call('PUT', `/${streamId}`, { labels: ['gore'] })).status, 400, 'an unknown label is refused');
         ok('the creator confirms; an unknown label is refused');
 
@@ -127,5 +128,5 @@ console.warn = () => {};
     } finally {
         await new Promise((r) => server.close(r));
     }
-    console.log(`content labels: ${pass} checks — home skips 18+, suggestions stay suggestions`);
+    console.log(`content labels: ${pass} checks — home lists 18+ with its label (gated), suggestions stay suggestions`);
 })().catch((err) => { console.error(err); process.exit(1); });
