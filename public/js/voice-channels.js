@@ -103,16 +103,28 @@ function vcChannelItem(ch, joinedId) {
     name.className = 'vc-channel-name';
     name.textContent = ch.name;
     nameRow.appendChild(name);
+    // The channel's kind is a glyph with its words for screen readers and in its tooltip (12-12: "Voice+Cam" as a badge
+    // on every chip was most of the strip).
     const mode = document.createElement('span');
     mode.className = 'vc-channel-mode';
-    mode.textContent = ch.mode === 'mic' ? 'Voice' : ch.mode === 'cam+mic' ? 'Video' : 'Voice+Cam';
+    const modeName = ch.mode === 'mic' ? 'Voice' : ch.mode === 'cam+mic' ? 'Video' : 'Voice+Cam';
+    mode.title = ch.mode === 'mic' ? 'Voice only' : ch.mode === 'cam+mic' ? 'Video: cameras on' : 'Voice, cameras welcome';
+    const modeIcon = document.createElement('i');
+    modeIcon.className = `fa-solid ${ch.mode === 'mic' ? 'fa-microphone' : 'fa-video'}`;
+    modeIcon.setAttribute('aria-hidden', 'true');
+    const modeText = document.createElement('span');
+    modeText.className = 'vc-mode-text';
+    modeText.textContent = modeName;
+    mode.append(modeIcon, modeText);
     nameRow.appendChild(mode);
 
     const count = document.createElement('span');
     count.className = 'vc-channel-count';
     const pc = ch.participantCount || 0;
     count.innerHTML = `<i class="fa-solid fa-user"></i> ${pc}`;
+    count.title = pc ? `${pc} in the channel` : 'Nobody yet: be the first';
     if (pc >= (ch.maxParticipants || 8)) count.classList.add('full');
+    if (!pc) count.classList.add('is-empty');
 
     const participantList = document.createElement('div');
     participantList.className = 'vc-participant-list';
@@ -158,6 +170,11 @@ function vcChannelItem(ch, joinedId) {
     // What a re-render compares: identical content keeps the existing node.
     item.dataset.sig = [ch.name, ch.mode, pc, ch.maxParticipants, ch.id === joinedId ? 1 : 0, ...parts.map(p => `${p.peerId}:${p.displayName || p.username || p.anonId}:${p.muted ? 1 : 0}:${p.speaking ? 1 : 0}:${p.avatarUrl || ''}`)].join('|');
     item.onclick = () => vcSelectChannel(ch.id);
+    // A channel is a button for the keyboard too (it was a click-only div).
+    item.setAttribute('role', 'button');
+    item.tabIndex = 0;
+    item.setAttribute('aria-label', `${ch.id === joinedId ? 'In' : 'Join'} ${ch.name}, ${modeName.toLowerCase()}, ${pc} in it`);
+    item.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); vcSelectChannel(ch.id); } };
     return item;
 }
 
