@@ -6860,7 +6860,12 @@ function openViewerPreview() {
     const url = currentUser?.username ? channelPath(currentUser.username, slot) : '/';
     // On a phone a popup is a new tab, and a phone pauses the camera of the tab left behind: the stream ended
     // (owner, 10-16). There the preview opens over the page instead (broadcast-studio.js).
-    if (window.bcStudio && bcStudio.phone() && getStreamState(streamId)?.localStream) return bcStudio.showViewer(url);
+    // 12-12 (Maticus, GrassBot: "watch as viewer looks bad"): there, only the player (the stream's popout player), never the whole
+    // channel page with a second chat inside the studio.
+    if (window.bcStudio && bcStudio.phone() && getStreamState(streamId)?.localStream) {
+        const player = currentUser?.username ? `/@${encodeURIComponent(currentUser.username)}${slot != null ? `/${encodeURIComponent(slot)}` : ''}/popout` : url;
+        return bcStudio.showViewer(player);
+    }
     _viewerPreviewWindow = window.open(
         url,
         'viewer-preview',
