@@ -1322,7 +1322,7 @@ function _ovnetIcons() {
     if (window.OpenVibeIcons) { try { window.OpenVibeIcons.mount(document.getElementById('home-network')); } catch { /* */ } return; }
     if (document.querySelector('script[data-ovnet-icons]')) return;
     const sc = document.createElement('script');
-    sc.src = '/shared/ov-icons.js'; sc.defer = true; sc.dataset.ovnetIcons = '1';
+    sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-icons.js') : '/shared/ov-icons.js'; sc.defer = true; sc.dataset.ovnetIcons = '1';
     sc.onload = () => { try { window.OpenVibeIcons && window.OpenVibeIcons.mount(document.getElementById('home-network')); } catch { /* */ } };
     document.head.appendChild(sc);
 }
@@ -1529,7 +1529,7 @@ function loadHomeFeedGlimpse() {
     const load = () => {
         if (window.OpenVibeHome) { draw(); return; }
         let sc = document.querySelector('script[data-ov-home]');
-        if (!sc) { sc = document.createElement('script'); sc.src = '/shared/ov-home.js'; sc.async = true; sc.dataset.ovHome = '1'; document.head.appendChild(sc); }
+        if (!sc) { sc = document.createElement('script'); sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-home.js') : '/shared/ov-home.js'; sc.async = true; sc.dataset.ovHome = '1'; document.head.appendChild(sc); }
         sc.addEventListener('load', draw, { once: true });
         sc.addEventListener('error', () => { section.hidden = true; }, { once: true });
     };
