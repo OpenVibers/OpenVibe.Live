@@ -4692,6 +4692,8 @@ html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px
 .camera-paused-note i { color: #fbbf24; font-size: 1.05rem; flex: none; }
 @keyframes cameraPausedIn { from { opacity: 0; transform: translate(-50%, calc(-50% + 6px)); } }
 html[data-ov-motion="off"] .camera-paused-note { animation: none; }
+/* The camera shows only black (12-12): under the paused note when both show. */
+.camera-paused-note ~ .camera-dark-note { top: calc(50% + 58px); }
 .stream-stats-panel {
     position: absolute; top: 12px; right: 12px; z-index: 12;
     width: 268px; max-width: calc(100% - 24px);

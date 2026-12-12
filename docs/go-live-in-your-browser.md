@@ -8,6 +8,7 @@ You can start a live stream on OpenVibe.Live from a web browser, with nothing to
 2. Sign in, or make an account. It takes a minute, and your channel exists as soon as you do (`openvibe.live/@yourname`).
 3. Press **Go Live** in the top bar.
 4. Allow your camera and microphone when the browser asks.
+   If the preview stays black, uncover the lens (some laptops have a sliding cover or a key that turns the camera off), turn a light on, or try the other camera. On a phone, close any other app that is using the camera. The page says so too when the picture is black or very dark.
 5. Give the stream a title and press **Start**. You are live, with your own channel page and chat.
 
 ## What you need

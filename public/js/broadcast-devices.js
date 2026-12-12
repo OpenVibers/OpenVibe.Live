@@ -301,7 +301,29 @@ function _bcSyncPicks() {
 }
 
 /** The fix box on the go-live card: what went wrong and what to tap (the words are OVCapture's 'explain' part). */
+/**
+ * 12-12 (ui-note #615: after "No camera and microphone found" the card below still said "Picture from your camera,
+ * Sound from your microphone"): while the camera cannot be opened, What viewers will get says that nothing is ready to
+ * send yet and why; its rows wait, dimmed, until the camera comes on.
+ */
+function _glMarkPreflight(fix) {
+    document.querySelectorAll('.bc-preflight').forEach((pre) => {
+        let line = pre.querySelector('.bc-preflight-blocked');
+        if (!fix) { pre.removeAttribute('data-blocked'); if (line) line.remove(); return; }
+        pre.setAttribute('data-blocked', '');
+        if (!line) {
+            line = document.createElement('p');
+            line.className = 'bc-preflight-blocked';
+            line.setAttribute('role', 'status');
+            const head = pre.querySelector('.bc-preflight-h');
+            if (head) head.after(line); else pre.prepend(line);
+        }
+        line.textContent = `Nothing is ready to send yet: ${String(fix.title || 'the camera is not on').replace(/\.$/, '').toLowerCase()}. Press Try again above, or use a screen or an app instead.`;
+    });
+}
+
 function _glShowFix(fix) {
+    _glMarkPreflight(fix);
     const box = document.getElementById('gl-fix');
     if (!box) return;
     if (!fix) { box.hidden = true; box.replaceChildren(); return; }

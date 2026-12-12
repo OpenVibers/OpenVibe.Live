@@ -368,6 +368,7 @@ class BroadcastServer extends EventEmitter {
             }
             // Joining while the picture is paused: say so at once rather than show a still.
             if (room._videoPaused) this.safeSend(ws, { type: 'video-paused', paused: true });
+            if (room._pictureBlack) this.safeSend(ws, { type: 'picture-dark', black: true });
         }
 
         // Send welcome
@@ -458,6 +459,12 @@ class BroadcastServer extends EventEmitter {
                 if (client.role === 'broadcaster') {
                     // Could store stats, for now just track
                 }
+                break;
+
+            case 'picture':
+                // The broadcaster's studio says how much its camera sees (12-12, OVCapture.light; VOD 6908 was five
+                // minutes of black and nobody was told). Viewers hear when the picture is all black, and when it is back.
+                if (client.role === 'broadcaster') this._notePictureLight(client.streamId, room, msg.state);
                 break;
 
             case 'shape':
@@ -607,6 +614,16 @@ class BroadcastServer extends EventEmitter {
         room._videoPaused = paused;
         console.log(`[Broadcast] stream ${streamId}: the picture ${paused ? 'paused (no video, the sound goes on)' : 'is back'}`);
         room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'video-paused', paused }));
+    }
+
+    /** The camera shows only black (the studio's OVCapture.light): players say so, and say when it is back. */
+    _notePictureLight(streamId, room, state) {
+        if (!['black', 'dark', 'ok'].includes(state)) return;
+        const black = state === 'black';
+        if (black === !!room._pictureBlack) return;
+        room._pictureBlack = black;
+        console.log(`[Broadcast] stream ${streamId}: the camera ${black ? 'shows only black' : 'shows a picture again'}`);
+        room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'picture-dark', black }));
     }
 
     _stopIngestHealth(room) {

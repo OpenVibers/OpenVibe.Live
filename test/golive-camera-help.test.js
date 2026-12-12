@@ -63,6 +63,11 @@ for (const ua of Object.values(UA)) {
 
 // The failure shows in the card, never as raw text; the button under it says Try again.
 assert.ok(devices.includes('_glShowFix(OVCapture.explain(err, permMode, { instead: GL_SCREEN_INSTEAD }))'), 'a failure fills the card\'s fix box');
+// 12-12 (ui-note #615): while the camera cannot be opened, What viewers will get says nothing is ready yet, and stops
+// saying so once it opens (the fix box is cleared with null).
+assert.ok(/function _glShowFix\(fix\) \{\n    _glMarkPreflight\(fix\);/.test(devices), 'the fix box and the preflight move together');
+assert.ok(devices.includes("line.textContent = `Nothing is ready to send yet: "), 'the preflight says it, as text');
+assert.ok(devices.includes("if (!fix) { pre.removeAttribute('data-blocked'); if (line) line.remove(); return; }"), 'and takes it back when the camera opens');
 assert.ok(!/toast\('Could not access camera\/mic/.test(devices), 'no raw "Could not access camera/mic" toast');
 assert.ok(devices.includes("'Try again'") || devices.includes('>Try again<'), 'the button says Try again after a failure');
 assert.ok(workspace.includes('<p id="bc-perm-debug" hidden></p>'), 'the debug line is never shown to people');
