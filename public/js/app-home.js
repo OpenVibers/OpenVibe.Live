@@ -1457,7 +1457,6 @@ async function loadHome() {
             document.getElementById('live-count').textContent = streams.length;
             const noLiveEl = document.getElementById('no-live-streams');
             if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
-            _homeLeftOut(liveData, streams.length);
             renderStreamGrid('stream-grid-live', streams, true);
             _homeTopicsSync(streams);
             _homeFeaturedSync(streams.length > 0);
@@ -2121,12 +2120,11 @@ function streamCardHTML(s, isLive) {
     const liveBg = isLive && !s.is_nsfw ? _liveBg(thumb) : '';
     return `
         <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
-            <div class="stream-card-thumb${s.is_nsfw ? ' stream-card-nsfw-blur' : ''}" style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
+            <div class="stream-card-thumb" style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
                 ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
                 ${isLive ? _livePill(s) : ''}
                 ${streamTypeBadge(s.browser_mode, s.streaming_method)}
-                ${s.is_nsfw ? '<span class="stream-card-nsfw">18+</span>' : ''}
                 ${duration}
             </div>
             <div class="stream-card-info">
@@ -2171,15 +2169,6 @@ function _homeFeaturedSync(hasLive) {
  * owner: "LIVE 1" over "No one is streaming right now", "BROKEN"): when the only streams live are 18+, the empty Live Now
  * says so instead of saying nobody is streaming. A count only: the home still names none of them.
  */
-function _homeLeftOut(data, shown) {
-    const el = document.getElementById('live-left-out');
-    const main = el && el.previousElementSibling;
-    const n = Number(data && data.left_out && data.left_out.adult) || 0;
-    if (!el) return;
-    el.hidden = !(n > 0 && !shown);
-    if (main) main.textContent = n > 0 && !shown ? `${n === 1 ? 'One stream is' : `${n} streams are`} live right now, labelled 18+` : 'No one is streaming right now';
-    el.textContent = n > 0 && !shown ? 'The home page leaves 18+ streams out. Their channels show them, with their labels.' : '';
-}
 
 function renderStreamGrid(containerId, streams, isLive) {
     const c = document.getElementById(containerId);
@@ -2366,7 +2355,6 @@ async function refreshHomeLive() {
     if (countEl) countEl.textContent = streams.length;
     const noLiveEl = document.getElementById('no-live-streams');
     if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
-    _homeLeftOut(d, streams.length);
 
     const existing = new Map();
     grid.querySelectorAll('.stream-card[data-stream-id]').forEach(el => existing.set(el.dataset.streamId, el));

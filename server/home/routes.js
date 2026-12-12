@@ -555,7 +555,6 @@ router.get('/digest', optionalAuth, async (req, res) => {
             uid ? db.all('SELECT streamer_id FROM follows WHERE follower_id = ?', [uid]).then((rows) => new Set((rows || []).map(r => r.streamer_id))) : new Set(),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.title, s.viewer_count, s.started_at
             FROM streams s JOIN users u ON u.id = s.user_id WHERE s.is_live = 1 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
-              AND NOT (s.content_labels->'labels' @> '["18+"]'::jsonb)
             ORDER BY s.viewer_count DESC, s.started_at DESC LIMIT 10`),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color,
                 COUNT(s.id) AS sessions, MAX(s.started_at) AS last_at, MAX(COALESCE(s.peak_viewers, 0)) AS peak_viewers,

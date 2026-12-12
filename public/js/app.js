@@ -2745,11 +2745,16 @@ window.addEventListener('popstate', () => {
 
 /* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
    hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
+// A device that confirmed 18+ before (Shared's ov-gate keeps it in ov_gates_v1) sees 18+ pictures clear from the first
+// paint; every other device sees them blurred until ov-gate asks (style.css, 12-12).
+try { const g = JSON.parse(localStorage.getItem('ov_gates_v1') || 'null'); if (g && g.adult) document.documentElement.classList.add('ov-adult-ok'); } catch { /* storage off: blurred until asked */ }
 const OV_LABEL_NAMES = { nudity: 'Nudity', language: 'Strong language', graphic: 'Graphic', '18+': '18+', flashing: 'Flashing lights', spoilers: 'Spoilers' };
 function ovLabelsOf(item) {
     let raw = item && item.content_labels;
     if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch { raw = null; } }
-    const list = raw && Array.isArray(raw.labels) ? raw.labels : [];
+    const list = raw && Array.isArray(raw.labels) ? raw.labels.slice() : [];
+    // The older Mature switch (is_nsfw) is 18+ too: one gate for both (12-12).
+    if (item && (item.is_nsfw === true || Number(item.is_nsfw) === 1)) list.push('18+');
     return [...new Set(list)].filter((l) => Object.prototype.hasOwnProperty.call(OV_LABEL_NAMES, l));
 }
 function ovIsMine(item) {
