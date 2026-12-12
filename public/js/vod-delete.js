@@ -3,12 +3,13 @@
    it should check for any related clips, AI analysis, transcripts, timelines, thumbnails, pastes, feed, etc related to
    that VOD and then ask the user with a list of related stuff they can additionally delete along with it").
 
-     VodDelete.ask(vodId, { title })  → Promise<{ with: ['clips', 'moments'] } | null>   null: kept
+     VodDelete.ask(vodId, { title })  → Promise<{ with: ['clips', 'moments', 'pastes'] } | null>   null: kept
      VodDelete.said(answer)           → the toast's words for DELETE /api/vods/:id's answer
 
    The sheet says what always goes with the video (comments, AI notes, transcript and chapters, the Rundown's notes) and
    offers what may go too, counted by GET /api/vods/:id/related: the clips the streamer and the AI made from it, and the
-   stream's AI moments. Clips other people made stay theirs, and it says so. A phone gets it as a sheet from the bottom.
+   stream's AI moments, and the streamer's pastes from the stream (screenshots and notes on OpenVibe.Community). Clips
+   other people made stay theirs, and it says so. A phone gets it as a sheet from the bottom.
 */
 (function () {
     'use strict';
@@ -80,6 +81,8 @@
                 if (yours) add('clips', `${plural(yours, 'clip', 'clips')} made from it`, 'Yours and the AI’s: each one goes from your channel and OpenVibe.Video too.');
                 const moments = r ? Number(r.moments) || 0 : 0;
                 if (moments) add('moments', `${plural(moments, 'AI moment', 'AI moments')} from the stream`, 'The timeline of what happened, with its pictures.');
+                const pastes = r ? Number(r.pastes) || 0 : 0;
+                if (pastes) add('pastes', `${plural(pastes, 'paste', 'pastes')} from the stream`, 'Screenshots and notes made while it was live, on OpenVibe.Community.');
                 if (!boxes.length) also.append(el('p', 'vod-del-none', r ? 'Nothing else came from it.' : 'Could not check what came from it: only the video goes.'));
                 const others = r && r.clips ? Number(r.clips.others) || 0 : 0;
                 if (others) { keep.textContent = `${plural(others, 'clip', 'clips')} other people made from it stay theirs.`; keep.hidden = false; }
@@ -92,6 +95,7 @@
         const bits = [];
         if (rm.clips) bits.push(plural(rm.clips, 'clip', 'clips'));
         if (rm.moments) bits.push(plural(rm.moments, 'AI moment', 'AI moments'));
+        if (rm.pastes) bits.push(plural(rm.pastes, 'paste', 'pastes'));
         return bits.length ? `Video deleted, with ${bits.join(' and ')}` : 'Video deleted';
     }
 

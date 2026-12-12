@@ -769,7 +769,19 @@ router.post('/bulk', requireAuth, async (req, res) => {
 // document and Rundown segments always go with it (purge.js). What may go too, on request: the clips its streamer and the
 // AI made from it (other people's stay theirs), and the stream's AI moments when this is the stream's only recording.
 // Read before the delete: Media lists clips by the VOD while it still has it.
-async function relatedOf(vod) {
+// The streamer's own pastes from the stream (screenshots, AI moments' pictures; Community's ?stream_id=&mine=1, as them),
+// kept only when they name this stream and belong to them, whatever Community answers. Only for the streamer's own delete.
+async function streamPastesOf(streamId, ownerId) {
+    if (!streamId || !ownerId) return [];
+    const pastes = require('../pastes-client');
+    const subject = await pastes.subjectForLiveUser(ownerId).catch(() => null);
+    if (!subject) return [];
+    const out = await pastes.request('GET', '', { query: { stream_id: streamId, mine: 1, limit: 200 }, act: { liveUserId: ownerId }, timeoutMs: 8000 }).catch(() => null);
+    const rows = Array.isArray(out && out.pastes) ? out.pastes : [];
+    return rows.filter((p) => p && p.slug && p.owner_subject === subject && p.stream_ref && p.stream_ref.service === 'live' && String(p.stream_ref.id) === String(streamId));
+}
+
+async function relatedOf(vod, viewerId = null) {
     let ownerId = Number(vod.user_id) || null;
     if (!ownerId && vod.stream_id) { const s = await db.getStreamById(vod.stream_id).catch(() => null); ownerId = s ? Number(s.user_id) : null; }
     const clips = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
@@ -787,18 +799,29 @@ async function relatedOf(vod) {
     }
     let ai = false;
     try { ai = !!(await db.get('SELECT 1 AS x FROM vod_ai_state WHERE vod_id = ? LIMIT 1', [vod.id])); } catch { /* */ }
-    return { mine, others: clips.length - mine.length, moments, ai };
+    // The stream's pastes go with the stream's last recording only, and only when its streamer deletes it.
+    const pastes = vod.stream_id && ownerId && Number(viewerId) === ownerId && await onlyRecording(vod)
+        ? await streamPastesOf(vod.stream_id, ownerId) : [];
+    return { mine, others: clips.length - mine.length, moments, ai, pastes, ownerId };
+}
+async function onlyRecording(vod) {
+    try {
+        const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, limit: 5 }, { timeoutMs: 8000 });
+        const parts = Array.isArray(r) ? r : ((r && (r.vods || r.items)) || []);
+        return !parts.some((p) => p && Number(p.id) !== Number(vod.id));
+    } catch { return false; }
 }
 
 router.get('/:id/related', requireAuth, async (req, res) => {
     const vod = await ownVodOrModerator(req, res);
     if (!vod) return;
     res.set('Cache-Control', 'no-store');
-    const r = await relatedOf(vod);
+    const r = await relatedOf(vod, req.user.id);
     res.json({
         title: vod.title || null,
         clips: { yours: r.mine.length, others: r.others },
         moments: r.moments,
+        pastes: r.pastes.length,
         // Always removed with it (server/media-proxy/purge.js).
         goes_with_it: { comments: true, ai: r.ai, rundown: true },
     });
@@ -809,7 +832,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
     if (!vod) return;
     // { with: ['clips', 'moments'] }: what came from it goes too (the delete sheet, public/js/vod-delete.js).
     const wanted = new Set(Array.isArray(req.body && req.body.with) ? req.body.with.map(String) : []);
-    const related = wanted.has('clips') || wanted.has('moments') ? await relatedOf(vod).catch(() => null) : null;
+    const related = wanted.has('clips') || wanted.has('moments') || wanted.has('pastes') ? await relatedOf(vod, req.user.id).catch(() => null) : null;
     try {
         await media.deleteVod(req.params.id);
         await purge.afterDelete('vod', req.params.id);
@@ -828,6 +851,14 @@ router.delete('/:id', requireAuth, async (req, res) => {
                 try { await media.deleteClip(c.id); await purge.afterDelete('clip', c.id); n++; } catch { /* one clip that will not go does not stop the rest */ }
             }
             removed.clips = n;
+        }
+        if (related && wanted.has('pastes') && related.pastes.length) {
+            const pastes = require('../pastes-client');
+            let n = 0;
+            for (const p of related.pastes.slice(0, 200)) {
+                try { await pastes.request('DELETE', `/${encodeURIComponent(p.slug)}`, { act: { liveUserId: related.ownerId }, timeoutMs: 8000 }); n++; } catch { /* one that will not go does not stop the rest */ }
+            }
+            removed.pastes = n;
         }
         if (related && wanted.has('moments') && related.moments && vod.stream_id) {
             try { await db.run('DELETE FROM stream_memories WHERE stream_id = ?', [vod.stream_id]); removed.moments = related.moments; } catch (err) { console.warn('[VOD] could not drop the stream\'s AI moments:', err.message); }

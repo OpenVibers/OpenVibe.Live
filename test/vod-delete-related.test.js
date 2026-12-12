@@ -76,6 +76,22 @@ async function check(name, fn) {
     media.listVods = async (q) => ({ vods: Object.values(VODS).filter((v) => q.stream_id && v.stream_id === Number(q.stream_id)) });
     media.listClips = async (q) => ({ clips: Object.values(CLIPS).filter((c) => (q.vod_id && c.vod_id === Number(q.vod_id)) || (q.stream_id && c.stream_id === Number(q.stream_id))) });
     require('../server/comments-client').hideThreadOf = () => Promise.resolve();
+    // Community: alice's pastes from streamOne, one from another stream and one of bob's (an older Community ignoring the
+    // filter answers all of them: Live keeps only the right ones).
+    const pastesClient = require('../server/pastes-client');
+    const PASTES = [
+        { slug: 'p1', owner_subject: 'usr_alice', stream_ref: { service: 'live', type: 'stream', id: String(streamOne) } },
+        { slug: 'p2', owner_subject: 'usr_alice', stream_ref: { service: 'live', type: 'stream', id: String(streamOne) } },
+        { slug: 'p3', owner_subject: 'usr_alice', stream_ref: { service: 'live', type: 'stream', id: '999' } },
+        { slug: 'p4', owner_subject: 'usr_bob', stream_ref: { service: 'live', type: 'stream', id: String(streamOne) } },
+    ];
+    const pasteDeletes = [];
+    pastesClient.subjectForLiveUser = async (id) => (Number(id) === 3 ? 'usr_alice' : Number(id) === 7 ? 'usr_bob' : null);
+    pastesClient.request = async (method, p, opts = {}) => {
+        if (method === 'GET') return { pastes: PASTES.slice() };
+        if (method === 'DELETE') { assert.strictEqual(opts.act.liveUserId, 3, 'deleted as the streamer'); pasteDeletes.push(p.slice(1)); return {}; }
+        throw new Error('unexpected ' + method);
+    };
     require('../server/events/search-media-documents').touchLater = () => {};
 
     const express = require('express');
@@ -106,6 +122,7 @@ async function check(name, fn) {
             assert.strictEqual(r.status, 200, r.text);
             assert.deepStrictEqual(r.json.clips, { yours: 2, others: 1 });
             assert.strictEqual(r.json.moments, 3);
+            assert.strictEqual(r.json.pastes, 2, 'her pastes from that stream only, whatever Community answers');
             assert.strictEqual(r.json.title, 'The big one');
             assert.strictEqual(r.json.goes_with_it.comments, true);
             assert.strictEqual((await call('GET', '/api/vods/500/related', 7)).status, 403, 'someone else\'s video: not theirs to count');
@@ -114,12 +131,14 @@ async function check(name, fn) {
         await check('one recording of a stream with two keeps the stream\'s moments out of it', async () => {
             const r = await call('GET', '/api/vods/501/related', 3);
             assert.strictEqual(r.json.moments, 0);
+            assert.strictEqual(r.json.pastes, 0, 'nor its pastes');
         });
 
         await check('deleted with what came from it: its clips and moments go, other people\'s clips stay', async () => {
-            const r = await call('DELETE', '/api/vods/500', 3, { with: ['clips', 'moments'] });
+            const r = await call('DELETE', '/api/vods/500', 3, { with: ['clips', 'moments', 'pastes'] });
             assert.strictEqual(r.status, 200, r.text);
-            assert.deepStrictEqual(r.json.removed, { clips: 2, moments: 3 });
+            assert.deepStrictEqual(r.json.removed, { clips: 2, pastes: 2, moments: 3 });
+            assert.deepStrictEqual(pasteDeletes.sort(), ['p1', 'p2']);
             assert.deepStrictEqual(deletedClips.sort(), [900, 901]);
             assert.ok(CLIPS[902], 'bob\'s clip stays');
             assert.strictEqual(await moments(streamOne), 0);
