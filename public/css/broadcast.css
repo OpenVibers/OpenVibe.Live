@@ -1913,3 +1913,8 @@ body:not(.ws-has-powerchat) .bc-ws-pc-only { display: none !important; }
 .bc-light-note[data-state="black"] i { color: #f87171; }
 @keyframes bcLightIn { from { opacity: 0; transform: translate(-50%, 6px); } }
 html[data-ov-motion="off"] .bc-light-note { animation: none; }
+
+/* The camera cannot be opened yet (broadcast-devices.js _glMarkPreflight, ui-note #615): the line says so, the rows wait. */
+.bc-preflight[data-blocked] ul { opacity: .45; }
+.bc-preflight-blocked { margin: 4px 0 8px; padding: 8px 10px; border-radius: 10px; background: rgba(251, 191, 36, 0.12); color: #fde68a; font-size: 0.86rem; line-height: 1.4; }
+html[data-theme-mode="light"] .bc-preflight-blocked { color: #92400e; background: rgba(251, 191, 36, 0.18); }
