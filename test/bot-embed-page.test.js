@@ -453,6 +453,25 @@ async function check(name, fn) {
             stop();
         });
 
+        await check('listen(): the stage hears how much of its foot the player\'s controls cover, again when it changes (Maticus, 12-12)', async () => {
+            const timers = [];
+            const win = { addEventListener: () => {}, removeEventListener: () => {}, setInterval: (f) => { timers.push(f); return 1; }, clearInterval: () => {} };
+            const sent = [];
+            const panel = { postMessage: (m, origin) => sent.push([m, origin]) };
+            const frame = { contentWindow: panel, style: {}, closest: () => null, addEventListener: () => {}, removeEventListener: () => {} };
+            let bar = 48;
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), safeBottom: () => bar });
+            const safe = () => sent.filter(([m]) => m.type === 'ov-bot-safe').map(([m, o]) => [m.bottom, m.robot_id, o]);
+            assert.deepStrictEqual(safe(), [[48, 'rob_sim123', 'https://openvibe.bot']], 'said at once, with the robot, to Bot only');
+            timers[0]();
+            assert.strictEqual(safe().length, 1, 'the same height is not sent again');
+            bar = 0; timers[0]();
+            assert.deepStrictEqual(safe().pop(), [0, 'rob_sim123', 'https://openvibe.bot'], 'a change is sent');
+            stop();
+            const page = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-channel.js'), 'utf8');
+            assert.match(page, /safeBottom: \(\) => \{\n\s+if \(!slot \|\| !slot\.classList \|\| !slot\.classList\.contains\('is-stage-game'\)/, 'only while a game reaches under the bar');
+        });
+
         await check('listen(): a panel whose stage has a game tells the page (it plays over the video); another robot\'s does not', async () => {
             const listeners = new Set();
             const win = { addEventListener: (t, f) => listeners.add(f), removeEventListener: (t, f) => listeners.delete(f) };
