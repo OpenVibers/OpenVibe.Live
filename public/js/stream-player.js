@@ -776,6 +776,28 @@ function _showCameraPausedNote() {
     container.appendChild(el);
 }
 
+/** The camera shows only black (12-12; VOD 6908): viewers are told it is the camera, not their player. */
+function _showCameraDarkNote() {
+    if (document.getElementById('camera-dark-note')) return;
+    const container = document.getElementById('video-container');
+    if (!container) return;
+    const el = document.createElement('div');
+    el.id = 'camera-dark-note';
+    el.className = 'camera-paused-note camera-dark-note';
+    el.setAttribute('role', 'status');
+    const icon = document.createElement('i');
+    icon.className = 'fa-solid fa-eye-slash';
+    icon.setAttribute('aria-hidden', 'true');
+    const words = document.createElement('span');
+    words.textContent = 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    el.append(icon, words);
+    container.appendChild(el);
+}
+
+function _hideCameraDarkNote() {
+    document.getElementById('camera-dark-note')?.remove();
+}
+
 function _hideCameraPausedNote() {
     document.getElementById('camera-paused-note')?.remove();
 }
@@ -1639,6 +1661,10 @@ async function initWebRTC(stream) {
                     case 'video-paused':
                         // The streamer's camera paused (a phone in another app) while the sound goes on (12-11).
                         if (msg.paused) _showCameraPausedNote(); else _hideCameraPausedNote();
+                        break;
+                    case 'picture-dark':
+                        // The streamer's camera shows only black (their studio's OVCapture.light, 12-12).
+                        if (msg.black) _showCameraDarkNote(); else _hideCameraDarkNote();
                         break;
                     case 'viewer-count':
                         // The channel's count adds the restream platforms' viewers to it (app-channel.js).

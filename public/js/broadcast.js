@@ -2262,6 +2262,7 @@ function cleanupStream(streamId) {
     if (window.OVCamPip) OVCamPip.stop(streamId);   // the camera's own stream ends with this one
     if (ss._screenStream) { ss._screenStream.getTracks().forEach(t => t.stop()); ss._screenStream = null; }
     if (ss.localStream) { ss.localStream.getTracks().forEach(t => t.stop()); ss.localStream = null; }
+    _stopBroadcastLight(ss);
     _teardownAudioMixer(ss);
     stopRobotStreamerRestream(streamId, { quiet: true }).catch(() => {});
     _cleanupSfuProduce(streamId);
@@ -2359,12 +2360,67 @@ function _reportBroadcastShape(ss, resolution) {
     try { ws.send(JSON.stringify({ type: 'shape', width: Number(m[1]), height: Number(m[2]) })); ss._reportedShape = resolution; } catch { /* next tick */ }
 }
 
+/**
+ * How much the camera sees (12-12; VOD 6908: a phone streamed five minutes of black, brightness 0 to 1.3 of 255, and
+ * nobody was told). OVCapture.light (openvibe-shared 4.419.0; nothing before) reads the outgoing picture once a second:
+ * the studio says so on the preview when it is black or very dark, and tells the server, which tells viewers when the
+ * picture is all black. A camera switch is a new stream: the watcher follows it.
+ */
+function _watchBroadcastLight(ss) {
+    if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
+    const stream = ss.localStream;
+    if (!stream || !stream.getVideoTracks().length) { _stopBroadcastLight(ss); return; }
+    if (ss._lightStream === stream) return;
+    _stopBroadcastLight(ss);
+    ss._lightStream = stream;
+    try {
+        ss._stopLight = OVCapture.light(stream, (d) => {
+            if (d.state === ss._lightState) return;
+            ss._lightState = d.state;
+            if (ss === getActiveStreamState()) _showBroadcastLightNote(d.state);
+            const ws = ss.signalingWs;
+            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: d.state })); } catch { /* the next change */ } }
+        });
+    } catch { ss._stopLight = null; }
+}
+
+function _stopBroadcastLight(ss) {
+    if (!ss) return;
+    if (ss._stopLight) { try { ss._stopLight(); } catch { /* already stopped */ } }
+    ss._stopLight = null; ss._lightStream = null; ss._lightState = '';
+    _showBroadcastLightNote('ok');
+}
+
+/** The studio's own words on its preview: what the camera shows and what to try. 'ok' takes them away. */
+function _showBroadcastLightNote(state) {
+    const container = document.querySelector('.bc-video-container');
+    let note = document.getElementById('bc-light-note');
+    if (state !== 'black' && state !== 'dark') { if (note) note.remove(); return; }
+    if (!container) return;
+    if (!note) {
+        note = document.createElement('div');
+        note.id = 'bc-light-note';
+        note.className = 'bc-light-note';
+        note.setAttribute('role', 'status');
+        const icon = document.createElement('i'); icon.setAttribute('aria-hidden', 'true');
+        const words = document.createElement('span');
+        note.append(icon, words);
+        container.appendChild(note);
+    }
+    note.dataset.state = state;
+    note.querySelector('i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
+    note.querySelector('span').textContent = state === 'black'
+        ? 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.'
+        : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.';
+}
+
 function startGlobalDisplayTimers() {
     // Stats polling — reads from active stream
     clearInterval(_globalStatsInterval);
     _globalStatsInterval = setInterval(async () => {
         const ss = getActiveStreamState();
         if (!ss || ss.statsPollPending) return;
+        _watchBroadcastLight(ss);
         ss.statsPollPending = true;
         let totalBytesSent = 0, frameRate = 0, resolution = '', connState = 'waiting', codec = '';
         let hasStats = false;
