@@ -53,7 +53,7 @@ try {
     ], 'the digest shows topic-linked takes, never a random ungrouped quote or hidden take');
     assert.ok(d.html.includes(`/rundown/e/${sa}#rd-take-${d.topics[0].id}`));
     assert.ok(d.html.includes('What they talked about'));
-    assert.ok(d.html.includes('New here'));
+    assert.ok(!d.stats.new_members || /(person|people) joined/.test(d.html), 'who joined, in words (12-12: one sentence, no tiles)');
     assert.ok(!d.newPeople.some((p) => p.username === 'ovprobe_digest'), 'a test account is never a "New here" face');
     assert.ok(!d.streamed.some((p) => p.username === 'ovprobe_digest'), 'a test account is never a "Who streamed" row');
     assert.ok(!d.html.includes('ovprobe_digest') && !d.html.includes('Test account take'), 'the test account is nowhere in the digest');

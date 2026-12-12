@@ -1,0 +1,37 @@
+'use strict';
+// "Since you were here" in one sentence (12-12, the owner's shot: "seems redundant or something idk improve these its
+// confusing as heck as is"): the four tiles of numbers with day-over-day changes (0 −23 Rundown takes) are one row of
+// plain chips that name only what happened, the new faces after them; the other sites' news is the feed strip above it
+// (Shared's OpenVibeHome.feed), not a second set of cards in here ("use the shared system"). The feed strip's "Open the
+// feed" sits under the row on a wide screen, never on the cards.
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const { render } = require('../server/home/digest');
+const at = (h) => new Date(Date.now() - h * 3600000).toISOString();
+const base = { since: at(6), changes: { streams: 17, takes: -23, new_follows: 0, new_members: 3 }, liveNow: [], streamed: [], topics: [] };
+
+const html = render({ ...base, stats: { streams: 1, takes: 0, new_follows: 0, chat_lines: 0, new_members: 2 },
+    newPeople: [{ username: 'sam', display_name: 'Sam' }, { username: 'ria', display_name: 'Ria' }] });
+assert.match(html, /<p class="digest-summary"><span>1 stream<\/span><span>2 people joined<\/span><span class="digest-new-faces">/, 'what happened, in words');
+assert.ok(!/Rundown take|new follow/.test(html), 'nothing said about what did not happen');
+assert.ok(!/digest-tile|digest-delta|−23|\+17|±0/.test(html), 'no tiles, no changes against yesterday');
+assert.ok(!/Across OpenVibe|digest-across|class="dac/.test(html), 'no second feed inside the digest');
+assert.match(html, /Since you were here <span>· 6 h ago<\/span>/);
+
+const many = render({ ...base, stats: { streams: 3, takes: 12, new_follows: 1, chat_lines: 0, new_members: 1 }, newPeople: [] });
+assert.match(many, /<span>3 streams<\/span><span>12 Rundown takes<\/span><span>1 new follow<\/span><span>1 person joined<\/span><\/p>/);
+
+const quiet = render({ ...base, stats: { streams: 0, takes: 0, new_follows: 0, chat_lines: 0, new_members: 0 }, newPeople: [] });
+assert.match(quiet, /Nothing new since 6 h ago/);
+
+// The server no longer reads Network's feed and frame for its own cards.
+const routes = fs.readFileSync(path.join(__dirname, '..', 'server/home/routes.js'), 'utf8');
+assert.ok(!/acrossOpenVibe|loadAcross|api\/v1\/feed\?limit=40/.test(routes), 'no cross-site fetch for the digest');
+
+// The feed strip on a wide screen: one whole row, the pill under it.
+const css = fs.readFileSync(path.join(__dirname, '..', 'public/css/features/home.css'), 'utf8');
+const wide = css.slice(css.indexOf('@media (min-width: 700px) {\n    .home-feed-glimpse-list .ovfd-list'));
+assert.match(wide.slice(0, 600), /max-height: none; -webkit-mask-image: none; mask-image: none;/);
+assert.match(wide.slice(0, 600), /\.home-feed-glimpse-list \.ovfd-more \{ margin: 12px 0 0; justify-content: flex-end; \}/);
+console.log('home-digest-summary: one sentence of what happened, no tiles or deltas, no second feed, the feed pill under the row');
