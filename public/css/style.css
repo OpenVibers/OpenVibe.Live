@@ -3770,6 +3770,13 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
    Monetize and Points scrolled away under a hidden scrollbar). .ch-tabs below makes one row that scrolls; the dashboard's
    seven tabs wrap instead: one row on a desktop, two rows of several on a phone. */
 .ch-tabs.dash-tabs { margin-top: 18px; flex-wrap: wrap; overflow-x: visible; row-gap: 4px; }
+/* A phone: each row of tabs fills its width, so the last row's tab is not stranded alone at its start (12-12, Codex's
+   phone walk, UI note 563: Points by itself on a third row). */
+@media (max-width: 640px) { .ch-tabs.dash-tabs > .ch-tab, .ch-tabs.dash-subtabs > .ch-tab { flex: 1 1 auto; justify-content: center; } }
+/* The bulk tidy-up row wraps, and its action keeps a readable width (UI note 564: it read "D…" beside "media older
+   than" at 360-390 px). */
+.dash-bulk-row { flex-wrap: wrap; }
+.dash-bulk-row > select { flex: none; min-width: 9.5rem; }
 .dash-tab-panel { display: none; }
 .dash-tab-panel.active { display: block; }
 .dash-tab-panel > .dash-grid { margin-top: 16px; }
