@@ -3774,7 +3774,9 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .dash-tab-panel.active { display: block; }
 .dash-tab-panel > .dash-grid { margin-top: 16px; }
 /* Content sub-tabs */
-.dash-subtabs { margin: 16px 0 4px; flex-wrap: wrap; }
+/* Wrap, like the tabs above (12-12, Codex's phone walk, UI note 581: AI Moments sat at x 373-530 past a 390 px screen under
+   a hidden scrollbar): .ch-tabs, later in this file, made the row nowrap and scroll and won over the single class. */
+.ch-tabs.dash-subtabs { margin: 16px 0 4px; flex-wrap: wrap; overflow-x: visible; row-gap: 4px; }
 .dash-subpanel { display: none; }
 .dash-subpanel.active { display: block; }
 .dash-subpanel > .dash-grid { margin-top: 14px; }
