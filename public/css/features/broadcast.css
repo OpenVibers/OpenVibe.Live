@@ -3595,6 +3595,17 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
     #page-broadcast .gl-go-bar .gl-go-sub { display: none; }
     /* The page's last lines are never under the bar. */
     #page-broadcast .gl { padding-bottom: 92px; }
+    /* Solid, so nothing reads through the bar or its Test button (12-12, Codex's phone walk, UI note 560: "Turn on your
+       camera" showed as ghost text behind Test privately). */
+    #page-broadcast .gl-go-bar { background: var(--bg-primary, #0b0b10); }
+    #page-broadcast .gl-go-bar .gl-test-btn { background: var(--bg-secondary, #141826); }
+}
+/* A phone: every slot in sight, the + last (12-12, UI note 561: the sticky + sat over Desktop and the robots' slots were
+   off the screen with no sign of them). They wrap instead of scrolling under it. */
+@media (max-width: 640px) {
+    #page-broadcast .gl-slots .bc-ws-list { flex-wrap: wrap; overflow-x: visible; }
+    #page-broadcast .gl-slots .gl-slot { max-width: 100%; }
+    #page-broadcast .gl-slots .gl-slot--add { position: static; margin-left: 0; }
 }
 /* Live, the studio owns the screen: no bar. */
 body.bc-studio-on .gl-go-bar { display: none !important; }

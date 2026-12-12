@@ -78,6 +78,9 @@ assert.ok(/@media \(pointer: coarse\) \{ \.gl-chip \{ min-height: 44px; \} \}/.t
 
 // The owner's pass of 2026-11-10. New slot stays in view while the slots scroll under it.
 assert.ok(/\.gl-slot--add \{ position: sticky; right: 0;/.test(css), 'New slot is pinned to the end of the strip');
+// A phone: the slots wrap with the + last, never under it (12-12, UI note 561); the bar and its Test button are solid (560).
+assert.ok(/#page-broadcast \.gl-slots \.bc-ws-list \{ flex-wrap: wrap; overflow-x: visible; \}/.test(css) && /#page-broadcast \.gl-slots \.gl-slot--add \{ position: static; margin-left: 0; \}/.test(css), 'a phone wraps the slots');
+assert.ok(/#page-broadcast \.gl-go-bar \.gl-test-btn \{ background: var\(--bg-secondary/.test(css), 'nothing reads through Test privately');
 // The card's facts are a grid of tiles (a name over its value), not pills of five widths; the address copies.
 assert.ok(/\.gl-chips \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/.test(css), 'the facts are a grid');
 assert.ok(panel.includes('<span class="gl-chip-k">Address</span><span class="gl-chip-v" id="gl-link">') && panel.includes('class="gl-chip gl-chip--link" onclick="_glCopyLink()"'), 'the address tile copies');
