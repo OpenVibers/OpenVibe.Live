@@ -49,7 +49,12 @@ assert.deepStrictEqual(halves(baseline(2, 0, 0)), ['is-flat:24 h', 'is-up:first'
 // One builder for the board and the poller, and a legend in words.
 assert.match(src, /const recDelta = _heroRecentDeltaHTML;/, 'the board uses the shared builder');
 assert.match(src, /const html = _heroRecentDeltaHTML\(rec, key === 'hoursWatched' \? 'h' : ''\);/, 'the poller rebuilds the same pair');
-assert.match(src, /<p class="hero-stat-legend"><span><b>\+<\/b> in 7 days<\/span> · <span><b>%<\/b> vs the week before<\/span> · <span><b>avg<\/b> per 24 h<\/span><\/p>/, 'the legend says what the halves mean, on one line on a phone (12-12)');
+// The key (12-12, the owner: "key cards … match the things they represent"): the tiles' own pills, each with its meaning.
+assert.match(src, /<div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">/);
+assert.match(src, /<span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>\+12<\/b><\/span><span class="hsk-t">this week<\/span><\/span>/, 'the week\'s new count, as its green pill');
+assert.match(src, /<span class="hsk-pair"><span class="hsp is-up"><i><\/i>8%<\/span><span class="hsp is-down"><i><\/i>8%<\/span><\/span><span class="hsk-t">vs before<\/span>/, 'the change, up and down as the tiles draw it');
+assert.match(src, /<span class="hsp is-flat">avg 3<\/span><span class="hsk-t">24 h average<\/span>/);
+assert.match(src, /<span class="hsp is-flat">quiet<\/span><span class="hsk-t">none right now<\/span>/, '"quiet" is explained too');
 
 // The board: each chart metric once, and visitors are one chip (the same table was "Visitors" and "Anons").
 // (The 24-hour viewers line opens the Watching chart too: it is a picture of that metric, not another number.)
