@@ -592,13 +592,14 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (lineAction) {
         const owner = await db.getUserById(int(req.body.streamer_user_id));
         const ch = owner ? await db.getChannelByUserId(owner.id) : null;
-        if (!ch || !ch.bot_robot_id) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
+        const lineRobot = ch ? await require('../bot/slot-robots').chatRobotFor(ch) : null;
+        if (!lineRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
         let who = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
         if (!who && int(req.body.from_user_id)) who = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
         if (!who) return res.json({ ok: false, reason: 'login_required', message: 'Sign in to take a turn driving the robot.' });
         const bot = require('../bot/bot-client');
         try {
-            const out = await bot.queue(ch.bot_robot_id, who, lineAction);
+            const out = await bot.queue(lineRobot, who, lineAction);
             return res.json({ ok: true, result: lineAction, message: lineWords(out && out.queue, lineAction) });
         } catch (err) {
             // A robot that does not take turns: the word may still be one of its buttons (fall through to press it).
@@ -619,7 +620,8 @@ effectsRouter.post('/hardware', async (req, res) => {
     const user = await db.getUserById(int(req.body.streamer_user_id));
     if (!user) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(user.id);
-    if (!channel || !channel.bot_robot_id) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
+    const chatRobot = channel ? await require('../bot/slot-robots').chatRobotFor(channel) : null;
+    if (!chatRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
     let subject = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
     if (!subject && int(req.body.from_user_id)) subject = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
     if (!subject) return res.json({ ok: false, reason: 'login_required', message: 'Sign in to drive the robot.' });
@@ -629,7 +631,7 @@ effectsRouter.post('/hardware', async (req, res) => {
     hardwareLast.set(key, now);
     if (hardwareLast.size > 5000) hardwareLast.delete(hardwareLast.keys().next().value);
     const bot = require('../bot/bot-client');
-    const robotId = channel.bot_robot_id;
+    const robotId = chatRobot;
     try {
         let out;
         if (mapped.kind === 'button') {
@@ -674,12 +676,13 @@ effectsRouter.post('/robot-speech', async (req, res) => {
     const owner = await db.getUserById(int(b.streamer_user_id));
     if (!owner) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(owner.id);
-    if (!channel || !channel.bot_robot_id) return res.json({ ok: false, reason: 'no_robot' });
+    const speakRobot = channel ? await require('../bot/slot-robots').chatRobotFor(channel) : null;
+    if (!speakRobot) return res.json({ ok: false, reason: 'no_robot' });
     const subject = await require('../auth/identity-sync').subjectOf(owner.id);
     if (!subject) return res.json({ ok: false, reason: 'no_subject' });
     const bot = require('../bot/bot-client');
     try {
-        const out = await bot.speech(channel.bot_robot_id, subject, skip ? { skip: true } : {
+        const out = await bot.speech(speakRobot, subject, skip ? { skip: true } : {
             id: typeof b.tts_key === 'string' || typeof b.tts_key === 'number' ? `tts-${String(b.tts_key).slice(0, 56)}` : undefined,
             text: String(b.text || '').slice(0, 200), audio_b64: audio, mime: String(b.mime || 'audio/mpeg').slice(0, 40),
             from: String(b.username || '').slice(0, 40),

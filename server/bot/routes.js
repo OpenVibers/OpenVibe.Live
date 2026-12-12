@@ -68,9 +68,10 @@ router.post('/channel/:username/bot/ticket', (req, res, next) => (embed.enabled(
     res.setHeader('Cache-Control', 'no-store');
     try {
         const channel = await db.getChannelByUsername(req.params.username);
-        const robotId = channel && embed.validRobotId(channel.bot_robot_id) ? channel.bot_robot_id : null;
-        // Only the robot this channel shows: the page cannot ask Live for tickets to other robots.
-        if (!robotId || (req.body && req.body.robot_id !== robotId)) return res.status(404).json({ error: 'This channel shows no such robot' });
+        // Only a robot this channel shows (its own, or one of its slots' since 12-12): the page cannot ask Live for tickets
+        // to other robots.
+        const robotId = req.body && embed.validRobotId(req.body.robot_id) ? req.body.robot_id : null;
+        if (!robotId || !channel || !await require('./slot-robots').mayTicket(channel, robotId)) return res.status(404).json({ error: 'This channel shows no such robot' });
         const subject = await require('../auth/identity-sync').subjectOf(req.user.id);
         if (!subject) return res.status(409).json({ error: 'Sign in again on OpenVibe.Live to drive the robot.' });
         const bot = require('./bot-client');

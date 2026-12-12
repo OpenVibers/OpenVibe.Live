@@ -208,7 +208,7 @@ async function getLiveStreams() {
     return await all(`
         SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
-               ms.stream_key AS managed_stream_key,
+               ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
                ms.browser_mode, ms.streaming_method,
                EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live') AS openre_live
         FROM streams s
@@ -296,7 +296,7 @@ async function getLiveStreamsByUserId(userId) {
     return await all(`
         SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title
+               ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -1205,7 +1205,7 @@ async function updateManagedStream(managedStreamId, userId, fields) {
         'default_vod_visibility', 'default_clip_visibility', 'slot_vod_recording_enabled', 'slot_clip_recording_enabled',
         'slot_clip_notify_enabled', 'slot_powerchat_relay', 'slot_powerchat_count_rs_views',
         'weather_zip', 'weather_detail', 'weather_show_location', 'mic_only_image',
-        'pip_source_msid', 'pip_defaults', 'content_labels',
+        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach',
     ]);
     const updates = [];
     const params = [];

@@ -33,7 +33,7 @@ async function check(name, fn) {
 
     await check('the live list carries it per stream, from the channel it already reads', () => {
         const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'routes.js'), 'utf8');
-        assert.match(src, /const stageLive = require\('\.\.\/bot\/embed'\)\.stageLiveUrl\(channel\);/);
+        assert.match(src, /const stageLive = require\('\.\.\/bot\/embed'\)\.stageLiveUrl\(channel, s\);/);
         assert.match(src, /\.\.\.\(stageLive \? \{ stage_live: stageLive \} : \{\}\),/);
     });
 

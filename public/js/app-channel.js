@@ -1097,7 +1097,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         _applyChannelLanguage(data.language, ch, liveStreams.length > 0);
         _resetChannelTabs(ch);
         _applyChannelTabMeta(data);
-        _applyBotEmbed(data.bot_embed, username);
+        _applyBotEmbed(_botEmbedForLoad(data, liveStreams, managedStreamRef, preferredStreamId, username), username);
         _offerBotBind(username);
         _applyChannelHashTab(liveStreams.length > 0); // deep-link: #ai-timeline / #about / #videos … opens that tab (live: marks it)
         // The Agents tab is revealed only when the channel has agent streams this viewer may see (S2).
@@ -2159,7 +2159,27 @@ function _wireCamButton() {
     }
 }
 
+// The robot the page starts with (12-12, per-stream robots): the stream it is about to play shows its slot's robot, or
+// none, or the channel's; offline, the channel's. The same order as the live branch's choice of stream.
+function _botEmbedForLoad(data, liveStreams, managedStreamRef, preferredStreamId, username) {
+    if (!liveStreams || !liveStreams.length) return data.bot_embed;
+    let t = null;
+    if (managedStreamRef && !preferredStreamId) {
+        const ref = String(managedStreamRef);
+        t = liveStreams.find((s) => String(s.managed_stream_slug) === ref || String(s.managed_stream_id) === ref) || null;
+    }
+    if (!t && preferredStreamId) t = liveStreams.find((s) => s.id === preferredStreamId) || null;
+    if (!t) { const last = getLastStream(username); if (last) t = liveStreams.find((s) => s.id === last) || null; }
+    if (!t) t = liveStreams.reduce((best, s) => ((s.viewer_count || 0) > (best.viewer_count || 0) ? s : best), liveStreams[0]);
+    return t && t.bot_embed !== undefined ? t.bot_embed : data.bot_embed;
+}
+
 function activateChannelStream(stream) {
+    // A channel's streams can show different robots (12-12): switching to one with another robot (or none) moves the panel.
+    if (stream && stream.bot_embed !== undefined && stream.username && _applyBotEmbed.robotNow !== undefined) {
+        const next = (stream.bot_embed && stream.bot_embed.robot_id) || null;
+        if (next !== _applyBotEmbed.robotNow) _applyBotEmbed(stream.bot_embed, stream.username);
+    }
     // NSFW age gate — block player init until viewer confirms
     if (stream.is_nsfw && !sessionStorage.getItem('nsfw-ok-stream-' + stream.id)) {
         currentStreamId = stream.id;
@@ -3233,6 +3253,7 @@ function _applyBotEmbed(botEmbed, username) {
     const phoneMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px) and (orientation: portrait)') : null;
     const player = document.getElementById('video-container');
     const robotId = botEmbed && botEmbed.robot_id ? botEmbed.robot_id : null;
+    _applyBotEmbed.robotNow = robotId;
     // Another robot (or none): its stage says again whether it has a game.
     if (slot && slot.classList && _applyBotEmbed.stageGame !== robotId) slot.classList.remove('is-stage-game');
     { const v = document.getElementById('video-container'); if (v && v.classList) v.classList.remove('is-stage-idle'); }   // a new frame starts awake

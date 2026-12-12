@@ -816,6 +816,15 @@ function _wsRenderPanel() {
                     </div>
                 </details>
 
+                <!-- The robot this stream shows (12-12, per-stream robots): hidden until Live answers with the streamer's robots -->
+                <details class="gl-fold" id="gl-bot-fold" hidden>
+                    <summary><i class="fa-solid fa-robot" aria-hidden="true"></i><span class="bc-sum-title">Robot on this stream</span><small class="bc-sum-val" id="gl-bot-sum">${_glBotSumText(ms, null)}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
+                    <div class="bc-ws-slot-settings-inner">
+                        <div id="gl-bot-picks"></div>
+                        <p class="muted gl-bot-hint">Each stream can show its own robot or Stage game: one robot here, a game on another stream, nothing on a third. Chat's !forward and !say drive the robot the live stream shows.</p>
+                    </div>
+                </details>
+
                 <!-- PowerChat overlay relay (shown only when PowerChat is connected) -->
                 <details class="gl-fold bc-ws-pc-only">
                     <summary><i class="fa-solid fa-bolt" aria-hidden="true"></i><span class="bc-sum-title">PowerChat overlay</span><small class="bc-sum-val" id="gl-pc-sum">${ms.slot_powerchat_relay !== 0 ? 'Relaying chat' : 'Not relaying'}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
@@ -959,6 +968,7 @@ function _wsRenderPanel() {
     _glPreviewWatch();
     ['bc-ws-resolution', 'bc-ws-fps', 'bc-ws-bitrate'].forEach((id) => document.getElementById(id)?.addEventListener('change', _glQSync));
     _glAutoTitleLoad(ms);
+    _glBotPicks(ms);
 
     // Async post-render: check device permissions
     // Corner/size selects are derived from the stored {x,y,w} fractions.
@@ -1061,6 +1071,69 @@ function _glAutoTitlePaint() {
     btn.setAttribute('aria-checked', _glAuto.enabled ? 'true' : 'false');
     btn.classList.toggle('is-on', !!_glAuto.enabled);
     if (state) state.textContent = _glAuto.enabled ? `every ${_glAuto.every_minutes} min` : 'off';
+}
+
+// ── The robot this stream shows (12-12, Maticus: "the robot or game per stream is important. as is i can't run two
+// robots"): the channel's (the default), one of the streamer's robots on OpenVibe.Bot, or none. Saved the moment it is
+// picked (PUT /api/streams/managed/:id { bot }), apart from the slot's other settings.
+function _glBotChoice(ms) {
+    let a = ms && ms.bot_attach;
+    if (typeof a === 'string') { try { a = JSON.parse(a); } catch { a = null; } }
+    if (!a || typeof a !== 'object' || !Object.prototype.hasOwnProperty.call(a, 'robot_id')) return 'channel';
+    return a.robot_id || 'none';
+}
+function _glBotSumText(ms, robots) {
+    const c = _glBotChoice(ms);
+    if (c === 'channel') return 'Same as your channel';
+    if (c === 'none') return 'None';
+    const r = (robots || []).find((x) => x.id === c);
+    return (r && r.name) || 'Its own robot';
+}
+async function _glBotPicks(ms) {
+    const fold = document.getElementById('gl-bot-fold');
+    const box = document.getElementById('gl-bot-picks');
+    if (!fold || !box || !ms) return;
+    let data;
+    try { data = await api('/streams/my-robots'); } catch { fold.hidden = true; return; }   // robots off on this site: no section
+    if (_wsState.selectedMs && _wsState.selectedMs.id !== ms.id) return;                    // another slot was picked meanwhile
+    const robots = Array.isArray(data.robots) ? data.robots : [];
+    if (!robots.length && !data.channel_robot_id) { fold.hidden = true; return; }           // no robots: nothing to choose
+    fold.hidden = false;
+    const nameOf = (id) => { const r = robots.find((x) => x.id === id); return (r && r.name) || 'Your robot'; };
+    const sum = document.getElementById('gl-bot-sum');
+    const paint = () => {
+        const now = _glBotChoice(ms);
+        const seg = document.createElement('div');
+        seg.className = 'ovk-seg gl-seg gl-bot-seg';
+        seg.setAttribute('role', 'radiogroup');
+        seg.setAttribute('aria-label', 'Robot on this stream');
+        const opts = [['channel', data.channel_robot_id ? `Channel's (${nameOf(data.channel_robot_id)})` : 'Channel\'s (none)'],
+            ...robots.map((r) => [r.id, r.name || 'Your robot']), ['none', 'None']];
+        for (const [value, label] of opts) {
+            const l = document.createElement('label');
+            const i = document.createElement('input');
+            i.type = 'radio'; i.name = 'gl-bot'; i.value = value; i.checked = now === value;
+            i.addEventListener('change', async () => {
+                if (!i.checked) return;
+                seg.setAttribute('aria-busy', 'true');
+                try {
+                    const r = await api(`/streams/managed/${ms.id}`, { method: 'PUT', body: { bot: value } });
+                    ms.bot_attach = r && r.managed_stream ? r.managed_stream.bot_attach : (value === 'channel' ? null : { robot_id: value === 'none' ? null : value });
+                    if (_wsState.selectedMs && _wsState.selectedMs.id === ms.id) _wsState.selectedMs.bot_attach = ms.bot_attach;
+                    toast(value === 'channel' ? 'This stream shows your channel\'s robot' : value === 'none' ? 'This stream shows no robot' : `This stream shows ${nameOf(value)}`, 'success');
+                } catch (e) { toast((e && e.message) || 'Could not change the robot', 'error'); }
+                paint();
+            });
+            const t = document.createElement('span');
+            t.textContent = label;
+            t.title = label;
+            l.append(i, t);
+            seg.append(l);
+        }
+        box.replaceChildren(seg);
+        if (sum) sum.textContent = _glBotSumText(ms, robots);
+    };
+    paint();
 }
 
 async function _glAutoTitleLoad(ms) {

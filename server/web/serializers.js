@@ -32,6 +32,8 @@ function publicManagedStream(ms) {
         ...ALWAYS_SECRET,
         // The streamer's home ZIP (weather widget) and the desk/PiP configuration are the owner's.
         'weather_zip', 'broadcast_settings', 'pip_defaults', 'pip_source_msid',
+        // Which robot a slot shows reaches viewers as its live stream's bot_embed (server/bot/embed.js), not as the row.
+        'bot_attach',
     ]);
 }
 
@@ -46,7 +48,7 @@ function publicChannel(ch) {
 /** A stream/session row (streams.* joined with its slot) as anyone may see it. */
 function publicStream(s) {
     if (!s || typeof s !== 'object') return s;
-    const out = omit(s, ALWAYS_SECRET);
+    const out = omit(s, [...ALWAYS_SECRET, 'managed_stream_bot_attach']);
     if (out.channel) out.channel = publicChannel(out.channel);
     return out;
 }
