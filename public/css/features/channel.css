@@ -2570,3 +2570,8 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
 .ai-tl-titles-h { font-size: .72rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); margin-bottom: 2px; }
 .ai-tl-title-ai { flex: none; align-self: center; padding: 1px 6px; border-radius: 999px; font-size: .7rem; font-weight: 700;
     color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+/* A game over the video while its player sits still (12-12, plan 10j; the owner on Maticus's cockpit: "immersion
+   breaker"): the stage's chips fade, and the player's bar with them, letting presses through to the game; the next touch
+   brings both back (the stage tells the page). */
+#video-container.is-stage-idle .video-overlay, #video-container.is-stage-idle:hover .video-overlay { opacity: 0; pointer-events: none; }

@@ -3234,6 +3234,7 @@ function _applyBotEmbed(botEmbed, username) {
     const robotId = botEmbed && botEmbed.robot_id ? botEmbed.robot_id : null;
     // Another robot (or none): its stage says again whether it has a game.
     if (slot && slot.classList && _applyBotEmbed.stageGame !== robotId) slot.classList.remove('is-stage-game');
+    { const v = document.getElementById('video-container'); if (v && v.classList) v.classList.remove('is-stage-idle'); }   // a new frame starts awake
 
     function stopFrame() {
         if (_botEmbedStop) { _botEmbedStop(); _botEmbedStop = null; }
@@ -3275,6 +3276,11 @@ function _applyBotEmbed(botEmbed, username) {
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
                 // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
                 video: () => document.querySelector('#video-container video'),
+                // The stage's chips fade while its player sits still (OpenVibe.Bot stage-view.js, 12-12): so does the player's bar.
+                onIdle: (on) => {
+                    const v = document.getElementById('video-container');
+                    if (v && v.classList) v.classList.toggle('is-stage-idle', !!on && _applyBotEmbed.mode === 'overlay');
+                },
                 onStage: (d) => {
                     // A game is drawn to the video's bottom edge: the layer reaches it, under the player's bar.
                     if (slot && d && d.game && slot.classList) slot.classList.add('is-stage-game');
