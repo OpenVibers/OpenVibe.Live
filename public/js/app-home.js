@@ -482,7 +482,7 @@ function _renderHeroStats(stats) {
     const open = false;
     wrap.innerHTML = `
         <div class="hero-stat-strip">${HEADLINE.map(chip).join('')}</div>
-        <p class="hero-stat-legend"><span><b>+</b> new in 7 days</span> · <span><b>%</b> vs the 7 days before</span> · <span><b>avg</b> over 24 h</span></p>
+        <p class="hero-stat-legend"><span><b>+</b> in 7 days</span> · <span><b>%</b> vs the week before</span> · <span><b>avg</b> per 24 h</span></p>
         <button type="button" class="hero-stat-more" id="hero-stat-more" aria-expanded="${open}" aria-controls="hero-stat-full">
             <span class="hero-stat-more-icon" aria-hidden="true"><i class="fa-solid fa-chart-simple"></i></span><span class="hero-stat-more-text"></span><i class="fa-solid fa-chevron-down hero-stat-more-chev" aria-hidden="true"></i>
         </button>
@@ -2134,7 +2134,7 @@ function streamCardHTML(s, isLive) {
                 ${(isLive && s.description) ? `<div class="stream-card-desc" title="Click to expand" onclick="event.preventDefault();event.stopPropagation();this.classList.toggle('expanded')">${esc(s.description)}</div>` : ''}
                 ${_cardAiHTML(s.ai_overview_short, s.ai_overview)}
                 <div class="stream-card-meta">
-                    ${s.category ? `<span class="stream-card-tag"${_catInferred(s) ? ' title="Category inferred by OpenVibe&#39;s AI from the stream"' : ''}>${esc(_capTag(s.category))}${_catInferred(s) ? '<span class="cat-inferred"> · inferred</span>' : ''}</span>` : ''}
+                    ${_catChipHtml(s.category, _catInferred(s), 'stream-card-tag')}
                     ${shown.length ? `<span class="stream-card-topics">${shown.map((t) => esc(_capTag(t))).join(' · ')}</span>` : ''}
                     <span class="stream-card-metaright">
                         ${isLive && s.started_at ? `<span class="stream-card-uptime" data-since="${esc(s.started_at)}"><i class="fa-solid fa-clock"></i> ${formatUptime(s.started_at)}</span>` : ''}
@@ -2700,7 +2700,7 @@ function _renderHomeStar(data) {
     const chips = [
         foreign ? `<span class="star-chip pink">${esc(lang.flag)} Streams in ${esc(lang.name)}</span>` : '',
         foreign ? `<span class="star-chip"><i class="fa-solid fa-language"></i> Chat auto-translated both ways</span>` : '',
-        s.category ? `<span class="star-chip"${_catInferred(s) ? ' title="Category inferred by OpenVibe&#39;s AI from the stream"' : ''}>${esc(_capTag(s.category))}${_catInferred(s) ? '<span class="cat-inferred"> · inferred</span>' : ''}</span>` : '',
+        _catChipHtml(s.category, _catInferred(s), 'star-chip'),
         (s.follower_count > 0) ? `<span class="star-chip gold"><i class="fa-solid fa-heart"></i> ${esc(String(s.follower_count))} follower${s.follower_count === 1 ? '' : 's'}</span>` : '',
     ].filter(Boolean).join('');
     const isLive = !!s.live;

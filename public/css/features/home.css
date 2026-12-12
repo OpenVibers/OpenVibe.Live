@@ -1778,6 +1778,8 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 @media (max-width: 1279px) { #page-home .hero-stats { min-height: 268px; } }
 @media (max-width: 1023px) { #page-home .hero-stats { min-height: 296px; } }
 @media (max-width: 699px) { #page-home .hero-stats { min-height: 366px; } }
+/* 12-12: on a phone the legend is one line and the gaps 4 px (the owner: "too much spacing"): strip 239 + legend 16 + link 44 + gaps. */
+@media (max-width: 640px) { #page-home .hero-stats { min-height: 308px; } }
 @media (max-height: 520px) and (orientation: landscape) { #page-home .hero-stats { min-height: 0; } }
 /* Across OpenVibe as a row of cards (12-11): the site and how many it had, the title in whole words (never "…"), the
    time, a picture where there is one; the row swipes on a phone and wraps into three columns on a wide screen; the
@@ -1811,4 +1813,15 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
    the width less the indent. */
 @media (max-width: 560px) {
     .section-header > span.muted { flex: 1 1 calc(100% - 34px); max-width: calc(100% - 34px); min-width: 0; }
+}
+
+/* A category chip's icon (12-12). */
+.cat-chip { display: inline-flex; align-items: center; gap: 5px; }
+.cat-chip > i { font-size: .85em; opacity: .85; }
+/* The stats on a phone (12-12, the owner: "too much spacing … misaligned"): in the page's own column (16 px gutters, like
+   everything above and below; the board broke out to 94vw), the legend on one line, the toggle close under it. */
+@media (max-width: 640px) {
+    #page-home .hero .hero-stats { width: 100%; left: auto; transform: none; gap: 4px; margin-bottom: 2px; }
+    #page-home .hero .hero-stat-legend { margin: 4px 0 0; font-size: .75rem; line-height: 1.35; }   /* over the hero's paragraph rule (16 px, 24 px under) */
+    #page-home .hero-stat-more, #page-home .hero-stat-more:hover { padding-top: 4px; padding-bottom: 4px; }
 }

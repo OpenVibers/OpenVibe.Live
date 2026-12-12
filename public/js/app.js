@@ -1613,6 +1613,23 @@ function _capTag(s) {
     }).join(' ');
 }
 
+// A category as a chip (12-12, the owner: "inferred … move that to a tooltip … IRL could be capitalized … add icons"):
+// its icon and its name in its own case ("IRL", "Just Chatting"); one OpenVibe's AI inferred says so in the tooltip only.
+const _CAT_ICON = {
+    irl: 'fa-camera', 'in real life': 'fa-camera', 'just chatting': 'fa-comments', chatting: 'fa-comments', talk: 'fa-microphone', podcast: 'fa-microphone',
+    gaming: 'fa-gamepad', games: 'fa-gamepad', game: 'fa-gamepad', music: 'fa-music', art: 'fa-palette', creative: 'fa-palette', drawing: 'fa-palette',
+    coding: 'fa-code', programming: 'fa-code', development: 'fa-code', 'software and game development': 'fa-code', tech: 'fa-microchip', technology: 'fa-microchip',
+    science: 'fa-flask', cooking: 'fa-utensils', food: 'fa-utensils', outdoors: 'fa-mountain-sun', hiking: 'fa-person-hiking', travel: 'fa-plane', nature: 'fa-leaf',
+    asmr: 'fa-headphones', robot: 'fa-robot', robots: 'fa-robot', robotics: 'fa-robot', pets: 'fa-paw', animals: 'fa-paw', news: 'fa-newspaper', crypto: 'fa-coins',
+    desktop: 'fa-desktop', mobile: 'fa-mobile-screen', browser: 'fa-globe', video: 'fa-video',
+};
+function _catIcon(cat) { return _CAT_ICON[String(cat || '').trim().toLowerCase()] || 'fa-hashtag'; }
+function _catChipHtml(cat, inferred, cls) {
+    if (!cat) return '';
+    const title = inferred ? ' title="Category inferred by OpenVibe&#39;s AI from the stream"' : '';
+    return `<span class="${cls} cat-chip"${title}><i class="fa-solid ${_catIcon(cat)}" aria-hidden="true"></i>${escapeHtml(_capTag(cat))}</span>`;
+}
+
 // Turn a UTC SQL timestamp ("YYYY-MM-DD HH:MM:SS") or ISO string into "x ago".
 function _aiTimeAgo(ts) {
     if (!ts) return '';
