@@ -5800,27 +5800,17 @@ function _processBcTtsAudioQueue() {
         const pitchShift = Number(msg.pitchShift || 0);
         if (typeof _setSoundSpeed === 'function') { _setSoundSpeed(audio, speedMod); }
         else { audio.playbackRate = Math.max(0.25, Math.min(4.0, speedMod)); audio.preservesPitch = true; }
-        // Use Web Audio API GainNode for volume — Audio.volume is unreliable on PipeWire/Steam Deck
-        try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
-            const source = ctx.createMediaElementSource(audio);
-            const gain = ctx.createGain();
-            gain.gain.value = volume;
-            if (pitchShift && typeof _createJunglePitchShifter === 'function') {
-                try {
-                    const shifter = _createJunglePitchShifter(ctx);
-                    shifter.setPitchOffset(pitchShift / 100);
-                    source.connect(shifter.input);
-                    shifter.output.connect(gain).connect(ctx.destination);
-                } catch { source.connect(gain).connect(ctx.destination); }
-            } else {
-                source.connect(gain).connect(ctx.destination);
-            }
-            const cleanup = () => { URL.revokeObjectURL(url); try { ctx.close(); } catch {} _bcTtsAudioPlaying = false; _processBcTtsAudioQueue(); };
-            audio.onended = cleanup;
-            audio.onerror = cleanup;
-            audio.play().catch(cleanup);
-        } catch {
+        // chat.js's one player (loaded first): the clip plays to its real end on a phone too (12-12, see _sfxPlay).
+        if (typeof _sfxPlay === 'function') {
+            _sfxPlay(audio, { volume, pitchShift }, (err) => {
+                try { URL.revokeObjectURL(url); } catch { }
+                if (err && err.kind === 'media' && !msg._forceDataUrl) { msg._forceDataUrl = true; _bcTtsAudioQueue.unshift(msg); }
+                _bcTtsAudioPlaying = false;
+                _processBcTtsAudioQueue();
+            });
+            return;
+        }
+        {
             // Fallback to Audio.volume if Web Audio API unavailable
             audio.volume = volume;
             audio.onended = () => { URL.revokeObjectURL(url); _bcTtsAudioPlaying = false; _processBcTtsAudioQueue(); };
