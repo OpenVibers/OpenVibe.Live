@@ -213,7 +213,7 @@
         } catch { return null; }
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, video = null, win = typeof window !== 'undefined' ? window : null }) {
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -408,10 +408,21 @@
             shapeSent = text;
             reply({ type: 'ov-bot-video', width: w, height: h });
         };
-        const shapeLoad = () => { shapeSent = ''; sendShape(); };
-        if (video && typeof frame.addEventListener === 'function') frame.addEventListener('load', shapeLoad);
-        const shapeTimer = video && typeof win.setInterval === 'function' ? win.setInterval(sendShape, 2000) : 0;   // a new <video> after a reconnect
+        // How much of the frame's foot the page's own controls cover (12-12, Maticus: a stage's join card sat under the
+        // player's scrub bar): the stage keeps its sheets and chips above it. Sent with the shape, when it changes.
+        let safeSent = -1;
+        const sendSafe = () => {
+            if (typeof safeBottom !== 'function') return;
+            const px = Math.max(0, Math.round(Number(safeBottom()) || 0));
+            if (px === safeSent) return;
+            safeSent = px;
+            reply({ type: 'ov-bot-safe', bottom: px });
+        };
+        const shapeLoad = () => { shapeSent = ''; safeSent = -1; sendShape(); sendSafe(); };
+        if ((video || safeBottom) && typeof frame.addEventListener === 'function') frame.addEventListener('load', shapeLoad);
+        const shapeTimer = (video || safeBottom) && typeof win.setInterval === 'function' ? win.setInterval(() => { sendShape(); sendSafe(); }, 2000) : 0;   // a new <video> after a reconnect; the bar's height
         if (video) sendShape();
+        sendSafe();
         return () => {
             deactivate();
             win.removeEventListener('message', onMessage);

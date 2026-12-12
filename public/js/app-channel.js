@@ -3276,6 +3276,12 @@ function _applyBotEmbed(botEmbed, username) {
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
                 // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
                 video: () => document.querySelector('#video-container video'),
+                // A game reaches the video's foot, under the player's bar: the stage keeps its sheets and chips above the bar.
+                safeBottom: () => {
+                    if (!slot || !slot.classList || !slot.classList.contains('is-stage-game') || !player || !player.querySelector) return 0;
+                    const bar = player.querySelector('.video-overlay');
+                    return bar && bar.getBoundingClientRect ? bar.getBoundingClientRect().height : 0;
+                },
                 // The stage's chips fade while its player sits still (OpenVibe.Bot stage-view.js, 12-12): so does the player's bar.
                 onIdle: (on) => {
                     const v = document.getElementById('video-container');
