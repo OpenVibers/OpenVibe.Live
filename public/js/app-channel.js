@@ -123,13 +123,12 @@ function _isInferredCategory(row) { return !!(row && row.ai_category && row.ai_c
 function _setCategoryBadge(el, value, inferred) {
     if (!el) return;
     const device = { desktop: 'Streams from a computer', mobile: 'Streams from a phone', browser: 'Streams from a browser' }[String(value || '').toLowerCase()];
-    el.textContent = device || _capTag(value);
+    el.textContent = '';
+    if (typeof _catIcon === 'function' && !device) { const ic = document.createElement('i'); ic.className = `fa-solid ${_catIcon(value)}`; ic.setAttribute('aria-hidden', 'true'); el.append(ic); }
+    el.append(document.createTextNode(device || _capTag(value)));
     el.classList.toggle('is-inferred', !!inferred);
+    // An inferred category says so in its tooltip only (12-12, the owner: "move that to a tooltip").
     if (inferred && !device) {
-        const mark = document.createElement('span');
-        mark.className = 'cat-inferred';
-        mark.textContent = ' · auto';
-        el.append(mark);
         el.title = "Category inferred by OpenVibe's AI from the stream";
     } else {
         el.removeAttribute('title');

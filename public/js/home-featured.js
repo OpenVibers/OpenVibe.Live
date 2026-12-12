@@ -145,7 +145,7 @@
                     <div class="hf-top">
                         <span class="hf-live" title="Featured live stream"><i class="fa-solid fa-circle"></i> LIVE</span>
                         <span class="hf-viewers" title="Watching now"><i class="fa-solid fa-eye"></i> ${viewers.toLocaleString()}</span>
-                        ${canPlay ? '' : `<span class="hf-preview-note" title="${constrained() ? 'Saving data: a new frame every few seconds' : 'A new frame every few seconds; open the stream to watch it live'}">${constrained() ? 'Frames · saving data' : 'Live frames'}</span>`}
+                        ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
                             ${canPlay ? `<button type="button" class="hf-sound" aria-pressed="${st.unmuted}" aria-label="${st.unmuted ? 'Mute' : 'Unmute'}" title="${st.unmuted ? 'Mute' : 'Unmute'}"><i class="fa-solid ${st.unmuted ? 'fa-volume-high' : 'fa-volume-xmark'}"></i></button>` : ''}
                             <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i class="fa-solid fa-xmark"></i></button>
@@ -156,7 +156,7 @@
                         <span class="hf-who">
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
                             <b>${escText('@' + (s.username || s.display_name || ''))}</b>
-                            ${s.category ? `<span class="hf-tag"${inferred ? ' title="Category inferred by OpenVibe&#39;s AI from the stream"' : ''}>${escText(s.category)}${inferred ? '<span class="cat-inferred"> · inferred</span>' : ''}</span>` : ''}
+                            ${typeof _catChipHtml === 'function' ? _catChipHtml(s.category, inferred, 'hf-tag') : (s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : '')}
                             ${up ? `<span class="hf-up"><i class="fa-solid fa-clock"></i> ${escText(up)}</span>` : ''}
                         </span>
                     </div>

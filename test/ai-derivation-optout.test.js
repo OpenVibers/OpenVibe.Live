@@ -188,7 +188,7 @@ async function check(name, fn) {
         assert.strictEqual(modelCalls.length, 1);
     });
 
-    await check('the channel page marks an AI-inferred category "auto", and a chosen one plain', () => {
+    await check('the channel page says an AI-inferred category in its tooltip only (12-12), and a chosen one plain', () => {
         const src = fs.readFileSync(path.join(__dirname, '../public/js/app-channel.js'), 'utf8');
         const start = src.indexOf('function _isInferredCategory(');
         const end = src.indexOf('\n}\n', src.indexOf('function _setCategoryBadge(')) + 3;
@@ -200,12 +200,12 @@ async function check(name, fn) {
             set title(v) { this.attrs.title = v; }
             removeAttribute(k) { delete this.attrs[k]; }
         }
-        const ctx = { document: { createElement: () => new El() }, _capTag: (x) => x.charAt(0).toUpperCase() + x.slice(1) };
+        const ctx = { document: { createElement: () => new El(), createTextNode: (t) => ({ textContent: String(t) }) }, _capTag: (x) => x.charAt(0).toUpperCase() + x.slice(1) };
         vm.createContext(ctx);
         vm.runInContext(`${src.slice(start, end)}\nthis.set = _setCategoryBadge; this.inferred = _isInferredCategory;`, ctx);
         const el = new El();
         ctx.set(el, 'gaming', ctx.inferred({ category: 'gaming', ai_category: 'gaming' }));
-        assert.strictEqual(el.textContent, 'Gaming · auto');
+        assert.strictEqual(el.textContent, 'Gaming', 'no word on the chip (the owner: "move that to a tooltip")');
         assert.ok(el.cls.has('is-inferred') && /inferred by OpenVibe/.test(el.attrs.title));
         const chosen = new El();
         ctx.set(chosen, 'irl', ctx.inferred({ category: 'irl', ai_category: null }));

@@ -49,7 +49,7 @@ assert.deepStrictEqual(halves(baseline(2, 0, 0)), ['is-flat:24 h', 'is-up:first'
 // One builder for the board and the poller, and a legend in words.
 assert.match(src, /const recDelta = _heroRecentDeltaHTML;/, 'the board uses the shared builder');
 assert.match(src, /const html = _heroRecentDeltaHTML\(rec, key === 'hoursWatched' \? 'h' : ''\);/, 'the poller rebuilds the same pair');
-assert.match(src, /<p class="hero-stat-legend"><span><b>\+<\/b> new in 7 days<\/span> · <span><b>%<\/b> vs the 7 days before<\/span> · <span><b>avg<\/b> over 24 h<\/span><\/p>/, 'the legend says what the halves mean');
+assert.match(src, /<p class="hero-stat-legend"><span><b>\+<\/b> in 7 days<\/span> · <span><b>%<\/b> vs the week before<\/span> · <span><b>avg<\/b> per 24 h<\/span><\/p>/, 'the legend says what the halves mean, on one line on a phone (12-12)');
 
 // The board: each chart metric once, and visitors are one chip (the same table was "Visitors" and "Anons").
 // (The 24-hour viewers line opens the Watching chart too: it is a picture of that metric, not another number.)
