@@ -46,5 +46,11 @@ assert.ok(/typeof OVCapture\.light !== 'function'\) return;/.test(studio), 'noth
 assert.ok(/ws\.send\(JSON\.stringify\(\{ type: 'picture', state: d\.state \}\)\)/.test(studio), 'the studio tells the server');
 assert.ok(/_stopBroadcastLight\(ss\);\n\s*_teardownAudioMixer\(ss\);/.test(studio), 'the watcher stops with the stream');
 assert.ok(/_watchBroadcastLight\(ss\);\n\s*ss\.statsPollPending = true;/.test(studio), 'and follows a new camera');
-console.log('camera dark: viewers told when the picture is all black, late joiners too; the studio warns and reports');
+// The preview before going live (ui-note #637): what to try when it stays black, and it stops with the preview.
+const workspace = read('public/js/broadcast-workspace.js');
+assert.ok(/_glPvGuard\(stream, mode\);\n\s*_glPvLight\(stream\);/.test(workspace), 'the preview watches its light');
+assert.ok(workspace.includes("'Your picture is black. Uncover the lens, turn a light on, or try the other camera.'"), 'and says what to try, as text');
+assert.ok(/if \(_glPv\.stopLight\) \{ _glPv\.stopLight\(\); _glPv\.stopLight = null; \}\n\s*if \(_glPv\.guard\)/.test(workspace), 'it stops with the preview');
+assert.ok(/If the preview stays black, uncover the lens/.test(read('docs/go-live-in-your-browser.md')), 'the guide says it too (ui-note #638)');
+console.log('camera dark: viewers told when the picture is all black, late joiners too; the studio and the preview warn, the guide says what to try');
 process.exit(0);

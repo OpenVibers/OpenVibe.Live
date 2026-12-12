@@ -3486,6 +3486,10 @@ html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
 .gl-pv-note { position: relative; margin: 0; padding: 0 18px; font-size: 0.84rem; text-align: center; color: var(--text-secondary); }
 .gl-pv-note:empty { display: none; }
 .gl-preview[data-state="on"] .gl-pv-note { display: none; }
+/* What to try when the preview stays black or very dark (broadcast-workspace.js _glPvLight, ui-note #637). */
+.gl-pv-light { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 3; width: max-content; max-width: calc(100% - 24px); margin: 0; padding: 8px 12px; border-radius: 10px; background: rgba(8, 10, 16, 0.82); color: #fde68a; font-size: 0.84rem; line-height: 1.35; text-align: center; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4); }
+.gl-pv-light[data-state="black"] { color: #fecaca; }
+.gl-pv-light[hidden] { display: none; }
 .gl-pv-chips { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none; }
 .gl-pv-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; max-width: 100%; padding: 0 10px; border-radius: 999px; font-size: 0.76rem; font-weight: 650;
     color: #fff; background: rgba(8, 12, 20, .62); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }

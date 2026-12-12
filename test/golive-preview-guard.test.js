@@ -50,7 +50,7 @@ function page({ testing = false, rect = { width: 320, top: 100, bottom: 400 } } 
     };
     env.window = { OVCapture: env.OVCapture, innerHeight: 800 };
     vm.createContext(env);
-    vm.runInContext(`${fn('_glPvMeter')}\n${fn('_glPvGuard')}\nthis._glPvGuard = _glPvGuard;`, env);
+    vm.runInContext(`${fn('_glPvMeter')}\n${fn('_glPvLight')}\n${fn('_glPvGuard')}\nthis._glPvGuard = _glPvGuard;`, env);   // 12-12: the camera that comes back is watched for light too
     return { env, calls, video };
 }
 

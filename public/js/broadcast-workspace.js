@@ -1410,6 +1410,7 @@ function _glPreviewHTML(mode) {
             ${audioOnly ? img || '<div class="gl-pv-still"><i class="fa-solid fa-microphone" aria-hidden="true"></i><span>Viewers hear you, with the picture you choose under How you stream.</span></div>'
                 : '<video id="gl-preview-video" muted playsinline autoplay aria-label="Your camera, as viewers will see it"></video>'}
             <p class="gl-pv-note" id="gl-pv-note">${audioOnly ? '' : 'Allow the camera below to see yourself here.'}</p>
+            <p class="gl-pv-light" id="gl-pv-light" role="status" hidden></p>
             <div class="gl-pv-chips">
                 ${audioOnly ? '' : '<span class="gl-pv-chip"><i class="fa-solid fa-video" aria-hidden="true"></i><span data-pick-for="bc-create-camera" data-pick-default="Your camera">Your camera</span></span>'}
                 ${mode === 'camera_only' ? '' : '<span class="gl-pv-chip gl-pv-mic" title="Your microphone level"><i class="fa-solid fa-microphone" aria-hidden="true"></i><span class="gl-pv-lvl" aria-hidden="true"><i id="gl-pv-lvl"></i></span></span>'}
@@ -1457,6 +1458,7 @@ function _glPreviewStop() {
     _glPv.raf = 0;
     if (_glPv.ctx) { try { _glPv.ctx.close(); } catch { /* */ } _glPv.ctx = null; }
     if (_glPv.stopMeter) { _glPv.stopMeter(); _glPv.stopMeter = null; }
+    if (_glPv.stopLight) { _glPv.stopLight(); _glPv.stopLight = null; }
     if (_glPv.guard) { try { _glPv.guard.stop(); } catch { /* */ } _glPv.guard = null; }
     if (_glPv.stream) { _glPv.stream.getTracks().forEach((t) => { try { t.stop(); } catch { /* */ } }); _glPv.stream = null; }
     _glPv.key = '';
@@ -1544,6 +1546,7 @@ async function _glPreviewStart(key) {
         if (note) note.textContent = '';
         _glPvMeter(stream, mode);
         _glPvGuard(stream, mode);
+        _glPvLight(stream);
     } catch (err) {
         _glPv.failed = key;
         const note = document.getElementById('gl-pv-note');
@@ -1553,6 +1556,30 @@ async function _glPreviewStart(key) {
         _glPv.starting = false;
         if (_glPv.pending) { _glPv.pending = false; _glPreviewSync(); }
     }
+}
+
+/**
+ * How much the preview's camera sees (12-12; VOD 6908 was five minutes of black; ui-note #637: "no recovery hint if
+ * the preview stays black"). OVCapture.light (openvibe-shared 4.419.0; nothing before) says black or very dark once it
+ * has held a few seconds, and the preview says what to try, over the picture, before anyone goes live.
+ */
+function _glPvLight(stream) {
+    if (_glPv.stopLight) { _glPv.stopLight(); _glPv.stopLight = null; }
+    const hint = document.getElementById('gl-pv-light');
+    if (hint) { hint.hidden = true; hint.textContent = ''; }
+    if (!window.OVCapture || typeof OVCapture.light !== 'function' || !stream || !stream.getVideoTracks().length) return;
+    try {
+        _glPv.stopLight = OVCapture.light(stream, (d) => {
+            const el = document.getElementById('gl-pv-light');
+            if (!el) return;
+            if (d.state === 'ok') { el.hidden = true; el.textContent = ''; return; }
+            el.dataset.state = d.state;
+            el.textContent = d.state === 'black'
+                ? 'Your picture is black. Uncover the lens, turn a light on, or try the other camera.'
+                : 'Your picture is very dark. Turn a light on or face a window.';
+            el.hidden = false;
+        });
+    } catch { _glPv.stopLight = null; }
 }
 
 /** The preview's microphone meter, on the stream the preview shows now. */
@@ -1590,6 +1617,7 @@ function _glPvGuard(stream, mode) {
             const v = document.getElementById('gl-preview-video');
             if (v) { v.srcObject = next; v.play().catch(() => { /* muted autoplay: allowed */ }); }
             if (fresh.getAudioTracks().length) _glPvMeter(next, mode);
+            _glPvLight(next);
             console.log('[Go live] The preview camera came back');
         },
     });
