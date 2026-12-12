@@ -1211,6 +1211,10 @@ html[data-ov-motion=off] .star-petals{display: none}
     .hero-stat-strip .hero-stat-label { grid-row: 2; grid-column: 1 / -1; font-size: 0.75rem; }
     .hero-stat-strip .hero-stat-delta { grid-row: 3; grid-column: 1 / -1; justify-self: start; font-size: 0.75rem; padding: 1px 6px; }
     .hero-stat-strip .hero-stat-delta em { display: none; }
+    /* The chart glyph sits in the tile's corner, not after the word: a label spans the tile (12-12, 360 px: "STREAMERS …"
+       and "WATCH HRS …" were cut by the glyph after them). */
+    .hero-stat-strip .hero-stat { position: relative; }
+    .hero-stat-strip .hero-stat-chart-hint { position: absolute; top: 9px; right: 8px; margin: 0; }
 }
 @media (max-width: 359px) {
     .hero-stat-strip .hero-stat > i { display: none; }
