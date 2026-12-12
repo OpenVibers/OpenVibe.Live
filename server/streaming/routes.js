@@ -568,7 +568,9 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         // `hide_ai_overview` rides along on the channel row spread above.
         try {
             const _ov = pollOnly ? null : await db.getStreamerOverview(channel.user_id);
-            publicChannel.ai_overview = (_ov && (_ov.overview || _ov.overview_short)) || null;
+            // A row stored as the AI's JSON before the write path unwrapped it reads as its prose (12-12).
+            const _ovText = (_ov && (_ov.overview || _ov.overview_short)) || null;
+            publicChannel.ai_overview = _ovText ? (db.aiTextFromJson(_ovText).text || null) : null;
         } catch { publicChannel.ai_overview = null; }
         delete publicChannel.weather_zip;
         delete publicChannel.stream_key;

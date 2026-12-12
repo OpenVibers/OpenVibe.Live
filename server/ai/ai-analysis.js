@@ -127,9 +127,12 @@ async function generateStreamerOverview(userId) {
             await db.markStreamerOverviewRefused(userId, rule);
         },
     });
-    const text = o && o.overview;
+    // An answer whose overview is itself the JSON (12-12: stored and shown as {"line":…,"overview":…}) gives its prose.
+    const unwrapped = db.aiTextFromJson ? db.aiTextFromJson(o && o.overview) : { text: o && o.overview, line: null };
+    const text = unwrapped.text;
     if (!text) return null;
     const overview = String(text).slice(0, 4000);
+    if (o && typeof o.line !== 'string' && unwrapped.line) o.line = unwrapped.line;
     try {
         await db.upsertStreamerOverview(userId, {
             overview,
