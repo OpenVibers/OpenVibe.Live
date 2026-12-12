@@ -47,13 +47,27 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 
 ## Pictures
 
-Every episode gets one picture of its own: a funny editorial illustration of what was talked about, made from the
-episode's title, topics, takes and recap, and stored in OpenVibe.Media at 1200×630. It is the Rundown's card in the
-feed; until it exists (or when it is refused) the stream's own thumbnail is the fallback.
+Every episode gets one picture of its own, stored in OpenVibe.Media at 1200×630: the stream's own most interesting
+moments laid as prints over a funny editorial illustration of what was talked about (the owner, 12-12: "a variety of
+frames that it deems interesting combined together with the ai image generation tools"). It is the Rundown's card in
+the feed; until it exists (or when it is refused) the stream's own thumbnail is the fallback.
+
+- **The moments.** `server/rundown/art.js` takes up to eight seconds worth a look: the episode's best takes by score
+  (a little way into each), the AI's moments (`ai_moments`), then where people clipped, two minutes apart at least; an
+  even spread over the episode fills the rest. Media's `object.frames` job cuts those frames from the public recording
+  (`legacy:live:vod:<vod_id>`; a private recording gives none), asked again with the same `Idempotency-Key` until it
+  is done (a queued job waits five minutes, it is not an attempt). The three most interesting are kept: never black, a
+  white flash or a flat card, never a near-copy of one already kept (entropy and sharpness, a difference hash).
+- **The picture.** With art, the art fills the card and the frames sit on its right as tilted prints. Without art, the
+  best frame blurred and dimmed is the ground under two or three prints (one frame alone fills the card). Frames alone
+  make a picture at once when the art cannot be had (no image route, AI off or past its budget, the month's cap); the
+  row says `art: …` and the art is asked for again after six hours, doubling, up to six times, while the frames picture
+  stays shown, then replaced by frames and art together.
 
 - **The words decide first.** The episode's text goes through `server/ai/explicit.js` before any prompt leaves Live. A
-  `sex_acts` or `minor_sexual` text, and any text that mentions a minor, is **refused**: no picture is requested, no
-  prompt is sent, and the row says why. The prompt itself also forbids a real person's likeness, text/letters/logos,
+  `sex_acts` or `minor_sexual` text is **refused**: no picture at all, no prompt is sent, and the row says why. Text
+  that mentions a minor (a baby's cameo, a kid on the call) gets the stream's own frames and no AI art: nothing is drawn
+  of a child (12-12; it was refused outright before, and six episodes had no picture). The prompt itself also forbids a real person's likeness, text/letters/logos,
   sexual content, minors, gore, drugs and firearms; it asks for symbolic, cartoonish objects rather than faces.
 - **One per episode.** `rundown_pictures` (migration `0042`) has the stream id as its key. The desk queues a row when
   it writes an episode; a second write never makes a second picture, and an episode deleted with its write-up takes

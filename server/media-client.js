@@ -334,6 +334,42 @@ async function getJob(jobId, opts = {}) {
     return await request('GET', `/jobs/${encodeURIComponent(jobId)}`, { ...opts, base: API_V2_BASE });
 }
 
+/**
+ * Queue a media job of this app (Media's POST /api/v2/:app/jobs) → { job }. The Idempotency-Key makes asking again
+ * answer the same job, so a caller can poll by asking (Live's Rundown art asks for its frames this way).
+ */
+async function createJob({ type, object_id, params } = {}, { idempotencyKey = null, ...opts } = {}) {
+    const headers = idempotencyKey ? { 'Idempotency-Key': String(idempotencyKey) } : {};
+    return await request('POST', '/jobs', { body: { type, object_id, params }, headers, ...opts, base: API_V2_BASE });
+}
+
+/** An object's metadata through the v2 objects API (a med_… id or legacy:<app>:<kind>:<id>) → { object } */
+async function getObjectV2(id, opts = {}) {
+    return await request('GET', `/objects/${encodeURIComponent(id)}`, { ...opts, base: API_V2_BASE });
+}
+
+/**
+ * An object's bytes (GET /api/v2/:app/objects/:id/download follows to its public or signed location) → Buffer.
+ * For small pictures only: more than maxBytes is refused without keeping it.
+ */
+async function objectBytes(id, { timeoutMs = 30000, maxBytes = 25 * 1024 * 1024 } = {}) {
+    const auth = await _authHeader({});
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const res = await fetch(`${API_V2_BASE}/objects/${encodeURIComponent(id)}/download`, { headers: { ...auth }, signal: ctrl.signal, redirect: 'follow' });
+        if (!res.ok) throw new MediaApiError(`Media answered ${res.status} for the object's bytes`, res.status, null);
+        const len = Number(res.headers.get('content-length'));
+        if (len && len > maxBytes) throw new MediaApiError('The object is larger than asked for', 413, null);
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > maxBytes) throw new MediaApiError('The object is larger than asked for', 413, null);
+        return buf;
+    } catch (err) {
+        if (err instanceof MediaApiError) throw err;
+        throw new MediaApiError(ctrl.signal.aborted ? `Media timed out after ${timeoutMs}ms (object bytes)` : `Media unreachable (object bytes): ${err.message}`, 0, null);
+    } finally { clearTimeout(timer); }
+}
+
 async function createClip({ vod_id, start_s, end_s, title, user_id, ...extra } = {}, opts = {}) {
     return await request('POST', '/clips', { body: { vod_id, start_s, end_s, title, user_id, ...extra }, ...opts });
 }
@@ -542,7 +578,7 @@ module.exports = {
     // recordings
     putRecording, getRecording, closeRecording,
     // clips
-    createClip, getClip, listClips, updateClip, deleteClip, recutClip, trimClip, getJob,
+    createClip, getClip, listClips, updateClip, deleteClip, recutClip, trimClip, getJob, createJob, getObjectV2, objectBytes,
     // files + thumbnails
     uploadFile, getFileMeta, deleteFile, getObject, listObjects,
     uploadThumbnail, generateThumbnail,
