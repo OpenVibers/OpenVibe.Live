@@ -2744,6 +2744,41 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
     body.bc-studio-on #bc-chat-sidebar { right: 188px; }
     body.bc-studio-on #bc-chat-sidebar::before { right: -188px; }
 }
+/* On its side (12-12, Maticus, GrassBot 2:54: "full screen video with chat/USERS visable"): the picture stays full
+   screen; the chat is a see-through column down the right under the top bar, with Chat and Viewers tabs at its head;
+   the controls move to the left edge, Flip nearest it. Upright, nothing changes. */
+.bcs-side-tabs { display: none; }
+@media (orientation: landscape) and (max-height: 520px) {
+    body.bc-studio-on #bc-chat-sidebar {
+        top: calc(52px + env(safe-area-inset-top, 0px)); bottom: 0; left: auto; right: 0;
+        width: min(36vw, 320px); height: auto; max-height: none;
+        padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) 0;
+        background: linear-gradient(to right, transparent, rgba(0,0,0,0.46) 16%);
+    }
+    body.bc-studio-on #bc-chat-sidebar::before { display: none; }
+    body.bc-studio-on #bc-chat-messages {
+        -webkit-mask-image: linear-gradient(to bottom, transparent, #000 14%); mask-image: linear-gradient(to bottom, transparent, #000 14%);
+    }
+    body.bc-studio-on #bc-chat-messages .chat-msg { max-width: 100%; }
+    .bcs-side-tabs { display: flex; gap: 4px; padding: 0 10px 6px 18px; flex: none; }
+    .bcs-side-tab {
+        display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px;
+        border: 1px solid rgba(255,255,255,0.2); background: rgba(0,0,0,0.45); color: #fff; font: inherit; font-size: .82rem; font-weight: 700; cursor: pointer;
+    }
+    .bcs-side-tab[aria-selected="true"] { background: #fff; color: #111; border-color: transparent; }
+    .bcs-side-tab:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+    .bcs-side-n:empty { display: none; }
+    .bcs-side-n { font-variant-numeric: tabular-nums; opacity: .8; }
+    body.bc-studio-on.bcs-side-viewers #bc-chat-messages { display: none; }
+    body.bc-studio-on.bcs-side-viewers #bc-chat-sidebar .chat-users-panel.open {
+        display: block !important; position: static; flex: 1; min-height: 0; overflow: auto; padding: 0 10px 6px 18px;
+        background: none; border: 0; box-shadow: none; max-height: none; width: auto;
+    }
+    body.bc-studio-on #bc-chat-sidebar .chat-users-panel .chat-users-header { display: none; }
+    body.bc-studio-on #bc-chat-sidebar .chat-users-row { padding: 4px 0; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.85); }
+    body.bc-studio-on #bc-chat-sidebar .chat-users-row a { color: inherit; }
+    .bcs-rail { left: max(8px, env(safe-area-inset-left, 0px)); right: auto; direction: ltr; }
+}
 
 .bcs-sheet-wrap {
     position: fixed; inset: 0; z-index: 1300; display: flex; align-items: flex-end; justify-content: center;

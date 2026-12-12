@@ -23,7 +23,7 @@
     const st = {
         root: null, micOff: false, camOff: false, torch: false, chatHidden: false, busy: false, viewer: null, viewerMute: 0,
         dismissedFor: null, hadLocal: false, sheet: null, confirm: null, parked: [], cameras: 0, lastFocus: null,
-        choices: [], startingSince: 0, healthOpen: false,
+        choices: [], startingSince: 0, healthOpen: false, side: 'chat', usersTimer: 0,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -456,6 +456,44 @@
         });
     }
 
+    // ── On its side: the chat as a column, and who is watching (12-12, Maticus, GrassBot 2:54: "when going live in
+    // landscape mode, would be nice for the streamer to have full screen video with chat/USERS visable") ──
+    // Two tabs at the column's head (shown sideways only, broadcast.css): Chat, and Viewers, the chat's own list of who
+    // is here (its get-users answer, drawn by chat.js into the open .chat-users-panel), asked again every 10 s while shown.
+    function askUsers() {
+        try { if (typeof chatWs !== 'undefined' && chatWs && chatWs.readyState === 1) chatWs.send(JSON.stringify({ type: 'get-users' })); } catch { /* the chat is reconnecting */ }
+        setTimeout(refresh, 900);   // the tab's count, once the answer is drawn
+    }
+    function sideShow(which) {
+        st.side = which === 'viewers' ? 'viewers' : 'chat';
+        document.body.classList.toggle('bcs-side-viewers', st.side === 'viewers');
+        const panel = document.querySelector('#bc-chat-sidebar .chat-users-panel');
+        if (panel) panel.classList.toggle('open', st.side === 'viewers');
+        clearInterval(st.usersTimer);
+        st.usersTimer = 0;
+        if (st.side === 'viewers') { askUsers(); st.usersTimer = setInterval(askUsers, 10000); }
+        const tabs = $('bcs-side-tabs');
+        if (tabs) for (const b of tabs.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.side === st.side));
+    }
+    function sideTabs() {
+        const side = $('bc-chat-sidebar');
+        if (!side || $('bcs-side-tabs')) return;
+        const tab = (which, ico, label) => el('button', { type: 'button', role: 'tab', class: 'bcs-side-tab', 'data-side': which, 'aria-selected': String(which === 'chat'), onclick: () => sideShow(which) },
+            icon(ico), el('span', { text: label }), which === 'viewers' ? el('b', { class: 'bcs-side-n', id: 'bcs-side-n', text: '' }) : null);
+        side.prepend(el('div', { class: 'bcs-side-tabs', id: 'bcs-side-tabs', role: 'tablist', 'aria-label': 'Beside the picture' },
+            tab('chat', 'fa-comment', 'Chat'), tab('viewers', 'fa-users', 'Viewers')));
+        sideShow('chat');
+    }
+    function sideTabsGone() {
+        clearInterval(st.usersTimer);
+        st.usersTimer = 0;
+        document.body.classList.remove('bcs-side-viewers');
+        const panel = document.querySelector('#bc-chat-sidebar .chat-users-panel');
+        if (panel) panel.classList.remove('open');
+        const tabs = $('bcs-side-tabs');
+        if (tabs) tabs.remove();
+    }
+
     // ── The overlay ──
     function railButton(act, ico, label, onClick) {
         return el('button', { type: 'button', class: 'bcs-btn', 'data-act': act, onclick: onClick },
@@ -501,10 +539,12 @@
         if (v) v.play().catch(() => {});
         const msgs = $('bc-chat-messages');
         if (msgs) msgs.scrollTop = msgs.scrollHeight;
+        sideTabs();
         loadCameras().then(() => refresh(), () => {});
         refresh();
     }
     function unmount() {
+        sideTabsGone();
         if (window.OVViewerPlaces) OVViewerPlaces.close();
         closeHealth();
         closeSheet();
@@ -562,6 +602,15 @@
 
     /** Brings the overlay up to date with the page (once a second, and after every action). */
     function refresh() {
+        // The Viewers tab counts the list it shows (the chat's get-users answer, chat.js _chatUsersData); before one came, the
+        // stream's own count from the top pill.
+        {
+            const n = $('bcs-side-n');
+            let c = '';
+            try { if (typeof _chatUsersData !== 'undefined' && _chatUsersData) c = String((_chatUsersData.logged || []).length + (Number(_chatUsersData.anonCount) || 0)); } catch { /* chat.js not here */ }
+            if (!c) { const v = document.querySelector('#bcs-viewers b'); c = v ? v.textContent : ''; }
+            if (n) n.textContent = c;
+        }
         applyTracks();
         syncDesktopButtons();
         if (!st.root) return;
