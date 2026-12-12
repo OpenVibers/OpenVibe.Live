@@ -3305,7 +3305,7 @@ function _applyBotEmbed(botEmbed, username) {
     function withWindow(fn) {
         if (window.OVWindow) return fn();
         let sc = document.getElementById('ov-window-script');
-        if (!sc) { sc = document.createElement('script'); sc.id = 'ov-window-script'; sc.async = true; sc.src = '/shared/ov-window.js'; document.head.appendChild(sc); }
+        if (!sc) { sc = document.createElement('script'); sc.id = 'ov-window-script'; sc.async = true; sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-window.js') : '/shared/ov-window.js'; document.head.appendChild(sc); }
         sc.addEventListener('load', () => { if (window.OVWindow) fn(); }, { once: true });
     }
     function openWindow() {

@@ -761,7 +761,7 @@ function _recordHistory(pageId) {
         const send = () => { try { window.OpenVibeHistory.record(entry, { token: decodeURIComponent(tok) }); } catch { /* */ } };
         if (window.OpenVibeHistory) return send();
         if (document.getElementById('ov-history-loader')) return;
-        const sc = document.createElement('script'); sc.id = 'ov-history-loader'; sc.async = true; sc.src = '/shared/history.js'; sc.onload = send;
+        const sc = document.createElement('script'); sc.id = 'ov-history-loader'; sc.async = true; sc.src = (window.ov && ov.url) ? ov.url('/shared/history.js') : '/shared/history.js'; sc.onload = send;
         document.head.appendChild(sc);
     }, 1800);
 }
@@ -787,7 +787,7 @@ function _loadSsoClient() {
     if (window.OpenVibeSSO) return Promise.resolve(window.OpenVibeSSO);
     if (_ssoClientPromise) return _ssoClientPromise;
     _ssoClientPromise = new Promise((resolve) => {
-        const sc = document.createElement('script'); sc.async = true; sc.src = '/shared/sso-client.js';
+        const sc = document.createElement('script'); sc.async = true; sc.src = (window.ov && ov.url) ? ov.url('/shared/sso-client.js') : '/shared/sso-client.js';
         sc.onload = () => resolve(window.OpenVibeSSO || null); sc.onerror = () => resolve(null);
         document.head.appendChild(sc);
     });
@@ -2638,7 +2638,7 @@ function loadShipped() {
         const done = () => resolve(window.OpenVibeShipped || null);
         if (existing) { existing.addEventListener('load', done); existing.addEventListener('error', done); setTimeout(done, 8000); return; }
         const sc = document.createElement('script');
-        sc.src = '/shared/shipped.js';
+        sc.src = (window.ov && ov.url) ? ov.url('/shared/shipped.js') : '/shared/shipped.js';
         sc.defer = true;
         sc.setAttribute('data-ov-shipped-src', '');
         sc.onload = done;

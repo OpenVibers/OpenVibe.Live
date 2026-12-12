@@ -34,6 +34,9 @@ const RECHECK_MS = 2000;
 const HASH_LEN = 12;
 // Directories whose files are versioned in documents and loadable through the manifest.
 const MANIFEST_DIRS = ['js', 'css', 'fragments'];
+/** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
+const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
+    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js'];
 // The first-paint subset of style.css (server/web/critical-css.js): generated, not a file in public/.
 const critical = require('./critical-css');
 const glyphHtml = require('./glyphs-html');
@@ -187,6 +190,14 @@ function manifest() {
             }
         };
         walk(dir);
+    }
+    // The Shared files this site's own scripts load by themselves (not through the navbar, which carries its own
+    // revisions): ov.url() gives them their content hash. Bare, Cloudflare and the browser kept a release's old copy
+    // for up to ten minutes and ran it beside the new search.js (12-12: the home's feed glimpse loaded ov-home.js
+    // first, so the menu Feed drew 4.406.0's card head after 4.408.0 was live).
+    for (const urlPath of SHARED_LOADED) {
+        const h = hashOf(urlPath);
+        if (h) out[urlPath] = h;
     }
     _manifest = out;
     _manifestAt = now;
@@ -506,7 +517,7 @@ function staticHeaders(res) {
 }
 
 module.exports = {
-    PUBLIC_DIR, MANIFEST_MARK,
+    PUBLIC_DIR, MANIFEST_MARK, SHARED_LOADED,
     setSharedDir, hashOf, versioned, manifest, clientRelease, rewriteHtml, document, features, featuresFor, routeAssets, renderRoute, fragment, cspReportOnly,
     versionedStatic, staticHeaders, setNoCache, setImmutable, serveCoreCss, firstPaintCss, CORE_CSS, FIRST_PAINT_ROUTES,
     _findPrevious: findPrevious,

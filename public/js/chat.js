@@ -2108,7 +2108,7 @@ function _linkCardReady() {
     if (!_linkCardLoad) {
         _linkCardLoad = new Promise((resolve) => {
             const sc = document.createElement('script');
-            sc.src = '/shared/ov-linkcard.js'; sc.async = true;
+            sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-linkcard.js') : '/shared/ov-linkcard.js'; sc.async = true;
             sc.onload = () => resolve(window.OVLinkCard || null);
             // A failed load is tried again after five minutes, not on every line that carries an address.
             sc.onerror = () => { setTimeout(() => { _linkCardLoad = null; }, 300000); resolve(null); };

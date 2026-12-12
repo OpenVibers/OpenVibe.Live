@@ -14,7 +14,7 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 const homeHtml = read('public/fragments/home.html');
 assert.ok(/id="hero-latest" data-ov-shipped="latest" data-service="live" href="\/updates"/.test(homeHtml), 'the hero one-liner is the shared view');
 const app = read('public/js/app.js');
-assert.ok(app.includes("sc.src = '/shared/shipped.js'") && app.includes("sc.setAttribute('data-ov-shipped-src', '')"), 'shipped.js from this site\'s own /shared/ pin, with the footer\'s marker');
+assert.ok(app.includes("ov.url('/shared/shipped.js')") && app.includes("sc.setAttribute('data-ov-shipped-src', '')"), 'shipped.js from this site\'s own /shared/ pin (by its content hash, 12-12), with the footer\'s marker');
 assert.ok(/shipped\.log\(container, \{ service: 'live'/.test(app), '/updates is the shared log');
 const home = read('public/js/app-home.js');
 assert.ok(home.includes('shipped.appendDays(container, entries, false)') && !home.includes("api('/updates"), 'home Recent Changes uses the shared renderer, not the git log');
