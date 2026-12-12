@@ -103,6 +103,23 @@ console.warn = () => {};
         assert.strictEqual((await call('PUT', `/managed/${plain}`, { labels: ['gore'] })).status, 400, 'the setup refuses an unknown label');
         ok('the setup writes the slot and the live session follows');
 
+        // Mature (is_nsfw) and the 18+ label are one setting (12-12, the owner: "why is my stream even marked 18+ … i dont
+        // have my stream set to mature"; the slot had the 18+ label while Mature said off).
+        r = await call('PUT', `/managed/${plain}`, { labels: ['language', '18+'] });
+        assert.strictEqual(Number(r.body.managed_stream.is_nsfw), 1, 'the 18+ label turns Mature on');
+        r = await call('PUT', `/managed/${plain}`, { is_nsfw: 0 });
+        assert.deepStrictEqual([Number(r.body.managed_stream.is_nsfw), labelsOf(r.body.managed_stream).labels], [0, ['language']], 'Mature off takes the label off');
+        r = await call('PUT', `/managed/${plain}`, { is_nsfw: 1 });
+        assert.ok(labelsOf(r.body.managed_stream).labels.includes('18+'), 'Mature on puts the label on');
+        await db.run('UPDATE managed_streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: ['18+'], suggested: [] }), plain]);
+        await db.run('UPDATE streams SET content_labels = ? WHERE id = ?', [JSON.stringify({ labels: ['18+'], suggested: [] }), streamId]);
+        r = await call('PUT', `/managed/${plain}`, { is_nsfw: 0, labels: [] });
+        assert.deepStrictEqual([Number(r.body.managed_stream.is_nsfw), labelsOf(r.body.managed_stream).labels], [0, []], 'the owner\'s case: one switch off clears both');
+        live = await call('GET', `/${streamId}`);
+        assert.deepStrictEqual(labelsOf(live.body.stream).labels, [], 'and the stream that is live now');
+        ok('Mature and 18+ are one setting');
+        await call('PUT', `/managed/${plain}`, { labels: ['language', 'spoilers'] });   // back as the next check expects
+
         // A signed-out viewer sees the same labels: nothing is hidden from anyone by the label itself.
         const anon = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/channel/labels/live`).then((x) => x.json());
         assert.deepStrictEqual(labelsOf(anon.streams.find((s) => Number(s.id) === streamId)).labels, ['language', 'spoilers'], 'a signed-out visitor gets the chip data');
