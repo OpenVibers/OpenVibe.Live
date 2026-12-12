@@ -131,6 +131,13 @@ async function check(name, fn) {
         // The Controllers tab (12-01): Bot's setup view for gamepads and flight sticks.
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'controllers'), 'controllers');
         assert.strictEqual(BotEmbed.iframeAttrs(SIM, { mode: 'controllers' }).src, 'https://openvibe.bot/panel/rob_sim123/embed?mode=controllers&video=0');
+        // Controllers keeps the controls on the video (12-12, Maticus: the game vanished and the stick stopped driving).
+        {
+            const page = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-channel.js'), 'utf8');
+            assert.match(page, /\} else if \(mode === 'controllers' && slot\) \{\n\s+\/\/ [^\n]*\n\s+slot\.hidden = false;\n\s+_applyBotEmbed\.frame = mountIn\(slot, 'overlay', false\);\n\s+box\.hidden = false;\n\s+if \(section\) section\.hidden = false;\n\s+mountSetup\(box\);/, 'the controls on the video, the setup under it');
+            assert.match(page, /if \(_botSetupStop\) \{ _botSetupStop\(\); _botSetupStop = null; \}/, 'a change of place stops both');
+            assert.match(page, /pageEl\.classList\.toggle\('ch-bot-overlay', mode === 'overlay' \|\| mode === 'controllers'\)/);
+        }
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'window'), 'window', 'a computer may pop the panel out');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, 'window', { phone: true }), 'panel', 'a phone keeps it in the Robot tab');
         assert.strictEqual(BotEmbed.effectiveMode(SIM, null, { phone: true }), 'overlay', 'a phone starts with the controls on the video, so the chat keeps its room');
@@ -228,7 +235,7 @@ async function check(name, fn) {
     const page = () => {
         const dom = fakeDom();
         const loads = [];
-        const env = { BotEmbed: undefined, _botEmbedStop: null, currentUser: null, api: async () => ({}), document: { getElementById: (id) => (id === 'ch-bot-container' ? dom.container : null) } };
+        const env = { BotEmbed: undefined, _botEmbedStop: null, _botSetupStop: null, currentUser: null, api: async () => ({}), document: { getElementById: (id) => (id === 'ch-bot-container' ? dom.container : null) } };
         const disposers = [];
         env.window = { ov: true };
         env.ov = {

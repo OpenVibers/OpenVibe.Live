@@ -3215,6 +3215,7 @@ function _channelFooter(live) {
 // Where the controls go is the viewer's choice (on the video / under the video / hidden), kept in localStorage
 // per channel and robot and beating the streamer's default from bot_embed.controls_mode.
 let _botEmbedStop = null;
+let _botSetupStop = null;   // the controller setup's frame, under the video beside the controls on it (Controllers)
 function _applyBotEmbed(botEmbed, username) {
     const box = document.getElementById('ch-bot-container');
     if (!box) return;
@@ -3238,6 +3239,21 @@ function _applyBotEmbed(botEmbed, username) {
 
     function stopFrame() {
         if (_botEmbedStop) { _botEmbedStop(); _botEmbedStop = null; }
+        if (_botSetupStop) { _botSetupStop(); _botSetupStop = null; }
+    }
+    // Controllers (12-12, Maticus: "when i click on Controllers, the game disappears and no robot control"): the setup
+    // opens under the video in its own frame while the controls stay on the video, so the game and the driving go on.
+    // Both frames are Bot's and share the controller setup (its own storage), so a change applies at once.
+    function mountSetup(container) {
+        const frame = BotEmbed.mount(container, botEmbed, { mode: 'controllers', toggleSection: true });
+        if (frame && typeof BotEmbed.listen === 'function') {
+            _botSetupStop = BotEmbed.listen({
+                frame, botEmbed,
+                requestTicket: async () => ({ message: 'Drive with the controls on the video.' }),
+                onOpenPanel: () => _applyBotEmbed.choose('panel'),
+            });
+        }
+        return frame;
     }
     function clear(container) {
         if (!container) return;
@@ -3352,7 +3368,7 @@ function _applyBotEmbed(botEmbed, username) {
         pageEl.classList.toggle('ch-bot-panel', underVideo);
         pageEl.classList.toggle('ch-bot-compact', mode === 'compact');
         // The controls over the picture: the sound's tap layer lets presses through to them (channel.css).
-        pageEl.classList.toggle('ch-bot-overlay', mode === 'overlay');
+        pageEl.classList.toggle('ch-bot-overlay', mode === 'overlay' || mode === 'controllers');   // Controllers keeps them on the video
         pageEl.classList.toggle('ch-bot-chat', underVideo && !robotPane);
         if (tabs && tabs.querySelectorAll) {
             for (const b of tabs.querySelectorAll('[data-bot-tab]')) {
@@ -3459,6 +3475,13 @@ function _applyBotEmbed(botEmbed, username) {
             clear(box);
             box.hidden = true;
             if (section) section.hidden = false;
+        } else if (mode === 'controllers' && slot) {
+            // The controls stay on the video (the game, the driving); the setup goes under it.
+            slot.hidden = false;
+            _applyBotEmbed.frame = mountIn(slot, 'overlay', false);
+            box.hidden = false;
+            if (section) section.hidden = false;
+            mountSetup(box);
         } else if (mode === 'panel' || mode === 'compact' || mode === 'controllers') {
             if (slot) { clear(slot); slot.hidden = true; }
             box.hidden = false;
