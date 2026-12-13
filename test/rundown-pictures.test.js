@@ -326,6 +326,13 @@ setRun();
     const m1 = await sharp(one).metadata();
     assert.deepStrictEqual([m1.width, m1.height], [1200, 630], 'one frame fills the card');
     assert.strictEqual(await art.compose({}), null, 'nothing to draw is null');
+    // Square art alone (FLUX answers square) is kept whole over a blurred copy, never cut to the card.
+    const square = await sharp({ create: { width: 400, height: 400, channels: 3, background: '#e76f51' } }).png().toBuffer();
+    const sq = await sharp(await art.compose({ art: square })).raw().toBuffer({ resolveWithObject: true });
+    assert.deepStrictEqual([sq.info.width, sq.info.height], [1200, 630]);
+    const px = (x, y) => sq.data[(y * sq.info.width + x) * sq.info.channels];
+    assert.ok(Math.abs(px(600, 315) - 0xe7) <= 3, 'the art itself in the middle');
+    assert.ok(px(10, 315) < 0xe7 * 0.8, 'a darker blurred ground at the sides');
     const s11 = await stream('Moments');
     await writeEpisode(s11, 'moments');
     await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, mentions, said_at)
