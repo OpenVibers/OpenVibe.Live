@@ -1837,3 +1837,6 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 @media (min-width: 1280px) { #page-home .hero-stats { min-height: 188px; } }
 
 /* 12-12: the empty Live Now when only 18+ streams are live (the home leaves them out, L1): a quiet line under it. */
+
+/* A name's @handle beside it when the two differ (12-13): quiet, after the name. */
+.star-handle { font-weight: 500; font-size: .62em; color: var(--text-muted, #8a96aa); letter-spacing: 0; }

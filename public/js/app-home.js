@@ -2734,7 +2734,7 @@ function _renderHomeStar(data) {
                 </div>
                 <div class="star-body">
                     <div class="star-kicker"><i class="fa-solid fa-star"></i> ${s.rotates ? 'Star of the day' : 'Featured streamer'}</div>
-                    <h3 class="star-name"><a href="${esc(path)}" onclick="return handleLinkClick(event, '${esc(path)}')">${name}</a>${foreign && lang.code === 'ja' ? '<span class="star-jp">OpenVibeの看板配信者 — ようこそ！</span>' : ''}</h3>
+                    <h3 class="star-name"><a href="${esc(path)}" onclick="return handleLinkClick(event, '${esc(path)}')">${name}${s.username && s.display_name && s.display_name.trim().toLowerCase() !== String(s.username).toLowerCase() ? ` <span class="star-handle">@${esc(s.username)}</span>` : ''}</a>${foreign && lang.code === 'ja' ? '<span class="star-jp">OpenVibeの看板配信者 — ようこそ！</span>' : ''}</h3>
                     <div class="star-chips">${chips}</div>
                 </div>
                 <div class="star-more" id="star-more" hidden>

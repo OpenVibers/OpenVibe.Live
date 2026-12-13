@@ -190,3 +190,6 @@
     .dsc-toggle-text small { font-size: .75rem; }
 }
 .rs-lite .dsc-toggle-count::after { animation: none !important; opacity: 0; }
+
+/* A name's @handle beside it when the two differ (12-13). */
+.dsc-h { font-weight: 500; font-size: .85em; color: var(--text-muted, #8a96aa); }
