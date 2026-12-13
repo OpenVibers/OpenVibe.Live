@@ -16,6 +16,8 @@ const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const stats = { network: 0, fallback: 0 };
 
 const enabled = () => process.env.ANALYTICS_SOURCE === 'network';
+/** The larger of Network's figure and Live's stored one (Chat's), or null when neither knows. */
+const most = (a, b) => (a == null && b == null ? null : Math.max(Number(a) || 0, Number(b) || 0));
 
 async function summaryFor(userId, days, { fetchImpl = globalThis.fetch } = {}) {
     if (!enabled()) return null;
@@ -33,14 +35,16 @@ async function summaryFor(userId, days, { fetchImpl = globalThis.fetch } = {}) {
     } catch { stats.fallback++; return null; }
     if (!body || !body.full || !Array.isArray(body.streams)) { stats.fallback++; return null; }
     const local = new Map();
-    const q = db.getDb().prepare('SELECT stream_id, new_followers, clips_created, coins_earned FROM stream_analytics WHERE stream_id = ?');
+    // 12-13: the chat figures too. Network's come from live.stream.ended, sent before Chat's totals are back (Live writes
+    // them a moment later, setStreamAnalyticsChatTotals), so every stream there had 0 messages; Live's stored ones are Chat's.
+    const q = db.getDb().prepare('SELECT stream_id, new_followers, clips_created, coins_earned, unique_chatters, total_messages FROM stream_analytics WHERE stream_id = ?');
     for (const s of body.streams) { const row = await q.get(s.stream_id); if (row) local.set(s.stream_id, row); }
     const streams = body.streams.map((s) => {
         const l = local.get(s.stream_id) || {};
         return {
             id: s.stream_id, title: s.title, category: s.category, started_at: s.started_at, ended_at: s.ended_at, duration_seconds: s.duration_seconds,
-            peak_viewers: s.peak_viewers ?? null, viewer_count: null, avg_viewers: s.avg_viewers ?? null, unique_chatters: s.unique_chatters ?? null,
-            total_messages: s.messages ?? null, total_watch_minutes: s.watch_minutes ?? null,
+            peak_viewers: s.peak_viewers ?? null, viewer_count: null, avg_viewers: s.avg_viewers ?? null, unique_chatters: most(s.unique_chatters, l.unique_chatters),
+            total_messages: most(s.messages, l.total_messages), total_watch_minutes: s.watch_minutes ?? null,
             new_followers: l.new_followers ?? null, clips_created: l.clips_created ?? null, coins_earned: l.coins_earned ?? null,
         };
     });
@@ -57,8 +61,8 @@ async function summaryFor(userId, days, { fetchImpl = globalThis.fetch } = {}) {
             total_duration_seconds: t.stream_seconds || 0,
             peak_viewers: t.peak_viewers || 0,
             avg_viewers_per_stream: t.avg_viewers || 0,
-            total_messages: t.messages || 0,
-            total_unique_chatters: t.unique_chatters || 0,
+            total_messages: Math.max(t.messages || 0, sum('total_messages')),
+            total_unique_chatters: Math.max(t.unique_chatters || 0, sum('unique_chatters')),
             total_watch_minutes: t.watch_minutes || 0,
             total_new_followers: sum('new_followers'),
             total_clips: sum('clips_created'),
