@@ -54,7 +54,7 @@ const server = require('../server/streaming/broadcast-server');
 
     // The joining viewer, the player's note, the studio's speech reset, the keyframe pace (in the code).
     const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
-    assert.ok(/if \(room\._videoPaused\) this\.safeSend\(ws, \{ type: 'video-paused', paused: true \}\)/.test(read('server/streaming/broadcast-server.js')), 'a viewer joining mid-pause is told');
+    assert.ok(read('server/streaming/broadcast-server.js').includes("this.safeSend(ws, { type: 'video-paused', paused: !!room._videoPaused });"), 'a viewer joining (or joining again) is told either way');
     const player = read('public/js/stream-player.js');
     assert.ok(/case 'video-paused':/.test(player) && /function _showCameraPausedNote/.test(player));
     assert.ok(/textContent = 'Camera paused/.test(player), 'the note is text, never markup');

@@ -30,6 +30,17 @@ try {
     assert.deepStrictEqual(said(), [true, false], 'a dark picture is a picture: the note goes');
     server._notePictureLight(3276, room, 'nonsense');
     assert.deepStrictEqual(said(), [true, false], 'anything else is ignored');
+    // 12-13 (stream 3321): a black the studio stops confirming ends after 45 s; one it keeps saying stands.
+    server._notePictureLight(3321, room, 'black');
+    const at = room._pictureAt;
+    server._expirePictureLight(3321, room, at + 44000);
+    assert.strictEqual(room._pictureBlack, true, 'said within 45 s: it stands');
+    server._expirePictureLight(3321, room, at + 46000);
+    assert.strictEqual(room._pictureBlack, false, 'no word for 45 s: not black any more');
+    assert.deepStrictEqual(said().slice(-2), [true, false], 'and the viewers hear it is back');
+    server._notePictureLight(3321, room, 'ok');
+    server._expirePictureLight(3321, room, Date.now() + 600000);
+    assert.deepStrictEqual(said().slice(-2), [true, false], 'nothing to expire when not black');
 } finally {
     console.log = log;
 }
@@ -37,13 +48,18 @@ try {
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 const srv = read('server/streaming/broadcast-server.js');
 assert.ok(/case 'picture':\s*\n(?:\s*\/\/.*\n)*\s*if \(client\.role === 'broadcaster'\) this\._notePictureLight\(client\.streamId, room, msg\.state\);/.test(srv), 'only the broadcaster says it');
-assert.ok(/if \(room\._pictureBlack\) this\.safeSend\(ws, \{ type: 'picture-dark', black: true \}\)/.test(srv), 'a viewer joining meanwhile is told');
+assert.ok(srv.includes("this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack });"), 'a viewer joining (or joining again) is told either way');
+assert.ok(/room\.broadcaster = ws;\n(?:\s*\/\/.*\n)*\s*if \(room\._pictureBlack\) this\._notePictureLight\(streamId, room, 'ok'\);/.test(srv), 'a studio that connects again starts clear');
+assert.ok(/this\._notePicturePause\(streamId, room, report\);\n\s*this\._expirePictureLight\(streamId, room\);/.test(srv), 'staleness is checked with the ingest health');
 const player = read('public/js/stream-player.js');
 assert.ok(/case 'picture-dark':\s*\n(?:\s*\/\/.*\n)*\s*if \(msg\.black\) _showCameraDarkNote\(\); else _hideCameraDarkNote\(\);/.test(player));
 assert.ok(/words\.textContent = 'The streamer\\'s camera shows only black right now/.test(player), 'the note is text, never markup');
 const studio = read('public/js/broadcast.js');
 assert.ok(/typeof OVCapture\.light !== 'function'\) return;/.test(studio), 'nothing before the Shared release that has light()');
-assert.ok(/ws\.send\(JSON\.stringify\(\{ type: 'picture', state: d\.state \}\)\)/.test(studio), 'the studio tells the server');
+assert.ok(studio.includes("ws.send(JSON.stringify({ type: 'picture', state }))"), 'the studio tells the server');
+assert.ok(studio.includes("const state = document.hidden && d.state === 'black' ? 'ok' : d.state;"), 'never black from a hidden tab');
+assert.ok(/else if \(now - \(ss\._lightSentAt \|\| 0\) < 15000\) return;/.test(studio), 'said again every 15 s');
+assert.ok(/if \(ss\._lightState === 'black' && ws && ws\.readyState === WebSocket\.OPEN\) \{ try \{ ws\.send\(JSON\.stringify\(\{ type: 'picture', state: 'ok' \}\)\)/.test(studio), 'a stopped watcher takes its black with it');
 assert.ok(/_stopBroadcastLight\(ss\);\n\s*_teardownAudioMixer\(ss\);/.test(studio), 'the watcher stops with the stream');
 assert.ok(/_watchBroadcastLight\(ss\);\n\s*ss\.statsPollPending = true;/.test(studio), 'and follows a new camera');
 // The preview before going live (ui-note #637): what to try when it stays black, and it stops with the preview.

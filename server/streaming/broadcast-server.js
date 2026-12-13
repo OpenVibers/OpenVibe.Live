@@ -45,6 +45,9 @@ async function agentRowForStream(stream) {
     try { return await require('../agent-streams/service').getByManagedStreamId(stream.managed_stream_id); } catch { return null; }
 }
 
+// How long a black picture stands without the studio saying so again (it says its light every 15 s; 12-13).
+const PICTURE_STALE_MS = 45000;
+
 class BroadcastServer extends EventEmitter {
     constructor() {
         super();
@@ -333,6 +336,10 @@ class BroadcastServer extends EventEmitter {
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
             }
             room.broadcaster = ws;
+            // A studio that connects again says its light afresh within seconds: a black from its last connection never
+            // outlives it (12-13: stream 3321 said black at 06:49 and never heard it was back).
+            if (room._pictureBlack) this._notePictureLight(streamId, room, 'ok');
+            room._pictureAt = 0;
             console.log(`[Broadcast] Broadcaster connected: stream ${streamId} (${user.username})`);
             this._startIngestHealth(streamId, room);
             require('./stream-history').broadcasterBack(streamId).catch(() => {});
@@ -366,9 +373,11 @@ class BroadcastServer extends EventEmitter {
             if (room.broadcaster && room.broadcaster.readyState === WebSocket.OPEN) {
                 this.safeSend(ws, { type: 'broadcaster-ready', peerId });
             }
-            // Joining while the picture is paused: say so at once rather than show a still.
-            if (room._videoPaused) this.safeSend(ws, { type: 'video-paused', paused: true });
-            if (room._pictureBlack) this.safeSend(ws, { type: 'picture-dark', black: true });
+            // Joining, or joining again after a dropped socket, hears both at once, either way (12-13: Maticus on the owner's
+            // stream 3321 kept "shows only black" over a picture until he refreshed: his socket had missed "back", and a
+            // join only ever said "paused" or "black", never that they had ended).
+            this.safeSend(ws, { type: 'video-paused', paused: !!room._videoPaused });
+            this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack });
         }
 
         // Send welcome
@@ -595,6 +604,7 @@ class BroadcastServer extends EventEmitter {
             last = { at, video: h.video, audio: h.audio };
             this.safeSend(ws, report);
             this._notePicturePause(streamId, room, report);
+            this._expirePictureLight(streamId, room);
         }, 5000);
         if (room._ingestTimer.unref) room._ingestTimer.unref();
     }
@@ -619,11 +629,23 @@ class BroadcastServer extends EventEmitter {
     /** The camera shows only black (the studio's OVCapture.light): players say so, and say when it is back. */
     _notePictureLight(streamId, room, state) {
         if (!['black', 'dark', 'ok'].includes(state)) return;
+        room._pictureAt = Date.now();
         const black = state === 'black';
         if (black === !!room._pictureBlack) return;
         room._pictureBlack = black;
         console.log(`[Broadcast] stream ${streamId}: the camera ${black ? 'shows only black' : 'shows a picture again'}`);
         room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'picture-dark', black }));
+    }
+
+    /**
+     * A black the studio stopped confirming ends (12-13): the studio says its light every 15 s, so one not heard for
+     * PICTURE_STALE_MS is a studio that stopped watching or lost the change. Saying nothing beats saying black over a
+     * picture.
+     */
+    _expirePictureLight(streamId, room, now = Date.now()) {
+        if (!room || !room._pictureBlack || !room._pictureAt || now - room._pictureAt <= PICTURE_STALE_MS) return;
+        console.log(`[Broadcast] stream ${streamId}: no word on the camera's light for ${Math.round((now - room._pictureAt) / 1000)} s, so not black any more`);
+        this._notePictureLight(streamId, room, 'ok');
     }
 
     _stopIngestHealth(room) {
