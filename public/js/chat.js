@@ -6524,7 +6524,10 @@ function _chatSurfaceRgb() {
     try {
         for (const id of ['chat-messages', 'global-chat-messages', 'bc-chat-messages', 'offline-chat-messages']) {
             let el = document.getElementById(id);
-            if (!el || !el.isConnected) continue;
+            // Only a list on screen (12-13, Codex's note #443): a hidden one first in this order (the live chat's, on
+            // an offline channel page) gave the white page behind it, and names passed there but not on the visible
+            // Cloud surface (#e8eef8: #8155e4 at 4.14:1, #4c7f98 at 3.76:1).
+            if (!el || !el.isConnected || !el.getClientRects().length) continue;
             while (el && el.nodeType === 1) {
                 const c = _rgbOfCss(getComputedStyle(el).backgroundColor);
                 if (c && c[3] > 0.5) { found = c.slice(0, 3); break; }
