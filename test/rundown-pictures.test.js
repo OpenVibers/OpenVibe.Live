@@ -311,6 +311,16 @@ setRun();
     assert.strictEqual(out.status, 'frames');
     const r10 = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s10]);
     assert.deepStrictEqual([r10.status, Number(r10.attempts)], ['pending', 0], 'waiting is not an attempt');
+    // Its frames asked for, it is finished before a fresh episode is started, even one due earlier.
+    const s10b = await stream('Fresh and due earlier');
+    const e10b = await writeEpisode(s10b, 'fresh');
+    await pictures.ensure({ id: s10b, user_id: goose }, { id: goose }, e10b, []);
+    await db.run("UPDATE rundown_pictures SET next_attempt_at = '2000-01-01 00:00:00' WHERE stream_id = ?", [s10b]);
+    await db.run("UPDATE rundown_pictures SET next_attempt_at = '2000-01-02 00:00:00' WHERE stream_id = ?", [s10]);
+    await db.run("UPDATE rundown_pictures SET status = 'done' WHERE status = 'pending' AND stream_id NOT IN (?, ?)", [s10, s10b]);
+    let picked = null; setFrames(() => { picked = 'asked'; return { state: 'waiting', why: 'the frames job is running' }; });
+    out = await pictures.tick();
+    assert.strictEqual(out.stream_id, s10, 'the waiting one first');
     art.framesOf = realFramesOf;
     media.uploadFile = realUpload;
     setRun();

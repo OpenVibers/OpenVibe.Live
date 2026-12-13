@@ -47,7 +47,7 @@ const MAX_ATTEMPTS = 4;                 // the fifth failure is final: a broken 
 const BASE_BACKOFF_MS = 15 * 60 * 1000;
 const MAX_BACKOFF_MS = 6 * 3600 * 1000;
 const CLAIM_MS = 5 * 60 * 1000;         // a worker that dies after claiming is retried after this
-const FRAMES_WAIT_MS = 5 * 60 * 1000;   // Media's frames job still queued or running: ask again (same key) after this
+const FRAMES_WAIT_MS = 60 * 1000;       // Media's frames job still queued or running: ask again (same key) after this (a job takes seconds)
 const ART_RETRY_MS = 6 * 3600 * 1000;   // a picture made from frames alone asks for its art again after this, doubling
 const ART_MAX_BACKOFF_MS = 4 * 86400 * 1000;
 const MAX_ART_ATTEMPTS = 6;
@@ -354,7 +354,9 @@ async function tick({ force = false, streamId = null } = {}) {
         let row;
         if (streamId) row = await db.get("SELECT * FROM rundown_pictures WHERE stream_id = ? AND status IN ('pending','working')", [Number(streamId)]);
         else if (force) row = await db.get("SELECT * FROM rundown_pictures WHERE status IN ('pending','working') ORDER BY next_attempt_at ASC, stream_id ASC LIMIT 1");
-        else row = await db.get("SELECT * FROM rundown_pictures WHERE status IN ('pending','working') AND next_attempt_at <= ov_now() ORDER BY next_attempt_at ASC, stream_id ASC LIMIT 1");
+        // An episode whose frames Media has been asked for is finished before another is started (12-13: with 70 waiting,
+        // every frames job was asked for first and the first cover with frames came an hour later).
+        else row = await db.get("SELECT * FROM rundown_pictures WHERE status IN ('pending','working') AND next_attempt_at <= ov_now() ORDER BY (CASE WHEN error LIKE 'frames:%' THEN 0 ELSE 1 END), next_attempt_at ASC, stream_id ASC LIMIT 1");
         if (row) {
             const claimed = await db.run("UPDATE rundown_pictures SET status = 'working', next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND status = ?",
                 [plus(CLAIM_MS), row.stream_id, row.status]);
