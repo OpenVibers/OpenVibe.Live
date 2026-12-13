@@ -357,8 +357,18 @@ async function objectBytes(id, { timeoutMs = 30000, maxBytes = 25 * 1024 * 1024 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-        const res = await fetch(`${API_V2_BASE}/objects/${encodeURIComponent(id)}/download`, { headers: { ...auth }, signal: ctrl.signal, redirect: 'follow' });
+        let res = await fetch(`${API_V2_BASE}/objects/${encodeURIComponent(id)}/download`, { headers: { ...auth }, signal: ctrl.signal, redirect: 'follow' });
         if (!res.ok) throw new MediaApiError(`Media answered ${res.status} for the object's bytes`, res.status, null);
+        // A private object's download answers { url } (a signed, short-lived address) rather than redirecting: fetch it, over
+        // Media's internal address (12-13: the Rundown covers read that JSON as a picture and found no frames).
+        if (/json/i.test(String(res.headers.get('content-type') || ''))) {
+            const where = await res.json().catch(() => null);
+            const href = where && (where.url || where.download_url);
+            if (!href) throw new MediaApiError('Media gave no address for the bytes', 502, null);
+            const u = new URL(href, MEDIA_PUBLIC_URL);
+            res = await fetch(`${MEDIA_URL}${u.pathname}${u.search}`, { signal: ctrl.signal, redirect: 'follow' });
+            if (!res.ok) throw new MediaApiError(`Media answered ${res.status} for the object's bytes`, res.status, null);
+        }
         const len = Number(res.headers.get('content-length'));
         if (len && len > maxBytes) throw new MediaApiError('The object is larger than asked for', 413, null);
         const buf = Buffer.from(await res.arrayBuffer());
