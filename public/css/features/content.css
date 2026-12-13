@@ -494,7 +494,10 @@ a.cf-recap-band:hover .cf-recap-sub { text-decoration: underline; text-underline
     .cf-head { flex-wrap: nowrap; align-items: flex-start; }
     .cf-head-text { flex: 1 1 0; }
     .cf-head-actions { flex: none; flex-direction: column; align-items: flex-end; gap: 6px; }
-    .cf-chips { flex-wrap: wrap; }
+    /* 12-13 (Codex's note #708): wrapped, AI Moments sat alone on a second line and pushed the first card down. One rail
+       that scrolls sideways (the last chip shows in part while there is more), so the cards start a line higher. */
+    .cf-chips { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; position: relative; }
+    .cf-chips::-webkit-scrollbar { display: none; }
     .cf-chip { flex: none; min-height: 34px; padding: 0 12px; font-size: 0.84rem; }
 }
 
