@@ -6,7 +6,8 @@
  * scripts/import-live-comments.js) — and /api/comments (media-proxy/comments.js) is an adapter over
  * the thread of EntityRef { service: 'live', type: 'vod'|'clip', id }.
  *
- * Calls go to Community's /api/v1/comments with Live's service token (audience openvibe.community):
+ * Calls go to Community's /api/v1/comments through openvibe-sdk/community (12-12, plan 10r(b): every site's comment
+ * threads through the one shared client), with Live's service token (audience openvibe.community):
  *   community.comment.write     resolve a thread; read, comment, edit and delete as the person
  *                               (X-OV-Subject: their usr_ id)
  *   community.comment.moderate  delete as staff (X-OV-Staff: 1) or as Live itself for the
@@ -42,41 +43,53 @@ class CommentsError extends Error {
 const unavailable = (why) => new CommentsError(503, 'Comments are unavailable right now', `comments_unavailable${why ? `:${why}` : ''}`);
 
 
+// The SDK's Community client, one per Community address (tests point OV_COMMUNITY_INTERNAL_URL at a stub).
+let _client = null;
+function community() {
+    const url = COMMUNITY_URL();
+    if (!_client || _client.url !== url) {
+        const { createClient } = require('openvibe-sdk/core');
+        const { createCommunityClient } = require('openvibe-sdk/community');
+        _client = {
+            url,
+            api: createCommunityClient(createClient({
+                baseUrls: { community: url }, autoDiscover: false, retries: 0,
+                getToken: async () => String((await principal.serviceHeaders(AUDIENCE)).Authorization || '').replace(/^Bearer\s+/i, ''),
+                invalidateToken: () => principal.invalidate(AUDIENCE),
+            })),
+        };
+    }
+    return _client.api;
+}
+
+// Only an address goes in X-Forwarded-For (the SDK refuses anything else, and a proxy's odd value must not cost a call).
+const ADDRESS_RE = /^[0-9A-Fa-f:.]{2,45}$/;
+/** The SDK's per-call options: act { subject, staff } (none: Live itself), the visitor's address, a deadline. */
+function opts({ act = {}, ip = null, timeoutMs = 5000 } = {}) {
+    const o = { signal: AbortSignal.timeout(timeoutMs) };
+    if (act.subject) o.actingSubject = act.subject;
+    if (act.staff) o.staff = true;
+    if (ip && ADDRESS_RE.test(String(ip).trim())) o.forwardedFor = String(ip).trim();
+    return o;
+}
+
 /**
- * One call to Community's comment API. act: { subject } acts for a person, { staff: true } adds
- * X-OV-Staff (the person is Live staff), {} is Live itself. ip: the visitor's address.
+ * One SDK call, its failure said the way Live's callers expect: Community out of reach, a 5xx, a token refused twice
+ * or a capability Live lacks is "comments are unavailable" (503); any other refusal keeps its status and words.
  */
-async function call(method, path, { body, act = {}, ip = null, timeoutMs = 5000, retried = false } = {}) {
-    let headers;
-    try { headers = { Accept: 'application/json', ...(await principal.serviceHeaders(AUDIENCE)) }; }
-    catch (err) { console.warn(`[Comments] no service token for Community: ${err.message}`); throw unavailable('token'); }
-    if (act.subject) headers['X-OV-Subject'] = act.subject;
-    if (act.staff) headers['X-OV-Staff'] = '1';
-    if (ip) headers['X-Forwarded-For'] = String(ip);
-    const multipart = body instanceof FormData;
-    if (body !== undefined && !multipart) headers['Content-Type'] = 'application/json';
-    let res;
+async function call(what, fn) {
     try {
-        res = await fetch(`${COMMUNITY_URL()}/api/v1/comments${path}`, { method, headers, body: multipart ? body : body !== undefined ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) });
+        return await fn(community());
     } catch (err) {
-        console.warn(`[Comments] Community unreachable (${method} ${path}): ${err.message}`);
-        throw unavailable('unreachable');
+        const status = Number(err && err.status) || 0;
+        const code = (err && (err.problem && err.problem.code)) || (err && err.code) || null;
+        // A mistake in Live (a bad subject or address the SDK refuses) is not "Community is down".
+        if (err instanceof TypeError && !/fetch|network|abort|timeout/i.test(String(err.message))) throw err;
+        if (!status) { console.warn(`[Comments] Community unreachable (${what}): ${err && err.message}`); throw unavailable('unreachable'); }
+        if (status >= 500 || status === 401) { console.warn(`[Comments] Community answered ${status} (${what})${code ? ` ${code}` : ''}`); throw unavailable(String(status)); }
+        if (status === 403 && code === 'capability.denied') { console.warn(`[Comments] Community refused Live's token for ${what}: ${err.detail || err.message}`); throw unavailable('capability'); }
+        throw new CommentsError(status, (err && (err.detail || err.message)) || `Community answered ${status}`, code && !/^http\.\d+$/.test(code) ? code : null);
     }
-    const out = await res.json().catch(() => null);
-    if (res.status === 401 && !retried && !(out && out.code === 'auth.required')) {   // our token was refused: fetch a fresh one once
-        principal.invalidate(AUDIENCE);
-        return await call(method, path, { body, act, ip, timeoutMs, retried: true });
-    }
-    if (res.status >= 500 || (res.status === 401 && retried)) {
-        console.warn(`[Comments] Community answered ${res.status} (${method} ${path})${out && out.code ? ` ${out.code}` : ''}`);
-        throw unavailable(String(res.status));
-    }
-    if (res.status === 403 && out && out.code === 'capability.denied') {
-        console.warn(`[Comments] Community refused Live's token for ${method} ${path}: ${out.detail || out.error}`);
-        throw unavailable('capability');
-    }
-    if (!res.ok) throw new CommentsError(res.status, (out && (out.detail || out.error)) || `Community answered ${res.status}`, out && out.code);
-    return out;
 }
 
 /**
@@ -91,7 +104,7 @@ async function threadFor(type, id, label, { timeoutMs, ip } = {}) {
     if (known) return threadOf(known.access_id, known.thread_id);
     const ref = { service: 'live', type, id: String(id) };
     if (label) ref.label = String(label).slice(0, 200);
-    const out = await call('POST', '/threads/resolve', { body: { ref }, timeoutMs, ip });
+    const out = await call('resolve', (c) => c.comments.resolve(ref, opts({ timeoutMs, ip })));
     const t = out && out.thread;
     if (!t || !ACCESS_ID_RE.test(String(t.access_id || ''))) throw unavailable('resolve');
     const numeric = Number.isInteger(t.id) ? t.id : null;
@@ -111,41 +124,38 @@ function sameThread(thread, otherId) {
 
 /** Read a thread page (as the viewer, if signed in). q: { sort, after, limit, parent } */
 async function readThread(threadId, { subject = null, timeoutMs, ip, ...q } = {}) {
-    const qs = new URLSearchParams(Object.entries(q).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)])).toString();
-    return await call('GET', `/threads/${encodeURIComponent(threadId)}${qs ? `?${qs}` : ''}`, { act: { subject }, timeoutMs, ip });
+    const query = Object.fromEntries(Object.entries(q).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)]));
+    return await call('read', (c) => c.comments.get(threadId, query, opts({ act: { subject }, timeoutMs, ip })));
 }
 
 async function addComment(threadId, subject, { message, parentId = null, attachments = [] }, { ip } = {}) {
-    return await call('POST', `/threads/${encodeURIComponent(threadId)}/comments`, { act: { subject }, ip, body: { message, ...(parentId ? { parent_id: parentId } : {}), ...(attachments.length ? { attachments } : {}) } });
+    return await call('comment', (c) => c.comments.create(threadId, { message, ...(parentId ? { parent_id: parentId } : {}), ...(attachments.length ? { attachments } : {}) }, opts({ act: { subject }, ip })));
 }
 
 async function uploadAttachment(ref, subject, file, { ip } = {}) {
-    const form = new FormData();
-    form.set('ref', JSON.stringify(ref));
-    form.set('file', new Blob([file.buffer], { type: file.mimetype || 'application/octet-stream' }), file.originalname || 'file');
-    return await call('POST', '/attachments', { act: { subject }, ip, body: form, timeoutMs: 120000 });
+    return await call('attachment', (c) => c.comments.upload(ref, new Blob([file.buffer], { type: file.mimetype || 'application/octet-stream' }),
+        { ...opts({ act: { subject }, ip, timeoutMs: 120000 }), filename: file.originalname || 'file' }));
 }
 
 /** One comment and its thread (with the ref). null when Community has no such (visible) comment. */
 async function getComment(commentId, subject = null, { ip } = {}) {
     if (!/^\d{1,15}$/.test(String(commentId))) return null;
-    try { return await call('GET', `/${commentId}`, { act: { subject }, ip }); }
-    catch (err) { if (err.status === 404) return null; throw err; }
+    return await call('one comment', (c) => c.comments.one(commentId, opts({ act: { subject }, ip })));
 }
 
 async function editComment(commentId, subject, message, { ip } = {}) {
-    return await call('PATCH', `/${encodeURIComponent(commentId)}`, { act: { subject }, ip, body: { message } });
+    return await call('edit', (c) => c.comments.edit(commentId, { message }, opts({ act: { subject }, ip })));
 }
 
 /** as: 'author' (the person), 'staff' (the person, vouched as staff), 'owner' (Live itself, moderating for the content's owner). */
 async function deleteComment(commentId, { subject = null, as = 'author', ip = null } = {}) {
     const act = as === 'owner' ? {} : { subject, staff: as === 'staff' };
-    return await call('DELETE', `/${encodeURIComponent(commentId)}`, { act, ip });
+    return await call('delete', (c) => c.comments.delete(commentId, opts({ act, ip })));
 }
 
 /** Undo the person's own delete, inside Community's two minutes (plan §U.2); Community checks it is theirs. */
 async function restoreComment(commentId, { subject, ip = null } = {}) {
-    return await call('POST', `/${encodeURIComponent(commentId)}/restore`, { act: { subject, staff: false }, ip });
+    return await call('restore', (c) => c.comments.restore(commentId, opts({ act: { subject }, ip })));
 }
 
 // Hiding threads of deleted content runs one at a time in the background, paced under Community's
@@ -158,7 +168,7 @@ function hideThreadOf(type, id) {
     _hideQueue = _hideQueue.then(async () => {
         try {
             const t = await threadFor(type, id);
-            await call('PUT', `/threads/${encodeURIComponent(t.id)}/visibility`, { body: { visibility: 'hidden' } });
+            await call('hide', (c) => c.comments.visibility(t.id, 'hidden', opts()));
         } catch (err) {
             console.warn(`[Comments] could not hide the comment thread of ${type} ${id}: ${err.message}`);
         }
