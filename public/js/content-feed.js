@@ -192,7 +192,7 @@
             media = spa(it.href, { class: `cf-media cf-media--image${it.nsfw ? ' cf-nsfw' : ''}`, 'aria-label': `Open ${it.title}` },
                 thumb(it.image_url, 'fa-image'),
                 it.ai ? aiBadge() : el('span', { class: 'cf-kind' }, icon('fa-image'), 'Image'));
-            if (it.nsfw) media.append(el('span', { class: 'cf-nsfw-label', text: 'NSFW' }));
+            if (it.nsfw) media.append(el('span', { class: 'cf-nsfw-label', text: '18+' }));
         } else {
             media = spa(it.href, { class: 'cf-code', 'aria-label': `Open ${it.title}` },
                 el('pre', null, el('code', { text: it.excerpt || '' })),

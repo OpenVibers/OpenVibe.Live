@@ -57,7 +57,7 @@ function renderPasteCard(p) {
         ? `<span class="paste-card-lang">${escapeHtml(p.language)}</span>` : '';
     const pinBadge = p.pinned ? `<span class="paste-card-pin" title="Pinned"><i class="fa-solid fa-thumbtack"></i></span>` : '';
     const burnBadge = p.burn_after_read ? `<span class="paste-card-burn" title="Burns after reading"><i class="fa-solid fa-fire"></i></span>` : '';
-    const nsfwBadge = p.is_nsfw ? `<span class="paste-card-nsfw" title="NSFW">NSFW</span>` : '';
+    const nsfwBadge = p.is_nsfw ? `<span class="paste-card-nsfw" title="For adults only">18+</span>` : '';
     const viewsBadge = `<span class="paste-card-views"><i class="fa-solid fa-eye"></i> ${p.views || 0}</span>`;
     const likesBadge = `<span class="paste-card-likes"><i class="fa-solid fa-thumbs-up"></i> ${p.likes || 0}</span>`;
 
@@ -246,25 +246,8 @@ async function loadPasteViewer(slug) {
             return;
         }
 
-        // NSFW interstitial — show warning unless user has already dismissed it
-        const nsfwDismissed = sessionStorage.getItem('nsfw-ok-' + p.slug);
-        if (p.is_nsfw && !nsfwDismissed) {
-            container.innerHTML = `
-                <div class="paste-nsfw-gate">
-                    <i class="fa-solid fa-triangle-exclamation" style="font-size:3rem; color:var(--warning-text, var(--warning, #f39c12)); margin-bottom:16px;"></i>
-                    <h2>NSFW Content</h2>
-                    <p>This paste has been marked as containing content that may not be suitable for all audiences.</p>
-                    <div style="display:flex;gap:12px;margin-top:16px;">
-                        <button class="btn btn-outline" onclick="navigate('/pastes')">Go Back</button>
-                        <button class="btn btn-primary" id="nsfw-continue-btn">Continue</button>
-                    </div>
-                </div>`;
-            document.getElementById('nsfw-continue-btn').addEventListener('click', () => {
-                sessionStorage.setItem('nsfw-ok-' + p.slug, '1');
-                loadPasteViewer(slug); // re-render without gate (11-28: it called renderPasteView, which never existed)
-            });
-            return;
-        }
+        // 18+ (12-12, the owner: "18+ and mature should be the same shit"): an 18+ paste is drawn and marked with the 18+
+        // label; Shared's gate blurs it and asks once, remembered on the device and the account, as for streams.
 
         const isScreenshot = p.type === 'screenshot';
         const author = p.username || 'Anonymous';
@@ -356,7 +339,7 @@ async function loadPasteViewer(slug) {
                     ${isAdmin ? `<button class="btn btn-outline btn-xs" onclick="renamePaste('${p.slug}')" title="Rename"><i class="fa-solid fa-pencil"></i></button>` : ''}
                     ${p.pinned ? '<span class="paste-card-pin"><i class="fa-solid fa-thumbtack"></i> Pinned</span>' : ''}
                     ${p.burn_after_read ? '<span class="paste-card-burn"><i class="fa-solid fa-fire"></i> Burns after read</span>' : ''}
-                    ${p.is_nsfw ? '<span class="paste-card-nsfw">NSFW</span>' : ''}
+                    ${p.is_nsfw ? '<span class="paste-card-nsfw" title="For adults only">18+</span>' : ''}
                     ${p.visibility === 'unlisted' ? '<span class="paste-unlisted-badge"><i class="fa-solid fa-eye-slash"></i> Unlisted</span>' : ''}
                 </div>
                 <div class="paste-view-meta">
@@ -405,6 +388,8 @@ async function loadPasteViewer(slug) {
                 <div id="paste-comments-list"></div>
             </div>
         `;
+
+        if (typeof ovMarkLabels === 'function') ovMarkLabels(container, p, { opened: true });
 
         // Store content for clipboard
         container._pasteContent = p.content || '';
