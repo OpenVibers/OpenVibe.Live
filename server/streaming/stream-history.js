@@ -105,11 +105,14 @@ async function writeShape(streamId, shape) {
     const e = entry(streamId);
     e.shape = { ...(e.shape || {}), width: shape.width, height: shape.height, writtenAt: Date.now() };
     await add({ stream_id: streamId, kind: 'shape', at_sec: Math.max(0, Math.round((shape.atMs - start) / 100) / 10),
-        vod_id: recordingVod(streamId), detail: { width: shape.width, height: shape.height } });
+        vod_id: recordingVod(streamId), detail: { width: shape.width, height: shape.height, ...(shape.why ? { why: shape.why } : {}), ...(shape.kbps ? { kbps: shape.kbps } : {}) } });
 }
 
 /** The broadcaster's picture is now width×height. Returns false for a size that is not one. */
-function shape(streamId, width, height) {
+// Why the browser chose this size (WebRTC's qualityLimitationReason) and the bitrate then (12-13: streams stepped
+// 854×480 → 318×180 and back dozens of times; cpu and bandwidth call for different fixes). Anything else is dropped.
+const WHY = new Set(['none', 'cpu', 'bandwidth', 'other']);
+function shape(streamId, width, height, how = {}) {
     width = Number(width); height = Number(height);
     if (!streamId || !Number.isInteger(width) || !Number.isInteger(height) || width < 16 || height < 16 || width > MAX_SIDE || height > MAX_SIDE) return false;
     const e = entry(streamId);
@@ -117,6 +120,9 @@ function shape(streamId, width, height) {
     if (s.pending) s.pending = null;
     if (s.width === width && s.height === height) return true;   // back where the last row says: nothing new
     const next = { width, height, atMs: Date.now() };
+    if (how && WHY.has(how.why)) next.why = how.why;
+    const kbps = Math.round(Number(how && how.kbps));
+    if (Number.isFinite(kbps) && kbps > 0 && kbps < 200000) next.kbps = kbps;
     const wait = (s.writtenAt || 0) + SHAPE_MIN_MS - Date.now();
     if (wait <= 0) { writeShape(streamId, next).catch(() => {}); return true; }
     e.shape = { ...s, pending: next };
@@ -166,7 +172,7 @@ async function forStream(streamId) {
     for (const r of rows) {
         const d = parse(r.detail);
         if (r.kind === 'part') out.parts.push({ part: d.part || out.parts.length + 1, vod_id: Number(r.vod_id) || null, at: Number(r.at_sec), end: r.end_sec == null ? null : Number(r.end_sec), ...(d.why ? { why: d.why } : {}) });
-        else if (r.kind === 'shape') out.shapes.push({ at: Number(r.at_sec), width: d.width, height: d.height, vod_id: Number(r.vod_id) || null });
+        else if (r.kind === 'shape') out.shapes.push({ at: Number(r.at_sec), width: d.width, height: d.height, vod_id: Number(r.vod_id) || null, ...(d.why ? { why: d.why } : {}), ...(d.kbps ? { kbps: d.kbps } : {}) });
         else if (r.kind === 'reconnect') out.reconnects.push({ at: Number(r.at_sec), gap_s: d.gap_s == null ? null : Number(d.gap_s) });
     }
     return out;
