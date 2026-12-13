@@ -31,7 +31,9 @@ const filters = require('./filters');
 
 const DEFAULTS = Object.freeze({
     enabled: true,
-    model: 'openai/gpt-image-1-mini',
+    // 12-13: 'auto' is the network's own image route (ai.image). openai/gpt-image-1-mini is not on the network, so every
+    // picture first failed with ai.model_not_found (30 in six hours) before it fell back to the route.
+    model: 'auto',
     size: '1536x1024',
     style: 'a funny, warm editorial illustration: thick ink lines, flat colour, a little surreal, magazine cover energy',
     monthly_cap_usd: 5,
@@ -53,7 +55,9 @@ const ART_MAX_BACKOFF_MS = 4 * 86400 * 1000;
 const MAX_ART_ATTEMPTS = 6;
 const OUT_W = 1200, OUT_H = 630;
 const MAX_SOURCE = 4000;
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
+// An Exchange model id, a Workers AI id (@cf/…), or auto: the network's image route.
+const MODEL_RE = /^@?[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$/;
+const isAuto = (m) => !m || m === 'auto' || m === 'openvibe/auto';
 const SIZE_RE = /^[0-9]{3,4}x[0-9]{3,4}$/;
 const RETRYABLE_CODES = new Set(['ai.unreachable', 'ai.no_token', 'provider.unavailable', 'provider.timeout', 'route.unavailable', 'ai.resting', 'ai.slow', 'internal', 'ai.image_failed']);
 const CAP_CODES = new Set(['choice.cost_ceiling', 'insufficient_balance', 'image.price_required', 'balance.insufficient', 'quota.exceeded']);
@@ -166,7 +170,8 @@ async function remake(streamId, { model = null, size = null } = {}) {
 /** Ask for a picture, then store it in Media at 1200×630. The fallback is the AI's own ai.image workflow. */
 async function make(prompt, settingsNow, capLeft, idemKey) {
     const ai = require('../ai/ai-service');
-    const first = await ai.image({
+    // auto: straight to the network's image route, no named ask first.
+    const first = isAuto(settingsNow.model) ? { ok: false, status: 404, code: 'model.auto', detail: 'the network route' } : await ai.image({
         prompt, model: settingsNow.model, size: settingsNow.size, n: 1, maxCostUsd: capLeft,
         idempotencyKey: idemKey, timeoutMs: 150000,
     });

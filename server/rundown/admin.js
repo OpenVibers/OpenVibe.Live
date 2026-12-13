@@ -36,8 +36,9 @@ function validate(patch, current) {
         if (b === null) errors.enabled = 'on/off must be true or false'; else out.enabled = b;
     }
     if (patch.model !== undefined) {
-        const model = String(patch.model || '').trim();
-        if (!pictures.MODEL_RE.test(model)) errors.model = 'the model must be an Exchange model id, e.g. openai/gpt-image-1-mini'; else out.model = model;
+        // 12-13: empty is auto (the network's image route), not the old default; a Workers AI id (@cf/…) is a model too.
+        const model = String(patch.model || '').trim() || 'auto';
+        if (!pictures.MODEL_RE.test(model)) errors.model = 'the model must be an Exchange model id (e.g. @cf/black-forest-labs/flux-1-schnell), or auto for the network\'s own'; else out.model = model;
     }
     if (patch.size !== undefined) {
         const size = String(patch.size || '').trim();
