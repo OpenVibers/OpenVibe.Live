@@ -492,15 +492,20 @@ function _getUserMediaWithTimeout(constraints, timeoutMs = 15000) {
     }
     const asked = _withCameraZoom(constraints);
     return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Camera/mic request timed out — try tapping Allow in the browser prompt')), timeoutMs);
-        navigator.mediaDevices.getUserMedia(asked).then(stream => {
-            clearTimeout(timer);
-            resolve(stream);
-        }).catch(err => {
-            clearTimeout(timer);
+        let settled = false;
+        const finish = (fn, value) => { if (settled) return false; settled = true; clearTimeout(timer); fn(value); return true; };
+        // 12-13 (@savita, Android 10 / Chrome 138: 5 of 8 go-lives ended "Could not access any camera or microphone", one
+        // 1 m 45 s after Go live): a request that answered after its timeout gave its camera to nobody, and every later try
+        // found the camera busy until the page was reloaded. A late answer now lets its camera and mic go at once.
+        const take = (stream) => { if (!finish(resolve, stream)) { try { stream.getTracks().forEach((t) => t.stop()); } catch { /* gone */ } } };
+        const fail = (err) => { finish(reject, err); };
+        const timer = setTimeout(() => fail(Object.assign(new Error('Camera/mic request timed out — try tapping Allow in the browser prompt'), { name: 'TimeoutError' })), timeoutMs);
+        const ask = (c) => navigator.mediaDevices.getUserMedia(c);
+        ask(asked).then(take).catch(err => {
+            if (settled) return;
             // A browser that throws on the zoom wish: ask again as the caller asked.
             if (asked !== constraints && err.name === 'TypeError') {
-                navigator.mediaDevices.getUserMedia(constraints).then(resolve).catch(reject);
+                ask(constraints).then(take).catch(fail);
                 return;
             }
             // On OverconstrainedError, retry with relaxed constraints
@@ -509,10 +514,16 @@ function _getUserMediaWithTimeout(constraints, timeoutMs = 15000) {
                 if (constraints.video) relaxed.video = typeof constraints.video === 'object' ? { facingMode: constraints.video.facingMode || 'user' } : true;
                 if (constraints.audio) relaxed.audio = typeof constraints.audio === 'object' ? { echoCancellation: true } : true;
                 console.warn('[Broadcast] OverconstrainedError, retrying with relaxed constraints:', relaxed);
-                navigator.mediaDevices.getUserMedia(relaxed).then(resolve).catch(reject);
+                ask(relaxed).then(take).catch(fail);
                 return;
             }
-            reject(err);
+            // A camera another capture has just let go of can still be busy for a moment on some phones: once more after
+            // a short pause, within the same timeout (12-13).
+            if (err.name === 'NotReadableError' || err.name === 'AbortError') {
+                setTimeout(() => { if (!settled) ask(asked).then(take).catch(fail); }, 1200);
+                return;
+            }
+            fail(err);
         });
     });
 }
