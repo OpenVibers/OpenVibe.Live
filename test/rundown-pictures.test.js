@@ -5,8 +5,12 @@
  *   storage       the answer is resized to 1200×630 and uploaded through Media; the episode read carries it
  *   one per episode  a second ensure/tick never makes a second picture; the same idempotency key is reused after a
  *                 storage failure, so the provider is asked once
- *   refusals      explicit.js's sex acts and any mention of a minor refuse before any prompt leaves Live; a provider
- *                 safety refusal is final, not retried
+ *   refusals      explicit.js's sex acts refuse before any prompt leaves Live; words about a minor get the stream's own
+ *                 frames and no AI art; a provider safety refusal is final, not retried
+ *   frames        (12-12, the owner: "a variety of frames that it deems interesting combined together with the ai image
+ *                 generation tools") Media's frames job on the recording: frames and art make one 1200x630 picture;
+ *                 frames alone make one when the art cannot be had, and the art is asked for again later; a queued
+ *                 frames job is waited for, not failed
  *   cap           the month's spend stops the job and waits for the next month
  *   back-off      a network failure waits; the next tick before it is due asks nothing; four failures are final
  *   admin         the settings and the remake are owner-only, validated before they are written
@@ -173,13 +177,27 @@ assert.strictEqual(out.processed, 0, 'a refused row is not due');
 assert.strictEqual(imageCalls.length, 0, 'explicit words never leave Live');
 assert.strictEqual((await db.get('SELECT status FROM rundown_pictures WHERE stream_id = ?', [s3])).status, 'refused');
 
+// Words about a minor: the stream's own frames, never AI art (12-12: a baby's cameo is not a reason for no picture).
+const art = require('../server/rundown/art');
+const sharp = require('sharp');
+const noise = (seed) => sharp({ create: { width: 320, height: 180, channels: 3, noise: { type: 'gaussian', mean: 90 + seed * 20, sigma: 60 } } }).jpeg().toBuffer();
+const someFrames = await Promise.all([0, 1, 2, 3].map(noise));
+const realFramesOf = art.framesOf;
+let framesAsked = 0;
+const setFrames = (answer) => { art.framesOf = async () => { framesAsked++; return typeof answer === 'function' ? answer() : answer; }; };
+setFrames({ state: 'ready', frames: someFrames, times: [60, 300, 900, 1500] });
 const s3b = await stream('The kid at the shop');
 const e3b = await writeEpisode(s3b, 'kid');
 await pictures.ensure({ id: s3b, user_id: goose }, { id: goose }, e3b, []);
+assert.strictEqual((await db.get('SELECT status FROM rundown_pictures WHERE stream_id = ?', [s3b])).status, 'pending', 'words about a minor are not refused');
 out = await pictures.tick({ force: true, streamId: s3b });
-assert.strictEqual(out.processed, 0, 'a refused row is not due');
-assert.strictEqual(imageCalls.length, 0, 'a minor in the words is never pictured');
-assert.strictEqual((await db.get('SELECT status FROM rundown_pictures WHERE stream_id = ?', [s3b])).status, 'refused');
+assert.strictEqual(out.status, 'done', 'the frames make the picture');
+assert.strictEqual(out.art, false);
+assert.strictEqual(imageCalls.length, 0, 'nothing is drawn of a minor');
+const kidRow = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s3b]);
+assert.ok(/frames$/.test(kidRow.model), kidRow.model);
+assert.ok(!/^art: /.test(kidRow.error || ''), 'and it is never asked for art later: ' + kidRow.error);
+art.framesOf = realFramesOf;
 
 // A provider's safety refusal is final too.
 const s4 = await stream('A provider refusal');
@@ -236,6 +254,88 @@ assert.strictEqual(out.status, 'done');
 assert.strictEqual(runCalls.length, 1, 'the ordinary ai.image workflow is asked once');
 assert.strictEqual(runCalls[0].workflow, 'ai.image');
 setRun();
+
+// ── Frames and art together, frames alone, and the art later ─
+{
+    const meta = async (buf) => { const m = await sharp(buf).metadata(); return [m.width, m.height, m.format]; };
+    let lastUpload = null;
+    const realUpload = media.uploadFile;
+    media.uploadFile = async (file, fields) => { lastUpload = file.buffer; uploads.push({ size: file.buffer.length, fields }); return { key: 'rundown-frames.jpg', url: '/f/rundown-frames.jpg' }; };
+    setFrames({ state: 'ready', frames: someFrames, times: [60, 300, 900, 1500] });
+    setImage(async () => ({ ok: true, b64: (await sharp({ create: { width: 64, height: 40, channels: 3, background: '#e76f51' } }).png().toBuffer()).toString('base64'), model: 'art-model', cost_usd: 0.03 }));
+    const s8 = await stream('Frames and art');
+    const e8 = await writeEpisode(s8, 'printers');
+    await pictures.ensure({ id: s8, user_id: goose }, { id: goose }, e8, []);
+    resetCalls();
+    out = await pictures.tick({ force: true, streamId: s8 });
+    assert.strictEqual(out.status, 'done');
+    assert.strictEqual(out.art, true);
+    assert.ok(out.frames >= 2 && out.frames <= 3, 'two or three prints: ' + out.frames);
+    assert.deepStrictEqual(await meta(lastUpload), [1200, 630, 'jpeg'], 'one 1200×630 JPEG');
+    const r8 = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s8]);
+    assert.ok(/^art-model \+ \d frames$/.test(r8.model), r8.model);
+    assert.strictEqual(r8.error, null);
+
+    // The art cannot be had (no image route yet): the frames make the picture now, the art is asked for later.
+    setImage(async () => ({ ok: false, status: 404, code: 'route.unavailable', detail: 'no route default.image' }));
+    setRun(async () => null);
+    const s9 = await stream('Frames now, art later');
+    const e9 = await writeEpisode(s9, 'later');
+    await pictures.ensure({ id: s9, user_id: goose }, { id: goose }, e9, []);
+    out = await pictures.tick({ force: true, streamId: s9 });
+    assert.strictEqual(out.status, 'done', 'frames alone make a picture');
+    assert.strictEqual(out.art, false);
+    let r9 = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s9]);
+    assert.ok(/^art: /.test(r9.error), 'it says the art is still to come: ' + r9.error);
+    assert.ok(Date.parse(`${String(r9.next_attempt_at).replace(' ', 'T')}Z`) > Date.now() + 3600e3, 'not asked again at once');
+    assert.strictEqual((await read.episode(s9)).episode.picture_url, 'https://openvibe.media/f/rundown-frames.jpg', 'and it is shown');
+    out = await pictures.tick();
+    assert.strictEqual(out.processed, 0, 'the art waits for its time');
+    // The route arrives: the next turn makes the art and replaces the picture; the frames picture stayed shown meanwhile.
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'flux', cost_usd: 0 }));
+    out = await pictures.tick({ streamId: s9 });
+    assert.strictEqual(out.upgrade, true);
+    assert.strictEqual(out.status, 'done');
+    assert.strictEqual(out.art, true);
+    r9 = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s9]);
+    assert.strictEqual(r9.error, null);
+    assert.ok(/^flux \+ \d frames$/.test(r9.model), r9.model);
+    assert.strictEqual(r9.status, 'done');
+
+    // Media's frames job is still queued: the row waits a few minutes, it is not a failure.
+    setFrames({ state: 'waiting', why: 'the frames job is queued' });
+    const s10 = await stream('Frames queued');
+    const e10 = await writeEpisode(s10, 'queued');
+    await pictures.ensure({ id: s10, user_id: goose }, { id: goose }, e10, []);
+    out = await pictures.tick({ force: true, streamId: s10 });
+    assert.strictEqual(out.status, 'frames');
+    const r10 = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s10]);
+    assert.deepStrictEqual([r10.status, Number(r10.attempts)], ['pending', 0], 'waiting is not an attempt');
+    art.framesOf = realFramesOf;
+    media.uploadFile = realUpload;
+    setRun();
+}
+
+// ── The art itself: moments, the most interesting frames, the picture ─
+{
+    const flat = await sharp({ create: { width: 320, height: 180, channels: 3, background: '#000' } }).jpeg().toBuffer();
+    const picked = await art.pick([flat, someFrames[0], someFrames[0], someFrames[1], someFrames[2]], 3);
+    assert.ok(!picked.includes(flat), 'a black frame is never picked');
+    assert.strictEqual(picked.filter((b) => b === someFrames[0]).length, 1, 'a near-copy is picked once');
+    const one = await art.compose({ frames: [someFrames[0]] });
+    const m1 = await sharp(one).metadata();
+    assert.deepStrictEqual([m1.width, m1.height], [1200, 630], 'one frame fills the card');
+    assert.strictEqual(await art.compose({}), null, 'nothing to draw is null');
+    const s11 = await stream('Moments');
+    await writeEpisode(s11, 'moments');
+    await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, mentions, said_at)
+        VALUES (?, ?, NULL, 600, 700, 'b', 'b', 'b', 5, '[]', '{}', ov_now()), (?, ?, NULL, 650, 680, 'c', 'c', 'c', 5, '[]', '{}', ov_now())`, [s11, goose, s11, goose]);
+    const times = await art.momentTimes(s11, { vod_id: null, minutes: 60 });
+    assert.strictEqual(times[0], 620, 'the best take first, a little way in');
+    assert.ok(!times.includes(670), 'a take two minutes from one kept is the same shot');
+    assert.ok(times.length >= 4 && times.length <= art.MAX_TIMES, 'the spread fills the rest: ' + times.join(','));
+    assert.ok(times.every((a, i) => times.every((b, j) => i === j || Math.abs(a - b) >= art.GAP_SEC)), 'two minutes apart');
+}
 
 // ── The admin settings and the remake are owner-only ─────────
 const signIn = async (req) => {

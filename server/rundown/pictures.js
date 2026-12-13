@@ -7,6 +7,10 @@
  *   tick()                                 the due-based job: one picture at a time, retried with back-off, never a loop.
  *   remake(streamId)                       the owner's "remake this episode's picture".
  *
+ * The picture (12-12, the owner: "a variety of frames that it deems interesting combined together with the ai image
+ * generation tools"): art.js picks the stream's own moments (the best takes, the AI's moments, clips), Media cuts their
+ * frames, the most interesting three become prints laid on the AI's art. Frames alone, or art alone, still make one.
+ *
  * What the job asks for: the title, topics, takes and recap become a prompt for a funny, warm magazine illustration,
  * 1200×630 in the feed. The rules are in the prompt (no real person's likeness, no text, no sexual content, no minors)
  * and the words are checked before anything is sent: server/ai/explicit.js's categories, and any mention of a minor,
@@ -43,6 +47,10 @@ const MAX_ATTEMPTS = 4;                 // the fifth failure is final: a broken 
 const BASE_BACKOFF_MS = 15 * 60 * 1000;
 const MAX_BACKOFF_MS = 6 * 3600 * 1000;
 const CLAIM_MS = 5 * 60 * 1000;         // a worker that dies after claiming is retried after this
+const FRAMES_WAIT_MS = 5 * 60 * 1000;   // Media's frames job still queued or running: ask again (same key) after this
+const ART_RETRY_MS = 6 * 3600 * 1000;   // a picture made from frames alone asks for its art again after this, doubling
+const ART_MAX_BACKOFF_MS = 4 * 86400 * 1000;
+const MAX_ART_ATTEMPTS = 6;
 const OUT_W = 1200, OUT_H = 630;
 const MAX_SOURCE = 4000;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
@@ -99,12 +107,15 @@ function sourceOf(episode, topics, segments) {
     return lines.join('\n').slice(0, MAX_SOURCE);
 }
 
-/** May these words become a picture? explicit.js's categories, and the hard line: nothing involving a minor. */
+/**
+ * May these words become a picture? explicit.js's categories refuse any picture at all. Words about a minor (a baby's
+ * cameo, a kid on the call) get the stream's own frames and no AI art: nothing is drawn of a child.
+ */
 function verdict(text) {
     const v = explicit.classifyText(text);
     if (v.category !== 'fine') return { ok: false, category: v.category, reason: v.reason };
-    if (explicit.MINOR.test(String(text || ''))) return { ok: false, category: 'minor', reason: 'the words involve a minor' };
-    return { ok: true };
+    if (explicit.MINOR.test(String(text || ''))) return { ok: true, art: false, category: 'minor', reason: 'the words involve a minor' };
+    return { ok: true, art: true };
 }
 
 /** The prompt: the episode as a scene, not the people in it. */
@@ -193,11 +204,18 @@ async function pictureBytes(result) {
 
 function backoffMs(attempts) { return Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.max(0, attempts - 1))); }
 
-/** Settle one claimed row. Never throws: the row's own status is the receipt. */
-async function process(row) {
+/**
+ * Settle one claimed row. Never throws: the row's own status is the receipt.
+ *
+ * The picture is the stream's own moments and the AI's art together (art.js): the frames come from Media's object.frames
+ * job on the public recording, the art from the episode's words. Either alone still makes a picture (frames only: the
+ * art is retried later, ART_RETRY_MS doubling, while the frames picture shows); neither waits and backs off as before.
+ * `upgrade` is a done picture without art being asked again: it stays shown, and only a better one replaces it.
+ */
+async function process(row, { upgrade = false } = {}) {
     const st = await settings();
     if (!st.enabled) return { stream_id: row.stream_id, status: 'off' };
-    const ep = await db.get('SELECT stream_id, user_id, title, logline, recap FROM rundown_episodes WHERE stream_id = ? AND status = \'live\'', [row.stream_id]);
+    const ep = await db.get('SELECT stream_id, user_id, title, logline, recap, vod_id, minutes FROM rundown_episodes WHERE stream_id = ? AND status = \'live\'', [row.stream_id]);
     if (!ep) {
         await db.run("UPDATE rundown_pictures SET status = 'failed', error = 'the episode is gone', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id]);
         return { stream_id: row.stream_id, status: 'gone' };
@@ -208,59 +226,99 @@ async function process(row) {
         await db.run("UPDATE rundown_pictures SET status = 'refused', error = ?, updated_at = ov_now() WHERE stream_id = ?", [`${v.category}: ${v.reason}`, row.stream_id]);
         return { stream_id: row.stream_id, status: 'refused' };
     }
+    const attempt = Number(row.attempts || 0) + 1;
+    const art = require('./art');
+
+    // 1. The frames: Media's job is asked again with the same key until it is done (a queued job is not a failure).
+    let frames = [];
+    let framesNote = null;
+    const f = await art.framesOf(ep, await art.momentTimes(ep.stream_id, ep).catch(() => [])).catch((e) => ({ state: 'waiting', why: e.message }));
+    if (f.state === 'waiting' && !upgrade && /is (queued|running|proposed)/.test(String(f.why || ''))) {
+        await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [plus(FRAMES_WAIT_MS), `frames: ${f.why}`.slice(0, 300), row.stream_id]);
+        return { stream_id: row.stream_id, status: 'frames' };
+    }
+    if (f.state === 'ready') frames = await art.pick(f.frames, 3).catch(() => []);
+    if (!frames.length) framesNote = f.why || 'no frame worth a look';
+
+    // 2. The art, from the words: never for words about a minor (their picture is the stream's own frames), never past
+    //    AI's switch, budget or the month's cap.
+    let artBuf = null;
+    let result = null;
+    let artNote = null;
+    let artRetry = true;
+    let capHit = false;
     const monthSpend = await spend();
     const cap = st.monthly_cap_usd;
-    if (cap != null && monthSpend.usd >= cap) {
-        await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ?", [nextMonthStart(), row.stream_id]);
-        return { stream_id: row.stream_id, status: 'cap', next_attempt_at: nextMonthStart() };
-    }
-    const capLeft = cap == null ? null : Math.max(0, cap - monthSpend.usd);
-    const attempt = Number(row.attempts || 0) + 1;
-    const idemKey = row.idem_key || `rundown-picture:${row.stream_id}:${attempt}`;
-    const prompt = promptFor(source, st.style);
-    const promptHash = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 32);
-    await db.run('UPDATE rundown_pictures SET status = ?, idem_key = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',
-        ['working', idemKey, promptHash, st.model, st.size, row.stream_id]);
-    let result, bytes;
-    try {
-        result = await make(prompt, st, capLeft, idemKey);
-        if (!result || !result.ok) throw Object.assign(new Error((result && result.detail) || 'the image request failed'), { result });
-        bytes = await pictureBytes(result);
-    } catch (e) {
-        const r = (e && e.result) || null;
-        const code = String((r && r.code) || (e && e.code) || '');
-        const detail = String((r && r.detail) || (e && e.message) || 'the image request failed').slice(0, 300);
-        const status = Number(r && r.status) || 0;
-        if (r && CAP_CODES.has(code)) {
-            await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [nextMonthStart(), `cap: ${detail}`, row.stream_id]);
-            return { stream_id: row.stream_id, status: 'cap' };
+    if (!v.art) { artNote = `frames only: ${v.reason}`; artRetry = false; }
+    else if (!await aiReady()) artNote = 'AI is off or past its budget';
+    else if (cap != null && monthSpend.usd >= cap) { artNote = 'the month cap is reached'; capHit = true; }
+    else {
+        const capLeft = cap == null ? null : Math.max(0, cap - monthSpend.usd);
+        const idemKey = (!upgrade && row.idem_key) || `rundown-picture:${row.stream_id}:${attempt}`;
+        const prompt = promptFor(source, st.style);
+        const promptHash = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 32);
+        await db.run('UPDATE rundown_pictures SET idem_key = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',
+            [idemKey, promptHash, st.model, st.size, row.stream_id]);
+        try {
+            result = await make(prompt, st, capLeft, idemKey);
+            if (!result || !result.ok) throw Object.assign(new Error((result && result.detail) || 'the image request failed'), { result });
+            artBuf = await pictureBytes(result);
+        } catch (e) {
+            const r = (e && e.result) || null;
+            const code = String((r && r.code) || (e && e.code) || '');
+            const detail = String((r && r.detail) || (e && e.message) || 'the image request failed').slice(0, 300);
+            const status = Number(r && r.status) || 0;
+            if (r && CAP_CODES.has(code)) { artNote = `cap: ${detail}`; capHit = true; }
+            else if ((status === 400 || status === 422) && REFUSAL_RE.test(detail)) { artNote = `refused: ${detail}`; artRetry = false; }
+            else artNote = detail;
+            result = null;
         }
-        const refused = (status === 400 || status === 422) && REFUSAL_RE.test(detail);
-        const attempts = attempt;
-        if (refused) {
-            await db.run("UPDATE rundown_pictures SET status = 'refused', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempts, `refused: ${detail}`, row.stream_id]);
+    }
+
+    // 3. Nothing to draw with: wait, back off, give up, as before.
+    if (!artBuf && !frames.length) {
+        if (upgrade) return await artLater(row, attempt, artNote || framesNote, artRetry);
+        if (capHit) {
+            await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [nextMonthStart(), `cap: ${artNote}`, row.stream_id]);
+            return { stream_id: row.stream_id, status: 'cap', next_attempt_at: nextMonthStart() };
+        }
+        const detail = [artNote && `art: ${artNote}`, framesNote && `frames: ${framesNote}`].filter(Boolean).join('; ').slice(0, 300) || 'nothing to draw';
+        if (!artRetry && /^refused:/.test(String(artNote))) {
+            await db.run("UPDATE rundown_pictures SET status = 'refused', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, detail, row.stream_id]);
             return { stream_id: row.stream_id, status: 'refused' };
         }
-        if (attempts >= MAX_ATTEMPTS) {
-            await db.run("UPDATE rundown_pictures SET status = 'failed', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempts, detail, row.stream_id]);
+        if (attempt >= MAX_ATTEMPTS) {
+            await db.run("UPDATE rundown_pictures SET status = 'failed', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, detail, row.stream_id]);
             return { stream_id: row.stream_id, status: 'failed' };
         }
-        const next = plus(backoffMs(attempts));
-        await db.run("UPDATE rundown_pictures SET status = 'pending', attempts = ?, next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempts, next, detail, row.stream_id]);
+        const next = plus(backoffMs(attempt));
+        await db.run("UPDATE rundown_pictures SET status = 'pending', attempts = ?, next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, next, detail, row.stream_id]);
         return { stream_id: row.stream_id, status: 'retry', next_attempt_at: next };
     }
+    // An upgrade that found no art keeps the picture it has.
+    if (upgrade && !artBuf) return await artLater(row, attempt, artNote, artRetry);
+
+    // 4. One picture from both, stored in Media.
     try {
+        const bytes = await art.compose({ art: artBuf, frames });
+        if (!bytes) throw new Error('nothing was drawn');
         const media = require('../media-client');
         const file = await media.uploadFile({ buffer: bytes, filename: `rundown-${row.stream_id}.jpg`, contentType: 'image/jpeg' }, { user_id: Number(ep.user_id) });
         const url = media.publicUrl(file && file.url) || (file && file.url) || null;
         if (!url) throw new Error('Media returned no URL');
-        const cost = Number(result.cost_usd) || 0;
-        await db.run(`UPDATE rundown_pictures SET status = 'done', attempts = ?, media_key = ?, media_url = ?, cost_usd = ?, model = ?, error = NULL,
-            done_at = ov_now(), updated_at = ov_now(), next_attempt_at = ov_now() WHERE stream_id = ?`,
-        [attempt, (file && file.key) || null, url, cost, result.model || st.model, row.stream_id]);
-        return { stream_id: row.stream_id, status: 'done', url, cost_usd: cost };
+        const cost = artBuf ? (Number(result && result.cost_usd) || 0) : 0;
+        const model = artBuf ? ((result && result.model) || st.model) + (frames.length ? ` + ${frames.length} frames` : '') : `${frames.length} frames`;
+        // A picture without art says why, and comes back for its art later unless that can never be (a minor, a refusal).
+        // ('art: …' is the mark the upgrade looks for; a picture that can never have art says why without it.)
+        const note = artBuf ? null : (artRetry ? `art: ${artNote || 'not made'}` : String(artNote || 'frames only')).slice(0, 300);
+        const nextArt = artBuf || !artRetry ? sqlNow() : (capHit ? nextMonthStart() : plus(artBackoffMs(upgrade ? attempt : 1)));
+        await db.run(`UPDATE rundown_pictures SET status = 'done', attempts = ?, media_key = ?, media_url = ?, cost_usd = COALESCE(cost_usd, 0) + ?, model = ?, error = ?,
+            done_at = ov_now(), updated_at = ov_now(), next_attempt_at = ? WHERE stream_id = ?`,
+        [upgrade ? attempt : (artBuf ? attempt : 0), (file && file.key) || null, url, cost, model.slice(0, 200), note, nextArt, row.stream_id]);
+        return { stream_id: row.stream_id, status: 'done', url, cost_usd: cost, art: !!artBuf, frames: frames.length };
     } catch (e) {
         const detail = `stored picture: ${String(e && e.message || e).slice(0, 240)}`;
+        if (upgrade) return await artLater(row, attempt, detail, true);
         const next = plus(backoffMs(attempt));
         await db.run("UPDATE rundown_pictures SET status = 'pending', attempts = ?, next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?",
             [attempt, next, detail, row.stream_id]);
@@ -268,25 +326,52 @@ async function process(row) {
     }
 }
 
-/** The duel: one due row at most, claimed atomically. `force` (tests) ignores the due time. */
+/** A done picture without art: it stays, and the art is asked for again later (or never, when it never can be). */
+async function artLater(row, attempt, why, retry) {
+    const next = retry && attempt < MAX_ART_ATTEMPTS ? plus(artBackoffMs(attempt)) : null;
+    await db.run("UPDATE rundown_pictures SET attempts = ?, next_attempt_at = COALESCE(?, next_attempt_at), error = ?, updated_at = ov_now() WHERE stream_id = ?",
+        [attempt, next, `art${next ? '' : ' (no more tries)'}: ${String(why || 'not made')}`.slice(0, 300), row.stream_id]);
+    return { stream_id: row.stream_id, status: 'kept', next_attempt_at: next };
+}
+
+/** AI's own master switch and daily budget: when AI is off, the frames still make the picture. */
+async function aiReady() {
+    try { const llm = require('../ai/llm'); return !!(await llm.isEnabled()) && !!(await llm.withinBudget()); } catch { return false; }
+}
+
+function artBackoffMs(attempts) { return Math.min(ART_MAX_BACKOFF_MS, ART_RETRY_MS * Math.pow(2, Math.max(0, attempts - 1))); }
+
+/**
+ * The duel: one due row at most, claimed atomically. `force` (tests) ignores the due time. With nothing pending, one
+ * done picture that still lacks its art is asked again (it stays shown meanwhile).
+ */
 async function tick({ force = false, streamId = null } = {}) {
     if (_busy) return { skipped: 'busy' };
     const st = await settings();
     if (!st.enabled) return { skipped: 'off' };
-    // AI's own master switch and daily budget still apply: when AI is off, a picture waits, it does not fail.
-    try { const llm = require('../ai/llm'); if (!await llm.isEnabled() || !await llm.withinBudget()) return { skipped: 'ai' }; } catch { return { skipped: 'ai' }; }
     _busy = true;
     try {
         let row;
         if (streamId) row = await db.get("SELECT * FROM rundown_pictures WHERE stream_id = ? AND status IN ('pending','working')", [Number(streamId)]);
         else if (force) row = await db.get("SELECT * FROM rundown_pictures WHERE status IN ('pending','working') ORDER BY next_attempt_at ASC, stream_id ASC LIMIT 1");
         else row = await db.get("SELECT * FROM rundown_pictures WHERE status IN ('pending','working') AND next_attempt_at <= ov_now() ORDER BY next_attempt_at ASC, stream_id ASC LIMIT 1");
-        if (!row) return { processed: 0 };
-        const claimed = await db.run("UPDATE rundown_pictures SET status = 'working', next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND status = ?",
-            [plus(CLAIM_MS), row.stream_id, row.status]);
+        if (row) {
+            const claimed = await db.run("UPDATE rundown_pictures SET status = 'working', next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND status = ?",
+                [plus(CLAIM_MS), row.stream_id, row.status]);
+            if (!Number(claimed && claimed.changes)) return { processed: 0 };
+            return { processed: 1, ...await process(row) };
+        }
+        if (!await aiReady()) return { processed: 0 };
+        const up = streamId
+            ? await db.get("SELECT * FROM rundown_pictures WHERE stream_id = ? AND status = 'done' AND error LIKE 'art: %'", [Number(streamId)])
+            : await db.get(`SELECT * FROM rundown_pictures WHERE status = 'done' AND error LIKE 'art: %' AND attempts < ?${force ? '' : ' AND next_attempt_at <= ov_now()'}
+                ORDER BY next_attempt_at ASC, stream_id DESC LIMIT 1`, [MAX_ART_ATTEMPTS]);
+        if (!up) return { processed: 0 };
+        // Claimed by moving its due time: the picture stays 'done' (and shown) while its art is asked for.
+        const claimed = await db.run('UPDATE rundown_pictures SET next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND next_attempt_at = ?',
+            [plus(CLAIM_MS), up.stream_id, up.next_attempt_at]);
         if (!Number(claimed && claimed.changes)) return { processed: 0 };
-        const out = await process(row);
-        return { processed: 1, ...out };
+        return { processed: 1, upgrade: true, ...await process(up, { upgrade: true }) };
     } finally { _busy = false; }
 }
 
@@ -330,5 +415,5 @@ function stop() { if (typeof _job === 'function') _job(); _job = null; }
 module.exports = {
     settings, SETTINGS, ensure, remake, tick, status, spend, sourceOf, promptFor, verdict,
     start, stop, MODEL_RE, SIZE_RE, OUT_W, OUT_H,
-    _test: { reset() { _busy = false; _warned = 0; }, process, make, pictureBytes },
+    _test: { reset() { _busy = false; _warned = 0; }, process, make, pictureBytes, MAX_ART_ATTEMPTS },
 };
