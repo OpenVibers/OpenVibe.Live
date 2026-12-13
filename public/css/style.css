@@ -3775,6 +3775,14 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 /* A phone: each row of tabs fills its width, so the last row's tab is not stranded alone at its start (12-12, Codex's
    phone walk, UI note 563: Points by itself on a third row). */
 @media (max-width: 640px) { .ch-tabs.dash-tabs > .ch-tab, .ch-tabs.dash-subtabs > .ch-tab { flex: 1 1 auto; justify-content: center; } }
+/* A narrow phone: two rows, four and three, each tab its icon over its name (12-13, Codex's note #718 at 360 px: the tabs
+   still went 3 / 3 / 1, Points on a row of its own, the Profile form pushed down). */
+@media (max-width: 420px) {
+    .ch-tabs.dash-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+    .ch-tabs.dash-tabs > .ch-tab { flex-direction: column; justify-content: center; gap: 4px; min-height: 52px; padding: 6px 4px;
+        font-size: 12px; line-height: 1.15; white-space: normal; text-align: center; }
+    .ch-tabs.dash-tabs > .ch-tab i { font-size: 15px; }
+}
 /* The bulk tidy-up row wraps, and its action keeps a readable width (UI note 564: it read "D…" beside "media older
    than" at 360-390 px). */
 .dash-bulk-row { flex-wrap: wrap; }
