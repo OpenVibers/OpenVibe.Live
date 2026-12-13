@@ -3364,8 +3364,22 @@ async function goLiveFromWorkspace() {
     // What was just typed (the title above all) is saved before the stream starts.
     await _wsFlushSave();
     // The studio opens the camera itself: the preview lets go of it first (a phone cannot open one camera twice).
+    // 12-13 (@savita, Android 10 / Chrome 138: closing the preview's camera and opening it again at once hung or failed
+    // on 5 of 8 go-lives): a browser camera go-live takes the preview's open camera and mic as they are instead, when they
+    // are the ones it asks for (broadcast.js _takeGoLiveHandoff); what it does not take is let go within a minute.
     _glPv.hold = Date.now() + 20000;
     _glTestStop(true);
+    window._goLiveStartedAt = performance.now();
+    {
+        const msNow = _wsState.selectedMs || {};
+        const camGoLive = (msNow.streaming_method || 'browser') === 'browser' && (msNow.browser_mode || _wsState.profile?.browserMode || 'camera') === 'camera';
+        if (camGoLive && _glPv.stream) {
+            const handoff = { stream: _glPv.stream, key: _glPv.key, at: Date.now() };
+            window._glHandoff = handoff;
+            _glPv.stream = null;
+            setTimeout(() => { if (window._glHandoff === handoff) { window._glHandoff = null; try { handoff.stream.getTracks().forEach((t) => t.stop()); } catch { /* gone */ } } }, 60000);
+        }
+    }
     _glPreviewStop();
 
     const p = _wsState.profile;

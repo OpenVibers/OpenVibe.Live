@@ -1674,6 +1674,13 @@ async function createNewStream() {
             startRestreamStatusPolling();
             // Show/hide screen share live controls
             _syncScreenShareLiveControls(ss);
+            // How going live went on this device (12-13, the owner: "improve our logs and device info … so it's really good
+            // across all operating systems and devices"): every go-live says it, not only a failed one.
+            try {
+                fetch('/api/streams/diag-log', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+                    body: JSON.stringify({ kind: 'ok', stream_id: streamData.id, method, sub: broadcastState?.selectedWebRTCSub, browser_source: broadcastState?.selectedBrowserSource,
+                        ua: navigator.userAgent, handed_over: !!getStreamState(streamData.id)?._cameraHandedOver, ..._goLiveDiag(getStreamState(streamData.id)) }) }).catch(() => {});
+            } catch { /* a report never stops going live */ }
             // You're live: a card hands over the link to share (broadcast-studio.js celebrate); the plain toast without it.
             if (!(window.bcStudio && typeof bcStudio.celebrate === 'function' && bcStudio.celebrate(streamData.id))) toast('You are now LIVE!', 'success');
         } else if (method === 'webrtc' && broadcastState.selectedWebRTCSub === 'obs') {
@@ -1705,10 +1712,12 @@ async function createNewStream() {
                 stream_id: _diagStreamId,
                 error_name: e?.name,
                 error_message: e?.message,
+                causes: Array.isArray(e?.causes) ? e.causes.slice(0, 6) : undefined,
                 method: broadcastState?.selectedMethod,
                 sub: broadcastState?.selectedWebRTCSub,
                 browser_source: broadcastState?.selectedBrowserSource,
                 ua: navigator.userAgent,
+                ..._goLiveDiag(),
             }),
         }).catch(() => {});
         // Clean up the orphaned stream state and server record if stream was created
@@ -1727,6 +1736,31 @@ function _bcOptional(...steps) {
 
 /** What a failed go-live says to the person (12-11: "speechSynthesis is not defined" was shown seven times): the camera's
  *  own refusals in plain words, anything of ours as ours. */
+/**
+ * What a go-live report says about this device (12-13): how long since Go live was pressed, whether the page was shown, the
+ * connection the browser reports, the browser's own device hints, and the camera as it opened. Nothing that names a person
+ * or a place; the server adds the country Cloudflare saw.
+ */
+function _goLiveDiag(ss) {
+    const out = {};
+    try {
+        if (window._goLiveStartedAt) out.ms_since_go_live = Math.round(performance.now() - window._goLiveStartedAt);
+        out.visible = document.visibilityState;
+        const c = navigator.connection;
+        if (c) out.net = { type: c.effectiveType || null, rtt: Number.isFinite(c.rtt) ? c.rtt : null, down: Number.isFinite(c.downlink) ? c.downlink : null, save: !!c.saveData };
+        const u = navigator.userAgentData;
+        if (u) out.device = { mobile: !!u.mobile, platform: u.platform || null, brands: (u.brands || []).map((b) => `${b.brand} ${b.version}`).slice(0, 4) };
+        out.cores = navigator.hardwareConcurrency || null;
+        out.memory = navigator.deviceMemory || null;
+        const v = ss && ss.localStream && ss.localStream.getVideoTracks()[0];
+        if (v && typeof v.getSettings === 'function') {
+            const st = v.getSettings();
+            out.camera = { w: st.width || null, h: st.height || null, fps: st.frameRate ? Math.round(st.frameRate) : null, facing: st.facingMode || null };
+        }
+    } catch { /* a report never stops anything */ }
+    return out;
+}
+
 function _goLiveErrorWords(e) {
     const name = e && e.name;
     if (name === 'NotAllowedError' || name === 'SecurityError') return 'Your browser blocked the camera or microphone. Allow them for openvibe.live in the site settings, then try again.';
@@ -3113,6 +3147,8 @@ async function startMediaCapture(streamId, opts = {}) {
         let hasExplicitCamera = forceCamera && forceCamera !== 'default';
         let hasExplicitAudio  = forceAudio  && forceAudio  !== 'default' && forceAudio !== null;
         let _captureFellBack = false;
+        // Mic-only and camera-only open their own: a preview handed over at Go live is let go first (12-13).
+        if ((s.micOnly || s.cameraOnly) && window._glHandoff) _takeGoLiveHandoff({ hasExplicitCamera: true, forceCamera: null });
 
         // ── Mic-only mode: audio only, generate a placeholder video canvas ──
         if (s.micOnly) {
@@ -3180,7 +3216,11 @@ async function startMediaCapture(streamId, opts = {}) {
         // On exact failure (OverconstrainedError / NotFoundError) we fall back and warn.
         if (hasExplicitCamera) videoConstraints.deviceId = { exact: forceCamera };
         audioConstraints = buildAudioConstraints(s, forceAudio); // uses exact internally
-        try {
+        // The Go live preview's camera and mic, still open, when they are the ones asked for (12-13: reopening a camera the
+        // preview had just let go of hung or failed on some phones).
+        const handed = _takeGoLiveHandoff({ forceCamera, forceAudio, hasExplicitCamera, hasExplicitAudio });
+        if (handed) { ss.localStream = handed; ss._cameraHandedOver = true; }
+        if (!ss.localStream) try {
             ss.localStream = await _getUserMediaWithTimeout({ video: videoConstraints, audio: audioConstraints });
         } catch (firstErr) {
             // If exact constraint was the cause (OverconstrainedError / NotFoundError), relax and warn
@@ -3211,10 +3251,15 @@ async function startMediaCapture(streamId, opts = {}) {
                 } catch (thirdErr) {
                     // Fallback 3: video and audio separately
                     console.warn('[Broadcast] Combined bare failed, trying separate:', thirdErr.message);
-                    let vStream, aStream;
-                    try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch {}
-                    try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch {}
-                    if (!vStream && !aStream) throw new Error('Could not access any camera or microphone');
+                    let vStream, aStream, lastErr = thirdErr;
+                    try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch (e) { lastErr = e; }
+                    try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch (e) { lastErr = e; }
+                    // The browser's own reasons ride along (12-13: the report said only "Could not access any camera"),
+                    // and the words people see follow the real one (blocked, busy, not found).
+                    if (!vStream && !aStream) throw Object.assign(new Error('Could not access any camera or microphone'), {
+                        name: (lastErr && lastErr.name) || 'Error',
+                        causes: [firstErr, secondErr, thirdErr, lastErr].filter(Boolean).map((e) => `${e.name || 'Error'}: ${String(e.message || '').slice(0, 120)}`),
+                    });
                     ss.localStream = new MediaStream();
                     if (vStream) vStream.getTracks().forEach(t => ss.localStream.addTrack(t));
                     if (aStream) aStream.getTracks().forEach(t => ss.localStream.addTrack(t));
@@ -4080,6 +4125,25 @@ async function stopRobotStreamerRestream(streamId, { quiet = false } = {}) {
     ss.robotStreamer = null;
 
     if (!quiet) setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus');
+}
+
+/**
+ * The Go live preview's open camera and mic (broadcast-workspace.js hands them over as window._glHandoff), taken when they
+ * are fresh, live and the devices asked for; anything else is let go so the studio opens its own (12-13). → stream | null
+ */
+function _takeGoLiveHandoff({ forceCamera, forceAudio, hasExplicitCamera, hasExplicitAudio }) {
+    const h = window._glHandoff;
+    window._glHandoff = null;
+    if (!h || !h.stream) return null;
+    const v = h.stream.getVideoTracks()[0];
+    const a = h.stream.getAudioTracks()[0];
+    const live = (t) => !!t && t.readyState === 'live';
+    const id = (t) => (t && typeof t.getSettings === 'function' ? t.getSettings().deviceId : null);
+    const ok = Date.now() - h.at < 60000 && live(v) && live(a)
+        && (!hasExplicitCamera || id(v) === forceCamera) && (!hasExplicitAudio || id(a) === forceAudio);
+    if (ok) return h.stream;
+    try { h.stream.getTracks().forEach((t) => t.stop()); } catch { /* gone */ }
+    return null;
 }
 
 /* ── Per-Stream Signaling ────────────────────────────────────── */

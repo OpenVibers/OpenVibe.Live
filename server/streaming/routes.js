@@ -2668,10 +2668,29 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
 // ── Client diagnostic log ────────────────────────────────────
 // Records browser-side errors that occur during stream creation so we can
 // see them in server logs without needing access to the user's console.
+// 12-13 (the owner: "improve our logs and device info … across all operating systems and devices"): a go-live that
+// worked says so too (kind ok), with how long the camera took, whether the preview's camera was handed over, the
+// connection, the browser's device hints and the camera as it opened; a failed one adds the browser's own reasons. The
+// country is Cloudflare's (cf-ipcountry); no address is ever logged.
 router.post('/diag-log', optionalAuth, (req, res) => {
-    const { stream_id, error_name, error_message, method, sub, browser_source, ua } = req.body || {};
+    const b = req.body || {};
     const user = req.user ? `user=${req.user.id}` : 'anon';
-    console.warn(`[BroadcastDiag] ${user} stream=${stream_id} err="${error_name}: ${error_message}" method=${method}/${sub}/${browser_source} ua=${String(ua).slice(0, 80)}`);
+    const clip = (v, n) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').slice(0, n);
+    const json = (v, n) => { try { return clip(JSON.stringify(v), n); } catch { return ''; } };
+    const extra = [
+        b.ms_since_go_live != null ? `ms=${Number(b.ms_since_go_live) || 0}` : '',
+        b.visible ? `visible=${clip(b.visible, 10)}` : '',
+        b.handed_over != null ? `handed_over=${b.handed_over ? 1 : 0}` : '',
+        b.net ? `net=${json(b.net, 80)}` : '',
+        b.device ? `device=${json(b.device, 160)}` : '',
+        b.cores ? `cores=${Number(b.cores) || 0}` : '',
+        b.memory ? `mem=${Number(b.memory) || 0}` : '',
+        b.camera ? `camera=${json(b.camera, 80)}` : '',
+        `cc=${clip(req.get('cf-ipcountry') || '-', 3)}`,
+        Array.isArray(b.causes) && b.causes.length ? `causes=${json(b.causes.slice(0, 6), 400)}` : '',
+    ].filter(Boolean).join(' ');
+    const what = b.kind === 'ok' ? 'ok' : `err="${clip(b.error_name, 40)}: ${clip(b.error_message, 160)}"`;
+    console.warn(`[BroadcastDiag] ${user} stream=${clip(b.stream_id, 12)} ${what} method=${clip(b.method, 12)}/${clip(b.sub, 12)}/${clip(b.browser_source, 12)} ${extra} ua=${clip(b.ua, 160)}`);
     res.json({ ok: true });
 });
 
