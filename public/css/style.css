@@ -3780,9 +3780,9 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 @media (max-width: 420px) {
     .ch-tabs.dash-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
     .ch-tabs.dash-tabs > .ch-tab { flex-direction: column; justify-content: center; gap: 4px; min-height: 52px; padding: 6px 4px;
-        font-size: 12px; line-height: 1.15; white-space: normal; text-align: center; overflow-wrap: break-word; hyphens: auto; }
+        font-size: 12px; line-height: 1.15; white-space: normal; text-align: center; overflow-wrap: anywhere; hyphens: auto; }
     .ch-tabs.dash-tabs > .ch-tab i { font-size: 15px; }
-    /* A word wider than its quarter ("Moderation" at 320 px in some fonts) breaks with a hyphen rather than spill. */
+    /* A word wider than its quarter ("Moderation" at 320 px in some fonts) breaks (with a hyphen where the browser has one) rather than spill. */
 }
 /* The bulk tidy-up row wraps, and its action keeps a readable width (UI note 564: it read "D…" beside "media older
    than" at 360-390 px). */
