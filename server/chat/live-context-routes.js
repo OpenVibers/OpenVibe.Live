@@ -285,9 +285,23 @@ effectsRouter.post('/viewer-counts', async (req, res) => {
     res.json({ ok: true });
 });
 
+// 12-13: each live stream's chat totals are refreshed from Chat beside its snapshot, once a minute at most, so the
+// stream-ended event carries them (db.refreshLiveChatTotals). Not awaited: Chat's answer never slows this route.
+const chatTotalsAt = new Map();
+const CHAT_TOTALS_EVERY_MS = 60_000;
+function refreshChatTotals(streamId, now = Date.now()) {
+    if (!streamId || now - (chatTotalsAt.get(streamId) || 0) < CHAT_TOTALS_EVERY_MS) return false;
+    chatTotalsAt.set(streamId, now);
+    if (chatTotalsAt.size > 2000) chatTotalsAt.delete(chatTotalsAt.keys().next().value);
+    Promise.resolve().then(() => require('./chat-reads').streamStats(streamId))
+        .then((t) => (t ? db.refreshLiveChatTotals(streamId, t.chatters, t.messages) : null))
+        .catch(() => { /* the next snapshot tries again */ });
+    return true;
+}
 effectsRouter.post('/viewer-snapshots', async (req, res) => {
     for (const s of (Array.isArray(req.body?.snapshots) ? req.body.snapshots : []).slice(0, 1000)) {
         try { await db.insertViewerSnapshot(int(s.stream_id), Math.max(0, int(s.viewer_count)), Math.max(0, int(s.chat_messages_5m))); } catch { /* */ }
+        refreshChatTotals(int(s.stream_id));
     }
     res.json({ ok: true });
 });
@@ -793,4 +807,4 @@ effectsRouter.post('/asset-sync', (req, res) => {
     res.json({ ok: true });
 });
 
-module.exports = { contextRouter, effectsRouter, userProjection };
+module.exports = { contextRouter, effectsRouter, userProjection, refreshChatTotals };

@@ -3640,6 +3640,21 @@ async function setStreamAnalyticsClipCount(streamId, count) {
 
 // The chat totals OpenVibe.Chat reported for a stream (the setImmediate refresh in
 // computeAndCacheStreamAnalytics).
+/**
+ * While a stream is live (12-13): Chat's running totals into its stream_analytics row, made if it is not there yet, never
+ * lowered. The row is otherwise written only when the stream ends, and live.stream.ended (built then, before Chat's final
+ * totals are back) carried 0 messages and 0 chatters on every stream to Network and OpenVibe.Report; with this it carries
+ * the totals of the last refresh (a minute old at most).
+ */
+async function refreshLiveChatTotals(streamId, chatters, messages) {
+    const c = Math.max(0, Math.floor(Number(chatters) || 0));
+    const m = Math.max(0, Math.floor(Number(messages) || 0));
+    if (!c && !m) return null;
+    return await run(`INSERT INTO stream_analytics (stream_id, unique_chatters, total_messages) VALUES (?, ?, ?)
+        ON CONFLICT (stream_id) DO UPDATE SET unique_chatters = GREATEST(stream_analytics.unique_chatters, excluded.unique_chatters),
+            total_messages = GREATEST(stream_analytics.total_messages, excluded.total_messages)`, [streamId, c, m]);
+}
+
 async function setStreamAnalyticsChatTotals(streamId, chatters, messages) {
     return await run('UPDATE stream_analytics SET unique_chatters = ?, total_messages = ? WHERE stream_id = ?',
         [Math.max(0, Math.floor(Number(chatters) || 0)), Math.max(0, Math.floor(Number(messages) || 0)), streamId]);
@@ -3935,7 +3950,7 @@ module.exports = {
     getLatestIpForUser, getLatestIpForAnon, getIpLog, banAllAccountsOnIp,
     // Stream Analytics
     insertViewerSnapshot, getViewerSnapshots, computeAndCacheStreamAnalytics,
-    getStreamAnalytics, setStreamAnalyticsClipCount, setStreamAnalyticsChatTotals, getChannelAnalyticsSummary,
+    getStreamAnalytics, setStreamAnalyticsClipCount, setStreamAnalyticsChatTotals, refreshLiveChatTotals, getChannelAnalyticsSummary,
     // User Preferences
     getUserPreferences, saveUserPreferences,
     // API Tokens
