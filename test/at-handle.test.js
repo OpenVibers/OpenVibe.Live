@@ -1,6 +1,6 @@
 'use strict';
 /**
- * A card that opens /@name is named by its @handle (the owner, 2026-11-10): the offline
+ * A card that opens /@name says whose it is (the owner, 2026-11-10; 12-13: the display name, never "@alex" for Alex): the offline
  * discover board's live cards, star card and "Streamers to check out" rows. Display names
  * alone would read as someone else's name while the address says @username.
  *
@@ -43,9 +43,13 @@ vm.runInContext(source, context);
 const host = document.getElementById('ch-discover');
 await context.window.renderOfflineDiscover('x', host);
 const html = host.innerHTML;
-for (const handle of ['@alice', '@starly', '@bob']) {
-    assert.ok(html.includes(`<b>${handle}</b>`), `a card names the channel ${handle}`);
+// 12-13: the display name in bold with the @handle beside it when they differ ("Alice Display @alice"), so a card that
+// opens /@alice never reads as someone else; a name that is the handle in other letters shows once, never lowercase.
+for (const [shown, handle] of [['Alice Display', 'alice'], ['Star Display', 'starly'], ['Bob Display', 'bob']]) {
+    assert.ok(html.includes(`${shown} <span class="dsc-h">@${handle}</span>`), `a card names ${shown} and its channel @${handle}`);
 }
-assert.ok(!html.includes('Alice Display') && !html.includes('Star Display') && !html.includes('Bob Display'), 'no bare display name names a channel');
+fixture.live[0].display_name = 'Alice';
+await context.window.renderOfflineDiscover('x', host);
+assert.ok(host.innerHTML.includes('<b>Alice</b>') && !host.innerHTML.includes('@alice</span>'), 'Alice, never "@alice", when they are the same name');
 process.stdout.write('at-handle (discover board): all checks passed\n');
 })().catch((err) => { console.error(err); process.exit(1); });
