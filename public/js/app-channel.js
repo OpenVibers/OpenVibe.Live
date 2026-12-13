@@ -256,7 +256,9 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
         observer.disconnect();
         sentinel.classList.add('is-loading');
         loadNext();
-    }, { root: grid, rootMargin: '0px 260px 0px 0px' });
+    // 12-13 (the owner: "doom scrollable w/ lazy load"): in a phone's tab the rail is a vertical feed, so the viewport is
+    // the root and the next page comes 600 px before the end; in a sideways rail the grid clips it until it is near.
+    }, { root: null, rootMargin: '600px 600px 600px 600px' });
     grid._railObserver = observer;
     observer.observe(sentinel);
 }
@@ -1351,6 +1353,17 @@ async function loadChannelAnalytics(username, days = 30) {
             { value: s.total_messages || 0, label: 'Chat Messages' },
             { value: s.total_unique_chatters || 0, label: 'Unique Chatters' },
         ];
+        // The channel's numbers on OpenVibe.Report (12-13, the owner: "interconnect w OV.Report"): everything open about it,
+        // every show written up, the latest show's recap.
+        let more = document.getElementById('ch-analytics-more');
+        if (!more && cards && cards.parentNode) { more = document.createElement('p'); more.id = 'ch-analytics-more'; more.className = 'ch-analytics-more'; cards.parentNode.insertBefore(more, cards.nextSibling); }
+        if (more) {
+            const u = encodeURIComponent(username);
+            const last = Array.isArray(streams) && streams.length ? streams[0] : null;
+            more.innerHTML = `<a href="https://openvibe.report/u/${u}"><i class="fa-solid fa-chart-column" aria-hidden="true"></i> All of @${esc(username)} on OpenVibe.Report</a>`
+                + `<a href="https://openvibe.report/rundown/s/${u}"><i class="fa-solid fa-newspaper" aria-hidden="true"></i> Every show written up</a>`
+                + (last && last.id ? `<a href="https://openvibe.report/after-show/${encodeURIComponent(last.id)}"><i class="fa-solid fa-clapperboard" aria-hidden="true"></i> The latest show's recap</a>` : '');
+        }
         cards.innerHTML = statItems.map(i => `
             <div class="analytics-stat-card">
                 <div class="stat-value">${typeof i.value === 'number' ? i.value.toLocaleString() : i.value}</div>
@@ -3744,7 +3757,7 @@ function _renderAboutView() {
     // The streamer's own words lead and the AI summary follows as a note; then something to watch, before the links and
     // panels (2026-12-06, the owner: the offline page "needs a bit of a redesign and layout/organization overhaul"; on a
     // phone the latest videos and clips came after 616 px of link cards the header already lists, and the weather).
-    if (_aboutBio) html += `<div class="ch-about-bio">${_linkify(esc(_aboutBio))}</div><div class="ch-about-bio-en" id="ch-about-bio-en"></div>`;
+    if (_aboutBio) html += `<div class="ch-about-bio">${_linkify(esc(String(_aboutBio).trim()))}</div><div class="ch-about-bio-en" id="ch-about-bio-en"></div>`;
     html += aiHtml;
     html += '<div id="ch-about-recent"></div>';
     html += '<section class="ch-socials" id="ch-about-socials" hidden></section>';
