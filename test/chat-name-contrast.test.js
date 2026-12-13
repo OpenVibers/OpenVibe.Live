@@ -71,10 +71,20 @@ assert.ok(ratioOn(c.fix('rgb(129, 85, 228)', [255, 255, 255]), [255, 255, 255]) 
 
 // the chat's own surface: a transparent list takes its first painted ancestor
 const parent = { nodeType: 1, _bg: 'rgb(241, 243, 247)', parentElement: null };
-const list = { nodeType: 1, isConnected: true, _bg: 'rgba(0, 0, 0, 0)', parentElement: parent };
+const list = { nodeType: 1, isConnected: true, _bg: 'rgba(0, 0, 0, 0)', parentElement: parent, getClientRects: () => [{}] };
 const d = load({ dom: { getElementById: (id) => (id === 'chat-messages' ? list : null) } });
 const out = d.fix('#4c7f98');
 assert.ok(d.ratio(d.rgb(out).slice(0, 3), [241, 243, 247]) >= 4.5, `judged on the list's painted ancestor (${out})`);
+// 12-13 (note #443 again): a hidden list first in the order (the live chat's, on an offline channel page) is passed over
+// for the one on screen, the Cloud surface #e8eef8 where #8155e4 was 4.14:1 and #4c7f98 3.76:1
+const white = { nodeType: 1, _bg: 'rgb(255, 255, 255)', parentElement: null };
+const hidden = { nodeType: 1, isConnected: true, _bg: 'rgba(0, 0, 0, 0)', parentElement: white, getClientRects: () => [] };
+const cloud = { nodeType: 1, isConnected: true, _bg: 'rgb(232, 238, 248)', parentElement: white, getClientRects: () => [{}] };
+const two = load({ dom: { getElementById: (id) => (id === 'chat-messages' ? hidden : id === 'offline-chat-messages' ? cloud : null) } });
+for (const hex of ['#8155e4', '#4c7f98', '#8d6e44']) {
+    const fixed = two.fix(hex);
+    assert.ok(two.ratio(two.rgb(fixed).slice(0, 3), [232, 238, 248]) >= 4.5, `${hex} judged on the visible Cloud surface (${fixed})`);
+}
 // no chat on the page: white in a light theme, the dark chat in a dark one
 const none = load({ light: false });
 assert.ok(none.ratio(none.rgb(none.fix('#1e3a8a')).slice(0, 3), [16, 20, 29]) >= 4.5, 'a dark theme without a list: the dark default');
