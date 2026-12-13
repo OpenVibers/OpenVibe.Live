@@ -2375,11 +2375,18 @@ function _watchBroadcastLight(ss) {
     ss._lightStream = stream;
     try {
         ss._stopLight = OVCapture.light(stream, (d) => {
-            if (d.state === ss._lightState) return;
-            ss._lightState = d.state;
-            if (ss === getActiveStreamState()) _showBroadcastLightNote(d.state);
+            // 12-13: with its tab hidden the studio may not see its own picture (a page in the background can stop drawing
+            // it), so it never says black then; and it says its light again every 15 s, so a server that missed a change
+            // (a reconnect, a dropped message) hears it. Stream 3321 stayed "black" for its viewers over a picture.
+            const state = document.hidden && d.state === 'black' ? 'ok' : d.state;
+            const now = Date.now();
+            const changed = state !== ss._lightState;
+            if (changed) {
+                ss._lightState = state;
+                if (ss === getActiveStreamState()) _showBroadcastLightNote(state);
+            } else if (now - (ss._lightSentAt || 0) < 15000) return;
             const ws = ss.signalingWs;
-            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: d.state })); } catch { /* the next change */ } }
+            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state })); ss._lightSentAt = now; } catch { /* the next tick */ } }
         });
     } catch { ss._stopLight = null; }
 }
@@ -2387,7 +2394,10 @@ function _watchBroadcastLight(ss) {
 function _stopBroadcastLight(ss) {
     if (!ss) return;
     if (ss._stopLight) { try { ss._stopLight(); } catch { /* already stopped */ } }
-    ss._stopLight = null; ss._lightStream = null; ss._lightState = '';
+    // A watcher that stops takes its black with it (12-13): the server and viewers never keep a claim nobody makes.
+    const ws = ss.signalingWs;
+    if (ss._lightState === 'black' && ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: 'ok' })); } catch { /* gone */ } }
+    ss._stopLight = null; ss._lightStream = null; ss._lightState = ''; ss._lightSentAt = 0;
     _showBroadcastLightNote('ok');
 }
 
