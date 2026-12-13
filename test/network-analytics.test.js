@@ -39,6 +39,14 @@ const SUBJ = `usr_${'01JAA'.padEnd(26, '0')}`;
     assert.deepStrictEqual([r.summary.total_new_followers, r.summary.total_clips], [3, 2], 'Live\'s own extras merged');
     assert.deepStrictEqual([r.streams[0].id, r.streams[0].total_messages, r.streams[0].coins_earned], [501, 120, 40]);
     assert.ok(r.all_time, 'all_time stays Live\'s');
+    // 12-13: Network's chat figures were 0 for every stream (live.stream.ended leaves before Chat's totals are back);
+    // Live's stored ones (Chat's) win where they are larger, per stream and in the totals.
+    await d.prepare("INSERT INTO streams (id, user_id, title) OVERRIDING SYSTEM VALUE VALUES (502, 7, 'B')").run();
+    await d.prepare('INSERT INTO stream_analytics (stream_id, unique_chatters, total_messages) VALUES (502, 6, 45)').run();
+    body.streams[1].messages = 0; body.streams[1].unique_chatters = 0; body.totals.messages = 120; body.totals.unique_chatters = 4;
+    const z = await na.summaryFor(7, 30, { fetchImpl });
+    assert.deepStrictEqual([z.streams[1].total_messages, z.streams[1].unique_chatters], [45, 6], 'Live\'s stored chat figures');
+    assert.deepStrictEqual([z.summary.total_messages, z.summary.total_unique_chatters], [165, 10], 'and in the totals');
     assert.strictEqual(await na.summaryFor(8, 30, { fetchImpl }), null, 'no subject: Live\'s tables');
     status = 503;
     assert.strictEqual(await na.summaryFor(7, 30, { fetchImpl }), null, 'Network refused: Live\'s tables');
