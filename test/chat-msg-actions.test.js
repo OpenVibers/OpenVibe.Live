@@ -27,6 +27,17 @@ for (const cls of ['chat-reply-btn', 'chat-edit-btn', 'chat-translate-btn']) {
 assert.ok(!/el\.appendChild\((replyBtn|editBtn|trBtn)\)/.test(chat), 'no action button is appended straight into the message');
 assert.ok(/function _chatActions\(el\)[\s\S]{0,300}chat-msg-actions/.test(chat), 'the actions go in one .chat-msg-actions cluster');
 
+// 12-13: your own message can be deleted from its actions (a line in Global chat could not be taken back). The button
+// sits beside Edit on your own lines only, arms on the first press and deletes on the second, through Chat's
+// DELETE /api/chat/messages/:id, and never with the browser's confirm box.
+assert.strictEqual((chat.match(/_chatActionBtn\('chat-delete-btn', 'fa-trash-can', 'Delete your message'\)/g) || []).length, 2, 'beside Edit in both renderers');
+assert.ok(/acts\.appendChild\(_chatActionBtn\('chat-edit-btn'[^\n]*\n\s*acts\.appendChild\(_chatActionBtn\('chat-delete-btn'/.test(chat), 'only where Edit is: your own lines');
+const del = chat.slice(chat.indexOf('function _chatDeleteOwn('), chat.indexOf('function _chatDeleteOwn(') + 1600);
+assert.ok(/is-confirming[\s\S]*fetch\(`\/api\/chat\/messages\/\$\{encodeURIComponent\(id\)\}`, \{ method: 'DELETE', credentials: 'include' \}\)/.test(del), 'armed first, then the DELETE');
+assert.ok(!/confirm\(/.test(del), 'no browser confirm box');
+assert.ok(/const del = t\.closest\('\.chat-delete-btn'\);[\s\S]{0,200}_chatDeleteOwn\(row, del\)/.test(chat), 'the delegated handler takes the press');
+assert.ok(/\.chat-delete-btn\.is-confirming \{ color: var\(--danger/.test(css), 'an armed delete shows red');
+
 // Editing is in the chat box, never the browser's prompt or alert.
 assert.ok(!/window\.prompt\('Edit message'/.test(chat), 'no prompt box for an edit');
 assert.ok(/function setChatEdit\(row\)/.test(chat) && /function clearChatEdit\(/.test(chat) && /function _saveChatEdit\(/.test(chat));
