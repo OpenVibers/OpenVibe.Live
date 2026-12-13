@@ -33,7 +33,8 @@
 #page-home .hero-primary .hb-label { flex: 0 0 auto; white-space: nowrap; }
 #page-home .hero-primary .hb-label small { margin-left: 4px; font-size: .75rem; font-weight: 600; opacity: 0.82; }
 #page-home .hero-golive-note { margin: 0; gap: 6px 18px; font-size: 0.86rem; }
-#page-home .hero-golive-note a { display: inline-flex; align-items: center; gap: 6px; }
+/* A 44 px place to tap without moving the line (12-13, UI note #690: "How it works" was 19 px tall on a phone). */
+#page-home .hero-golive-note a { display: inline-flex; align-items: center; gap: 6px; padding-block: 12px; margin-block: -12px; }
 #page-home .hero-golive-note a i { color: inherit; font-size: .75rem; transition: transform var(--ov-dur-2, 0.2s); }
 #page-home .hero-golive-note a:hover i, #page-home .hero-golive-note a:focus-visible i { transform: translateX(3px); }
 /* The rest: sized to their labels on one centred row (it fits from tablets up). */
