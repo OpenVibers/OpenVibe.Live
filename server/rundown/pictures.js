@@ -254,7 +254,9 @@ async function process(row, { upgrade = false } = {}) {
     else if (cap != null && monthSpend.usd >= cap) { artNote = 'the month cap is reached'; capHit = true; }
     else {
         const capLeft = cap == null ? null : Math.max(0, cap - monthSpend.usd);
-        const idemKey = (!upgrade && row.idem_key) || `rundown-picture:${row.stream_id}:${attempt}`;
+        // v2 (12-13): AI keeps a run per Idempotency-Key for good, failed ones too. The re-queued episodes (migration 0051)
+        // started their attempts at 1 again and got back the runs that failed on 12-10, before AI had an image route.
+        const idemKey = (!upgrade && row.idem_key) || `rundown-picture:v2:${row.stream_id}:${attempt}`;
         const prompt = promptFor(source, st.style);
         const promptHash = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 32);
         await db.run('UPDATE rundown_pictures SET idem_key = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',

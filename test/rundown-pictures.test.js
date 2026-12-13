@@ -135,7 +135,7 @@ assert.strictEqual(imageCalls[0].maxCostUsd, 5, 'the month cap is left as the ce
 assert.ok(/apologies/i.test(imageCalls[0].prompt), 'the episode title is in the prompt');
 assert.ok(/thick ink lines/i.test(imageCalls[0].prompt), 'the style line is in the prompt');
 assert.ok(/no real person/i.test(imageCalls[0].prompt) && /no minors/i.test(imageCalls[0].prompt), 'the hard rules are in the prompt');
-assert.ok(/^rundown-picture:/.test(imageCalls[0].idempotencyKey), 'an idempotency key is sent');
+assert.ok(/^rundown-picture:v2:\d+:1$/.test(imageCalls[0].idempotencyKey), 'an idempotency key is sent, never one of the 12-10 keys AI keeps failed runs under');
 assert.strictEqual(uploads.length, 1, 'the picture goes through Media');
 assert.ok(uploads[0].size > 500, 'the 1×1 answer is resized to a real JPEG');
 const row = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s1]);
