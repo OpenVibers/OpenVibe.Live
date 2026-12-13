@@ -2694,8 +2694,12 @@ router.post('/diag-log', optionalAuth, (req, res) => {
     const what = b.kind === 'ok' ? 'ok'
         : b.kind === 'away' ? `away s=${Math.round((Number(b.away_ms) || 0) / 1000)} camera=${clip(String(b.camera_state || '').replace(/[^a-z]/g, ''), 12) || '-'}`
             : `err="${clip(b.error_name, 40)}: ${clip(b.error_message, 160)}"`;
-    console.warn(`[BroadcastDiag] ${user} stream=${clip(b.stream_id, 12)} ${what} method=${clip(b.method, 12)}/${clip(b.sub, 12)}/${clip(b.browser_source, 12)} ${extra} ua=${clip(b.ua, 160)}`);
+    // The network it came from (12-13): ASN, its name and country from Tools' offline IP database over loopback
+    // (streamer-network.js); the address itself goes nowhere and is never logged. The answer first, the line after.
+    const line = (network) => `[BroadcastDiag] ${user} stream=${clip(b.stream_id, 12)} ${what} method=${clip(b.method, 12)}/${clip(b.sub, 12)}/${clip(b.browser_source, 12)} ${extra}${network ? ` ${network}` : ''} ua=${clip(b.ua, 160)}`;
     res.json({ ok: true });
+    const streamerNetwork = require('./streamer-network');
+    streamerNetwork.networkOf(streamerNetwork.addressOf(req)).then((n) => console.warn(line(streamerNetwork.describe(n))), () => console.warn(line('')));
 });
 
 router.post('/:id/heartbeat', requireAuth, async (req, res) => {
