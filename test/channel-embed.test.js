@@ -8,6 +8,15 @@ const embed = require('../server/streaming/channel-embed');
 assert.ok(embed.html().includes('/js/stream-player.js'));
 assert.ok(embed.html().includes('/js/channel-embed.js'));
 assert.ok(embed.html(['https://openvibe.live']).includes('https://openvibe.live'));
+// 12-13 (the owner's phone on openvibe.video: a carried live card showed "WebRTC SFU · Step 5 of 6 · LIVE · Almost there"
+// as raw stacked text): the embed draws the player's loading card compact, as the popout does: its title, never its steps.
+assert.ok(embed.html().includes(embed.LOADER_CSS), 'the embed carries the compact loading card');
+assert.ok(embed.popoutHtml({ username: 'alice' }).includes(embed.LOADER_CSS), 'and so does the popout');
+assert.match(embed.LOADER_CSS, /\.player-loader-steps[^{]*\.player-loader-kicker[^{]*\{display:none!important\}/, 'the steps and the protocol name are hidden');
+{
+    const small = embed.LOADER_CSS.slice(embed.LOADER_CSS.indexOf('@media (max-width:360px),(max-height:200px)'));
+    assert.ok(small.startsWith('@media') && /\.player-loader-brief,\.player-loader-hint\{display:none\}/.test(small.split('@media (prefers')[0]), 'a card-sized frame keeps only the title');
+}
 const clientSource = fs.readFileSync(require('path').join(__dirname, '../public/js/channel-embed.js'), 'utf8');
 assert.match(clientSource, /if \(!stream\)/, 'offline channels render an offline state');
 assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate');
