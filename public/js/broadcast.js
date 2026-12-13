@@ -2386,12 +2386,12 @@ function setNavLiveIndicator(isLive) {
  * keeps it in the stream's history (server/streaming/stream-history.js) for seeks and the record. Only what the encoder
  * really sends counts (its outbound stats), and only a change.
  */
-function _reportBroadcastShape(ss, resolution) {
+function _reportBroadcastShape(ss, resolution, how = {}) {
     const m = /^(\d+)x(\d+)$/.exec(resolution || '');
     if (!m || ss._reportedShape === resolution) return;
     const ws = ss.signalingWs;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    try { ws.send(JSON.stringify({ type: 'shape', width: Number(m[1]), height: Number(m[2]) })); ss._reportedShape = resolution; } catch { /* next tick */ }
+    try { ws.send(JSON.stringify({ type: 'shape', width: Number(m[1]), height: Number(m[2]), why: how.why || null, kbps: how.kbps || null })); ss._reportedShape = resolution; } catch { /* next tick */ }
 }
 
 /**
@@ -2477,6 +2477,9 @@ function startGlobalDisplayTimers() {
                         bytes += r.bytesSent || 0;  // sum all video layers (simulcast)
                         if (r.framesPerSecond) frameRate = r.framesPerSecond;
                         if (r.frameWidth && r.frameHeight) resolution = `${r.frameWidth}x${r.frameHeight}`;
+                        // Why the browser lowered the picture (12-13: streams went 854×480 → 318×180 and back dozens of
+                        // times; cpu and bandwidth call for different fixes): kept with each size change.
+                        if (r.qualityLimitationReason) ss._qualityWhy = r.qualityLimitationReason;
                     }
                     if (r.type === 'codec' && r.mimeType?.startsWith('video/')) codec = r.mimeType.replace('video/', '');
                 });
@@ -2535,7 +2538,7 @@ function startGlobalDisplayTimers() {
             setT('bc-stat-bitrate', bitrateText);
             setT('bc-stat-fps', `${Math.round(frameRate)} fps`);
             setT('bc-stat-resolution', resolution || '--');
-            _reportBroadcastShape(ss, hasStats ? resolution : '');
+            _reportBroadcastShape(ss, hasStats ? resolution : '', { why: ss._qualityWhy || null, kbps: bitrateKbps || null });
             setT('bc-stat-status', ({ connected: 'Connected', completed: 'Connected', checking: 'Connecting', new: 'Connecting', disconnected: 'Dropped', failed: 'Failed', closed: 'Closed' })[connState] || connState || '--');
             setT('bc-stat-codec', codec || '--');
 
