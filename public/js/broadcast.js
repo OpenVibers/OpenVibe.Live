@@ -1541,6 +1541,7 @@ async function createNewStream() {
         const permReq = document.getElementById('bc-perm-request');
         if (permReq && permReq.style.display !== 'none') {
             await requestMediaPermissions();
+            _goLiveMark('perm');
             // If permissions failed, bc-perm-request will still be visible — abort
             if (permReq.style.display !== 'none') {
                 return; // requestMediaPermissions() already showed the error toast
@@ -1604,6 +1605,7 @@ async function createNewStream() {
                 managed_stream_id: managedStreamId,
             }
         });
+        _goLiveMark('create');
         const streamData = data.stream || data;
         if (streamData?.place_url) {
             try {
@@ -1634,6 +1636,7 @@ async function createNewStream() {
 
         // Build/refresh tabs with new stream active
         await buildBroadcastTabs(streamData.id);
+        _goLiveMark('tabs');
 
         if (isBrowserStream) {
             // Set screen share mode before media capture
@@ -1661,6 +1664,7 @@ async function createNewStream() {
             } else {
                 await startMediaCapture(streamData.id, { cameraId: createCamera, audioId: createAudio });
             }
+            _goLiveMark('capture');
             // The live view showed before the camera started, which hid the camera buttons.
             syncBroadcastLiveButtonVisibility();
 
@@ -1741,10 +1745,22 @@ function _bcOptional(...steps) {
  * connection the browser reports, the browser's own device hints, and the camera as it opened. Nothing that names a person
  * or a place; the server adds the country Cloudflare saw.
  */
+/**
+ * How long each step of going live took, in ms since Go live (12-13: two go-lives on Android over mobile data took 12 s
+ * to report and nothing said which step): perm (camera permission), create (the stream on the server), tabs, capture.
+ */
+function _goLiveMark(name) {
+    try {
+        if (!window._goLiveStartedAt) return;
+        (window._goLiveMarks = window._goLiveMarks || {})[name] = Math.round(performance.now() - window._goLiveStartedAt);
+    } catch { /* a mark never stops going live */ }
+}
+
 function _goLiveDiag(ss) {
     const out = {};
     try {
         if (window._goLiveStartedAt) out.ms_since_go_live = Math.round(performance.now() - window._goLiveStartedAt);
+        if (window._goLiveMarks) out.steps = { ...window._goLiveMarks };
         out.visible = document.visibilityState;
         const c = navigator.connection;
         if (c) out.net = { type: c.effectiveType || null, rtt: Number.isFinite(c.rtt) ? c.rtt : null, down: Number.isFinite(c.downlink) ? c.downlink : null, save: !!c.saveData };
@@ -5343,7 +5359,16 @@ async function _bcResumeAfterBackground(awayMs) {
     // The camera. Screen sharing owns its own track; a camera the streamer turned off sends nothing on purpose.
     if (broadcastState.settings.screenShare) return 'screen';
     const track = ss.localStream.getVideoTracks()[0];
-    if (!track) return 'none';
+    if (!track) {
+        // 12-13 (stream 3337, Android 10 / Chrome 138 on mobile data: 127 s away while the phone changed networks): the
+        // stream came back with no camera track at all and went on with sound only. A camera stream gets its media
+        // restarted; a sound-only stream and the preview have no camera to miss.
+        if (!isStreaming() || broadcastState.settings.micOnly) return 'none';
+        console.warn(`[Broadcast] No camera after ${Math.round(awayMs / 1000)} s away: restarting the media`);
+        ss._lastRecoveryCompletedAt = 0;
+        scheduleMediaRecovery(streamId, 'camera missing after away');
+        return 'missing';
+    }
     if (!track.enabled) return 'off';
     let stale = track.readyState === 'ended';
     if (!stale) stale = (await _bcFramesFlowing(track)) === false;
@@ -5383,7 +5408,7 @@ function _bcAwayReport(awayMs, camera) {
             body: JSON.stringify({ kind: 'away', stream_id: streamId, away_ms: Math.round(awayMs), camera_state: camera || 'unknown', ua: navigator.userAgent,
                 net: (_goLiveDiag(ss) || {}).net }) }).catch(() => {});
     } catch { /* a report never stops the stream */ }
-    if (camera !== 'reopened' && camera !== 'recovery') return;
+    if (camera !== 'reopened' && camera !== 'recovery' && camera !== 'missing') return;
     if (!ss) return;
     ss._awayNotices = (ss._awayNotices || 0) + 1;
     if (ss._awayNotices > BC_AWAY_NOTICES) return;

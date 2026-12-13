@@ -20,13 +20,13 @@ const fn = (name) => {
     return src.slice(start, i + 1);
 };
 
-function harness({ track, frames, mic, switchFails = false, streaming = true }) {
+function harness({ track, frames, mic, switchFails = false, streaming = true, micOnly = false }) {
     const calls = { switched: [], recovery: [], signalling: 0, played: 0, mix: [], status: [], toasts: [] };
     const preview = { srcObject: {}, paused: true, offsetParent: {}, play: async () => { calls.played++; } };
     const env = {
         WebSocket: { OPEN: 1 },
         document: { getElementById: (id) => (id === 'bc-video-preview' ? preview : null) },
-        broadcastState: { activeStreamId: 5, settings: { screenShare: false, forceAudio: 'default' } },
+        broadcastState: { activeStreamId: 5, settings: { screenShare: false, forceAudio: 'default', micOnly } },
         console: { log() {}, warn() {} },
         _trackFrameCount: () => null,
         _getPreferredCameraId: () => 'cam-main',
@@ -122,6 +122,19 @@ function harness({ track, frames, mic, switchFails = false, streaming = true }) 
     assert.strictEqual(await h.run(5000), 'off');
     h = harness({ track: { readyState: 'ended', enabled: true, getSettings: () => ({}) }, frames: false, switchFails: true });
     assert.strictEqual(await h.run(5000), 'recovery');
+    // 12-13 (stream 3337, Android 10 / Chrome 138 on mobile data, 127 s away while the phone changed networks): the stream
+    // came back with no camera track at all and went on with sound only. Live, that restarts the media.
+    h = harness({ track: undefined, frames: false });
+    h.ss._lastRecoveryCompletedAt = Date.now();
+    assert.strictEqual(await h.run(127000), 'missing');
+    assert.deepStrictEqual(h.calls.recovery, ['camera missing after away']);
+    assert.strictEqual(h.ss._lastRecoveryCompletedAt, 0, 'the cooldown does not hold it back');
+    h = harness({ track: undefined, frames: false, streaming: false });
+    assert.strictEqual(await h.run(127000), 'none', 'the preview has nothing to restart');
+    assert.deepStrictEqual(h.calls.recovery, []);
+    h = harness({ track: undefined, frames: false, micOnly: true });
+    assert.strictEqual(await h.run(127000), 'none', 'a sound-only stream has no camera to miss');
+    assert.deepStrictEqual(h.calls.recovery, []);
     {
         const posted = [], toasts = [];
         const ss = {};
