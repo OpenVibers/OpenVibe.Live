@@ -394,9 +394,9 @@ function _wsRenderPanel() {
                 <button type="button" class="gl-chip gl-chip--link" onclick="_glCopyLink()" title="Copy your stream's address">
                     <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-link"></i></span><span class="gl-chip-k">Address</span><span class="gl-chip-v" id="gl-link">${esc(link)}</span><i class="fa-regular fa-copy gl-chip-end" aria-hidden="true"></i>
                 </button>
-                <label class="gl-chip gl-chip--mature" title="Mature (18+): viewers confirm their age once before it plays. The same switch as 18+ in Details.">
+                <label class="gl-chip gl-chip--mature" title="18+: viewers confirm once that they are 18 or older before it plays">
                     <input type="checkbox" id="bc-nsfw" ${_glIsAdult(ms) ? 'checked' : ''} onchange="_glSetAdult(this.checked)">
-                    <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-triangle-exclamation"></i></span><span class="gl-chip-k">Mature</span><b class="gl-chip-v" id="gl-mature-v">${_glIsAdult(ms) ? 'on' : 'off'}</b>
+                    <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-triangle-exclamation"></i></span><span class="gl-chip-k">18+</span><b class="gl-chip-v" id="gl-mature-v">${_glIsAdult(ms) ? 'on' : 'off'}</b>
                 </label>
                 <button type="button" class="gl-chip" onclick="_wsOpenPopoutChat()" title="Open your chat in its own window">
                     <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-comment-dots"></i></span><span class="gl-chip-k">Chat</span><b class="gl-chip-v">Open</b>
@@ -531,13 +531,9 @@ function _wsRenderPanel() {
                             oninput="_wsMarkDirty()">
                     </div>
                 </div>
-                <!-- 18+ (the owner, 11-13: "add like a 18+ to the description drop down"): the one label a streamer sets by
-                     hand; the rest are noticed by the AI as the stream runs (server/ai/stream-memory-job.js). -->
+                <!-- 18+ is the card's own chip (12-12, the owner: "18+ and mature should be the same shit"): one switch, one
+                     name. The other labels are noticed by the AI as the stream runs (server/ai/stream-memory-job.js). -->
                 <div class="gl-switches" role="group" aria-label="Who sees what">
-                    <label class="ovk-set-row ovk-set-switch">
-                        <span class="ovk-set-text"><b>18+</b><small>Keeps it off the home page; viewers choose to see it</small></span>
-                        <input type="checkbox" class="ovk-switch" id="gl-adult" role="switch" ${_glIsAdult(ms) ? 'checked' : ''} onchange="_glSetAdult(this.checked)">
-                    </label>
                     <label class="ovk-set-row ovk-set-switch">
                         <span class="ovk-set-text"><b>AI summary in your About</b><small>The AI's write-up of your past streams, beside your own words</small></span>
                         <input type="checkbox" class="ovk-switch" id="gl-ai-about" role="switch" ${_glChannelFlag('ai_about') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_about', this)">
@@ -1983,15 +1979,15 @@ function _glLabelsSummary(ms, short = false) {
 }
 
 /**
- * 18+ is one setting with two switches: Mature on the card and 18+ in Details (the owner, 12-12: "why is my stream even
- * marked 18+ … i dont have my stream set to mature"). The slot carried the 18+ label while Mature, which read the
- * older is_nsfw column, said off. Either one on means 18+, both switches show it, and either switch sets both.
+ * 18+ is one setting and one switch, the 18+ chip on the card (the owner, 12-12: "why is my stream even marked 18+ … i
+ * dont have my stream set to mature", then "18+ and mature should be the same shit"). It sets the 18+ label and the
+ * older is_nsfw column together; a slot with either is 18+.
  */
 function _glIsAdult(ms) {
     return !!(ms && (Number(ms.is_nsfw) || _glLabelsOf(ms).labels.includes('18+')));
 }
 
-/** 18+ on or off, from either switch: the label (the home page, the gate) and Mature (is_nsfw) together. */
+/** 18+ on or off: the label (the home page, the gate) and is_nsfw together. */
 function _glSetAdult(on) {
     const ms = _wsState.selectedMs;
     if (!ms) return;
@@ -1999,7 +1995,8 @@ function _glSetAdult(on) {
     const labels = on ? [...new Set([...cur.labels, '18+'])] : cur.labels.filter((l) => l !== '18+');
     ms.content_labels = { labels, suggested: cur.suggested.filter((l) => !labels.includes(l)) };
     ms.is_nsfw = on ? 1 : 0;
-    for (const id of ['bc-nsfw', 'gl-adult']) { const el = document.getElementById(id); if (el) el.checked = !!on; }
+    const chip = document.getElementById('bc-nsfw');
+    if (chip) chip.checked = !!on;
     const v = document.getElementById('gl-mature-v');
     if (v) v.textContent = on ? 'on' : 'off';
     _wsMarkDirty();

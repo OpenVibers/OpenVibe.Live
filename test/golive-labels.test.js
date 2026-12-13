@@ -15,9 +15,12 @@ const panel = ws.slice(ws.indexOf('function _wsRenderPanel()'), ws.indexOf('\n}\
 const fn = (name) => { const i = ws.indexOf(`function ${name}(`); assert.ok(i > 0, name); return ws.slice(i, ws.indexOf('\n}\n', i)); };
 
 assert.ok(!panel.includes('id="gl-labels"') && !ws.includes('function _glLabelsChips(') && !ws.includes('function _glLabelsSuggested('), 'no Labels fold, no label chips, no suggestions to confirm');
-assert.ok(panel.includes('id="gl-adult"') && panel.includes('role="switch"') && panel.includes('_glSetAdult(this.checked)'), 'an 18+ switch');
-const details = panel.slice(panel.indexOf('<details class="gl-fold" id="gl-details">'), panel.indexOf('</details>', panel.indexOf('id="gl-details"')));
-assert.ok(details.includes('id="gl-adult"'), 'the switch is in Details');
+// 12-12 (the owner: "18+ and mature should be the same shit"): one switch, the card's chip, named 18+; no second one in
+// Details, and no "Mature" anywhere on the screen.
+assert.ok(/<label class="gl-chip gl-chip--mature"[^>]*>\s*<input type="checkbox" id="bc-nsfw" [^>]*onchange="_glSetAdult\(this\.checked\)">/.test(panel), 'the card\'s chip is the 18+ switch');
+assert.ok(panel.includes('<span class="gl-chip-k">18+</span>'), 'named 18+');
+assert.ok(!panel.includes('id="gl-adult"'), 'no second switch in Details');
+assert.ok(!/>\s*Mature\s*</.test(ws) && !/title="Mature/.test(ws), 'no "Mature" on the screen');
 const afterDetails = panel.slice(panel.indexOf('</details>', panel.indexOf('id="gl-details"')));
 assert.ok(/^<\/details>\s*<!-- Restream Destinations -->\s*<details class="gl-fold" id="bc-ws-restream-details">/.test(afterDetails), 'Restreams right under Details');
 assert.strictEqual((panel.match(/id="bc-ws-restream-details"/g) || []).length, 1, 'one Restreams section');
