@@ -2806,6 +2806,7 @@ function buildChatMessageEl(msg, opts = {}) {
         acts.appendChild(_chatActionBtn('chat-reply-btn', 'fa-reply', 'Reply'));
         if ((!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
             acts.appendChild(_chatActionBtn('chat-edit-btn', 'fa-pen', 'Edit your message'));
+            acts.appendChild(_chatActionBtn('chat-delete-btn', 'fa-trash-can', 'Delete your message'));
         }
         // "Translate to my language", only on lines confidently in another language than the viewer's (decided
         // locally, public/js/lang-detect.js) and not already translated into it by the channel's auto-translation.
@@ -3850,6 +3851,32 @@ function clearChatEdit({ keepText = false } = {}) {
     document.querySelectorAll('.chat-msg.is-editing').forEach((r) => r.classList.remove('is-editing'));
     const input = getChatEl().input;
     if (input && was && !keepText) { input.value = was.draft || ''; _autoResizeTextarea(input); }
+}
+
+
+/* Delete one of your own messages (12-13: a line sent to Global chat could not be taken back, only a whole history).
+   Asks once on the button itself (a second press within four seconds deletes), then OpenVibe.Chat's
+   DELETE /api/chat/messages/:id; the line goes at once here and, through delete-messages, everywhere else. */
+function _chatDeleteOwn(row, btn) {
+    const id = row._ovMsg && row._ovMsg.id;
+    if (!id) return;
+    if (!btn.classList.contains('is-confirming')) {
+        btn.classList.add('is-confirming');
+        btn.setAttribute('aria-label', 'Press again to delete your message');
+        btn.title = 'Press again to delete your message';
+        clearTimeout(btn._ovConfirm);
+        btn._ovConfirm = setTimeout(() => { btn.classList.remove('is-confirming'); btn.setAttribute('aria-label', 'Delete your message'); btn.title = 'Delete your message'; }, 4000);
+        return;
+    }
+    clearTimeout(btn._ovConfirm);
+    btn.disabled = true;
+    fetch(`/api/chat/messages/${encodeURIComponent(id)}`, { method: 'DELETE', credentials: 'include' })
+        .then((r) => r.json().catch(() => ({})).then((b) => ({ ok: r.ok, b })))
+        .then(({ ok, b }) => {
+            if (!ok) { btn.disabled = false; btn.classList.remove('is-confirming'); toast(b.error || 'Your message could not be deleted', 'error'); return; }
+            document.querySelectorAll(`.chat-msg[data-msg-id="${CSS.escape(String(id))}"]`).forEach((el) => el.remove());
+        })
+        .catch(() => { btn.disabled = false; btn.classList.remove('is-confirming'); toast('Your message could not be deleted. Check your connection.', 'error'); });
 }
 
 function _saveChatEdit(input, text) {
@@ -5660,6 +5687,7 @@ function _buildCrossfeedEl(msg) {
         el._ovMsg = { id: msg.id, username: msg.username, user_id: msg.user_id, message: rawText.slice(0, 100) };
         el._ovRaw = rawText;
         _chatActions(el).appendChild(_chatActionBtn('chat-edit-btn', 'fa-pen', 'Edit your message'));
+        _chatActions(el).appendChild(_chatActionBtn('chat-delete-btn', 'fa-trash-can', 'Delete your message'));
         el.classList.add('chat-msg-hoverable');
     }
     return el;
@@ -7241,6 +7269,12 @@ function closeChatUsersPanel(btn) {
         if (edit) {
             const row = edit.closest('.chat-msg');
             if (row && row._ovMsg) { e.stopPropagation(); setChatEdit(row); }
+            return;
+        }
+        const del = t.closest('.chat-delete-btn');
+        if (del) {
+            const row = del.closest('.chat-msg');
+            if (row && row._ovMsg) { e.stopPropagation(); _chatDeleteOwn(row, del); }
             return;
         }
         const row = t.closest('.chat-msg-hoverable');
