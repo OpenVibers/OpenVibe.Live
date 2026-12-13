@@ -255,6 +255,24 @@ assert.strictEqual(runCalls.length, 1, 'the ordinary ai.image workflow is asked 
 assert.strictEqual(runCalls[0].workflow, 'ai.image');
 setRun();
 
+// ── auto (12-13): the network's own image route, straight away, never a named ask first ─
+{
+    await settings({ enabled: true, model: 'auto', size: '1536x1024', style: 'thick ink lines and flat colour', monthly_cap_usd: 5 });
+    const s8 = await stream('Auto picture');
+    const e8 = await writeEpisode(s8, 'auto');
+    await pictures.ensure({ id: s8, user_id: goose }, { id: goose }, e8, []);
+    setImage(async () => { throw new Error('a named model must not be asked when the setting is auto'); });
+    setRun(async () => ({ id: 'run_auto', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1, url: null }], count: 1 }, usage: { cost_usd: 0 }, provenance: { model: '@cf/black-forest-labs/flux-1-schnell' } }));
+    resetCalls();
+    out = await pictures.tick({ force: true, streamId: s8 });
+    assert.strictEqual(out.status, 'done');
+    assert.strictEqual(imageCalls.length, 0, 'no named ask');
+    assert.deepStrictEqual(runCalls.map((c) => c.workflow), ['ai.image'], 'the network route once');
+    setRun();
+    assert.ok(pictures.MODEL_RE.test('@cf/black-forest-labs/flux-1-schnell'), 'a Workers AI id is a model');
+    await settings({ enabled: true, model: 'openai/gpt-image-1-mini', size: '1536x1024', style: 'thick ink lines and flat colour', monthly_cap_usd: 5 });
+}
+
 // ── Frames and art together, frames alone, and the art later ─
 {
     const meta = async (buf) => { const m = await sharp(buf).metadata(); return [m.width, m.height, m.format]; };
