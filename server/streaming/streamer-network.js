@@ -48,7 +48,8 @@ async function networkOf(ip, o = {}) {
             body: JSON.stringify({ input: { target: ip, source: 'offline' } }), signal: AbortSignal.timeout(TIMEOUT_MS),
         });
         const j = r.ok ? await r.json() : null;
-        const d = j && (j.data || j.output);
+        // A tool run answers { state, tool, result: { data } } (Tools' run API).
+        const d = j && ((j.result && j.result.data) || j.data || null);
         if (d && d.network && (d.network.as || (d.geo && d.geo.countryCode))) {
             v = { asn: /^AS\d+$/.test(String(d.network.as || '')) ? d.network.as : null, as_name: d.network.asname ? String(d.network.asname).slice(0, 80) : null, cc: d.geo && /^[A-Z]{2}$/.test(String(d.geo.countryCode || '')) ? d.geo.countryCode : null };
         }

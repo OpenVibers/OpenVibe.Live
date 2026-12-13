@@ -15,7 +15,8 @@ const sn = require('../server/streaming/streamer-network');
 
 (async () => {
     const asked = [];
-    let answer = { ok: true, json: async () => ({ data: { ip: '49.36.1.2', source: 'offline', network: { as: 'AS55836', asname: 'Reliance "Jio" Infocomm Limited', domain: 'jio.com' }, geo: { countryCode: 'IN' } } }) };
+    // The shape Tools' run API answers with (checked against openvibe.tools 12-13): { state, tool, result: { data } }.
+    let answer = { ok: true, json: async () => ({ state: 'succeeded', tool: 'ip', result: { data: { ip: '49.36.1.2', source: 'offline', network: { as: 'AS55836', asname: 'Reliance "Jio" Infocomm Limited', domain: 'jio.com' }, geo: { countryCode: 'IN' } } } }) };
     const fetch = async (url, o) => { asked.push([url, o.method, JSON.parse(o.body)]); return answer; };
 
     // Tools is asked once, with the offline source, over loopback.
@@ -39,7 +40,7 @@ const sn = require('../server/streaming/streamer-network');
     answer = { ok: false, json: async () => ({ ok: false, error: 'The offline IP database is not loaded on this machine yet' }) };
     assert.strictEqual(await sn.networkOf('1.1.1.1', { fetch }), null);
     // A strange answer keeps only what has the right shape.
-    answer = { ok: true, json: async () => ({ data: { network: { as: 'drop table', asname: 'x'.repeat(200) }, geo: { countryCode: 'india' } } }) };
+    answer = { ok: true, json: async () => ({ state: 'succeeded', result: { data: { network: { as: 'drop table', asname: 'x'.repeat(200) }, geo: { countryCode: 'india' } } } }) };
     assert.deepStrictEqual(await sn.networkOf('9.9.9.9', { fetch }), { asn: null, as_name: 'x'.repeat(80), cc: null });
     assert.strictEqual(sn.describe(null), '');
 
