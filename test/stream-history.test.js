@@ -189,6 +189,20 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.strictEqual((await call('GET', '/api/streams/999999/history')).status, 404);
     });
 
+    await check('a size change keeps why the browser chose it and the bitrate then; anything else is dropped (12-13)', async () => {
+        await wait(history.SHAPE_MIN_MS + 100);
+        assert.strictEqual(history.shape(sid, 427, 240, { why: 'bandwidth', kbps: 412.6 }), true);
+        await wait(history.SHAPE_MIN_MS + 100);
+        assert.strictEqual(history.shape(sid, 854, 480, { why: 'telepathy', kbps: -3 }), true);
+        await wait(80);
+        const shapes = (await history.forStream(sid)).shapes;
+        const low = shapes.find((s) => s.width === 427);
+        assert.deepStrictEqual([low.why, low.kbps], ['bandwidth', 413]);
+        const back = shapes.find((s) => s.width === 854);
+        assert.ok(back && !('why' in back) && !('kbps' in back), 'an unknown reason and a bad bitrate are dropped');
+    });
+
+
     await check('transcripts: stream-time lines in a part\'s own time; the stream transcript lists the parts', async () => {
         await db.addTimelineEvents([
             { stream_id: sid, vod_id: 6025, kind: 'speech', start_sec: 40, end_sec: 42, text: 'what is up guys' },

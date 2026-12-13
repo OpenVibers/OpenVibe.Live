@@ -479,7 +479,7 @@ class BroadcastServer extends EventEmitter {
             case 'shape':
                 // The broadcaster's studio: the picture it sends changed size (a phone turned, WebRTC lowered the
                 // resolution). Kept in the stream's history (stream-history.js) for seeks and the record.
-                if (client.role === 'broadcaster') require('./stream-history').shape(client.streamId, msg.width, msg.height);
+                if (client.role === 'broadcaster') require('./stream-history').shape(client.streamId, msg.width, msg.height, { why: msg.why, kbps: msg.kbps });
                 break;
 
             case 'chat-tts':
