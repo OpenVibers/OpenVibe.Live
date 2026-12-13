@@ -49,7 +49,7 @@ const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 const srv = read('server/streaming/broadcast-server.js');
 assert.ok(/case 'picture':\s*\n(?:\s*\/\/.*\n)*\s*if \(client\.role === 'broadcaster'\) this\._notePictureLight\(client\.streamId, room, msg\.state\);/.test(srv), 'only the broadcaster says it');
 assert.ok(srv.includes("this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack });"), 'a viewer joining (or joining again) is told either way');
-assert.ok(/room\.broadcaster = ws;\n(?:\s*\/\/.*\n)*\s*if \(room\._pictureBlack\) this\._notePictureLight\(streamId, room, 'ok'\);/.test(srv), 'a studio that connects again starts clear');
+assert.ok(/this\._startIngestHealth\(streamId, room\);\n(?:\s*\/\/.*\n)*\s*if \(room\._pictureBlack\) this\._notePictureLight\(streamId, room, 'ok'\);/.test(srv), 'a studio that connects again starts clear');
 assert.ok(/this\._notePicturePause\(streamId, room, report\);\n\s*this\._expirePictureLight\(streamId, room\);/.test(srv), 'staleness is checked with the ingest health');
 const player = read('public/js/stream-player.js');
 assert.ok(/case 'picture-dark':\s*\n(?:\s*\/\/.*\n)*\s*if \(msg\.black\) _showCameraDarkNote\(\); else _hideCameraDarkNote\(\);/.test(player));

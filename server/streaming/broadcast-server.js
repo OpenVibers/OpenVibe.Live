@@ -336,12 +336,12 @@ class BroadcastServer extends EventEmitter {
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
             }
             room.broadcaster = ws;
+            console.log(`[Broadcast] Broadcaster connected: stream ${streamId} (${user.username})`);
+            this._startIngestHealth(streamId, room);
             // A studio that connects again says its light afresh within seconds: a black from its last connection never
             // outlives it (12-13: stream 3321 said black at 06:49 and never heard it was back).
             if (room._pictureBlack) this._notePictureLight(streamId, room, 'ok');
             room._pictureAt = 0;
-            console.log(`[Broadcast] Broadcaster connected: stream ${streamId} (${user.username})`);
-            this._startIngestHealth(streamId, room);
             require('./stream-history').broadcasterBack(streamId).catch(() => {});
             this.emit('broadcaster-connected', { streamId, userId: user.id });
 
