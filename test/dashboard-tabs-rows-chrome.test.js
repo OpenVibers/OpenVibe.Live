@@ -17,7 +17,7 @@ const css = fs.readFileSync(path.join(root, 'public', 'css', 'style.css'), 'utf8
 const frag = fs.readFileSync(path.join(root, 'public', 'fragments', 'dashboard.html'), 'utf8');
 const tabs = (/<div class="ch-tabs dash-tabs"[\s\S]*?<\/div>/.exec(frag) || [''])[0];
 assert.ok(tabs.includes('data-dtab="points"'), 'the dashboard tab row was found');
-const page = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/s.css"></head>
+const page = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/s.css"></head>
 <body style="margin:0"><main style="padding:0 16px">${tabs}</main></body></html>`;
 const server = http.createServer((req, res) => {
     if (req.url === '/s.css') { res.writeHead(200, { 'Content-Type': 'text/css' }); return res.end(css); }
