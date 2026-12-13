@@ -112,5 +112,38 @@ function harness({ track, frames, mic, switchFails = false, streaming = true }) 
     // 12-10: and after a minute or more away it reconnects even a socket that looks open (it may be dead).
     assert.ok(/visibilitychange[\s\S]{0,1600}_chatReconnectDelay = CHAT_RECONNECT_BASE;[\s\S]{0,400}_reconnectChatWs\(chatStreamId \?\? null\);/.test(chat), 'chat reconnects on return');
     assert.ok(/if \(open && away < CHAT_STALE_AFTER_MS\) return;/.test(chat), 'a socket open after a short absence is kept');
+    // 12-13 (@savita: eight pauses in 25 minutes, nothing said whether she left or the camera failed): the resume says
+    // what became of the camera, the server hears it with the time away, and the streamer is told twice at most.
+    h = harness({ track: { readyState: 'ended', enabled: true, getSettings: () => ({ deviceId: 'cam-back' }) }, frames: false });
+    assert.strictEqual(await h.run(14000), 'reopened');
+    h = harness({ track: { readyState: 'live', enabled: true, getSettings: () => ({}) }, frames: true });
+    assert.strictEqual(await h.run(5000), 'ok');
+    h = harness({ track: { readyState: 'live', enabled: false, getSettings: () => ({}) }, frames: false });
+    assert.strictEqual(await h.run(5000), 'off');
+    h = harness({ track: { readyState: 'ended', enabled: true, getSettings: () => ({}) }, frames: false, switchFails: true });
+    assert.strictEqual(await h.run(5000), 'recovery');
+    {
+        const posted = [], toasts = [];
+        const ss = {};
+        const env = {
+            isStreaming: () => true, getActiveStreamState: () => ss, broadcastState: { activeStreamId: 3335 },
+            fetch: (url, o) => { posted.push([url, JSON.parse(o.body)]); return Promise.resolve({}); },
+            localStorage: { getItem: () => 't' }, navigator: { userAgent: 'Android' },
+            _goLiveDiag: () => ({ net: { type: '4g' } }), toast: (m) => toasts.push(m),
+        };
+        const constant = src.match(/const BC_AWAY_NOTICES = \d+;/)[0];
+        const report = new Function(...Object.keys(env), `${constant}\n${fn('_bcAwayReport')}\nreturn _bcAwayReport;`)(...Object.values(env));
+        report(800, 'reopened');
+        assert.deepStrictEqual(posted, [], 'a glance away under two seconds is not reported');
+        report(14200, 'reopened'); report(9000, 'ok'); report(6000, 'recovery'); report(7000, 'reopened');
+        assert.deepStrictEqual(posted.map(([u, b]) => [u, b.kind, b.stream_id, b.away_ms, b.camera_state, b.net.type]),
+            [['/api/streams/diag-log', 'away', 3335, 14200, 'reopened', '4g'], ['/api/streams/diag-log', 'away', 3335, 9000, 'ok', '4g'],
+             ['/api/streams/diag-log', 'away', 3335, 6000, 'recovery', '4g'], ['/api/streams/diag-log', 'away', 3335, 7000, 'reopened', '4g']]);
+        assert.strictEqual(toasts.length, 2, 'told twice a stream at most, only when the camera had stopped');
+        assert.ok(/another app for 14 s/.test(toasts[0]) && /Camera paused/.test(toasts[0]), toasts[0]);
+        assert.ok(/\.then\(\(camera\) => _bcAwayReport\(away, camera\)\)/.test(src), 'the return reports after the resume');
+        const routes = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'routes.js'), 'utf8');
+        assert.ok(/b\.kind === 'away' \? `away s=\$\{Math\.round/.test(routes), 'the server logs the time away and the camera');
+    }
     console.log('broadcast resume: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

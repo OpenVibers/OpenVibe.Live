@@ -5316,7 +5316,7 @@ function _bcFramesFlowing(track, ms = 1500) {
 async function _bcResumeAfterBackground(awayMs) {
     const streamId = broadcastState.activeStreamId;
     const ss = getActiveStreamState();
-    if (!ss || !ss.localStream || ss.mediaRecoveryInProgress) return;
+    if (!ss || !ss.localStream || ss.mediaRecoveryInProgress) return 'busy';
     // The socket that carries the stream: back now, not after a backoff that grew while the phone was away. (Only while
     // live: the camera below is reopened for the preview too.)
     if (isStreaming() && !ss.signalingIntentionalClose && (!ss.signalingWs || ss.signalingWs.readyState > WebSocket.OPEN)) {
@@ -5341,29 +5341,54 @@ async function _bcResumeAfterBackground(awayMs) {
         } catch (err) { console.warn('[Broadcast] Could not reopen the microphone:', err.message); }
     }
     // The camera. Screen sharing owns its own track; a camera the streamer turned off sends nothing on purpose.
-    if (broadcastState.settings.screenShare) return;
+    if (broadcastState.settings.screenShare) return 'screen';
     const track = ss.localStream.getVideoTracks()[0];
-    if (!track) return;
+    if (!track) return 'none';
+    if (!track.enabled) return 'off';
     let stale = track.readyState === 'ended';
-    if (!stale && track.enabled) stale = (await _bcFramesFlowing(track)) === false;
-    if (!stale) return;
+    if (!stale) stale = (await _bcFramesFlowing(track)) === false;
+    if (!stale) return 'ok';
     const deviceId = (track.getSettings && track.getSettings().deviceId) || _getPreferredCameraId() || 'default';
     console.warn(`[Broadcast] Camera ${track.readyState === 'ended' ? 'ended' : 'sent nothing'} after ${Math.round(awayMs / 1000)} s away: opening it again in place`);
     if (typeof updateBroadcastStatus === 'function') updateBroadcastStatus('checking');
     try {
         await _switchActiveCamera(deviceId, { force: true, quiet: true });
         if (isStreaming()) updateBroadcastStatusFromConnections(streamId);
+        return 'reopened';
     } catch (err) {
         if (!isStreaming()) {
             // The preview: say so, and the camera button opens it again.
             console.warn('[Broadcast] Reopening the preview camera failed:', err.message);
             toast('Your camera did not come back from the other app. Tap Turn on camera to open it again.', 'warning');
-            return;
+            return 'failed';
         }
         console.warn('[Broadcast] Reopening the camera failed, restarting the media:', err.message);
         ss._lastRecoveryCompletedAt = 0;   // not a spurious event: let the full recovery run now
         scheduleMediaRecovery(streamId, 'camera lost while away');
+        return 'recovery';
     }
+}
+
+/* Back from another app while live (12-13: @savita's picture paused and came back eight times in 25 minutes, the sound
+   going on, and nothing said whether she had left the tab or the camera had failed). The server hears how long the
+   studio was away and what became of the camera; the streamer hears, twice a stream at most, that viewers saw the
+   picture paused, because a phone's browser stops its camera in another app. */
+const BC_AWAY_NOTICES = 2;
+function _bcAwayReport(awayMs, camera) {
+    if (!isStreaming() || !(awayMs >= 2000)) return;
+    const ss = getActiveStreamState();
+    const streamId = broadcastState.activeStreamId;
+    try {
+        fetch('/api/streams/diag-log', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({ kind: 'away', stream_id: streamId, away_ms: Math.round(awayMs), camera_state: camera || 'unknown', ua: navigator.userAgent,
+                net: (_goLiveDiag(ss) || {}).net }) }).catch(() => {});
+    } catch { /* a report never stops the stream */ }
+    if (camera !== 'reopened' && camera !== 'recovery') return;
+    if (!ss) return;
+    ss._awayNotices = (ss._awayNotices || 0) + 1;
+    if (ss._awayNotices > BC_AWAY_NOTICES) return;
+    const s = Math.max(1, Math.round(awayMs / 1000));
+    toast(`You were in another app for ${s} s. A phone's browser stops the camera there, so your viewers saw "Camera paused" (they still heard you). Stay on this tab to stay on camera.`, 'info');
 }
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) { _bcHiddenAt = Date.now(); return; }
@@ -5380,6 +5405,7 @@ document.addEventListener('visibilitychange', () => {
     // A moment for the browser to hand the camera back before judging it.
     _bcResuming = new Promise((r) => setTimeout(r, 400))
         .then(() => _bcResumeAfterBackground(away))
+        .then((camera) => _bcAwayReport(away, camera))
         .catch((err) => console.warn('[Broadcast] Resume after background failed:', err.message))
         .finally(() => { _bcResuming = null; _bcSessionChanged(); });
 });

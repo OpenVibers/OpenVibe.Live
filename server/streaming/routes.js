@@ -2689,7 +2689,11 @@ router.post('/diag-log', optionalAuth, (req, res) => {
         `cc=${clip(req.get('cf-ipcountry') || '-', 3)}`,
         Array.isArray(b.causes) && b.causes.length ? `causes=${json(b.causes.slice(0, 6), 400)}` : '',
     ].filter(Boolean).join(' ');
-    const what = b.kind === 'ok' ? 'ok' : `err="${clip(b.error_name, 40)}: ${clip(b.error_message, 160)}"`;
+    // kind away (12-13): the studio came back from another app while live, after away_ms, and what became of the camera
+    // (ok, reopened, recovery, off, screen, none, busy): a paused picture is told from a failing camera.
+    const what = b.kind === 'ok' ? 'ok'
+        : b.kind === 'away' ? `away s=${Math.round((Number(b.away_ms) || 0) / 1000)} camera=${clip(String(b.camera_state || '').replace(/[^a-z]/g, ''), 12) || '-'}`
+            : `err="${clip(b.error_name, 40)}: ${clip(b.error_message, 160)}"`;
     console.warn(`[BroadcastDiag] ${user} stream=${clip(b.stream_id, 12)} ${what} method=${clip(b.method, 12)}/${clip(b.sub, 12)}/${clip(b.browser_source, 12)} ${extra} ua=${clip(b.ua, 160)}`);
     res.json({ ok: true });
 });
