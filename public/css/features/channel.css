@@ -2576,3 +2576,16 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
    breaker"): the stage's chips fade, and the player's bar with them, letting presses through to the game; the next touch
    brings both back (the stage tells the page). */
 #video-container.is-stage-idle .video-overlay, #video-container.is-stage-idle:hover .video-overlay { opacity: 0; pointer-events: none; }
+
+/* 12-13 (the owner's phone: "make these doom scrollable w/ lazy load"): on a phone a chosen Videos, Clips or Pastes tab is
+   one vertical feed, a column of cards (two from 560 px), the next page loading as the end nears; the overview keeps its
+   sideways rows. */
+#page-channel.ch-tabbed .ch-tab-panel.is-current :is(.stream-grid, .pastes-grid) { grid-auto-flow: row; grid-auto-columns: auto; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); overflow: visible; scroll-snap-type: none; }
+#page-channel.ch-tabbed .ch-tab-panel.is-current .ch-rail-skeleton { min-height: 180px; }
+/* About (the owner: "too much space"): the empty translation slot under the bio takes no gap; the parts sit closer. */
+#page-channel .ch-about-bio-en:empty { display: none; }
+@media (max-width: 760px) { #page-channel .ch-about-content { gap: 16px; } }
+/* Analytics: the channel's pages on OpenVibe.Report. */
+#page-channel .ch-analytics-more { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
+#page-channel .ch-analytics-more a { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); color: var(--text-primary); font-size: .86rem; font-weight: 600; text-decoration: none; }
+#page-channel .ch-analytics-more a:hover { background: var(--bg-hover); border-color: var(--accent); }
