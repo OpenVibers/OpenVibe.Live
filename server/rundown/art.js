@@ -158,6 +158,17 @@ async function compose({ art = null, frames = [] } = {}) {
     const list = (frames || []).slice(0, 3);
     if (!art && !list.length) return null;
     let base;
+    // Art alone that is not wide (FLUX answers square): the whole picture, centred over a blurred copy of itself, rather than
+    // a crop that cuts its subject in half (12-13, the first cover's shrimp lost its body).
+    if (art && !list.length) {
+        const m = await sharp(art).metadata();
+        if (m.width && m.height && m.width / m.height < 1.5) {
+            const ground = await sharp(art).resize(W, H, { fit: 'cover' }).blur(28).modulate({ brightness: 0.6 }).toBuffer();
+            const whole = await sharp(art).resize({ height: H, width: W, fit: 'inside' }).toBuffer();
+            const wm = await sharp(whole).metadata();
+            return await sharp(ground).composite([{ input: whole, left: Math.round((W - wm.width) / 2), top: Math.round((H - wm.height) / 2) }]).jpeg({ quality: 86, mozjpeg: true }).toBuffer();
+        }
+    }
     if (art) base = await sharp(art).resize(W, H, { fit: 'cover', position: 'attention' }).toBuffer();
     else if (list.length === 1) return await sharp(list[0]).resize(W, H, { fit: 'cover', position: 'attention' }).jpeg({ quality: 86, mozjpeg: true }).toBuffer();
     else base = await sharp(list[0]).resize(W, H, { fit: 'cover' }).blur(24).modulate({ brightness: 0.55, saturation: 1.25 }).toBuffer();
