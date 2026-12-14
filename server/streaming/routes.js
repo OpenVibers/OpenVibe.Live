@@ -2672,6 +2672,17 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
 // worked says so too (kind ok), with how long the camera took, whether the preview's camera was handed over, the
 // connection, the browser's device hints and the camera as it opened; a failed one adds the browser's own reasons. The
 // country is Cloudflare's (cf-ipcountry); no address is ever logged.
+/**
+ * Each step of going live in ms since Go live (12-13: two go-lives on Android over mobile data took 12 s and nothing said
+ * which step): "steps=perm:40,create:900,tabs:950,capture:11800". Only short lowercase names and numbers, at most eight.
+ */
+function goLiveStepsText(steps) {
+    if (!steps || typeof steps !== 'object' || Array.isArray(steps)) return '';
+    const parts = Object.entries(steps).filter(([k, v]) => /^[a-z]{2,12}$/.test(k) && v !== null && v !== '' && Number.isFinite(Number(v))).slice(0, 8)
+        .map(([k, v]) => `${k}:${Math.max(0, Math.min(600000, Math.round(Number(v))))}`);
+    return parts.length ? `steps=${parts.join(',')}` : '';
+}
+
 router.post('/diag-log', optionalAuth, (req, res) => {
     const b = req.body || {};
     const user = req.user ? `user=${req.user.id}` : 'anon';
@@ -2681,6 +2692,7 @@ router.post('/diag-log', optionalAuth, (req, res) => {
         b.ms_since_go_live != null ? `ms=${Number(b.ms_since_go_live) || 0}` : '',
         b.visible ? `visible=${clip(b.visible, 10)}` : '',
         b.handed_over != null ? `handed_over=${b.handed_over ? 1 : 0}` : '',
+        goLiveStepsText(b.steps),
         b.net ? `net=${json(b.net, 80)}` : '',
         b.device ? `device=${json(b.device, 160)}` : '',
         b.cores ? `cores=${Number(b.cores) || 0}` : '',

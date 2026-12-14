@@ -3370,6 +3370,7 @@ async function goLiveFromWorkspace() {
     _glPv.hold = Date.now() + 20000;
     _glTestStop(true);
     window._goLiveStartedAt = performance.now();
+    window._goLiveMarks = {};
     {
         const msNow = _wsState.selectedMs || {};
         const camGoLive = (msNow.streaming_method || 'browser') === 'browser' && (msNow.browser_mode || _wsState.profile?.browserMode || 'camera') === 'camera';
