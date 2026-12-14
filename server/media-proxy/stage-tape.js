@@ -28,10 +28,22 @@ function segmentsOf(vod, startMs) {
     return [{ from: 0, to: Number.isFinite(length) && length > 0 ? length : null, at: Math.round(startMs + offset * 1000) }];
 }
 
+/** The recorded stream's slot (its bot_attach), or null. */
+async function slotOf(stream) {
+    const id = stream && (stream.managed_stream_id != null ? stream.managed_stream_id
+        : (await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [stream.id]).catch(() => null) || {}).managed_stream_id);
+    if (id == null) return null;
+    return await db.get('SELECT bot_attach FROM managed_streams WHERE id = ?', [id]);
+}
+
 async function stageTape(vod, stream) {
     if (!embed.enabled() || !vod || vod.user_id == null || !stream) return null;
     const channel = await db.getChannelByUserId(vod.user_id).catch(() => null);
-    const robotId = channel && embed.validRobotId(channel.bot_robot_id) ? channel.bot_robot_id : null;
+    // The robot the recorded stream's slot showed (12-13, the owner: Shrimp Quest's game was "not showing on VODs"): a slot
+    // may show its own robot (managed_streams.bot_attach, server/bot/slot-robots.js), and the channel's robot then has
+    // nothing on tape for that stream. No slot, or a slot that follows the channel: the channel's robot, as before.
+    const slot = await slotOf(stream).catch(() => null);
+    const robotId = embed.robotFor(channel, slot);
     if (!robotId) return null;
     const segments = segmentsOf(vod, history.epochMs(stream.started_at));
     if (!segments.length) return null;

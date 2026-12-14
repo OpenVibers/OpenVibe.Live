@@ -61,6 +61,25 @@ async function check(name, fn) {
         assert.strictEqual(await stageTape({ id: 5, user_id: 1, duration_seconds: 90 }, stream), null, 'flag off');
     });
 
+    await check('a stream from a slot with its own robot names that robot\'s tape (12-13: Shrimp Quest ran on the slot\'s robot, the VOD framed the channel\'s, empty)', async () => {
+        process.env.LIVE_BOT_EMBED = '1';
+        const SHRIMP = 'rob_01M7Z4NWHNDGJZ5MTDFYYZGHQ3';
+        const chan = await db.getChannelByUserId(1);
+        const mk = async (slug, attach) => {
+            const id = Number((await db.createManagedStream({ user_id: 1, channel_id: chan.id, slug, title: slug, protocol: 'webrtc', stream_key: `${slug}`.padEnd(40, 'k') })).lastInsertRowid);
+            if (attach !== undefined) await raw.prepare('UPDATE managed_streams SET bot_attach = ? WHERE id = ?').run(attach === null ? null : JSON.stringify(attach), id);
+            return id;
+        };
+        const own = await mk('shrimpquest', { robot_id: SHRIMP });
+        const none = await mk('screen-only', { robot_id: null });
+        const follows = await mk('bladebot');
+        const tapeOf = async (msId) => stageTape({ id: 9, user_id: 1, duration_seconds: 60 }, { id: 70 + msId, started_at: '2026-12-04 09:00:00', managed_stream_id: msId });
+        assert.strictEqual((await tapeOf(own)).url, `https://openvibe.bot/stage/tape/${SHRIMP}`, 'the slot\'s own robot');
+        assert.strictEqual(await tapeOf(none), null, 'a slot that shows no robot has no tape');
+        assert.strictEqual((await tapeOf(follows)).url, 'https://openvibe.bot/stage/tape/rob_01M8ZDK1F40YZEKE4A7M9Q2BHH', 'a slot that follows the channel: the channel\'s');
+        delete process.env.LIVE_BOT_EMBED;
+    });
+
     await check('the VOD answer carries it, after the recording is presented (a joined video needs its parts)', () => {
         const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'media-proxy', 'vods.js'), 'utf8');
         const rec = src.indexOf('await presentRecording(vod)');
