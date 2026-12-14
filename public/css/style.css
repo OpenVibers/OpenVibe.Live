@@ -2672,7 +2672,7 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .chat-msg-actions > button:focus-visible { color: var(--text-primary, #fff); background: color-mix(in srgb, var(--accent, #3b82f6) 22%, transparent); }
 .chat-msg-actions > button:focus-visible { outline: 2px solid var(--accent-light, var(--accent)); outline-offset: -2px; }
 /* Delete your message: the first press arms it (red), a second within four seconds deletes (12-13). */
-.chat-msg-actions > .chat-delete-btn.is-confirming { color: var(--danger, #ef4444); background: color-mix(in srgb, var(--danger, #ef4444) 18%, transparent); }
+.chat-msg-actions > .chat-delete-btn.is-confirming { color: var(--danger-text, var(--danger, #ef4444)); background: color-mix(in srgb, var(--danger, #ef4444) 18%, transparent); }
 /* A phone has no hover: the tap decides, and each button is big enough for a thumb. */
 @media (hover: none) {
     .chat-msg-hoverable:hover:not(.is-acting):not(:focus-within) > .chat-msg-actions { display: none; }

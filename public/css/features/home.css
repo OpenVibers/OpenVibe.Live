@@ -286,7 +286,7 @@
 #page-home .digest-tile-label i { color: var(--accent); margin-right: 2px; font-size: .75rem; }
 #page-home .digest-tile-value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 5px; color: var(--text-primary); font-weight: 800; font-size: 1.12rem; font-variant-numeric: tabular-nums; line-height: 1.15; }
 #page-home .digest-delta { font-weight: 650; font-size: .75rem; color: var(--text-muted); }
-#page-home .digest-delta.is-up { color: var(--success, #22c55e); }
+#page-home .digest-delta.is-up { color: var(--success-text, var(--success, #22c55e)); }
 #page-home .digest-delta.is-down { color: color-mix(in srgb, var(--danger, #ef4444) 80%, var(--text-muted)); }
 /* 12-11 (the owner: "one of the avatars is offset and not aligned … stacked"): the faces overlap in one row on one line,
    each ringed in the strip's colour, the rest as +N. */

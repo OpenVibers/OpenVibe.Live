@@ -2393,7 +2393,7 @@ html[data-ov-motion="off"] #page-channel.ch-tabbed .ch-tab-panel.is-entering { a
 .ch-media-hint { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -4px; }
 .ch-media-chip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px; font-size: .76rem; font-weight: 600; color: var(--text-secondary); background: color-mix(in srgb, var(--text-primary, #fff) 6%, transparent); }
 .ch-media-chip i { color: var(--accent-light, var(--accent)); }
-.ch-media-chip.is-lock i { color: var(--warning, #f59e0b); }
+.ch-media-chip.is-lock i { color: var(--warning-text, var(--warning, #f59e0b)); }
 .ch-media-mod-bar { justify-content: space-between; padding: 6px 6px 6px 12px; }
 .ch-media-mod-say { display: inline-flex; align-items: center; gap: 7px; color: var(--text-secondary); font-weight: 600; }
 .ch-media-mod-say i { color: var(--accent-light, var(--accent)); }
