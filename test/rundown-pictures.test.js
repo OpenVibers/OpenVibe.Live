@@ -56,7 +56,7 @@ async function aiRequestTest() {
     principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
     const realImage = ai.image;
     try {
-        const got = await ai.image({ prompt: 'a fridge in a courtroom', model: 'openai/gpt-image-1-mini', size: '1536x1024', n: 1, maxCostUsd: 2.5, idempotencyKey: 'rundown-picture:42:1' });
+        const got = await ai.image({ prompt: 'a fridge in a courtroom', model: 'openai/gpt-image-1-mini', size: '1536x1024', task: 'live.rundown.cover', n: 1, maxCostUsd: 2.5, idempotencyKey: 'rundown-picture:42:1' });
         assert.strictEqual(got.ok, true);
         assert.strictEqual(got.cost_usd, 0.042);
         assert.strictEqual(got.run_id, 'run_pic_fixture');
@@ -65,6 +65,7 @@ async function aiRequestTest() {
         assert.strictEqual(seen.headers['idempotency-key'], 'rundown-picture:42:1');
         assert.strictEqual(seen.body.model, 'openai/gpt-image-1-mini');
         assert.strictEqual(seen.body.size, '1536x1024');
+        assert.strictEqual(seen.body.task, 'live.rundown.cover', 'the job on OpenVibe.AI, so its Images-page settings apply (12-13)');
         assert.strictEqual(seen.body.n, 1);
         assert.strictEqual(seen.body.max_cost_usd, 2.5);
         assert.strictEqual(seen.body.response_format, 'b64_json');
@@ -130,7 +131,9 @@ let out = await pictures.tick({ force: true, streamId: s1 });
 assert.strictEqual(out.status, 'done', 'the picture is made');
 assert.strictEqual(imageCalls.length, 1, 'one request');
 assert.strictEqual(imageCalls[0].model, 'openai/gpt-image-1-mini');
-assert.strictEqual(imageCalls[0].size, '1536x1024');
+// 12-13: Live's default size is left to the job's size on Exchange's Images page; the job is named.
+assert.strictEqual(imageCalls[0].size, undefined, 'the default size is the task\'s to set');
+assert.strictEqual(imageCalls[0].task, 'live.rundown.cover');
 assert.strictEqual(imageCalls[0].maxCostUsd, 5, 'the month cap is left as the ceiling');
 assert.ok(/apologies/i.test(imageCalls[0].prompt), 'the episode title is in the prompt');
 assert.ok(/thick ink lines/i.test(imageCalls[0].prompt), 'the style line is in the prompt');

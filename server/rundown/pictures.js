@@ -65,7 +65,9 @@ const REFUSAL_RE = /safety|content[\s_-]*polic|moderation|rejected|blocked|not\s
 // 12-13: Workers AI's free 10,000 neurons a day (about 58 pictures at 1024 px) ran out early in the UTC day, and each
 // refusal spent one of a picture's six tries: 60 a day ended "failed". A daily allowance is waited out, not tried against:
 // the picture comes back ten minutes into the next UTC day (when it resets) and the try is not counted.
-const DAILY_RE = /daily free allocation|daily (?:limit|quota|allowance|allocation)/i;
+const DAILY_RE = /daily free allocation|daily (?:limit|quota|allowance|allocation)|image_budget|task_budget/i;
+// The job on OpenVibe.AI (12-13): its preference (best first), most a picture, day budget and size are set on Exchange's Images page.
+const TASK = 'live.rundown.cover';
 const nextUtcDay = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 10)).toISOString().replace('T', ' ').slice(0, 19); };
 
 let _job = null;
@@ -176,8 +178,10 @@ async function remake(streamId, { model = null, size = null } = {}) {
 async function make(prompt, settingsNow, capLeft, idemKey) {
     const ai = require('../ai/ai-service');
     // auto: straight to the network's image route, no named ask first.
+    // Live's own size only when its admin changed it: otherwise the job's size on Exchange applies.
+    const size = settingsNow.size && settingsNow.size !== DEFAULTS.size ? settingsNow.size : undefined;
     const first = isAuto(settingsNow.model) ? { ok: false, status: 404, code: 'model.auto', detail: 'the network route' } : await ai.image({
-        prompt, model: settingsNow.model, size: settingsNow.size, n: 1, maxCostUsd: capLeft,
+        prompt, model: settingsNow.model, size, task: TASK, n: 1, maxCostUsd: capLeft,
         idempotencyKey: idemKey, timeoutMs: 150000,
     });
     if (first && first.ok) return { ...first, fallback: false };
@@ -185,7 +189,7 @@ async function make(prompt, settingsNow, capLeft, idemKey) {
         && /model|provider|route|choice|unavailable|not found/i.test(String(first.code || '') + ' ' + String(first.detail || ''));
     if (!transient) return first || { ok: false, status: 0, code: 'ai.image_failed', detail: 'AI did not answer' };
     // The network has the default image route but not the named model (or no free capacity for it): ask the workflow.
-    const r = await ai.run('ai.image', { prompt, size: settingsNow.size, n: 1 }, { idempotencyKey: `${idemKey}-default`, waitMs: 120000 });
+    const r = await ai.run('ai.image', { prompt, ...(size ? { size } : {}), n: 1 }, { idempotencyKey: `${idemKey}-default`, waitMs: 120000, task: TASK });
     const out = ai.usable(r);
     const img = out && Array.isArray(out.images) && out.images.find((i) => i && (i.b64 || i.url));
     if (!img) return first;
