@@ -88,12 +88,14 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false) {
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
  * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
     const created = await _fetchJson('POST', `/api/v1/runs?wait=${wait}`, {
         workflow, input, target: target || undefined, attribution: attribution || undefined, idempotency_key: idempotencyKey || undefined,
+        // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
+        task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
     }, wait + 15000);
     let r = created && created.run;
@@ -167,6 +169,7 @@ async function image(o = {}) {
     const body = { prompt: String(o.prompt || ''), n: Math.max(1, Math.min(4, Number(o.n) || 1)), response_format: 'b64_json' };
     if (o.model) body.model = String(o.model).slice(0, 200);
     if (o.size) body.size = String(o.size);
+    if (o.task) body.task = String(o.task).slice(0, 120);
     if (o.maxCostUsd != null && Number.isFinite(Number(o.maxCostUsd)) && Number(o.maxCostUsd) >= 0) body.max_cost_usd = Number(o.maxCostUsd);
     const idem = o.idempotencyKey ? String(o.idempotencyKey).slice(0, 200) : '';
     const once = async (retried = false) => {
