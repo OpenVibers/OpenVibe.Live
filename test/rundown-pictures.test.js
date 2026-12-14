@@ -210,6 +210,24 @@ assert.strictEqual(out.status, 'refused');
 assert.strictEqual(imageCalls.length, 1);
 assert.strictEqual((await db.get('SELECT status FROM rundown_pictures WHERE stream_id = ?', [s4])).status, 'refused');
 
+// ── A daily allowance waits for the next UTC day, the try not counted (12-13: Workers AI's free neurons ran out early
+// in the day and 60 pictures a day spent their six tries against it and ended "failed") ──
+const s4d = await stream('Out of neurons');
+const e4d = await writeEpisode(s4d, 'neurons');
+await pictures.ensure({ id: s4d, user_id: goose }, { id: goose }, e4d, []);
+setImage(async () => ({ ok: false, status: 503, code: 'provider.unavailable', detail: 'no provider on this route could answer {"tried":[{"provider":"cloudflare","error":"AiError: AiError: you have used up your daily free allocation of 10,000 neurons, please upgrade to Cloudflare\'s Workers Paid plan"}]}' }));
+resetCalls();
+out = await pictures.tick({ force: true, streamId: s4d });
+assert.strictEqual(out.status, 'tomorrow', 'a used-up daily allowance is waited out');
+assert.strictEqual(imageCalls.length, 1);
+const d4 = await db.get('SELECT status, attempts, next_attempt_at, error FROM rundown_pictures WHERE stream_id = ?', [s4d]);
+assert.strictEqual(d4.status, 'pending', 'still to be made');
+assert.strictEqual(Number(d4.attempts || 0), 0, 'the try is not counted');
+const at = d4.next_attempt_at instanceof Date ? d4.next_attempt_at.toISOString() : String(d4.next_attempt_at).replace(' ', 'T');
+const tomorrowUtc = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)).toISOString().slice(0, 10);
+assert.ok(at.startsWith(`${tomorrowUtc}T00:10`), `back ten minutes into the next UTC day: ${at}`);
+assert.ok(/daily allowance/.test(d4.error || ''), d4.error);
+
 // ── The monthly cap stops the job until next month ────────────
 const s5 = await stream('Over the cap');
 const e5 = await writeEpisode(s5, 'cap');
