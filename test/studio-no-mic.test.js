@@ -33,7 +33,9 @@ assert.match(toggle, /if \(noMic\(\)\) \{\s*say\('This stream has no microphone,
 
 // The button and the flag say it.
 assert.match(src, /label: silent \? 'No mic' : st\.micOff \? 'Unmute' : 'Mute'/);
-assert.match(src, /if \(silent\) flags\.push\(\['fa-microphone-slash', 'No microphone: viewers hear nothing'\]\);/);
+// 12-13 (Maticus, from his robot's phone: "no massive red bar there"): said for the first seconds, then the Mic button says it.
+assert.match(src, /if \(silent && Date\.now\(\) - st\.noMicSince < NO_MIC_NOTE_MS\) flags\.push\(\['fa-microphone-slash', 'No microphone: viewers hear nothing'\]\);/);
+assert.match(src, /const NO_MIC_NOTE_MS = 8000;/);
 // The words match Go live's own choices.
 const ws = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
 assert.ok(ws.includes("label: 'Camera & Mic'") && ws.includes("label: 'Camera Only'"), 'Go live names the two modes as the message does');
