@@ -1664,9 +1664,9 @@ async function createNewStream() {
             } else {
                 await startMediaCapture(streamData.id, { cameraId: createCamera, audioId: createAudio });
             }
-            _goLiveMark('capture');
             // The live view showed before the camera started, which hid the camera buttons.
             syncBroadcastLiveButtonVisibility();
+            _goLiveMark('capture');
 
             connectSignaling(streamData.id);
             maybeStartRsRestream(streamData.id);
