@@ -488,7 +488,8 @@
       "js": [
         "/js/vod-delete.js"
       ]
-    }
+    },
+    "notFound": { "css": ["/shared/kit.css"], "js": ["/shared/kit.js"] }
   },
   "routes": [
     {
