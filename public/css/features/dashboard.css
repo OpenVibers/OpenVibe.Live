@@ -387,7 +387,7 @@
     font-size:1.7rem; font-weight:700; color:var(--text-muted);
 }
 .dash-profile-head .settings-banner-name { font-size:1.15rem; font-weight:700; color:var(--text-primary); }
-.settings-avatar-edit:hover { background:var(--accent-dark,var(--accent-dark)); color:#fff; }
+.settings-avatar-edit:hover { background:var(--accent-dark,var(--accent-dark)); color:var(--on-accent, #fff); }
 .dash-tips-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .dash-goal { display: flex; gap: 12px; align-items: center; padding: 10px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; background: var(--bg-secondary); }
 .dash-goal-thumb { width: 64px; height: 64px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #000; }

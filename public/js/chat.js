@@ -3111,9 +3111,9 @@ function _chatEvCss() {
     // Watch or Read. The whole row opens it (the button's own link is stretched over the card), so the button can be
     // small without being hard to hit; the link's own menu copies its address.
     st.textContent = `.chat-msg.system.chat-ev,.chat-msg.system.chat-ev *{font-style:normal}
-.chat-ev{--ev:var(--accent,#3b82f6);container-type:inline-size;position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:0 8px;min-height:36px;margin:3px 0;padding:3px 5px 3px 4px;border-radius:999px;border:1px solid color-mix(in srgb,var(--ev) 26%,transparent);background:linear-gradient(90deg,color-mix(in srgb,var(--ev) 13%,transparent),color-mix(in srgb,var(--ev) 3%,transparent) 75%);color:var(--text-secondary,#a8b3c4);font-size:.84rem;line-height:1.3;transition:border-color .15s ease,background-color .15s ease}
+.chat-ev{--ev:var(--accent,#3b82f6);--ev-ink:var(--on-accent,#fff);container-type:inline-size;position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:0 8px;min-height:36px;margin:3px 0;padding:3px 5px 3px 4px;border-radius:999px;border:1px solid color-mix(in srgb,var(--ev) 26%,transparent);background:linear-gradient(90deg,color-mix(in srgb,var(--ev) 13%,transparent),color-mix(in srgb,var(--ev) 3%,transparent) 75%);color:var(--text-secondary,#a8b3c4);font-size:.84rem;line-height:1.3;transition:border-color .15s ease,background-color .15s ease}
 .chat-ev:hover{border-color:color-mix(in srgb,var(--ev) 55%,transparent)}
-.chat-ev--live{--ev:var(--live,#ef4444)}
+.chat-ev--live{--ev-ink:#fff;--ev:var(--live,#ef4444)}
 .chat-ev--rundown,.chat-ev--vod{border-radius:16px;padding:5px 6px 5px 5px}
 .chat-ev.chat-msg-new{animation:chatEvIn .32s var(--ov-ease-out,cubic-bezier(.2,.8,.2,1)) both}
 @keyframes chatEvIn{from{opacity:0;transform:translateY(calc(6px * var(--ov-move,1))) scale(.98)}to{opacity:1;transform:none}}
@@ -3132,7 +3132,7 @@ html[data-ov-motion=off] .chat-ev--fresh .chat-ev-icon::after{animation:none;opa
 .chat-ev-meta{flex:none;margin-left:.2em;font-size:.75rem;color:var(--text-muted,#7d8aa0)}
 .chat-ev-acts{display:flex;align-items:center;gap:6px}
 .chat-ev-thumb{display:block;width:48px;height:27px;border-radius:6px;object-fit:cover;flex:none;background:color-mix(in srgb,var(--ev) 14%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--ev) 35%,transparent)}
-.chat-ev-cta{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:0 11px;border-radius:999px;background:var(--ev);color:#fff;font-weight:700;font-size:.75rem;text-decoration:none;white-space:nowrap;transition:transform .12s ease,filter .15s ease}
+.chat-ev-cta{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:0 11px;border-radius:999px;background:var(--ev);color:var(--ev-ink,#fff);font-weight:700;font-size:.75rem;text-decoration:none;white-space:nowrap;transition:transform .12s ease,filter .15s ease}
 .chat-ev-cta::after{content:'';position:absolute;inset:-4px 0}
 .chat-ev-cta i{font-size:.68rem}
 .chat-ev:hover .chat-ev-cta{filter:brightness(1.1)}.chat-ev:active .chat-ev-cta{transform:scale(.95)}

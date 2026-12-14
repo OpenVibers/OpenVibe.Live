@@ -1190,7 +1190,7 @@
 
 .bc-tab.active {
     background: var(--accent-dark);
-    color: #fff;
+    color: var(--on-accent, #fff);
     font-weight: 600;
 }
 
