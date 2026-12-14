@@ -62,6 +62,11 @@ const SIZE_RE = /^[0-9]{3,4}x[0-9]{3,4}$/;
 const RETRYABLE_CODES = new Set(['ai.unreachable', 'ai.no_token', 'provider.unavailable', 'provider.timeout', 'route.unavailable', 'ai.resting', 'ai.slow', 'internal', 'ai.image_failed']);
 const CAP_CODES = new Set(['choice.cost_ceiling', 'insufficient_balance', 'image.price_required', 'balance.insufficient', 'quota.exceeded']);
 const REFUSAL_RE = /safety|content[\s_-]*polic|moderation|rejected|blocked|not\s+allowed|violat/i;
+// 12-13: Workers AI's free 10,000 neurons a day (about 58 pictures at 1024 px) ran out early in the UTC day, and each
+// refusal spent one of a picture's six tries: 60 a day ended "failed". A daily allowance is waited out, not tried against:
+// the picture comes back ten minutes into the next UTC day (when it resets) and the try is not counted.
+const DAILY_RE = /daily free allocation|daily (?:limit|quota|allowance|allocation)/i;
+const nextUtcDay = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 10)).toISOString().replace('T', ' ').slice(0, 19); };
 
 let _job = null;
 let _busy = false;
@@ -252,6 +257,7 @@ async function process(row, { upgrade = false } = {}) {
     let artNote = null;
     let artRetry = true;
     let capHit = false;
+    let dailyHit = false;
     const monthSpend = await spend();
     const cap = st.monthly_cap_usd;
     if (!v.art) { artNote = `frames only: ${v.reason}`; artRetry = false; }
@@ -276,6 +282,7 @@ async function process(row, { upgrade = false } = {}) {
             const detail = String((r && r.detail) || (e && e.message) || 'the image request failed').slice(0, 300);
             const status = Number(r && r.status) || 0;
             if (r && CAP_CODES.has(code)) { artNote = `cap: ${detail}`; capHit = true; }
+            else if (DAILY_RE.test(detail)) { artNote = `daily allowance: ${detail}`; dailyHit = true; }
             else if ((status === 400 || status === 422) && REFUSAL_RE.test(detail)) { artNote = `refused: ${detail}`; artRetry = false; }
             else artNote = detail;
             result = null;
@@ -284,6 +291,7 @@ async function process(row, { upgrade = false } = {}) {
 
     // 3. Nothing to draw with: wait, back off, give up, as before.
     if (!artBuf && !frames.length) {
+        if (dailyHit) return await tomorrow(row, artNote, upgrade);
         if (upgrade) return await artLater(row, attempt, artNote || framesNote, artRetry);
         if (capHit) {
             await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [nextMonthStart(), `cap: ${artNote}`, row.stream_id]);
@@ -303,7 +311,7 @@ async function process(row, { upgrade = false } = {}) {
         return { stream_id: row.stream_id, status: 'retry', next_attempt_at: next };
     }
     // An upgrade that found no art keeps the picture it has.
-    if (upgrade && !artBuf) return await artLater(row, attempt, artNote, artRetry);
+    if (upgrade && !artBuf) return dailyHit ? await tomorrow(row, artNote, true) : await artLater(row, attempt, artNote, artRetry);
 
     // 4. One picture from both, stored in Media.
     try {
@@ -318,7 +326,7 @@ async function process(row, { upgrade = false } = {}) {
         // A picture without art says why, and comes back for its art later unless that can never be (a minor, a refusal).
         // ('art: …' is the mark the upgrade looks for; a picture that can never have art says why without it.)
         const note = artBuf ? null : (artRetry ? `art: ${artNote || 'not made'}` : String(artNote || 'frames only')).slice(0, 300);
-        const nextArt = artBuf || !artRetry ? sqlNow() : (capHit ? nextMonthStart() : plus(artBackoffMs(upgrade ? attempt : 1)));
+        const nextArt = artBuf || !artRetry ? sqlNow() : (capHit ? nextMonthStart() : dailyHit ? nextUtcDay() : plus(artBackoffMs(upgrade ? attempt : 1)));
         await db.run(`UPDATE rundown_pictures SET status = 'done', attempts = ?, media_key = ?, media_url = ?, cost_usd = COALESCE(cost_usd, 0) + ?, model = ?, error = ?,
             done_at = ov_now(), updated_at = ov_now(), next_attempt_at = ? WHERE stream_id = ?`,
         [upgrade ? attempt : (artBuf ? attempt : 0), (file && file.key) || null, url, cost, model.slice(0, 200), note, nextArt, row.stream_id]);
@@ -334,6 +342,16 @@ async function process(row, { upgrade = false } = {}) {
 }
 
 /** A done picture without art: it stays, and the art is asked for again later (or never, when it never can be). */
+/** A daily allowance ran out: the next try is the next UTC day's, and this one is not counted. A done picture (an art
+ *  upgrade) stays done; a pending one stays pending. */
+async function tomorrow(row, why, keepStatus) {
+    const next = nextUtcDay();
+    const note = `art: ${String(why || 'the daily allowance is used up')}`.slice(0, 300);
+    if (keepStatus) await db.run('UPDATE rundown_pictures SET next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?', [next, note, row.stream_id]);
+    else await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [next, note, row.stream_id]);
+    return { stream_id: row.stream_id, status: 'tomorrow', next_attempt_at: next };
+}
+
 async function artLater(row, attempt, why, retry) {
     const next = retry && attempt < MAX_ART_ATTEMPTS ? plus(artBackoffMs(attempt)) : null;
     await db.run("UPDATE rundown_pictures SET attempts = ?, next_attempt_at = COALESCE(?, next_attempt_at), error = ?, updated_at = ov_now() WHERE stream_id = ?",
