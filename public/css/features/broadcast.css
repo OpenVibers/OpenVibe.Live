@@ -2780,6 +2780,48 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
     .bcs-rail { left: max(8px, env(safe-area-inset-left, 0px)); right: auto; direction: ltr; }
 }
 
+/* The studio asked for on a bigger screen (12-13, Maticus; bcStudio.fullscreen from the full page's Full screen): the same
+   column as sideways on a phone, the chat and the Viewers tab beside the picture (the rules above, under body.bcs-columns). */
+body.bcs-columns.bc-studio-on #bc-chat-sidebar {
+        top: calc(52px + env(safe-area-inset-top, 0px)); bottom: 0; left: auto; right: 0;
+        width: min(36vw, 320px); height: auto; max-height: none;
+        padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) 0;
+        background: linear-gradient(to right, transparent, rgba(0,0,0,0.46) 16%);
+    }
+body.bcs-columns.bc-studio-on #bc-chat-sidebar::before { display: none; }
+body.bcs-columns.bc-studio-on #bc-chat-messages {
+        -webkit-mask-image: linear-gradient(to bottom, transparent, #000 14%); mask-image: linear-gradient(to bottom, transparent, #000 14%);
+    }
+body.bcs-columns.bc-studio-on #bc-chat-messages .chat-msg { max-width: 100%; }
+body.bcs-columns .bcs-side-tabs { display: flex; gap: 4px; padding: 0 10px 6px 18px; flex: none; }
+body.bcs-columns .bcs-side-tab {
+        display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px;
+        border: 1px solid rgba(255,255,255,0.2); background: rgba(0,0,0,0.45); color: #fff; font: inherit; font-size: .82rem; font-weight: 700; cursor: pointer;
+    }
+body.bcs-columns .bcs-side-tab[aria-selected="true"] { background: #fff; color: #111; border-color: transparent; }
+body.bcs-columns .bcs-side-tab:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+body.bcs-columns .bcs-side-n:empty { display: none; }
+body.bcs-columns .bcs-side-n { font-variant-numeric: tabular-nums; opacity: .8; }
+body.bcs-columns.bc-studio-on.bcs-side-viewers #bc-chat-messages { display: none; }
+body.bcs-columns.bc-studio-on.bcs-side-viewers #bc-chat-sidebar .chat-users-panel.open {
+        display: block !important; position: static; flex: 1; min-height: 0; overflow: auto; padding: 0 10px 6px 18px;
+        background: none; border: 0; box-shadow: none; max-height: none; width: auto;
+    }
+body.bcs-columns.bc-studio-on #bc-chat-sidebar .chat-users-panel .chat-users-header { display: none; }
+body.bcs-columns.bc-studio-on #bc-chat-sidebar .chat-users-row { padding: 4px 0; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.85); }
+body.bcs-columns.bc-studio-on #bc-chat-sidebar .chat-users-row a { color: inherit; }
+body.bcs-columns .bcs-rail { left: max(8px, env(safe-area-inset-left, 0px)); right: auto; direction: ltr; }
+
+/* Full screen (12-13, Maticus from his robot's phone: "one tap for full screen with chat/userlist or just chat and viewer
+   count … and no massive red bar there"): the picture, the chat and who is watching. The rail, the health pill, End,
+   the zoom and the calm notes go; the small live pill, the count, a fault you must know (mic or camera off) and the
+   button that brings the controls back stay. */
+.bcs-focus .bcs-focus-t { margin-left: 2px; }
+@media (max-width: 420px) { .bcs-focus .bcs-focus-t { display: none; } }
+body.bcs-clean .bcs-rail, body.bcs-clean .bcs-health, body.bcs-clean .bcs-end, body.bcs-clean .bcs-zoom,
+body.bcs-clean .bcs-livecard, body.bcs-clean .bcs-flag.is-info { display: none !important; }
+body.bcs-clean .bcs-focus { background: rgba(0,0,0,0.5); }
+
 .bcs-sheet-wrap {
     position: fixed; inset: 0; z-index: 1300; display: flex; align-items: flex-end; justify-content: center;
     background: rgba(0,0,0,0.5); animation: bcs-fade var(--ov-dur-2, 0.15s) var(--ov-ease-out, ease-out);

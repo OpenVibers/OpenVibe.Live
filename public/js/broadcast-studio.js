@@ -24,6 +24,8 @@
         root: null, micOff: false, camOff: false, torch: false, chatHidden: false, busy: false, viewer: null, viewerMute: 0,
         dismissedFor: null, hadLocal: false, sheet: null, confirm: null, parked: [], cameras: 0, lastFocus: null,
         choices: [], startingSince: 0, healthOpen: false, side: 'chat', usersTimer: 0,
+        // Full screen (12-13, Maticus): only the picture, the chat and who is watching; forced: asked for on a bigger screen.
+        clean: false, forced: false, noMicSince: 0,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -64,7 +66,8 @@
     function localStream() { const ss = streamState(); return ss && ss.localStream ? ss.localStream : null; }
     function activeId() { try { return typeof broadcastState !== 'undefined' ? broadcastState.activeStreamId : null; } catch { return null; } }
     function screenSharing() { try { return !!broadcastState.settings.screenShare; } catch { return false; } }
-    const MIRROR_NOTE_MS = 6000;   // how long "Preview mirrored" shows each time the mirror comes on
+    const MIRROR_NOTE_MS = 6000;
+    const NO_MIC_NOTE_MS = 8000;   // how long "No microphone" shows when a stream starts without one   // how long "Preview mirrored" shows each time the mirror comes on
     /**
      * No microphone in what goes out (11-29: the owner's "irl" slot was "camera only"; the studio showed Mute while
      * RobotStreamer, Twitch, Kick and Live heard nothing, and chat's TTS, which plays through the same audio, was silent
@@ -92,8 +95,8 @@
     // A camera that never starts (permission refused) gives the page back after a while, with its error.
     const STARTING_GIVE_UP_MS = 25000;
     function wanted() {
-        if (!sessionHere()) { st.startingSince = 0; return false; }
-        if (!NARROW.matches || st.dismissedFor === activeId()) return false;
+        if (!sessionHere()) { st.startingSince = 0; st.forced = false; return false; }
+        if (!(NARROW.matches || st.forced) || st.dismissedFor === activeId()) return false;
         if (phase() === 'starting') {
             if (!st.startingSince) st.startingSince = Date.now();
             return Date.now() - st.startingSince < STARTING_GIVE_UP_MS;
@@ -447,6 +450,9 @@
     // YouTube (broadcast.js broadcastViewerPlaces), and a tap on it lists them (viewer-places.js), under the pill.
     function viewerPlaces() { return typeof broadcastViewerPlaces === 'function' ? broadcastViewerPlaces() : []; }
     function toggleViewers() {
+        // Full screen with the chat as a column: the count opens who is watching in that column (Maticus: "you can go look at
+        // guest list"), and again goes back to the chat.
+        if (st.clean && columns()) { sideShow(st.side === 'viewers' ? 'chat' : 'viewers'); return; }
         if (!window.OVViewerPlaces) return;
         closeSheet();
         closeHealth();
@@ -456,6 +462,43 @@
             extra: () => ({ title: 'Restreams', rows: restreamRows(), action: restreamRows().length ? { label: 'Manage restreams', onClick: () => { OVViewerPlaces.close(); openSheet('restreams'); } } : null }),
         });
     }
+
+    // ── Full screen (12-13, Maticus streaming from his robot's phone: "one tap for full screen with chat/userlist or just
+    // chat and viewer count and you can go look at guest list or something... and no massive red bar there") ──
+    // One tap (the top bar's Full screen) hides every control and every warning flag but the small live pill and the count:
+    // the picture, the chat (its column sideways, with the Viewers tab) and who is watching. The browser's own bars go too
+    // (the Fullscreen API, where the browser allows it). A tap on the picture, or the same button, brings the controls back.
+    function columns() { return document.body.classList.contains('bcs-columns') || matchMedia('(orientation: landscape) and (max-height: 520px)').matches; }
+    function setClean(on) {
+        st.clean = !!on;
+        document.body.classList.toggle('bcs-clean', st.clean);
+        const b = $('bcs-focus');
+        if (b) {
+            b.setAttribute('aria-pressed', String(st.clean));
+            b.setAttribute('aria-label', st.clean ? 'Show the controls' : 'Full screen: only the picture, the chat and who is watching');
+            const i = b.querySelector('i');
+            if (i) i.className = `fa-solid ${st.clean ? 'fa-compress' : 'fa-expand'}`;
+            const t = b.querySelector('.bcs-focus-t');
+            if (t) t.textContent = st.clean ? 'Controls' : 'Full screen';
+        }
+        if (st.clean) {
+            closeSheet();
+            closeHealth();
+            if (window.OVViewerPlaces) OVViewerPlaces.close();
+            const d = document.documentElement;
+            if (!document.fullscreenElement && d.requestFullscreen) d.requestFullscreen({ navigationUI: 'hide' }).catch(() => { /* the browser keeps its bars */ });
+        } else if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    }
+    /** A tap on the picture brings the controls back (a double tap is the zoom's: wait to see which it is). */
+    let cleanTap = 0;
+    function onPictureTap(e) {
+        if (!st.clean || !st.root) return;
+        if (e.target.closest('#bc-chat-sidebar, .bcs-top, button, a, input, textarea')) return;
+        if (!e.target.closest('#bc-video-container, #bc-video-preview, .bcs')) return;
+        clearTimeout(cleanTap);
+        cleanTap = setTimeout(() => setClean(false), 280);
+    }
+    function onPictureDoubleTap() { clearTimeout(cleanTap); }
 
     // ── On its side: the chat as a column, and who is watching (12-12, Maticus, GrassBot 2:54: "when going live in
     // landscape mode, would be nice for the streamer to have full screen video with chat/USERS visable") ──
@@ -509,6 +552,8 @@
                 el('button', { type: 'button', class: 'bcs-pill bcs-viewers', id: 'bcs-viewers', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: toggleViewers },
                     icon('fa-eye'), el('b', { text: '0' }))),
             el('div', { class: 'bcs-top-r' },
+                el('button', { type: 'button', class: 'bcs-pill bcs-focus', id: 'bcs-focus', 'aria-pressed': 'false', 'aria-label': 'Full screen: only the picture, the chat and who is watching', onclick: () => setClean(!st.clean) },
+                    icon('fa-expand'), el('span', { class: 'bcs-focus-t', text: 'Full screen' })),
                 el('button', { type: 'button', class: 'bcs-pill bcs-health', id: 'bcs-health', 'aria-expanded': 'false', 'aria-controls': 'bc-stats-overlay', onclick: toggleHealth },
                     el('span', { class: 'bcs-dot', 'aria-hidden': 'true' }), el('span', { class: 'bcs-health-t', text: 'Connecting' })),
                 el('button', { type: 'button', class: 'bcs-end', id: 'bcs-end', onclick: openConfirm }, 'End')));
@@ -529,6 +574,10 @@
 
     function mount() {
         document.body.classList.add('bc-studio-on');
+        // Asked for on a bigger screen (a tablet, a computer): the chat as a column beside the picture, as sideways on a phone.
+        document.body.classList.toggle('bcs-columns', !NARROW.matches);
+        document.addEventListener('click', onPictureTap, true);
+        document.addEventListener('dblclick', onPictureDoubleTap, true);
         st.root = build();
         document.body.append(st.root);
         attachZoom();
@@ -551,7 +600,11 @@
         closeSheet();
         closeConfirm();
         closeViewer();
-        document.body.classList.remove('bc-studio-on', 'bc-studio-chat-off');
+        document.body.classList.remove('bc-studio-on', 'bc-studio-chat-off', 'bcs-columns');
+        document.removeEventListener('click', onPictureTap, true);
+        document.removeEventListener('dblclick', onPictureDoubleTap, true);
+        clearTimeout(cleanTap);
+        if (st.clean) setClean(false);
         detachZoom();
         if (st.root) st.root.remove();
         st.root = null;
@@ -676,7 +729,11 @@
         set('chat', { on: !st.chatHidden, ico: st.chatHidden ? 'fa-comment-slash' : 'fa-comment', label: st.chatHidden ? 'Show chat' : 'Chat' });
 
         const flags = [];
-        if (silent) flags.push(['fa-microphone-slash', 'No microphone: viewers hear nothing']);
+        // No microphone at all (a robot's phone streams without one): said for a few seconds when it starts, then the Mic
+        // button keeps saying "No mic" (12-13, Maticus: "no massive red bar there"). Muting yourself stays said: you did it.
+        if (silent && !st.noMicSince) st.noMicSince = Date.now();
+        if (!silent) st.noMicSince = 0;
+        if (silent && Date.now() - st.noMicSince < NO_MIC_NOTE_MS) flags.push(['fa-microphone-slash', 'No microphone: viewers hear nothing']);
         else if (st.micOff) flags.push(['fa-microphone-slash', 'Mic off: viewers hear nothing']);
         if (st.camOff) flags.push(['fa-video-slash', 'Camera off: viewers see black']);
         const v = $('bc-video-preview');
@@ -775,6 +832,7 @@
         // Leaving for the whole page takes the "You're live" card along (12-12, Maticus: "full page is broken": it stayed
         // over the page, on the warnings and the controls).
         document.querySelectorAll('.bcs-livecard').forEach((n) => n.remove());
+        st.forced = false;   // a Full screen asked for on the full page ends here too
         unmount();
         ensureReturn();
         syncDesktopButtons();
@@ -1093,5 +1151,8 @@
     if (NARROW.addEventListener) NARROW.addEventListener('change', tick);
     ensureReturn();
 
-    window.bcStudio = { toggleMic, toggleCamera, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); }, _state: st };
+    window.bcStudio = { toggleMic, toggleCamera, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
+        // The full page's Full screen: the studio on any screen, controls hidden (12-13, Maticus).
+        fullscreen: () => { st.forced = true; st.dismissedFor = null; tick(); if (st.root) setClean(true); },
+        _state: st };
 })();
