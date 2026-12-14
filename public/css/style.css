@@ -3778,11 +3778,13 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 /* A narrow phone: two rows, four and three, each tab its icon over its name (12-13, Codex's note #718 at 360 px: the tabs
    still went 3 / 3 / 1, Points on a row of its own, the Profile form pushed down). */
 @media (max-width: 420px) {
-    .ch-tabs.dash-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+    .ch-tabs.dash-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: 4px; }
     .ch-tabs.dash-tabs > .ch-tab { flex-direction: column; justify-content: center; gap: 4px; min-height: 52px; padding: 6px 4px;
-        font-size: 12px; line-height: 1.15; white-space: normal; text-align: center; overflow-wrap: anywhere; hyphens: auto; }
+        font-size: 12px; line-height: 1.15; white-space: normal; text-align: center; overflow-wrap: break-word; hyphens: manual; }
     .ch-tabs.dash-tabs > .ch-tab i { font-size: 15px; }
-    /* A word wider than its quarter ("Moderation" at 320 px in some fonts) breaks (with a hyphen where the browser has one) rather than spill. */
+    /* A word wider than its quarter ("Moderation" at 320 px in some fonts) breaks at its soft hyphens (Modera- / tion,
+       the fragment's &shy;; 12-13, note #859: it split as Moderati / on), break-word only as a last resort; every row is
+       as tall as its tallest tab, so a two-line name never sets its row out of line. */
 }
 /* The bulk tidy-up row wraps, and its action keeps a readable width (UI note 564: it read "D…" beside "media older
    than" at 360-390 px). */

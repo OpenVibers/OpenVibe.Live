@@ -43,7 +43,22 @@ const server = http.createServer((req, res) => {
             assert.deepStrictEqual(m.spill, [], `${width} px: no tab's words spill`);
             assert.strictEqual(m.doc, width, `${width} px: no sideways scroll`);
         }
-        console.log('dashboard-tabs-rows-chrome: two rows at 320, 360 and 390 px, every tab whole');
+        // 12-13 (note #859 at 320 px): "Moderation" split as Moderati / on and its taller tab set the first row out of
+        // line. With a wide font (so it must wrap), it breaks only at its soft hyphens, and every tab in a row is as tall.
+        assert.ok(frag.includes('Mode&shy;ra&shy;tion'), 'the fragment marks where Moderation may break');
+        const wide = await h.openPage(browser, await browser.newContext(), { width: 320, height: 700 });
+        await wide.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 6000 });
+        await wide.evaluate(`(() => { const st = document.createElement('style'); st.textContent = '.dash-tabs > .ch-tab { font-family: "DejaVu Sans", Verdana, sans-serif !important; }'; document.head.append(st); return 1; })()`);
+        const w = await wide.evaluate(`(() => {
+            const t = [...document.querySelectorAll('.dash-tabs > .ch-tab')];
+            const byRow = {};
+            for (const x of t) { const r = x.getBoundingClientRect(); (byRow[Math.round(r.top)] = byRow[Math.round(r.top)] || []).push(Math.round(r.height)); }
+            return { rows: Object.values(byRow), wrap: getComputedStyle(t.find((x) => x.dataset.dtab === 'moderation')).overflowWrap };
+        })()`);
+        assert.ok(w.rows.every((hs) => hs.every((x) => x === hs[0])), `every tab in a row is as tall: ${JSON.stringify(w.rows)}`);
+        // Breaking anywhere split it as Moderati / on; break-word breaks only a word that has no other place (the soft hyphens).
+        assert.notStrictEqual(w.wrap, 'anywhere', 'a tab name never breaks anywhere');
+        console.log('dashboard-tabs-rows-chrome: two rows at 320, 360 and 390 px, every tab whole; Moderation breaks at its hyphen, rows aligned');
     } finally {
         await browser.close();
         server.close();
