@@ -333,7 +333,7 @@ a.cf-chan:hover .cf-name { color: var(--text-primary); text-decoration: underlin
     overflow: hidden;
     font-size: .75rem;
     font-weight: 800;
-    color: #fff;
+    color: var(--on-accent, #fff);
     background: var(--accent-dark);
 }
 .cf-av img { width: 100%; height: 100%; object-fit: cover; display: block; }

@@ -519,7 +519,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 }
 .openvibeapp-version {
     font-size: 0.75rem; font-weight: 400;
-    background: var(--accent-dark); color: #fff; padding: 2px 7px;
+    background: var(--accent-dark); color: var(--on-accent, #fff); padding: 2px 7px;
     border-radius: 10px; vertical-align: middle; margin-left: 6px;
 }
 .openvibeapp-tagline {
@@ -2913,7 +2913,7 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .chat-new-msgs-indicator {
     display: none; position: relative; margin: 0 auto;
     z-index: 10; padding: 5px 14px; border-radius: 20px 20px 0 0;
-    background: var(--accent, var(--accent)); color: #fff; font-size: 0.78rem; font-weight: 600;
+    background: var(--accent, var(--accent)); color: var(--on-accent, #fff); font-size: 0.78rem; font-weight: 600;
     border: none; cursor: pointer; gap: 6px; align-items: center; justify-content: center;
     box-shadow: 0 -2px 8px rgba(0,0,0,0.3);
     transition: opacity var(--ov-dur-2, 0.2s);
@@ -3679,7 +3679,7 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 }
 .gif-provider-btn.is-active {
     background: var(--accent-dark);
-    color: #fff;
+    color: var(--on-accent, #fff);
     border-color: var(--accent-dark);
 }
 .gif-search {
@@ -6086,7 +6086,7 @@ body.theme-light .btn-outline:hover {
 .pastes-filter-btn.active,
 .pastes-filter-btn:hover {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #fff);
     border-color: var(--accent);
 }
 .pastes-search {
@@ -6209,7 +6209,7 @@ body.theme-light .btn-outline:hover {
     align-items: center;
     justify-content: center;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #fff);
     font-size: .75rem;
     font-weight: 700;
 }
@@ -6220,7 +6220,7 @@ body.theme-light .btn-outline:hover {
 }
 .paste-card-lang {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #fff);
     padding: 1px 6px;
     border-radius: 4px;
     font-size: .75rem;
@@ -6403,7 +6403,7 @@ body.theme-light .btn-outline:hover {
 }
 .paste-like-btn.liked {
     background: var(--accent-dark, #7c3aed);
-    color: #fff;
+    color: var(--on-accent, #fff);
     border-color: var(--accent-dark, #7c3aed);
 }
 .paste-like-btn.liked:hover {
@@ -7703,7 +7703,7 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
 }
 .image-censor-tool.active {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #fff);
     border-color: var(--accent);
 }
 .image-censor-canvas-wrap {

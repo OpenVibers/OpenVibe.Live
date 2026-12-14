@@ -328,7 +328,7 @@
 #page-home .digest-person-actions { flex: none; display: flex; align-items: center; gap: 6px; }
 #page-home .digest-person-actions a { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--border); border-radius: 50%; color: var(--text-secondary); font-size: .8rem; text-decoration: none; transition: color var(--ov-dur-2, .15s), border-color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s) var(--ov-ease-spring, ease); }
 #page-home .digest-person-actions a:hover { border-color: var(--accent); transform: translateY(-1px); }
-#page-home .digest-person-actions a.is-go { color: #fff; border-color: transparent; background: var(--accent); }
+#page-home .digest-person-actions a.is-go { color: var(--on-accent, #fff); border-color: transparent; background: var(--accent); }
 #page-home .digest-person.is-live .digest-person-actions a.is-go { background: var(--live-red-fill); }
 #page-home .digest-person-actions a.is-go i { margin-left: 2px; }
 #page-home .digest-empty { margin: 0; font-size: .84rem; color: var(--text-secondary); }
@@ -1638,7 +1638,7 @@ html[data-ov-motion=off] .ovnet-sky i{opacity: .45}html[data-ov-motion=off] .ovn
   background: color-mix(in srgb, var(--accent, #3b82f6) 16%, transparent); color: var(--accent-light, #60a5fa); font-size: .82rem; font-weight: 750;
   transition: background-color .2s ease, color .2s ease; }
 .ovnet-switch-go > i { font-size: 14px; animation: ovnetGo 2.4s ease-in-out infinite; }
-.ovnet-switch:is(:hover, :focus-visible) .ovnet-switch-go { background: var(--accent, #3b82f6); color: #fff; }
+.ovnet-switch:is(:hover, :focus-visible) .ovnet-switch-go { background: var(--accent, #3b82f6); color: var(--on-accent, #fff); }
 @keyframes ovnetGo { 0%, 70%, 100% { transform: translateY(0); } 85% { transform: translateY(calc(-3px * var(--ov-move, 1))); } }
 html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* The picture is the bar's own button (copied from it by app-home.js), drawn as the bar draws it. */
