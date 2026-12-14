@@ -1503,6 +1503,54 @@ function showNotFound({ title = 'Page not found', message = 'Nothing lives at th
     document.querySelectorAll('.page.active').forEach((pg) => { if (pg !== el) pg.classList.remove('active'); });
     showPage('not-found');
     setPageTitle(title);
+    if (el) upgradeNotFound(el, { title, message, bare: title === 'Page not found' ? ((/^\/([A-Za-z0-9_]{3,24})\/?$/.exec(location.pathname) || [])[1] || null) : null });
+}
+
+/**
+ * The page that is not here, in OpenVibe's one design (12-13, the owner, of a "not found" page on a phone: "the button
+ * styles are lame, need icons, and the overall layout and design for these kinda pages needs overhaul"): openvibe-shared's
+ * kit.gone, loaded only when a page is missing (features.json notFound). The plain page above stays until it arrives and
+ * if it cannot. Its ways on carry icons; a search of Live; the channel a bare /name meant and the channels live now as
+ * things to open; a report link.
+ */
+function upgradeNotFound(el, { title, message, bare }) {
+    if (!window.ov || typeof window.ov.load !== 'function') return;
+    const path = location.pathname;
+    const extra = [];
+    const draw = () => {
+        const K = window.OpenVibeKit;
+        if (!K || typeof K.gone !== 'function' || !el.isConnected || location.pathname !== path) return;
+        const box = document.createElement('div');
+        box.className = 'content-container ov-not-found';
+        box.innerHTML = K.gone({
+            status: 404, title, text: message, icon: 'link-off',
+            actions: [{ href: '/', label: 'Live now', icon: 'live' }, { href: '/content', label: 'Videos and clips', icon: 'video' }, { href: '/chat', label: 'Chat', icon: 'chat' }],
+            search: { action: '/search', name: 'q', placeholder: 'Search streams, videos and people', label: 'Search OpenVibe.Live' },
+            more: extra.length ? { title: 'Worth a look', items: extra.slice(0, 4) } : null,
+            report: { href: `https://openvibe.help/tickets/new?${new URLSearchParams({ site: 'openvibe.live', page: location.href.slice(0, 500) })}` },
+        });
+        box.addEventListener('click', (e) => {
+            const a = e.target && e.target.closest ? e.target.closest('a[href^="/"]') : null;
+            if (a && box.contains(a)) handleLinkClick(e, a.getAttribute('href'));
+        });
+        el.replaceChildren(box);
+    };
+    const kit = window.ov.load('notFound');
+    Promise.resolve(kit).then(draw).catch(() => {});
+    const asks = [];
+    if (bare) {
+        asks.push(api(`/auth/user/${encodeURIComponent(bare)}`).then((d) => {
+            const u = d && d.user;
+            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.username}'s channel`, meta: 'Channel', icon: 'user' });
+        }).catch(() => {}));
+    }
+    asks.push(api('/streams').then((d) => {
+        for (const st of ((d && d.streams) || []).slice(0, 3)) {
+            const name = st && (st.username || (st.channel && st.channel.username));
+            if (name) extra.push({ href: `/@${name}`, title: String(st.title || `@${name}`), meta: 'Live now', icon: 'live' });
+        }
+    }).catch(() => {}));
+    Promise.all(asks).then(() => { if (extra.length) Promise.resolve(kit).then(draw).catch(() => {}); });
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
