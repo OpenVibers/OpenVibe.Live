@@ -119,6 +119,13 @@
     background: linear-gradient(180deg, rgba(255,255,255,0.14), rgba(255,255,255,0) 50%), linear-gradient(160deg, color-mix(in srgb, var(--accent) 80%, #000) 0%, color-mix(in srgb, var(--accent) 58%, #000) 100%);
     border-color: color-mix(in srgb, var(--accent) 65%, transparent);
     box-shadow: 0 2px 0 0 color-mix(in srgb, var(--accent) 45%, transparent), 0 10px 26px rgba(0,0,0,0.38), inset 0 1px 0 rgba(255,255,255,0.18); }
+/* White words need a dark enough button (12-13, UI note #942: Abyss's silver gave 3.6:1, and 11 more built-in themes with a
+   light accent were under 4.5:1, Matrix 2.2:1). Each stop keeps its hue and colour but no more than OKLCH lightness 0.525 at
+   the top and 0.44 at the foot: at least 4.5:1 for white (Matrix green, the lightest for its lightness). The default Vibe
+   blue, Midnight and every light theme look the same; Neon Tokyo and Ember darken a touch. */
+@supports (color: oklch(from red l c h)) {
+    .hb-stream { background: linear-gradient(180deg, rgba(255,255,255,0.14), rgba(255,255,255,0) 50%), linear-gradient(160deg, oklch(from color-mix(in srgb, var(--accent) 80%, #000) min(l, 0.525) c h) 0%, oklch(from color-mix(in srgb, var(--accent) 58%, #000) min(l, 0.44) c h) 100%); }
+}
 .hb-stream .hb-ico { background: rgba(255,255,255,0.16); border-color: rgba(255,255,255,0.32); color: #fff; }
 .hb-stream:hover .hb-ico, .hb-stream:focus-visible .hb-ico { background: #fff; color: color-mix(in srgb, var(--accent) 70%, #000); }
 .hb-tools { --c: #2dd4bf; } .hb-game { --c: #4ade80; } .hb-github { --c: #e5e7eb; } .hb-discord { --c: #5865f2; } .hb-vibe { --c: #f472b6; }
