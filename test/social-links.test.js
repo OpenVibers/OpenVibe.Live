@@ -73,7 +73,12 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
             const p = await pv(cleanLink({ kind: 'openvibe', handle: 'Goosely' }));
             assert.ok(seen[0].endsWith('/api/v1/profiles/Goosely') && seen[0].startsWith('http://127.0.0.1:4000'), 'loopback Network, fixed path');
             assert.deepStrictEqual([p.title, p.subtitle, p.image], ['Goosely', '12 items · on OpenVibe since 2025', 'https://openvibe.network/avatar/Goosely?s=160']);
-            assert.deepStrictEqual(p.items, [{ text: '🕳️ Wearing Void Crown (Legendary hat)', url: 'https://inventory.openvibe.network/items/itd_1' }]);
+            // What they wear as tiles, not sentences (12-15, the owner: "use inventory style grid and item icons and
+            // tooltips"): name, rarity and kind for the frame and the tooltip; the counts as chips; the rest one tile away.
+            assert.deepStrictEqual(p.items, [], 'no "Wearing …" sentences');
+            assert.deepStrictEqual(p.tiles, [{ name: 'Void Crown', rarity: 'legendary', kind: 'Hat', image: null, url: 'https://inventory.openvibe.network/items/itd_1' }]);
+            assert.deepStrictEqual(p.chips, ['12 items', 'since 2025']);
+            assert.deepStrictEqual(p.more, { count: 11, url: null }, 'eleven more, and no inventory address in this profile');
             const q = await pv(cleanLink({ kind: 'openvibe', handle: 'quiet' }));
             assert.deepStrictEqual([q.title, q.subtitle, q.items], ['Quiet', 'Profile on OpenVibe', []]);
         } finally { global.fetch = realFetch; }

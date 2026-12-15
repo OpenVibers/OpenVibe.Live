@@ -53,6 +53,7 @@ function forPage(p) {
     const out = { ...p, image: via(p.image) };
     if (p.live) out.live = { ...p.live, thumbnail: via(p.live.thumbnail) };
     if (Array.isArray(p.items)) out.items = p.items.map((it) => ({ ...it, image: via(it.image) }));
+    if (Array.isArray(p.tiles)) out.tiles = p.tiles.map((t) => ({ ...t, image: via(t.image) }));
     return out;
 }
 
@@ -132,7 +133,10 @@ const ADAPTERS = {
         const live = r.status === 200 && !/404_preview/i.test(r.url);
         let og = {};
         try { og = await openGraph(l.url); } catch { og = {}; }
-        return { title: og.title || login, subtitle: og.subtitle || null, image: og.image || null, live: { live, thumbnail: live ? `${thumb}?t=${Math.floor(Date.now() / 60000)}` : null }, items: [] };
+        // Twitch answers a channel page it does not render for us with its own name, logo and slogan ("Twitch is the
+        // world's leading video platform…"): that says nothing about the channel (12-15, the owner: "why even have this").
+        const generic = !og.title || /^twitch$/i.test(String(og.title).trim()) || /world's leading video platform/i.test(String(og.subtitle || ''));
+        return { title: generic ? login : og.title, subtitle: generic ? null : (og.subtitle || null), image: generic ? null : (og.image || null), live: { live, thumbnail: live ? `${thumb}?t=${Math.floor(Date.now() / 60000)}` : null }, items: [] };
     },
     async kick(l) {
         const c = await getJson(`https://kick.com/api/v2/channels/${encodeURIComponent(String(l.handle || '').toLowerCase())}`);
@@ -155,14 +159,29 @@ const ADAPTERS = {
         if (p.private) return { title, subtitle: 'Profile on OpenVibe', image: httpsOnly(p.avatar_url), items: [] };
         const n = p.items && !p.items.unavailable ? Number(p.items.count) || 0 : null;
         const since = /^\d{4}/.test(String(p.member_since || '')) ? `on OpenVibe since ${String(p.member_since).slice(0, 4)}` : null;
+        const items = n === null ? null : `${n.toLocaleString('en-US')}${p.items.more ? '+' : ''} item${n === 1 ? '' : 's'}`;
+        // What they wear as an inventory grid (12-15, the owner: "use inventory style grid and item icons and tooltips …
+        // '31 items' and 'on openvibe' could be compact cards that go next to their username … just show their avatar
+        // there"): each item's own art from Media, its rarity for the frame, its name and kind for the tooltip; the
+        // counts as chips; the rest of the inventory one tile away.
+        const showcase = (Array.isArray(p.showcase) ? p.showcase : []).slice(0, 8);
+        const art = (s) => (s.art && /^med_[A-Za-z0-9]+$/.test(String(s.art.media_id || '')) ? `https://openvibe.media/o/${s.art.media_id}` : null);
+        const tiles = showcase.map((s) => ({
+            name: clip(String(s.name || 'Item'), 60),
+            rarity: RARITY[s.rarity] ? s.rarity : 'common',
+            kind: clip(String(s.kind_name || ''), 40),
+            image: art(s),
+            url: httpsOnly(s.url),
+        }));
+        const rest = n === null ? 0 : Math.max(0, n - tiles.length);
         return {
             title,
-            subtitle: [n === null ? null : `${n.toLocaleString('en-US')}${p.items.more ? '+' : ''} item${n === 1 ? '' : 's'}`, since].filter(Boolean).join(' · ') || 'Profile on OpenVibe',
+            subtitle: [items, since].filter(Boolean).join(' · ') || 'Profile on OpenVibe',
             image: httpsOnly(p.avatar_url),
-            items: (Array.isArray(p.showcase) ? p.showcase : []).slice(0, 3).map((s) => ({
-                text: clip(`${s.art && s.art.emoji ? `${String(s.art.emoji).slice(0, 8)} ` : ''}Wearing ${s.name} (${RARITY[s.rarity] || 'Common'} ${String(s.kind_name || '').toLowerCase()})`, 120),
-                url: httpsOnly(s.url),
-            })),
+            chips: [items, since ? `since ${String(p.member_since).slice(0, 4)}` : null].filter(Boolean),
+            tiles,
+            more: rest > 0 ? { count: rest, url: httpsOnly(p.inventory_url) || null } : null,
+            items: [],
         };
     },
     async x(l) {

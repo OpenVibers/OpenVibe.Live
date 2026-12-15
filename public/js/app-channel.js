@@ -4501,9 +4501,10 @@ async function _fillOfflineExplore(username) {
     // Over a custom offline image, #ch-offline-screen is clipped to the image's own aspect ratio
     // (overflow:hidden), so the board has to anchor after that whole box, not after the explore
     // host nested inside its overlay, or it renders clipped away and invisible.
-    const overlay = host.closest('.ch-offline-overlay');
+    // 12-15 (the owner: "move into its own independent section outside the container make it a bit more compact"): always
+    // after the whole offline card, its own section between the card and the tabs, never inside the card's foot.
     const mountDiscover = () => {
-        const anchor = overlay ? document.getElementById('ch-offline-screen') : host;
+        const anchor = document.getElementById('ch-offline-screen') || host;
         if (!anchor) return;
         let d = document.getElementById('ch-discover');
         if (!d) { d = document.createElement('div'); d.id = 'ch-discover'; }

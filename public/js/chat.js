@@ -6793,7 +6793,10 @@ function toggleMobileChat() {
     document.body.classList.toggle('mobile-chat-visible', _mobileChatOpen);
 
     if (fab) {
-        const icon = fab.querySelector('i');
+        // The channel's sheet button turns through its glyphs and only marks itself open (12-15); an older button swaps
+        // its one icon for a close mark.
+        fab.classList.toggle('is-open', _mobileChatOpen);
+        const icon = fab.querySelector('.ch-fab-icons') ? null : fab.querySelector('i');
         if (icon) icon.className = _mobileChatOpen ? 'fa-solid fa-xmark' : 'fa-solid fa-comment';
     }
 
