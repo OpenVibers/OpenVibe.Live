@@ -67,6 +67,13 @@ const auto = require('../server/streaming/auto-title');
     assert.ok(!auto.similar('the leak under the sink', 'fixing the pipes w/ the goose'));
     const ws = require('fs').readFileSync(require('path').join(__dirname, '../public/js/broadcast-workspace.js'), 'utf8');
     assert.ok(/id="gl-auto-title" role="switch"/.test(ws) && !/onclick="_glSuggestTitles/.test(ws), 'the go-live card has Auto title instead of Suggest');
+    // 12-15 (the owner, the Go Live title box circled: "no input on auto title, pure vibes"): with Auto title on there is
+    // no title box (hidden and disabled, so nothing typed counts as the streamer's edit); off, it is back.
+    const paint = ws.slice(ws.indexOf('function _glAutoTitlePaint('), ws.indexOf('function _glAutoTitlePaint(') + 1200);
+    assert.ok(/row\.classList\.toggle\('is-auto', !!_glAuto\.enabled\)/.test(paint) && /field\.disabled = !!_glAuto\.enabled;/.test(paint), 'Auto title on: no title box');
+    const bcss = require('fs').readFileSync(require('path').join(__dirname, '../public/css/features/broadcast.css'), 'utf8');
+    assert.ok(/\.gl-title-row\.is-auto \.gl-title-field \{ display: none; \}/.test(bcss), 'the box is hidden while it is on');
+    assert.ok(!/Your own edit wins for a while/.test(ws), 'the toast no longer speaks of an edit there is no box for');
     console.log('auto title: a start title in their style, then what is happening, their edits win, every title kept');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
