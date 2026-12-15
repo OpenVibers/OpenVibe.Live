@@ -2419,10 +2419,15 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
 function _watchBroadcastLight(ss) {
     if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
     const stream = ss.localStream;
-    if (!stream || !stream.getVideoTracks().length) { _stopBroadcastLight(ss); return; }
-    if (ss._lightStream === stream) return;
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track) { _stopBroadcastLight(ss); return; }
+    // The camera, not the stream (12-14, the owner: "it says the stream's black when it isn't … after I flipped camera"):
+    // a flip swaps the track inside the same stream (switchCamera: removeTrack, addTrack), and the watcher kept reading
+    // the stopped one, whose frames read as black. A new or ended track starts a new watch.
+    if (ss._lightStream === stream && ss._lightTrack === track && track.readyState === 'live') return;
     _stopBroadcastLight(ss);
     ss._lightStream = stream;
+    ss._lightTrack = track;
     try {
         ss._stopLight = OVCapture.light(stream, (d) => {
             // 12-13: with its tab hidden the studio may not see its own picture (a page in the background can stop drawing
@@ -2447,7 +2452,7 @@ function _stopBroadcastLight(ss) {
     // A watcher that stops takes its black with it (12-13): the server and viewers never keep a claim nobody makes.
     const ws = ss.signalingWs;
     if (ss._lightState === 'black' && ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: 'ok' })); } catch { /* gone */ } }
-    ss._stopLight = null; ss._lightStream = null; ss._lightState = ''; ss._lightSentAt = 0;
+    ss._stopLight = null; ss._lightStream = null; ss._lightTrack = null; ss._lightState = ''; ss._lightSentAt = 0;
     _showBroadcastLightNote('ok');
 }
 

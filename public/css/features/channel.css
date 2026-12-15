@@ -1754,7 +1754,11 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-header { display: none; }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-messages {
         margin-right: 16%; padding-top: 28px; scrollbar-width: none;
-        -webkit-mask-image: linear-gradient(to bottom, transparent, #000 34%); mask-image: linear-gradient(to bottom, transparent, #000 34%);
+        /* No fade mask here (12-14, the owner watching his own phone stream: "page very broken … missing … chat and
+           everything else"). A mask over a playing video took the masked layer out of the picture: Chrome drew no chat
+           lines at all (reproduced headless: 14 messages laid out, none painted; without the mask, or without the
+           video, all of them), and on his phone the whole chat with its box and buttons went, leaving the Hide button.
+           The sheet's own shade (the gradient above) is the fade. */
     }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-messages::-webkit-scrollbar { display: none; }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg { color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, .8); }
@@ -1764,6 +1768,14 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
         background: rgba(0, 0, 0, .45); color: #fff; border-color: rgba(255, 255, 255, .22);
     }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar :is(.emote-picker-btn, .chat-tts-toggle) { color: #fff; }
+    /* Each line on its own soft shade, as in the streamer's studio, so it reads over a bright picture (12-14). */
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg {
+        width: fit-content; max-width: 100%; margin: 2px 0; padding: 3px 9px; border-radius: 12px; background: rgba(0, 0, 0, .42);
+    }
+    /* The shared composer is one pill: see-through dark over the picture, and the box inside it has no box of its own
+       (it showed a darker rectangle inside the pill). */
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar form.ovc-v2 { background: rgba(0, 0, 0, .5); border-color: rgba(255, 255, 255, .22); }
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar form.ovc-v2 :is(textarea, input) { background: transparent; border: 0; }
 }
 
 /* ── Sections, not tabs (owner 10-31: content is never hidden behind a tab to shorten a page) ──
