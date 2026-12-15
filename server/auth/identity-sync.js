@@ -39,6 +39,29 @@ async function subjectOf(liveUserId) {
     return row ? row.subject_id || null : null;
 }
 
+/**
+ * The Network subject of each of these Live usernames, in one read: Map(lowercase username → usr_…). For pages that name
+ * people: a name with its subject (data-ov-subject) wears what they have equipped (openvibe-shared items.js). Subjects
+ * are public identifiers on the network.
+ */
+async function subjectsByUsername(usernames) {
+    const names = [...new Set((usernames || []).map((u) => String(u || '').trim().toLowerCase()).filter((u) => /^[a-z0-9_-]{1,64}$/.test(u)))].slice(0, 200);
+    const out = new Map();
+    if (!names.length) return out;
+    const rows = await db.all(`SELECT u.username, la.subject_id FROM users u JOIN linked_accounts la ON la.user_id = u.id AND la.service = 'network'
+        WHERE LOWER(u.username) IN (${names.map(() => '?').join(',')})`, names);
+    for (const r of rows || []) if (SUBJECT_RE.test(String(r.subject_id || ''))) out.set(String(r.username).toLowerCase(), r.subject_id);
+    return out;
+}
+/** Give each person object (with .username) its .subject when it has one; never throws. */
+async function attachSubjects(people) {
+    const list = (people || []).filter((p) => p && typeof p === 'object');
+    let map = new Map();
+    try { map = await subjectsByUsername(list.map((p) => p.username)); } catch { /* names stay plain */ }
+    for (const p of list) { const s = map.get(String(p.username || '').toLowerCase()); if (s) p.subject = s; }
+    return people;
+}
+
 /** POST to Network with a service token where it accepts one (else the internal key); a refused token falls back once. */
 async function networkPost(path, body) {
     const principal = require('../net/network-principal');
@@ -98,4 +121,4 @@ async function backfillSubjects() {
     return total;
 }
 
-module.exports = { noteSubject, subjectOf, syncLegacyMap, backfillSubjects, networkPost };
+module.exports = { noteSubject, subjectOf, subjectsByUsername, attachSubjects, syncLegacyMap, backfillSubjects, networkPost };

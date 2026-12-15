@@ -1400,6 +1400,8 @@ router.get('/recently-online', async (req, res) => {
         const offset = Math.max(parseInt(req.query.offset || '0', 10), 0);
         const streamers = await db.getRecentlyOnlineStreamers(limit, offset);
         const total = await db.countRecentlyOnlineStreamers();
+        // Their network subjects: each name wears what its person has equipped (12-15).
+        await require('../auth/identity-sync').attachSubjects(streamers);
         // Parse the JSON aggregate column; sort managed streams by last_live_at desc
         for (const s of streamers) {
             try {
