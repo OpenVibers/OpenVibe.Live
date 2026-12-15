@@ -494,7 +494,11 @@
         "/js/vod-delete.js"
       ]
     },
-    "notFound": { "css": ["/shared/kit.css"], "js": ["/shared/kit.js"] }
+    "notFound": { "css": ["/shared/kit.css"], "js": ["/shared/kit.js"] },
+    "items": {
+      "_comment": "openvibe-shared items.js: names with data-ov-subject wear their equipped effect, hat, badge and particles (app-home.js homeDecorateNames, 12-15).",
+      "js": ["/shared/items.js"]
+    }
   },
   "routes": [
     {

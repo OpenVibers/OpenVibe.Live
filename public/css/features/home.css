@@ -237,6 +237,16 @@
 .pulse-fact-identity > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pulse-fact-face { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 50%; overflow: hidden; background: var(--accent); color: var(--bg-primary); font-weight: 800; }
 .pulse-fact-face img { width: 100%; height: 100%; object-fit: cover; }
+/* The face is the picture, whole (12-15): no letter under or over it; the letter only stands in for a missing picture. */
+.pulse-fact-face.has-pic { background: var(--bg-secondary); }
+.pulse-fact-face.has-pic img { grid-area: 1 / 1; display: block; }
+/* A Recently Online card with nothing of its week to show (12-15): its channel slots as rows, else the way to its channel. */
+.recent-stream-row.is-slot .recent-stream-thumb { background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary)); }
+.recent-streamer-line { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.recent-streamer-line > :is(.ov-hat, .ov-badge) { flex: none; }
+.recent-streamer-go { grid-column: 1 / -1; display: inline-flex; align-items: center; justify-content: center; min-height: 40px; border-radius: 10px;
+    font-size: .84rem; font-weight: 750; color: var(--text-primary); text-decoration: none; border: 1px dashed var(--border); }
+.recent-streamer-go:hover, .recent-streamer-go:focus-visible { border-color: var(--accent); color: var(--accent); }
 .pulse-fact-number { margin-top: auto; font-size: clamp(2rem, 3vw, 2.6rem); line-height: 1; font-variant-numeric: tabular-nums; }
 .pulse-fact-context { color: var(--text-secondary); font-size: .78rem; }
 .pulse-card {

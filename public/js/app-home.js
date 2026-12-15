@@ -1571,18 +1571,24 @@ function _renderHomePulse(p) {
         identity.className = 'pulse-fact-identity';
         const face = document.createElement('span');
         face.className = 'pulse-fact-face';
-        const name = String(person.username ? '@' + person.username : (person.display_name || person.name || 'OpenVibe'));
-        face.textContent = String(person.display_name || person.username || person.name || 'O').charAt(0).toUpperCase();
+        // The name as the person set it ("Alex", not "@alex"), and the face is their picture, whole: the initial only when
+        // there is no picture or it does not load (12-15, the owner: "still doesnt use my set display name", "i kinda hate
+        // this letter … it adds to top instead of being full size avatar").
+        const name = String(person.display_name || person.username || person.name || 'OpenVibe');
+        const initial = name.charAt(0).toUpperCase();
         if (person.avatar_url) {
             const img = document.createElement('img');
             img.src = person.avatar_url;
             img.alt = '';
             img.loading = 'lazy';
-            img.onerror = () => img.remove();
+            img.onerror = () => { img.remove(); face.textContent = initial; };
             face.append(img);
-        }
+            face.classList.add('has-pic');
+        } else face.textContent = initial;
         const label = document.createElement('span');
         label.textContent = name;
+        if (person.username && person.display_name && person.display_name.toLowerCase() !== person.username.toLowerCase()) label.title = '@' + person.username;
+        if (person.subject) label.dataset.ovSubject = person.subject;
         identity.append(face, label);
         const big = document.createElement('strong');
         big.className = 'pulse-fact-number';
@@ -1601,6 +1607,7 @@ function _renderHomePulse(p) {
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/');
     section.style.display = cards.length ? '' : 'none';
     grid.replaceChildren(...cards);
+    if (typeof homeDecorateNames === 'function') homeDecorateNames(grid);
 
     // AI Moments showcase row.
     const momentsRow = document.getElementById('home-moments-row');
@@ -1822,8 +1829,11 @@ function renderRecentlyOnline(containerId, streamers, append) {
             img.onerror = () => img.remove(); face.append(img);
         }
         const who = el('span', 'recent-streamer-who');
-        const name = el('a', 'streamer-group-name', s.username ? '@' + s.username : shown);
+        // Their name as they set it, wearing what they have equipped (12-15); the @handle on hover when it differs.
+        const name = el('a', 'streamer-group-name', shown);
         name.href = channelHref;
+        if (s.username && shown.toLowerCase() !== s.username.toLowerCase()) name.title = '@' + s.username;
+        if (s.subject) name.dataset.ovSubject = s.subject;
         const when = el('span', 'streamer-group-last-online' + (s.live ? ' is-live' : ''), s.live ? 'Live now' : timeAgo(s.last_online_at));
         if (!s.live) when.title = 'Last live ' + timeAgo(s.last_online_at);
         // The name has its line to itself and wraps before it is ever cut; "Live now" or when they were last live goes on
@@ -1831,7 +1841,10 @@ function renderRecentlyOnline(containerId, streamers, append) {
         const meta = el('span', 'recent-streamer-meta');
         meta.append(when);
         if (facts.usual_time) meta.append(el('span', 'recent-streamer-usual', facts.usual_time));
-        who.append(name, meta);
+        // The name on a line of its own, so what it wears (a hat, a badge: items.js puts them just before it) sits beside it.
+        const line = el('span', 'recent-streamer-line');
+        line.append(name);
+        who.append(line, meta);
         head.append(face, who);
         card.append(head);
         // This week, as even tiles: a number and what it counts. One with nothing to say is not drawn; the rest share
@@ -1914,9 +1927,43 @@ function renderRecentlyOnline(containerId, streamers, append) {
             row.append(thumb, el('span', 'recent-stream-title', h.title || 'Stream'));
             history.append(row);
         }
+        // Nothing of theirs to show this week (no numbers, no rows: 12-15, the owner: "looks dumb empty like this … needs
+        // something at least"): their channel slots as rows of the same shape, each opening that slot; with none, the way
+        // to their channel.
+        if (!history.childElementCount) {
+            for (const ms of (s.managed_streams || []).filter((m) => m && m.title).slice(0, 2)) {
+                const row = el('a', 'recent-stream-row is-slot');
+                row.href = channelHref + (ms.slug ? '/' + encodeURIComponent(ms.slug) : '');
+                row.title = 'Open this channel';
+                const thumb = el('span', 'recent-stream-thumb is-blank');
+                if (ms.vod_thumbnail) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = _sgThumbSrc(ms.vod_thumbnail); img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
+                else { const i = el('i', 'fa-solid fa-tower-broadcast'); i.setAttribute('aria-hidden', 'true'); thumb.append(i); }
+                thumb.append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
+                row.append(thumb, el('span', 'recent-stream-title', ms.title));
+                history.append(row);
+            }
+            if (!history.childElementCount) {
+                const go = el('a', 'recent-streamer-go', 'Open channel');
+                go.href = channelHref;
+                history.append(go);
+            }
+        }
         card.append(history);
         container.append(card);
     }
+    homeDecorateNames(container);
+}
+
+/**
+ * Names wear what their people wear (12-15, the owner: "name effects and equipped stuff and all that other stuff needs to
+ * apply to names all throughout"): openvibe-shared items.js gives each [data-ov-subject] name its effect, hat, badge and
+ * particles from OpenVibe.Inventory. Loaded once, the first time names with a subject are on the page.
+ */
+function homeDecorateNames(node) {
+    if (!node || !node.querySelector || !node.querySelector('[data-ov-subject]')) return;
+    const run = () => { try { if (window.OpenVibeItems) window.OpenVibeItems.decorate(node); } catch { /* names stay as they are */ } };
+    if (window.OpenVibeItems) { run(); return; }
+    if (window.ov && typeof window.ov.load === 'function') window.ov.load('items').then(run, () => {});
 }
 
 // Trending (plan §H.15): the week's most watched VODs, clips and image pastes, in the rails' own card. One read of the
