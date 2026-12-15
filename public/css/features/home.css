@@ -1652,12 +1652,8 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 .ovnav-orb.ovnet-point { animation: ovnetPoint .9s cubic-bezier(.2, .8, .2, 1); border-radius: 12px; }
 @keyframes ovnetPoint { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent, #3b82f6) 70%, transparent); } 100% { box-shadow: 0 0 0 16px transparent; } }
 
-/* Since you were here on a wide screen with one section (no takes yet): the people fill the row in columns instead of
-   leaving the right half empty (2026-11-11). */
-@media (min-width: 701px) {
-    #page-home .digest-section:only-of-type { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); column-gap: 28px; align-items: center; }
-    #page-home .digest-section:only-of-type > h3 { grid-column: 1 / -1; }
-}
+/* Since you were here on a wide screen: the people fill the row in columns instead of leaving the right half empty
+   (2026-11-11); since 12-15 there is one section, Who was on, and its list does that (.digest-on-list). */
 
 /* A glimpse of the feed (plan §V.1; app-home.js loadHomeFeedGlimpse, openvibe-shared OpenVibeHome.feed glimpse): its
    height is held while ov-home.js comes, so nothing below it jumps; on a wide screen the cards sit side by side. */
@@ -1791,6 +1787,24 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
     border-radius: 999px; font-size: .84rem; font-weight: 650; color: var(--text-primary);
     background: color-mix(in srgb, var(--accent) 10%, var(--bg-tertiary, var(--bg-secondary))); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent); }
 #page-home .digest-summary .digest-new-faces { margin: 0 0 0 4px; }
+/* Each count a way in (12-15, the owner: "make these into links"): the same chip, a link's hover and focus. */
+#page-home .digest-summary > a.digest-bit { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 11px;
+    border-radius: 999px; font-size: .84rem; font-weight: 650; color: var(--text-primary); text-decoration: none;
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-tertiary, var(--bg-secondary))); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+    transition: background var(--ov-dur-2, .15s), border-color var(--ov-dur-2, .15s), translate var(--ov-dur-2, .15s) var(--ov-ease-out, ease); }
+#page-home .digest-summary > a.digest-bit::after { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 1.5px 1.5px 0 0; rotate: 45deg; opacity: .55; margin-left: -1px; }
+#page-home .digest-summary > a.digest-bit:hover, #page-home .digest-summary > a.digest-bit:focus-visible { background: color-mix(in srgb, var(--accent) 18%, var(--bg-tertiary, var(--bg-secondary))); border-color: var(--accent); translate: 0 -1px; }
+@media (pointer: coarse) { #page-home .digest-summary > a.digest-bit { min-height: 36px; } }
+
+/* Who was on, each with what they talked about under them (12-15, the owner: "seems like we could refine and combine
+   these sections": the talk and the people were two lists side by side, the same faces in both). One block a person;
+   their takes indented under their line, no second face. Wide: the blocks two a row where they fit. */
+#page-home .digest-on { grid-column: 1 / -1; }
+#page-home .digest-on-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 4px 22px; align-items: start; }
+#page-home .digest-who { min-width: 0; }
+#page-home .digest-takes { margin: 0 0 6px 38px; display: grid; gap: 2px; }
+#page-home .digest-takes .digest-topic-row { grid-template-columns: minmax(0, 1fr); min-height: 0; padding: 7px 8px; margin: 0 -8px; border-left: 2px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: 0 10px 10px 0; }
+#page-home .digest-takes .digest-topic-row + .digest-topic-row { border-top: 0; border-radius: 0 10px 10px 0; }
 
 /* A section header's sentence on a phone (12-11, the owner on Star of OpenVibe: "who actua showed up … missing letter"):
    it took the whole width plus its 34 px indent, so each line's last 34 px were outside the section and cut. It takes
