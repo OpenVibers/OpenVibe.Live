@@ -25,4 +25,8 @@ OVERLAYS.forEach((s) => assert.ok(new RegExp(`${s.replace('.', '\\.')} \\{[^}]*p
 for (const s of ['.video-placeholder', '.video-container']) assert.ok(list.includes(s), `${s} is in the first-paint list`);
 assert.ok(/\.video-placeholder \{[^}]*position: absolute;[^}]*inset: 0/.test(made.css), 'the loader\'s host covers the player, not the page, at first paint');
 assert.ok(/\.video-container \{[^}]*position: relative/.test(made.css), 'and the player box is what it is placed against');
-console.log('channel live: the player overlays and the loader are placed at first paint, so nothing jumps');
+// And a live channel's own first view, measured (critical-css.js's coverage on a local live stream): the info bar's row
+// (its text sat under the avatar until style.css came) and the player's controls. 0.45 -> 0.003 a desktop visit.
+for (const s of ['.ch-info-bar-left', '.ch-info-bar-text', '.video-controls', '.vc-btn']) assert.ok(list.includes(s), `${s} is in the first-paint list`);
+assert.ok(/\.ch-info-bar-left \{[^}]*display: flex/.test(made.css), 'the info bar is a row at first paint');
+console.log('channel live: the player overlays, the loader and the info bar are placed at first paint, so nothing jumps');
