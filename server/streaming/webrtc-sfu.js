@@ -146,6 +146,11 @@ class WebRTCSFU extends EventEmitter {
                 console.log(`[WebRTC] Closing transport ${transport.id} (${peerId}) due to DTLS ${dtlsState}`);
                 transport.close();
             }
+            // A viewer's picture starts on a keyframe, which mediasoup waits for before it sends any video (12-15, a phone
+            // viewer's first frame: 11-15 s at 150 ms and a 4x CPU). The consumer's own requests (0, 0.4, 1.2 s after it
+            // is made) came before this connection could carry anything: the first two were lost and the picture waited
+            // for the third. Asked again the moment the connection is up, for every picture it carries.
+            if (dtlsState === 'connected') this._keyframesFor(room, transport.id, peerId);
         });
 
         transport.on('icestatechange', (iceState) => {
@@ -212,6 +217,16 @@ class WebRTCSFU extends EventEmitter {
     /**
      * Create a consumer (viewer receiving media)
      */
+    /** A keyframe for every video consumer a just-connected transport carries (its picture starts on one). */
+    _keyframesFor(room, transportId, peerId) {
+        for (const { consumer, transportId: t } of room.consumers.values()) {
+            if (t !== transportId || consumer.closed || consumer.kind !== 'video') continue;
+            consumer.requestKeyFrame()
+                .then(() => console.log(`[WebRTC] Keyframe requested on connect for video consumer ${consumer.id} (${peerId})`))
+                .catch((err) => console.warn(`[WebRTC] Keyframe request on connect failed for consumer ${consumer.id}:`, err.message));
+        }
+    }
+
     async consume(roomId, peerId, transportId, producerId, rtpCapabilities) {
         const room = this.rooms.get(roomId);
         if (!room) throw new Error('Room not found');
@@ -229,7 +244,7 @@ class WebRTCSFU extends EventEmitter {
             paused: false,
         });
 
-        room.consumers.set(consumer.id, { consumer, peerId });
+        room.consumers.set(consumer.id, { consumer, peerId, transportId: transport.id });
 
         consumer.on('transportclose', () => {
             console.log(`[WebRTC] Consumer ${consumer.id} (${consumer.kind}) transport closed`);
