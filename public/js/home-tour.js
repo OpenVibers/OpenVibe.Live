@@ -40,7 +40,7 @@
         { id: 'x', icon: 'fa-brands fa-x-twitter', label: 'X', color: '#e7e9ea' },
         { id: 'tiktok', icon: 'fa-brands fa-tiktok', label: 'TikTok', color: '#fe2c55' },
         { id: 'facebook', icon: 'fa-brands fa-facebook', label: 'Facebook', color: '#3b8df2' },
-        { id: 'linkedin', icon: 'fa-brands fa-linkedin', label: 'LinkedIn', color: '#3a8fd9' },
+        { id: 'linkedin', word: 'in', label: 'LinkedIn', color: '#3a8fd9' },
         { id: 'rs', icon: 'fa-solid fa-robot', label: 'RobotStreamer', color: '#7dd3fc' },
         { id: 'rtmp', icon: 'fa-solid fa-plus', label: 'Any RTMP', color: '#cbd5e1' },
     ];
