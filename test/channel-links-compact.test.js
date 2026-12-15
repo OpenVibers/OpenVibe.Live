@@ -19,6 +19,8 @@ const server = fs.readFileSync(path.join(root, 'server/social/preview.js'), 'utf
 // Cards as tall as what they have; more to a row; past four the rest wait behind "Show all".
 assert.match(css, /\.ch-socials-grid \{ grid-template-columns: repeat\(auto-fill, minmax\(min\(100%, 230px\), 1fr\)\); gap: 10px; align-items: start; \}/);
 assert.match(css, /\.ch-socials-grid\.is-folded > \.ch-social-card:nth-child\(n\+5\) \{ display: none; \}/);
+// A live card keeps its own colour; the LIVE pill says it (12-15, the owner: "why red edges for all").
+assert.ok(!/\.ch-social-card\.is-live \{[^}]*#e0245e/.test(css) && /\.ch-social-card\.is-live \{ border-color: color-mix\(in srgb, var\(--sc\) 55%/.test(css), 'no red border on live cards');
 // Twitch's own name and slogan are not the channel's.
 assert.ok(/world's leading video platform/.test(server) && /title: generic \? login : og\.title, subtitle: generic \? null/.test(server), 'no Twitch slogan');
 
