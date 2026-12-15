@@ -240,6 +240,9 @@
 /* The face is the picture, whole (12-15): no letter under or over it; the letter only stands in for a missing picture. */
 .pulse-fact-face.has-pic { background: var(--bg-secondary); }
 .pulse-fact-face.has-pic img { grid-area: 1 / 1; display: block; }
+/* A network-wide card's face is its glyph on an accent tile, never a letter (12-15). */
+.pulse-fact-face.is-glyph { border-radius: 10px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.pulse-fact-face.is-glyph > i, .pulse-fact-face.is-glyph svg { width: 20px; height: 20px; }
 /* A Recently Online card with nothing of its week to show (12-15): its channel slots as rows, else the way to its channel. */
 .recent-stream-row.is-slot .recent-stream-thumb { background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary)); }
 .recent-streamer-line { display: flex; align-items: center; gap: 4px; min-width: 0; }
@@ -248,7 +251,10 @@
     font-size: .84rem; font-weight: 750; color: var(--text-primary); text-decoration: none; border: 1px dashed var(--border); }
 .recent-streamer-go:hover, .recent-streamer-go:focus-visible { border-color: var(--accent); color: var(--accent); }
 .pulse-fact-number { margin-top: auto; font-size: clamp(2rem, 3vw, 2.6rem); line-height: 1; font-variant-numeric: tabular-nums; }
-.pulse-fact-context { color: var(--text-secondary); font-size: .78rem; }
+.pulse-fact-context { color: var(--text-secondary); font-size: .78rem; line-height: 1.35; min-height: 2.7em; }
+/* 12-15: every card's number on one line across the row (a context of two lines lifted its number), and on a wide
+   screen the cards share the row rather than leave its end empty; past what fits, the row scrolls as before. */
+@media (min-width: 600px) { .pulse-grid > .pulse-fact-card { flex: 1 0 230px; max-width: 340px; } }
 .pulse-card {
     display: block; padding: 13px 15px; border-radius: 14px; text-decoration: none; color: var(--text-primary);
     background: var(--bg-secondary); border: 1px solid var(--border);

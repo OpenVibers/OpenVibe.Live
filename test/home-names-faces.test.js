@@ -55,7 +55,7 @@ const identity = require('../server/auth/identity-sync');
         assert.ok(!p2[0].subject, 'a failed read leaves names plain');
     } finally { db.all = realAll; }
     const routes = fs.readFileSync(path.join(root, 'server/home/routes.js'), 'utf8');
-    assert.ok(/attachSubjects\(\[pulse\.topStreamer, pulse\.topFan, pulse\.busiestChat, pulse\.liveNow\]\)/.test(routes));
+    assert.ok(/attachSubjects\(\[pulse\.topStreamer, pulse\.topFan, pulse\.busiestChat, pulse\.liveNow[,\]]/.test(routes));
     assert.ok(/attachSubjects\(streamers\)/.test(fs.readFileSync(path.join(root, 'server/streaming/routes.js'), 'utf8')));
     console.log('home names: display names, whole faces, equipped looks by subject, quiet cards say something');
     process.exit(0);
