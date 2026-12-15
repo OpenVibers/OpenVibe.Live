@@ -2611,14 +2611,15 @@ body.bc-studio-on #bc-chat-input::placeholder { color: rgba(255,255,255,0.72); }
    pill is see-through dark and the box inside it has no box of its own (it drew a darker rectangle inside the pill). */
 body.bc-studio-on #bc-chat-sidebar form.ovc-v2 { background: rgba(0,0,0,0.5); border-color: rgba(255,255,255,0.2); }
 body.bc-studio-on #bc-chat-sidebar form.ovc-v2 #bc-chat-input { background: transparent; border: 0; border-radius: 0; }
-/* What the camera sees, said at the top of the screen under the studio's bar, not over the chat, the box and More at the
-   foot, where it lay under all three (12-14, the owner's phone). The "You're live" card covers it while it shows. */
-body.bc-studio-on .bc-light-note {
+/* What the camera sees (and the offer to save the stream on this device), said at the top of the screen under the
+   studio's bar, not over the chat, the box and More at the foot, where it lay under all three (12-14, the owner's phone).
+   The "You're live" card covers it while it shows. */
+body.bc-studio-on .bc-notes {
     position: fixed; z-index: 1216; top: calc(64px + env(safe-area-inset-top, 0px)); bottom: auto;
     left: max(12px, env(safe-area-inset-left, 0px)); right: max(12px, env(safe-area-inset-right, 0px));
     width: auto; max-width: 520px; margin: 0 auto; transform: none; text-align: left;
-    animation-name: bcLightInTop;
 }
+body.bc-studio-on .bc-notes > .bc-light-note { animation-name: bcLightInTop; }
 @keyframes bcLightInTop { from { opacity: 0; transform: translateY(calc(-6px * var(--ov-move, 1))); } }
 body.bc-studio-on.bc-studio-chat-off #bc-chat-sidebar { display: none !important; }
 body.bc-studio-on #bc-media-pip {
@@ -2685,8 +2686,13 @@ body.bc-studio-on .toast-container { z-index: 1500; }
 .bcs-state[hidden] { display: none; }
 .bcs-state b { font-size: 0.98rem; }
 .bcs-state small { font-size: 0.78rem; color: rgba(255, 255, 255, 0.75); }
-.bcs-state-spin { width: 26px; height: 26px; border-radius: 50%; border: 3px solid #fff; animation: bcs-pulse 1.4s var(--ov-ease-out, ease-out) infinite; }   /* a ring that pulses out: nothing spins */
-@keyframes bcs-pulse { from { box-shadow: 0 0 0 0 rgba(255,255,255,.5); } to { box-shadow: 0 0 0 10px rgba(255,255,255,0); } }
+.bcs-state-spin { position: relative; width: 26px; height: 26px; border-radius: 50%; border: 3px solid #fff; }   /* a ring that pulses out: nothing spins */
+/* 12-14 (the owner: "my gf's phone got so hot"): this ring and the live dot shared the name bcs-pulse, and this box-shadow
+   version won, so the live dot repainted the whole page every frame for the whole stream (a trace: 122 paints and 67
+   style passes a second). The ring's own keyframes move only transform and opacity, which the GPU runs without the page;
+   the live dot keeps its opacity pulse above. */
+.bcs-state-spin::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 2px solid rgba(255,255,255,.5); animation: bcs-ring 1.4s var(--ov-ease-out, ease-out) infinite; }
+@keyframes bcs-ring { from { transform: scale(1); opacity: 1; } to { transform: scale(1.75); opacity: 0; } }
 /* Flip with more than two cameras: a small "+" (hold it to choose). */
 .bcs-btn[data-act="flip"] { position: relative; }
 .bcs-more-cams {

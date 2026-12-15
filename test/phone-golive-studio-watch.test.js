@@ -43,13 +43,15 @@ assert.ok(/ic\.className = 'fa-solid fa-check'/.test(ws), 'copying shows a tick 
 
 // ── The studio: the black note follows the camera, not the stream ──
 assert.ok(/const track = stream && stream\.getVideoTracks\(\)\[0\];/.test(bjs), 'the watch reads the current camera track');
-assert.ok(bjs.includes("if (ss._lightStream === stream && ss._lightTrack === track && track.readyState === 'live') return;"),
-    'a flipped (new or ended) track starts a new watch');
+assert.ok(bjs.includes("if (ss._lightStream === stream && ss._lightTrack === track && ss._lightSource === source && track.readyState === 'live') return;"),
+    'a flipped (new or ended) track, or a preview that came or went, starts a new watch');
 assert.ok(!/if \(ss\._lightStream === stream\) return;/.test(bjs), 'the old stream-only key is gone');
 assert.ok(bjs.includes('ss._lightTrack = null;'), 'a stopped watch forgets its track');
 // Its words at the top under the studio's bar, not at the foot among the chat, the box and More.
-assert.ok(/body\.bc-studio-on \.bc-light-note \{\s*position: fixed; z-index: 1216; top: calc\(64px \+ env\(safe-area-inset-top, 0px\)\); bottom: auto;/.test(bcss),
+// 12-14: the notes are one stack (the camera note and the recording offer), and the stack sits there.
+assert.ok(/body\.bc-studio-on \.bc-notes \{\s*position: fixed; z-index: 1216; top: calc\(64px \+ env\(safe-area-inset-top, 0px\)\); bottom: auto;/.test(bcss),
     'the studio\'s camera note sits at the top');
+assert.ok(/const box = _bcNotes\(true\);[\s\S]{0,400}box\.prepend\(note\);/.test(bjs), 'the camera note goes into the stack');
 // The composer is one pill: no darker box inside it.
 assert.ok(bcss.includes('body.bc-studio-on #bc-chat-sidebar form.ovc-v2 #bc-chat-input { background: transparent; border: 0; border-radius: 0; }'),
     'the studio\'s box has no box of its own inside the pill');

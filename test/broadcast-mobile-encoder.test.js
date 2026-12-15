@@ -120,28 +120,38 @@ const track = { kind: 'video' };
             MediaRecorder: Object.assign(function (stream, opts) { made.push(opts); this.state = 'recording'; this.start = () => {}; }, { isTypeSupported: () => true }),
             getTargetVideoBitrate: () => 2500000,
             uploadVodChunk() {},
+            clearTimeout() {}, offers: [],
+            _bcRecOffer(id, mode) { ctx.offers.push(mode); },
+            uploadVodRecording: async () => {},
         };
         vm.createContext(ctx);
-        const consts = ['VOD_ASK_TRIES', 'VOD_ASK_EVERY_MS'].map((n) => new RegExp(`const ${n} = [^;]+;`).exec(bc)[0]).join('\n');
+        const consts = ['VOD_ASK_TRIES', 'VOD_ASK_EVERY_MS', 'VOD_WATCH_EVERY_MS'].map((n) => new RegExp(`const ${n} = [^;]+;`).exec(bc)[0]).join('\n');
         vm.runInContext(`${consts}\n${extract(bc, 'startVodRecording')}\n${extract(bc, '_vodAskServer')}`, ctx);
         ctx.startVodRecording(7);
         ctx.startVodRecording(7);   // a second start while asking (a media recovery) waits for the answer
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 10 && answers.length; i++) {
             await new Promise((r) => setImmediate(r));
             const next = timers.shift();
             if (next) next();
         }
         await new Promise((r) => setImmediate(r));
-        return { made: made.length, ss };
+        // The streamer says yes to the offer (12-14: the device's recorder is opt-in).
+        const yes = () => { ss.vodDevice = true; ctx.startVodRecording(7); return made.length; };
+        return { made: made.length, ss, offers: ctx.offers, yes };
     };
     let r = await recorderRun([{ recording: true, server: false }, { recording: true, server: true }]);
     assert.deepStrictEqual([r.made, r.ss.vodServerRecording], [0, true], 'the server records it: no second encode on the phone');
     r = await recorderRun([{ recording: false, server: false }]);
     assert.deepStrictEqual([r.made, r.ss.vodOff], [0, true], 'the channel records nothing: neither does the browser');
+    // 12-14 (the owner: "It should be opt-in though … it shouldn't even offer that option if the server's handling it"):
+    // the server never started recording: the studio offers this device, and records only after a yes, once.
     r = await recorderRun([{ recording: true, server: false }, { recording: true, server: false }, { recording: true, server: false }, { recording: true, server: false }]);
-    assert.strictEqual(r.made, 1, 'the server never started recording: the browser records, once');
-    r = await recorderRun([new Error('404 (an older server)')]);
-    assert.strictEqual(r.made, 1, 'the server could not be asked: the browser records, as before');
+    assert.strictEqual(r.made, 0, 'the server never started recording: nothing records on the phone by itself');
+    assert.ok(r.offers.includes('offer'), 'the studio offers to save it on this device');
+    assert.strictEqual(r.yes(), 1, 'a yes records, once');
+    r = await recorderRun([new Error('404 (an older server)'), { recording: true, server: true }]);
+    assert.strictEqual(r.made, 0, 'the server could not be asked: it is asked again, and nothing records meanwhile');
+    assert.strictEqual(r.ss.vodServerRecording, true, 'the second answer counts');
     assert.ok(/resp\.status === 403\)[\s\S]{0,400}ss\.vodOff = true/.test(bc), 'a refused recording (403) stops the recorder for good');
 
     // ── The route the browser asks ──
