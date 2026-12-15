@@ -2480,11 +2480,11 @@ function _watchBroadcastLight(ss) {
                 // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
                 if (seen == null && typeof ImageCapture !== 'undefined') return;
                 if (seen != null && _bcLightOf(seen) === 'ok') {
-                    _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen) });
+                    _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
                     _stopBroadcastLight(ss);   // a fresh watch on the next tick, with a new element
                     return;
                 }
-                _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: seen == null ? null : Math.round(seen) });
+                _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: seen == null ? null : Math.round(seen.mean), frame_p90: seen == null ? null : Math.round(seen.p90) });
             } else if (state === 'ok' && ss._lightState && ss._lightState !== 'ok') {
                 _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
@@ -2507,8 +2507,9 @@ function _bcLightPreview(track) {
     return pv;
 }
 
-/** How bright the camera's current frame is, taken from the track itself (ImageCapture), 0-255, or null where the browser
- *  cannot say (no ImageCapture, as on iPhones; a frame that will not come within 1.5 s). */
+/** How bright the camera's current frame is, taken from the track itself (ImageCapture): { mean, p90, p95 } on 0-255 (its
+ *  average and how bright its brightest tenth and twentieth are), or null where the browser cannot say (no ImageCapture,
+ *  as on iPhones; a frame that will not come within 1.5 s). */
 async function _bcCameraLuma(track) {
     if (!track || track.readyState !== 'live' || typeof ImageCapture === 'undefined') return null;
     try {
@@ -2519,14 +2520,33 @@ async function _bcCameraLuma(track) {
         const g = c.getContext('2d', { willReadFrequently: true });
         g.drawImage(bmp, 0, 0, 32, 18);
         try { bmp.close(); } catch { /* */ }
-        const px = g.getImageData(0, 0, 32, 18).data;
-        let sum = 0;
-        for (let i = 0; i < px.length; i += 4) sum += 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
-        return sum / (px.length / 4);
+        return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
     } catch { return null; }
 }
-/** The same thresholds as OVCapture.light: under 6 black, under 28 very dark. */
-function _bcLightOf(luma) { return luma < 6 ? 'black' : luma < 28 ? 'dark' : 'ok'; }
+/** A frame's pixels (RGBA) → { mean, p90, p95 } of their brightness, 0-255. */
+function _bcLumaStats(px) {
+    const v = [];
+    for (let i = 0; i < px.length; i += 4) v.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
+    if (!v.length) return null;
+    const mean = v.reduce((a, b) => a + b, 0) / v.length;
+    v.sort((a, b) => a - b);
+    const at = (q) => v[Math.min(v.length - 1, Math.floor(q * v.length))];
+    return { mean, p90: at(0.9), p95: at(0.95) };
+}
+/**
+ * Black, very dark or fine (the same rule as OVCapture.light, openvibe-shared 4.441.0). 12-15, the owner on Go Live: "dark
+ * detector is too sensitive and imprecise": a dim room with his face and a lit wall plainly visible averaged under 28 and
+ * was called very dark. The average alone cannot tell a dim room from a dark one: what is lit decides. Black is a picture
+ * whose brightest twentieth is still under 12 (a covered lens); very dark is a low average whose brightest tenth is under
+ * 48 too (nothing in it is lit). A plain number is an average only (older readings).
+ */
+function _bcLightOf(v) {
+    const s = typeof v === 'number' ? { mean: v, p90: null, p95: null } : (v || {});
+    if (!Number.isFinite(s.mean)) return 'ok';
+    if (s.p95 != null ? s.p95 < 12 : s.mean < 6) return 'black';
+    if (s.mean < 24 && (s.p90 == null || s.p90 < 48)) return 'dark';
+    return 'ok';
+}
 
 /* What the camera did while live, in the server's log (12-14, the owner: "the cam just freezes in the middle of the stream,
    and it's saying it's black"; five of his streams that evening each said black a few minutes in and were restarted, and
