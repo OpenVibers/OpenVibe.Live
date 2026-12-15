@@ -1729,13 +1729,22 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
     box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-primary) 70%, transparent);
 }
 .home-feed-glimpse-list .ovfd-glimpse-more:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-primary)); }
+/* 12-15 (the owner, a 1550 px screen: "WASTED EMPTY SPACE", "more content within the feed if enough space for it and
+   consider stackability and maybe allow a lil bigger height"): cards of 83 to 427 px in one row left holes under the short
+   ones. The cards stack now, each under the one above in its column (CSS columns), twice as many of them, and the
+   peek may run taller before it fades into "Open the feed". */
 @media (min-width: 700px) {
     .home-feed-glimpse-list .ovfd-list {
-        display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; align-items: start;
-        max-height: none; -webkit-mask-image: none; mask-image: none;
+        display: block; columns: 3 220px; column-gap: 14px;
+        max-height: 600px; overflow: hidden;
+        -webkit-mask-image: linear-gradient(to bottom, #000 80%, transparent 100%);
+        mask-image: linear-gradient(to bottom, #000 80%, transparent 100%);
     }
-    .home-feed-glimpse-list .ovfd-more { margin: 12px 0 0; justify-content: flex-end; }
+    .home-feed-glimpse-list .ovfd-list > * { break-inside: avoid; margin: 0 0 14px; }
+    .home-feed-glimpse-list .ovfd-more { margin: 8px 0 0; justify-content: flex-end; }
 }
+@media (min-width: 1100px) { .home-feed-glimpse-list .ovfd-list { columns: 4 220px; } }
+@media (min-width: 1500px) { .home-feed-glimpse-list .ovfd-list { columns: 5 220px; max-height: 640px; } }
 
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
    one is live (server/seo/pages.js _liveGrid), and home-tour.css, which styles the pill, loads without blocking: without

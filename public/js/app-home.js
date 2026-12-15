@@ -1522,8 +1522,9 @@ function loadHomeFeedGlimpse() {
         if (OpenVibeHome.glimpse !== true) { section.hidden = true; return; }
         try {
             OpenVibeHome.feed(list, {
-                // A column per card across the home's row: 4 from 1100 px, 3 from 700 px, 2 stacked on a phone.
-                glimpse: window.matchMedia && window.matchMedia('(min-width: 1100px)').matches ? 4 : (window.matchMedia && window.matchMedia('(min-width: 700px)').matches ? 3 : 2),
+                // The cards stack in columns (home.css, 12-15): about two a column, 10 from 1500 px, 8 from 1100 px, 6 from
+                // 700 px; 2 stacked on a phone, where the peek fades early.
+                glimpse: (() => { const mq = (q) => !!(window.matchMedia && window.matchMedia(q).matches); return mq('(min-width: 1500px)') ? 10 : mq('(min-width: 1100px)') ? 8 : mq('(min-width: 700px)') ? 6 : 2; })(),
                 moreLabel: 'Open the feed',
                 onMore: openHomeFeed,
                 mountIcons: (scope) => { try { if (window.OpenVibeIcons) OpenVibeIcons.mount(scope); } catch { /* the marks stay letters */ } },

@@ -28,7 +28,9 @@ assert.match(fn, /if \(OpenVibeHome\.glimpse !== true\) \{ section\.hidden = tru
 // ways into the menu's Feed: the button over the fade, and the fade itself.
 // 11-23 night (the owner, desktop: "this looks retarded"): the peek takes the home row's whole width (not the menu's
 // 720 px column), a column per card (4 from 1100 px, 3 from 700 px), no empty filter bar, one "Open the feed".
-assert.match(fn, /glimpse: window\.matchMedia && window\.matchMedia\('\(min-width: 1100px\)'\)\.matches \? 4 : \(window\.matchMedia && window\.matchMedia\('\(min-width: 700px\)'\)\.matches \? 3 : 2\)/);
+// 12-15 (the owner, 1550 px: "WASTED EMPTY SPACE … consider stackability … a lil bigger height"): the cards stack in
+// columns, about two a column: 10 from 1500 px, 8 from 1100 px, 6 from 700 px, 2 on a phone.
+assert.match(fn, /return mq\('\(min-width: 1500px\)'\) \? 10 : mq\('\(min-width: 1100px\)'\) \? 8 : mq\('\(min-width: 700px\)'\) \? 6 : 2;/);
 assert.match(fn, /onMore: openHomeFeed/);
 assert.match(fn, /openHomeFeed\(\); \}\s*\}, true\)/, 'a tap on the faded part opens the Feed');
 assert.match(js, /function openHomeFeed\(\) \{[\s\S]{0,120}OpenVibeNavbar\.openSearch\('', 'feed'\)/, 'Open the feed opens the menu\'s Feed');
@@ -37,7 +39,9 @@ const css = require('fs').readFileSync(require('path').join(__dirname, '..', 'pu
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-list \{[^}]*max-height: 340px;[^}]*mask-image: linear-gradient\(to bottom/, 'the peek fades out');
 assert.match(css, /\.home-feed-glimpse-list\.ovfd \{ max-width: none; margin-inline: 0; \}/, 'the whole row, not the menu\'s 720 px column');
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-chips \{ display: none; \}/, 'no empty filter bar');
-assert.match(css, /repeat\(auto-fit, minmax\(220px, 1fr\)\)/, 'a column per card');
+assert.match(css, /\.home-feed-glimpse-list \.ovfd-list \{\s*display: block; columns: 3 220px; column-gap: 14px;\s*max-height: 600px;/, 'stacked in columns, taller before the fade');
+assert.match(css, /\.home-feed-glimpse-list \.ovfd-list > \* \{ break-inside: avoid; margin: 0 0 14px; \}/, 'a card never splits across columns');
+assert.match(css, /@media \(min-width: 1500px\) \{ \.home-feed-glimpse-list \.ovfd-list \{ columns: 5 220px;/);
 assert.match(fn, /feedMissing: \(\) => \{ section\.hidden = true; \}/, 'a dead feed takes the section away');
 assert.match(js, /\n {4}loadHomeFeedGlimpse\(\);/, 'the home starts it');
 console.log('home-feed-glimpse: under Live Now, loaded when near, never an older Shared\'s whole feed, a peek that fades into the menu\'s Feed');
