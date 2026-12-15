@@ -4394,10 +4394,12 @@ async function syncRobotStreamerTracks(streamId) {
 
     try {
         if (session.videoProducer && videoTrack) await session.videoProducer.replaceTrack({ track: videoTrack });
-        else if (!session.videoProducer && videoTrack) session.videoProducer = await session.transport.produce({ track: videoTrack });
+        // stopTracks: false, as where the restream starts (12-15): the broadcast owns these tracks; a restream producer that
+        // closed (a reconnect) stopped the broadcast's own camera with mediasoup-client's default.
+        else if (!session.videoProducer && videoTrack) session.videoProducer = await session.transport.produce({ track: videoTrack, stopTracks: false });
 
         if (session.audioProducer && audioTrack) await session.audioProducer.replaceTrack({ track: audioTrack });
-        else if (!session.audioProducer && audioTrack) session.audioProducer = await session.transport.produce({ track: audioTrack });
+        else if (!session.audioProducer && audioTrack) session.audioProducer = await session.transport.produce({ track: audioTrack, stopTracks: false });
     } catch (err) {
         console.warn('[RS Restream] Track sync failed:', err.message, '— restarting');
         setRobotStreamerStatus('RobotStreamer restream restarting…', 'warning', 'bc-rsLiveStatus');
