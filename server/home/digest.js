@@ -66,6 +66,63 @@ const whole = (s, max = 220) => {
     return esc(t.slice(0, cut > 0 ? cut + 1 : max).replace(/[,;:\s–-]+$/, '').trim());
 };
 
+/** One take under its person: the topic and when, the take's headline and their own words, all whole. */
+function takeRow(t) {
+    const link = `/rundown/e/${Number(t.stream_id)}#rd-take-${Number(t.id)}`;
+    const headline = t.headline && t.quote && t.headline.trim() !== t.quote.trim() ? t.headline : null;
+    const said = t.quote || t.text;
+    return `<a class="digest-topic-row" href="${link}"><span class="digest-topic-body">`
+        + `<span class="digest-topic-top"><span class="digest-topic-chip digest-topic-chip--${esc(t.kind || 'other')}">${whole(t.topic, 60)}</span><small>${esc(age(t.said_at))}</small></span>`
+        + (headline ? `<strong>${whole(headline, 140)}</strong>` : '')
+        + `<q>${whole(said, headline ? 200 : 240)}</q>`
+        + '</span></a>';
+}
+
+/**
+ * Who was on, each with what they talked about (12-15, the owner: "seems like we could refine and combine these
+ * sections": "What they talked about" and "Who streamed" side by side, the same faces in both). One block a person:
+ * live first, then who streamed, three at most; their Rundown takes under them; someone who only spoke gets a block of
+ * their own after. One row a person: someone live on two slots is one row that says so, not the same face twice.
+ */
+function whoWasOn(d) {
+    const live = [];
+    for (const u of d.liveNow || []) {
+        const had = live.find((x) => x.username === u.username);
+        if (had) { had.streams += 1; had.viewer_count = Number(had.viewer_count || 0) + Number(u.viewer_count || 0); } else live.push({ ...u, live: true, streams: 1 });
+    }
+    const takesOf = new Map();
+    for (const t of d.topics || []) {
+        if (!takesOf.has(t.username)) takesOf.set(t.username, []);
+        takesOf.get(t.username).push(t);
+    }
+    const people = [...live, ...(d.streamed || [])].slice(0, 3);
+    const named = new Set(people.map((u) => u.username));
+    // Someone who spoke on the Rundown but is not among the three: their own block, said as such.
+    for (const [username, takes] of takesOf) {
+        if (named.has(username)) continue;
+        const t = takes[0];
+        people.push({ username, display_name: t.display_name, avatar_url: t.avatar_url, spoke: true });
+        named.add(username);
+    }
+    return people.map((u) => {
+        const go = u.watch_url || (u.live ? profile(u) : null);
+        const mins = Math.max(1, Math.round(Number(u.hours || 0) * 60));
+        const details = u.spoke
+            ? 'On the Rundown'
+            : u.live
+                ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.viewer_count || 0)} watching`
+                : `Streamed ${Number(u.sessions) === 1 ? 'once' : `${Number(u.sessions)} times`} · ${mins >= 90 ? `${Math.round(mins / 6) / 10} h` : `${mins} min`} · peak ${Number(u.peak_viewers || 0)}`;
+        // The two ways in are icons with their names on them, so the person's name and line keep the row's width.
+        const who = name(u);
+        const raw = String((u.live ? u.title : u.last_title) || '').trim();
+        // A default title ("Alex's stream") says nothing the name does not.
+        const title = /^(.+)'s (live )?stream$/i.test(raw) ? '' : raw;
+        const takes = (takesOf.get(u.username) || []).map(takeRow).join('');
+        const row = `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
+        return `<div class="digest-who">${row}${takes ? `<div class="digest-takes">${takes}</div>` : ''}</div>`;
+    }).join('');
+}
+
 function render(d) {
     const active = d.stats.streams || d.stats.takes || d.stats.new_follows || d.stats.chat_lines || d.stats.new_members || d.liveNow.length || d.streamed.length || d.topics.length;
     const since = age(d.since);
@@ -89,42 +146,21 @@ function render(d) {
     // One sentence of what happened (12-12, the owner: "confusing as heck": four tiles of numbers with changes against
     // yesterday, mostly 0 and −23). Only what is more than none, in words; the new faces after it.
     const plural = (n, one, many) => `${Number(n).toLocaleString()} ${Number(n) === 1 ? one : many}`;
+    // Each count is a way in (12-15, the owner: "make these into links"): the streams to who was on (just below, else
+    // the replays), the takes to the Rundown, the follows to the channel followed most, the newcomers to the newest.
+    const people = whoWasOn(d);
     const bits = [];
-    if (st.streams) bits.push(plural(st.streams, 'stream', 'streams'));
-    if (st.takes) bits.push(plural(st.takes, 'Rundown take', 'Rundown takes'));
-    if (st.new_follows) bits.push(plural(st.new_follows, 'new follow', 'new follows'));
-    if (st.new_members) bits.push(plural(st.new_members, 'person joined', 'people joined'));
-    const tiles = bits.length || faces ? `<p class="digest-summary">${bits.map((b) => `<span>${esc(b)}</span>`).join('')}${faces ? `<span class="digest-new-faces">${faces}</span>` : ''}</p>` : '';
-    const topics = d.topics.map((t) => {
-        const link = `/rundown/e/${Number(t.stream_id)}#rd-take-${Number(t.id)}`;
-        const headline = t.headline && t.quote && t.headline.trim() !== t.quote.trim() ? t.headline : null;
-        const said = t.quote || t.text;
-        return `<a class="digest-topic-row" href="${link}">${avatar(t)}<span class="digest-topic-body">`
-            + `<span class="digest-topic-top"><span class="digest-topic-chip digest-topic-chip--${esc(t.kind || 'other')}">${whole(t.topic, 60)}</span><small>${name(t)} · ${esc(age(t.said_at))}</small></span>`
-            + (headline ? `<strong>${whole(headline, 140)}</strong>` : '')
-            + `<q>${whole(said, headline ? 200 : 240)}</q>`
-            + '</span></a>';
-    }).join('');
-    // One row a person: someone live on two slots is one row that says so, not the same face twice (2026-11-11).
-    const live = [];
-    for (const u of d.liveNow) {
-        const had = live.find((x) => x.username === u.username);
-        if (had) { had.streams += 1; had.viewer_count = Number(had.viewer_count || 0) + Number(u.viewer_count || 0); } else live.push({ ...u, live: true, streams: 1 });
-    }
-    const people = [...live, ...d.streamed].slice(0, 3).map((u) => {
-        const go = u.watch_url || (u.live ? profile(u) : null);
-        const mins = Math.max(1, Math.round(Number(u.hours || 0) * 60));
-        const details = u.live
-            ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.viewer_count || 0)} watching`
-            : `Streamed ${Number(u.sessions) === 1 ? 'once' : `${Number(u.sessions)} times`} · ${mins >= 90 ? `${Math.round(mins / 6) / 10} h` : `${mins} min`} · peak ${Number(u.peak_viewers || 0)}`;
-        // The two ways in are icons with their names on them, so the person's name and line keep the row's width.
-        const who = name(u);
-        const raw = String((u.live ? u.title : u.last_title) || '').trim();
-        // A default title ("Alex's stream") says nothing the name does not.
-        const title = /^(.+)'s (live )?stream$/i.test(raw) ? '' : raw;
-        return `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
-    }).join('');
-    return `<div class="digest-head"><h2 class="digest-title">${head}</h2></div>${tiles}${topics ? `<section class="digest-section"><h3>What they talked about</h3>${topics}</section>` : ''}${people ? `<section class="digest-section"><h3>Who streamed</h3>${people}</section>` : ''}`;
+    if (st.streams) bits.push([plural(st.streams, 'stream', 'streams'), people ? '#digest-on' : '/content?type=vods', people ? 'Who was on' : 'The replays']);
+    if (st.takes) bits.push([plural(st.takes, 'Rundown take', 'Rundown takes'), '/rundown', 'What streamers talked about, on the Rundown']);
+    const top = d.mostFollowed && validProfile(d.mostFollowed.username) ? d.mostFollowed : null;
+    if (st.new_follows) bits.push([plural(st.new_follows, 'new follow', 'new follows'), top ? profile(top) : null, top ? `Followed most: ${top.display_name || top.username}` : '']);
+    const newest = shown[0] && validProfile(shown[0].username) ? shown[0] : null;
+    if (st.new_members) bits.push([plural(st.new_members, 'person joined', 'people joined'), newest ? profile(newest) : null, newest ? `Newest: ${newest.display_name || newest.username}` : '']);
+    const bit = ([text, href, title]) => href
+        ? `<a class="digest-bit" href="${esc(href)}"${title ? ` title="${esc(title)}"` : ''}>${esc(text)}</a>`
+        : `<span>${esc(text)}</span>`;
+    const tiles = bits.length || faces ? `<p class="digest-summary">${bits.map(bit).join('')}${faces ? `<span class="digest-new-faces">${faces}</span>` : ''}</p>` : '';
+    return `<div class="digest-head"><h2 class="digest-title">${head}</h2></div>${tiles}${people ? `<section class="digest-section digest-on" id="digest-on"><h3>Who was on</h3><div class="digest-on-list">${people}</div></section>` : ''}`;
 }
 
 module.exports = { render, selectTopics };

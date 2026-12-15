@@ -13,14 +13,23 @@ const base = { since: at(6), changes: { streams: 17, takes: -23, new_follows: 0,
 
 const html = render({ ...base, stats: { streams: 1, takes: 0, new_follows: 0, chat_lines: 0, new_members: 2 },
     newPeople: [{ username: 'sam', display_name: 'Sam' }, { username: 'ria', display_name: 'Ria' }] });
-assert.match(html, /<p class="digest-summary"><span>1 stream<\/span><span>2 people joined<\/span><span class="digest-new-faces">/, 'what happened, in words');
+// Each count a way in (12-15, the owner: "make these into links"): no one on the list, so the streams lead to the replays;
+// the newcomers to the newest.
+assert.match(html, /<p class="digest-summary"><a class="digest-bit" href="\/content\?type=vods" title="The replays">1 stream<\/a><a class="digest-bit" href="\/@sam" title="Newest: Sam">2 people joined<\/a><span class="digest-new-faces">/, 'what happened, in words, each a link');
+const more = render({ ...base, stats: { streams: 2, takes: 3, new_follows: 4, chat_lines: 0, new_members: 0 }, newPeople: [], mostFollowed: { username: 'alex', display_name: 'Alex' },
+    streamed: [{ username: 'alex', display_name: 'Alex', sessions: 2, hours: 1.5, peak_viewers: 4 }] });
+assert.ok(more.includes('<a class="digest-bit" href="#digest-on" title="Who was on">2 streams</a>'), 'the streams to who was on, just below');
+assert.ok(more.includes('<a class="digest-bit" href="/rundown"'), 'the takes to the Rundown');
+assert.ok(more.includes('<a class="digest-bit" href="/@alex" title="Followed most: Alex">4 new follows</a>'), 'the follows to the channel followed most');
+assert.ok(render({ ...base, stats: { streams: 0, takes: 0, new_follows: 2, chat_lines: 0, new_members: 0 }, newPeople: [] }).includes('<span>2 new follows</span>'), 'nowhere to go: words');
 assert.ok(!/Rundown take|new follow/.test(html), 'nothing said about what did not happen');
 assert.ok(!/digest-tile|digest-delta|−23|\+17|±0/.test(html), 'no tiles, no changes against yesterday');
 assert.ok(!/Across OpenVibe|digest-across|class="dac/.test(html), 'no second feed inside the digest');
 assert.match(html, /Since you were here <span>· 6 h ago<\/span>/);
 
 const many = render({ ...base, stats: { streams: 3, takes: 12, new_follows: 1, chat_lines: 0, new_members: 1 }, newPeople: [] });
-assert.match(many, /<span>3 streams<\/span><span>12 Rundown takes<\/span><span>1 new follow<\/span><span>1 person joined<\/span><\/p>/);
+// The order holds; a count with somewhere to go is a link, the rest stay words (no faces, no channel followed most here).
+assert.match(many, />3 streams<\/a><a class="digest-bit" href="\/rundown"[^>]*>12 Rundown takes<\/a><span>1 new follow<\/span><span>1 person joined<\/span><\/p>/);
 
 const quiet = render({ ...base, stats: { streams: 0, takes: 0, new_follows: 0, chat_lines: 0, new_members: 0 }, newPeople: [] });
 assert.match(quiet, /Nothing new since 6 h ago/);

@@ -52,7 +52,8 @@ try {
         ['autofill put me on support again chat', 'League autofill', 'annstreams'],
     ], 'the digest shows topic-linked takes, never a random ungrouped quote or hidden take');
     assert.ok(d.html.includes(`/rundown/e/${sa}#rd-take-${d.topics[0].id}`));
-    assert.ok(d.html.includes('What they talked about'));
+    // What they talked about sits under who said it, in one list (12-15).
+    assert.ok(d.html.includes('<h3>Who was on</h3>') && /<div class="digest-takes"><a class="digest-topic-row" href="\/rundown\/e\//.test(d.html), 'the take under its person');
     assert.ok(!d.stats.new_members || /(person|people) joined/.test(d.html), 'who joined, in words (12-12: one sentence, no tiles)');
     assert.ok(!d.newPeople.some((p) => p.username === 'ovprobe_digest'), 'a test account is never a "New here" face');
     assert.ok(!d.streamed.some((p) => p.username === 'ovprobe_digest'), 'a test account is never a "Who streamed" row');

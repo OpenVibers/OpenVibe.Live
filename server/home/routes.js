@@ -619,9 +619,13 @@ router.get('/digest', optionalAuth, async (req, res) => {
             nextStream = await one(`SELECT a.title, a.starts_at, u.username, u.display_name FROM agent_stream_schedules a JOIN users u ON u.id = a.user_id
                 WHERE a.state = 'scheduled' AND a.visibility = 'public' AND a.starts_at > ? AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0 ORDER BY a.starts_at LIMIT 1`, [new Date(now).toISOString()]);
         }
+        // The channel followed most in the window: where the summary's "N new follows" leads (12-15).
+        const mostFollowed = stats.new_follows ? await one(`SELECT u.username, u.display_name, COUNT(*) AS n FROM follows f JOIN users u ON u.id = f.streamer_id
+            WHERE f.created_at >= ? AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0 AND u.deleted_at IS NULL
+            GROUP BY u.id, u.username, u.display_name ORDER BY n DESC, MAX(f.created_at) DESC LIMIT 1`, [sinceSql]) : null;
         // No since from the browser: a first visit (or a cleared one) sees the last two days, said as such (12-11: a new
         // browser was told "Since you were here · 2 d ago").
-        const digest = { since, first: !(req.query.since && !Number.isNaN(Date.parse(req.query.since))), signed_in: !!uid, liveNow, streamed, stats, topics, newPeople, changes, nextStream };
+        const digest = { since, first: !(req.query.since && !Number.isNaN(Date.parse(req.query.since))), signed_in: !!uid, liveNow, streamed, stats, topics, newPeople, changes, nextStream, mostFollowed };
         res.set('Cache-Control', uid ? 'private, max-age=30' : 'public, max-age=60');
         res.json({ ...digest, html: renderDigest(digest) });
     } catch (err) {
