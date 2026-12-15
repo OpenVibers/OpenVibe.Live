@@ -57,11 +57,12 @@ assert.ok(/words\.textContent = 'The streamer\\'s camera shows only black right 
 const studio = read('public/js/broadcast.js');
 assert.ok(/typeof OVCapture\.light !== 'function'\) return;/.test(studio), 'nothing before the Shared release that has light()');
 assert.ok(studio.includes("ws.send(JSON.stringify({ type: 'picture', state }))"), 'the studio tells the server');
-assert.ok(studio.includes("const state = document.hidden && d.state === 'black' ? 'ok' : d.state;"), 'never black from a hidden tab');
+assert.ok(studio.includes("let state = document.hidden && d.state === 'black' ? 'ok' : d.state;"), 'never black from a hidden tab');
 assert.ok(/else if \(now - \(ss\._lightSentAt \|\| 0\) < 15000\) return;/.test(studio), 'said again every 15 s');
 assert.ok(/if \(ss\._lightState === 'black' && ws && ws\.readyState === WebSocket\.OPEN\) \{ try \{ ws\.send\(JSON\.stringify\(\{ type: 'picture', state: 'ok' \}\)\)/.test(studio), 'a stopped watcher takes its black with it');
 assert.ok(/_stopBroadcastLight\(ss\);\n\s*_teardownAudioMixer\(ss\);/.test(studio), 'the watcher stops with the stream');
-assert.ok(/_watchBroadcastLight\(ss\);\n\s*ss\.statsPollPending = true;/.test(studio), 'and follows a new camera');
+// It follows a new camera every second (12-14, studio-freeze-heal: the 6 s stats loop let it outlive a switch).
+assert.ok(/function _bcFreezeTick\(\) \{\s*const ss = getActiveStreamState\(\);\s*if \(!ss\) return;\s*_watchBroadcastLight\(ss\);/.test(studio) && /_bcFreezeTimer = setInterval\(_bcFreezeTick, 1000\);/.test(studio), 'and follows a new camera');
 // The preview before going live (ui-note #637): what to try when it stays black, and it stops with the preview.
 const workspace = read('public/js/broadcast-workspace.js');
 assert.ok(/_glPvGuard\(stream, mode\);\n\s*_glPvLight\(stream\);/.test(workspace), 'the preview watches its light');

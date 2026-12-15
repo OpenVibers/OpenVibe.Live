@@ -354,11 +354,13 @@ function attachLocalStreamRecoveryHandlers(streamId) {
         track.addEventListener('ended', () => {
             if (!isStillCurrent()) return;
             console.log(`[Broadcast] Track '${track.kind}' ended event (readyState: ${track.readyState}) — watchdog will handle if persistent`);
+            _bcCamDiag(getStreamState(streamId), `${track.kind}-ended`);
         }, { once: true });
 
         track.addEventListener('mute', () => {
             if (!isStillCurrent()) return;
             console.log(`[Broadcast] Track '${track.kind}' muted (readyState: ${track.readyState})`);
+            _bcCamDiag(getStreamState(streamId), `${track.kind}-mute`);
             if (track.kind === 'video') {
                 const ss2 = getStreamState(streamId);
                 if (ss2) ss2._videoTrackMutedAt = Date.now();
@@ -367,6 +369,7 @@ function attachLocalStreamRecoveryHandlers(streamId) {
         track.addEventListener('unmute', () => {
             if (!isStillCurrent()) return;
             console.log(`[Broadcast] Track '${track.kind}' unmuted (readyState: ${track.readyState})`);
+            _bcCamDiag(getStreamState(streamId), `${track.kind}-unmute`);
             if (track.kind === 'video') {
                 const ss2 = getStreamState(streamId);
                 if (ss2) {
@@ -413,6 +416,7 @@ function scheduleMediaRecovery(streamId, reason = 'media interrupted') {
     }
 
     const delay = Math.min(2000 * (ss.mediaRecoveryAttempts + 1), 10000);
+    _bcCamDiag(ss, 'recovery', { reason: String(reason).slice(0, 80), attempt: ss.mediaRecoveryAttempts + 1 });
     ss.mediaRecoveryAttempts += 1;
     ss._recoveryStartedAt = Date.now();
     if (broadcastState.activeStreamId === streamId) {
@@ -2429,11 +2433,32 @@ function _watchBroadcastLight(ss) {
     ss._lightStream = stream;
     ss._lightTrack = track;
     try {
-        ss._stopLight = OVCapture.light(stream, (d) => {
+        ss._stopLight = OVCapture.light(stream, async (d) => {
             // 12-13: with its tab hidden the studio may not see its own picture (a page in the background can stop drawing
             // it), so it never says black then; and it says its light again every 15 s, so a server that missed a change
             // (a reconnect, a dropped message) hears it. Stream 3321 stayed "black" for its viewers over a picture.
-            const state = document.hidden && d.state === 'black' ? 'ok' : d.state;
+            // Only the camera that is live now may speak: a watch that outlived a switch (its next tick came late while
+            // the switch held the stats) read the stopped track as black (12-14, reproduced headless after a reopen).
+            const current = ss.localStream && ss.localStream.getVideoTracks()[0];
+            if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) { if (ss._lightTrack === track) _stopBroadcastLight(ss); return; }
+            let state = document.hidden && d.state === 'black' ? 'ok' : d.state;
+            // Black or dark is checked against a frame taken from the camera itself before anyone is told (12-14: five of
+            // the owner's streams said "only black" a few minutes in while his studio showed the picture). The watch reads
+            // its own unseen video element, and an element that has no frame to give reads as black.
+            if ((state === 'black' || state === 'dark') && state !== ss._lightState) {
+                const seen = await _bcCameraLuma(track);
+                if (ss._lightTrack !== track) return;   // the camera changed meanwhile: the new watch speaks
+                // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
+                if (seen == null && typeof ImageCapture !== 'undefined') return;
+                if (seen != null && _bcLightOf(seen) === 'ok') {
+                    _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen) });
+                    _stopBroadcastLight(ss);   // a fresh watch on the next tick, with a new element
+                    return;
+                }
+                _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: seen == null ? null : Math.round(seen) });
+            } else if (state === 'ok' && ss._lightState && ss._lightState !== 'ok') {
+                _bcCamDiag(ss, 'light', { state, luma: d.luma });
+            }
             const now = Date.now();
             const changed = state !== ss._lightState;
             if (changed) {
@@ -2444,6 +2469,54 @@ function _watchBroadcastLight(ss) {
             if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state })); ss._lightSentAt = now; } catch { /* the next tick */ } }
         });
     } catch { ss._stopLight = null; }
+}
+
+/** How bright the camera's current frame is, taken from the track itself (ImageCapture), 0-255, or null where the browser
+ *  cannot say (no ImageCapture, as on iPhones; a frame that will not come within 1.5 s). */
+async function _bcCameraLuma(track) {
+    if (!track || track.readyState !== 'live' || typeof ImageCapture === 'undefined') return null;
+    try {
+        const grab = new ImageCapture(track).grabFrame();
+        const bmp = await Promise.race([grab, new Promise((r) => setTimeout(() => r(null), 1500))]);
+        if (!bmp || !bmp.width) return null;
+        const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+        const g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(bmp, 0, 0, 32, 18);
+        try { bmp.close(); } catch { /* */ }
+        const px = g.getImageData(0, 0, 32, 18).data;
+        let sum = 0;
+        for (let i = 0; i < px.length; i += 4) sum += 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
+        return sum / (px.length / 4);
+    } catch { return null; }
+}
+/** The same thresholds as OVCapture.light: under 6 black, under 28 very dark. */
+function _bcLightOf(luma) { return luma < 6 ? 'black' : luma < 28 ? 'dark' : 'ok'; }
+
+/* What the camera did while live, in the server's log (12-14, the owner: "the cam just freezes in the middle of the stream,
+   and it's saying it's black"; five of his streams that evening each said black a few minutes in and were restarted, and
+   nothing told what the camera had done). Each end, mute and unmute of a track, camera switch or reopen, failed hand-over
+   to the stream server, media recovery and light reading goes to /api/streams/diag-log as kind cam: at most 60 a stream,
+   one of a kind every 3 s. No picture, no device name. */
+function _bcCamDiag(ss, event, detail) {
+    try {
+        if (!ss || !ss.streamData || !ss.streamData.id) return;
+        const now = Date.now();
+        const log = ss._camDiag || (ss._camDiag = { n: 0, last: {} });
+        if (log.n >= 60 || now - (log.last[event] || 0) < 3000) return;
+        log.n += 1; log.last[event] = now;
+        const t = ss.localStream && ss.localStream.getVideoTracks()[0];
+        const st = (t && typeof t.getSettings === 'function' && t.getSettings()) || {};
+        const frames = t && typeof _trackFrameCount === 'function' ? _trackFrameCount(t) : null;
+        const track = t ? { state: t.readyState, muted: !!t.muted, enabled: !!t.enabled, w: st.width || 0, h: st.height || 0,
+            fps: Math.round(st.frameRate || 0), facing: st.facingMode || '', frames } : null;
+        const since = ss.streamData.started_at ? Date.parse(ss.streamData.started_at) : NaN;
+        fetch('/api/streams/diag-log', { method: 'POST', keepalive: true,
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({ kind: 'cam', stream_id: ss.streamData.id, event, track, detail: detail || null,
+                live_s: Number.isFinite(since) ? Math.round((now - since) / 1000) : null, visible: document.visibilityState,
+                // A server from before kind cam logs these two (its err= line), so nothing is lost while it is the older one.
+                error_name: `cam:${event}`, error_message: JSON.stringify({ track, detail: detail || null }).slice(0, 160) }) }).catch(() => {});
+    } catch { /* a report never stops the stream */ }
 }
 
 function _stopBroadcastLight(ss) {
@@ -2479,13 +2552,92 @@ function _showBroadcastLightNote(state) {
         : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.';
 }
 
+/*
+ * A picture that stops while live heals itself (12-14, the owner: "The frame freezes shortly after I start stream. If I flip
+ * camera, it fixes it."). Once a second, with the studio in front, two counters are compared: the frames the camera gives
+ * (track.stats) and the frames the encoder makes for viewers (outbound-rtp framesEncoded).
+ * - The camera's frames stop for 3 s: it is opened again in place, as Flip and the return from another app do.
+ * - The camera's frames come while the encoder makes none for 4 s: the encoder is switched off and on again (a new one
+ *   starts on a key frame); if it is still stuck 4 s later, the camera is opened again.
+ * At most once every 30 s, never during a media recovery, a screen share, sound only, or with the camera turned off.
+ * Every step goes to the server's log (_bcCamDiag), so a freeze says which of the two it was.
+ */
+const BC_FREEZE_CAMERA_MS = 3000, BC_FREEZE_ENCODER_MS = 4000, BC_FREEZE_EVERY_MS = 30000;
+let _bcFreezeTimer = null;
+function _bcFreezeTick() {
+    const ss = getActiveStreamState();
+    if (!ss) return;
+    _watchBroadcastLight(ss);
+    const sfuState = _sfuProduceStates.get(broadcastState.activeStreamId);
+    const producer = sfuState && sfuState.videoProducer;
+    if (!producer || producer.closed || typeof producer.getStats !== 'function') { _bcFreezeWatch(ss, sfuState, null); return; }
+    if (ss._fzStatsPending) return;
+    ss._fzStatsPending = true;
+    producer.getStats().then((report) => {
+        let encoded = null;
+        report.forEach((r) => { if (r.type === 'outbound-rtp' && r.kind === 'video' && typeof r.framesEncoded === 'number') encoded = (encoded || 0) + r.framesEncoded; });
+        _bcFreezeWatch(ss, sfuState, encoded);
+    }).catch(() => {}).finally(() => { ss._fzStatsPending = false; });
+}
+function _bcFreezeWatch(ss, sfuState, framesEncoded) {
+    try {
+        if (!ss || !ss.localStream || document.hidden || !isStreaming() || ss.mediaRecoveryInProgress || ss.mediaRecoveryTimer
+            || ss._suppressRecovery || broadcastState.settings.screenShare || broadcastState.settings.micOnly) { if (ss) ss._fz = null; return; }
+        const track = ss.localStream.getVideoTracks()[0];
+        if (!track || track.readyState !== 'live' || !track.enabled) { ss._fz = null; return; }
+        const now = Date.now();
+        const cam = typeof _trackFrameCount === 'function' ? _trackFrameCount(track) : null;
+        let fz = ss._fz;
+        if (!fz || fz.track !== track) fz = ss._fz = { track, cam, enc: framesEncoded, camAt: now, encAt: now, healedAt: fz ? fz.healedAt : 0, encReset: false };
+        if (cam != null && cam !== fz.cam) { fz.cam = cam; fz.camAt = now; }
+        if (framesEncoded != null && framesEncoded !== fz.enc) { fz.enc = framesEncoded; fz.encAt = now; fz.encReset = false; }
+        if (ss._fzBusy) return;
+        const producer = sfuState && sfuState.videoProducer;
+        const sending = !!(producer && !producer.closed && sfuState.transport && ['connected', 'completed'].includes(sfuState.transport.connectionState));
+        const camStuck = cam != null && now - fz.camAt >= BC_FREEZE_CAMERA_MS;
+        const encStuck = sending && framesEncoded != null && cam != null && now - fz.camAt < 1500 && now - fz.encAt >= BC_FREEZE_ENCODER_MS;
+        if (!camStuck && !encStuck) return;
+        // An encoder already switched off and on gets the camera reopened next; anything else waits out the 30 s.
+        if (!(encStuck && fz.encReset && now - fz.healedAt >= BC_FREEZE_ENCODER_MS) && now - fz.healedAt < BC_FREEZE_EVERY_MS) return;
+        ss._fzBusy = true;
+        fz.healedAt = now;
+        (async () => {
+            try {
+                if (encStuck && !fz.encReset && producer.rtpSender && typeof producer.rtpSender.setParameters === 'function') {
+                    fz.encReset = true;
+                    _bcCamDiag(ss, 'encoder-stuck', { s: Math.round((now - fz.encAt) / 1000), frames: framesEncoded });
+                    const sender = producer.rtpSender;
+                    const off = sender.getParameters();
+                    (off.encodings || []).forEach((e) => { e.active = false; });
+                    await sender.setParameters(off);
+                    await new Promise((r) => setTimeout(r, 250));
+                    const on = sender.getParameters();
+                    (on.encodings || []).forEach((e) => { e.active = true; });
+                    await sender.setParameters(on);
+                    fz.encAt = Date.now();
+                    return;
+                }
+                _bcCamDiag(ss, camStuck ? 'camera-stuck' : 'encoder-still-stuck', { s: Math.round((now - (camStuck ? fz.camAt : fz.encAt)) / 1000) });
+                const deviceId = (track.getSettings && track.getSettings().deviceId) || _getPreferredCameraId() || 'default';
+                await _switchActiveCamera(deviceId, { force: true, quiet: true });
+                if (typeof updateBroadcastStatusFromConnections === 'function') updateBroadcastStatusFromConnections(broadcastState.activeStreamId);
+            } catch (err) {
+                _bcCamDiag(ss, 'heal-failed', { error: `${err && err.name}: ${String(err && err.message).slice(0, 100)}` });
+            } finally { ss._fzBusy = false; }
+        })();
+    } catch { /* the watch never breaks the stream */ }
+}
+
 function startGlobalDisplayTimers() {
     // Stats polling — reads from active stream
     clearInterval(_globalStatsInterval);
+    // Once a second (the stats below are every 6 s): the light watch follows the live camera, and the freeze watch reads
+    // the video sender's own stats (small) next to the camera's frame count.
+    clearInterval(_bcFreezeTimer);
+    _bcFreezeTimer = setInterval(_bcFreezeTick, 1000);
     _globalStatsInterval = setInterval(async () => {
         const ss = getActiveStreamState();
         if (!ss || ss.statsPollPending) return;
-        _watchBroadcastLight(ss);
         ss.statsPollPending = true;
         let totalBytesSent = 0, frameRate = 0, resolution = '', connState = 'waiting', codec = '';
         let hasStats = false;
@@ -2616,6 +2768,7 @@ function startGlobalDisplayTimers() {
 
 function clearGlobalDisplayTimers() {
     clearInterval(_globalStatsInterval); _globalStatsInterval = null;
+    clearInterval(_bcFreezeTimer); _bcFreezeTimer = null;
     clearInterval(_globalUptimeInterval); _globalUptimeInterval = null;
     _stopViewerPlacesPoll();
 }
@@ -4580,6 +4733,7 @@ async function _syncSfuProducerTracks(streamId) {
             console.log('[SFU] Video producer track replaced');
         } catch (e) {
             console.warn('[SFU] Video replaceTrack failed:', e.message);
+            _bcCamDiag(ss, 'sfu-replace-failed', { error: String(e && e.message).slice(0, 100) });
         }
     }
     if (state.audioProducer && audioTrack) {
@@ -5214,6 +5368,7 @@ async function _switchActiveCamera(cameraId, opts = {}) {
     // `force` reopens the same camera: the phone gave it to another app and this tab's track ended or froze.
     if (!opts.force && (cameraId || 'default') === (oldDeviceId || 'default')) return;
 
+    _bcCamDiag(ss, opts.force ? 'cam-reopen' : 'cam-switch');
     const devices = await _enumerateBroadcastVideoInputs({ ensureLabels: false });
     const chosenDevice = devices.find(d => d.deviceId === cameraId) || null;
     const facingHint = _getCameraFacingHint(chosenDevice) || oldSettings.facingMode || 'user';
@@ -5243,6 +5398,7 @@ async function _switchActiveCamera(cameraId, opts = {}) {
 
     ss._suppressRecovery = true; // prevent track.ended from triggering recovery
     const suppressTimeout = setTimeout(() => { ss._suppressRecovery = false; }, 15000);
+    _stopBroadcastLight(ss);   // the light watch lets go of the camera it read before that camera stops (12-14)
     videoTrack.stop();
     ss.localStream.removeTrack(videoTrack);
 
@@ -5277,9 +5433,11 @@ async function _switchActiveCamera(cameraId, opts = {}) {
         }
         _syncCameraSelectionUI(appliedDeviceId);
         if (typeof _bcSessionChanged === 'function') _bcSessionChanged();
+        _bcCamDiag(ss, 'cam-switched');
         if (!opts.quiet) toast('Camera switched', 'success');
     } catch (err) {
         console.error('[Broadcast] switch camera failed:', err);
+        _bcCamDiag(ss, 'cam-switch-failed', { error: `${err && err.name}: ${String(err && err.message).slice(0, 100)}` });
         try {
             const recovery = await _getUserMediaWithTimeout({ video: { deviceId: oldDeviceId ? { ideal: oldDeviceId } : undefined, facingMode: { ideal: oldSettings.facingMode || 'user' }, width: { ideal: trackWidth }, height: { ideal: trackHeight }, frameRate: { ideal: trackFrameRate } } });
             const recoveryTrack = recovery.getVideoTracks()[0];
