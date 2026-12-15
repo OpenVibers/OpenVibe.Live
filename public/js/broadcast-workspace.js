@@ -1580,10 +1580,18 @@ function _glPvLight(stream) {
     if (hint) { hint.hidden = true; hint.textContent = ''; }
     if (!window.OVCapture || typeof OVCapture.light !== 'function' || !stream || !stream.getVideoTracks().length) return;
     try {
-        _glPv.stopLight = OVCapture.light(stream, (d) => {
+        const track = stream.getVideoTracks()[0];
+        _glPv.stopLight = OVCapture.light(stream, async (d) => {
             const el = document.getElementById('gl-pv-light');
             if (!el) return;
             if (d.state === 'ok') { el.hidden = true; el.textContent = ''; return; }
+            // Checked against a frame taken from the camera itself before it is said (12-14: the watch's own unseen video
+            // element read as black while the picture was fine; broadcast.js _bcCameraLuma).
+            if (el.hidden && typeof _bcCameraLuma === 'function') {
+                const seen = await _bcCameraLuma(track);
+                if (_glPv.stream !== stream) return;
+                if (seen != null && _bcLightOf(seen) === 'ok') { _glPvLight(stream); return; }
+            }
             el.dataset.state = d.state;
             el.textContent = d.state === 'black'
                 ? 'Your picture is black. Uncover the lens, turn a light on, or try the other camera.'
