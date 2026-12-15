@@ -13,12 +13,17 @@
  * openvibe.video watch page.
  *
  * Said once: Chat keeps each line's key (vod:link:<id>, vod:link:<id>:global), so a repair that sends vod.ready again
- * posts nothing. Not said: a recording that is not public, one that is not a Live stream's, or one under two minutes (a
- * test, a reconnect's sliver). Global chat hears a channel at most once in 30 minutes and six recordings an hour in all;
+ * posts nothing. Not said: a recording that is not public, one that is not a Live stream's, one under two minutes (a
+ * test, a reconnect's sliver), or one ready more than 3 h after its stream ended (a repair's, 12-15). Global chat hears a channel at most once in 30 minutes and six recordings an hour in all;
  * the channel's own chat always hears its own.
  */
 
 const MIN_SECONDS = 120;
+// A recording ready long after its stream ended is not news (12-15, the owner, of a column of "Alex saved a broadcast"
+// cards for streams of days before: "why is it displaying notifications about old broadcasts?"). Media's repair of
+// recordings hidden since their first ready failed (needs_repair) sent their first vod.ready that night, and each was
+// said as if just saved. Said only within ANNOUNCE_WITHIN_MS of the stream's end (or while it is still live).
+const ANNOUNCE_WITHIN_MS = 3 * 3600 * 1000;
 const GLOBAL_GAP_MS = 30 * 60 * 1000;
 const GLOBAL_PER_HOUR = 6;
 
@@ -44,6 +49,10 @@ function createVodNotify({ db, deliver, base = 'https://openvibe.live', now = ()
         if (!(seconds >= MIN_SECONDS)) return { posted: [], why: 'too short' };
         const stream = await db.getStreamById(data.stream_id);
         if (!stream || !stream.user_id) return { posted: [], why: 'no stream' };
+        const endedAt = stream.ended_at ? Date.parse(String(stream.ended_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(stream.ended_at)) ? '' : 'Z')) : NaN;
+        if (!stream.is_live && Number.isFinite(endedAt) && now() - endedAt > ANNOUNCE_WITHIN_MS) {
+            return { posted: [], why: `late: the stream ended ${Math.round((now() - endedAt) / 3600000)} h before it was ready` };
+        }
         const user = await db.getUserById(stream.user_id);
         const name = (user && (user.display_name || user.username)) || stream.username || 'A streamer';
         const title = String(data.title || stream.title || 'Untitled broadcast').replace(/\s+/g, ' ').trim().slice(0, 140) || 'Untitled broadcast';
@@ -86,4 +95,4 @@ function announce(data) {
     return _default.announce(data);
 }
 
-module.exports = { createVodNotify, announce, length, MIN_SECONDS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR };
+module.exports = { createVodNotify, announce, length, MIN_SECONDS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR, ANNOUNCE_WITHIN_MS };
