@@ -391,18 +391,15 @@ function _wsRenderPanel() {
             ${placeHandoff ? `<p class="gl-place-handoff">From <a href="${esc(placeHandoff.url)}" rel="noopener">${esc(placeHandoff.name)} on OpenVibe.Tours</a>. Your stream will be linked to this place after you choose Go live.</p><input type="hidden" id="bc-place-name" value="${esc(placeHandoff.name)}"><input type="hidden" id="bc-place-url" value="${esc(placeHandoff.url)}">` : ''}
             <div class="gl-ideas gl-auto-panel" id="gl-ideas" role="group" aria-label="Auto title" hidden></div>
             <div class="gl-chips">
-                <button type="button" class="gl-chip gl-chip--link" onclick="_glCopyLink()" title="Copy your stream's address">
+                ${isBrowser ? '' : `<button type="button" class="gl-chip gl-chip--link" onclick="_glCopyLink()" title="Copy your stream's address">
                     <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-link"></i></span><span class="gl-chip-k">Address</span><span class="gl-chip-v" id="gl-link">${esc(link)}</span><i class="fa-regular fa-copy gl-chip-end" aria-hidden="true"></i>
-                </button>
+                </button>`}
                 <label class="gl-chip gl-chip--mature" title="18+: viewers confirm once that they are 18 or older before it plays">
                     <input type="checkbox" id="bc-nsfw" ${_glIsAdult(ms) ? 'checked' : ''} onchange="_glSetAdult(this.checked)">
                     <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-triangle-exclamation"></i></span><span class="gl-chip-k">18+</span><b class="gl-chip-v" id="gl-mature-v">${_glIsAdult(ms) ? 'on' : 'off'}</b>
                 </label>
                 <button type="button" class="gl-chip" onclick="_wsOpenPopoutChat()" title="Open your chat in its own window">
                     <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-comment-dots"></i></span><span class="gl-chip-k">Chat</span><b class="gl-chip-v">Open</b>
-                </button>
-                <button type="button" class="gl-chip gl-chip--wide" onclick="_glOpenFold('bc-ws-restream-details')" title="Where this stream is sent too">
-                    <span class="gl-chip-i" aria-hidden="true"><i class="fa-solid fa-share-nodes"></i></span><span class="gl-chip-k">Restreams</span><b class="gl-chip-v" id="gl-rs-v">…</b><i class="fa-solid fa-chevron-right gl-chip-end" aria-hidden="true"></i>
                 </button>
             </div>
 
@@ -490,10 +487,14 @@ function _wsRenderPanel() {
                     <i class="fa-solid fa-circle-dot" aria-hidden="true"></i><span id="gl-test-label">Test privately</span><small>30 seconds, only you see it</small>
                 </button>`}
                 </div>
-                <p class="bc-create-reassurance" style="margin-top:6px;font-size:0.82rem">
-                    <i class="fa-solid fa-circle-info"></i>
-                    Live at <strong>OpenVibe.Live${channelPath(currentUser?.username || 'your-channel', ms.slug || ms.id)}</strong>
-                </p>
+                <!-- Where viewers find it (12-14, the owner: "make the link copyable … style it more like a link"): the address is a
+                     real link (a new tab, so this setup stays) with Copy beside it. On a browser slot it is the one place
+                     the address shows; the other methods keep the Address chip above. -->
+                <div class="gl-live-at">
+                    <span class="gl-live-at-k">Live at</span>
+                    <a class="gl-live-at-a" id="gl-link" href="https://${esc(link)}" target="_blank" rel="noopener">${esc(link)}</a>
+                    <button type="button" class="gl-live-at-copy" onclick="_glCopyLink()" title="Copy your stream's address" aria-label="Copy your stream's address"><i class="fa-regular fa-copy" aria-hidden="true"></i></button>
+                </div>
             </div>
             ` : `
             ${_glAppPickHTML(method)}
@@ -1040,7 +1041,12 @@ function _glSyncSummaries() {
     if (nsfw) set('gl-mature-v', nsfw.checked ? 'on' : 'off');
     const slug = (document.getElementById('bc-slug')?.value ?? ms.slug ?? '').trim().toLowerCase();
     const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) || '';
-    if (user && typeof channelPath === 'function') set('gl-link', esc(`OpenVibe.Live${channelPath(user, slug || ms.id)}`));
+    if (user && typeof channelPath === 'function') {
+        const words = `OpenVibe.Live${channelPath(user, slug || ms.id)}`;
+        set('gl-link', esc(words));
+        const a = document.getElementById('gl-link');
+        if (a && a.tagName === 'A') a.href = `https://${words}`;
+    }
 }
 
 /** Restreams in the chip and its fold: the names of those that start with the stream. */
@@ -1353,6 +1359,13 @@ function _glCopyLink() {
     const t = document.getElementById('gl-link')?.textContent?.trim();
     if (!t) return;
     _wsCopyText(`https://${t.replace(/^https?:\/\//, '')}`, 'Link copied');
+    // The copy button beside the address turns into a tick for a moment, where the eye is.
+    const btn = document.querySelector('.gl-live-at-copy');
+    const ic = btn && btn.querySelector('i');
+    if (!ic) return;
+    btn.classList.add('is-copied'); ic.className = 'fa-solid fa-check'; btn.setAttribute('aria-label', 'Copied');
+    clearTimeout(btn._ovCopied);
+    btn._ovCopied = setTimeout(() => { btn.classList.remove('is-copied'); ic.className = 'fa-regular fa-copy'; btn.setAttribute('aria-label', 'Copy your stream\'s address'); }, 1600);
 }
 
 /* ── The ready card's preview (golive-setup redesign, part 2): what the camera sees, the microphone moving and the
@@ -1545,6 +1558,8 @@ async function _glPreviewStart(key) {
         _glPvLight(stream);
     } catch (err) {
         _glPv.failed = key;
+        const failedBox = document.getElementById('gl-preview');
+        if (failedBox) failedBox.dataset.state = 'failed';
         const note = document.getElementById('gl-pv-note');
         if (note) note.textContent = err && err.name === 'NotReadableError' ? 'Another app is using the camera. Close it, then try again.'
             : 'The camera did not open. Choose another camera or turn it on again.';

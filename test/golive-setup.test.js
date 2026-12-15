@@ -57,7 +57,17 @@ for (const id of ['gl-details-sum', 'gl-how-sum', 'gl-rs-sum', 'gl-pip-sum', 'gl
 }
 
 // The chips say what is set and act in place.
-for (const chip of ['id="gl-mature-v"', 'id="gl-link"', 'id="gl-rs-v"', '_wsOpenPopoutChat()']) assert.ok(panel.includes(chip), chip);
+for (const chip of ['id="gl-mature-v"', 'id="gl-link"', '_wsOpenPopoutChat()']) assert.ok(panel.includes(chip), chip);
+// Restreams once (12-14, the owner: "no need for the Restreams button at the top … it's already a section below"): no chip,
+// the fold keeps its line.
+assert.ok(!panel.includes('id="gl-rs-v"') && !panel.includes("_glOpenFold('bc-ws-restream-details')"), 'no Restreams chip above the folds');
+assert.ok(panel.includes('id="gl-rs-sum"'), 'the Restreams fold says what is on');
+// Where viewers find a browser slot (12-14, "make the link copyable … style it more like a link"): a real link with a copy
+// button beside it, the one place the address shows; the other methods keep the Address chip.
+assert.ok(/<a class="gl-live-at-a" id="gl-link" href="https:\/\/\$\{esc\(link\)\}" target="_blank" rel="noopener">/.test(panel), 'the address is a link');
+assert.ok(panel.includes('class="gl-live-at-copy" onclick="_glCopyLink()"'), 'a copy button beside it');
+assert.ok(/\$\{isBrowser \? '' : `<button type="button" class="gl-chip gl-chip--link"/.test(panel), 'the Address chip only where there is no link');
+assert.ok(/a\.href = `https:\/\/\$\{words\}`/.test(ws), 'a new slug moves the link too');
 
 // Saving as you type: no save bar and no "unsaved changes" question; switching slots or going live saves first.
 assert.ok(/function _wsMarkDirty\(\)[\s\S]{0,400}_wsAutoSaveTimer = setTimeout/.test(ws), 'a change saves after a short pause');
@@ -84,7 +94,7 @@ assert.ok(/#page-broadcast \.gl-go-bar \.gl-test-btn \{ background: var\(--bg-se
 // The card's facts are a grid of tiles (a name over its value), not pills of five widths; the address copies.
 assert.ok(/\.gl-chips \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/.test(css), 'the facts are a grid');
 assert.ok(panel.includes('<span class="gl-chip-k">Address</span><span class="gl-chip-v" id="gl-link">') && panel.includes('class="gl-chip gl-chip--link" onclick="_glCopyLink()"'), 'the address tile copies');
-assert.ok((panel.match(/class="gl-chip-i" aria-hidden="true"/g) || []).length === 4, 'each tile has its icon in a tile of its own');
+assert.ok((panel.match(/class="gl-chip-i" aria-hidden="true"/g) || []).length === 3, 'each tile has its icon in a tile of its own (Address, 18+, Chat; Restreams is its fold, 12-14)');
 // Auto title (12-11, it replaced Suggest) sits against the title with the network's glyph, not an emoji.
 assert.ok(panel.includes('<i class="fa-solid fa-sparkles" aria-hidden="true"></i><span>Auto title</span>') && !/gl-auto[\s\S]{0,200}\\u2728/.test(panel), 'Auto title wears the network glyph');
 assert.ok(/\.gl-title-row \.gl-title \{ flex: 0 1 auto; width: auto; max-width: 100%; field-sizing: content;/.test(css), 'the title is as wide as its words, so Suggest follows them');
