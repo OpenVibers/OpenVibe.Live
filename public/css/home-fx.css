@@ -129,6 +129,11 @@
 .hb-stream .hb-ico { background: rgba(255,255,255,0.16); border-color: rgba(255,255,255,0.32); color: #fff; }
 .hb-stream:hover .hb-ico, .hb-stream:focus-visible .hb-ico { background: #fff; color: color-mix(in srgb, var(--accent) 70%, #000); }
 .hb-tools { --c: #2dd4bf; } .hb-game { --c: #4ade80; } .hb-github { --c: #e5e7eb; } .hb-discord { --c: #5865f2; } .hb-vibe { --c: #f472b6; }
+/* 12-15 (the owner: "some icons are hard to see"; a scan of the sites in Gruvbox Light): these colours are for a dark page.
+   On a light one GitHub's #e5e7eb was 1.08:1 and the Game's green 1.46:1 against the cream; each takes a shade of 4.5:1 or more. */
+html[data-theme-mode="light"] .hb-tools { --c: #0f766e; } html[data-theme-mode="light"] .hb-game { --c: #166534; }
+html[data-theme-mode="light"] .hb-github { --c: #1f2937; } html[data-theme-mode="light"] .hb-discord { --c: #4752c4; }
+html[data-theme-mode="light"] .hb-vibe { --c: #be185d; }
 /* Phones: Go live full width, and the five others as a dock (icon over a short label, every tile the same
    width) instead of a 2 + 2 + 1 wrap. Landscape keeps the single row. */
 @media (max-width: 560px) {
