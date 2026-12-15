@@ -81,7 +81,7 @@ const viewerToken = () => VIEWER_TOKEN;
         assert.strictEqual(taken.json.still.id, 'cms_test');
         assert.strictEqual(taken.json.share.text, shareText);
         assert.strictEqual(camCalls.length, 1);
-        assert.strictEqual(camCalls[0].slot, 'whip');
+        assert.strictEqual(camCalls[0].slot, String(slotId), 'the watched stream\'s slot by number, not the slug the page sent');
         assert.strictEqual(camCalls[0].sid, streamId);
         assert.strictEqual(camCalls[0].token, viewerToken());
 
