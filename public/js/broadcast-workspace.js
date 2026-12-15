@@ -1073,6 +1073,13 @@ function _glAutoTitlePaint() {
     btn.setAttribute('aria-checked', _glAuto.enabled ? 'true' : 'false');
     btn.classList.toggle('is-on', !!_glAuto.enabled);
     if (state) state.textContent = _glAuto.enabled ? `every ${_glAuto.every_minutes} min` : 'off';
+    // With Auto title on there is no title to type (12-15, the owner of the Go Live page, the title box circled: "no input
+    // on auto title, pure vibes"): the AI names the stream when it goes live and keeps it named. Off, the box is back with
+    // the slot's own title.
+    const row = btn.closest('.gl-title-row');
+    if (row) row.classList.toggle('is-auto', !!_glAuto.enabled);
+    const field = document.getElementById('bc-title');
+    if (field) field.disabled = !!_glAuto.enabled;
 }
 
 // ── The robot this stream shows (12-12, Maticus: "the robot or game per stream is important. as is i can't run two
@@ -1161,8 +1168,8 @@ async function _glAutoTitleToggle(btn) {
     try {
         await _glAutoTitleSave({ enabled: !_glAuto.enabled });
         toast(_glAuto.enabled
-            ? `Auto title is on: a title in your style when you go live, then one that follows the stream every ${_glAuto.every_minutes} minutes. Your own edit wins for a while.`
-            : 'Auto title is off: your title stays as you write it.', 'info');
+            ? `Auto title is on: the AI names your stream in your style when you go live, then keeps the name up to date every ${_glAuto.every_minutes} minutes.`
+            : 'Auto title is off: write your own title.', 'info');
     } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
     finally { btn.removeAttribute('aria-busy'); }
 }

@@ -3642,6 +3642,8 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 }
 
 /* Auto title (12-11): the switch beside the title, and its panel (your words, how often, the titles it had). */
+/* Auto title on: no title box, the switch leads the row (12-15, the owner: "no input on auto title, pure vibes"). */
+.gl-title-row.is-auto .gl-title-field { display: none; }
 .gl-auto[aria-checked="true"], .gl-auto.is-on { border-color: color-mix(in srgb, var(--accent) 60%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .gl-auto .gl-auto-state { margin-left: 6px; font-weight: 600; font-size: .78em; color: var(--text-muted); }
 .gl-auto.is-on .gl-auto-state { color: var(--accent); }
