@@ -25,6 +25,10 @@ const frame = (parts) => {
 const his = frame([[0.82, 14], [0.08, 40], [0.06, 85], [0.04, 130]]);
 assert.ok(his.mean < 28, `it averages under the old line (${his.mean.toFixed(1)})`);
 assert.strictEqual(ctx.lightOf(his), 'ok', 'a dim room with a lit face and wall is fine');
+// His second frame ("still way too sensitive"): dimmer still, his face (about a twentieth of the picture) plainly visible.
+const second = frame([[0.84, 12], [0.1, 30], [0.06, 75]]);
+assert.ok(second.mean < 20, `darker than the first (${second.mean.toFixed(1)})`);
+assert.strictEqual(ctx.lightOf(second), 'ok', 'a face you can see is enough');
 // A dark room: everything dim, a faint glow in a corner.
 assert.strictEqual(ctx.lightOf(frame([[0.92, 9], [0.08, 30]])), 'dark', 'nothing lit: very dark');
 // A covered lens.
@@ -33,7 +37,7 @@ assert.strictEqual(ctx.lightOf(frame([[0.97, 2], [0.03, 40]])), 'black', 'a spec
 // A normal picture.
 assert.strictEqual(ctx.lightOf(frame([[0.5, 60], [0.5, 150]])), 'ok');
 // An average alone (an older reading) keeps a stricter line than before.
-assert.strictEqual(ctx.lightOf(20), 'dark');
-assert.strictEqual(ctx.lightOf(26), 'ok');
+assert.strictEqual(ctx.lightOf(18), 'dark');
+assert.strictEqual(ctx.lightOf(22), 'ok');
 assert.strictEqual(ctx.lightOf(null), 'ok', 'nothing known is never dark');
 console.log('dark detector: a dim room with something lit is fine; very dark only when nothing is lit');

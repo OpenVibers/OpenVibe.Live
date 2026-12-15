@@ -2536,15 +2536,16 @@ function _bcLumaStats(px) {
 /**
  * Black, very dark or fine (the same rule as OVCapture.light, openvibe-shared 4.441.0). 12-15, the owner on Go Live: "dark
  * detector is too sensitive and imprecise": a dim room with his face and a lit wall plainly visible averaged under 28 and
- * was called very dark. The average alone cannot tell a dim room from a dark one: what is lit decides. Black is a picture
- * whose brightest twentieth is still under 12 (a covered lens); very dark is a low average whose brightest tenth is under
- * 48 too (nothing in it is lit). A plain number is an average only (older readings).
+ * was called very dark, and then ("still way too sensitive") a dimmer frame where his face, a twentieth of the picture,
+ * was plainly visible. The average alone cannot tell a dim room from a dark one: what is lit decides. Black is a picture
+ * whose brightest twentieth is still under 12 (a covered lens); very dark is an average under 20 whose brightest
+ * twentieth is under 36 too: nothing in it, not even a face, is lit enough to see. A plain number is an average only.
  */
 function _bcLightOf(v) {
     const s = typeof v === 'number' ? { mean: v, p90: null, p95: null } : (v || {});
     if (!Number.isFinite(s.mean)) return 'ok';
     if (s.p95 != null ? s.p95 < 12 : s.mean < 6) return 'black';
-    if (s.mean < 24 && (s.p90 == null || s.p90 < 48)) return 'dark';
+    if (s.mean < 20 && (s.p95 == null || s.p95 < 36)) return 'dark';
     return 'ok';
 }
 
