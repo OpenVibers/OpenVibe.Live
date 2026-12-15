@@ -3742,7 +3742,7 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 .gl-live-at-copy:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
 .gl-live-at-copy:active { transform: scale(.96); }
 .gl-live-at-copy i { font-size: 1rem; }
-.gl-live-at-copy.is-copied { border-color: var(--success, #22c55e); color: var(--success, #22c55e); }
+.gl-live-at-copy.is-copied { border-color: var(--success, #22c55e); color: var(--success-text, var(--success, #22c55e)); }
 @media (pointer: coarse) { .gl-live-at-copy { width: 44px; height: 44px; } }
 
 /* Deleting a slot: its own button at the end, never next to the settings. */
