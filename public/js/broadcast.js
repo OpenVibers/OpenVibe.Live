@@ -1759,6 +1759,28 @@ function _goLiveMark(name) {
         (window._goLiveMarks = window._goLiveMarks || {})[name] = Math.round(performance.now() - window._goLiveStartedAt);
     } catch { /* a mark never stops going live */ }
 }
+/**
+ * The steps after the camera, each marked once per go-live (12-14, the owner: "make it start stream faster"): signal (the
+ * studio's socket open), sfu (the media library loaded and the server's capabilities in), transport (the connection to
+ * the server up), produce (the camera's picture going out). When the last two are in, one "ready" line goes to the
+ * server's log with every step: the time until the server has the picture, not only until the camera opened.
+ */
+let _goLiveReadyFor = null;
+function _goLiveMarkOnce(name, streamId) {
+    try {
+        const m = window._goLiveMarks;
+        if (!window._goLiveStartedAt || !m || m[name] != null) return;
+        if (streamId != null && broadcastState.activeStreamId != null && streamId !== broadcastState.activeStreamId) return;
+        _goLiveMark(name);
+        if (m.transport == null || m.produce == null || _goLiveReadyFor === m) return;
+        _goLiveReadyFor = m;
+        const ss = getStreamState(streamId != null ? streamId : broadcastState.activeStreamId);
+        if (!ss || !ss.streamData) return;
+        fetch('/api/streams/diag-log', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({ kind: 'ready', stream_id: ss.streamData.id, method: 'webrtc', sub: broadcastState?.selectedWebRTCSub, browser_source: broadcastState?.selectedBrowserSource,
+                ua: navigator.userAgent, handed_over: !!ss._cameraHandedOver, ..._goLiveDiag(ss) }) }).catch(() => {});
+    } catch { /* a mark never stops going live */ }
+}
 
 function _goLiveDiag(ss) {
     const out = {};
@@ -4457,6 +4479,7 @@ function connectSignaling(streamId) {
 
     ws.onopen = () => {
         console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
+        _goLiveMarkOnce('signal', streamId);
         ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
         // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
         // so any old producers are invalid and would cause "already-producing" false positives.
@@ -4600,24 +4623,30 @@ async function _handleSfuProduceRequest(streamId) {
     _sfuProduceStates.set(streamId, state);
 
     try {
-        // Step 1: Load mediasoup-client (reuse the same loader as RS restream)
+        // The server's capabilities and a send transport are asked for together, and the media library loads meanwhile
+        // (12-14: three waits in a row, each a round trip on a phone's network, were one after another). The answers are
+        // waited for before asking, so an answer that comes first is not lost.
+        const capsWait = _waitForSfuMessage(streamId, 'sfu-capabilities');
+        const transportWait = _waitForSfuMessage(streamId, 'sfu-transport-created');
+        transportWait.catch(() => {});   // awaited below; a failure before that point is reported once, by the first wait
+        if (!sendBroadcastSignal(ss, { type: 'sfu-get-capabilities' })) {
+            capsWait.catch(() => {});
+            throw new Error('signaling WS not open — cannot send sfu-get-capabilities');
+        }
+        sendBroadcastSignal(ss, { type: 'sfu-create-transport' });
+
+        // Load mediasoup-client (reuse the same loader as RS restream; the Go Live page has usually loaded it already)
         const mod = await loadRobotStreamerMediasoup();
         const Device = mod.Device || mod.default?.Device;
         if (!Device) throw new Error('mediasoup-client failed to load');
 
-        // Step 2: Get router capabilities from our SFU
-        if (!sendBroadcastSignal(ss, { type: 'sfu-get-capabilities' })) {
-            throw new Error('signaling WS not open — cannot send sfu-get-capabilities');
-        }
-        const capsMsg = await _waitForSfuMessage(streamId, 'sfu-capabilities');
-
+        const capsMsg = await capsWait;
         const device = new Device();
         await device.load({ routerRtpCapabilities: capsMsg.rtpCapabilities });
         state.device = device;
+        _goLiveMarkOnce('sfu', streamId);
 
-        // Step 3: Create send transport
-        sendBroadcastSignal(ss, { type: 'sfu-create-transport' });
-        const transportMsg = await _waitForSfuMessage(streamId, 'sfu-transport-created');
+        const transportMsg = await transportWait;
 
         const transport = device.createSendTransport({
             id: transportMsg.id,
@@ -4684,6 +4713,7 @@ async function _handleSfuProduceRequest(streamId) {
             console.log('[SFU Produce] Transport state:', connState);
             if (connState === 'connected') {
                 console.log('[SFU Produce] Transport connected — RTP data flowing to SFU');
+                _goLiveMarkOnce('transport', streamId);
             }
             // Drive the broadcaster status label off the REAL ingest transport state,
             // not just the signaling socket — otherwise it stays stuck on "Connecting…".
@@ -4741,6 +4771,7 @@ async function _handleSfuProduceRequest(streamId) {
         }
 
         console.log('[SFU Produce] Producing into local SFU for stream', streamId);
+        if (state.videoProducer || state.audioProducer) _goLiveMarkOnce('produce', streamId);
 
         // Producers now exist — reflect "live" in the status label immediately,
         // even if the transport 'connected' event already fired before this point.

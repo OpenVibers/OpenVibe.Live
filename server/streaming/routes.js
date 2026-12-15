@@ -2705,7 +2705,9 @@ router.post('/diag-log', optionalAuth, (req, res) => {
     // (ok, reopened, recovery, off, screen, none, busy): a paused picture is told from a failing camera.
     // kind cam (12-14): what the camera did while live (an end, mute or unmute, a switch or reopen, a stuck camera or
     // encoder and its heal, a black reading checked against a real frame), the track's state and size beside it.
+    // kind ready (12-14): the server has the picture; its steps go on past capture: signal, sfu, transport, produce.
     const what = b.kind === 'ok' ? 'ok'
+        : b.kind === 'ready' ? 'ready'
         : b.kind === 'away' ? `away s=${Math.round((Number(b.away_ms) || 0) / 1000)} camera=${clip(String(b.camera_state || '').replace(/[^a-z]/g, ''), 12) || '-'}`
             : b.kind === 'cam' ? `cam ev=${clip(String(b.event || '').replace(/[^a-z0-9-]/gi, ''), 24) || '-'}${b.live_s != null ? ` live_s=${Number(b.live_s) || 0}` : ''} track=${json(b.track, 200)}${b.detail ? ` detail=${json(b.detail, 200)}` : ''}`
                 : `err="${clip(b.error_name, 40)}: ${clip(b.error_message, 160)}"`;
