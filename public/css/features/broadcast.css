@@ -2577,20 +2577,20 @@ html:has(body.bc-studio-on) { --ovnav-appbar-h: 0px; }
 /* The stream chat over the picture: newest at the bottom, fading out upward, input at the very bottom. */
 body.bc-studio-on #bc-chat-sidebar {
     display: flex !important; flex-direction: column; position: fixed; z-index: 1210;
-    left: 0; right: 76px; bottom: 0; top: auto; width: auto; max-width: none;
+    left: 0; right: 70px; bottom: 0; top: auto; width: auto; max-width: none;
     height: min(24vh, 180px); height: min(24dvh, 180px); max-height: none;
     padding: 0 0 env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
     background: none; border: 0; border-radius: 0; box-shadow: none; transform: none; transition: none;
 }
 body.bc-studio-on #bc-chat-sidebar::before {
-    content: ''; position: absolute; left: 0; right: -76px; bottom: 0; height: 100%; z-index: -1; pointer-events: none;
+    content: ''; position: absolute; left: 0; right: -70px; bottom: 0; height: 100%; z-index: -1; pointer-events: none;
     background: linear-gradient(to bottom, transparent, rgba(0,0,0,0.45));
 }
 body.bc-studio-on #bc-chat-sidebar .chat-header,
 body.bc-studio-on #bc-chat-sidebar .chat-users-panel,
 body.bc-studio-on #bc-chat-sidebar .chat-tools-row { display: none !important; }
 body.bc-studio-on #bc-chat-messages {
-    flex: 1; min-height: 0; background: none; border: 0; padding: 0 10px 4px; overscroll-behavior: contain; scrollbar-width: none;
+    flex: 1; min-height: 0; background: none; border: 0; padding: 0 8px 4px; overscroll-behavior: contain; scrollbar-width: none;
     -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28%); mask-image: linear-gradient(to bottom, transparent, #000 28%);
 }
 body.bc-studio-on #bc-chat-messages::-webkit-scrollbar { display: none; }
@@ -2602,7 +2602,7 @@ body.bc-studio-on #bc-chat-messages .chat-msg {
    reload button would end the stream, and the top bar already shows the connection). */
 body.bc-studio-on #bc-chat-messages .chat-deploy,
 body.bc-studio-on #bc-chat-messages .chat-conn-note { display: none !important; }
-body.bc-studio-on #bc-chat-sidebar .chat-input-area { background: none; border: 0; padding: 4px 10px 10px; }
+body.bc-studio-on #bc-chat-sidebar .chat-input-area { background: none; border: 0; padding: 4px 0 12px 8px; }
 body.bc-studio-on #bc-chat-input {
     background: rgba(0,0,0,0.45); color: #fff; border: 1px solid rgba(255,255,255,0.2); border-radius: 22px;
 }
@@ -2611,6 +2611,13 @@ body.bc-studio-on #bc-chat-input::placeholder { color: rgba(255,255,255,0.72); }
    pill is see-through dark and the box inside it has no box of its own (it drew a darker rectangle inside the pill). */
 body.bc-studio-on #bc-chat-sidebar form.ovc-v2 { background: rgba(0,0,0,0.5); border-color: rgba(255,255,255,0.2); }
 body.bc-studio-on #bc-chat-sidebar form.ovc-v2 #bc-chat-input { background: transparent; border: 0; border-radius: 0; }
+/* Edge to edge (12-14, the owner: "better sizing/positioning for the composer … better edge to edge use of space and more
+   thoughtful"): the pill runs from the screen's edge gutter (8 px, the chat lines' edge too) to the button rail, 48 px
+   tall, its foot on the rail's foot; inside, no padding around the 44 px buttons, so the words get ~140 px (116 before:
+   "Send a mess…"). */
+body.bc-studio-on #bc-chat-sidebar form.ovc-v2 { padding: 2px 3px 2px 2px; border-radius: 24px; }
+body.bc-studio-on #bc-chat-sidebar form.ovc-v2 .ovc-body { gap: 2px; }
+body.bc-studio-on #bc-chat-sidebar form.ovc-v2 #bc-chat-input { padding-left: 4px; }
 /* What the camera sees (and the offer to save the stream on this device), said at the top of the screen under the
    studio's bar, not over the chat, the box and More at the foot, where it lay under all three (12-14, the owner's phone).
    The "You're live" card covers it while it shows. */
@@ -2734,7 +2741,7 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
 /* Information, not a fault: calm glass over the picture (a hidden or mirrored preview). */
 .bcs-flag.is-info { background: rgba(0,0,0,0.5); border: 1px solid rgba(255,255,255,0.18); font-weight: 600; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .bcs-rail {
-    position: absolute; right: max(6px, env(safe-area-inset-right, 0px)); bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    position: absolute; right: max(6px, env(safe-area-inset-right, 0px)); bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: auto;
 }
 .bcs-btn { display: flex; flex-direction: column; align-items: center; gap: 3px; width: 64px; padding: 0; border: 0; background: none; }

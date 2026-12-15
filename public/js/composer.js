@@ -36,7 +36,8 @@
       // The chat preset's turning hints without its Vibe line: a stream's chat has no Vibe to answer (11-29,
       // the owner: "it said I could use @vibe from anywhere … but it don't work like that"; DMs and rooms do).
       preset: 'chat', maxLength: max, placeholder: placeholder, label: placeholder, tools: ['emote'],
-      examples: [placeholder, 'Say hi 👋', 'Share a link or a picture', 'Ask the room something'],
+      // The studio's box (the streamer, live, on a phone) says one thing that fits its width; viewers' boxes turn hints.
+      examples: id === 'bc-chat-input' ? [placeholder] : [placeholder, 'Say hi 👋', 'Share a link or a picture', 'Ask the room something'],
       onSubmit: function () {
         var before = c.text.value;
         if (id === 'fcw-chat-input' && typeof window.fcwSendChat === 'function') window.fcwSendChat();
@@ -45,6 +46,11 @@
       },
     });
     if (!c) return;
+    // A finger on the emote or send button leaves the keyboard as it was, as + already does (12-14): typing, it stays up;
+    // not typing, it never comes up. The click still happens.
+    Array.prototype.forEach.call(c.form.querySelectorAll('.ovc-t-emote, [data-ovt-send]'), function (b) {
+      b.addEventListener('pointerdown', function (e) { if (e.pointerType !== 'mouse') e.preventDefault(); });
+    });
     // The shared box sizes itself on the next frame and on typing; Live's full stylesheet can arrive after that first
     // measure, and a chat panel can open narrow and widen. Measure again whenever the width changes.
     if (window.ResizeObserver) {
