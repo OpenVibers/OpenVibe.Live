@@ -157,6 +157,8 @@ function harness({ track, frames, mic, switchFails = false, streaming = true, mi
         assert.ok(/\.then\(\(camera\) => _bcAwayReport\(away, camera\)\)/.test(src), 'the return reports after the resume');
         const routes = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'routes.js'), 'utf8');
         assert.ok(/b\.kind === 'away' \? `away s=\$\{Math\.round/.test(routes), 'the server logs the time away and the camera');
+        // What the camera did while live (12-14, studio-freeze-heal): its event, the track and the detail, on one line.
+        assert.ok(/b\.kind === 'cam' \? `cam ev=\$\{clip\(String\(b\.event/.test(routes) && /track=\$\{json\(b\.track, 200\)\}/.test(routes), 'the server logs kind cam');
     }
     console.log('broadcast resume: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });
