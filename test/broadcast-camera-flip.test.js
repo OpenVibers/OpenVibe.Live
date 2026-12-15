@@ -171,6 +171,8 @@ function fakeStream(tracks) {
             _detectBroadcastVerticalPreview: () => {}, attachLocalStreamRecoveryHandlers: () => {}, _warnDeviceMismatch: () => {}, _syncCameraSelectionUI: () => {},
             uploadVodRecording: async (id, opts) => { order.push(`segment closed (${id}, finalize ${opts.finalizeStream})`); ss.vodRecorder = null; },
             startVodRecording: (id) => order.push(`next segment (${id})`),
+            // The camera report and the light watch (12-14, studio-freeze-heal): the watch lets go before the old camera stops.
+            _bcCamDiag: () => {}, _stopBroadcastLight: () => order.push('light watch stopped'),
         };
         vm.createContext(ctx);
         vm.runInContext(extract(bc, '_switchActiveCamera'), ctx);
@@ -179,7 +181,7 @@ function fakeStream(tracks) {
         const v = asked[0].video;
         assert.deepStrictEqual([v.width.ideal, v.height.ideal], [1280, 720], 'landscape terms, whatever way the phone is held');
         assert.strictEqual(v.deviceId.exact, 'back');
-        assert.deepStrictEqual(order, ['segment closed (7, finalize false)', 'old track stopped', 'new camera opened', 'next segment (7)']);
+        assert.deepStrictEqual(order, ['segment closed (7, finalize false)', 'light watch stopped', 'old track stopped', 'new camera opened', 'next segment (7)']);
         assert.strictEqual(ss.localStream.getVideoTracks()[0].getSettings().deviceId, 'back');
         console.log('  ✓ the switch asks the next camera for 1280×720 and closes and reopens the browser recording around it');
 
@@ -189,7 +191,7 @@ function fakeStream(tracks) {
         ctx._enumerateBroadcastVideoInputs = async () => [{ deviceId: 'back', label: 'camera2 0, facing back' }, { deviceId: 'front', label: 'camera2 1, facing front' }];
         ctx._getUserMediaWithTimeout = async (c) => { asked.push(c); order.push('new camera opened'); return fakeStream([fakeTrack('video', { deviceId: 'front' })]); };
         await ctx._switchActiveCamera('front');
-        assert.deepStrictEqual(order, ['new camera opened']);
+        assert.deepStrictEqual(order, ['light watch stopped', 'new camera opened']);
     }
     console.log('broadcast camera flip: all checks passed');
 })().catch((err) => { console.error(err); process.exit(1); });
