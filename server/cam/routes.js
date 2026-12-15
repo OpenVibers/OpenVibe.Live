@@ -83,7 +83,11 @@ router.post('/stills', requireAuth, async (req, res) => {
 
         let result;
         try {
-            result = await cam.createStill({ token, slot, streamId: stream.id, caption });
+            // The still is of the stream the viewer is watching: its slot by number, never the slug the page sent (12-15:
+            // a slug like "irl" is unique only within a channel, and Media answers a bare slug with whichever live slot it
+            // finds first, so a still of one streamer's "irl" could come from another's).
+            const ownSlot = stream.managed_stream_id != null ? String(stream.managed_stream_id) : slot;
+            result = await cam.createStill({ token, slot: ownSlot, streamId: stream.id, caption });
         } catch (err) {
             const status = err && err.status ? err.status : 502;
             const message = (err && err.message) || 'OpenVibe.Cam could not take a still';
