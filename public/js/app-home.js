@@ -1530,6 +1530,16 @@ function loadHomeFeedGlimpse() {
                 mountIcons: (scope) => { try { if (window.OpenVibeIcons) OpenVibeIcons.mount(scope); } catch { /* the marks stay letters */ } },
                 feedMissing: () => { section.hidden = true; },
             });
+            // Cards taller than the peek's 380 px are cut there with a fade (home.css .is-cut), on a wide screen, as they come.
+            let marking = 0;
+            const markTall = () => {
+                marking = 0;
+                if (!(window.matchMedia && window.matchMedia('(min-width: 700px)').matches)) return;
+                list.querySelectorAll('.ovfd-list > :not(.is-cut)').forEach((c) => { if (c.scrollHeight > 400) c.classList.add('is-cut'); });
+            };
+            const soon = () => { if (!marking) marking = requestAnimationFrame(markTall); };
+            if (typeof MutationObserver === 'function') new MutationObserver(soon).observe(list, { childList: true, subtree: true });
+            list.addEventListener('load', soon, true);   // a picture that arrives makes its card taller without a DOM change
         } catch { section.hidden = true; }
     };
     const load = () => {

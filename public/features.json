@@ -67,7 +67,8 @@
       "stubs": [
         "openHomeAbout",
         "toggleHomeAbout",
-        "toggleHomeChangelog"
+        "toggleHomeChangelog",
+        "openHomeFeed"
       ]
     },
     "feeds": {

@@ -1754,6 +1754,18 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
     .home-feed-glimpse-list .ovfd-more { margin: 8px 0 0; justify-content: flex-end; }
 }
 @media (min-width: 1100px) { .home-feed-glimpse-list .ovfd-list { columns: 4 220px; } }
+/* 12-15 (the owner: "utilize this space better by letting taller items fade out and get cut off so theres more content
+   in this feed and its nicer looking and better preview"; "Open the feed: improve button design, adjust positioning and
+   make it more content aware so it fits"): a card taller than 380 px stops there and fades (app-home.js marks it
+   is-cut), so the columns hold more cards; the way in is the header's action, like every section's See all, and the pill
+   under the columns goes. A phone keeps its two-card peek with the pill on the fade. */
+.home-feed-open { display: none; }
+@media (min-width: 700px) {
+    .home-feed-open { display: inline-flex; }
+    .home-feed-glimpse-list .ovfd-more { display: none; }
+    .home-feed-glimpse-list .ovfd-list > .is-cut { max-height: 380px; overflow: hidden;
+        -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent); mask-image: linear-gradient(to bottom, #000 72%, transparent); }
+}
 @media (min-width: 1500px) { .home-feed-glimpse-list .ovfd-list { columns: 5 220px; max-height: 640px; } }
 
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
