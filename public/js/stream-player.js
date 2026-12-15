@@ -1399,6 +1399,7 @@ async function initWebRTC(stream) {
         let _viewerReconnectDelay = 3000; // exponential backoff: 3s → 30s max
         let _viewerIntentionalClose = false;
         let _viewerRewatchTimer = null;
+        let _watchOnWelcome = false; // the open handler's ask goes as soon as the server says it listens ('welcome')
         let _watchOfferTimer = null; // generic timeout: sent 'watch' but never got a usable response
         let _rewatchCount = 0;
         const MAX_REWATCH_ATTEMPTS = 12;
@@ -1548,7 +1549,11 @@ async function initWebRTC(stream) {
             _viewerReconnectDelay = 3000; // reset backoff on successful connect
             const sfuState = player?._sfuRecvTransport?.connectionState;
             if (!player.watchSent || sfuState === 'failed' || sfuState === 'disconnected' || sfuState === 'closed') {
-                scheduleViewerRewatch(250);
+                // The ask goes when the server's 'welcome' says it is listening (12-15): a fixed 250 ms wait cost every
+                // viewer of an OBS/WHIP stream a quarter second, and lost the ask whenever the server's checks took
+                // longer. This is the fallback for a welcome that does not come.
+                _watchOnWelcome = true;
+                scheduleViewerRewatch(1500);
             }
         };
 
@@ -1569,7 +1574,12 @@ async function initWebRTC(stream) {
                             hint: 'If this takes a while, the live feed may still be warming up on the server.',
                             showDiagnostics: true,
                         });
-                        // Don't send watch here — wait for broadcaster-ready
+                        // The server sends this as it starts listening, so the open handler's ask goes now. A studio
+                        // that is connected said 'broadcaster-ready' first and that ask already went: never a second.
+                        if (_watchOnWelcome) {
+                            _watchOnWelcome = false;
+                            if (_viewerRewatchTimer && !_watchedJustNow(2000)) scheduleViewerRewatch(0);
+                        }
                         break;
                     case 'broadcaster-ready':
                         // Broadcaster connected/reconnected — request to watch
