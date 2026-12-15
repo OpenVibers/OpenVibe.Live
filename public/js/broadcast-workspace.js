@@ -483,8 +483,8 @@ function _wsRenderPanel() {
                     <span class="gl-go-main"><i class="fa-solid fa-tower-broadcast"></i> Go Live</span>
                     <small class="gl-go-sub" id="gl-go-sub"${browserMode !== 'screen' && !window._glCameraAllowed ? '' : ' hidden'}>${browserMode === 'mic_only' ? 'Turns on your microphone first' : 'Turns on your camera first'}</small>
                 </button>
-                ${browserMode === 'screen' ? '' : `<button type="button" class="gl-test-btn" id="gl-test-btn" onclick="_glTestPrivately()">
-                    <i class="fa-solid fa-circle-dot" aria-hidden="true"></i><span id="gl-test-label">Test privately</span><small>30 seconds, only you see it</small>
+                ${browserMode === 'screen' ? '' : `<button type="button" class="gl-test-btn" id="gl-test-btn" onclick="_glPreviewOpen()">
+                    <i class="fa-solid fa-eye" aria-hidden="true"></i><span id="gl-test-label">Preview</span><small>How viewers see you, only you</small>
                 </button>`}
                 </div>
                 <!-- Where viewers find it (12-14, the owner: "make the link copyable … style it more like a link"): the address is a
@@ -1424,7 +1424,7 @@ function _glPreviewHTML(mode) {
     const img = audioOnly && _wsState.profile && _wsState.profile.micOnlyImage ? `<img class="gl-pv-img" src="${esc(_wsState.profile.micOnlyImage)}" alt="">` : '';
     return `<div class="gl-preview${audioOnly ? ' is-audio' : ''}" id="gl-preview" data-state="idle">
             ${audioOnly ? img || '<div class="gl-pv-still"><i class="fa-solid fa-microphone" aria-hidden="true"></i><span>Viewers hear you, with the picture you choose under How you stream.</span></div>'
-                : '<video id="gl-preview-video" muted playsinline autoplay aria-label="Your camera, as viewers will see it"></video>'}
+                : '<video id="gl-preview-video" muted playsinline autoplay aria-label="Your camera, as viewers will see it: tap for the full preview" onclick="_glPreviewOpen()"></video>'}
             <p class="gl-pv-note" id="gl-pv-note">${audioOnly ? '' : 'Allow the camera below to see yourself here.'}</p>
             <p class="gl-pv-light" id="gl-pv-light" role="status" hidden></p>
             <div class="gl-pv-chips">
@@ -1548,7 +1548,7 @@ async function _glPreviewStart(key) {
         _glPv.key = key;
         _glPv.failed = '';
         // Test privately was pressed before the camera was on: it records now that the preview has it.
-        if (_glT.pending) { _glT.pending = false; setTimeout(_glTestPrivately, 400); }
+        if (_glT.pending) { const what = _glT.pending; _glT.pending = false; setTimeout(what === 'preview' ? _glPreviewOpen : _glTestPrivately, 400); }
         const box = document.getElementById('gl-preview');
         const v = document.getElementById('gl-preview-video');
         if (v) {
@@ -1768,6 +1768,122 @@ function _glTestType(audioOnly) {
 
 function _glTestLabel(text) { const l = document.getElementById('gl-test-label'); if (l) l.textContent = text; }
 
+/* ── Preview (12-15, the owner: "The preview and test features suck … it shows a cropped and not full preview and doesn't
+   show you how the stream will look nor loads the streams controls and layout, instead its within this page itself …
+   redo that make it nicer and more elegant and less confusing"). One button on every screen, full screen: what viewers
+   get, laid out as the viewer page is on this screen (the whole picture at its own shape, not mirrored, the player's
+   controls, the channel line, the chat), and a switch to the studio you go live into (_glTestStudio: Flip, Mic, Camera,
+   Settings). Go Live is in its foot. Nothing is sent anywhere and only you see it. ── */
+let _glVP = null;   // { root, video, timer, meter, opener }
+
+function _glPreviewOpen() {
+    if (_glVP) { _glViewerPreviewClose(); return; }
+    if (_glTS) { _glTestStudioEnd(); return; }
+    const stream = _glPv.stream;
+    if (!stream || !stream.getTracks().some((t) => t.readyState === 'live')) {
+        // Pressed before the camera was on: this press turns it on, and the preview opens once the card has the picture.
+        const perm = document.getElementById('bc-perm-btn');
+        if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
+            _glT.pending = 'preview';
+            _glTestLabel('Turning on the camera…');
+            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
+                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
+            }, 8000));
+            return;
+        }
+        const note = document.getElementById('gl-pv-note');
+        if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to see how viewers see you.' : 'Allow the camera and microphone below to see how viewers see you.';
+        return;
+    }
+    _glViewerPreview(stream);
+}
+
+function _glViewerPreview(stream) {
+    const e = (tag, attrs = {}, ...kids) => {
+        const n = document.createElement(tag);
+        Object.entries(attrs).forEach(([k, v]) => { if (k === 'text') n.textContent = v; else if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v); });
+        kids.filter(Boolean).forEach((k) => n.append(k));
+        return n;
+    };
+    const ic = (name) => e('i', { class: `fa-solid ${name}`, 'aria-hidden': 'true' });
+    const me = (typeof currentUser !== 'undefined' && currentUser) || {};
+    const name = String(me.display_name || me.username || 'You');
+    const titleEl = document.getElementById('bc-title');
+    const title = String((titleEl && (titleEl.value || titleEl.textContent)) || '').trim() || 'Your stream';
+    const link = (document.getElementById('gl-link') || {}).textContent || '';
+
+    // The player, as the viewer page draws it: the picture whole (black bars where the shapes differ), LIVE, how many
+    // watch, how long, and the control bar. Volume shows your microphone level; full screen works.
+    const video = e('video', { class: 'glvp-video', muted: '', playsinline: '', autoplay: '', 'aria-label': 'Your camera, as viewers get it' });
+    video.muted = true;
+    video.srcObject = stream;
+    const up = e('span', { class: 'glvp-up', text: '0:00' });
+    const lvl = e('span', { class: 'glvp-lvl-fill' });
+    const player = e('div', { class: 'glvp-player' }, video,
+        e('div', { class: 'glvp-badges' }, e('span', { class: 'glvp-live', text: 'LIVE' }), e('span', { class: 'glvp-badge' }, ic('fa-eye'), e('span', { text: '0' })), e('span', { class: 'glvp-badge' }, up)),
+        e('div', { class: 'glvp-controls' },
+            e('span', { class: 'glvp-ctl', title: 'Pause' }, ic('fa-pause')),
+            e('span', { class: 'glvp-ctl glvp-vol', title: 'Your microphone, as viewers hear it' }, ic('fa-volume-high'), e('span', { class: 'glvp-lvl' }, lvl)),
+            e('span', { class: 'glvp-gap' }),
+            e('span', { class: 'glvp-ctl glvp-q', text: 'Auto' }),
+            e('button', { type: 'button', class: 'glvp-ctl', title: 'Full screen', 'aria-label': 'Full screen', onclick: () => { try { (document.fullscreenElement ? document.exitFullscreen() : player.requestFullscreen()).catch(() => {}); } catch { /* no full screen here */ } } }, ic('fa-expand'))));
+    const face = e('span', { class: 'glvp-face' });
+    if (me.avatar_url) { const img = e('img', { src: me.avatar_url, alt: '' }); img.onerror = () => { img.remove(); face.textContent = name.charAt(0).toUpperCase(); }; face.append(img); } else face.textContent = name.charAt(0).toUpperCase();
+    const info = e('div', { class: 'glvp-info' }, face,
+        e('div', { class: 'glvp-who' }, e('b', { text: title }), e('span', { text: name })),
+        e('span', { class: 'glvp-follow' }, ic('fa-heart'), e('span', { text: 'Follow' })));
+    const chat = e('aside', { class: 'glvp-chat', 'aria-label': 'Chat, as viewers see it' },
+        e('div', { class: 'glvp-chat-h' }, ic('fa-comment'), e('span', { text: 'Stream chat' })),
+        e('div', { class: 'glvp-chat-list' },
+            e('p', { class: 'glvp-chat-sys', text: 'Your chat shows here: messages, emotes, alerts and tips, from every site you restream to.' })),
+        e('div', { class: 'glvp-chat-in', text: 'Send a message…' }));
+    const page = e('div', { class: 'glvp-page' }, e('div', { class: 'glvp-main' }, player, info), chat);
+
+    const sw = (view, label, icon) => e('button', { type: 'button', role: 'tab', class: 'glvp-tab', 'data-v': view, 'aria-selected': view === 'viewer' ? 'true' : 'false', onclick: () => {
+        if (view === 'studio') { _glViewerPreviewClose({ keepFocus: true }); _glTestStudio(); }
+    } }, ic(icon), e('span', { text: label }));
+    const close = e('button', { type: 'button', class: 'glvp-close', 'aria-label': 'Close the preview', title: 'Close', onclick: () => _glViewerPreviewClose() }, ic('fa-xmark'));
+    const top = e('div', { class: 'glvp-top' },
+        e('span', { class: 'glvp-only' }, ic('fa-lock'), e('span', { text: 'Only you see this' })),
+        e('div', { class: 'glvp-switch', role: 'tablist', 'aria-label': 'Preview' }, sw('viewer', 'Viewers', 'fa-eye'), sw('studio', 'Your studio', 'fa-sliders')),
+        close);
+    const foot = e('div', { class: 'glvp-foot' },
+        e('p', { class: 'glvp-where' }, link ? e('span', { text: `Viewers find you at ${link}` }) : e('span', { text: 'This is how viewers see you.' })),
+        e('button', { type: 'button', class: 'glvp-go', onclick: () => { _glViewerPreviewClose({ keepFocus: true }); if (typeof goLiveFromWorkspace === 'function') goLiveFromWorkspace(); } }, ic('fa-tower-broadcast'), e('span', { text: 'Go Live' })));
+    const root = e('div', { class: 'glvp', id: 'glvp', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Preview: how viewers see you' }, top, page, foot);
+    document.body.append(root);
+    document.body.classList.add('bc-previewing');
+    const opener = document.activeElement;
+    const setShape = () => { if (video.videoWidth && video.videoHeight) root.style.setProperty('--glvp-r', `${video.videoWidth} / ${video.videoHeight}`); };
+    video.addEventListener('loadedmetadata', setShape);
+    video.addEventListener('resize', setShape);
+    try { const playing = video.play(); if (playing && playing.catch) playing.catch(() => {}); } catch { /* it plays when it can */ }
+    const t0 = Date.now();
+    const timer = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); up.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }, 1000);
+    let meter = null;
+    if (window.OVCapture && typeof OVCapture.meter === 'function' && stream.getAudioTracks().length) {
+        try { meter = OVCapture.meter(stream, (v) => { lvl.style.width = `${Math.round(Math.min(1, v * 1.6) * 100)}%`; }); } catch { /* no meter */ }
+    }
+    const onKey = (ev) => { if (ev.key === 'Escape') _glViewerPreviewClose(); };
+    document.addEventListener('keydown', onKey);
+    _glVP = { root, video, timer, meter, opener, onKey };
+    close.focus({ preventScroll: true });
+}
+
+function _glViewerPreviewClose({ keepFocus = false } = {}) {
+    const vp = _glVP;
+    if (!vp) return;
+    _glVP = null;
+    clearInterval(vp.timer);
+    if (vp.meter) { try { vp.meter(); } catch { /* */ } }
+    document.removeEventListener('keydown', vp.onKey);
+    try { if (document.fullscreenElement && vp.root.contains(document.fullscreenElement)) document.exitFullscreen(); } catch { /* */ }
+    vp.video.srcObject = null;
+    vp.root.remove();
+    document.body.classList.remove('bc-previewing');
+    if (!keepFocus && vp.opener && typeof vp.opener.focus === 'function') { try { vp.opener.focus({ preventScroll: true }); } catch { /* */ } }
+}
+
 /* ── Test privately in the studio (12-11; the owner: "make the test privately thing actually use the main UI … it full
    screens it … give them like 30 [seconds] … they can stop it early in the top right … the end stream button becomes the
    end test button … if they adjust their settings or camera … in that test mode, it will save … so that when they go live,
@@ -1809,7 +1925,7 @@ function _glTestStudio() {
         btn('more', 'fa-sliders', 'Settings', () => _glPreviewControl('more')));
     const note = e('p', { class: 'bcs-test-note', text: 'Change anything here: Go live uses it.' });
     const go = e('button', { type: 'button', class: 'bcs-test-go', onclick: () => _glTestGoLive() }, ic('fa-tower-broadcast'), e('span', { text: 'Go live now' }));
-    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Test privately' }, top, rail, e('div', { class: 'bcs-test-foot' }, note, go));
+    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Your studio, privately' }, top, rail, e('div', { class: 'bcs-test-foot' }, note, go));
     document.body.append(video, root);
     document.body.classList.add('bc-testing');
     _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0 };
@@ -1898,7 +2014,7 @@ function _glTestStudioEnd({ quiet = false } = {}) {
     _glTS = null;
     document.body.classList.remove('bc-testing');
     _glCloseDeviceSheet();
-    _glTestLabel('Test privately');
+    _glTestLabel('Preview');
     if (!quiet && typeof toast === 'function') toast('Test done. Your camera and settings stay as you left them for going live.', 'success');
 }
 
@@ -1917,7 +2033,7 @@ function _glTestPrivately() {
             _glT.pending = true;
             _glTestLabel('Turning on the camera…');
             Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
-                if (_glT.pending) { _glT.pending = false; _glTestLabel('Test privately'); }
+                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
             }, 8000));
             return;
         }
@@ -1954,7 +2070,7 @@ function _glTestStop(discard = false) {
     _glT.rec = null;
     const btn = document.getElementById('gl-test-btn');
     if (btn) btn.classList.remove('is-rec');
-    _glTestLabel('Test privately');
+    _glTestLabel('Preview');
     if (rec && rec.state !== 'inactive') {
         if (discard) rec.onstop = null;
         try { rec.stop(); } catch { /* */ }
