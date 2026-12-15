@@ -1408,7 +1408,8 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 .ch-social-card { border-radius: 14px; background: var(--bg-card); border: 1px solid color-mix(in srgb, var(--sc) 28%, var(--border)); overflow: hidden; min-width: 0;
     box-shadow: inset 0 3px 0 color-mix(in srgb, var(--sc) 70%, transparent); transition: border-color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s); }
 .ch-social-card:hover { border-color: color-mix(in srgb, var(--sc) 60%, var(--border)); transform: translateY(-2px); }
-.ch-social-card.is-live { border-color: #e0245e; }
+/* Live (12-15, the owner: "why red edges for all"): the LIVE pill says it; the card keeps its own colour, with a soft ring of it. */
+.ch-social-card.is-live { border-color: color-mix(in srgb, var(--sc) 55%, var(--border)); box-shadow: inset 0 3px 0 color-mix(in srgb, var(--sc) 70%, transparent), 0 0 0 1px color-mix(in srgb, var(--sc) 22%, transparent); }
 .ch-social-card-top { display: grid; grid-template-columns: auto 1fr auto auto; gap: 10px; align-items: center; padding: 12px 14px; color: var(--text-primary); text-decoration: none; }
 .ch-social-ico { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; color: var(--sc); background: color-mix(in srgb, var(--sc) 14%, transparent); font-size: 1.05rem; }
 .ch-social-id { display: grid; min-width: 0; }

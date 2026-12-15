@@ -29,15 +29,21 @@ function _mirrorChannelState() {
     };
     sync();
     new MutationObserver(sync).observe(page, { attributes: true, attributeFilter: ['class'] });
-    let tries = 0;
-    const navbar = () => {
+    // Whether the navbar has slid away (a phone reading down): html.ovnav-hidden, for the sticky section bar to rise to the
+    // top. 12-15 (the owner's phone: "why space above tab", the page showing above the stuck bar): this watched the bar
+    // found at start, and openvibe-shared draws the bar again (a new element with the old one's classes), so after that it
+    // watched a bar no longer on the page and the class never changed. Now it asks whichever bar is there, and Shared's own
+    // html.ov-nav-hidden (4.347.0) says the same.
+    const de = document.documentElement;
+    const hidden = () => {
         const bar = document.querySelector('.openvibe-navbar');
-        if (!bar) { if (++tries < 10) setTimeout(navbar, 500); return; }
-        const hidden = () => document.documentElement.classList.toggle('ovnav-hidden', bar.classList.contains('ovnav-hide'));
-        hidden();
-        new MutationObserver(hidden).observe(bar, { attributes: true, attributeFilter: ['class'] });
+        const off = de.classList.contains('ov-nav-hidden') || !!(bar && bar.classList.contains('ovnav-hide'));
+        if (de.classList.contains('ovnav-hidden') !== off) de.classList.toggle('ovnav-hidden', off);
     };
-    navbar();
+    hidden();
+    new MutationObserver(hidden).observe(de, { attributes: true, attributeFilter: ['class'] });
+    const mount = document.getElementById('navbar-mount');
+    if (mount) new MutationObserver(hidden).observe(mount, { attributes: true, attributeFilter: ['class'], subtree: true, childList: true });
 }
 _mirrorChannelState();
 
