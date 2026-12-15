@@ -1,0 +1,130 @@
+'use strict';
+// AI Moments keeps going (12-15, the owner on the desktop home: "doesnt fill up or allow for load more": the row stopped
+// at the AI's four picks with half of it empty). After the picks come the Moments feed's pages (/api/content/moments),
+// one at a time as the reader nears the row's end, never a moment twice; when the feed is done, a card to /moments.
+//   node test/home-moments-more.test.js
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const { parseHTML } = require('linkedom');
+
+const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
+function fn(name) {
+    const at = src.search(new RegExp(`(?:async )?function ${name}\\(`));
+    assert.ok(at >= 0, `${name} is in app-home.js`);
+    let depth = 0;
+    for (let i = src.indexOf('{', src.indexOf(')', at)); i < src.length; i++) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}' && --depth === 0) return src.slice(at, i + 1);
+    }
+    throw new Error(`unbalanced ${name}`);
+}
+const page = /const HOME_MOMENTS_PAGE = (\d+);/.exec(src);
+assert.ok(page, 'the page size is named');
+
+function setup(pages) {
+    const { window, document } = parseHTML('<!doctype html><html><body><div id="home-moments-section" style="display:none"><div class="moments-row" id="row"></div></div></body></html>');
+    const observed = [];
+    class IO {
+        constructor(cb, opts) { this.cb = cb; this.opts = opts; observed.push(this); }
+        observe(el) { this.el = el; }
+        disconnect() { this.off = true; }
+        fire() { this.cb([{ isIntersecting: true, target: this.el }]); }
+    }
+    const asked = [];
+    const ctx = {
+        window, document, IntersectionObserver: IO, Promise, Set, Object, String, encodeURIComponent,
+        handleLinkClick: () => false,
+        fetch: async (url) => {
+            asked.push(url);
+            const p = pages.shift();
+            if (!p) return { ok: false, status: 500 };
+            return { ok: true, json: async () => p };
+        },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(`const HOME_MOMENTS_PAGE = ${page[1]};
+const _homeMoments = { next: null, done: false, loading: false, seen: new Set(), io: null, row: null };
+${fn('_homeMomentKeys')}\n${fn('homeMomentCard')}\n${fn('_homeMomentFromFeed')}\n${fn('homeMomentsStart')}\n${fn('homeMomentsTail')}\n${fn('homeMomentsMore')}
+this.api = { homeMomentCard, homeMomentsStart, homeMomentsMore, state: _homeMoments };`, ctx);
+    return { ctx, document, observed, asked, row: document.getElementById('row') };
+}
+const settle = () => new Promise((r) => setImmediate(r));
+
+(async () => {
+    const picks = [
+        { title: 'Cat Interrupts With Perfect Timing', thumbnail: 'https://openvibe.community/p/cat/screenshot', href: 'https://openvibe.video/v/7000?t=268', username: 'alex' },
+        { title: 'Garlic and Spices Party', thumbnail: 'https://openvibe.community/p/garlic/screenshot', href: 'https://openvibe.video/v/7003?t=1365', username: 'alex' },
+    ];
+    const feed1 = {
+        next: 'CURSOR-2',
+        items: [
+            // The same moment as a pick (its recording and second): not twice.
+            { kind: 'paste', title: 'Garlic and Spices Party', image_url: 'https://openvibe.community/p/garlic/screenshot', href: '/p/x', moment_href: '/vod/7003?t=1365', channel: { username: 'alex', display_name: 'Alex' } },
+            { kind: 'paste', title: 'Tessy Gestures Mid-Stream', image_url: 'https://openvibe.community/p/tessy/screenshot', href: '/p/y', moment_href: '/vod/7004?t=3844', channel: { username: 'moosely' } },
+            { kind: 'recap', title: 'Alex’s Chill Cat Stream', thumbnail_url: 'https://openvibe.media/t/vod-7008-1.jpg', href: '/recap/3358', channel: { username: 'alex', display_name: 'Alex' } },
+            { kind: 'paste', title: 'No picture', href: '/p/z' },
+            { kind: 'paste', title: 'Not https', image_url: 'http://example.com/a.jpg', href: '/p/w' },
+        ],
+    };
+    const feed2 = { next: null, items: [{ kind: 'clip', title: 'A clip', thumbnail_url: 'https://openvibe.media/t/clip-1.jpg?w=320', href: '/clip/9' }] };
+    const { ctx, document, observed, asked, row } = setup([feed1, feed2]);
+    const { api } = ctx;
+    row.replaceChildren(...picks.map((m) => api.homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.username })));
+    api.homeMomentsStart(row, picks);
+    const titles = () => [...row.querySelectorAll('.moment-card:not(.home-rail-tail) .moment-title')].map((t) => t.textContent);
+
+    // The picks, then one placeholder, watched against the row itself.
+    assert.deepStrictEqual(titles(), picks.map((m) => m.title));
+    assert.strictEqual(row.lastElementChild.className, 'moment-card home-rail-tail moment-skel', 'a placeholder ends the row');
+    assert.strictEqual(row.lastElementChild.getAttribute('aria-hidden'), 'true');
+    const io = observed[observed.length - 1];
+    assert.strictEqual(io.opts.root, row, 'watched against the row, not the page');
+    assert.match(io.opts.rootMargin, /^0px \d+% 0px 0px$/);
+
+    // Near the end: the first page of the feed, without the pick it already shows or anything without a picture.
+    io.fire(); io.fire();
+    await settle();
+    assert.deepStrictEqual(asked, [`/api/content/moments?limit=${page[1]}`], 'one page at a time');
+    assert.deepStrictEqual(titles(), [picks[0].title, picks[1].title, 'Tessy Gestures Mid-Stream', 'Alex’s Chill Cat Stream'], 'no moment twice, none without a picture');
+    const recap = [...row.querySelectorAll('.moment-card')].find((a) => /Chill Cat/.test(a.textContent));
+    assert.strictEqual(recap.querySelector('img').getAttribute('src'), 'https://openvibe.media/t/vod-7008-1.jpg?w=480&fmt=webp', 'Media pictures at the card\'s size');
+    assert.strictEqual(recap.querySelector('.moment-kind').textContent, 'Recap', 'a recap says so');
+    assert.strictEqual(recap.getAttribute('href'), '/recap/3358');
+    const tessy = [...row.querySelectorAll('.moment-card')].find((a) => /Tessy/.test(a.textContent));
+    assert.strictEqual(tessy.getAttribute('href'), '/vod/7004?t=3844', 'a moment opens at its second');
+    assert.strictEqual(tessy.querySelector('.moment-user').textContent, 'moosely');
+    assert.ok(!tessy.querySelector('.moment-kind'), 'a moment needs no label');
+    assert.strictEqual(document.getElementById('home-moments-section').style.display, '', 'the section shows');
+    assert.strictEqual(row.querySelectorAll('.home-rail-tail').length, 1, 'one tail, never two');
+
+    // The next page by its cursor; the feed is done: one card to every moment.
+    observed[observed.length - 1].fire();
+    await settle();
+    assert.strictEqual(asked[1], `/api/content/moments?limit=${page[1]}&cursor=CURSOR-2`, 'the next page by the feed\'s cursor');
+    assert.strictEqual(titles()[titles().length - 1], 'A clip');
+    const clip = [...row.querySelectorAll('.moment-card')].find((a) => /A clip/.test(a.textContent));
+    assert.strictEqual(clip.querySelector('img').getAttribute('src'), 'https://openvibe.media/t/clip-1.jpg?w=320', 'a picture that already has its size keeps it');
+    assert.strictEqual(clip.querySelector('.moment-kind').textContent, 'Clip');
+    const end = row.lastElementChild;
+    assert.ok(end.classList.contains('moment-end') && end.getAttribute('href') === '/moments' && /Every moment/.test(end.textContent), 'the row ends with the way to /moments');
+    assert.strictEqual(row.querySelectorAll('.moment-skel').length, 0);
+
+    // A feed that does not answer: the end card at once, no retry loop.
+    {
+        const s = setup([]);
+        s.row.replaceChildren(s.ctx.api.homeMomentCard({ title: 'One', image: 'https://openvibe.community/p/1/screenshot', href: '/vod/1?t=1' }));
+        s.ctx.api.homeMomentsStart(s.row, [{ title: 'One', href: '/vod/1?t=1' }]);
+        s.observed[s.observed.length - 1].fire();
+        await settle();
+        assert.strictEqual(s.asked.length, 1);
+        assert.ok(s.row.lastElementChild.classList.contains('moment-end'), 'the end card still leads to /moments');
+    }
+
+    // The pulse draws twice (kept copy, then fresh): the same picks keep the row and the cards it loaded since.
+    assert.match(src, /if \(momentsRow\.dataset\.picks !== picks \|\| !momentsRow\.childElementCount\) \{/);
+    // And a card is built from nodes, never from a markup string with the feed's words in it.
+    assert.ok(!/innerHTML[^;\n]*\$\{[^}]*(title|image|href)/.test(fn('homeMomentCard')), 'no feed text through innerHTML');
+    console.log('home moments: the picks, then the feed a page at a time, never twice, then "Every moment"');
+})().catch((e) => { console.error(e); process.exit(1); });

@@ -1,9 +1,11 @@
 'use strict';
 // The home's sideways rails load by themselves (the owner, 2026-11-01: "load more is really dumb because it's like
-// horizontal, so you can't even see it load in … make it automatic, lazy load"). On a phone Catch up's grids scroll
-// sideways (features/home.css); there a rail has no "Load more" button: two placeholder cards sit at its end, and when
-// the reader swipes to within about a card of them the next batch loads in their place. When none are left, the rail
-// ends with a "View all" card. A grid that wraps (a wide screen) keeps its button.
+// horizontal, so you can't even see it load in … make it automatic, lazy load"). Catch up's grids scroll sideways
+// (features/home.css), at every width since 12-15 (it was phones only; the owner on the desktop home: "a lot of sections
+// missing navigation arrows"); a rail has no "Load more" button: two placeholder cards sit at its end, and when the
+// reader swipes or steps to within about a card of them the next batch loads in their place. When none are left, the
+// rail ends with a "View all" card. Where there is a mouse the rail gets the shared arrows (ov-rail.js), which wrap it in
+// a box; the end card still finds its section's link. A grid outside Catch up keeps its button.
 //   node test/home-rail-autoload.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -26,17 +28,21 @@ function fn(name) {
     throw new Error(`unbalanced ${name}`);
 }
 const batch = /const HOME_RAIL_BATCH = (\d+);/.exec(src);
-const sidewaysMq = /const HOME_RAIL_SIDEWAYS_MQ = '([^']+)';/.exec(src);
-assert.ok(sidewaysMq, 'the sideways media query is named');
+const arrowsMq = /const HOME_RAIL_ARROWS_MQ = '([^']+)';/.exec(src);
+assert.ok(arrowsMq && /hover: hover/.test(arrowsMq[1]) && /pointer: fine/.test(arrowsMq[1]), 'arrows where there is a mouse');
 assert.ok(batch, 'the batch size is named');
 
-function page(overflowX) {
-    const { window, document } = parseHTML(`<!doctype html><html><body><div id="home-catchup">
-<div class="section-header" id="vods-header"><h2>Recent VODs</h2><a href="/content?type=vods" class="section-action">View all</a></div>
+function page(overflowX, { mouse = false } = {}) {
+    const box = overflowX === 'auto' ? 'home-catchup' : 'elsewhere';
+    const { window, document } = parseHTML(`<!doctype html><html><body><div id="${box}">
+<div class="section-header" id="vods-header"><h2><i></i> Recent VODs<small class="section-kicker">full streams</small></h2><a href="/content?type=vods" class="section-action">View all</a></div>
 <div class="stream-grid" id="grid"><a class="stream-card">1</a><a class="stream-card">2</a><a class="stream-card">3</a><a class="stream-card">4</a></div>
 <div id="pager" style="display:none"></div></div></body></html>`);
-    // Sideways is the media query's answer (homeRailSideways), never the grid's computed style.
-    window.matchMedia = () => ({ matches: overflowX === 'auto' });
+    // Sideways is where the grid is (homeRailSideways), never its computed style; the media query only says "a mouse".
+    window.matchMedia = (q) => ({ matches: mouse && q === arrowsMq[1] });
+    // The shared rail, as ov-rail.js does it: the grid goes into an .ov-rail box.
+    const attached = [];
+    window.OVRail = { attach(track, opts) { attached.push(opts && opts.label); if (track.parentElement.classList.contains('ov-rail')) return; const r = document.createElement('div'); r.className = 'ov-rail'; track.before(r); r.appendChild(track); } };
     const observed = [];
     class IO {
         constructor(cb, opts) { this.cb = cb; this.opts = opts; observed.push(this); }
@@ -54,10 +60,11 @@ function page(overflowX) {
         _narrow: true,
     };
     ctx.window.loadHomeRecentVods = (o) => { calls.push(o); return Promise.resolve(); };
+    ctx.OVRail = window.OVRail;   // a page script's globals are window's
     vm.createContext(ctx);
-    vm.runInContext(`const HOME_RAIL_BATCH = ${batch[1]};\nconst HOME_RAIL_SIDEWAYS_MQ = '${sidewaysMq[1]}';\n${fn('homeRailSideways')}\n${fn('homeRailTail')}\n${fn('homeRailBind')}\n${fn('homeRailKnownCols')}\n${fn('homeRailAutofill')}\n${fn('_homeRailCols')}\n${fn('renderHomePagination')}\nthis.renderHomePagination = renderHomePagination;`, ctx);
+    vm.runInContext(`const HOME_RAIL_BATCH = ${batch[1]};\nconst HOME_RAIL_ARROWS_MQ = '${arrowsMq[1]}';\n${fn('homeRailSideways')}\n${fn('homeRailHeader')}\n${fn('homeRailArrows')}\n${fn('homeRailTail')}\n${fn('homeRailBind')}\n${fn('homeRailKnownCols')}\n${fn('homeRailAutofill')}\n${fn('_homeRailCols')}\n${fn('renderHomePagination')}\nthis.renderHomePagination = renderHomePagination;`, ctx);
     const rail = { grid: document.getElementById('grid'), loader: 'loadHomeRecentVods', shown: 4, total: 852 };
-    return { ctx, document, rail, observed, calls };
+    return { ctx, document, rail, observed, calls, attached };
 }
 
 (async () => {
@@ -98,7 +105,24 @@ function page(overflowX) {
         const end = document.querySelector('#grid > .home-rail-end');
         assert.ok(end && end.getAttribute('href') === '/content?type=vods' && /View all/.test(end.textContent), 'the end card is View all');
     }
-    // A grid that wraps (a wide screen) keeps its button and gets no tail.
+    // With a mouse: the shared arrows, named after the section (not its kicker), and the end card still finds the link.
+    {
+        const { ctx, document, rail, attached } = page('auto', { mouse: true });
+        ctx.renderHomePagination('pager', rail);
+        assert.deepStrictEqual(attached, ['Recent VODs'], 'the rail gets its arrows, named for the section');
+        assert.ok(document.getElementById('grid').parentElement.classList.contains('ov-rail'));
+        rail.shown = 852;
+        ctx.renderHomePagination('pager', rail);
+        const end = document.querySelector('#grid > .home-rail-end');
+        assert.ok(end && end.getAttribute('href') === '/content?type=vods', 'View all through the rail\'s box');
+    }
+    // A touch screen swipes: no arrows, no box (no mask over its cards).
+    {
+        const { ctx, rail, attached } = page('auto');
+        ctx.renderHomePagination('pager', rail);
+        assert.deepStrictEqual(attached, []);
+    }
+    // A grid outside Catch up keeps its button and gets no tail.
     {
         const { ctx, document, rail } = page('visible');
         ctx.renderHomePagination('pager', rail);
@@ -110,13 +134,22 @@ function page(overflowX) {
     // The styles: the tail shows only in a sideways rail, the placeholders keep still for reduced motion, and the density
     // control's column clamp never squeezes a rail's cards.
     assert.match(css, /\.home-rail-tail \{ display: none; \}/);
-    // homeRailSideways asks this media query: it must be the one that makes Catch up's grids sideways.
-    const mq = /const HOME_RAIL_SIDEWAYS_MQ = '([^']+)';/.exec(src);
-    assert.ok(mq && new RegExp(`@media ${mq[1].replace(/[()]/g, '\\$&')} \\{[^@]*#home-catchup \\.stream-grid, #home-catchup \\.home-pastes-list \\{[^}]*overflow-x: auto`).test(css), 'the media query matches the stylesheet');
+    // Catch up's grids scroll sideways at every width: the rule is at the stylesheet's top level, inside no media query.
+    const at = css.indexOf('#home-catchup .stream-grid, #home-catchup .home-pastes-list {\n    display: grid; grid-auto-flow: column;');
+    assert.ok(at > 0, 'the rail rule');
+    let depth = 0;
+    for (const ch of css.slice(0, at).replace(/\/\*[\s\S]*?\*\//g, '')) { if (ch === '{') depth++; else if (ch === '}') depth--; }
+    assert.strictEqual(depth, 0, 'at every width, not inside a media query');
+    assert.match(css.slice(at, at + 600), /overflow-x: auto/);
+    // A wider screen: the cards in view are the reader's choice or 3, 4, 5 by width, and the density control reads that.
+    assert.match(css, /--rail-n: var\(--ovd-cols, 3\);[^}]*grid-auto-columns: calc\(\(100% - \(var\(--rail-n\) - 1\) \* var\(--rail-gap\)\) \/ var\(--rail-n\)\);/);
+    assert.match(css, /@media \(min-width: 1100px\) \{ #home-catchup \.stream-grid, #home-catchup \.home-pastes-list \{ --rail-n: var\(--ovd-cols, 4\); \} \}/);
+    const density = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'ov-density.js'), 'utf8');
+    assert.ok(/const rail = typeof cs\.getPropertyValue === 'function' \? parseInt\(cs\.getPropertyValue\('--rail-n'\), 10\) : 0;\s*if \(rail > 0\) return Math\.max\(1, Math\.min\(max, rail\)\);/.test(density), 'the per-row control counts a rail\'s cards in view, not its implicit columns');
     assert.match(css, /#home-catchup \.stream-grid > \.home-rail-tail, #home-catchup \.home-pastes-list > \.home-rail-tail \{ display: flex; \}/);
     assert.doesNotMatch(css, /\.home-rail-skel \{ animation: none/, 'the placeholder shimmers under Calm too (slower, by the loader)');
     assert.match(css, /#home-catchup \.stream-grid\[data-ovd-cols\], #home-catchup \.home-pastes-list\[data-ovd-cols\] \{ grid-template-columns: none !important; \}/);
-    // Recent Pastes rides the same rail on a phone (it was two cards a row with "Load 2 more", 2026-11-02).
+    // Recent Pastes rides the same rail (on a phone it was two cards a row with "Load 2 more", 2026-11-02).
     assert.match(css, /#home-catchup \.stream-grid, #home-catchup \.home-pastes-list \{\n\s+display: grid; grid-auto-flow: column;/);
     // A section passed over in a fling is shown: the observer counts "scrolled past", and a pause in scrolling sweeps.
     const fx = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'home-fx.js'), 'utf8');

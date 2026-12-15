@@ -1606,18 +1606,145 @@ function _renderHomePulse(p) {
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
         const ms = (p.moments || []).filter(m => m.thumbnail);
-        momentsSection.style.display = ms.length ? '' : 'none';
-        momentsRow.innerHTML = ms.map(m => `
-            <a class="moment-card" href="${esc(m.href)}" onclick="return handleLinkClick(event, '${esc(m.href)}')">
-                <img src="${esc(m.thumbnail)}" alt="" loading="lazy">
-                <div class="moment-overlay">
-                    <div class="moment-title">${esc(m.title)}</div>
-                    ${m.username ? `<div class="moment-user">${esc(m.display_name || m.username)}</div>` : ''}
-                </div>
-            </a>`).join('');
+        // The pulse is drawn twice (kept copy, then fresh): the same picks keep the row, and the cards it has loaded since.
+        const picks = ms.map((m) => m.href).join('|');
+        if (momentsRow.dataset.picks !== picks || !momentsRow.childElementCount) {
+            momentsRow.dataset.picks = picks;
+            momentsRow.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
+            homeMomentsStart(momentsRow, ms);
+        }
+        momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
-        if (window.OVRail && ms.length) OVRail.attach(momentsRow, { label: 'AI Moments' });
+        if (window.OVRail) OVRail.attach(momentsRow, { label: 'AI Moments' });
     }
+}
+
+/**
+ * AI Moments keeps going (12-15, the owner on the desktop home: "doesnt fill up or allow for load more"; it stopped at
+ * the AI's four picks with half the row empty). After the picks come the Moments feed's own pages (/api/content/moments:
+ * the AI's moments from streams, its recaps and clips, newest first), a page at a time as the reader nears the end of
+ * the row, the way Catch up's rails do (homeRailTail): a placeholder card at the end, watched against the row itself.
+ * When the feed has no more, one card to /moments. A moment already among the picks is not shown twice (the same
+ * recording and second, or the same title).
+ */
+const HOME_MOMENTS_PAGE = 12;
+const _homeMoments = { next: null, done: false, loading: false, seen: new Set(), io: null, row: null };
+function _homeMomentKeys(href, title) {
+    const keys = [];
+    const at = /\/(?:v|vod)\/(\d+)(?:\?t=(\d+))?/.exec(String(href || ''));
+    if (at) keys.push(`at:${at[1]}@${at[2] || 0}`);
+    else if (href) keys.push(`href:${href}`);
+    const t = String(title || '').trim().toLowerCase();
+    if (t) keys.push(`title:${t}`);
+    return keys;
+}
+/** One moment card (DOM, no markup strings): picture, title and who, a small label for a recap or a clip. */
+function homeMomentCard({ title, image, href, who, label }) {
+    const a = document.createElement('a');
+    a.className = 'moment-card';
+    a.href = href;
+    a.addEventListener('click', (e) => handleLinkClick(e, href));
+    const img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = image;
+    img.addEventListener('error', () => a.classList.add('is-nopic'), { once: true });
+    a.appendChild(img);
+    if (label) {
+        const k = document.createElement('span');
+        k.className = 'moment-kind';
+        k.textContent = label;
+        a.appendChild(k);
+    }
+    const o = document.createElement('div');
+    o.className = 'moment-overlay';
+    const t = document.createElement('div');
+    t.className = 'moment-title';
+    t.textContent = title || 'AI Moment';
+    o.appendChild(t);
+    if (who) {
+        const u = document.createElement('div');
+        u.className = 'moment-user';
+        u.textContent = who;
+        o.appendChild(u);
+    }
+    a.appendChild(o);
+    return a;
+}
+/** A feed item as a moment card's fields, or null (no picture, or already shown). */
+function _homeMomentFromFeed(i) {
+    if (!i) return null;
+    let image = i.image_url || i.thumbnail_url || '';
+    if (!/^https:\/\//.test(image)) return null;
+    // Media's thumbnails come at the card's size (its ?w= resizer); other pictures as they are.
+    if (/^https:\/\/openvibe\.media\/t\//.test(image) && !image.includes('?')) image += '?w=480&fmt=webp';
+    const href = i.moment_href || i.href;
+    if (!href) return null;
+    const keys = _homeMomentKeys(href, i.title);
+    if (keys.some((k) => _homeMoments.seen.has(k))) return null;
+    keys.forEach((k) => _homeMoments.seen.add(k));
+    const label = i.kind === 'recap' ? 'Recap' : i.kind === 'clip' || i.kind === 'aiclip' ? 'Clip' : '';
+    return { title: i.title, image, href, who: i.channel && (i.channel.display_name || i.channel.username), label };
+}
+function homeMomentsStart(row, picks) {
+    if (_homeMoments.io) { _homeMoments.io.disconnect(); _homeMoments.io = null; }
+    Object.assign(_homeMoments, { next: null, done: false, loading: false, seen: new Set(), row });
+    for (const m of picks) _homeMomentKeys(m.href, m.title).forEach((k) => _homeMoments.seen.add(k));
+    homeMomentsTail(row);
+}
+/** The end of the row: a placeholder that loads the next page as it nears, or, when the feed is done, the way to all of them. */
+function homeMomentsTail(row) {
+    for (const old of row.querySelectorAll(':scope > .home-rail-tail')) old.remove();
+    if (_homeMoments.io) { _homeMoments.io.disconnect(); _homeMoments.io = null; }
+    if (_homeMoments.done) {
+        if (!row.querySelector('.moment-card')) return;
+        const end = document.createElement('a');
+        end.className = 'moment-card home-rail-tail moment-end';
+        end.href = '/moments';
+        end.addEventListener('click', (e) => handleLinkClick(e, '/moments'));
+        end.innerHTML = '<span class="home-rail-end-icon" aria-hidden="true"><i class="fa-solid fa-arrow-right"></i></span><span>Every moment</span>';
+        row.appendChild(end);
+        return;
+    }
+    const skel = document.createElement('div');
+    skel.className = 'moment-card home-rail-tail moment-skel';
+    skel.setAttribute('aria-hidden', 'true');
+    row.appendChild(skel);
+    if (typeof IntersectionObserver !== 'function') return;
+    _homeMoments.io = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) homeMomentsMore(row); },
+        { root: row, rootMargin: '0px 80% 0px 0px', threshold: 0 });
+    _homeMoments.io.observe(skel);
+}
+async function homeMomentsMore(row) {
+    if (_homeMoments.loading || _homeMoments.done || _homeMoments.row !== row) return;
+    _homeMoments.loading = true;
+    let added = 0;
+    try {
+        // Up to three pages for one placeholder: a page whose every moment is already shown adds nothing to see.
+        for (let tries = 0; tries < 3 && !added && !_homeMoments.done; tries++) {
+            const q = `/api/content/moments?limit=${HOME_MOMENTS_PAGE}${_homeMoments.next ? `&cursor=${encodeURIComponent(_homeMoments.next)}` : ''}`;
+            const r = await fetch(q, { credentials: 'same-origin' });
+            if (!r.ok) throw new Error(String(r.status));
+            const d = await r.json();
+            if (_homeMoments.row !== row) return;
+            const cards = (d.items || []).map(_homeMomentFromFeed).filter(Boolean).map(homeMomentCard);
+            const tail = row.querySelector(':scope > .home-rail-tail');
+            for (const c of cards) row.insertBefore(c, tail);
+            added += cards.length;
+            _homeMoments.next = d.next || null;
+            if (!_homeMoments.next) _homeMoments.done = true;
+        }
+    } catch {
+        _homeMoments.done = true;   // the feed did not answer: the end card still leads to /moments
+    } finally {
+        _homeMoments.loading = false;
+    }
+    if (_homeMoments.row !== row) return;
+    homeMomentsTail(row);
+    const section = document.getElementById('home-moments-section');
+    if (section && row.querySelector('.moment-card:not(.home-rail-tail)')) section.style.display = '';
+    if (row._ovRail) row._ovRail.refresh();
 }
 
 /* ── "While you were away" digest (logged-in returning users) ── */
@@ -1831,6 +1958,7 @@ async function loadHomeTrending() {
                     </a>`;
             }).join('');
             if (window.OVDensity) OVDensity.attach(grid, { key: 'trending', header });
+            homeRailArrows(grid);   // a rail with no pager: its arrows here
         };
         await apiSWR('/content/feed?type=all&sort=top&window=week&limit=24', render, { ttl: 300000 });
     } catch { /* the row stays hidden */ }
@@ -2535,13 +2663,31 @@ function homeRailAutofill(rail) {
 }
 
 /**
- * True when the grid is a row that scrolls sideways: features/home.css makes Catch up's grids one under
- * @media (max-width: 759px). Asked of the media query, not the grid's computed overflow: that read recalculated the page's
- * style right after the cards went in (11-20: 240 ms at 4x CPU in a profile of the home's load).
+ * True when the grid is a row that scrolls sideways: features/home.css makes every Catch up grid one, at every width
+ * since 12-15 (it was phones only; the owner on the desktop home: "a lot of sections missing navigation arrows").
+ * Asked of where the grid is, never of its computed overflow: that read recalculated the page's style right after the
+ * cards went in (11-20: 240 ms at 4x CPU in a profile of the home's load).
  */
-const HOME_RAIL_SIDEWAYS_MQ = '(max-width: 759px)';
 function homeRailSideways(grid) {
-    try { return !!grid && !!grid.closest('#home-catchup') && window.matchMedia(HOME_RAIL_SIDEWAYS_MQ).matches; } catch { return false; }
+    try { return !!grid && !!grid.closest('#home-catchup'); } catch { return false; }
+}
+/** The section header above a rail (the rail's arrows wrap the grid in an .ov-rail box). */
+function homeRailHeader(grid) {
+    const box = grid && grid.parentElement && grid.parentElement.classList.contains('ov-rail') ? grid.parentElement : grid;
+    return box ? box.previousElementSibling : null;
+}
+/**
+ * The shared rail's arrows, edge fades and position bar (public/js/ov-rail.js) on a Catch up row, where there is a
+ * mouse: a touch screen swipes, and keeps the row as it was (no mask over its cards, no bar under them).
+ */
+const HOME_RAIL_ARROWS_MQ = '(hover: hover) and (pointer: fine)';
+function homeRailArrows(grid) {
+    if (!grid || !window.OVRail || !homeRailSideways(grid)) return;
+    try { if (!window.matchMedia(HOME_RAIL_ARROWS_MQ).matches) return; } catch { return; }
+    const h2 = homeRailHeader(grid) && homeRailHeader(grid).querySelector('h2');
+    const kicker = h2 && h2.querySelector('.section-kicker');
+    const label = h2 ? h2.textContent.replace(kicker ? kicker.textContent : '', '').trim() : '';
+    OVRail.attach(grid, { label });
 }
 /** Cards a sideways rail asks for at a time: a few swipes' worth. */
 const HOME_RAIL_BATCH = 6;
@@ -2558,7 +2704,8 @@ function homeRailTail(rail, left) {
     if (rail.tailObserver) { rail.tailObserver.disconnect(); rail.tailObserver = null; }
     if (left < 0) return;
     if (left === 0) {
-        const all = grid.previousElementSibling && grid.previousElementSibling.querySelector('a.section-action[href]');
+        const header = homeRailHeader(grid);
+        const all = header && header.querySelector('a.section-action[href]');
         if (!all || !rail.shown) return;
         const href = all.getAttribute('href');
         const end = document.createElement('a');
@@ -2607,7 +2754,7 @@ function renderHomePagination(containerId, rail) {
     const left = Math.max(0, rail.total - rail.shown);
     // A rail that scrolls sideways (Catch up on a phone) loads its next cards by itself as the reader swipes toward its
     // end: a button under the row added cards off screen, at the far end, two at a time (the owner, 2026-11-01).
-    if (homeRailSideways(rail.grid)) { el.innerHTML = ''; el.style.display = 'none'; homeRailTail(rail, left); return; }
+    if (homeRailSideways(rail.grid)) { el.innerHTML = ''; el.style.display = 'none'; homeRailTail(rail, left); homeRailArrows(rail.grid); return; }
     homeRailTail(rail, -1);
     // These containers ship with an inline display:none — the old pager unhid them itself, and
     // this one has to as well or the button renders into a hidden box and nobody ever sees it.
@@ -2705,8 +2852,11 @@ function _renderHomeStar(data) {
     const pick = s.pick || null;
     // Who picked them and when the next star lands are two separate facts, each kept on one line:
     // as one uppercase run the countdown broke in half ("NEXT STAR / IN 3H") on a phone.
+    // When they were last live rides the panel's meta line (12-15, the owner: "make overall better use of space"); with no
+    // reason to show it keeps its own line under the bio.
+    const lastLive = !s.live && s.last_live_at ? `<span class="star-why-last"><i class="fa-regular fa-clock"></i> Last live ${esc(timeAgo(s.last_live_at))}</span>` : '';
     const why = pick && (pick.headline || pick.reason)
-        ? `<div class="star-why">${pick.headline ? `<div class="star-why-head">${esc(pick.headline)}</div>` : ''}${pick.reason ? `<div class="star-why-body">${esc(pick.reason)}</div>` : ''}<div class="star-why-meta"><span><i class="fa-solid fa-sparkles"></i> ${pick.by === 'ai' ? 'Picked by OpenVibe\'s AI' : 'Picked on the numbers'}</span>${pick.next_at ? `<span class="star-why-next"><i class="fa-regular fa-clock"></i> Next star ${esc(_starCountdown(pick.next_at))}</span>` : ''}</div></div>`
+        ? `<div class="star-why">${pick.headline ? `<div class="star-why-head">${esc(pick.headline)}</div>` : ''}${pick.reason ? `<div class="star-why-body">${esc(pick.reason)}</div>` : ''}<div class="star-why-meta"><span><i class="fa-solid fa-sparkles"></i> ${pick.by === 'ai' ? 'Picked by OpenVibe\'s AI' : 'Picked on the numbers'}</span>${pick.next_at ? `<span class="star-why-next"><i class="fa-solid fa-hourglass-half"></i> Next star ${esc(_starCountdown(pick.next_at))}</span>` : ''}${lastLive}</div></div>`
         : '';
     const chips = [
         foreign ? `<span class="star-chip pink">${esc(lang.flag)} Streams in ${esc(lang.name)}</span>` : '',
@@ -2715,7 +2865,7 @@ function _renderHomeStar(data) {
         (s.follower_count > 0) ? `<span class="star-chip gold"><i class="fa-solid fa-heart"></i> ${esc(String(s.follower_count))} follower${s.follower_count === 1 ? '' : 's'}</span>` : '',
     ].filter(Boolean).join('');
     const isLive = !!s.live;
-    const offline = !isLive && s.last_live_at ? `<div class="star-offline"><i class="fa-regular fa-clock"></i><span>Last live ${esc(timeAgo(s.last_live_at))} — follow to get pinged next time.</span></div>` : '';
+    const offline = !isLive && s.last_live_at && !why ? `<div class="star-offline"><i class="fa-regular fa-clock"></i><span>Last live ${esc(timeAgo(s.last_live_at))} — follow to get pinged next time.</span></div>` : '';
     const liveCard = isLive ? `<div class="star-live-card">${streamCardHTML(s.live, true)}</div>` : '';
     sec.innerHTML = `
         <div class="section-header">
