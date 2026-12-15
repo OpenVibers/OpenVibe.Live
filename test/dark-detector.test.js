@@ -40,4 +40,8 @@ assert.strictEqual(ctx.lightOf(frame([[0.5, 60], [0.5, 150]])), 'ok');
 assert.strictEqual(ctx.lightOf(18), 'dark');
 assert.strictEqual(ctx.lightOf(22), 'ok');
 assert.strictEqual(ctx.lightOf(null), 'ok', 'nothing known is never dark');
+// Firefox and Safari (no ImageCapture) read the frame from the page's own video of the camera, not the average alone;
+// a frame that said fine is believed for a minute.
+assert.ok(/if \(typeof ImageCapture === 'undefined'\) \{[\s\S]{0,400}getVideoTracks\(\)\.includes\(track\)[\s\S]{0,700}_bcLumaStats/.test(src), 'no ImageCapture: the page\'s own video of the camera');
+assert.ok(/ss\._lightOkUntil = Date\.now\(\) \+ 60000;/.test(src) && /Date\.now\(\) < \(ss\._lightOkUntil \|\| 0\)\) state = 'ok';/.test(src), 'believed for a minute');
 console.log('dark detector: a dim room with something lit is fine; very dark only when nothing is lit');

@@ -2471,6 +2471,9 @@ function _watchBroadcastLight(ss) {
             const current = ss.localStream && ss.localStream.getVideoTracks()[0];
             if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) { if (ss._lightTrack === track) _stopBroadcastLight(ss); return; }
             let state = document.hidden && d.state === 'black' ? 'ok' : d.state;
+            // A frame from the camera said fine a moment ago: the watch is not asked again for a minute (12-15: stream 3364
+            // checked and dropped the same "dark" every 5-10 s for an hour).
+            if ((state === 'black' || state === 'dark') && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
             // Black or dark is checked against a frame taken from the camera itself before anyone is told (12-14: five of
             // the owner's streams said "only black" a few minutes in while his studio showed the picture). The watch reads
             // its own unseen video element, and an element that has no frame to give reads as black.
@@ -2481,6 +2484,7 @@ function _watchBroadcastLight(ss) {
                 if (seen == null && typeof ImageCapture !== 'undefined') return;
                 if (seen != null && _bcLightOf(seen) === 'ok') {
                     _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
+                    ss._lightOkUntil = Date.now() + 60000;
                     _stopBroadcastLight(ss);   // a fresh watch on the next tick, with a new element
                     return;
                 }
@@ -2511,7 +2515,23 @@ function _bcLightPreview(track) {
  *  average and how bright its brightest tenth and twentieth are), or null where the browser cannot say (no ImageCapture,
  *  as on iPhones; a frame that will not come within 1.5 s). */
 async function _bcCameraLuma(track) {
-    if (!track || track.readyState !== 'live' || typeof ImageCapture === 'undefined') return null;
+    if (!track || track.readyState !== 'live') return null;
+    // 12-15: Firefox and Safari have no ImageCapture, so their warnings went out on the shared watch's average alone (the
+    // owner's laptop in Firefox: "very dark" over his face, averages 14-27). There the frame is read from the page's own
+    // video that shows this camera (a stream from this browser: the canvas can read it).
+    if (typeof ImageCapture === 'undefined') {
+        const v = Array.from(document.querySelectorAll('video')).find((x) => {
+            const so = x.srcObject;
+            return so && typeof so.getVideoTracks === 'function' && so.getVideoTracks().includes(track) && x.readyState >= 2 && x.videoWidth > 0;
+        });
+        if (!v) return null;
+        try {
+            const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+            const g = c.getContext('2d', { willReadFrequently: true });
+            g.drawImage(v, 0, 0, 32, 18);
+            return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
+        } catch { return null; }
+    }
     try {
         const grab = new ImageCapture(track).grabFrame();
         const bmp = await Promise.race([grab, new Promise((r) => setTimeout(() => r(null), 1500))]);
