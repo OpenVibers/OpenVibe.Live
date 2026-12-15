@@ -76,6 +76,15 @@ async function documentFor(kind, row) {
     if (owner) facets.channel = owner.username;
     if (stream && stream.category) facets.category = String(stream.category).slice(0, 200);
     if (kind === 'clip') { facets.ai_clip = aiClip; if (row.vod_id != null) facets.vod_id = String(row.vod_id); }
+    // 12-15 (the owner on openvibe.video's "Elsewhere on OpenVibe": "previews don't work … add … user details"): its
+    // picture at card size (Media's WebP; Search passes facets.image on as a result's image, openvibe.media only) and
+    // who it is by, by name.
+    const pic = row.thumbnail_url ? require('../media-client').publicUrl(String(row.thumbnail_url)) : null;
+    if (pic && /^https:\/\/openvibe\.media\/[^\s"'<>?]+$/.test(pic)) {
+        const sized = `${pic}?w=320&fmt=webp`;
+        if (sized.length <= 200) facets.image = sized;
+    }
+    if (name) facets.author = String(name).slice(0, 200);
     const reasons = [...(aiClip ? ['ai_unreviewed'] : []), ...(stream && stream.is_nsfw ? ['sensitive'] : [])];
     const doc = {
         owner: 'live', type: kind, id: String(row.id), deleted: false, visibility: 'public',
