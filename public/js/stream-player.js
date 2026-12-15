@@ -1377,6 +1377,9 @@ async function initWebRTC(stream) {
             hint: 'If this hangs, the websocket path or stream service may be unavailable.',
         });
 
+        // The media library loads while the socket connects (12-15): it was imported only after the server's
+        // sfu-viewer-ready, a download and a compile on the way to a phone's first frame.
+        loadMediasoupClient().catch(() => {});
         // Connect to the broadcast signaling relay as a viewer
         const host = window.location.hostname;
         const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -1831,6 +1834,11 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
     // Declared out here: the catch below closes it (a const inside the try was out of the catch's scope, so a
     // failed setup threw a ReferenceError there and never re-watched or showed an error).
     let recvTransport = null;
+    // The transport is asked for now, while the media library loads (12-15, a phone viewer's first frame: 11-15 s at
+    // 150 ms; the library, the transport, then each track's consume came one after another, a round trip each). Its
+    // answer is waited for at step 3; a setup that fails first lets the request time out quietly.
+    const transportReq = _sfuViewerRequest(ws, 'sfu-viewer-create-transport', 'sfu-viewer-transport-created');
+    transportReq.catch(() => {});
     try {
         // Step 1: Load mediasoup-client
         updateStatus('Starting playback', {
@@ -1853,7 +1861,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             detail: 'Negotiating ICE and DTLS with the SFU so media can flow to this viewer.',
             hint: 'If this takes too long, TURN / firewall / ICE connectivity is the first thing to inspect.',
         });
-        const transportParams = await _sfuViewerRequest(ws, 'sfu-viewer-create-transport', 'sfu-viewer-transport-created');
+        const transportParams = await transportReq;
 
         // Step 4: Create the local RecvTransport
         let iceServers = sanitizeIceServers(transportParams.iceServers);
@@ -2031,12 +2039,16 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
 
         let consumedCount = 0;
         let videoCodec = '';   // what the SFU negotiated for this viewer's video (e.g. "video/H264")
-        for (const prod of producers) {
-            const consumerParams = await _sfuViewerRequest(ws, 'sfu-viewer-consume', 'sfu-viewer-consumed', {
-                transportId: recvTransport.id,
-                producerId: prod.id,
-                rtpCapabilities: device.rtpCapabilities,
-            });
+        // Every track's consume is asked for at once, each answer matched by its producer (12-15: the sound waited for
+        // the picture's round trip); they are set up in order as before.
+        const consumeReqs = producers.map((prod) => _sfuViewerRequest(ws, 'sfu-viewer-consume', 'sfu-viewer-consumed', {
+            transportId: recvTransport.id,
+            producerId: prod.id,
+            rtpCapabilities: device.rtpCapabilities,
+        }, (m) => m.producerId === prod.id));
+        consumeReqs.forEach((r) => r.catch(() => {}));
+        for (const [i, prod] of producers.entries()) {
+            const consumerParams = await consumeReqs[i];
 
             const consumer = await recvTransport.consume({
                 id: consumerParams.id,
@@ -2281,7 +2293,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
  * Send a signaling message and wait for a specific response type.
  * Returns the response message payload.
  */
-function _sfuViewerRequest(ws, sendType, expectType, extra = {}) {
+function _sfuViewerRequest(ws, sendType, expectType, extra = {}, match = null) {
     return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
             cleanup();
@@ -2291,7 +2303,8 @@ function _sfuViewerRequest(ws, sendType, expectType, extra = {}) {
         const handler = (e) => {
             try {
                 const msg = JSON.parse(e.data);
-                if (msg.type === expectType) {
+                // `match` picks this request's answer when several of one type are in flight (the tracks' consumes).
+                if (msg.type === expectType && (!match || match(msg))) {
                     cleanup();
                     resolve(msg);
                 } else if (msg.type === 'sfu-viewer-error') {
