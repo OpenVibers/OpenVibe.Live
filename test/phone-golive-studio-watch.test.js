@@ -25,7 +25,8 @@ assert.ok(!/#page-broadcast \.gl \{ padding-bottom: (92|72)px; \}/.test(bcss), '
 assert.ok(!/\.gl-folds \{ padding-bottom: 76px; \}/.test(bcss), 'no second clearance under the folds');
 assert.ok(bcss.includes('body:not(.bc-studio-on) #page-broadcast .broadcast-layout:has(#bc-stream-manager:not([style*="display: none"])) { height: auto; min-height: 0; overflow: visible; }'),
     'setting up, the layout is not a screen-high box');
-assert.ok(bcss.includes('body:not(.bc-studio-on) #page-broadcast .broadcast-main:has(> #bc-stream-manager:not([style*="display: none"])) { flex: none; overflow: visible; padding-bottom: 0; }'),
+// 12-15: and the whole width (in a phone held sideways the layout is a row, where flex: none shrank it to 349 px).
+assert.ok(bcss.includes('body:not(.bc-studio-on) #page-broadcast .broadcast-main:has(> #bc-stream-manager:not([style*="display: none"])) { flex: none; overflow: visible; padding-bottom: 0; width: 100%; }'),
     'setting up, the page scrolls, not a box inside it');
 assert.ok(/body:not\(\.bc-studio-on\):not\(\.bc-testing\):has\(#page-broadcast\.active #gl-go-bar\) \{ padding-bottom: calc\(var\(--ovnav-appbar-h, 0px\) \+ 69px/.test(bcss),
     'the room for the bar is at the end of the document, under the footer');

@@ -25,18 +25,20 @@ assert.ok(golive.indexOf('_glTestStop(true);') > 0 && golive.indexOf('_glTestSto
 const stop = ws.slice(ws.indexOf('function _glPreviewStop() {'), ws.indexOf('\n}\n', ws.indexOf('function _glPreviewStop() {')));
 assert.ok(stop.includes('if (_glT.rec) _glTestStop(true);'), 'the preview letting go ends a running test');
 
-// The button: under Go live, not for a screen share (the browser picks the screen only when going live).
+// The button: under Go live, not for a screen share (the browser picks the screen only when going live). 12-15 (the owner:
+// "The preview and test features suck … doesn't show you how the stream will look"): it is Preview now, the full-screen
+// viewer page with a switch to the studio (golive-viewer-preview); the recorded test stays for the old entry.
 const panel = ws.slice(ws.indexOf('function _wsRenderPanel()'), ws.indexOf('\n}\n', ws.indexOf('function _wsRenderPanel()')));
-assert.ok(/\$\{browserMode === 'screen' \? '' : `<button type="button" class="gl-test-btn" id="gl-test-btn" onclick="_glTestPrivately\(\)">/.test(panel), 'the button, except for a screen share');
+assert.ok(/\$\{browserMode === 'screen' \? '' : `<button type="button" class="gl-test-btn" id="gl-test-btn" onclick="_glPreviewOpen\(\)">/.test(panel), 'the button, except for a screen share');
 assert.ok(panel.indexOf('id="gl-test-btn"') > panel.indexOf('id="bc-ws-golive-btn"'), 'under Go live');
 
 // 12-08 walk: pressed before the camera was on, the test turns it on (the press is the person's own) and records once the
 // preview holds it; never twice, and the label comes back when the camera cannot open.
 assert.ok(/perm\.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT\.pending/.test(block), 'it turns the camera on itself, once');
 assert.ok(block.includes("_glTestLabel('Turning on the camera…')"), 'and says so');
-assert.ok(/if \(_glT\.pending\) \{ _glT\.pending = false; _glTestLabel\('Test privately'\); \}/.test(block), 'a camera that never opens gives the button back');
+assert.ok(/if \(_glT\.pending\) \{ _glT\.pending = false; _glTestLabel\('Preview'\); \}/.test(block), 'a camera that never opens gives the button back (Preview since 12-15)');
 const opened = ws.slice(ws.indexOf('_glPv.stream = stream;'), ws.indexOf('_glPv.stream = stream;') + 400);
-assert.ok(opened.includes('if (_glT.pending) { _glT.pending = false; setTimeout(_glTestPrivately, 400); }'), 'the test starts when the preview has the camera');
+assert.ok(opened.includes("if (_glT.pending) { const what = _glT.pending; _glT.pending = false; setTimeout(what === 'preview' ? _glPreviewOpen : _glTestPrivately, 400); }"), 'the Preview (or the old test) opens when the card has the camera');
 
 console.log('golive-test-privately: all passed');
 
