@@ -50,12 +50,21 @@
         }
         return box;
     }
+    // How soon to ask again (12-15, the owner: "improve resource usage"): every viewer of every channel asked every 3 s,
+    // in a background tab too, though nearly every channel has no round (15 requests in 45 s per viewer). Now: 3 s while
+    // entries generate, 5 s while the vote is open, 20 s with no round or after one; never while the tab is hidden; at
+    // once on another channel or stream, or when the tab comes back.
+    let nextAt = 0, askedFor = '', asking = false;
+    const SOON = { pending: 3000, closing: 3000, open: 5000 };
     async function refresh() {
         const username = typeof currentChannelUsername === 'string' ? currentChannelUsername : null;
         if (!username || !location.pathname.startsWith('/@')) return;
+        asking = true;
+        let wait = 20000;
         try {
             const { poll } = await api(`/bench-stream/channel/${encodeURIComponent(username)}`);
             if (username !== currentChannelUsername || !location.pathname.startsWith('/@')) return;
+            if (poll && SOON[poll.status]) wait = SOON[poll.status];
             if (!poll || poll.status === 'failed' || (typeof currentStreamId !== 'undefined' && Number(currentStreamId) !== poll.stream_id)) {
                 panel.hidden = true; shown = ''; return;
             }
@@ -74,8 +83,15 @@
             panel.append(title, prompt, state);
             if (poll.entries) for (const [i, entry] of poll.entries.entries()) panel.append(entryView(entry, i + 1));
             panel.hidden = false;
-        } catch { /* Chat and the stream stay usable while Bench is unavailable. */ }
+        } catch { /* Chat and the stream stay usable while Bench is unavailable. */ } finally { asking = false; nextAt = Date.now() + wait; }
     }
-    refresh();
-    setInterval(refresh, 3000);
+    const here = () => `${typeof currentChannelUsername === 'string' ? currentChannelUsername : ''}|${typeof currentStreamId !== 'undefined' ? currentStreamId : ''}|${location.pathname.startsWith('/@')}`;
+    function check() {
+        if (document.hidden || asking) return;
+        const now = here();
+        if (now !== askedFor || Date.now() >= nextAt) { askedFor = now; refresh(); }
+    }
+    check();
+    setInterval(check, 1000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { nextAt = 0; check(); } });
 })();
