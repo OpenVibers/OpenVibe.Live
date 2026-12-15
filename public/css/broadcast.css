@@ -1913,6 +1913,30 @@ body:not(.ws-has-powerchat) .bc-ws-pc-only { display: none !important; }
 .bc-light-note[data-state="black"] i { color: #f87171; }
 @keyframes bcLightIn { from { opacity: 0; transform: translate(-50%, 6px); } }
 html[data-ov-motion="off"] .bc-light-note { animation: none; }
+/* The notes over the picture, one stack (12-14): what the camera sees and the offer to save the stream on this device
+   (broadcast.js _bcNotes, _bcRecOffer), one above the other, never over each other. */
+.bc-notes {
+    position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 6;
+    display: flex; flex-direction: column; gap: 8px; width: max-content; max-width: min(92%, 460px);
+}
+.bc-notes > .bc-light-note { position: static; left: auto; bottom: auto; transform: none; width: auto; max-width: none; animation-name: bcNoteIn; }
+@keyframes bcNoteIn { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } }
+.bc-rec-offer { align-items: flex-start; border-color: color-mix(in srgb, var(--accent, #60a5fa) 60%, transparent); }
+.bc-rec-offer i { color: var(--accent, #60a5fa); margin-top: 2px; }
+.bc-rec-offer[data-state="saving"] { align-items: center; }
+.bc-rec-offer[data-state="saving"] i { color: var(--live-red, #ef4444); margin-top: 0; }
+.bc-rec-words { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.bc-rec-offer[data-state="saving"] .bc-rec-words { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.bc-rec-words b { font-size: 0.92rem; }
+.bc-rec-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.bc-rec-offer[data-state="saving"] .bc-rec-acts { margin-top: 0; }
+.bc-rec-acts button {
+    min-height: 36px; padding: 0 14px; border-radius: 999px; font: inherit; font-weight: 600; cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.24); background: rgba(255, 255, 255, 0.08); color: #f1f5f9;
+}
+.bc-rec-acts .bc-rec-yes { background: var(--accent, #3b82f6); border-color: transparent; color: var(--on-accent, #fff); }
+.bc-rec-acts button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+@media (pointer: coarse) { .bc-rec-acts button { min-height: 44px; } }
 
 /* The camera cannot be opened yet (broadcast-devices.js _glMarkPreflight, ui-note #615): the line says so, the rows wait. */
 .bc-preflight[data-blocked] ul { opacity: .45; }

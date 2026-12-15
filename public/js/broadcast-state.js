@@ -177,23 +177,23 @@ function startTrackKeepalive(streamId) {
             return;
         }
 
-        if (mobile) {
-            // A camera the streamer turned off sends no frames on purpose.
-            if (!videoTrack.enabled) { lastSuccessfulFrame = Date.now(); watchdogTriggered = false; lastFrameCount = null; return; }
-            const count = _trackFrameCount(videoTrack);
-            if (count != null) {
-                if (lastFrameCount == null || count !== lastFrameCount) { lastSuccessfulFrame = Date.now(); watchdogTriggered = false; }
-                lastFrameCount = count;
-                const deadDuration = Date.now() - lastSuccessfulFrame;
-                if (deadDuration >= WATCHDOG_DEAD_THRESHOLD_MS && !watchdogTriggered) {
-                    watchdogTriggered = true;
-                    console.warn(`[Broadcast] Watchdog: no camera frames for ${(deadDuration / 1000).toFixed(1)}s — triggering recovery`);
-                    scheduleMediaRecovery(streamId, 'no camera frames (watchdog)');
-                }
-                return;
+        // A camera the streamer turned off sends no frames on purpose.
+        if (mobile && !videoTrack.enabled) { lastSuccessfulFrame = Date.now(); watchdogTriggered = false; lastFrameCount = null; return; }
+        // The camera's own frame count, wherever the browser keeps one (12-14: every computer grabbed a whole frame a second
+        // for the whole stream, a copy off the GPU each time; laptops run on batteries too). A frame grab is the fallback.
+        const count = videoTrack.enabled ? _trackFrameCount(videoTrack) : null;
+        if (count != null) {
+            if (lastFrameCount == null || count !== lastFrameCount) { lastSuccessfulFrame = Date.now(); watchdogTriggered = false; }
+            lastFrameCount = count;
+            const deadDuration = Date.now() - lastSuccessfulFrame;
+            if (deadDuration >= WATCHDOG_DEAD_THRESHOLD_MS && !watchdogTriggered) {
+                watchdogTriggered = true;
+                console.warn(`[Broadcast] Watchdog: no camera frames for ${(deadDuration / 1000).toFixed(1)}s — triggering recovery`);
+                scheduleMediaRecovery(streamId, 'no camera frames (watchdog)');
             }
-            if (ticks++ % MOBILE_GRAB_EVERY_TICKS) return;
+            return;
         }
+        if (mobile && ticks++ % MOBILE_GRAB_EVERY_TICKS) return;
 
         if (!capture) return;
         capture.grabFrame()

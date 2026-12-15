@@ -1730,6 +1730,8 @@ function _glPreviewWatch() {
         _glPreviewSync();
     });
     _glPv.timer = setInterval(() => {
+        // Under the studio (live) the setup page is not on screen: nothing to keep in step until it is back (12-14).
+        if (document.body.classList.contains('bc-studio-on') || document.hidden) return;
         _glPreviewSync();
         // Off the page for good: nothing left to watch.
         if (!document.getElementById('gl-preview') && !_glPv.stream) { clearInterval(_glPv.timer); _glPv.timer = 0; }

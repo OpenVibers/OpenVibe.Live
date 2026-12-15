@@ -2318,6 +2318,7 @@ function cleanupStream(streamId) {
     if (ss.localStream) { ss.localStream.getTracks().forEach(t => t.stop()); ss.localStream = null; }
     _stopBroadcastLight(ss);
     _teardownAudioMixer(ss);
+    clearTimeout(ss._vodWatch); _bcRecOffer(streamId, null);   // the recording offer goes with the stream
     stopRobotStreamerRestream(streamId, { quiet: true }).catch(() => {});
     _cleanupSfuProduce(streamId);
 
@@ -2420,6 +2421,7 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
  * the studio says so on the preview when it is black or very dark, and tells the server, which tells viewers when the
  * picture is all black. A camera switch is a new stream: the watcher follows it.
  */
+const BC_LIGHT_READ = { everyMs: 2500, holdMs: 5000 };   // the light watch: a reading every 2.5 s, a change said once it held 5 s
 function _watchBroadcastLight(ss) {
     if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
     const stream = ss.localStream;
@@ -2428,12 +2430,17 @@ function _watchBroadcastLight(ss) {
     // The camera, not the stream (12-14, the owner: "it says the stream's black when it isn't … after I flipped camera"):
     // a flip swaps the track inside the same stream (switchCamera: removeTrack, addTrack), and the watcher kept reading
     // the stopped one, whose frames read as black. A new or ended track starts a new watch.
-    if (ss._lightStream === stream && ss._lightTrack === track && track.readyState === 'live') return;
+    // 12-14 (the owner: "my gf's phone got so hot"): the watch read its own hidden copy of the camera, a second video
+    // pipeline for the whole stream. When the studio's preview shows this camera, it reads that instead; and it reads
+    // every 2.5 s (a full frame copied off the GPU each time), saying a change once it has held 5 s.
+    const source = _bcLightPreview(track) || stream;
+    if (ss._lightStream === stream && ss._lightTrack === track && ss._lightSource === source && track.readyState === 'live') return;
     _stopBroadcastLight(ss);
     ss._lightStream = stream;
     ss._lightTrack = track;
+    ss._lightSource = source;
     try {
-        ss._stopLight = OVCapture.light(stream, async (d) => {
+        ss._stopLight = OVCapture.light(source, async (d) => {
             // 12-13: with its tab hidden the studio may not see its own picture (a page in the background can stop drawing
             // it), so it never says black then; and it says its light again every 15 s, so a server that missed a change
             // (a reconnect, a dropped message) hears it. Stream 3321 stayed "black" for its viewers over a picture.
@@ -2467,8 +2474,15 @@ function _watchBroadcastLight(ss) {
             } else if (now - (ss._lightSentAt || 0) < 15000) return;
             const ws = ss.signalingWs;
             if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state })); ss._lightSentAt = now; } catch { /* the next tick */ } }
-        });
+        }, BC_LIGHT_READ);
     } catch { ss._stopLight = null; }
+}
+/** The studio's own preview when it is on screen, playing and showing this camera: the light watch reads it. */
+function _bcLightPreview(track) {
+    const pv = document.getElementById('bc-video-preview');
+    if (!pv || pv.paused || !pv.srcObject || typeof pv.srcObject.getVideoTracks !== 'function') return null;
+    if (pv.srcObject.getVideoTracks()[0] !== track || !pv.isConnected || pv.offsetParent === null) return null;
+    return pv;
 }
 
 /** How bright the camera's current frame is, taken from the track itself (ImageCapture), 0-255, or null where the browser
@@ -2525,17 +2539,34 @@ function _stopBroadcastLight(ss) {
     // A watcher that stops takes its black with it (12-13): the server and viewers never keep a claim nobody makes.
     const ws = ss.signalingWs;
     if (ss._lightState === 'black' && ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: 'ok' })); } catch { /* gone */ } }
-    ss._stopLight = null; ss._lightStream = null; ss._lightTrack = null; ss._lightState = ''; ss._lightSentAt = 0;
+    ss._stopLight = null; ss._lightStream = null; ss._lightTrack = null; ss._lightSource = null; ss._lightState = ''; ss._lightSentAt = 0;
     _showBroadcastLightNote('ok');
 }
 
 /** The studio's own words on its preview: what the camera shows and what to try. 'ok' takes them away. */
-function _showBroadcastLightNote(state) {
+/**
+ * The studio's notes over the picture (what the camera sees, the recording offer), one stack: at the foot of the preview,
+ * and in the phone studio at the top under its bar. Empty, it goes.
+ */
+function _bcNotes(make) {
+    let box = document.getElementById('bc-notes');
+    if (box || !make) return box;
     const container = document.querySelector('.bc-video-container');
+    if (!container) return null;
+    box = document.createElement('div');
+    box.id = 'bc-notes';
+    box.className = 'bc-notes';
+    container.appendChild(box);
+    return box;
+}
+function _bcNotesTidy() { const box = _bcNotes(false); if (box && !box.children.length) box.remove(); }
+
+function _showBroadcastLightNote(state) {
     let note = document.getElementById('bc-light-note');
-    if (state !== 'black' && state !== 'dark') { if (note) note.remove(); return; }
-    if (!container) return;
+    if (state !== 'black' && state !== 'dark') { if (note) { note.remove(); _bcNotesTidy(); } return; }
     if (!note) {
+        const box = _bcNotes(true);
+        if (!box) return;
         note = document.createElement('div');
         note.id = 'bc-light-note';
         note.className = 'bc-light-note';
@@ -2543,7 +2574,7 @@ function _showBroadcastLightNote(state) {
         const icon = document.createElement('i'); icon.setAttribute('aria-hidden', 'true');
         const words = document.createElement('span');
         note.append(icon, words);
-        container.appendChild(note);
+        box.prepend(note);
     }
     note.dataset.state = state;
     note.querySelector('i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
@@ -2568,9 +2599,13 @@ function _bcFreezeTick() {
     const ss = getActiveStreamState();
     if (!ss) return;
     _watchBroadcastLight(ss);
+    if (document.hidden) return;   // the watch waits too (a phone pauses a background tab's camera on purpose)
     const sfuState = _sfuProduceStates.get(broadcastState.activeStreamId);
     const producer = sfuState && sfuState.videoProducer;
-    if (!producer || producer.closed || typeof producer.getStats !== 'function') { _bcFreezeWatch(ss, sfuState, null); return; }
+    // The camera's frame count is read every second (a property); the encoder's stats every other second (12-14: the
+    // phone's battery), which still sees a stuck encoder within its 4 s.
+    ss._fzTicks = (ss._fzTicks || 0) + 1;
+    if (!producer || producer.closed || typeof producer.getStats !== 'function' || ss._fzTicks % 2) { _bcFreezeWatch(ss, sfuState, null); return; }
     if (ss._fzStatsPending) return;
     ss._fzStatsPending = true;
     producer.getStats().then((report) => {
@@ -2861,9 +2896,12 @@ function startVodRecording(streamId) {
     if (ss.vodServerRecording) return;   // server ingest is recording this stream — no browser chunks
     if (ss.vodOff) return;               // the channel records nothing
     // This recorder is only the fallback for a stream the server does not record itself (Media ingest from the SFU):
-    // a second encode of the camera on the streamer's device, and a 30 s slice uploaded only to be dropped. Ask first;
-    // start it only when the server still is not recording after a short wait, or could not be asked.
+    // a second encode of the camera on the streamer's device for the whole stream. It is the streamer's choice (12-14, the
+    // owner: "My gf's phone got so hot … It should be opt-in though, if they want to record using their phone if the
+    // server's offline. But it shouldn't even offer that option if the server's handling it anyway"): the server is asked
+    // first; only while it is not recording does the studio offer it (_bcRecOffer), and only a yes starts it.
     if (ss.vodAsk !== 'done') { if (!ss.vodAsk) { ss.vodAsk = 'asking'; _vodAskServer(streamId, 0); } return; }
+    if (!ss.vodDevice) return;
     try {
         const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
         if (!mimeType) { console.warn('[VOD] No supported codec'); return; }
@@ -2895,18 +2933,84 @@ function startVodRecording(streamId) {
 
 const VOD_ASK_TRIES = 4;          // 0, 8, 16, 24 s after going live: the server opens its recording within seconds
 const VOD_ASK_EVERY_MS = 8000;
+const VOD_WATCH_EVERY_MS = 30000;   // while the server is not recording: asked again, and the offer goes once it is
 async function _vodAskServer(streamId, attempt) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.localStream || !ss.streamData) return;
     let st = null;
     try { st = await api(`/vods/stream/${ss.streamData.id}/recording`); } catch { st = null; }
     if (getStreamState(streamId) !== ss || !ss.localStream) return;
-    if (st && st.recording === false) { ss.vodOff = true; ss.vodAsk = 'done'; console.log('[VOD] This channel records nothing — no browser recording'); return; }
-    if (st && st.server) { ss.vodServerRecording = true; ss.vodAsk = 'done'; console.log('[VOD] Server-side recording active — no browser recording'); return; }
-    if (st && attempt + 1 < VOD_ASK_TRIES) { setTimeout(() => _vodAskServer(streamId, attempt + 1), VOD_ASK_EVERY_MS); return; }
+    if (st && st.recording === false) { ss.vodOff = true; ss.vodAsk = 'done'; _bcRecOffer(streamId, null); console.log('[VOD] This channel records nothing — no browser recording'); return; }
+    if (st && st.server) {
+        ss.vodServerRecording = true; ss.vodAsk = 'done';
+        _bcRecOffer(streamId, null);
+        if (ss.vodDevice) { ss.vodDevice = false; uploadVodRecording(streamId, { finalizeStream: false }).catch(() => {}); console.log('[VOD] The server records this stream again — this device stops'); }
+        else console.log('[VOD] Server-side recording active — no browser recording');
+        return;
+    }
+    // Not recording yet, or no answer: ask again. An unanswered question is never a reason to encode twice on a phone
+    // (it used to start the browser's recorder at once).
+    if (attempt + 1 < VOD_ASK_TRIES) { setTimeout(() => _vodAskServer(streamId, attempt + 1), VOD_ASK_EVERY_MS); return; }
     ss.vodAsk = 'done';
-    console.log('[VOD] The server is not recording this stream — recording in the browser');
+    if (!ss.vodDevice && !ss.vodOfferDismissed) { _bcRecOffer(streamId, 'offer'); console.log('[VOD] The server is not recording this stream — offering this device'); }
+    clearTimeout(ss._vodWatch);
+    ss._vodWatch = setTimeout(() => _vodAskServer(streamId, VOD_ASK_TRIES - 1), VOD_WATCH_EVERY_MS);
+}
+
+/**
+ * The offer to save the stream on this device, shown only while the server is not recording it: 'offer' asks, 'saving'
+ * says it is and can stop, null takes it away.
+ */
+function _bcRecOffer(streamId, mode) {
+    const ss = getStreamState(streamId);
+    let card = document.getElementById('bc-rec-offer');
+    if (!mode || !ss || streamId !== broadcastState.activeStreamId) { if (card) { card.remove(); _bcNotesTidy(); } return; }
+    const box = _bcNotes(true);
+    if (!box) return;
+    if (!card) {
+        card = document.createElement('div');
+        card.id = 'bc-rec-offer';
+        card.className = 'bc-light-note bc-rec-offer';
+        card.setAttribute('role', 'status');
+        box.append(card);
+    }
+    const here = isMobileBroadcaster() ? 'this phone' : 'this computer';
+    const icon = document.createElement('i'); icon.setAttribute('aria-hidden', 'true');
+    const words = document.createElement('div'); words.className = 'bc-rec-words';
+    const acts = document.createElement('div'); acts.className = 'bc-rec-acts';
+    const button = (text, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = text; b.addEventListener('click', fn); return b; };
+    card.dataset.state = mode;
+    if (mode === 'offer') {
+        icon.className = 'fa-solid fa-hard-drive';
+        const head = document.createElement('b'); head.textContent = 'This stream isn\u2019t being saved';
+        const sub = document.createElement('span'); sub.textContent = `Our server can\u2019t record it right now. Save it on ${here} instead? It uses more battery while you\u2019re live.`;
+        acts.append(
+            button(`Save on ${here}`, 'bc-rec-yes', () => _vodDeviceSave(streamId)),
+            button('Not now', 'bc-rec-no', () => { ss.vodOfferDismissed = true; _bcRecOffer(streamId, null); }));
+        words.append(head, sub, acts);
+    } else {
+        icon.className = 'fa-solid fa-circle-dot';
+        const sub = document.createElement('span'); sub.textContent = `Saving on ${here} until our server can again.`;
+        acts.append(button('Stop', 'bc-rec-no', () => _vodDeviceStop(streamId)));
+        words.append(sub, acts);
+    }
+    card.replaceChildren(icon, words);
+}
+function _vodDeviceSave(streamId) {
+    const ss = getStreamState(streamId);
+    if (!ss || ss.vodServerRecording || ss.vodOff) { _bcRecOffer(streamId, null); return; }
+    ss.vodDevice = true;
     startVodRecording(streamId);
+    _bcRecOffer(streamId, ss.vodRecorder ? 'saving' : null);
+    if (!ss.vodRecorder) { ss.vodDevice = false; if (typeof showToast === 'function') showToast('This browser cannot record the stream.', 'error'); }
+}
+function _vodDeviceStop(streamId) {
+    const ss = getStreamState(streamId);
+    if (!ss) return;
+    ss.vodDevice = false;
+    ss.vodOfferDismissed = true;
+    _bcRecOffer(streamId, null);
+    uploadVodRecording(streamId, { finalizeStream: false }).catch(() => {});
 }
 
 /**
@@ -2956,6 +3060,8 @@ async function uploadVodChunk(streamId) {
                 // The server records this stream itself (Media ingest) — browser chunks are not
                 // needed and would only make orphan VOD shells. Stop the local recorder for good.
                 ss.vodServerRecording = true;
+                ss.vodDevice = false;
+                _bcRecOffer(streamId, null);
                 ss.vodChunks = [];
                 if (ss.vodRecorder && ss.vodRecorder.state !== 'inactive') { try { ss.vodRecorder.stop(); } catch {} }
                 ss.vodRecorder = null;
