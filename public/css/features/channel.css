@@ -1950,6 +1950,17 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 #page-channel .ch-meta > .ch-category-badge { order: 1; }
 #page-channel .ch-meta > .ch-game-badge { order: 2; }
 #page-channel :is(.ch-info-bar, .ch-offline-header) .ch-meta > [hidden] { display: none; }
+/* 12-15 (S38 22; real-user numbers: every phone visit to an offline channel shifted 42 px about 1.1 s in). The game
+   badge comes from its own request after the page draws, and no phone row had room for it (followers, alert and category
+   take ~310 px, the badge 144), so the chips wrapped to a second row and pushed everything under them down. On a phone
+   the chips are one row that scrolls sideways: a late chip joins its end and nothing moves. The 4 px above and below
+   keep the chips' 44 px tap areas inside the row. */
+@media (max-width: 600px) {
+    #page-channel .ch-offline-header .ch-meta { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; padding: 4px 0; margin: -1px 0; }
+    #page-channel .ch-offline-header .ch-meta::-webkit-scrollbar { display: none; }
+    #page-channel .ch-offline-header .ch-meta > * { flex: none; }
+    #page-channel .ch-offline-header-info { min-width: 0; }
+}
 #page-channel .ch-meta .ch-category-badge.is-inferred .cat-inferred { color: var(--text-muted); }
 #page-channel :is(.ch-info-bar, .ch-offline-header) .ch-social-pill { min-height: 36px; box-sizing: border-box; border-radius: 9px; background: var(--bg-secondary); border-color: var(--border); color: var(--text-primary); font-weight: 600; }
 #page-channel :is(.ch-info-bar, .ch-offline-header) .ch-social-pill:hover { background: var(--bg-hover); color: var(--text-primary); transform: none; }

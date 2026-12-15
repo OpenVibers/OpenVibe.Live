@@ -9981,11 +9981,14 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
 .at-voice-grid label[hidden] { display: none; }
 
 /* The phone chat sheet sits above the app bar, never under it (12-09, UI note #385: with the chat open its last row,
-   Channel Points Rewards, was under the bar's Chat button and could not be tapped). Closed, it hides the bar's height
-   further down, so nothing of it shows. A live channel hides the bar (--ovnav-appbar-h: 0px), so there it is as before. */
+   Channel Points Rewards, was under the bar's Chat button and could not be tapped). A live channel hides the bar
+   (--ovnav-appbar-h: 0px), so there it is as before. 12-15: the open sheet is lifted by its transform, not by `bottom`.
+   The bar arrives about 0.8 s after the first paint; a `bottom` change moved the closed sheet up into view at once while
+   its transform slid it back down over 0.32 s, so every phone visit to an offline channel flashed the chat's header
+   (a 0.088 layout shift). The closed sheet never moves now; the sheet's height is its own (55vh), so open it ends where
+   it did. */
 @media (max-width: 1180px) and (orientation: portrait) {
-    html.ov-has-appbar .chat-sidebar { bottom: var(--ovnav-appbar-h, 58px); }
-    html.ov-has-appbar .chat-sidebar:not(.mobile-chat-open) { transform: translateY(calc(100% + var(--ovnav-appbar-h, 58px))); }
+    html.ov-has-appbar .chat-sidebar.mobile-chat-open { transform: translateY(calc(-1 * var(--ovnav-appbar-h, 58px))); }
 }
 
 /* 18+ before Shared's ov-gate.js arrives (12-12): a picture labelled 18+ is blurred from its first paint on a device
