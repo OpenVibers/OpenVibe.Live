@@ -3750,7 +3750,10 @@ function sendChat(overrideInput = null) {
     input.value = '';
     input.dispatchEvent(new Event('input', { bubbles: true }));
     _autoResizeTextarea(input);
-    input.focus();
+    // Back to the box with a mouse, or when it had focus; a phone's keyboard is not raised by sending (12-14: emotes from
+    // the menu, then Send, with no keyboard at all).
+    let touch = false; try { touch = window.matchMedia('(pointer: coarse)').matches; } catch { /* a mouse */ }
+    if (!touch || document.activeElement === input) input.focus();
     clearChatReply();
     if (input.id === 'fullscreen-chat-input') markFullscreenChatActivity();
     startSlowModeCooldown();

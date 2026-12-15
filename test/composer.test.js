@@ -49,7 +49,11 @@ const server = http.createServer((req, res) => {
         // A stream's chat has no Vibe to answer: its turning hints never say "@vibe can answer here too" (11-29).
 {
     const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'composer.js'), 'utf8');
-    assert.ok(src.includes("examples: [placeholder, 'Say hi 👋', 'Share a link or a picture', 'Ask the room something'],") && !/@vibe can answer/.test(src), 'no @vibe promise in a stream chat');
+    assert.ok(src.includes("[placeholder, 'Say hi 👋', 'Share a link or a picture', 'Ask the room something'],") && !/@vibe can answer/.test(src), 'no @vibe promise in a stream chat');
+    // 12-14: the studio's box (the streamer, on a phone) keeps one hint that fits; viewers' boxes turn theirs.
+    assert.ok(src.includes("examples: id === 'bc-chat-input' ? [placeholder] :"), "the studio's box says one thing");
+    // A finger on the emote or send button leaves the keyboard as it was (the owner: emote menu -> a few emotes -> send).
+    assert.ok(/querySelectorAll\('\.ovc-t-emote, \[data-ovt-send\]'\)[\s\S]{0,200}pointerdown[\s\S]{0,80}e\.pointerType !== 'mouse'\) e\.preventDefault\(\)/.test(src), 'emote and send keep focus where it is on touch');
 }
 console.log('composer: the stream chat is the shared chat composer, keeps its id, sends, 390 px');
     } finally {

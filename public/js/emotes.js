@@ -327,9 +327,23 @@ function _buildEmoteMenuTabs(picker) {
     if (searchEl) searchEl.placeholder = 'Search emotes or GIFs…';
 }
 
+// On a touch screen the emote menu leaves the keyboard as it was (12-14, the owner of the studio's chat box: "the user can use
+// emote menu even when not focused … just dont show keyboard or force focus on text area so then the user can easily do
+// emote menu -> spam some shit a few times -> send button with ease"): an emote goes into the box without focusing it,
+// unless the box had focus when the menu opened (typing) or a mouse is in use.
+let _emoteKeepFocus = true;
+function _emoteTouch() { try { return window.matchMedia('(pointer: coarse)').matches; } catch { return false; } }
+
 function toggleEmotePicker(inputId) {
     const { picker } = _getPickerEls(inputId);
     if (!picker) return;
+    _emoteKeepFocus = !_emoteTouch() || document.activeElement === document.getElementById(inputId || 'chat-input');
+    // A finger in the menu leaves focus where it is too (its search field excepted), so typing keeps its keyboard and an
+    // emote picked without typing raises none.
+    if (!picker._ovKeepFocus && typeof picker.addEventListener === 'function') {
+        picker._ovKeepFocus = true;
+        picker.addEventListener('pointerdown', (e) => { if (e.pointerType !== 'mouse' && !e.target.closest('input, textarea, select')) e.preventDefault(); });
+    }
 
     // Close any other open picker first
     if (_emotePickerTarget && _emotePickerTarget !== inputId) {
@@ -495,15 +509,20 @@ function insertEmote(code) {
     const input = document.getElementById(inputId);
     if (!input) return;
 
-    const cursor = input.selectionStart || input.value.length;
+    const focused = document.activeElement === input;
+    const cursor = focused ? (input.selectionStart || input.value.length) : input.value.length;   // not typing: at the end
     const before = input.value.slice(0, cursor);
     const after = input.value.slice(cursor);
     const space = before.length > 0 && !before.endsWith(' ') ? ' ' : '';
     const trailing = after.startsWith(' ') || after.length === 0 ? '' : ' ';
     input.value = before + space + code + trailing + after;
-    input.focus();
-    const newPos = cursor + space.length + code.length + trailing.length;
-    input.setSelectionRange(newPos, newPos);
+    if (_emoteKeepFocus || focused) {
+        input.focus();
+        const newPos = cursor + space.length + code.length + trailing.length;
+        input.setSelectionRange(newPos, newPos);
+    }
+    // The composer hears it: its send button wakes (it starts disabled) and the box grows to fit.
+    input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 function onEmoteSearch(value) {
