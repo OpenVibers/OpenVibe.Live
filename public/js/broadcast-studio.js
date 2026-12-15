@@ -1142,6 +1142,8 @@
             if (pv && pv.paused && pv.srcObject && pv.style.display !== 'none') pv.play().catch(() => {});
         }
         else { if (st.root) unmount(); applyTracks(); syncDesktopButtons(); }
+        // A preview that stopped drawing while the camera still sends is attached again (broadcast-state.js, 12-15).
+        if (typeof _bcPreviewWatch === 'function' && streamState()) _bcPreviewWatch($('bc-video-preview'), streamState(), st.pv || (st.pv = {}));
         syncGoLiveDock();
         syncLivePill();
     }

@@ -104,6 +104,40 @@ function _trackFrameCount(track) {
     return null;
 }
 
+/**
+ * The preview keeps moving (12-15, the owner, live on a phone: "it was frozen on this frame even though I was still live
+ * … shortly after I go live … Flip Camera fixes it or if I switch apps"). His phone's report at the time: the camera
+ * track live, unmuted and still counting frames while his preview stood still; Flip and a return from another app both
+ * attach the preview again. Called once a second with the preview, the stream's state and a little memory `w`: when the
+ * preview has drawn no new frame for 3 s while the camera still delivers them, it is attached again to the stream's
+ * current camera (what a flip does), at most three times a minute. → 'fixed' | 'stalled' | 'ok' | 'off'
+ */
+function _bcPreviewWatch(video, ss, w, now = Date.now()) {
+    const stream = ss && ss.localStream;
+    const track = stream && stream.getVideoTracks()[0];
+    if (!video || !track || track.readyState !== 'live' || !track.enabled || track.muted || video.paused || !video.srcObject
+        || video.style.display === 'none' || typeof video.getVideoPlaybackQuality !== 'function'
+        || (typeof document !== 'undefined' && document.hidden)) { w.shown = null; w.cam = null; w.since = 0; return 'off'; }
+    const shown = video.getVideoPlaybackQuality().totalVideoFrames;
+    const cam = _trackFrameCount(track);
+    // Where the browser keeps no camera count, a camera that is live and unmuted is taken to be sending.
+    const camMoved = cam == null || w.cam == null || cam > w.cam;
+    if (w.shown == null || shown !== w.shown || !camMoved) { w.shown = shown; w.cam = cam; w.since = now; return 'ok'; }
+    w.cam = cam;
+    if (now - w.since < 3000) return 'stalled';
+    w.fixes = (w.fixes || []).filter((t) => now - t < 60000);
+    if (w.fixes.length >= 3) return 'stalled';
+    w.fixes.push(now);
+    w.since = now;
+    w.shown = null;
+    video.srcObject = null;
+    video.srcObject = stream;
+    const p = video.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    if (typeof _bcCamDiag === 'function') _bcCamDiag(ss, 'preview-stalled', { shown, fixes: w.fixes.length });
+    return 'fixed';
+}
+
 function startTrackKeepalive(streamId) {
     const ss = getStreamState(streamId);
     if (!ss?.localStream) return;
