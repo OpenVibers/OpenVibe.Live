@@ -17,4 +17,12 @@ OVERLAYS.forEach((s) => assert.ok(list.includes(s), `${s} is in the first-paint 
 const made = require('../server/web/critical-css').core();
 assert.ok(made && made.css, 'the first-paint subset builds');
 OVERLAYS.forEach((s) => assert.ok(new RegExp(`${s.replace('.', '\\.')} \\{[^}]*position: absolute`).test(made.css), `${s} is out of the flow at first paint`));
-console.log('channel live: the player overlays are placed at first paint, so the chat does not jump');
+// 12-15, desktop (livecls-desk.js, 1440 px, 4x CPU): the player's loading overlay (Shared loading.js, absolute, inset 0)
+// mounts about 3 s in; its host .video-placeholder was placed only by style.css, and so was the box it sits in
+// (.video-container, sized by channel.css but positioned by style.css), so the overlay covered the whole app
+// (1440 x 1037-2235) and snapped into the 632 px player when style.css came: 0.416 a visit (RUM: div.ovld-poster,
+// 29 desktop visits, worst 0.413). Both are placed at first paint now: 0.45 -> 0.03 in four runs, the phone unchanged.
+for (const s of ['.video-placeholder', '.video-container']) assert.ok(list.includes(s), `${s} is in the first-paint list`);
+assert.ok(/\.video-placeholder \{[^}]*position: absolute;[^}]*inset: 0/.test(made.css), 'the loader\'s host covers the player, not the page, at first paint');
+assert.ok(/\.video-container \{[^}]*position: relative/.test(made.css), 'and the player box is what it is placed against');
+console.log('channel live: the player overlays and the loader are placed at first paint, so nothing jumps');
