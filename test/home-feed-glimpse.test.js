@@ -37,7 +37,7 @@ assert.match(js, /function openHomeFeed\(\) \{[\s\S]{0,120}OpenVibeNavbar\.openS
 // 12-15 (the owner: "improve button design, adjust positioning and make it more content aware so it fits in this on-page
 // feed section better"): on a wide screen the way in is the header's action, like every section's See all, and the pill
 // under the columns goes; a phone keeps the pill on its fade (one of the two shows at each width).
-assert.match(html, /<a href="https:\/\/openvibe\.network\/feed" class="section-action home-feed-open" onclick="if \(typeof openHomeFeed === 'function'\) \{ openHomeFeed\(\); return false; \}">Open the feed<\/a>/);
+assert.match(html, /<a href="https:\/\/openvibe\.network\/feed" class="section-action home-feed-open" onclick="openHomeFeed\(\); return false;">Open the feed<\/a>/);
 assert.doesNotMatch(html, /data-open-feed/);
 const css = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'css', 'features', 'home.css'), 'utf8');
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-list \{[^}]*max-height: 340px;[^}]*mask-image: linear-gradient\(to bottom/, 'the peek fades out');
