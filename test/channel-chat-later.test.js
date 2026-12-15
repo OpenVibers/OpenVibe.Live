@@ -1,0 +1,47 @@
+'use strict';
+/**
+ * A channel page draws before chat runs (12-15, the owner: "make the response times quicker"). On a phone (4G-like, CPU
+ * 4x slower, live-phone-harness/loadtime.js) the channel's largest paint waited for every deferred script to run, the
+ * chat stack first: 673 KB (chat-shared, ov-composer, composer, chat) compiled and run before app-channel, 43rd of 46.
+ * Now /@ and /stream/ name chatUI as `soon`: its scripts are prefetched by their hashes (no run), its stylesheets are the
+ * channel's (styled from the first paint), and the channel's first initChat (a stub) runs them. Local, 3 runs each:
+ * largest paint 4.66 s -> 3.87 s, DOM ready 4.52 s -> 3.73 s; chat starts at 2.1 s, every chat script from the cache.
+ */
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+const root = path.join(__dirname, '..');
+const reg = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8'));
+const routeOf = (p) => reg.routes.find((r) => r.path === p);
+
+for (const p of ['^/@', '^/stream/']) {
+    const r = routeOf(p);
+    assert.ok(r, `the ${p} route`);
+    assert.ok(!r.features.includes('chatUI'), `${p} does not run chat before the channel`);
+    assert.deepStrictEqual(r.soon, ['chatUI'], `${p} fetches chat soon`);
+}
+const chatUI = reg.features.chatUI;
+for (const s of ['initChat', 'setChatLimitsContext', 'applyChatLimits', 'sendChat', 'toggleMobileChat']) assert.ok(chatUI.stubs.includes(s), `${s} loads chat on first use`);
+for (const c of chatUI.css) assert.ok(reg.features.channel.css.includes(c), `the channel carries chat's stylesheet ${c} from the first paint`);
+assert.ok(reg.features.channel.css.indexOf(chatUI.css[0]) < reg.features.channel.css.indexOf('/css/features/channel.css'), "chat's stylesheets keep their place before the channel's");
+
+// The first response: no chat script runs; each is prefetched by its hash; the manifest gives the runtime the same hashes.
+const assets = require('../server/web/assets');
+assets.setSharedDir(require('openvibe-shared/files').dir);   // as server/index.js does: Shared files get their hashes
+const { js } = assets.routeAssets('/@alex');
+for (const j of chatUI.js) assert.ok(!js.includes(j), `${j} is not among the scripts the channel runs first`);
+assert.deepStrictEqual(assets.soonScripts('/@alex', js), chatUI.js, 'the soon list is chat, in order');
+assert.deepStrictEqual(assets.soonScripts('/broadcast', assets.routeAssets('/broadcast').js), [], 'a route without soon prefetches nothing');
+const html = assets.renderRoute(fs.readFileSync(path.join(root, 'public/index.html'), 'utf8'), '/@alex');
+for (const j of chatUI.js) {
+    const v = assets.versioned(j);
+    assert.ok(html.includes(`<link rel="prefetch" as="script" href="${v}" data-ov-soon>`), `${j} prefetched by its hash`);
+    assert.ok(!html.includes(`<script src="${v}" defer`), `${j} not run by the first response`);
+}
+const m = assets.manifest();
+for (const j of chatUI.js.filter((x) => x.startsWith('/shared/'))) {
+    assert.ok(m[j] && assets.versioned(j) === `${j}?v=${m[j]}`, `the runtime loads ${j} by the hash it was prefetched with (it was fetched bare, twice)`);
+}
+
+console.log('channel-chat-later: the channel draws first, chat prefetched by hash and run by its first initChat');

@@ -199,6 +199,16 @@ function manifest() {
         const h = hashOf(urlPath);
         if (h) out[urlPath] = h;
     }
+    // The Shared files a feature names (features.json): the runtime loads them by these hashes too (12-15: chatUI's
+    // /shared/ov-composer.js was fetched bare when a channel page started chat, so the copy it had prefetched by its hash
+    // went unused, and a navigation to any route with a Shared script fetched it bare as well).
+    for (const f of Object.values(features().features || {})) {
+        for (const urlPath of [...(f.js || []), ...(f.css || [])]) {
+            if (!urlPath.startsWith('/shared/') || out[urlPath]) continue;
+            const h = hashOf(urlPath);
+            if (h) out[urlPath] = h;
+        }
+    }
     _manifest = out;
     _manifestAt = now;
     return out;
@@ -270,6 +280,21 @@ function routeAssets(urlPath) {
     return { features: featuresFor(urlPath), css, js, deferred };
 }
 
+/**
+ * Scripts a route fetches early and runs on first use: the features its `soon` names (12-15: a channel page names
+ * chatUI, 673 KB of chat that ran before the channel could draw; it is fetched now, at low priority, and runs when the
+ * channel first starts chat, through the feature's stubs). Scripts the route already runs are left out.
+ */
+function soonScripts(urlPath, have = []) {
+    const reg = features();
+    const out = [];
+    for (const r of reg.routes) {
+        if (!r.re.test(urlPath || '/')) continue;
+        for (const name of r.soon || []) for (const j of (reg.features[name] && reg.features[name].js) || []) if (!have.includes(j) && !out.includes(j)) out.push(j);
+    }
+    return out;
+}
+
 /** Rewrite asset references in an HTML string and fill the manifest placeholder, if present. */
 function rewriteHtml(html) {
     let out = html.replace(REF_RE, (m, q, urlPath) => {
@@ -317,7 +342,8 @@ function renderRoute(html, urlPath) {
     // separate files keep theirs (after every global stylesheet). js/ov-loader.js applies the same rule.
     const cssTags = css.filter(isEarlyCss).map(tag).join('\n    ');
     const lateTags = css.filter((c) => !isEarlyCss(c)).map(tag).join('\n    ');
-    const jsTags = js.map((j) => `<script src="${versioned(j)}" defer data-ov-feature-asset></script>`).join('\n');
+    const jsTags = js.map((j) => `<script src="${versioned(j)}" defer data-ov-feature-asset></script>`)
+        .concat(soonScripts(urlPath, js).map((j) => `<link rel="prefetch" as="script" href="${versioned(j)}" data-ov-soon>`)).join('\n');
     const bootTag = `<script type="application/json" id="ov-route-features">${JSON.stringify(names)}</script>`;
     let out = html.replace(ROUTE_CSS_MARK, cssTags).replace(ROUTE_JS_MARK, `${bootTag}\n${jsTags}`);
     out = firstPaintCss(out, urlPath);
@@ -517,6 +543,7 @@ function staticHeaders(res) {
 }
 
 module.exports = {
+    soonScripts,
     PUBLIC_DIR, MANIFEST_MARK, SHARED_LOADED,
     setSharedDir, hashOf, versioned, manifest, clientRelease, rewriteHtml, document, features, featuresFor, routeAssets, renderRoute, fragment, cspReportOnly,
     versionedStatic, staticHeaders, setNoCache, setImmutable, serveCoreCss, firstPaintCss, CORE_CSS, FIRST_PAINT_ROUTES,
