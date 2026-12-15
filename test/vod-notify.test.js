@@ -75,6 +75,22 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     r = await flaky.announce({ id: 700, stream_id: 10, visibility: 'public', duration_seconds: 600 });
     assert.deepStrictEqual(r.posted, ['global']);
 
+    // 12-15 (the owner: "why is it displaying notifications about old broadcasts?"): a recording ready long after its
+    // stream ended (a repair of one hidden since its first ready failed) is not said; one ready soon after, or while
+    // the stream is still live, is.
+    const at = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+    streams[40] = { id: 40, user_id: 1, title: 'Days ago', is_live: 0, ended_at: at(t - 5 * 3600 * 1000) };
+    streams[41] = { id: 41, user_id: 1, title: 'An hour ago', is_live: 0, ended_at: at(t - 3600 * 1000) };
+    streams[42] = { id: 42, user_id: 1, title: 'Still live', is_live: 1, ended_at: null };
+    const late = createVodNotify({ db, deliver, now: () => t, log: { warn() {} } });
+    r = await late.announce({ id: 940, stream_id: 40, visibility: 'public', duration_seconds: 4000 });
+    assert.deepStrictEqual(r.posted, [], 'a recording ready 5 h after its stream ended is not said');
+    assert.ok(/^late: the stream ended 5 h before it was ready$/.test(r.why), r.why);
+    r = await late.announce({ id: 941, stream_id: 41, visibility: 'public', duration_seconds: 4000 });
+    assert.ok(r.posted.includes('channel'), 'ready an hour after the stream: said');
+    r = await late.announce({ id: 942, stream_id: 42, visibility: 'public', duration_seconds: 4000 });
+    assert.ok(r.posted.includes('channel'), 'a part ready while the stream is live: said');
+
     assert.deepStrictEqual([length(125), length(3600), length(59)], ['2 min', '1h 00m', '1 min']);
     console.log('vod-notify: channel and global lines once per recording; private, short, non-stream and 18+ (global) held back; 30-minute gap and 6 an hour');
 })().catch((e) => { console.error(e); process.exit(1); });
