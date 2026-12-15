@@ -65,7 +65,7 @@ const vod = (id, extra = {}) => ({ id, app_id: 'live', user_id: 1, stream_id: 1,
     const valid = (ev) => { const v = validate(ev.event_type + '@1', ev.payload); assert.ok(v.valid, `${ev.event_type}: ${JSON.stringify(v.errors)}`); };
 
     // A public, ready VOD with Live's AI overview and transcript.
-    items.vod.set(912, vod(912, { stream_id: s1, thumbnail_url: '/t/vod-912-1.jpg' }));
+    items.vod.set(912, vod(912, { stream_id: s1, thumbnail_url: '/t/vod-912-1.jpg', view_count: 1234 }));
     await db.setVodAiOverview(912, 'Alex builds the rating menu of the forum and fixes it on phones.');
     await d.prepare('UPDATE vod_ai_state SET ai_transcript_json = ? WHERE vod_id = 912').run(JSON.stringify([{ text: 'okay so today' }, { text: 'we are building the forum' }]));
     items.vod.set(913, vod(913, { is_recording: true, status: 'recording' }));
@@ -79,7 +79,7 @@ const vod = (id, extra = {}) => ({ id, app_id: 'live', user_id: 1, stream_id: 1,
     assert.ok(ev.payload.summary.startsWith('Alex builds the rating menu'));
     assert.ok(ev.payload.body.includes('we are building the forum'), 'the transcript is searchable');
     // 12-15: its picture at card size (Search's results pass facets.image on) and who it is by, by name.
-    assert.deepStrictEqual(ev.payload.facets, { duration_seconds: 5400, channel: 'alex', category: 'tech', image: 'https://openvibe.media/t/vod-912-1.jpg?w=320&fmt=webp', author: 'Alex' });
+    assert.deepStrictEqual(ev.payload.facets, { duration_seconds: 5400, channel: 'alex', category: 'tech', image: 'https://openvibe.media/t/vod-912-1.jpg?w=320&fmt=webp', author: 'Alex', views: 1200 }, 'views to two figures (1,234 -> 1,200)');
     assert.strictEqual(ev.payload.indexability.decision, 'index');
     assert.strictEqual(await docs.publish('vod', 912, items.vod.get(912)), 'unchanged', 'nothing changed: nothing sent');
 
