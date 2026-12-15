@@ -38,6 +38,7 @@ const METRICS = {
 const KEEP = 400;            // samples per reservoir (the newest)
 const MAX_ERRORS = 100;      // distinct error messages kept
 const PER_MINUTE = 20;       // beacons per address per minute (held in memory for that minute only)
+const STEPS_PER_MINUTE = 30; // channel visits' step lines logged per minute (logSteps)
 
 /** The browser family and major version of a beacon (12-11: an error count without where it happened could not be placed). */
 function browserOf(ua) {
@@ -128,10 +129,26 @@ function createRum({ now = () => Date.now() } = {}) {
     const newBucket = () => ({ n: 0, samples: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])), at: Object.fromEntries(Object.keys(METRICS).map((m) => [m, []])) });
 
     const errorWhere = new Map();    // message → { page, browser } of its last occurrence
+    // One line per channel visit with a player (12-15: phones' p75 was 15.4 s to the first live picture, and the
+    // reservoirs keep each step apart, so a slow visit's own chain was never seen): its steps together, at most
+    // STEPS_PER_MINUTE lines, no address and no channel.
+    let stepsMinute = 0, stepsCount = 0;
+    function logSteps(body, device) {
+        const keys = ['ttff', 'tplayer', 'rtc_ws', 'rtc_ready', 'rtc_ice', 'rtc_track', 'ttfb', 'fcp', 'lcp', 'tbt'];
+        if (!(Number(body.tplayer) > 0 || Number(body.ttff) > 0)) return;
+        const minute = Math.floor(now() / 60000);
+        if (minute !== stepsMinute) { stepsMinute = minute; stepsCount = 0; }
+        if (++stepsCount > STEPS_PER_MINUTE) return;
+        const via = ['webrtc', 'hls', 'flv', 'jsmpeg'].find((v) => Number(body[`ttff_${v}`]) > 0) || '-';
+        const parts = keys.map((k) => { const v = Number(body[k]); return Number.isFinite(v) && v > 0 && v <= (METRICS[k] || 120000) ? `${k}=${Math.round(v)}` : null; }).filter(Boolean);
+        console.log(`[RUM] channel ${device} via=${via} ${parts.join(' ')}`);
+    }
+
     function record(body, { ua = '' } = {}) {
         if (!body || typeof body !== 'object') return false;
         if (body.kind === 'hang' || body.kind === 'died') return recordEvent(body);
         const key = `${pageKind(body.path)}|${deviceClass(Number(body.w))}`;
+        if (pageKind(body.path) === 'channel') logSteps(body, deviceClass(Number(body.w)));
         let b = buckets.get(key);
         if (!b) { b = newBucket(); buckets.set(key, b); }
         b.n++;
