@@ -291,7 +291,7 @@ function _wsRenderPanel() {
     const browserMode = ms.browser_mode || p.browserMode || 'camera';
 
     const link = currentUser?.username
-        ? `OpenVibe.Live${channelPath(currentUser.username, ms.slug || ms.id)}`
+        ? `OpenVibe.Live${channelPath(_glAddressName(currentUser), ms.slug || ms.id)}`
         : (ms.slug ? `OpenVibe.Live/${ms.slug}` : `Stream #${ms.id}`);
     const isBrowser = method === 'browser';
     const endpoint = `            <div class="bc-ws-endpoint-section">
@@ -1040,7 +1040,7 @@ function _glSyncSummaries() {
     const nsfw = document.getElementById('bc-nsfw');
     if (nsfw) set('gl-mature-v', nsfw.checked ? 'on' : 'off');
     const slug = (document.getElementById('bc-slug')?.value ?? ms.slug ?? '').trim().toLowerCase();
-    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) || '';
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? _glAddressName(currentUser) : '';
     if (user && typeof channelPath === 'function') {
         const words = `OpenVibe.Live${channelPath(user, slug || ms.id)}`;
         set('gl-link', esc(words));
@@ -1362,6 +1362,16 @@ function _glOpenFold(id) {
     d.scrollIntoView({ block: 'start', behavior: (document.documentElement.getAttribute('data-ov-motion') === 'off') ? 'auto' : 'smooth' });
 }
 
+/**
+ * The name in your stream's address as you set it (12-15, the owner on "Live at OpenVibe.Live/@alex/irl": "use display
+ * name format"): "Alex" for alex. Channel addresses ignore case, so /@Alex/irl opens the same page. A display name that
+ * is more than the username's capitals ("Alex David") cannot be an address, so the username stays.
+ */
+function _glAddressName(u) {
+    const name = String((u && u.username) || '');
+    const shown = String((u && u.display_name) || '').trim();
+    return shown && shown.toLowerCase() === name.toLowerCase() ? shown : name;
+}
 function _glCopyLink() {
     const t = document.getElementById('gl-link')?.textContent?.trim();
     if (!t) return;
