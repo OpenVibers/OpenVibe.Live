@@ -2703,9 +2703,12 @@ router.post('/diag-log', optionalAuth, (req, res) => {
     ].filter(Boolean).join(' ');
     // kind away (12-13): the studio came back from another app while live, after away_ms, and what became of the camera
     // (ok, reopened, recovery, off, screen, none, busy): a paused picture is told from a failing camera.
+    // kind cam (12-14): what the camera did while live (an end, mute or unmute, a switch or reopen, a stuck camera or
+    // encoder and its heal, a black reading checked against a real frame), the track's state and size beside it.
     const what = b.kind === 'ok' ? 'ok'
         : b.kind === 'away' ? `away s=${Math.round((Number(b.away_ms) || 0) / 1000)} camera=${clip(String(b.camera_state || '').replace(/[^a-z]/g, ''), 12) || '-'}`
-            : `err="${clip(b.error_name, 40)}: ${clip(b.error_message, 160)}"`;
+            : b.kind === 'cam' ? `cam ev=${clip(String(b.event || '').replace(/[^a-z0-9-]/gi, ''), 24) || '-'}${b.live_s != null ? ` live_s=${Number(b.live_s) || 0}` : ''} track=${json(b.track, 200)}${b.detail ? ` detail=${json(b.detail, 200)}` : ''}`
+                : `err="${clip(b.error_name, 40)}: ${clip(b.error_message, 160)}"`;
     // The network it came from (12-13): ASN, its name and country from Tools' offline IP database over loopback
     // (streamer-network.js); the address itself goes nowhere and is never logged. The answer first, the line after.
     const line = (network) => `[BroadcastDiag] ${user} stream=${clip(b.stream_id, 12)} ${what} method=${clip(b.method, 12)}/${clip(b.sub, 12)}/${clip(b.browser_source, 12)} ${extra}${network ? ` ${network}` : ''} ua=${clip(b.ua, 160)}`;
