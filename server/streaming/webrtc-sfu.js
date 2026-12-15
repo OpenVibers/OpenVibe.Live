@@ -73,22 +73,31 @@ class WebRTCSFU extends EventEmitter {
             throw new Error('WebRTC SFU not initialized');
         }
 
-        const router = await this.worker.createRouter({
-            mediaCodecs: config.mediasoup.mediaCodecs,
-        });
+        // One room per id, whoever asks first (12-14): two asks at once (the broadcaster's capabilities and transport, now
+        // sent together; a viewer joining as the stream starts) each made a router, and the later one replaced the first
+        // in the map, a router left running with nobody in it.
+        if (!this._roomsOpening) this._roomsOpening = new Map();
+        if (this._roomsOpening.has(roomId)) return this._roomsOpening.get(roomId);
+        const opening = (async () => {
+            const router = await this.worker.createRouter({
+                mediaCodecs: config.mediasoup.mediaCodecs,
+            });
 
-        const room = {
-            router,
-            producers: new Map(),
-            consumers: new Map(),
-            transports: new Map(),
-            plainRecordingTimers: new Map(),
-            plainRecordingTransportConsumers: new Map(),
-        };
+            const room = {
+                router,
+                producers: new Map(),
+                consumers: new Map(),
+                transports: new Map(),
+                plainRecordingTimers: new Map(),
+                plainRecordingTransportConsumers: new Map(),
+            };
 
-        this.rooms.set(roomId, room);
-        console.log(`[WebRTC] Room created: ${roomId}`);
-        return room;
+            this.rooms.set(roomId, room);
+            console.log(`[WebRTC] Room created: ${roomId}`);
+            return room;
+        })();
+        this._roomsOpening.set(roomId, opening);
+        try { return await opening; } finally { this._roomsOpening.delete(roomId); }
     }
 
     /**

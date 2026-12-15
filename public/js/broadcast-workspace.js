@@ -1518,6 +1518,12 @@ function _glChosenFacing() {
 }
 
 async function _glPreviewStart(key) {
+    // The media library going live needs, loaded while the preview runs (12-14, the owner: "make it start stream faster"):
+    // a phone downloaded and compiled it after the press, on the way to its first frame.
+    if (!window._glMediaWarm && typeof loadRobotStreamerMediasoup === 'function') {
+        window._glMediaWarm = true;
+        (window.requestIdleCallback || ((f) => setTimeout(f, 1200)))(() => { Promise.resolve(loadRobotStreamerMediasoup()).catch(() => { window._glMediaWarm = false; }); });
+    }
     // One camera opens at a time; a change made meanwhile is kept and opened right after (it was dropped until the next
     // second's check, so a quick Front → Back → Front could land on the wrong one).
     if (_glPv.starting) { _glPv.pending = true; return; }
