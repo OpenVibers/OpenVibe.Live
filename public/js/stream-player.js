@@ -661,6 +661,19 @@ function _rtcMark(step) {
     try { const nav = performance.getEntriesByType('navigation')[0]; if (nav && new URL(nav.name).pathname === location.pathname) at[step] = Math.round(performance.now()); } catch { /* not measured */ }
 }
 
+/** The viewer socket the page's head opened for this stream as soon as the channel's data said it is live
+ *  (server/seo/pages.js VIEWER_EARLY, 12-15): taken once, for the same address, while it is opening or open and fresh.
+ *  Any other is closed: a different stream, a sign-in since, OpenRestream's signaling. */
+function _takeEarlySocket(url) {
+    const box = window.__ovEarly;
+    const k = box && box.ws;
+    if (!k) return null;
+    delete box.ws;
+    if (k.url === url && k.ws && k.ws.readyState <= WebSocket.OPEN && Date.now() - k.at < 20000) return k;
+    try { k.ws.close(); } catch { /* gone */ }
+    return null;
+}
+
 function _isVideoPlaybackLive(video) {
     return !!video && !video.paused && !video.ended && video.readyState >= 3 && (video.currentTime > 0 || video.readyState >= 4);
 }
@@ -1391,7 +1404,10 @@ async function initWebRTC(stream) {
             ? stream.endpoint.signalingUrl : null;
         const wsUrl = openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
 
-        const ws = _guardSocket(new WebSocket(wsUrl));
+        // The page's head may have opened this very socket already (_takeEarlySocket): the session takes it, with what
+        // the server said meanwhile (below, once the handlers are on).
+        const early = _takeEarlySocket(wsUrl);
+        const ws = _guardSocket(early ? early.ws : new WebSocket(wsUrl));
         player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _serverIceServers: null, _viewerRestarts: 0 };
         const _myGen = _playerGen; // this session's generation; stale once destroyPlayer bumps it
         let _broadcasterDisconnectTimer = null;
@@ -1778,6 +1794,24 @@ async function initWebRTC(stream) {
                 _reconnectSignaling(delay);
             }
         };
+        // The head's socket: its ask to watch is this session's (it asked on 'broadcaster-ready', else on 'welcome'), the
+        // times it opened and was answered are the real ones (rtc_ws, rtc_ready), and what the server said meanwhile is
+        // handled now, in order, except a broadcaster-ready the head already answered (a second watch builds a second
+        // transport). One still opening just carries on with these handlers.
+        if (early) {
+            const at = window.__ovRtcAt = window.__ovRtcAt || {};
+            if (early.watchAt) { player.watchSent = true; player._watchSentAt = { ws, at: early.watchAt }; }
+            if (ws.readyState === WebSocket.OPEN) {
+                if (early.openAt && at.ws == null) at.ws = Math.round(early.openAt);
+                ws.onopen();
+                if (early.watchAt) startWatchOfferTimeout();
+            }
+            for (const m of early.buf.splice(0)) {
+                if (m.answered) continue;
+                if (at.ready == null && /"type"\s*:\s*"sfu-viewer-ready"/.test(String(m.ev.data))) at.ready = Math.round(m.t);
+                ws.onmessage(m.ev);
+            }
+        }
         // A new signaling socket with this session's handlers, after `delay` ms (0 = now; a pending one is replaced).
         // Behind another app it waits: a hidden page's timers are throttled and the socket would only die again, so the
         // return reconnects at once instead (_resumeIfNeeded).

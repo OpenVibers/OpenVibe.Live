@@ -312,7 +312,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         await db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE user_id = 6');
         const ended = (await get('/@carol')).body;
         assert.ok(!ldOf(ended).some((n) => n['@type'] === 'VideoObject'), 'ended stream is absent even when the live page was cached');
-        assert.ok(!head(ended).includes('/js/vendor/'), 'an offline channel preloads no player');
+        // (The channel's own early script names the WebRTC library, and loads it only when its answer says live.)
+        assert.ok(!head(ended).replace(require('../server/seo/pages').CHANNEL_EARLY, '').includes('/js/vendor/'), 'an offline channel preloads no player');
         // An RTMP stream plays as HLS: hls.js is preloaded only where the browser does not play HLS itself.
         await addUser(7, 'dave', 'Dave', 'I race.');
         await db.run("INSERT INTO streams (user_id, title, protocol, is_live, started_at, last_heartbeat) VALUES (7, 'Lap one', 'rtmp', 1, ov_now(), ov_now())");
