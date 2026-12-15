@@ -34,7 +34,11 @@ assert.match(fn, /return mq\('\(min-width: 1500px\)'\) \? 10 : mq\('\(min-width:
 assert.match(fn, /onMore: openHomeFeed/);
 assert.match(fn, /openHomeFeed\(\); \}\s*\}, true\)/, 'a tap on the faded part opens the Feed');
 assert.match(js, /function openHomeFeed\(\) \{[\s\S]{0,120}OpenVibeNavbar\.openSearch\('', 'feed'\)/, 'Open the feed opens the menu\'s Feed');
-assert.doesNotMatch(html, /data-open-feed/, 'one Open the feed (the one on the fade), not a second in the header');
+// 12-15 (the owner: "improve button design, adjust positioning and make it more content aware so it fits in this on-page
+// feed section better"): on a wide screen the way in is the header's action, like every section's See all, and the pill
+// under the columns goes; a phone keeps the pill on its fade (one of the two shows at each width).
+assert.match(html, /<a href="https:\/\/openvibe\.network\/feed" class="section-action home-feed-open" onclick="if \(typeof openHomeFeed === 'function'\) \{ openHomeFeed\(\); return false; \}">Open the feed<\/a>/);
+assert.doesNotMatch(html, /data-open-feed/);
 const css = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'css', 'features', 'home.css'), 'utf8');
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-list \{[^}]*max-height: 340px;[^}]*mask-image: linear-gradient\(to bottom/, 'the peek fades out');
 assert.match(css, /\.home-feed-glimpse-list\.ovfd \{ max-width: none; margin-inline: 0; \}/, 'the whole row, not the menu\'s 720 px column');
@@ -42,6 +46,10 @@ assert.match(css, /\.home-feed-glimpse-list \.ovfd-chips \{ display: none; \}/, 
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-list \{\s*display: block; columns: 3 220px; column-gap: 14px;\s*max-height: 600px;/, 'stacked in columns, taller before the fade');
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-list > \* \{ break-inside: avoid; margin: 0 0 14px; \}/, 'a card never splits across columns');
 assert.match(css, /@media \(min-width: 1500px\) \{ \.home-feed-glimpse-list \.ovfd-list \{ columns: 5 220px;/);
+// Tall cards stop at 380 px with a fade (12-15: "letting taller items fade out and get cut off so theres more content").
+assert.match(css, /\.home-feed-open \{ display: none; \}\s*@media \(min-width: 700px\) \{\s*\.home-feed-open \{ display: inline-flex; \}\s*\.home-feed-glimpse-list \.ovfd-more \{ display: none; \}\s*\.home-feed-glimpse-list \.ovfd-list > \.is-cut \{ max-height: 380px; overflow: hidden;/);
+assert.match(fn, /list\.querySelectorAll\('\.ovfd-list > :not\(\.is-cut\)'\)\.forEach\(\(c\) => \{ if \(c\.scrollHeight > 400\) c\.classList\.add\('is-cut'\); \}\);/);
+assert.match(fn, /list\.addEventListener\('load', soon, true\);/, 'a picture that arrives late counts too');
 assert.match(fn, /feedMissing: \(\) => \{ section\.hidden = true; \}/, 'a dead feed takes the section away');
 assert.match(js, /\n {4}loadHomeFeedGlimpse\(\);/, 'the home starts it');
 console.log('home-feed-glimpse: under Live Now, loaded when near, never an older Shared\'s whole feed, a peek that fades into the menu\'s Feed');
