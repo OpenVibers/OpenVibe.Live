@@ -218,6 +218,13 @@ class BroadcastServer extends EventEmitter {
     }
 
     async handleConnection(ws, req) {
+        // What the socket says while it is still being checked (the awaits below) is kept and handled in order once it is
+        // set up (12-15). The message listener used to come last, so anything sent at once was dropped: a viewer's
+        // 'watch' then waited out its 6 s retry, and the picture-in-picture, agent and camera-overlay clients, which
+        // speak the moment the socket opens, waited for an answer that never came.
+        const early = [];
+        const keepEarly = (data) => { if (early.length < 32) early.push(data); };
+        ws.on('message', keepEarly);
         const url = new URL(req.url, 'http://localhost');
         const token = extractWsToken(req);
         const streamId = parseInt(url.searchParams.get('streamId'));
@@ -311,6 +318,10 @@ class BroadcastServer extends EventEmitter {
             }
         }
 
+        // Gone while it was being checked: its close came before there was a handler for it, so registering it now would
+        // leave a viewer (or a broadcaster) that nothing ever removes.
+        if (ws.readyState !== WebSocket.OPEN) return;
+
         const peerId = `peer-${this.nextPeerId++}`;
 
         const clientInfo = { user, streamId, role, peerId, ip };
@@ -394,14 +405,16 @@ class BroadcastServer extends EventEmitter {
         this.broadcastViewerCount(streamId);
 
         // Handle messages
-        ws.on('message', (data) => {
+        const onMessage = (data) => {
             try {
                 const msg = JSON.parse(data);
                 this.handleMessage(ws, msg);
             } catch (err) {
                 console.error('[Broadcast] Invalid message:', err.message);
             }
-        });
+        };
+        ws.off('message', keepEarly);
+        ws.on('message', onMessage);
 
         ws.on('close', () => {
             this.handleDisconnect(ws);
@@ -411,6 +424,9 @@ class BroadcastServer extends EventEmitter {
             console.error('[Broadcast] WS error:', err.message);
             this.handleDisconnect(ws);
         });
+
+        // Then what it said while it was checked, after the welcome above.
+        for (const data of early.splice(0)) onMessage(data);
     }
 
     handleMessage(ws, msg) {
