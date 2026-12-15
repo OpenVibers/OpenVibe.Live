@@ -38,9 +38,9 @@ assert.match(quiet, /Nothing new since 6 h ago/);
 const routes = fs.readFileSync(path.join(__dirname, '..', 'server/home/routes.js'), 'utf8');
 assert.ok(!/acrossOpenVibe|loadAcross|api\/v1\/feed\?limit=40/.test(routes), 'no cross-site fetch for the digest');
 
-// The feed strip on a wide screen: one whole row, the pill under it.
+// The feed strip on a wide screen: the cards stacked in columns (12-15, home-feed-glimpse), the pill under them, never on
+// a card (12-12).
 const css = fs.readFileSync(path.join(__dirname, '..', 'public/css/features/home.css'), 'utf8');
 const wide = css.slice(css.indexOf('@media (min-width: 700px) {\n    .home-feed-glimpse-list .ovfd-list'));
-assert.match(wide.slice(0, 600), /max-height: none; -webkit-mask-image: none; mask-image: none;/);
-assert.match(wide.slice(0, 600), /\.home-feed-glimpse-list \.ovfd-more \{ margin: 12px 0 0; justify-content: flex-end; \}/);
+assert.match(wide.slice(0, 700), /\.home-feed-glimpse-list \.ovfd-more \{ margin: 8px 0 0; justify-content: flex-end; \}/);
 console.log('home-digest-summary: one sentence of what happened, no tiles or deltas, no second feed, the feed pill under the row');
