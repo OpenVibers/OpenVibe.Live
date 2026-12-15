@@ -58,7 +58,9 @@ function createVodNotify({ db, deliver, base = 'https://openvibe.live', now = ()
         const title = String(data.title || stream.title || 'Untitled broadcast').replace(/\s+/g, ' ').trim().slice(0, 140) || 'Untitled broadcast';
         const url = `${String(base).replace(/\/+$/, '')}/vod/${vodId}`;
         const message = `\u{1F4FC} ${name} saved a broadcast: “${title}” (${length(seconds)}) at ${url}`.slice(0, 480);
-        const metadata = { kind: 'vod_link', url, vod_id: vodId, title, duration: Math.round(seconds) };
+        // The recording's picture for the chat card (12-15: the cards had none); only Media's own thumbnail address.
+        const thumb = typeof data.thumbnail_url === 'string' && /^https:\/\/openvibe\.media\/t\/[^?#\s]+$/.test(data.thumbnail_url) ? data.thumbnail_url : undefined;
+        const metadata = { kind: 'vod_link', url, vod_id: vodId, title, duration: Math.round(seconds), ...(thumb ? { thumbnail_url: thumb } : {}) };
         const line = { user_id: null, username: 'OpenVibe.Live', message, message_type: 'system', metadata };
         const posted = [];
         try {

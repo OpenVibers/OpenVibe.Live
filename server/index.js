@@ -1090,6 +1090,8 @@ function readCommits(limit) {
     });
     return _updatesCache.inflight;
 }
+// A run of deploys in a line, for chat's deploy card (12-15; server/chat/deploy-summary.js).
+app.use('/api/updates', require('./chat/deploy-summary').router);
 app.get('/api/updates', async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 30, 1), 100);
     // Always read the widest window we serve, so one cache entry answers every limit.

@@ -2064,7 +2064,7 @@ function _chatEditedMark(el, at) {
     if (mark.previousSibling !== text) text.after(mark);
     const when = at ? new Date(at) : null;
     mark.textContent = 'edited';
-    mark.title = when && !isNaN(when) ? `Edited at ${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'Edited';
+    mark.title = when && !isNaN(when) ? `Edited at ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Edited';
 }
 
 /** One cluster of a message's actions (reply, edit, translate), at its corner, shown on hover, focus or a tap. */
@@ -2579,8 +2579,8 @@ function buildChatMessageEl(msg, opts = {}) {
         tsSource = new Date();
     }
     const tsOpts = chatSettings.timestampFormat === '24h'
-        ? { hour: '2-digit', minute: '2-digit', hour12: false }
-        : { hour: '2-digit', minute: '2-digit' };
+        ? { hour: 'numeric', minute: '2-digit', hour12: false }
+        : { hour: 'numeric', minute: '2-digit' };
     const timestamp = showTs
         ? `<span class="chat-time-inline">${ovDateText(tsSource, [], tsOpts)}</span> `
         : '';
@@ -2595,9 +2595,9 @@ function buildChatMessageEl(msg, opts = {}) {
             const chEsc = esc(srcUser);
             const ref = esc(msg.source_slug || msg.source_managed_id || '');
             if (msg.source_is_live) {
-                streamBadge = `<span class="chat-stream-badge chat-stream-badge-live" title="Live: ${label} — click to watch" data-channel="${chEsc}" data-ref="${ref}" onclick="hopToStreamSlot(this)">${label}</span> `;
+                streamBadge = `<span class="chat-stream-badge chat-stream-badge-live" title="Live: ${label} — click to watch" data-channel="${chEsc}" data-ref="${ref}" onclick="hopToStreamSlot(this)"><span class="csb-t">${label}</span></span> `;
             } else {
-                streamBadge = `<span class="chat-stream-badge" title="From ${chEsc} (offline) — open channel" data-channel="${chEsc}" onclick="navigate(channelPath(this.dataset.channel))">${label}</span> `;
+                streamBadge = `<span class="chat-stream-badge" title="From ${chEsc} (offline) — open channel" data-channel="${chEsc}" onclick="navigate(channelPath(this.dataset.channel))"><span class="csb-t">${label}</span></span> `;
             }
         }
     }
@@ -2617,9 +2617,9 @@ function buildChatMessageEl(msg, opts = {}) {
         const ch = esc(msg.source_channel || chatChannel || '');
         const ref = esc(String(msg.source_slug || msg.source_managed_id || ''));
         if (msg.source_is_live && ch && ref) {
-            streamBadge += `<span class="chat-stream-badge chat-origin-badge" title="From this streamer's other live stream — click to watch" data-channel="${ch}" data-ref="${ref}" onclick="hopToStreamSlot(this)">${srcTitle}</span> `;
+            streamBadge += `<span class="chat-stream-badge chat-origin-badge" title="From this streamer's other live stream — click to watch" data-channel="${ch}" data-ref="${ref}" onclick="hopToStreamSlot(this)"><span class="csb-t">${srcTitle}</span></span> `;
         } else {
-            streamBadge += `<span class="chat-stream-badge chat-origin-badge chat-origin-offline" title="From this streamer's stream: ${srcTitle}">${srcTitle}</span> `;
+            streamBadge += `<span class="chat-stream-badge chat-origin-badge chat-origin-offline" title="From this streamer's stream: ${srcTitle}"><span class="csb-t">${srcTitle}</span></span> `;
         }
     }
 
@@ -3106,7 +3106,9 @@ function _chatEventOf(m) {
         const url = _chatEvSafeUrl((meta && meta.url) || (vod && vod[4]));
         if (!url) return null;
         const title = (meta && typeof meta.title === 'string' && meta.title) || (vod && vod[2]) || 'A broadcast';
-        return { kind: 'vod', id: m.id, name: vod ? vod[1] : 'A streamer', title, length: vod && vod[3] ? vod[3] : '', url, at, key: `vod:${url}` };
+        const vodId = Number((meta && meta.vod_id) || (/\/vod\/(\d+)/.exec(url) || [])[1]) || null;
+        const thumb = meta && typeof meta.thumbnail_url === 'string' && /^https:\/\/openvibe\.media\/t\/[^?#\s]+$/.test(meta.thumbnail_url) ? meta.thumbnail_url : null;
+        return { kind: 'vod', id: m.id, name: vod ? vod[1] : 'A streamer', title, length: vod && vod[3] ? vod[3] : '', seconds: Number(meta && meta.duration) || 0, vodId, thumb, url, at, key: `vod:${url}` };
     }
     return null;
 }
@@ -3146,13 +3148,32 @@ html[data-ov-motion=off] .chat-ev--fresh .chat-ev-icon::after{animation:none;opa
 .chat-ev-cta:focus-visible{outline:2px solid var(--ev);outline-offset:2px}
 @container (max-width:260px){.chat-ev-cta{padding:0;width:28px;justify-content:center;font-size:0}.chat-ev-cta i{font-size:.7rem}.chat-ev-meta{display:none}.chat-ev-thumb{display:none}}
 .chat-ev--here{grid-template-columns:auto minmax(0,1fr);min-height:30px}.chat-ev--here .chat-ev-icon{width:22px;height:22px}
-`;
+
+.chat-ev--pic{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;margin:6px 0;padding:6px;border-radius:14px;position:relative;flex-shrink:0;min-height:0}
+.chat-ev-pic{position:relative;display:block;width:128px;aspect-ratio:16/9;border-radius:9px;overflow:hidden;background:color-mix(in srgb,var(--ev) 14%,var(--bg-tertiary,#151c28));flex:none}
+.chat-ev-pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s}
+.chat-ev-pic.has-pic img{opacity:1}
+.chat-ev-pic-ph{position:absolute;inset:0;display:grid;place-items:center;color:var(--ev);font-size:1.1rem;opacity:.75}
+.chat-ev-pic.has-pic .chat-ev-pic-ph{display:none}
+.chat-ev-play{position:absolute;left:50%;top:50%;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;display:grid;place-items:center;background:rgba(0,0,0,.55);color:#fff;font-size:.68rem;transition:transform .18s var(--ov-ease-out,ease),background .18s}
+.chat-ev-play i{margin-left:2px}
+.chat-ev--pic:hover .chat-ev-play,.chat-ev--pic:focus-within .chat-ev-play{transform:scale(calc(1 + .1 * var(--ov-move,1)));background:var(--ev);color:var(--ev-ink)}
+.chat-ev-len{position:absolute;right:4px;bottom:4px;padding:1px 5px;border-radius:5px;background:rgba(0,0,0,.75);color:#fff;font-size:.68rem;font-weight:600;line-height:1.35;font-variant-numeric:tabular-nums}
+.chat-ev--pic .chat-ev-body{display:flex;flex-direction:column;gap:2px;min-width:0}
+.chat-ev--pic .chat-ev-line{font-size:.78rem;color:var(--text-secondary,#a8b3c4)}
+.chat-ev--pic .chat-ev-line b{flex:none;max-width:60%;color:var(--text-primary,#e6edf7)}
+.chat-ev--pic .chat-ev-what{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.chat-ev--pic .chat-ev-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal;overflow:hidden;color:var(--text-primary,#e6edf7);font-weight:650;line-height:1.25;text-decoration:none;overflow-wrap:anywhere}
+.chat-ev--pic .chat-ev-title::after{content:'';position:absolute;inset:0;border-radius:inherit}
+.chat-ev--pic .chat-ev-title:focus-visible{outline:none}.chat-ev--pic:has(.chat-ev-title:focus-visible){outline:2px solid var(--ev);outline-offset:2px}
+.chat-ev-sub{font-size:.72rem;color:var(--text-muted,#7d8aa0);font-variant-numeric:tabular-nums}
+@container (max-width:250px){.chat-ev-pic{width:96px}}`;
     document.head.appendChild(st);
 }
 function _chatEvTime(at) {
     const d = at ? _parseMsgTime(at) : new Date();
     const t = d instanceof Date && !isNaN(d) ? d : new Date();
-    const opts = chatSettings.timestampFormat === '24h' ? { hour: '2-digit', minute: '2-digit', hour12: false } : { hour: '2-digit', minute: '2-digit' };
+    const opts = chatSettings.timestampFormat === '24h' ? { hour: 'numeric', minute: '2-digit', hour12: false } : { hour: 'numeric', minute: '2-digit' };
     return { date: t, text: ovDateText(t, [], opts) };
 }
 /** Is a live card about what this page already is? { mine } on the streamer's own broadcast page, {} on that channel. */
@@ -3178,11 +3199,129 @@ function _chatEvFreshen(el, at) {
     el.classList.toggle('chat-ev--fresh', left > 0);
     if (left > 0) el._ovFresh = setTimeout(() => el.classList.remove('chat-ev--fresh'), left);
 }
+/* A saved broadcast as a picture card (12-15, the owner: "add thumbnails to these and other info maybe", "the design/
+   styling of these is messed up … could be sized better and maybe full width even which would allow a bit bigger
+   thumbnail"): the recording's picture with its length and a play mark, who saved it, its title on up to two lines and
+   the time. The whole card opens it. The picture comes with the line (Live sends it since 12-15), else it is asked for
+   once per recording when the card comes into view. */
+const _chatVodThumbs = new Map();   // vod id → Promise of a picture address or null
+function _chatVodThumb(vodId) {
+    if (!vodId) return Promise.resolve(null);
+    if (!_chatVodThumbs.has(vodId)) {
+        _chatVodThumbs.set(vodId, fetch(`/api/vods/${vodId}`, { credentials: 'same-origin' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d) => { const u = d && (d.vod || d).thumbnail_url; return typeof u === 'string' && /^https:\/\/openvibe\.media\/t\/[^?#\s]+$/.test(u) ? u : null; })
+            .catch(() => null));
+    }
+    return _chatVodThumbs.get(vodId);
+}
+let _chatVodSeen = null;
+function _chatVodWatch(pic, vodId) {
+    const load = () => _chatVodThumb(vodId).then((u) => { if (u && pic.isConnected) _chatVodPicture(pic, u); });
+    if (!('IntersectionObserver' in window)) { load(); return; }
+    if (!_chatVodSeen) _chatVodSeen = new IntersectionObserver((es) => { for (const e of es) if (e.isIntersecting) { _chatVodSeen.unobserve(e.target); e.target._ovLoad && e.target._ovLoad(); } }, { rootMargin: '200px' });
+    pic._ovLoad = load;
+    _chatVodSeen.observe(pic);
+}
+function _chatVodPicture(pic, url) {
+    if (pic.querySelector('img')) return;
+    const img = document.createElement('img');
+    img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
+    img.src = `${url}?w=320&fmt=webp`;
+    img.onload = () => pic.classList.add('has-pic');
+    img.onerror = () => img.remove();
+    pic.prepend(img);
+}
+function _chatVodLength(seconds, text) {
+    const s = Math.round(Number(seconds) || 0);
+    if (!s) return text || '';
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    return h ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
+}
+function _renderVodCard(ev, container, opts = {}) {
+    _chatEvCss();
+    const when = _chatEvTime(ev.at);
+    const showTime = !!opts.isGlobal || !!chatSettings.showTimestamps;
+    const el = document.createElement('div');
+    el.className = 'chat-msg system chat-ev chat-ev--vod chat-ev--pic';
+    if (!_loadingHistory) el.classList.add('chat-msg-new');
+    if (ev.id != null) el.dataset.msgId = String(ev.id);
+    el.dataset.evKey = ev.key;
+    el.dataset.evAt = String(when.date.getTime());
+    el.setAttribute('role', 'article');
+    const pic = document.createElement('div');
+    pic.className = 'chat-ev-pic';
+    pic.setAttribute('aria-hidden', 'true');
+    pic.innerHTML = '<i class="fa-solid fa-film chat-ev-pic-ph"></i><span class="chat-ev-play"><i class="fa-solid fa-play"></i></span>';
+    const len = _chatVodLength(ev.seconds, ev.length);
+    if (len) { const l = document.createElement('span'); l.className = 'chat-ev-len'; l.textContent = len; pic.appendChild(l); }
+    if (ev.thumb) _chatVodPicture(pic, ev.thumb); else if (ev.vodId) _chatVodWatch(pic, ev.vodId);
+    const body = document.createElement('div');
+    body.className = 'chat-ev-body';
+    const line = document.createElement('div');
+    line.className = 'chat-ev-line';
+    const who = document.createElement('b'); who.textContent = ev.name;
+    const what = document.createElement('span'); what.className = 'chat-ev-what'; what.textContent = 'saved a broadcast';
+    line.append(who, what);
+    const title = document.createElement('a');
+    title.className = 'chat-ev-title';
+    title.href = ev.url;
+    title.textContent = ev.title;
+    title.setAttribute('aria-label', `Watch ${ev.name}'s broadcast: ${ev.title}`);
+    title.addEventListener('click', (e) => {
+        try { const u = new URL(ev.url); if (u.origin === window.location.origin && typeof handleLinkClick === 'function') handleLinkClick(e, u.pathname + u.search + u.hash); } catch { /* a normal link */ }
+    });
+    body.append(line, title);
+    if (showTime) { const sub = document.createElement('span'); sub.className = 'chat-ev-sub'; sub.textContent = when.text; body.appendChild(sub); }
+    el.append(pic, body);
+    container.appendChild(el);
+    if (!_loadingHistory) {
+        if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
+        if (typeof queueFullscreenChatEntry === 'function') queueFullscreenChatEntry({ kind: 'system', html: `<div class="fullscreen-chat-text">${esc(`${ev.name} saved a broadcast: “${ev.title}”`)}</div>` });
+    }
+    scrollChat();
+    if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
+}
+
+/** A stream tag whose title does not fit reads itself out: scrolled once to its end and back (style.css .is-reading). */
+function _chatStreamBadgeRead(b) {
+    const t = b && b.querySelector('.csb-t');
+    if (!t) return false;
+    const over = t.scrollWidth - b.clientWidth + 10;
+    if (over <= 10) return false;
+    const dur = Math.min(8, 1.6 + over / 45);
+    b.style.setProperty('--csb-x', `${-over}px`);
+    b.style.setProperty('--csb-dur', `${dur.toFixed(2)}s`);
+    b.classList.remove('is-reading'); void b.offsetWidth; b.classList.add('is-reading');
+    clearTimeout(b._csbT);
+    b._csbT = setTimeout(() => b.classList.remove('is-reading'), (dur + 0.4) * 1000);
+    return true;
+}
+(function _chatStreamBadgesInstall() {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function' || document._ovCsb) return;
+    document._ovCsb = true;
+    // A mouse reads it on hover; its title tooltip stays too.
+    document.addEventListener('pointerover', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        const b = e.target && e.target.closest && e.target.closest('.chat-stream-badge');
+        if (b && !b.classList.contains('is-reading')) _chatStreamBadgeRead(b);
+    });
+    // A finger: the first tap on a title that does not fit reads it out, the next one opens it.
+    document.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('.chat-stream-badge');
+        if (!b || b._csbRead) return;
+        let touch = false; try { touch = window.matchMedia('(hover: none)').matches; } catch { /* a mouse */ }
+        if (!touch) return;
+        if (_chatStreamBadgeRead(b)) { b._csbRead = true; e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+})();
+
 function renderChatEventCard(ev, opts = {}) {
     const { messages: container } = getChatEl();
     if (!container || !ev) return;
     _chatEvCss();
     if (ev.id != null && container.querySelector(`[data-msg-id="${CSS.escape(String(ev.id))}"]`)) return;
+    if (ev.kind === 'vod' && !container.querySelector(`[data-ev-key="${CSS.escape(ev.key)}"]`)) { _renderVodCard(ev, container, opts); return; }
     // One recording, one Rundown episode: one card. Live posts the notice to the channel and to Global, and a stream's
     // chat shows both (2026-12-06, the owner's phone: "Alex saved a broadcast" as a card and again as a clipped Global
     // line under it). Both copies carry the same address, so the same key.
@@ -3324,13 +3463,17 @@ function _deployCss() {
 .chat-deploy-a{margin-left:auto;display:flex;align-items:center;gap:12px}
 .chat-deploy-f a,.chat-deploy-more{color:var(--accent-light,var(--accent,#60a5fa));text-decoration:none;font:600 .78rem/1 inherit;cursor:pointer;background:none;border:0;padding:4px 0;min-height:24px}
 .chat-deploy-more::after{content:' ▾';font-size:.7em}.chat-deploy-more[aria-expanded=true]::after{content:' ▴'}
-.chat-deploy-reload{border:0;border-radius:8px;background:var(--accent-strong, var(--accent, #3472d8));color:var(--on-accent-strong, var(--on-accent,#fff));font:700 .76rem/1 inherit;padding:7px 11px;cursor:pointer}
+.chat-deploy{flex-shrink:0}.chat-deploy-top{display:flex;align-items:center;gap:8px;min-width:0}.chat-deploy-top .chat-deploy-h{flex:1 1 auto;min-width:0}.chat-deploy.is-collapsed .chat-deploy-top .chat-deploy-h{flex-wrap:wrap;align-items:baseline;row-gap:1px}.chat-deploy.is-collapsed .chat-deploy-top .chat-deploy-t{flex-basis:100%;order:3}
+.chat-deploy-reload{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px 0 9px;border:0;border-radius:999px;background:var(--accent-strong, var(--accent, #3472d8));color:var(--on-accent-strong, var(--on-accent,#fff));font:700 .74rem/1 inherit;cursor:pointer;transition:filter .15s,transform .15s}
+.chat-deploy-reload i{font-size:.8rem;transition:transform .45s var(--ov-ease-out,ease)}.chat-deploy-reload:hover i{transform:rotate(calc(180deg * var(--ov-move,1)))}.chat-deploy-reload:active{transform:scale(.96)}
+@media (pointer:coarse){.chat-deploy-reload{height:36px}}
+.chat-deploy-d{margin:6px 0 0;font-size:.8rem;line-height:1.35;color:var(--text-secondary,#a8b3c4);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.chat-deploy.is-open .chat-deploy-d,.chat-deploy:not(.is-collapsed) .chat-deploy-d{-webkit-line-clamp:unset}
 .chat-deploy-f a:focus-visible,.chat-deploy-more:focus-visible,.chat-deploy-reload:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:2px;border-radius:6px}
 @container (max-width:300px){.chat-deploy li{grid-template-columns:minmax(0,1fr)}.chat-deploy li a{display:none}.chat-deploy-a{margin-left:0;width:100%;justify-content:space-between}}`;
     document.head.appendChild(st);
 }
 function _deployTime(d, forceDate) {
-    const opts = chatSettings.timestampFormat === '24h' ? { hour: '2-digit', minute: '2-digit', hour12: false } : { hour: '2-digit', minute: '2-digit' };
+    const opts = chatSettings.timestampFormat === '24h' ? { hour: 'numeric', minute: '2-digit', hour12: false } : { hour: 'numeric', minute: '2-digit' };
     const today = !forceDate && new Date().toDateString() === d.toDateString();
     return (today ? '' : ovDateText(d, [], { month: 'short', day: 'numeric' }) + ' ') + ovDateText(d, [], opts);
 }
@@ -3358,9 +3501,15 @@ function renderDeployCard(data, opts = {}) {
     const range = first.getTime() === last.getTime() || Math.abs(last - first) < 60000 ? _deployTime(last) : _deployTime(first, first.toDateString() !== last.toDateString()) + ' – ' + _deployTime(last, first.toDateString() !== last.toDateString());
     const deploys = Number(data.deploys) || 1;
     const rest = commits.length - SHOW;
-    el.innerHTML = `<button type="button" class="chat-deploy-h" aria-expanded="${wasExpanded ? 'true' : 'false'}"><b>🚀 ${commits.length} update${commits.length === 1 ? '' : 's'} shipped</b><span class="chat-deploy-t" title="${esc(last.toLocaleString())}">${esc(range)}${deploys > 1 ? ' · ' + deploys + ' deploys' : ''}</span></button>
+    // The card's head: what and when, the open/close toggle, and Reload beside it as a small icon button (12-15, the
+    // owner: "rename 'Reload to update' to just Reload and make it a nice icon button"); under it, a line saying what
+    // the run brings, written once per run on the server (_deploySummary).
+    const reloadable = opts.live && !_broadcastingHere();
+    el.innerHTML = `<div class="chat-deploy-top"><button type="button" class="chat-deploy-h" aria-expanded="${wasExpanded ? 'true' : 'false'}"><b>🚀 ${commits.length} update${commits.length === 1 ? '' : 's'} shipped</b><span class="chat-deploy-t" title="${esc(last.toLocaleString())}">${esc(range)}${deploys > 1 ? ' · ' + deploys + ' deploys' : ''}</span></button>${reloadable ? '<button type="button" class="chat-deploy-reload" title="Reload to get the new version" aria-label="Reload to get the new version"><i class="fa-solid fa-rotate-right" aria-hidden="true"></i><span>Reload</span></button>' : ''}</div>
+        <p class="chat-deploy-d"${el.dataset.summary ? '' : ' hidden'}>${esc(el.dataset.summary || '')}</p>
         <ul>${commits.map((c, i) => `<li class="${i >= SHOW ? 'is-hidden' : ''}${fresh.has(c.hash) ? ' is-fresh' : ''}">${c.hash ? `<a href="https://github.com/OpenVibers/OpenVibe.Live/commit/${esc(c.hash)}" target="_blank" rel="noopener">${esc(c.short || String(c.hash).slice(0, 7))}</a>` : '<i></i>'}<span>${esc(c.subject)}</span></li>`).join('')}</ul>
-        <div class="chat-deploy-f">${rest > 0 ? `<button type="button" class="chat-deploy-more" aria-expanded="${wasOpen ? 'true' : 'false'}">${wasOpen ? 'Show fewer' : `Show ${rest} more`}</button>` : ''}<span class="chat-deploy-a"><a href="/updates" target="_blank" rel="noopener">Patch notes</a>${opts.live && !_broadcastingHere() ? '<button type="button" class="chat-deploy-reload" title="Load the new version">Reload to update</button>' : ''}</span></div>`;
+        <div class="chat-deploy-f">${rest > 0 ? `<button type="button" class="chat-deploy-more" aria-expanded="${wasOpen ? 'true' : 'false'}">${wasOpen ? 'Show fewer' : `Show ${rest} more`}</button>` : ''}<span class="chat-deploy-a"><a href="/updates" target="_blank" rel="noopener">Patch notes</a></span></div>`;
+    _deploySummary(el, commits);
     if (wasOpen) el.classList.add('is-open');
     el.classList.toggle('is-collapsed', !wasExpanded);
     const head = el.querySelector('.chat-deploy-h');
@@ -3377,6 +3526,29 @@ function renderDeployCard(data, opts = {}) {
     if (!el.isConnected || opts.live) container.appendChild(el);
     scrollChat();
     if (opts.live && _chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
+}
+/**
+ * What a run of deploys brings, in a line (12-15, the owner: "have a brief description based on the data which updates
+ * as more of them combine together and it leverages free ai usage or extremely cheap methods only"): the server writes
+ * it once per set of commits with the cheapest model and keeps it (server/chat/deploy-summary.js); the page asks once
+ * per set and remembers the answer for the visit.
+ */
+const _deploySummaries = new Map();   // the commits' key → Promise of a line or ''
+function _deploySummary(el, commits) {
+    const hashes = commits.map((c) => c.hash).filter((h) => /^[0-9a-f]{40}$/.test(h || ''));
+    if (!hashes.length) return;
+    const key = hashes.slice().sort().join(',');
+    if (el.dataset.summaryKey === key && el.dataset.summary) return;
+    if (!_deploySummaries.has(key)) {
+        _deploySummaries.set(key, fetch(`/api/updates/summary?c=${hashes.slice(0, 40).map((h) => h.slice(0, 12)).join(',')}`, { credentials: 'same-origin' })
+            .then((r) => (r.ok ? r.json() : null)).then((d) => (d && typeof d.summary === 'string' ? d.summary : '')).catch(() => ''));
+    }
+    _deploySummaries.get(key).then((line) => {
+        if (!line || !el.isConnected) return;
+        el.dataset.summaryKey = key; el.dataset.summary = line;
+        const p = el.querySelector('.chat-deploy-d');
+        if (p) { p.textContent = line; p.hidden = false; }
+    });
 }
 /** Is this browser sending a live stream (the broadcast page's camera or screen)? Then nothing here may reload it. */
 function _broadcastingHere() {
@@ -5679,8 +5851,8 @@ function _buildCrossfeedEl(msg) {
     if (chatSettings.showTimestamps) {
         const tsSource = _parseMsgTime(msg.timestamp);
         const tsOpts = chatSettings.timestampFormat === '24h'
-            ? { hour: '2-digit', minute: '2-digit', hour12: false }
-            : { hour: '2-digit', minute: '2-digit' };
+            ? { hour: 'numeric', minute: '2-digit', hour12: false }
+            : { hour: 'numeric', minute: '2-digit' };
         tsHtml = `<span class="chat-time-inline">${ovDateText(tsSource, [], tsOpts)}</span> `;
     }
     // Make crossfeed names clickable like normal chat: flag relay messages so they
@@ -5692,7 +5864,7 @@ function _buildCrossfeedEl(msg) {
     const cfUserId = msg.user_id || '';
     const cfIsAnon = !cfUserId && !isRelayMsg;
     const cfCore = msg.core_username || (isRelayMsg ? '' : (msg.username || ''));
-    el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${displayName}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}" oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}">edited</small>` : ''}`;
+    el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${displayName}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}" oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
     if (msg.id && (!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
         el._ovMsg = { id: msg.id, username: msg.username, user_id: msg.user_id, message: rawText.slice(0, 100) };
         el._ovRaw = rawText;

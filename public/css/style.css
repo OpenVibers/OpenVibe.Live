@@ -4849,13 +4849,23 @@ button.uai-tl-more { background: none; border: none; cursor: pointer; padding: 0
 .global-chat-main .chat-input-row input,
 .global-chat-main .chat-input-row .chat-textarea { flex: 1; background: var(--bg-tertiary); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 40px 10px 14px; font-size: 0.9rem; }
 
-/* Stream source badge in global chat */
+/* Stream source badge in global chat. One short pill (12-15, the owner: "should prolly make it cut off … the chats all
+   messy like this, maybe on hover or tap it has a scroll anim/effect to reveal the full title"): a long title ends in
+   an ellipsis at 9em, and a pointer over it, or a first tap, scrolls it once to its end and back (chat.js
+   _chatStreamBadgeRead); with motion off it opens to its full width instead. */
 .chat-stream-badge {
-    display: inline-block; font-size: 0.75rem; padding: 1px 6px;
+    display: inline-block; max-width: 9em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    font-size: 0.72rem; line-height: 1.5; padding: 0 6px;
     background: var(--accent); color: var(--bg-primary);
-    border-radius: 3px; margin-right: 4px; font-weight: 600;
-    vertical-align: middle; opacity: 0.85;
+    border-radius: 4px; margin-right: 4px; font-weight: 600;
+    vertical-align: -0.28em; opacity: 0.85;
 }
+.chat-stream-badge .csb-t { display: inline; }
+.chat-stream-badge.is-reading { text-overflow: clip; opacity: 1; }
+.chat-stream-badge.is-reading .csb-t { display: inline-block; animation: csbRead var(--csb-dur, 3s) linear both; }
+@keyframes csbRead { 0%, 12% { transform: translateX(0); } 62%, 80% { transform: translateX(var(--csb-x, 0)); } 100% { transform: translateX(0); } }
+html[data-ov-motion="off"] .chat-stream-badge.is-reading { max-width: none; white-space: normal; }
+html[data-ov-motion="off"] .chat-stream-badge.is-reading .csb-t { animation: none; }
 .chat-stream-badge:hover { opacity: 1; cursor: pointer; }
 /* Cross-stream origin badge (message came from another of the streamer's slots) */
 .chat-origin-badge {
@@ -4883,7 +4893,7 @@ button.uai-tl-more { background: none; border: none; cursor: pointer; padding: 0
 }
 .chat-stream-hop:hover { filter: brightness(1.1); }
 .chat-time-inline {
-    font-size: 0.75rem; color: var(--text-muted); margin-right: 4px;
+    font-size: 0.72rem; color: var(--text-muted); margin-right: 3px; font-variant-numeric: tabular-nums;
 }
 
 .btn-follow.following { background: var(--text-muted); }
