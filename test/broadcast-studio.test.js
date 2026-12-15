@@ -185,7 +185,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
 
     await check('nothing in the studio takes a phone off the live tab (that ended the owner\'s stream, 10-16)', async () => {
         const chat = read('public/js/chat.js');
-        assert.ok(/opts\.live && !_broadcastingHere\(\) \? '<button type="button" class="chat-deploy-reload"/.test(chat), 'no "Reload to update" for the broadcaster');
+        assert.ok(/const reloadable = opts\.live && !_broadcastingHere\(\);/.test(chat) && /\$\{reloadable \? '<button type="button" class="chat-deploy-reload"/.test(chat), 'no Reload button for the broadcaster');
         assert.ok(/if \(_broadcastingHere\(\)\) \{[^}]*Reloading would end your stream/.test(chat), 'and a reload click is refused while broadcasting');
         const viewer = extract(bc, 'openViewerPreview');
         assert.ok(/bcStudio\.phone\(\) && getStreamState\(streamId\)\?\.localStream\) \{[\s\S]{0,260}return bcStudio\.showViewer\(player\);/.test(viewer), 'the viewer preview opens in the page on a phone (the player alone, 12-12)');
