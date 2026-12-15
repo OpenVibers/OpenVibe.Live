@@ -57,6 +57,13 @@ function isListable(kind, row) {
     return true;
 }
 
+/** A view count to two significant figures (under 100 as it is): 7 -> 7, 1,234 -> 1,200, 56,789 -> 57,000. */
+function viewStep(n) {
+    if (n < 100) return n;
+    const p = 10 ** (Math.floor(Math.log10(n)) - 1);
+    return Math.round(n / p) * p;
+}
+
 /** The document for one Media item, or `{ deleted: true }` when Search must not hold it. */
 async function documentFor(kind, row) {
     if (!isListable(kind, row)) return { deleted: true };
@@ -85,6 +92,11 @@ async function documentFor(kind, row) {
         if (sized.length <= 200) facets.image = sized;
     }
     if (name) facets.author = String(name).slice(0, 200);
+    // How many saw it (Contracts 0.465.0's result views), to two figures (1,234 -> 1,200): a view changes the document's
+    // hash, and each change is a new revision sent to Search; rounded, a recording is sent again only when its count
+    // moves into a new step.
+    const seen = Math.round(Number(row.view_count));
+    if (Number.isSafeInteger(seen) && seen > 0) facets.views = viewStep(seen);
     const reasons = [...(aiClip ? ['ai_unreviewed'] : []), ...(stream && stream.is_nsfw ? ['sensitive'] : [])];
     const doc = {
         owner: 'live', type: kind, id: String(row.id), deleted: false, visibility: 'public',
