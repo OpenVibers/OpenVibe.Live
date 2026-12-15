@@ -516,8 +516,12 @@
 .video-container #video-canvas.is-revealed,
 .video-container #video-element.is-revealed {
     opacity: 1;
-    filter: blur(0) saturate(1);
-    transform: scale(1);
+    /* none, not blur(0) saturate(1) and scale(1) (12-15): a playing video with any filter, transform or will-change
+       left on it cannot go to a phone's hardware video layer, so the GPU composited every frame for the whole watch.
+       The reveal still animates (a filter list eases to none). */
+    filter: none;
+    transform: none;
+    will-change: auto;
     pointer-events: auto;
 }
 
@@ -2054,8 +2058,9 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .dvr-live-btn.dvr-behind .live-dot::after { content: none; animation: none; }
 .video-controls .dvr-live-btn.dvr-behind { background: rgba(255, 255, 255, .16) !important; box-shadow: none; }
 @keyframes vc-live-breathe { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(2.2); opacity: 0; } }
+/* A solid pill, no blur of the picture behind it (12-15): a backdrop blur over a playing video is redrawn every frame. */
 .video-controls .viewer-badge, .video-controls .uptime-badge { height: 28px; min-height: 28px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: 12.5px !important; font-weight: 600;
-    background: rgba(255, 255, 255, .12); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); color: #fff; }
+    background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
 @media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 9px; } }
 /* ── A portrait stream on a phone, put right (11-10) ─────────────────────────────────────────────────────────────

@@ -1425,6 +1425,9 @@ function _chatInputIdForTarget(targetId) {
     }[targetId] || null;
 }
 
+let _chatReauthAt = 0;
+const CHAT_REAUTH_EVERY_MS = 60000;
+
 function initChat(streamId, channelUserId = null) {
     if (window.OVChatComposer) window.OVChatComposer.mount();
     const prevChannelUserId = chatChannelUserId;
@@ -2214,8 +2217,12 @@ function handleChatMessage(msg) {
                     // token may be expired/invalid. Reconnect chat after loadUser refreshes auth.
                     if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.username)} (not logged in)`, 'conn');
                     console.warn('[Chat] Token rejected by server — will attempt re-auth');
-                    // Re-validate token; if still valid, reconnect chat with fresh state
-                    if (typeof loadUser === 'function') {
+                    // Re-validate token; if still valid, reconnect chat with fresh state. At most once a minute (12-15):
+                    // a token Live accepts and Chat refuses made every reconnect answer the same, and chat rebuilt itself
+                    // seven times a second (history, emotes and the feed card fetched each time) for as long as the page
+                    // stayed open. Meanwhile it chats as a guest, as the line above says.
+                    if (typeof loadUser === 'function' && Date.now() - _chatReauthAt >= CHAT_REAUTH_EVERY_MS) {
+                        _chatReauthAt = Date.now();
                         loadUser().then(() => {
                             if (typeof currentUser !== 'undefined' && currentUser) {
                                 // Token was actually valid (race condition) — reconnect chat
