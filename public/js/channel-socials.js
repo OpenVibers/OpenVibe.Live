@@ -81,7 +81,11 @@
         if (!host) return;
         if (!(links || []).length) { host.innerHTML = ''; host.hidden = true; return; }
         host.hidden = false;
-        host.innerHTML = `<h3 class="ch-socials-head ch-sub-h"><i class="fa-solid fa-link ch-sec-ic" aria-hidden="true"></i>Links</h3><div class="ch-socials-grid">${links.map((l, i) => `
+        // Many links fold (12-15, the owner: "if user has multiple channels … make sections expandable"): the first
+        // SHOW, then "Show all N" opens the rest in place.
+        const SHOW = 4;
+        const many = links.length > SHOW;
+        host.innerHTML = `<h3 class="ch-socials-head ch-sub-h"><i class="fa-solid fa-link ch-sec-ic" aria-hidden="true"></i>Links</h3><div class="ch-socials-grid${many ? ' is-folded' : ''}">${links.map((l, i) => `
             <article class="ch-social-card" style="--sc:${escH(l.color)}" data-i="${i}">
                 <a class="ch-social-card-top" href="${escH(l.url)}" target="_blank" rel="noopener me">
                     <span class="ch-social-ico"><i class="${escH(l.icon)}" aria-hidden="true"></i></span>
@@ -90,7 +94,15 @@
                     <i class="fa-solid fa-arrow-up-right-from-square ch-social-out" aria-hidden="true"></i>
                 </a>
                 <div class="ch-social-body"></div>
-            </article>`).join('')}</div>`;
+            </article>`).join('')}</div>${many ? `<button type="button" class="ch-socials-all" aria-expanded="false"><span>Show all ${links.length}</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></button>` : ''}`;
+        const allBtn = host.querySelector('.ch-socials-all');
+        if (allBtn) allBtn.addEventListener('click', () => {
+            const grid = host.querySelector('.ch-socials-grid');
+            const open = grid.classList.toggle('is-folded') === false;
+            allBtn.setAttribute('aria-expanded', String(open));
+            allBtn.querySelector('span').textContent = open ? 'Show fewer' : `Show all ${links.length}`;
+            if (open) grid.querySelectorAll('.ch-social-card').forEach((c) => host._ovIo ? host._ovIo.observe(c) : load(c));
+        });
         const load = (card) => {
             if (card.dataset.loaded) return;
             card.dataset.loaded = '1';
@@ -116,7 +128,21 @@
             if (p.live.thumbnail) bits.push(`<a class="ch-social-livethumb" href="${escH(link.url)}" target="_blank" rel="noopener"><img src="${escH(p.live.thumbnail)}" alt="" loading="lazy">${p.live.viewers != null ? `<span><i class="fa-solid fa-eye"></i> ${escH(Number(p.live.viewers).toLocaleString())}</span>` : ''}</a>`);
             if (p.live.title) bits.push(`<p class="ch-social-livetitle">${escH(p.live.title)}</p>`);
         }
-        if (p.title || p.subtitle) {
+        // OpenVibe's card (12-15): the person's picture takes the icon's place, the counts sit by their name as chips, and
+        // what they wear is an inventory grid; no line under the header that only says it again.
+        if (link.kind === 'openvibe' && (p.image || (p.chips || []).length || (p.tiles || []).length)) {
+            const ico = card.querySelector('.ch-social-ico');
+            if (ico && p.image) { ico.classList.add('has-face'); ico.innerHTML = `<img src="${escH(p.image)}" alt="" loading="lazy">`; }
+            const id = card.querySelector('.ch-social-id');
+            if (id && (p.chips || []).length && !id.querySelector('.ch-social-chips')) id.insertAdjacentHTML('beforeend', `<span class="ch-social-chips">${p.chips.map((c) => `<span>${escH(c)}</span>`).join('')}</span>`);
+            const tiles = (p.tiles || []).map((t) => {
+                const tip = `${t.name}${t.kind ? ` · ${t.rarity.charAt(0).toUpperCase() + t.rarity.slice(1)} ${t.kind.toLowerCase()}` : ''}`;
+                const pic = t.image ? `<img src="${escH(/^https:\/\/openvibe\.media\/o\//.test(t.image) ? `${t.image}?w=96&fmt=webp` : t.image)}" alt="" loading="lazy">` : `<i class="fa-solid fa-gem" aria-hidden="true"></i>`;
+                return `<a class="ch-social-tile" data-rarity="${escH(t.rarity)}" href="${escH(t.url || link.url)}" target="_blank" rel="noopener" title="${escH(tip)}" aria-label="${escH(tip)}" data-ov-tip="${escH(tip)}">${pic}</a>`;
+            });
+            if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}</a>`);
+            if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="What they wear">${tiles.join('')}</div>`);
+        } else if ((p.title && p.title.trim().toLowerCase() !== String(link.name || '').trim().toLowerCase() && p.title.trim().replace(/^@/, '').toLowerCase() !== String(link.handle || '').replace(/^@/, '').toLowerCase()) || p.subtitle) {
             bits.push(`<div class="ch-social-meta">${p.image && !(p.live && p.live.live) ? `<img class="ch-social-avatar" src="${escH(p.image)}" alt="" loading="lazy">` : ''}<div>${p.title ? `<b>${escH(p.title)}</b>` : ''}${p.subtitle ? `<small>${escH(p.subtitle)}</small>` : ''}</div></div>`);
         }
         if ((p.items || []).length) {

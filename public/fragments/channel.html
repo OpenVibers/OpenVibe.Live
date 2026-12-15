@@ -282,9 +282,12 @@
                 </div>
             </div>
         </div>
-        <!-- Mobile Chat Toggle (FAB — visible only on small screens) -->
-        <button class="mobile-chat-toggle" id="mobile-chat-toggle" onclick="toggleMobileChat()" title="Toggle Chat">
-            <i class="fa-solid fa-comment"></i>
+        <!-- The channel's sheet on a phone (FAB, small screens only): chat, who is here, rewards and the rest in one place.
+             Its face turns through what is inside (12-15, the owner: "change icon … to better represent the multi
+             purpose and multi panel … maybe even have it scroll thru icons with anim/effect"). -->
+        <button class="mobile-chat-toggle ch-fab" id="mobile-chat-toggle" onclick="toggleMobileChat()" title="Chat, people and rewards" aria-label="Open chat, people and rewards">
+            <span class="ch-fab-icons" aria-hidden="true"><i data-ov-icon="chat"></i><i data-ov-icon="members"></i><i data-ov-icon="gift"></i><i data-ov-icon="spark"></i></span>
+            <span class="ch-fab-dots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
             <span class="mobile-chat-badge" id="mobile-chat-badge" style="display:none">0</span>
         </button>
 
