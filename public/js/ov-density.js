@@ -231,6 +231,10 @@
     /** What the browser's own auto-fit is currently producing, so the control can show it. */
     function autoColumns(grid, max) {
         const cs = getComputedStyle(grid);
+        // A row that scrolls sideways (the home's Catch up rails, 12-15) has a column per card: the cards it shows at a
+        // time are its --rail-n (features/home.css), the reader's choice or the stylesheet's count for the width.
+        const rail = typeof cs.getPropertyValue === 'function' ? parseInt(cs.getPropertyValue('--rail-n'), 10) : 0;
+        if (rail > 0) return Math.max(1, Math.min(max, rail));
         const n = (cs.gridTemplateColumns || '').split(' ').filter(Boolean).length;
         return Math.max(1, Math.min(max, n || 1));
     }

@@ -13,7 +13,9 @@ assert.ok(home.includes('<h3 class="star-name"><a href="${esc(path)}" onclick="r
     'the Star card: the name, the handle only when it is a different name');
 assert.ok(home.includes('const name = esc(s.display_name || s.username);'));
 assert.ok(!home.includes("esc('@' + s.username)"), 'never the @handle as the Star card name');
-assert.ok(home.includes('<div class="moment-user">${esc(m.display_name || m.username)}</div>'));
+// AI Moments (built from nodes since 12-15): the picks and the feed's moments both name the person, not the handle.
+assert.ok(home.includes('who: m.display_name || m.username'), 'a pick shows the display name');
+assert.ok(home.includes('who: i.channel && (i.channel.display_name || i.channel.username)'), 'a feed moment too');
 assert.strictEqual((cards.match(/<b>\$\{nameTag\((s|p|d\.star)\)\}/g) || []).length, 3, 'the menu cards use nameTag');
 assert.ok(!/esc\('@' \+ \((s|p|d\.star)\.username/.test(cards));
 console.log('display names, not handles: the Star card, moments and the menu cards');

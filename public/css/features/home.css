@@ -1077,6 +1077,23 @@ html[data-ov-motion=off] .star-petals{display: none}
 .star-more > *:first-child { margin-top: 0; }
 .star-more > *:last-child { margin-bottom: 0; }
 
+/* The open card keeps the closed card's shape (12-15, the owner: "make overall better use of space and redesign nicer
+   … i dont really like the two rect bgs inside eachother", the actions sat alone at the bottom: "move" them up to the
+   empty top right). Avatar, who they are and the actions stay where they were before the click; the detail opens
+   under them, across the card, with no panel of its own: the gold reason is the one box. */
+.star-card:not(.is-compact) { grid-template-areas: "avatar text" "actions actions" "more more"; }
+.star-card:not(.is-compact) > .star-avatar-wrap { grid-area: avatar; }
+.star-card:not(.is-compact) > .star-body { grid-area: text; }
+.star-card:not(.is-compact) > .star-actions { grid-area: actions; margin: 0; }
+.star-card:not(.is-compact) > .star-more { grid-area: more; margin-top: 2px; padding: 0; border: 0; border-radius: 0; background: none; }
+.star-card:not(.is-compact) .star-why { margin-bottom: 10px; }
+.star-card:not(.is-compact) .star-more > .star-why:last-child { margin-bottom: 0; }
+.star-why-meta .star-why-last { color: var(--text-muted); }
+@media (min-width: 820px) {
+    .star-card:not(.is-compact) { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "avatar text actions" "more more more"; gap: 14px 18px; }
+    .star-card:not(.is-compact) > .star-actions { justify-content: flex-end; align-self: center; }
+}
+
 /* Wide: avatar, who they are, and the actions on the right, on one line. */
 @media (min-width: 820px) {
     .star-card.is-compact .star-actions { margin: 0; justify-content: flex-end; }
@@ -1404,40 +1421,67 @@ html[data-ov-motion=off] .star-petals{display: none}
     #page-home .hero-philosophy-link { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
 }
 
-@media (max-width: 759px) {
-
-    /* Catch up on a phone: each rail is one row of cards that scrolls sideways, so all five fit in a few screens
-       and nothing is behind a tab. Recent Pastes rides the same rail (2026-11-02): it was two cards a row with a
-       "Load 2 more · 309 left" button under them. */
+/* Catch up: every rail is one row of cards that scrolls sideways, at every width (12-15; it was phones only, and the
+   owner on the desktop home: "a lot of sections missing navigation arrows"). On a phone the row bleeds to the screen's
+   edges and shows a card and a bit, so all five fit in a few screens and nothing is behind a tab (2026-10-31); Recent
+   Pastes rides the same rail (2026-11-02: it was two cards a row with "Load 2 more · 309 left" under them). A wider
+   screen shows the count the section's per-row control picks (ov-density.js sets --ovd-cols), else 3, 4 or 5 by width,
+   and where there is a mouse the shared rail's arrows, edge fades and position bar (ov-rail.js, app-home.js
+   homeRailArrows). The next cards load by themselves near the end (homeRailTail), never a "Load more" button. */
+#home-catchup .stream-grid, #home-catchup .home-pastes-list {
+    display: grid; grid-auto-flow: column; grid-template-columns: none; grid-auto-columns: minmax(232px, 74%); align-items: start;
+    gap: 12px; margin-inline: -16px; padding: 2px 16px 10px; scroll-padding-inline: 16px;
+    overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none;
+}
+#home-catchup .stream-grid::-webkit-scrollbar, #home-catchup .home-pastes-list::-webkit-scrollbar { display: none; }
+/* ov-density.js reads a sideways rail's implicit columns as "too many" and clamps the grid to repeat(N, minmax(0, 1fr))
+   with !important, which squeezed the first cards to a few pixels (production's Recently Online showed an 81 px
+   sliver, 2026-11-01). A rail has no columns to choose: its own track sizing wins, and --ovd-cols sizes its cards. */
+#home-catchup .stream-grid[data-ovd-cols], #home-catchup .home-pastes-list[data-ovd-cols] { grid-template-columns: none !important; }
+#home-catchup .stream-grid > *, #home-catchup .home-pastes-list > * { scroll-snap-align: start; min-width: 0; }
+#home-catchup .stream-grid > .empty-state, #home-catchup .home-pastes-list > .empty-state { grid-column: auto; min-width: calc(100vw - 32px); }
+#home-catchup :is(.stream-grid, .home-pastes-list):has(> .empty-state) { grid-auto-columns: 100%; }
+#home-catchup :is(.stream-grid, .home-pastes-list):has(> .empty-state) > .empty-state { min-width: 0; }
+@media (min-width: 760px) {
     #home-catchup .stream-grid, #home-catchup .home-pastes-list {
-        display: grid; grid-auto-flow: column; grid-template-columns: none; grid-auto-columns: minmax(232px, 74%); align-items: start;
-        gap: 12px; margin-inline: -16px; padding: 2px 16px 10px; scroll-padding-inline: 16px;
-        overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none;
+        --rail-n: var(--ovd-cols, 3); --rail-gap: 16px;
+        grid-auto-columns: calc((100% - (var(--rail-n) - 1) * var(--rail-gap)) / var(--rail-n));
+        gap: var(--rail-gap); margin-inline: 0; margin-bottom: 0; padding: 4px 2px 6px; scroll-padding-inline: 2px;
     }
-    #home-catchup .stream-grid::-webkit-scrollbar, #home-catchup .home-pastes-list::-webkit-scrollbar { display: none; }
-    /* ov-density.js reads a sideways rail's implicit columns as "too many" and clamps the grid to repeat(N, minmax(0, 1fr))
-       with !important, which squeezed the first cards to a few pixels (production's Recently Online showed an 81 px
-       sliver, 2026-11-01). A rail has no columns to choose: its own track sizing wins. */
-    #home-catchup .stream-grid[data-ovd-cols], #home-catchup .home-pastes-list[data-ovd-cols] { grid-template-columns: none !important; }
-    #home-catchup .stream-grid > *, #home-catchup .home-pastes-list > * { scroll-snap-align: start; min-width: 0; }
-    #home-catchup .stream-grid > .empty-state, #home-catchup .home-pastes-list > .empty-state { grid-column: auto; min-width: calc(100vw - 32px); }
-    /* The end of a sideways rail (2026-11-01): placeholder cards where the next ones load by themselves as the reader
-       swipes toward them (app-home.js homeRailTail), then one "View all" card once every card is in. */
-    #home-catchup .stream-grid > .home-rail-tail, #home-catchup .home-pastes-list > .home-rail-tail { display: flex; }
-    .home-rail-skel {
-        flex-direction: column; gap: 10px; padding-bottom: 14px; overflow: hidden;
-        border-radius: 14px; border: 1px solid var(--border); background: var(--bg-card);
-        animation: homeRailPulse 1.4s ease-in-out infinite alternate;
-    }
-    .home-rail-skel-thumb { aspect-ratio: 16 / 9; background: color-mix(in srgb, var(--text-primary) 7%, var(--bg-card)); }
-    .home-rail-skel-line { height: 12px; width: 72%; margin: 0 14px; border-radius: 6px; background: color-mix(in srgb, var(--text-primary) 9%, var(--bg-card)); }
-    .home-rail-skel-line.is-short { width: 44%; }
-    .home-rail-end {
-        flex-direction: column; align-items: center; justify-content: center; gap: 10px; align-self: stretch; min-height: 160px;
-        border-radius: 14px; border: 1px dashed var(--border); color: var(--text-secondary); font-weight: 700; text-decoration: none;
-    }
-    .home-rail-end:hover, .home-rail-end:focus-visible { color: var(--text-primary); border-color: var(--accent); }
-    .home-rail-end-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+    /* The rail's box keeps the space under the row the grid had (ov-rail.js wraps it). */
+    #home-catchup > .ov-rail { margin-bottom: 30px; }
+    #home-catchup > .ov-rail > .ov-rail-btn { bottom: 26px; }
+}
+@media (min-width: 1100px) { #home-catchup .stream-grid, #home-catchup .home-pastes-list { --rail-n: var(--ovd-cols, 4); } }
+@media (min-width: 1440px) { #home-catchup .stream-grid, #home-catchup .home-pastes-list { --rail-n: var(--ovd-cols, 5); } }
+/* The end of a sideways rail (2026-11-01): placeholder cards where the next ones load by themselves as the reader
+   swipes or steps toward them (app-home.js homeRailTail), then one "View all" card once every card is in. */
+#home-catchup .stream-grid > .home-rail-tail, #home-catchup .home-pastes-list > .home-rail-tail { display: flex; }
+.home-rail-skel {
+    flex-direction: column; gap: 10px; padding-bottom: 14px; overflow: hidden;
+    border-radius: 14px; border: 1px solid var(--border); background: var(--bg-card);
+    animation: homeRailPulse 1.4s ease-in-out infinite alternate;
+}
+.home-rail-skel-thumb { aspect-ratio: 16 / 9; background: color-mix(in srgb, var(--text-primary) 7%, var(--bg-card)); }
+.home-rail-skel-line { height: 12px; width: 72%; margin: 0 14px; border-radius: 6px; background: color-mix(in srgb, var(--text-primary) 9%, var(--bg-card)); }
+.home-rail-skel-line.is-short { width: 44%; }
+.home-rail-end {
+    flex-direction: column; align-items: center; justify-content: center; gap: 10px; align-self: stretch; min-height: 160px;
+    border-radius: 14px; border: 1px dashed var(--border); color: var(--text-secondary); font-weight: 700; text-decoration: none;
+}
+.home-rail-end:hover, .home-rail-end:focus-visible { color: var(--text-primary); border-color: var(--accent); }
+.home-rail-end-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+/* AI Moments' own end (12-15: it keeps going from the Moments feed, app-home.js homeMomentsTail): a placeholder the
+   size of a moment, then "Every moment". A picture that does not load leaves its title on the card's own colour. */
+.moments-row > .home-rail-tail { display: flex; }
+.moment-card.moment-skel { background: color-mix(in srgb, var(--text-primary) 7%, var(--bg-card)); animation: homeRailPulse 1.4s ease-in-out infinite alternate; }
+.moment-card.moment-end { flex-direction: column; align-items: center; justify-content: center; gap: 8px; border-style: dashed; color: var(--text-secondary); font-weight: 700; text-decoration: none; background: none; }
+.moment-card.moment-end:hover, .moment-card.moment-end:focus-visible { color: var(--text-primary); border-color: var(--accent); }
+.moment-card.is-nopic img { visibility: hidden; }
+.moment-card.is-nopic { background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, var(--bg-card)), var(--bg-card)); }
+.moment-kind {
+    position: absolute; top: 7px; left: 7px; padding: 2px 7px; border-radius: 6px; font-size: .68rem; font-weight: 800;
+    letter-spacing: .04em; text-transform: uppercase; color: #fff; background: rgba(0, 0, 0, .55);
 }
 .home-rail-tail { display: none; }
 @keyframes homeRailPulse { from { opacity: 1; } to { opacity: .55; } }
