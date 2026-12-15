@@ -1568,7 +1568,9 @@ function _renderHomePulse(p) {
     const section = document.getElementById('home-pulse-section');
     if (!grid || !section) return;
     const cards = [];
-    const add = (kicker, person, value, context, href) => {
+    // opts.big: the large text when it is not the number itself ("1 h 4 m"); opts.icon: a network-wide card's glyph, in
+    // place of a person's picture (no letter: the owner, 12-15, "i kinda hate this letter").
+    const add = (kicker, person, value, context, href, opts = {}) => {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
@@ -1586,7 +1588,13 @@ function _renderHomePulse(p) {
         // this letter … it adds to top instead of being full size avatar").
         const name = String(person.display_name || person.username || person.name || 'OpenVibe');
         const initial = name.charAt(0).toUpperCase();
-        if (person.avatar_url) {
+        if (opts.icon) {
+            const g = document.createElement('i');
+            g.setAttribute('data-ov-icon', opts.icon);
+            g.setAttribute('aria-hidden', 'true');
+            face.append(g);
+            face.classList.add('is-glyph');
+        } else if (person.avatar_url) {
             const img = document.createElement('img');
             img.src = person.avatar_url;
             img.alt = '';
@@ -1602,7 +1610,7 @@ function _renderHomePulse(p) {
         identity.append(face, label);
         const big = document.createElement('strong');
         big.className = 'pulse-fact-number';
-        big.textContent = new Intl.NumberFormat().format(number);
+        big.textContent = opts.big || new Intl.NumberFormat().format(number);
         const sub = document.createElement('span');
         sub.className = 'pulse-fact-context';
         sub.textContent = context;
@@ -1610,14 +1618,41 @@ function _renderHomePulse(p) {
         cards.push(card);
     };
     if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.viewer_count, 'viewers watching', '/@' + encodeURIComponent(p.liveNow.username));
+    // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
+    // the last day's streams and chat, the week's new channels and the day's follows.
+    const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
+    const wrapped = p.justWrapped;
+    if (wrapped && wrapped.username) {
+        const sec = Math.round(Number(wrapped.seconds) || 0);
+        const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+        const peak = Number(wrapped.peak_viewers) || 0;
+        const ago = typeof timeAgo === 'function' ? timeAgo(wrapped.ended_at) : '';
+        add('JUST WRAPPED', wrapped, sec, ['live', ago ? `ended ${ago}` : '', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
+            '/@' + encodeURIComponent(wrapped.username), { big: h ? `${h} h ${m} m` : `${Math.max(1, m)} min` });
+    }
+    const day = p.streamsDay;
+    if (day && Number(day.streams) > 0) {
+        add('STREAMS TODAY', { name: 'OpenVibe.Live' }, Number(day.streams), `${Number(day.hours) || 0} hours live on ${plural(Number(day.channels) || 0, 'channel', 'channels')}`, '/vods', { icon: 'live' });
+    }
+    if (p.chatDay) add('CHAT TODAY', { name: 'Stream chat' }, p.chatDay.messages, `messages from ${plural(Number(p.chatDay.chatters) || 0, 'person', 'people')}`, '/chat', { icon: 'chat' });
     if (p.topStreamer) add('TOP STREAMER THIS WEEK', p.topStreamer, p.topStreamer.hours, 'hours streamed · peak ' + Number(p.topStreamer.peak_viewers || 0) + ' viewers', '/@' + encodeURIComponent(p.topStreamer.username));
     if (p.busiestChat) add('BUSIEST CHAT', p.busiestChat, p.busiestChat.messages_per_minute, 'messages a minute · ' + p.busiestChat.window, '/@' + encodeURIComponent(p.busiestChat.username));
     if (p.topFan) add('TOP FANS THIS WEEK', p.topFan, p.topFan.points, 'channel points earned', '/@' + encodeURIComponent(p.topFan.username));
-    if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenVibe' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/');
-    if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/');
+    const fresh = p.newChannels;
+    if (fresh && fresh.newest && fresh.newest.username) {
+        add('NEW THIS WEEK', fresh.newest, Number(fresh.count), `${Number(fresh.count) === 1 ? 'channel' : 'channels'} went live for the first time`, '/@' + encodeURIComponent(fresh.newest.username));
+    }
+    const follows = p.followsDay;
+    if (follows && Number(follows.follows) > 0) {
+        const to = p.newestFollow && p.newestFollow.streamer_username ? '/@' + encodeURIComponent(p.newestFollow.streamer_username) : '/';
+        add('NEW FOLLOWS TODAY', { name: 'Follows' }, Number(follows.follows), `across ${plural(Number(follows.channels) || 0, 'channel', 'channels')}`, to, { icon: 'heart' });
+    }
+    if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
+    if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });
     section.style.display = cards.length ? '' : 'none';
     grid.replaceChildren(...cards);
     if (typeof homeDecorateNames === 'function') homeDecorateNames(grid);
+    if (window.OVRail && cards.length > 1) OVRail.attach(grid, { label: 'Happening now' });
 
     // AI Moments showcase row.
     const momentsRow = document.getElementById('home-moments-row');

@@ -485,12 +485,17 @@ async function buildPulse() {
         pulse.busiestChat = recent.sort((a, b) => b.messages_per_minute - a.messages_per_minute)[0] || null;
     }
     delete pulse.liveChannels;
+    // The last day's chat across the site (Chat's own numbers; outside chat mode they are zero and there is no card).
+    const day = await require('../chat/chat-reads').windowStats({ since: Date.now() - 24 * 3600_000 }).catch(() => null);
+    pulse.chatDay = day && Number(day.messages) > 0 ? { messages: Number(day.messages), chatters: Number(day.chatters) || 0 } : null;
+    const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
+    pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
     pulse.dailyFinished = Number(quest && quest.quest && quest.quest.finished_today) || 0;
     pulse.moments = (await heroMoments()).slice(0, 10);
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
-    await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow]);
+    await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }

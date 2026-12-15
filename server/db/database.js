@@ -1616,7 +1616,31 @@ async function getHomePulse() {
             WHERE c.amount > 0 AND c.created_at >= datetime('now', '-7 days')
             GROUP BY u.id ORDER BY total DESC LIMIT 3`), []),
     ]);
-    return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners };
+    // 12-15 (the owner: Happening Now "more … recently live … channels, active people … community stats"): the last
+    // day's streams, the stream that ended last, the day's follows and the week's first-time streamers. Test and banned
+    // accounts and 18+ streams are left out, as above.
+    const secs = `CASE WHEN s.duration_seconds>0 THEN s.duration_seconds
+            WHEN s.ended_at IS NOT NULL THEN (julianday(s.ended_at)-julianday(s.started_at))*86400
+            ELSE (julianday('now')-julianday(s.started_at))*86400 END`;
+    const shown = 'COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0';
+    const [streamsDay, justWrapped, followsDay, newChannels] = await Promise.all([
+        safe(() => get(`SELECT COUNT(*) AS streams, COUNT(DISTINCT s.user_id) AS channels, ROUND(SUM(${secs})/3600.0,1) AS hours
+            FROM streams s JOIN users u ON u.id=s.user_id
+            WHERE s.started_at >= datetime('now','-1 day') AND ${shown}`)),
+        safe(() => get(`SELECT u.username,u.display_name,u.avatar_url,u.profile_color, s.title, s.ended_at, s.peak_viewers,
+                ROUND(${secs}) AS seconds
+            FROM streams s JOIN users u ON u.id=s.user_id
+            WHERE COALESCE(s.is_live,0)=0 AND s.ended_at IS NOT NULL AND s.ended_at >= datetime('now','-1 day') AND ${shown}
+            ORDER BY s.ended_at DESC LIMIT 1`)),
+        safe(() => get(`SELECT COUNT(*) AS follows, COUNT(DISTINCT f.streamer_id) AS channels
+            FROM follows f WHERE f.created_at >= datetime('now','-1 day')`)),
+        safe(() => all(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url, MIN(s.started_at) AS first_at
+            FROM streams s JOIN users u ON u.id=s.user_id
+            WHERE ${shown}
+            GROUP BY u.id, u.username HAVING MIN(s.started_at) >= datetime('now','-7 days')
+            ORDER BY first_at DESC LIMIT 20`), []),
+    ]);
+    return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels };
 }
 
 // Nearest active goal per streamer (for Recently Online cards) — one query.
