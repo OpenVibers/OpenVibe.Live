@@ -36,7 +36,10 @@ async function buildSitemap(liveStreams = []) {
         }
         return names.get(id);
     };
-    const statics = [['/', 'daily', 1.0], ['/content', 'hourly', 0.9], ['/moments', 'hourly', 0.7], ['/vods', 'hourly', 0.8], ['/clips', 'hourly', 0.8], ['/pastes', 'hourly', 0.7], ['/chat', 'daily', 0.5], ['/rundown', 'hourly', 0.7]];
+    // 12-15 (the owner: "anything not offered to search engines is offered"): the Rundown's topic list, Go live and the
+    // site's own policy and update pages were indexable but in no sitemap.
+    const statics = [['/', 'daily', 1.0], ['/content', 'hourly', 0.9], ['/moments', 'hourly', 0.7], ['/vods', 'hourly', 0.8], ['/clips', 'hourly', 0.8], ['/pastes', 'hourly', 0.7], ['/chat', 'daily', 0.5], ['/rundown', 'hourly', 0.7],
+        ['/rundown/topics', 'daily', 0.6], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/tos', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
     // Rendered docs (server/docs/routes.js): /docs is the index (README.md), the rest by file name.
     try {
         for (const f of fs.readdirSync(DOCS_DIR)) {
@@ -102,6 +105,14 @@ async function buildSitemap(liveStreams = []) {
         if (onAir.has(u)) row.videos = [onAir.get(u)];
         urls.push(row);
     }
+    // The Rundown's topic pages (index,follow, server/seo/pages.js): every topic with a take everyone may see, newest
+    // first. Episode pages stay out (AI write-ups of a stream, noindex until reviewed); streamer pages follow.
+    try {
+        const read = require('../rundown/read');
+        await page((per, off) => read.topics({ sort: 'recent', limit: per, offset: off }).then((x) => x.topics), 100, 1000, (t) => {
+            if (t && t.slug && /^[a-z0-9-]{1,80}$/.test(t.slug)) entry(`/rundown/t/${t.slug}`, isoTime(t.last_seen_at), 'daily', 0.5);
+        });
+    } catch { /* the Rundown unavailable never takes the sitemap down */ }
     // Agent streams are not channels and are never in the on-air list above. A public one gets its own page while it
     // is live, and keeps it afterwards when its recording exists (the design's "with its VOD after"). A private or
     // unlisted stream is never listed, whatever else is true of it.
