@@ -395,14 +395,16 @@
     // the level visibly rises the first time they come back after finishing one. Everyone else
     // sees what an account actually gets them, because "Sign in" on its own is not a reason.
 
+    // The join card (12-15, the owner: "kinda cluttered and could use an overall revamp / creativity spark", "opens up
+    // sound odd", "ten seconds seems like awhile", "not repeat same shit"): what an account gets you that the tour above
+    // has not already said, three lines of it.
     const PERKS = [
-        ['fa-tower-broadcast', 'Go live for free', 'Browser, OBS or a robot. No approval queue, no invite, no waiting list.'],
-        ['fa-satellite-dish', 'Restream everywhere at once', 'Twitch, YouTube, Kick, RobotStreamer and any RTMP server from one stream.'],
-        ['fa-comments', 'One chat, every platform', '7TV, BTTV and FFZ emotes, sound commands and TTS, translated both ways.'],
-        ['fa-coins', 'Earn OpenCoins just for watching', 'Site-wide coins plus channel points on every channel. Spend them on emotes, themes, cosmetics and sounds that play on stream.'],
-        ['fa-scissors', 'Clips and VODs cut for you', 'Every stream is recorded and the good bits are found automatically.'],
-        ['fa-circle-nodes', 'One account, whole network', 'The same login works across every OpenVibe site and tool.'],
+        ['fa-at', 'Your own @name on every OpenVibe site'],
+        ['fa-coins', 'OpenCoins for watching, to spend on emotes, sounds and looks'],
+        ['fa-circle-nodes', 'One sign-in for the whole network'],
     ];
+    // Example names the address preview types out; never anyone's real handle.
+    const CLAIM_NAMES = ['yourname', 'nightrides', 'catcam', 'robotgarage', 'studybuddy', 'pixelkitchen'];
 
     /** Water colour by progress — cool at the start, gold once it is done. */
     function questTone(pct) {
@@ -494,45 +496,59 @@
     };
 
     function renderJoin(el) {
-        // Six perks with a sentence each is a tall block to put in the middle of a front page, and
-        // most of that height is explanation nobody needs before they are interested. Collapsed,
-        // the perks are a single wrapped row of labels — still the whole pitch, at a glance — and
-        // the sentences are one tap away for anyone who wants them. The call to action never
-        // moves or hides.
-        const open = (() => { try { return localStorage.getItem('ov_join_open') === '1'; } catch { return false; } })();
+        // One idea, one action: your channel is waiting. The address types itself out (example names), three lines say
+        // what the account adds, and the one button makes it. Signing in and looking around stay one step aside.
         el.innerHTML = `
-            <div class="ovg-join${open ? ' is-open' : ''}">
+            <div class="ovg-join">
                 <span class="ovg-join-glow" aria-hidden="true"></span>
-                <div class="ovg-join-head">
-                    <span class="ovg-join-mark" aria-hidden="true"><i class="fa-solid fa-circle-nodes"></i></span>
-                    <div>
-                        <h3>Make a free account and the whole thing opens up</h3>
-                        <p>Free to make, works everywhere on the network, and takes about ten seconds.</p>
+                <div class="ovg-join-main">
+                    <span class="ovg-join-kicker"><i class="fa-solid fa-sparkles" aria-hidden="true"></i> Free · no card · no waiting list</span>
+                    <h3>Claim your channel</h3>
+                    <p>Make your account and you can be live from this page a minute later.</p>
+                    <ul class="ovg-join-perks">
+                        ${PERKS.map(([ico, text], i) => `<li style="--i:${i}"><i class="fa-solid ${ico}" aria-hidden="true"></i><span>${text}</span></li>`).join('')}
+                    </ul>
+                    <div class="ovg-join-cta">
+                        <a class="btn btn-primary btn-lg ovg-join-go" href="/api/auth/sso/login"><i class="fa-solid fa-user-plus" aria-hidden="true"></i> Create your free account</a>
+                        <a class="ovg-join-in" href="/api/auth/sso/login">I have one: sign in</a>
+                        <button type="button" class="ovg-join-tour">Look around first</button>
                     </div>
                 </div>
-                <ul class="ovg-join-perks" id="ovg-join-perks">
-                    ${PERKS.map(([ico, title, why], i) => `<li style="--i:${i}"><span class="ovg-join-ico"><i class="fa-solid ${ico}"></i></span><span><b>${title}</b><small>${why}</small></span></li>`).join('')}
-                </ul>
-                <button type="button" class="ovg-join-expand" aria-expanded="${open}" aria-controls="ovg-join-perks">
-                    <i class="fa-solid fa-chevron-down"></i><span></span>
-                </button>
-                <div class="ovg-join-cta">
-                    <a class="btn btn-primary btn-lg ovg-join-go" href="/api/auth/sso/login"><i class="fa-solid fa-user-plus"></i> Create your free account</a>
-                    <a class="btn btn-outline ovg-join-in" href="/api/auth/sso/login"><i class="fa-solid fa-right-to-bracket"></i> I already have one</a>
-                    <button type="button" class="ovg-join-tour"><i class="fa-solid fa-sparkles"></i> Just show me around first</button>
+                <div class="ovg-join-art" aria-hidden="true">
+                    <div class="ovg-join-addr"><span class="ovg-join-host">openvibe.live/@</span><span class="ovg-join-name">${CLAIM_NAMES[0]}</span><span class="ovg-join-caret"></span></div>
+                    <div class="ovg-join-preview">
+                        <span class="ovg-join-pv-live">LIVE</span>
+                        <span class="ovg-join-pv-pic"></span>
+                        <span class="ovg-join-pv-chat"><i></i><i></i><i></i></span>
+                    </div>
                 </div>
             </div>`;
         el.querySelector('.ovg-join-tour').addEventListener('click', () => openSiteTour());
-        const panel = el.querySelector('.ovg-join');
-        const exp = el.querySelector('.ovg-join-expand');
-        const label = () => { exp.querySelector('span').textContent = panel.classList.contains('is-open') ? 'Less detail' : 'What each of these means'; };
-        label();
-        exp.addEventListener('click', () => {
-            panel.classList.toggle('is-open');
-            exp.setAttribute('aria-expanded', String(panel.classList.contains('is-open')));
-            label();
-            try { localStorage.setItem('ov_join_open', panel.classList.contains('is-open') ? '1' : '0'); } catch { /* */ }
-        });
+        claimTyping(el.querySelector('.ovg-join-name'));
+    }
+
+    /** The address preview types example names, one after another, while the card is on screen (Off: the first one, still). */
+    function claimTyping(node) {
+        if (!node || document.documentElement.getAttribute('data-ov-motion') === 'off' || document.documentElement.classList.contains('rs-lite')) return;
+        let n = 0, txt = CLAIM_NAMES[0], phase = 'hold', wait = 1600, on = true;
+        if ('IntersectionObserver' in window) new IntersectionObserver((es) => { on = es.some((e) => e.isIntersecting); }).observe(node);
+        const tick = () => {
+            if (!node.isConnected) return;
+            if (on && !document.hidden) {
+                if (phase === 'hold') { phase = 'erase'; wait = 55; }
+                else if (phase === 'erase') {
+                    txt = txt.slice(0, -1);
+                    if (!txt) { n = (n + 1) % CLAIM_NAMES.length; phase = 'type'; wait = 160; } else wait = 45;
+                } else {
+                    const want = CLAIM_NAMES[n];
+                    txt = want.slice(0, txt.length + 1);
+                    if (txt === want) { phase = 'hold'; wait = 2200; } else wait = 85 + Math.random() * 60;
+                }
+                node.textContent = txt;
+            } else wait = 600;
+            setTimeout(tick, wait);
+        };
+        setTimeout(tick, wait);
     }
 
     /**
