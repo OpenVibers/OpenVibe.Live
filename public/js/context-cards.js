@@ -90,7 +90,7 @@
                     <span class="dsc-toggle-ico" aria-hidden="true"><i class="fa-solid fa-compass"></i></span>
                     <span class="dsc-toggle-text">
                         <b>While ${esc(name)} is away</b>
-                        <small>${events ? `${events} thing${events === 1 ? '' : 's'} happened on OpenVibe this week` : 'the rest of OpenVibe is right here'} · follow ${esc(name)} to get pinged when they're back</small>
+                        <small>${events ? `${events} new on OpenVibe this week` : 'The rest of OpenVibe is right here'} · follow for a ping when they're back</small>
                     </span>
                     ${events ? `<span class="dsc-toggle-count" aria-hidden="true">${events}</span>` : ''}
                     <span class="dsc-toggle-chev" aria-hidden="true"><i class="fa-solid fa-chevron-down"></i></span>
