@@ -76,6 +76,7 @@
         "/css/features/content.css"
       ],
       "js": [
+        "/shared/kit-web.js",
         "/js/content-feed.js"
       ]
     },

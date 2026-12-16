@@ -9,4 +9,17 @@ const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'feature
 assert.ok(/\.cf-chips \{ flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; position: relative; \}/.test(css), 'one rail on a phone');
 assert.ok(/\.cf-chips::-webkit-scrollbar \{ display: none; \}/.test(css), 'no scrollbar drawn');
 assert.ok(!/\.cf-chips \{ flex-wrap: wrap; \}\n\s*\.cf-chip \{ flex: none;/.test(css), 'the phone block no longer wraps them');
-console.log('content-chips-rail: the filter chips are one sideways rail on a phone');
+// 12-16 (UI note #1200, AI Moments in Bright at 390 px): Recaps was cut mid-word with nothing saying the row scrolls. Each
+// page's rail asks the kit for its cue (the edge fades where more is hidden, kit.css 4.444.0, and one nudge on a phone),
+// without the kit's bar under it; the feed loads the kit and enhances the rail whenever the page opens.
+const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
+for (const page of ['moments', 'content']) {
+    assert.ok(read(`public/fragments/${page}.html`).includes('<div class="cf-chips" role="group" aria-label="Show" data-ovk-scroll data-ovk-scroll-bar="off">'), `${page}: the rail asks for the kit's cue`);
+}
+const features = JSON.parse(read('public/features.json'));
+const feeds = (features.features || features).feeds;
+assert.deepStrictEqual(feeds.js, ['/shared/kit-web.js', '/js/content-feed.js'], 'the feed loads the kit first');
+assert.ok(/window\.OpenVibeKitWeb\.enhance\(wrap\)/.test(read('public/js/content-feed.js')), 'and enhances its rail when the page opens');
+assert.ok(/\.cf-chips\.is-more-end \{ -webkit-mask-image: linear-gradient\(90deg, #000 calc\(100% - 32px\), transparent\)/.test(css), 'the edge fades where more is hidden');
+assert.ok(/\.cf-chips\.is-more-start\.is-more-end \{/.test(css), 'both edges in the middle');
+console.log('content-chips-rail: the filter chips are one sideways rail on a phone, and say they scroll');
