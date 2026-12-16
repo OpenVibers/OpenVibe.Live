@@ -42,20 +42,20 @@ async function userForSubject(subject) {
 // only the slot and showed nowhere).
 async function bindSlot({ subject, openre_stream_id: streamId, title, protocol } = {}) {
     if (!SUBJECT_RE.test(String(subject || ''))) throw new BindError(400, 'request.invalid', 'subject must be a usr_ subject id');
-    if (!STREAM_RE.test(String(streamId || ''))) throw new BindError(400, 'request.invalid', 'openre_stream_id must be an OpenRestream std_ id');
+    if (!STREAM_RE.test(String(streamId || ''))) throw new BindError(400, 'request.invalid', 'openre_stream_id must be an OpenRe.Stream std_ id');
     const kind = PROTOCOLS[protocol || 'rtmp'];
     if (!kind) throw new BindError(400, 'request.invalid', 'protocol must be rtmp, webrtc or jsmpeg');
     const user = await userForSubject(subject);
     if (!user) throw new BindError(409, 'live.no_account', 'this person has no OpenVibe Live account yet: they sign in to openvibe.live once');
     if (user.is_banned) throw new BindError(403, 'live.account_banned', 'this Live account is banned');
-    const name = String(title || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) || 'OpenRestream';
+    const name = String(title || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) || 'OpenRe.Stream';
 
     return await db.getDb().tx(async () => {
         // One bind per stream at a time: two calls for the same stream wait here, and the second finds the first's slot.
         await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', [`live.openre.slot:${streamId}`]);
         const bound = await db.get('SELECT id, user_id FROM managed_streams WHERE openre_stream_id = ? LIMIT 1', [streamId]);
         if (bound) {
-            if (bound.user_id !== user.id) throw new BindError(409, 'live.slot_taken', 'that OpenRestream stream is bound to another person\'s slot');
+            if (bound.user_id !== user.id) throw new BindError(409, 'live.slot_taken', 'that OpenRe.Stream stream is bound to another person\'s slot');
             return { managed_stream_id: bound.id, user_id: user.id, channel_url: channelUrl(user.username), created: false };
         }
         const limit = await db.getManagedStreamLimit(user);
@@ -73,7 +73,7 @@ async function bindSlot({ subject, openre_stream_id: streamId, title, protocol }
         });
         const id = Number(created.lastInsertRowid);
         await db.run("UPDATE managed_streams SET ingest_authority = 'openre', openre_stream_id = ?, updated_at = ov_now() WHERE id = ?", [streamId, id]);
-        console.log(`[OpenRestream] stream ${streamId} bound to new slot ${id} (${user.username})`);
+        console.log(`[OpenRe.Stream] stream ${streamId} bound to new slot ${id} (${user.username})`);
         return { managed_stream_id: id, user_id: user.id, channel_url: channelUrl(user.username), created: true };
     });
 }

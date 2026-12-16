@@ -53,11 +53,11 @@ async function linkSession(row, session = undefined) {
         try {
             await media.updateVod(found.vodId, { stream_id: streamId });
             remember(sessionId, found.vodId, true);
-            console.log(`[OpenRestream] recording ${found.vodId} of session ${sessionId} filed under stream ${streamId}`);
+            console.log(`[OpenRe.Stream] recording ${found.vodId} of session ${sessionId} filed under stream ${streamId}`);
         } catch (err) {
             // Filed under another stream, or gone: never retried. Anything else (Media down): the next pass tries again.
             if (err && (err.status === 409 || err.status === 404)) { remember(sessionId, found.vodId, false); return null; }
-            console.warn(`[OpenRestream] recording ${found.vodId} not filed under stream ${streamId}:`, err && err.message);
+            console.warn(`[OpenRe.Stream] recording ${found.vodId} not filed under stream ${streamId}:`, err && err.message);
             return null;
         }
     }
@@ -65,7 +65,7 @@ async function linkSession(row, session = undefined) {
         const live = await db.getStreamById(streamId).catch(() => null);
         if (live && live.is_live) {
             const at = Date.parse(s.live_at || '') || Date.now();
-            require('../streaming/recorder').adoptExternal(streamId, { vodId: found.vodId, source: 'OpenRestream', startedAtMs: at });
+            require('../streaming/recorder').adoptExternal(streamId, { vodId: found.vodId, source: 'OpenRe.Stream', startedAtMs: at });
         }
     }
     return found.vodId;
@@ -84,7 +84,7 @@ async function backfill({ days = BACKFILL_DAYS } = {}) {
         if (done.has(r.session_id)) continue;
         if (await linkSession(r)) n++;
     }
-    if (n) console.log(`[OpenRestream] filed ${n} earlier recording(s) under their streams`);
+    if (n) console.log(`[OpenRe.Stream] filed ${n} earlier recording(s) under their streams`);
     return n;
 }
 

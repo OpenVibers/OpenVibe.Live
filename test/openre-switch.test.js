@@ -158,7 +158,7 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.strictEqual((await d.prepare('SELECT COUNT(*) AS n FROM streams').get()).n, 0, 'a slot on live is never mirrored');
 
     // ── The switch ───────────────────────────────────────────
-    assert.match((await authority.setAuthority(702, 'openre')).error || '', /Go Live page cannot publish to OpenRestream/, 'a browser slot needs force');
+    assert.match((await authority.setAuthority(702, 'openre')).error || '', /Go Live page cannot publish to OpenRe\.Stream/, 'a browser slot needs force');
     assert.strictEqual((await authority.setAuthority(703, 'openre')).status, 409, 'no canonical subject');
     const liveRow = await db.createStream({ user_id: 601, managed_stream_id: 701, title: 'on Live', protocol: 'rtmp' });
     assert.strictEqual((await authority.setAuthority(701, 'openre')).status, 409, 'refused while live on Live');

@@ -38,11 +38,11 @@ router.put('/managed/:id/ingest-authority', requireAdmin, async (req, res) => {
     try {
         const r = await authority.setAuthority(id, String((req.body && req.body.authority) || ''), { force: Boolean(req.body && req.body.force) });
         if (r.error) return res.status(r.status).json({ error: r.error });
-        console.log(`[OpenRestream] admin ${req.user.username} set slot ${id} ingest authority to ${r.body.ingest_authority}`);
+        console.log(`[OpenRe.Stream] admin ${req.user.username} set slot ${id} ingest authority to ${r.body.ingest_authority}`);
         return res.status(r.status).json(r.body);
     } catch (err) {
-        console.error('[OpenRestream] switch failed:', err.message);
-        return res.status(err.status && err.status < 500 ? 409 : 502).json({ error: `OpenRestream: ${err.message}` });
+        console.error('[OpenRe.Stream] switch failed:', err.message);
+        return res.status(err.status && err.status < 500 ? 409 : 502).json({ error: `OpenRe.Stream: ${err.message}` });
     }
 });
 

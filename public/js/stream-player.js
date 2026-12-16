@@ -4371,7 +4371,7 @@ let _statsPrev = null;        // { id, ts, bytes } for the chosen video inbound-
 // The server's word on the stream (GET /api/streams/:id/health, 12-11): how it comes in and whether its sound does.
 // Asked at most every 10 s while the panel is open.
 let _statsHealth = null;      // { id, at, data }
-const _INGEST_WORDS = { whip: 'WHIP (OBS or another app)', rtmp: 'RTMP (OBS or another app)', browser: 'Browser (WebRTC)', webrtc: 'WebRTC', jsmpeg: 'JSMPEG', openrestream: 'OpenRestream', screen: 'Screen share' };
+const _INGEST_WORDS = { whip: 'WHIP (OBS or another app)', rtmp: 'RTMP (OBS or another app)', browser: 'Browser (WebRTC)', webrtc: 'WebRTC', jsmpeg: 'JSMPEG', openrestream: 'OpenRe.Stream', screen: 'Screen share' };
 async function _streamHealthRows() {
     const sid = typeof currentStreamId !== 'undefined' ? currentStreamId : null;
     if (!sid) return [];

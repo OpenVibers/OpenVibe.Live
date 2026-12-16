@@ -26,7 +26,7 @@ async function refuseIfOpenre(res, managedStreamId) {
     if (!await openre.slotIsOpenre(managedStreamId)) return false;
     const slot = await openre.slotById(managedStreamId);
     res.status(409).json({
-        error: 'Restreaming for this stream slot is managed on OpenRestream',
+        error: 'Restreaming for this stream slot is managed on OpenRe.Stream',
         managed_by: 'openre',
         manage_url: require('../openre/openre-client').manageUrl(slot && slot.openre_stream_id),
     });

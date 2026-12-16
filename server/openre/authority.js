@@ -95,7 +95,7 @@ async function ingestFor(slot, subject) {
         ...ingestUrls(ingest),
         stream_key_hint: keyHint
             ? `Shown once: press Regenerate for a new key (current key ends in …${keyHint})`
-            : 'Press Regenerate to get your OpenRestream stream key',
+            : 'Press Regenerate to get your OpenRe.Stream stream key',
         openre_manage_url: client.manageUrl(stream ? stream.id : slot.openre_stream_id),
     };
 }
@@ -103,7 +103,7 @@ async function ingestFor(slot, subject) {
 /** Regenerate on an OpenRestream slot: OpenRestream rotates, the new key is returned once. */
 async function rotateFor(slot, subject) {
     const streamId = slot.openre_stream_id || (await client.streamForSlot(slot.id) || {}).id;
-    if (!streamId) throw new client.OpenReError('this slot has no OpenRestream stream yet', 409);
+    if (!streamId) throw new client.OpenReError('this slot has no OpenRe.Stream stream yet', 409);
     const r = await client.rotateKey(streamId, { subject });
     return { stream_key: r.key.key, stream_key_managed_by: 'openre', ...ingestUrls(r.ingest) };
 }
@@ -129,9 +129,9 @@ async function setAuthority(slotId, authority, { force = false } = {}) {
     if (!['live', 'openre'].includes(authority)) return { status: 400, error: "authority must be 'live' or 'openre'" };
     if (authority === 'live') {
         await db.run("UPDATE managed_streams SET ingest_authority = 'live', updated_at = ov_now() WHERE id = ?", [slot.id]);
-        return { status: 200, body: { managed_stream_id: slot.id, ingest_authority: 'live', next: 'The broadcaster regenerates the stream key on the Go Live page (the Live key was rotated when the slot moved to OpenRestream).' } };
+        return { status: 200, body: { managed_stream_id: slot.id, ingest_authority: 'live', next: 'The broadcaster regenerates the stream key on the Go Live page (the Live key was rotated when the slot moved to OpenRe.Stream).' } };
     }
-    if (!client.enabled()) return { status: 409, error: 'OpenRestream is not configured on this Live (OPENRE_URL, OV_OAUTH_CLIENT_SECRET)' };
+    if (!client.enabled()) return { status: 409, error: 'OpenRe.Stream is not configured on this Live (OPENRE_URL, OV_OAUTH_CLIENT_SECRET)' };
     if (slot.ingest_authority === 'openre') return { status: 200, body: { managed_stream_id: slot.id, ingest_authority: 'openre', openre_stream_id: slot.openre_stream_id, unchanged: true } };
     const live = await db.get('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 LIMIT 1', [slot.id]);
     if (live) return { status: 409, error: `Slot ${slot.id} is live on Live (stream ${live.id}); switch it in a maintenance window, while it is offline` };
@@ -140,7 +140,7 @@ async function setAuthority(slotId, authority, { force = false } = {}) {
     // WHIP encoders take OpenRestream's WHIP URL and key; the Go Live page's in-browser broadcaster only
     // publishes to Live's own SFU, so a browser slot moved now could not go live from the page.
     if (!force && protocol === 'webrtc' && !['whip', 'obs'].includes(method)) {
-        return { status: 409, error: `Slot ${slot.id} is a ${slot.protocol}${method ? `/${method}` : ''} slot; the Go Live page cannot publish to OpenRestream yet, only WHIP encoders can (pass force to switch anyway)` };
+        return { status: 409, error: `Slot ${slot.id} is a ${slot.protocol}${method ? `/${method}` : ''} slot; the Go Live page cannot publish to OpenRe.Stream yet, only WHIP encoders can (pass force to switch anyway)` };
     }
     const subject = await require('../auth/identity-sync').subjectOf(slot.user_id);
     if (!subject) return { status: 409, error: 'The owner has no canonical subject yet (they need to sign in to Live once)' };
@@ -169,7 +169,7 @@ async function setAuthority(slotId, authority, { force = false } = {}) {
             openre_stream_id: stream.id,
             ...ingestUrls(stream.ingest),
             live_key_rotated: true,
-            next: 'The broadcaster presses Regenerate on the Go Live page (OpenRestream issues the key) and pastes the new server and key into OBS.',
+            next: 'The broadcaster presses Regenerate on the Go Live page (OpenRe.Stream issues the key) and pastes the new server and key into OBS.',
         },
     };
 }

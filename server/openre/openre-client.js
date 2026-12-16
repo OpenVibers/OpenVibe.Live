@@ -45,7 +45,7 @@ class OpenReError extends Error {
 
 /** The SDK client for the current settings (rebuilt when they change: tests and rollbacks flip OPENRE_URL). */
 function openre() {
-    if (!enabled()) throw new OpenReError('OpenRestream integration is not configured (OPENRE_URL, OV_OAUTH_CLIENT_SECRET)', 0);
+    if (!enabled()) throw new OpenReError('OpenRe.Stream integration is not configured (OPENRE_URL, OV_OAUTH_CLIENT_SECRET)', 0);
     const s = settings();
     const key = `${s.url}|${s.publicUrl}|${s.clientId}@${s.networkInternalUrl}`;
     if (!sdk || sdk.key !== key) {
@@ -62,9 +62,9 @@ async function wrap(what, fn) {
         if (err instanceof OpenReError) throw err;
         if (err instanceof OpenVibeError || (err && err.name === 'OpenVibeError')) {
             const body = err.problem || (err.code ? { code: err.code, detail: err.detail || err.message } : null);
-            throw new OpenReError(err.status ? (err.detail || err.message) : `OpenRestream unreachable (${what}): ${err.message}`, err.status || 0, body);
+            throw new OpenReError(err.status ? (err.detail || err.message) : `OpenRe.Stream unreachable (${what}): ${err.message}`, err.status || 0, body);
         }
-        throw new OpenReError(`OpenRestream unreachable (${what}): ${err.message}`, 0);
+        throw new OpenReError(`OpenRe.Stream unreachable (${what}): ${err.message}`, 0);
     }
 }
 
