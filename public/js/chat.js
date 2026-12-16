@@ -3115,15 +3115,23 @@ function _chatEventOf(m) {
 function _chatEvCss() {
     if (document.getElementById('chat-ev-css')) return;
     const st = document.createElement('style'); st.id = 'chat-ev-css';
+    // 12-16 (the owner's shot, "the styling/padding of some chat widgets still need improvements"): a Rundown card had no
+    // room, its name squeezed to nothing and its title cut to one line. Rundown and broadcast cards are two lines now (who,
+    // then the title up to two lines, then the time), 8 px inside, 6 px between every card and the messages; in a line,
+    // "on The Rundown" gives way before the name does.
     // One row a card (the owner, 2026-11-10: "they just take up a lot of space in the chat versus chat messages"): the
     // streamer's picture with the live ring round it, who and what in one line with the time after it, and a small
     // Watch or Read. The whole row opens it (the button's own link is stretched over the card), so the button can be
     // small without being hard to hit; the link's own menu copies its address.
     st.textContent = `.chat-msg.system.chat-ev,.chat-msg.system.chat-ev *{font-style:normal}
-.chat-ev{--ev:var(--accent,#3b82f6);--ev-ink:var(--on-accent,#fff);container-type:inline-size;position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:0 8px;min-height:36px;margin:3px 0;padding:3px 5px 3px 4px;border-radius:999px;border:1px solid color-mix(in srgb,var(--ev) 26%,transparent);background:linear-gradient(90deg,color-mix(in srgb,var(--ev) 13%,transparent),color-mix(in srgb,var(--ev) 3%,transparent) 75%);color:var(--text-secondary,#a8b3c4);font-size:.84rem;line-height:1.3;transition:border-color .15s ease,background-color .15s ease}
+.chat-ev{--ev:var(--accent,#3b82f6);--ev-ink:var(--on-accent,#fff);container-type:inline-size;position:relative;flex-shrink:0;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:0 8px;min-height:36px;margin:6px 0;padding:3px 5px 3px 4px;border-radius:999px;border:1px solid color-mix(in srgb,var(--ev) 26%,transparent);background:linear-gradient(90deg,color-mix(in srgb,var(--ev) 13%,transparent),color-mix(in srgb,var(--ev) 3%,transparent) 75%);color:var(--text-secondary,#a8b3c4);font-size:.84rem;line-height:1.3;transition:border-color .15s ease,background-color .15s ease}
 .chat-ev:hover{border-color:color-mix(in srgb,var(--ev) 55%,transparent)}
 .chat-ev--live{--ev-ink:#fff;--ev:var(--live,#ef4444)}
-.chat-ev--rundown,.chat-ev--vod{border-radius:16px;padding:5px 6px 5px 5px}
+.chat-ev--rundown,.chat-ev--vod{border-radius:14px;padding:8px 8px 8px 8px;gap:0 10px}
+.chat-ev--rundown .chat-ev-icon,.chat-ev--vod .chat-ev-icon{width:34px;height:34px;border-radius:10px;font-size:.85rem}
+.chat-ev--rundown .chat-ev-body,.chat-ev--vod .chat-ev-body{display:flex;flex-direction:column;gap:2px}
+.chat-ev--rundown .chat-ev-line,.chat-ev--vod .chat-ev-line{font-size:.75rem;color:var(--text-secondary,#a8b3c4)}
+.chat-ev--rundown .chat-ev-title,.chat-ev--vod .chat-ev-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal;overflow-wrap:anywhere;color:var(--text-primary,#e6edf7);font-weight:650;font-size:.86rem;line-height:1.28}
 .chat-ev.chat-msg-new{animation:chatEvIn .32s var(--ov-ease-out,cubic-bezier(.2,.8,.2,1)) both}
 @keyframes chatEvIn{from{opacity:0;transform:translateY(calc(6px * var(--ov-move,1))) scale(.98)}to{opacity:1;transform:none}}
 .chat-ev-icon{position:relative;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:color-mix(in srgb,var(--ev) 18%,transparent);color:var(--ev);font-size:.78rem;flex:none}
@@ -3135,8 +3143,8 @@ html[data-ov-motion=off] .chat-ev--fresh .chat-ev-icon::after{animation:none;opa
 .chat-ev--live .chat-ev-icon::before{content:'';width:9px;height:9px;border-radius:50%;background:var(--ev)}
 .chat-ev--live .chat-ev-icon:has(.chat-ev-face)::before{content:none}
 .chat-ev-body{min-width:0}
-.chat-ev-line{display:flex;align-items:baseline;column-gap:.3em;min-width:0;color:var(--text-primary,#e6edf7);white-space:nowrap}.chat-ev-line b{min-width:0;overflow:hidden;text-overflow:ellipsis;font-weight:700}
-.chat-ev-what{flex:none}
+.chat-ev-line{display:flex;align-items:baseline;column-gap:.3em;min-width:0;color:var(--text-primary,#e6edf7);white-space:nowrap}.chat-ev-line b{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;font-weight:700;color:var(--text-primary,#e6edf7)}
+.chat-ev-what{flex:0 1000 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .chat-ev-title{display:block;min-width:0;color:var(--text-secondary,#a8b3c4);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chat-ev-meta{flex:none;margin-left:.2em;font-size:.75rem;color:var(--text-muted,#7d8aa0)}
 .chat-ev-acts{display:flex;align-items:center;gap:6px}
@@ -3146,7 +3154,7 @@ html[data-ov-motion=off] .chat-ev--fresh .chat-ev-icon::after{animation:none;opa
 .chat-ev-cta i{font-size:.68rem}
 .chat-ev:hover .chat-ev-cta{filter:brightness(1.1)}.chat-ev:active .chat-ev-cta{transform:scale(.95)}
 .chat-ev-cta:focus-visible{outline:2px solid var(--ev);outline-offset:2px}
-@container (max-width:260px){.chat-ev-cta{padding:0;width:28px;justify-content:center;font-size:0}.chat-ev-cta i{font-size:.7rem}.chat-ev-meta{display:none}.chat-ev-thumb{display:none}}
+@container (max-width:230px){.chat-ev-cta{padding:0;width:28px;justify-content:center;font-size:0}.chat-ev-cta i{font-size:.7rem}.chat-ev-meta{display:none}.chat-ev-thumb{display:none}}
 .chat-ev--here{grid-template-columns:auto minmax(0,1fr);min-height:30px}.chat-ev--here .chat-ev-icon{width:22px;height:22px}
 
 .chat-ev--pic{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;margin:6px 0;padding:6px;border-radius:14px;position:relative;flex-shrink:0;min-height:0}
@@ -3391,7 +3399,10 @@ function renderChatEventCard(ev, opts = {}) {
     }
     // The time, with the viewer's timestamp setting, after the words on the same line (the Watch/Read button is the
     // link, so no address is repeated).
-    if (showTime) {
+    // A Rundown card's time goes under its title, as a saved broadcast's does (12-16, the owner's shot: the time beside
+    // "on The Rundown" squeezed the streamer's name to "findit…"); a live card keeps it on its one line.
+    const timeUnder = ev.kind === 'rundown' || ev.kind === 'vod';
+    if (showTime && !timeUnder) {
         const meta = document.createElement('span');
         meta.className = 'chat-ev-meta';
         meta.textContent = when.text;
@@ -3402,6 +3413,7 @@ function renderChatEventCard(ev, opts = {}) {
         const title = document.createElement('span'); title.className = 'chat-ev-title';
         title.textContent = ev.kind === 'vod' && ev.length ? `“${ev.title}” · ${ev.length}` : `“${ev.title}”`;
         body.appendChild(title);
+        if (showTime) { const sub = document.createElement('span'); sub.className = 'chat-ev-sub'; sub.textContent = when.text; body.appendChild(sub); }
     }
 
     const acts = document.createElement('div');

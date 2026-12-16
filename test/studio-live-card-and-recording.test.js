@@ -35,7 +35,7 @@ assert.ok(/const here = ev\.kind === 'live' && _chatEvIsHere\(ev\)/.test(card), 
 assert.ok(card.includes("what.textContent = 'You went live'"), 'the streamer reads "You went live"');
 assert.ok(/if \(here\) el\.append\(icon, body\);\s*else el\.append\(icon, body, acts\);/.test(card), 'no Watch button or copy link here');
 const css = chat.slice(chat.indexOf('function _chatEvCss('), chat.indexOf('function _chatEvTime('));
-assert.ok(/@container \(max-width:260px\)\{\.chat-ev-cta\{padding:0;width:28px;/.test(css), 'narrow: the button is its icon alone, the words keep the row');
+assert.ok(/@container \(max-width:230px\)\{\.chat-ev-cta\{padding:0;width:28px;/.test(css), 'narrow: the button is its icon alone, the words keep the row (230 px since 12-16: a normal chat column keeps Read)');
 
 const studio = read('js/broadcast-studio.js');
 assert.ok(/if \(pv && pv\.paused && pv\.srcObject && pv\.style\.display !== 'none'\) pv\.play\(\)\.catch\(\(\) => \{\}\);/.test(studio), 'a paused self-view plays again');
