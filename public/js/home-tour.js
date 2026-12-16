@@ -198,12 +198,13 @@
         const m = (b.y - a.y) * 0.55;
         return `M${f1(a.x)} ${f1(a.y)} C${f1(a.x)} ${f1(a.y + m)} ${f1(b.x)} ${f1(b.y - m)} ${f1(b.x)} ${f1(b.y)}`;
     };
-    // A spoke from the hub's ring to a mark: along the line between them, bowed a little to one side, so the fan of them
-    // turns like a swirl of light instead of ruled lines.
-    const spoke = (a, b, bow) => {
+    // A sweep between the hub's ring and a mark: level at the hub, bending on the way, so the fan of them opens like light
+    // from the hub and never dips over its words. out: from the hub (a) to a mark (b); else from a mark (a) to the hub (b).
+    const sweep = (a, b, out) => {
         const dx = b.x - a.x, dy = b.y - a.y;
-        const px = -dy * bow, py = dx * bow;
-        return `M${f1(a.x)} ${f1(a.y)} C${f1(a.x + dx * 0.36 + px)} ${f1(a.y + dy * 0.36 + py)} ${f1(a.x + dx * 0.72 + px * 0.55)} ${f1(a.y + dy * 0.72 + py * 0.55)} ${f1(b.x)} ${f1(b.y)}`;
+        const c1 = out ? { x: a.x + dx * 0.45, y: a.y + dy * 0.06 } : { x: a.x + dx * 0.3, y: a.y + dy * 0.1 };
+        const c2 = out ? { x: a.x + dx * 0.7, y: a.y + dy * 0.9 } : { x: a.x + dx * 0.55, y: b.y };
+        return `M${f1(a.x)} ${f1(a.y)} C${f1(c1.x)} ${f1(c1.y)} ${f1(c2.x)} ${f1(c2.y)} ${f1(b.x)} ${f1(b.y)}`;
     };
     // How far a site's name reaches under its mark (down the page the next wire starts under it).
     const nameHeight = (s) => { const nm = s.querySelector('.tour-site-name'); return nm ? nm.offsetHeight + 5 : 18; };
@@ -228,10 +229,10 @@
         const hub = rel(disc), o = rel(out);
         const hc = { x: hub.cx, y: hub.cy }, hr = hub.w / 2;
         const toward = (p, from, r) => { const dx = p.x - from.x, dy = p.y - from.y, l = Math.hypot(dx, dy) || 1; return { x: from.x + dx / l * r, y: from.y + dy / l * r }; };
-        // A point on the hub's ring facing p, kept within 46° of level (across), so no wire leaves over the hub's words.
-        const ring = (p, side) => {
+        // A point on the hub's ring facing p, kept near level (across), so no wire meets the hub's words under it.
+        const ring = (p, side, lim) => {
             let t = Math.atan2(p.y - hc.y, (p.x - hc.x) * side);
-            t = Math.max(-0.8, Math.min(0.8, t));
+            t = Math.max(-lim, Math.min(lim, t));
             return { x: hc.x + Math.cos(t) * (hr + 2) * side, y: hc.y + Math.sin(t) * (hr + 2) };
         };
         const core = rel(flow.querySelector('.tour-core'));
@@ -248,7 +249,7 @@
             const m = rel(p.querySelector('.tour-in-ico'));
             if (across) {
                 const a = { x: m.r + 2, y: m.cy };
-                wires.push({ kind: 'in', k, d: curve(a, ring(a, -1), true) });
+                wires.push({ kind: 'in', k, d: sweep(a, ring(a, -1, 0.55), false) });
             } else {
                 const a = { x: m.cx, y: m.b + 2 };
                 wires.push({ kind: 'in', k, d: curve(a, toward(a, hc, hr + 2), false) });
@@ -292,7 +293,7 @@
             s.style.top = `${f1(p.y - o.t - B / 2)}px`;
             const c = s.style.getPropertyValue('--c').trim();
             if (at[k].from == null && across) {
-                wires.push({ kind: 'out', k, depth: 0, d: spoke(ring(p, 1), toward(hc, p, B / 2 + 3), 0.07), c });
+                wires.push({ kind: 'out', k, depth: 0, d: sweep(ring(p, 1, 0.55), toward(hc, p, B / 2 + 3), true), c });
             } else if (at[k].from == null) {
                 // Down: out from under the hub's words, branching to the top of each column.
                 const a = { x: hc.x + (p.x - hc.x) * 0.12, y: core.b + 6 };

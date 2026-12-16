@@ -20,7 +20,7 @@ const h = require('openvibe-shared/browser-harness');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('home-tour-flow-chrome: skipped (no Chrome)'); process.exit(0); }
 const root = path.join(__dirname, '..');
 const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>:root{color-scheme:dark;--bg-card:#151923;--bg-secondary:#121621;--bg-tertiary:#1b2030;--border:#343947;--text-primary:#f0f2f6;--text-secondary:#c3c8d4;--text-muted:#8b93a6;--accent:#2dd4bf}body{margin:0;padding:16px;background:#10141d;color:#f0f2f6;font:15px system-ui}</style>
+<style>:root{color-scheme:dark;--bg-card:#151923;--bg-secondary:#121621;--bg-tertiary:#1b2030;--border:#343947;--text-primary:#f0f2f6;--text-secondary:#c3c8d4;--text-muted:#8b93a6;--accent:#2dd4bf}body{margin:0;padding:16px;background:#10141d;color:#f0f2f6;font:15px "DejaVu Sans", system-ui}</style>
 <link rel="stylesheet" href="/home-tour.css">
 <div id="home-tour-mount"></div>
 <script src="/home-tour.js"></script>`;
