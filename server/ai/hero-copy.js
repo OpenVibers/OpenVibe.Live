@@ -24,11 +24,15 @@ const MASH = /(qwe|ewq|asdf|sdfg|zxcv|qeqw)/i;
 // "Tesla" and the word "testing" on its own are not test accounts.
 const TEST_ACCOUNT = /\btest\w*_\w+|\b\w+_test\w*|\btest(er|ing)?\d+\b/i;
 
-const RULES = [NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT];
+// A probe account (the QA tooling signs up as ovprobe_…, and is_test marks it) taken for a name ("ovprobe_merge_keep QR
+// codes: scan or forever wonder" under the headline, 2026-12-16, UI note #1266).
+const PROBE_ACCOUNT = /\b\w*probe_\w+/i;
+
+const RULES = [NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT];
 
 function publicOk(text) {
     const s = String(text == null ? '' : text);
     return !RULES.some((re) => re.test(s));
 }
 
-module.exports = { publicOk, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT };
+module.exports = { publicOk, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT };
