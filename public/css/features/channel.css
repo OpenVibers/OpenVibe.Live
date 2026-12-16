@@ -1593,6 +1593,15 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 #ch-discover .dsc-toggle:focus-visible { outline-offset: -2px; border-radius: 14px; }
 #ch-discover .dsc-wrap.is-open .dsc-toggle { border-bottom: 1px solid var(--border); }
 #ch-discover .dsc-body { padding: 0 12px 12px; }
+/* Wide, the line sits beside the heading on one row, and the bar is a little tighter (12-16, the owner: "on wider
+   viewports you could move the text to the right of the header and make this a bit more compact and shorter"). */
+@container chmain (min-width: 720px) {
+    #ch-discover .dsc-toggle { min-height: 44px; padding: 6px 12px; }
+    #ch-discover .dsc-toggle-ico { width: 26px; height: 26px; border-radius: 8px; }
+    #ch-discover .dsc-toggle-text { display: flex; align-items: baseline; gap: 12px; }
+    #ch-discover .dsc-toggle-text b { flex: none; }
+    #ch-discover .dsc-toggle-text small { flex: 0 1 auto; min-width: 0; }
+}
 
 /* A custom offline image with the "most watched" card over it: when the column is narrow the card no longer fits over
    the image (it was clipped), so the image becomes a banner and the card follows it in the page. */
