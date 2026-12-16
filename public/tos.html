@@ -113,8 +113,9 @@
         .section p { color: var(--muted); margin-bottom: 10px; }
         .section p:last-child { margin-bottom: 0; }
         .section strong { color: var(--text); }
-        a { color: var(--accent); text-decoration: none; }
-        a:hover { color: var(--accent-l); }
+        /* Links at 6.4:1 on the cards (12-16, UI note #1359: --accent measured 4.09:1). */
+        a { color: var(--accent-l); text-decoration: none; }
+        a:hover { color: #c4b5fd; }
 
         /* ── Rules list ── */
         .rule-list {
@@ -194,8 +195,8 @@
             align-items: center;
             gap: 6px 12px;
         }
-        .page-footer a { color: var(--accent); text-decoration: none; }
-        .page-footer a:hover { color: var(--accent-l); }
+        .page-footer a { color: var(--accent-l); text-decoration: none; }
+        .page-footer a:hover { color: #c4b5fd; }
         .page-footer .sep { color: var(--border); }
     </style>
 <!-- The OpenVibe glyphs draw every fa- icon here (no Font Awesome since 2026-11-01). -->
