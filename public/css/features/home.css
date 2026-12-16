@@ -1773,6 +1773,11 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
         -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent); mask-image: linear-gradient(to bottom, #000 72%, transparent); }
 }
 @media (min-width: 1500px) { .home-feed-glimpse-list .ovfd-list { columns: 5 220px; max-height: 640px; } }
+/* 12-16 (the owner: "a better grid"): with openvibe-shared's packed grid (app-home.js masonry: 280) the cards sit like
+   bricks, the newest along the top row, and the columns above stay only as the fallback for a browser without
+   ResizeObserver. Shared's grid rules win over the columns by specificity; here the peek only keeps its height and fade,
+   and a card cut at 380 px (is-cut) is measured after its cut, so the next card sits right under it. Shared's
+   14 px gaps run both ways (its row spans count them), so nothing here overrides them. */
 
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
    one is live (server/seo/pages.js _liveGrid), and home-tour.css, which styles the pill, loads without blocking: without

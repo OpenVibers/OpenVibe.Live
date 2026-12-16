@@ -1522,9 +1522,15 @@ function loadHomeFeedGlimpse() {
         if (OpenVibeHome.glimpse !== true) { section.hidden = true; return; }
         try {
             OpenVibeHome.feed(list, {
-                // The cards stack in columns (home.css, 12-15): about two a column, 10 from 1500 px, 8 from 1100 px, 6 from
+                // The cards stack in columns (home.css, 12-15): about two a column, 12 from 1500 px, 8 from 1100 px, 6 from
                 // 700 px; 2 stacked on a phone, where the peek fades early.
-                glimpse: (() => { const mq = (q) => !!(window.matchMedia && window.matchMedia(q).matches); return mq('(min-width: 1500px)') ? 10 : mq('(min-width: 1100px)') ? 8 : mq('(min-width: 700px)') ? 6 : 2; })(),
+                glimpse: (() => { const mq = (q) => !!(window.matchMedia && window.matchMedia(q).matches); return mq('(min-width: 1500px)') ? 12 : mq('(min-width: 1100px)') ? 8 : mq('(min-width: 700px)') ? 6 : 2; })(),
+                // 12-16 (the owner: "a better grid"): on a wide screen the cards pack like bricks (openvibe-shared 4.456.0
+                // o.masonry), the newest along the top row from left to right. CSS columns filled downwards, so the top row
+                // showed every other card and the newest sat stacked in the first column. Columns are 280 px or wider
+                // (a feed card under about 300 px drops its site badge, openvibe-shared's container rule); a
+                // phone keeps its two-card peek in one column.
+                masonry: !!(window.matchMedia && window.matchMedia('(min-width: 700px)').matches) && 280,
                 moreLabel: 'Open the feed',
                 onMore: openHomeFeed,
                 mountIcons: (scope) => { try { if (window.OpenVibeIcons) OpenVibeIcons.mount(scope); } catch { /* the marks stay letters */ } },

@@ -29,8 +29,11 @@ assert.match(fn, /if \(OpenVibeHome\.glimpse !== true\) \{ section\.hidden = tru
 // 11-23 night (the owner, desktop: "this looks retarded"): the peek takes the home row's whole width (not the menu's
 // 720 px column), a column per card (4 from 1100 px, 3 from 700 px), no empty filter bar, one "Open the feed".
 // 12-15 (the owner, 1550 px: "WASTED EMPTY SPACE … consider stackability … a lil bigger height"): the cards stack in
-// columns, about two a column: 10 from 1500 px, 8 from 1100 px, 6 from 700 px, 2 on a phone.
-assert.match(fn, /return mq\('\(min-width: 1500px\)'\) \? 10 : mq\('\(min-width: 1100px\)'\) \? 8 : mq\('\(min-width: 700px\)'\) \? 6 : 2;/);
+// columns, about two a column: 12 from 1500 px, 8 from 1100 px, 6 from 700 px, 2 on a phone.
+assert.match(fn, /return mq\('\(min-width: 1500px\)'\) \? 12 : mq\('\(min-width: 1100px\)'\) \? 8 : mq\('\(min-width: 700px\)'\) \? 6 : 2;/);
+// 12-16 (the owner: "a better grid"): on a wide screen the cards pack like bricks (openvibe-shared o.masonry), the newest
+// along the top row; columns of 280 px or more keep each card's site badge (Shared hides it under about 300 px).
+assert.match(fn, /masonry: !!\(window\.matchMedia && window\.matchMedia\('\(min-width: 700px\)'\)\.matches\) && 280,/, 'packed on a wide screen only');
 assert.match(fn, /onMore: openHomeFeed/);
 assert.match(fn, /openHomeFeed\(\); \}\s*\}, true\)/, 'a tap on the faded part opens the Feed');
 assert.match(js, /function openHomeFeed\(\) \{[\s\S]{0,120}OpenVibeNavbar\.openSearch\('', 'feed'\)/, 'Open the feed opens the menu\'s Feed');
@@ -40,6 +43,7 @@ assert.match(js, /function openHomeFeed\(\) \{[\s\S]{0,120}OpenVibeNavbar\.openS
 assert.match(html, /<a href="https:\/\/openvibe\.network\/feed" class="section-action home-feed-open" onclick="openHomeFeed\(\); return false;">Open the feed<\/a>/);
 assert.doesNotMatch(html, /data-open-feed/);
 const css = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'css', 'features', 'home.css'), 'utf8');
+assert.match(css, /with openvibe-shared's packed grid \(app-home\.js masonry: 280\)/, 'the columns stay only as the fallback');
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-list \{[^}]*max-height: 340px;[^}]*mask-image: linear-gradient\(to bottom/, 'the peek fades out');
 assert.match(css, /\.home-feed-glimpse-list\.ovfd \{ max-width: none; margin-inline: 0; \}/, 'the whole row, not the menu\'s 720 px column');
 assert.match(css, /\.home-feed-glimpse-list \.ovfd-chips \{ display: none; \}/, 'no empty filter bar');
