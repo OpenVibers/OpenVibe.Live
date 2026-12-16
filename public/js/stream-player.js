@@ -1068,34 +1068,59 @@ function _applyLoaderThumb(stream) {
     } catch { /* */ }
 }
 
-// Views (Task 14, 12-16): the live player comes from openvibe-shared's OpenVibeViews (4.457.0; assets.js adds
-// ov-views.js once the pin ships it). Guarded so this ships before the pin. One <video> plays many streams in a page
-// lifetime: a small facade records the listeners player() adds and removes them on stop, so a new stream never
-// counts against the stream before it. Live streams never send of_seconds (live: true).
+// Views (Task 14, 12-16): the live player comes from openvibe-shared's OpenVibeViews (4.457.0). The shared
+// navbar loads ov-views.js by itself for any page with a [data-ov-view] element, so the player's own element
+// carries the stream's data-ov-view ref; the hook waits for window.OpenVibeViews to arrive (and does nothing
+// before the pin has it). One <video> plays many streams in a page lifetime: a small facade records the listeners
+// player() adds and removes them on stop, so a new stream never counts against the stream before it. Live streams
+// never send of_seconds (live: true).
 let _ovViewsPlayer = null;
+let _ovViewsRetry = 0;
+let _ovViewsPending = null;
+function _ovViewsStop() {
+    if (_ovViewsRetry) { clearTimeout(_ovViewsRetry); _ovViewsRetry = 0; }
+    _ovViewsPending = null;
+    if (_ovViewsPlayer) {
+        try { _ovViewsPlayer.stop(); } catch (e) { /* */ }
+        _ovViewsPlayer = null;
+    }
+}
 function _ovViewsLivePlayer(stream) {
+    _ovViewsStop();
     try {
-        if (_ovViewsPlayer) { try { _ovViewsPlayer.stop(); } catch (e) { /* */ } _ovViewsPlayer = null; }
         const video = document.getElementById('video-element');
-        const api = window.OpenVibeViews;
-        if (!video || !api || typeof api.player !== 'function' || !stream || stream.id == null) return;
-        const added = [];
-        const facade = new Proxy(video, {
-            get(target, prop) {
-                if (prop === 'addEventListener') return (type, fn, opts) => { added.push([type, fn, opts]); target.addEventListener(type, fn, opts); };
-                const v = target[prop];
-                return typeof v === 'function' ? v.bind(target) : v;
-            },
-        });
-        const handle = api.player(facade, { service: 'live', kind: 'stream', id: String(stream.id), live: true });
-        if (!handle) return;
-        const stop = handle.stop;
-        _ovViewsPlayer = {
-            stop() {
-                try { stop(); } catch (e) { /* */ }
-                for (const [type, fn, opts] of added) { try { video.removeEventListener(type, fn, opts); } catch (e) { /* */ } }
-            },
+        if (!video || !stream || stream.id == null) return;
+        const streamId = String(stream.id);
+        video.setAttribute('data-ov-view', `live:stream:${streamId}`);
+        let tries = 0;
+        const attach = () => {
+            _ovViewsRetry = 0;
+            if (!_ovViewsPending || _ovViewsPending.streamId !== streamId) return;
+            const api = window.OpenVibeViews;
+            if (!api || typeof api.player !== 'function') {
+                if (tries++ < 80) _ovViewsRetry = setTimeout(attach, 150);
+                return;
+            }
+            const added = [];
+            const facade = new Proxy(video, {
+                get(target, prop) {
+                    if (prop === 'addEventListener') return (type, fn, opts) => { added.push([type, fn, opts]); target.addEventListener(type, fn, opts); };
+                    const v = target[prop];
+                    return typeof v === 'function' ? v.bind(target) : v;
+                },
+            });
+            const handle = api.player(facade, { service: 'live', kind: 'stream', id: streamId, live: true });
+            if (!handle) return;
+            const stop = handle.stop;
+            _ovViewsPlayer = {
+                stop() {
+                    try { stop(); } catch (e) { /* */ }
+                    for (const [type, fn, opts] of added) { try { video.removeEventListener(type, fn, opts); } catch (e) { /* */ } }
+                },
+            };
         };
+        _ovViewsPending = { streamId };
+        attach();
     } catch (e) { /* counting is optional */ }
 }
 
@@ -4146,7 +4171,8 @@ function getSavedPlayerAudioState() {
 
 /* ── Cleanup ──────────────────────────────────────────────────── */
 function destroyPlayer() {
-    if (_ovViewsPlayer) { try { _ovViewsPlayer.stop(); } catch (e) { /* */ } _ovViewsPlayer = null; }
+    _ovViewsStop();
+    { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }
     _playerGen++; // invalidate any in-flight WebRTC reconnect/rewatch closures from the old session
     // The mini player holds this session's video element: give it back before the player dies.
     try { window.OVMiniPlayer?.release(); } catch { /* */ }

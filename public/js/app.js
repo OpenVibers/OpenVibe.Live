@@ -1025,6 +1025,16 @@ function ovViewAttr(kind, id) {
     const n = String(id == null ? '' : id);
     return (kind === 'clip' || kind === 'vod') && /^\d{1,15}$/.test(n) ? ` data-ov-view="media:${kind}:${n}"` : '';
 }
+// OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
+// with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).
+function whenOpenVibeViews(fn, tries) {
+    if (typeof fn !== 'function') return;
+    if (window.OpenVibeViews) { try { fn(window.OpenVibeViews); } catch (e) { /* counting is optional */ } return; }
+    const left = tries == null ? 80 : tries;
+    if (left <= 0) return;
+    setTimeout(function () { whenOpenVibeViews(fn, left - 1); }, 150);
+}
+
 function handleLinkClick(event, urlPath, replace = false) {
     if (isModifiedLinkClick(event)) return true;
     if (isOffSite(urlPath)) return true;   // the link's own href leaves Live

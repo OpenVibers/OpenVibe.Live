@@ -1055,14 +1055,16 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
         const ch = data.channel;
-        // One channel page view counts as one open (Task 14, 12-16). OpenVibeViews comes with openvibe-shared 4.457.0
-        // (assets.js adds ov-views.js once the pin ships it); guarded so this ships before the pin.
-        if (isNewChannel && window.OpenVibeViews && typeof window.OpenVibeViews.open === 'function') {
-            try { window.OpenVibeViews.open({ service: 'live', kind: 'channel', id: username }); } catch (e) { /* counting is optional */ }
-        }
         // The wallet pill shows this channel's points once they are known (Shared 4.212.0, `purse.streamer`): the
         // channel-points ledger keys a streamer by the owner's numeric user id, ch.user_id, and only now is it here.
         if (ch && currentChannelUsername === username && window.LiveNav) window.LiveNav.setStreamer(ch.user_id);
+        // One channel page view counts as one open (Task 14, 12-16); OpenVibeViews arrives with the shared navbar.
+        if (isNewChannel && typeof whenOpenVibeViews === 'function') {
+            whenOpenVibeViews(function (ov) {
+                if (currentChannelUsername !== username) return;
+                try { ov.open({ service: 'live', kind: 'channel', id: username }); } catch (e) { /* counting is optional */ }
+            });
+        }
         { const page = document.getElementById('page-channel'); if (page) page.classList.add('ch-data'); if (page && !page.classList.contains('ch-ready')) _channelReadyTimer = setTimeout(_channelReady, 2500); }
         // The tab says whose channel this is, as the server-rendered <title> did (a live stream
         // replaces it with the stream's title in activateChannelStream).
@@ -4412,12 +4414,12 @@ function _renderOfflineScreen(ch, data) {
         // layout/organization overhaul"; on a phone the avatar, name and "Offline" pill took 230 px saying it twice).
         if (v && v.id) {
             const href = videoHref('vod', v.id);
-            const views = Number(cardViews(v) || 0);
+            const views = Number((typeof cardViews === 'function' ? cardViews(v) : (v && v.counts && v.counts.views != null ? v.counts.views : v && v.view_count)) || 0);
             const meta = [secs ? formatDuration(secs) : '', views ? `${typeof _fmtCount === 'function' ? _fmtCount(views) : views} ${views === 1 ? 'view' : 'views'}` : '',
                 (v.ended_at || v.created_at) ? timeAgo(v.ended_at || v.created_at) : ''].filter(Boolean).map((x) => esc(String(x))).join(' · ');
             host.innerHTML = `<div class="ch-offline-default ch-offline-default--hero">
             <p class="ch-offline-state"><span class="ch-offline-dot" aria-hidden="true"></span>Offline${when}</p>
-            <a class="ch-last-hero"${ovViewAttr('vod', v.id)} href="${href}" onclick="return handleLinkClick(event, '${href}')">
+            <a class="ch-last-hero"${typeof ovViewAttr === 'function' ? ovViewAttr('vod', v.id) : ''} href="${href}" onclick="return handleLinkClick(event, '${href}')">
                 <span class="ch-last-hero-thumb">${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`).replace('loading="lazy"', 'fetchpriority="high"')}
                     <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play"></i></span>
                     ${secs ? `<span class="ch-last-hero-dur">${esc(formatDuration(secs))}</span>` : ''}</span>

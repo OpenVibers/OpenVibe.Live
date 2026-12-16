@@ -23,21 +23,23 @@ assert.strictEqual(viewTotal({ counts: { views: 42 }, view_count: 7 }), 42, 'cou
 assert.strictEqual(viewTotal({ view_count: 7 }), 7, 'view_count stays the fallback');
 assert.strictEqual(viewTotal({}), 0);
 
-// ── The shared ov-views script is injected only once openvibe-shared ships it ──
-const assets = read('server/web/assets.js');
-assert.ok(assets.includes('withSharedViews(raw)') && assets.includes("includes('ov-views.js')") && assets.includes('/shared/ov-views.js'), 'assets.js adds ov-views.js when the shared pin has it');
+// ── No explicit script tag: the pinned openvibe-shared (4.455.0) does not serve ov-views.js; the shared navbar
+// (4.457.0) loads it by itself for a page with a [data-ov-view] element. ──
+assert.ok(!read('server/web/assets.js').includes('ov-views.js'), 'assets.js names no ov-views.js');
 assert.ok(!read('public/index.html').includes('/shared/ov-views.js'), 'index.html does not ask for a file the old pin lacks');
 
 // ── Live player: guarded OpenVibeViews.player on #video-element, detached on destroyPlayer ──
 const sp = read('public/js/stream-player.js');
-assert.ok(sp.includes('window.OpenVibeViews') && sp.includes('api.player(facade, { service: \'live\', kind: \'stream\', id: String(stream.id), live: true })'), 'the live player calls OpenVibeViews.player');
+assert.ok(sp.includes('window.OpenVibeViews') && sp.includes('api.player(facade, { service: \'live\', kind: \'stream\', id: streamId, live: true })'), 'the live player calls OpenVibeViews.player');
+assert.ok(sp.includes("video.setAttribute('data-ov-view', `live:stream:${streamId}`)"), 'the player element carries the data-ov-view ref so the navbar loads ov-views.js');
+assert.ok(sp.includes('_ovViewsRetry = setTimeout(attach, 150)'), 'the hook waits for the OpenVibeViews script to arrive');
 assert.ok(sp.includes("destroyPlayer();\n    _ovViewsLivePlayer(stream);"), 'initPlayer attaches the view player');
-assert.ok(sp.includes('if (_ovViewsPlayer) { try { _ovViewsPlayer.stop(); }'), 'destroyPlayer stops it');
+assert.ok(sp.includes('_ovViewsStop();'), 'destroyPlayer stops it');
 assert.ok(sp.includes('removeEventListener(type, fn, opts)'), 'the old stream\'s listeners are removed from the shared <video>');
 
 // ── Channel page: one open per channel view, cards carry data-ov-view for VODs and clips ──
 const ch = read('public/js/app-channel.js');
-assert.ok(ch.includes("OpenVibeViews.open({ service: 'live', kind: 'channel', id: username })"), 'channel page opens one chat:live channel view');
+assert.ok(ch.includes("whenOpenVibeViews(function (ov)") && ch.includes("ov.open({ service: 'live', kind: 'channel', id: username })"), 'channel page opens one live channel view when OpenVibeViews has loaded');
 assert.ok(ch.includes("ovViewAttr('vod', v.id)") && ch.includes("ovViewAttr('clip', cl.id)"), 'channel VOD and clip cards mark data-ov-view');
 assert.ok(ch.includes("card.setAttribute('data-ov-view'"), 'AI clips cards mark data-ov-view');
 assert.ok(ch.includes('ovViewsBadge(cardViews(cl))') && ch.includes('cardViews(item)') && ch.includes('cardViews(v)'), 'channel badges prefer counts.views');
@@ -49,7 +51,7 @@ assert.ok(home.includes('ovViewsBadge(cardViews(v))') && home.includes('ovViewsB
 const feed = read('public/js/content-feed.js');
 assert.ok(feed.includes("'data-ov-view': `media:vod:${it.id}`") && feed.includes("'data-ov-view': `media:clip:${it.id}`"), 'content feed cards mark data-ov-view');
 const app = read('public/js/app.js');
-assert.ok(app.includes('function cardViews(it)') && app.includes('function ovViewAttr(kind, id)'));
+assert.ok(app.includes('function cardViews(it)') && app.includes('function ovViewAttr(kind, id)') && app.includes('function whenOpenVibeViews(fn, tries)'));
 
 // ── Server list proxies: public counts only, owner views_real after the ownership check ──
 const vods = read('server/media-proxy/vods.js');
