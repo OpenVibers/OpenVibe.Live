@@ -888,6 +888,7 @@ app.use('/api/cosmetics', cosmeticsRoutes);
 const searchMedia = require('./events/search-media-documents');
 app.use('/api/vods', searchMedia.afterChange('vod'), vodRoutes);
 app.use('/api/clips', searchMedia.afterChange('clip'), clipRoutes);
+app.use('/api/v1/views', require('./media-proxy/view-counts').createViewCounts());
 app.use('/api/chat-ai', require('./ai/chat-ai-routes'));
 app.use('/api/rundown', require('./rundown/routes'));        // what streamers talked about, written up (docs/rundown.md)
 app.use('/api/today', require('./today/routes').createTodayRoutes());   // a channel's schedule, read from OpenVibe.Today

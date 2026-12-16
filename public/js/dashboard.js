@@ -747,6 +747,7 @@ async function loadDashVods() {
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(v.title || 'Untitled Video')}</div>
+                    <div class="muted" style="font-size:0.8rem;margin-bottom:4px">${ovNumber(cardViews(v) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { own: true }) : ''}</div>
                     <div style="display:flex;gap:6px;margin-top:6px">
                         ${!v.is_public
                             ? `<button class="btn btn-small btn-success" onclick="publishVod('${v.id}')"><i class="fa-solid fa-eye"></i> Publish</button>`
@@ -757,6 +758,7 @@ async function loadDashVods() {
                 </div>
             </div>
         `)).join('') + dashPaginationHtml('dashVod', dashVodPage, dashVodTotal);
+        if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(list);
         _dashSelSync();
     } catch { list.innerHTML = '<p class="muted">Failed to load videos</p>'; }
 }
@@ -873,7 +875,7 @@ async function loadDashMyClips() {
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Untitled Clip')}</div>
-                    <div class="muted" style="font-size:0.8rem;margin-bottom:4px">${new Date(cl.created_at).toLocaleDateString()}</div>
+                    <div class="muted" style="font-size:0.8rem;margin-bottom:4px">${new Date(cl.created_at).toLocaleDateString()} · ${ovNumber(cardViews(cl) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, { own: true }) : ''}</div>
                     <div style="display:flex;gap:6px">
                         ${!cl.is_public
                             ? `<button class="btn btn-small btn-success" onclick="dashToggleClipVisibility(${cl.id}, true, 'mine')"><i class="fa-solid fa-eye"></i> Publish</button>`
@@ -884,6 +886,7 @@ async function loadDashMyClips() {
                 </div>
             </div>
         `)).join('') + dashPaginationHtml('dashMyClips', dashMyClipsPage, dashMyClipsTotal);
+        if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(list);
         _dashSelSync();
     } catch { list.innerHTML = '<p class="muted">Failed to load clips</p>'; }
 }
@@ -915,7 +918,7 @@ async function loadDashStreamClips() {
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Untitled Clip')}</div>
                     <div class="muted" style="font-size:0.8rem;margin-bottom:4px">
-                        <i class="fa-solid fa-scissors"></i> ${esc(cl.display_name || cl.username || 'Unknown')} &bull; ${new Date(cl.created_at).toLocaleDateString()}
+                        <i class="fa-solid fa-scissors"></i> ${esc(cl.display_name || cl.username || 'Unknown')} &bull; ${new Date(cl.created_at).toLocaleDateString()} &bull; ${ovNumber(cardViews(cl) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}
                     </div>
                     <div style="display:flex;gap:6px">
                         ${!cl.is_public
@@ -927,6 +930,7 @@ async function loadDashStreamClips() {
                 </div>
             </div>
         `)).join('') + dashPaginationHtml('dashStreamClips', dashStreamClipsPage, dashStreamClipsTotal);
+        if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(list);
         _dashSelSync();
     } catch { list.innerHTML = '<p class="muted">Failed to load clips</p>'; }
 }
