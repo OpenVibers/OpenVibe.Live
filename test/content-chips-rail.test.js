@@ -22,4 +22,11 @@ assert.deepStrictEqual(feeds.js, ['/shared/kit-web.js', '/js/content-feed.js'], 
 assert.ok(/window\.OpenVibeKitWeb\.enhance\(wrap\)/.test(read('public/js/content-feed.js')), 'and enhances its rail when the page opens');
 assert.ok(/\.cf-chips\.is-more-end \{ -webkit-mask-image: linear-gradient\(90deg, #000 calc\(100% - 32px\), transparent\)/.test(css), 'the edge fades where more is hidden');
 assert.ok(/\.cf-chips\.is-more-start\.is-more-end \{/.test(css), 'both edges in the middle');
-console.log('content-chips-rail: the filter chips are one sideways rail on a phone, and say they scroll');
+// 12-16 (UI note #1394, the recheck of #1200): a narrow phone still cut Recaps mid-word. Where the five chips do not fit
+// one line they take two, three over two (never one alone, #708): a break before the fourth chip on each page.
+assert.ok(read('public/fragments/moments.html').includes('<span class="cf-chip-break" aria-hidden="true"></span>\n            <button type="button" class="cf-chip" data-cf-type="recaps"'), 'moments: Recaps starts the second line');
+assert.ok(read('public/fragments/content.html').includes('<span class="cf-chip-break cf-chip-break--narrow" aria-hidden="true"></span>\n            <button type="button" class="cf-chip" data-cf-type="pastes"'), 'content: Pastes starts the second line');
+assert.ok(/\.cf-chip-break \{ display: none; \}/.test(css), 'the break is hidden where one line fits');
+assert.ok(/@media \(max-width: 599px\) \{\n\s*\.cf-chips \{ flex-wrap: wrap;[^}]*mask-image: none !important; \}\n\s*\.cf-chip-break:not\(\.cf-chip-break--narrow\) \{ display: block; flex-basis: 100%; height: 0; \}/.test(css), 'under 600 px the chips wrap at the break, with no fade');
+assert.ok(/@media \(max-width: 509px\) \{ \.cf-chip-break--narrow \{ display: block;/.test(css), 'content breaks under 510 px');
+console.log('content-chips-rail: the filter chips are whole on a phone: two lines where one does not fit, a rail that says it scrolls between');
