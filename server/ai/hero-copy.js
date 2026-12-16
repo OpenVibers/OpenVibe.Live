@@ -28,11 +28,28 @@ const TEST_ACCOUNT = /\btest\w*_\w+|\b\w+_test\w*|\btest(er|ing)?\d+\b/i;
 // codes: scan or forever wonder" under the headline, 2026-12-16, UI note #1266).
 const PROBE_ACCOUNT = /\b\w*probe_\w+/i;
 
-const RULES = [NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT];
+// A handle with an explicit word inside it, taken for an audience (UI note #1152, the tablet sweep 12-14: the headline
+// named a creator whose handle was a sexual phrase, as the site's own words). Handles run words together, so CRUDE's word
+// edges miss them: a handle is split at its capitals, underscores and digits and each part is checked, and a few words
+// that are never innocent inside a longer one are looked for anywhere. The creator's handle is untouched elsewhere.
+// Sexual terms only: bodies and nudity stay fine (the owner, 10-31), so nude, naked, shirtless and the like are not here.
+const EXPLICIT_PART = /^(dick|dicks|cock|cocks|cum|sex|anal|tits|titty|penis|vagina|boobs|bussy|slut|sluts|horny|wank|cunt)$/i;
+// Never innocent inside a longer word (Scunthorpe, swank, thorny and Slutsky are why the rest are whole parts only).
+const EXPLICIT_ANYWHERE = /(pussy|porn|nsfw|dildo|jizz|whore|milf|hentai|onlyfans|titties|fuck|blowjob|handjob|deepthroat|creampie|bukkake|gangbang|threesome|xxx|orgasm)/i;
+const HANDLE_EXPLICIT = {
+    test(s) {
+        return String(s).split(/[^A-Za-z0-9_]+/).filter(Boolean).some((tok) => {
+            if (EXPLICIT_ANYWHERE.test(tok)) return true;
+            return tok.split(/_+|\d+|(?<=[a-z])(?=[A-Z])/).filter(Boolean).some((part) => EXPLICIT_PART.test(part));
+        });
+    },
+};
+
+const RULES = [NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT, HANDLE_EXPLICIT];
 
 function publicOk(text) {
     const s = String(text == null ? '' : text);
     return !RULES.some((re) => re.test(s));
 }
 
-module.exports = { publicOk, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT };
+module.exports = { publicOk, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT, HANDLE_EXPLICIT };

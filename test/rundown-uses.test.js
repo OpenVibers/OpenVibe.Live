@@ -32,7 +32,7 @@ assert.match(line, /href="\/rundown\/topics">Follow topics/, 'the topic action o
 assert.ok(!line.includes('rd-use'), 'the four tiles are one line now');
 assert.ok(!js.includes('class="rd-uses"'), 'and the tiles are gone from the page');
 assert.match(css, /\.rd-how \{/, 'the line has a style of its own');
-assert.match(line, /href="\/api\/auth\/sso\/login\?next=%2Frundown">Your Rundown/, 'a signed-out visitor can sign in');
+assert.match(line, /href="\/api\/auth\/sso\/login\?next=%2Frundown">Sign in for your Rundown/, 'a signed-out visitor can sign in');
 vm.runInContext("var currentUser = { username: 'goosely' };", ctx);
 assert.match(ctx._rdHow(), /href="\/rundown\/goosely#mine"/, 'a signed-in person reaches their own Rundown from the card');
 
