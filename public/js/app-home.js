@@ -2088,7 +2088,7 @@ async function loadHomeTrending() {
                     ? `<img src="${esc(ovImgW(it.image_url, 480))}" alt="${esc(it.title || 'Image paste')}" loading="lazy" decoding="async">`
                     : thumbImg(it.thumbnail_url, it.kind === 'clip' ? 'fa-scissors' : 'fa-video', it.title, `/api/thumbnails/generate/${it.kind}/${it.id}`);
                 return `
-                    <a class="stream-card" href="${esc(href)}" onclick="return handleLinkClick(event, '${esc(href)}')">
+                    <a class="stream-card"${ovViewAttr(it.kind, it.id)} href="${esc(href)}" onclick="return handleLinkClick(event, '${esc(href)}')">
                         <div class="stream-card-thumb">
                             ${thumb}
                             ${it.duration_seconds ? `<span class="stream-card-duration">${formatDuration(it.duration_seconds)}</span>` : ''}
@@ -2126,12 +2126,12 @@ async function loadHomeRecentVods(opts) {
             _put(vods.map(v => {
                 const href = `${videoHref('vod', v.id)}`;
                 return `
-                    <a class="stream-card" href="${href}" onclick="return handleLinkClick(event, '${href}')">
+                    <a class="stream-card"${ovViewAttr('vod', v.id)} href="${href}" onclick="return handleLinkClick(event, '${href}')">
                         <div class="stream-card-thumb">
                             ${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`)}
                             ${audioChip(v)}
                             ${v.duration_seconds ? `<span class="stream-card-duration">${formatDuration(v.duration_seconds)}</span>` : ''}
-                            ${ovViewsBadge(v.view_count)}
+                            ${ovViewsBadge(cardViews(v))}
                         </div>
                         <div class="stream-card-info">
                             <div class="stream-card-title">${esc(v.title || 'VOD')}</div>
@@ -2165,11 +2165,11 @@ async function loadHomeClips(opts) {
             if (header) header.style.display = '';
             const _put = (html) => ovPutCards(grid, html, append);
             _put(clips.map(c => `
-                <a class="stream-card" href="${videoHref('clip', c.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', c.id)}')">
+                <a class="stream-card"${ovViewAttr('clip', c.id)} href="${videoHref('clip', c.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', c.id)}')">
                     <div class="stream-card-thumb">
                         ${thumbImg(c.thumbnail_url, 'fa-scissors', c.title, `/api/thumbnails/generate/clip/${c.id}`)}
                         ${audioChip(c)}
-                        ${ovViewsBadge(c.view_count)}
+                        ${ovViewsBadge(cardViews(c))}
                         ${c.duration_seconds ? `<span class="stream-card-duration">${formatDuration(c.duration_seconds)}</span>` : ''}
                     </div>
                     <div class="stream-card-info">

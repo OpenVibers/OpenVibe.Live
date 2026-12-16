@@ -434,6 +434,17 @@ function fragment(name) {
  * A rewritten HTML document from public/, cached until the file or any asset hash changes.
  * Returns { html, version } — `version` changes whenever the output could have changed.
  */
+// Views (Task 14, 12-16): openvibe-shared 4.457.0 ships ov-views.js (OpenVibeViews, the two-count view client).
+// Add it before app.js once the pinned package lists it; before the pin nothing is injected and Live's guarded calls
+// do nothing. The https://openvibe.media API calls need no CSP change (connect-src allows the network sites).
+function withSharedViews(html) {
+    if (!html.includes('/js/app.js') || html.includes('/shared/ov-views.js')) return html;
+    try {
+        if (!require('./shared-files').BROWSER.includes('ov-views.js')) return html;
+        return html.replace(/(\s*)<script src="\/js\/app\.js" defer><\/script>/, (m, ws) => `${ws}<script src="/shared/ov-views.js" defer></script>${ws}<script src="/js/app.js" defer></script>`);
+    } catch { return html; }
+}
+
 const docs = new Map(); // abs path -> { html, mtimeMs, gen, checkedAt, version }
 function document(relPath) {
     const file = path.resolve(PUBLIC_DIR, relPath);
@@ -449,7 +460,8 @@ function document(relPath) {
         manifest();
         if (cached.gen === generation) { cached.checkedAt = now; return cached; }
     }
-    const raw = fs.readFileSync(file, 'utf8');
+    let raw = fs.readFileSync(file, 'utf8');
+    raw = withSharedViews(raw);
     const refs = new Set();
     raw.replace(REF_RE, (m, q, urlPath) => { refs.add(urlPath); return m; });
     const html = rewriteHtml(raw);

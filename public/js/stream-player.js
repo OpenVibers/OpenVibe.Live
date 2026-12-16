@@ -1068,10 +1068,42 @@ function _applyLoaderThumb(stream) {
     } catch { /* */ }
 }
 
+// Views (Task 14, 12-16): the live player comes from openvibe-shared's OpenVibeViews (4.457.0; assets.js adds
+// ov-views.js once the pin ships it). Guarded so this ships before the pin. One <video> plays many streams in a page
+// lifetime: a small facade records the listeners player() adds and removes them on stop, so a new stream never
+// counts against the stream before it. Live streams never send of_seconds (live: true).
+let _ovViewsPlayer = null;
+function _ovViewsLivePlayer(stream) {
+    try {
+        if (_ovViewsPlayer) { try { _ovViewsPlayer.stop(); } catch (e) { /* */ } _ovViewsPlayer = null; }
+        const video = document.getElementById('video-element');
+        const api = window.OpenVibeViews;
+        if (!video || !api || typeof api.player !== 'function' || !stream || stream.id == null) return;
+        const added = [];
+        const facade = new Proxy(video, {
+            get(target, prop) {
+                if (prop === 'addEventListener') return (type, fn, opts) => { added.push([type, fn, opts]); target.addEventListener(type, fn, opts); };
+                const v = target[prop];
+                return typeof v === 'function' ? v.bind(target) : v;
+            },
+        });
+        const handle = api.player(facade, { service: 'live', kind: 'stream', id: String(stream.id), live: true });
+        if (!handle) return;
+        const stop = handle.stop;
+        _ovViewsPlayer = {
+            stop() {
+                try { stop(); } catch (e) { /* */ }
+                for (const [type, fn, opts] of added) { try { video.removeEventListener(type, fn, opts); } catch (e) { /* */ } }
+            },
+        };
+    } catch (e) { /* counting is optional */ }
+}
+
 function initPlayer(stream) {
     // Clips this browser asked for before a reload are still being cut: reattach to them.
     if (window.OVClipJobs && !initPlayer._clipsResumed) { initPlayer._clipsResumed = true; window.OVClipJobs.resume(_clipCutHandlers, { trim: _clipTrimHandlers }); }
     destroyPlayer();
+    _ovViewsLivePlayer(stream);
     // Camera overlay is a separate viewer session against another slot's live stream;
     // attach it alongside whichever protocol the main stream uses, and let it fail
     // quietly — a camera that is offline must never stop the screen share playing.
@@ -4114,6 +4146,7 @@ function getSavedPlayerAudioState() {
 
 /* ── Cleanup ──────────────────────────────────────────────────── */
 function destroyPlayer() {
+    if (_ovViewsPlayer) { try { _ovViewsPlayer.stop(); } catch (e) { /* */ } _ovViewsPlayer = null; }
     _playerGen++; // invalidate any in-flight WebRTC reconnect/rewatch closures from the old session
     // The mini player holds this session's video element: give it back before the player dies.
     try { window.OVMiniPlayer?.release(); } catch { /* */ }

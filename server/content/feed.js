@@ -1,4 +1,5 @@
 'use strict';
+const { viewTotal } = require('../media-proxy/views-shape');
 /**
  * The Content and Moments feeds: one scrolling list merged from several services.
  *
@@ -125,7 +126,7 @@ async function vodItem(v) {
     return {
         kind: 'vod', id: Number(v.id), watch_id: v.watch_id || null, href: videoUrl('vod', v.id, null, v.watch_id),
         title: clean(v.title, 140) || 'Stream recording',
-        created_at: iso(v.created_at), views: num(v.view_count),
+        created_at: iso(v.created_at), views: viewTotal(v),
         duration_seconds: Math.round(num(v.duration_seconds ?? v.duration)),
         thumbnail_url: media.publicUrl(v.thumbnail_url) || null,
         // Media's six-second preview of the recording (preview.make), for a card that plays as it scrolls into view
@@ -151,7 +152,7 @@ async function clipItem(c, { ai }) {
     return {
         kind: 'clip', id: Number(c.id), watch_id: c.watch_id || null, href: videoUrl('clip', c.id, null, c.watch_id),
         title: clean(c.title, 140) || 'Clip',
-        created_at: iso(c.created_at), views: num(c.view_count),
+        created_at: iso(c.created_at), views: viewTotal(c),
         duration_seconds: Math.round(num(c.duration_seconds ?? c.duration)),
         thumbnail_url: media.publicUrl(c.thumbnail_url) || null,
         audio_only: !!c.audio_only,

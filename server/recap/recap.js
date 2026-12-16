@@ -12,6 +12,7 @@
  * Stored in `stream_recaps` (one row per stream, JSON). Rebuilt on demand by the owner/admin.
  */
 'use strict';
+const { viewTotal } = require('../media-proxy/views-shape');
 
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
@@ -85,8 +86,8 @@ async function gather(streamId) {
         if (vods.length) { const v = vods.sort((a, b) => (b.duration_seconds || b.duration || 0) - (a.duration_seconds || a.duration || 0))[0]; vod = { id: v.id, watch_id: v.watch_id || null, thumbnail_url: v.thumbnail_url || null, duration_seconds: v.duration_seconds || v.duration || 0 }; }
         const co = await media.listClips({ stream_id: streamId, limit: 12 }).catch(() => null);
         clips = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => c && (c.is_public == null || Number(c.is_public) === 1))
-            .sort((a, b) => (Number(b.view_count) || 0) - (Number(a.view_count) || 0)).slice(0, 6)
-            .map(c => ({ id: c.id, title: c.title || 'Clip', thumbnail_url: c.thumbnail_url || null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: Number(c.view_count) || 0, by: c.display_name || c.username || null }));
+            .sort((a, b) => viewTotal(b) - viewTotal(a)).slice(0, 6)
+            .map(c => ({ id: c.id, title: c.title || 'Clip', thumbnail_url: c.thumbnail_url || null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), by: c.display_name || c.username || null }));
     } catch { /* Media down — the report still ships */ }
 
     return {

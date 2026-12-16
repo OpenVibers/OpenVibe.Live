@@ -23,6 +23,7 @@
  * POST   /api/streams/:id/follow         - Follow/unfollow streamer
  */
 const express = require('express');
+const { takeViews, viewTotal } = require('../media-proxy/views-shape');
 const db = require('../db/database');
 const contentLabels = require('../labels');
 const { can, isOwner: isSiteOwner } = require('../auth/permissions');
@@ -373,11 +374,12 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
             // auto-clip job cuts in the streamer's name, so without auto_generated=0 its clips would
             // be listed as clips the streamer made. Rows are checked again in case Media ignores it.
             const isAi = (c) => !!(c && (c.auto_generated === true || Number(c.auto_generated) === 1));
+            const ownerReal = isOwner ? { real: 1 } : {};
             const [vr, cr, cor, air] = await Promise.all([
-                media.listVods({ user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, managed_stream_id: vodManagedStreamId || undefined, order: vodOrderBy, limit: vodLimit, offset: vodOffset }).catch(() => null),
-                media.listClips({ user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, auto_generated: 0, limit: clipLimit, offset: clipOffset }).catch(() => null),
-                media.listClips({ channel_user_id: channel.user_id, auto_generated: 0, limit: clipsOfLimit, offset: clipsOfOffset }).catch(() => null),
-                media.listClips({ channel_user_id: channel.user_id, auto_generated: 1, limit: aiClipsLimit, offset: aiClipsOffset }).catch(() => null),
+                media.listVods({ user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, managed_stream_id: vodManagedStreamId || undefined, order: vodOrderBy, limit: vodLimit, offset: vodOffset, ...ownerReal }).catch(() => null),
+                media.listClips({ user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, auto_generated: 0, limit: clipLimit, offset: clipOffset, ...ownerReal }).catch(() => null),
+                media.listClips({ channel_user_id: channel.user_id, auto_generated: 0, limit: clipsOfLimit, offset: clipsOfOffset, ...ownerReal }).catch(() => null),
+                media.listClips({ channel_user_id: channel.user_id, auto_generated: 1, limit: aiClipsLimit, offset: aiClipsOffset, ...ownerReal }).catch(() => null),
             ]);
             vods = _rows(vr, 'vods'); vodTotal = vr?.total ?? vods.length;
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
@@ -418,6 +420,9 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
                 aiShort(vods, 'vod_ai_state', 'vod_id'), aiShort(clips, 'clip_ai_state', 'clip_id'),
                 aiShort(clipsOfStreams, 'clip_ai_state', 'clip_id'), aiShort(aiClips, 'clip_ai_state', 'clip_id'),
             ]);
+            // Views (Task 14): public counts on cards for everyone; the owner's own channel also gets the real
+            // numbers under views_real. counts.real itself never leaves the server.
+            for (const list of [vods, clips, clipsOfStreams, aiClips]) for (const row of list) takeViews(row, { owner: !!isOwner });
         }
         // Follows are Network's (ADR-030): its count, and the viewer's follow as Network last answered it.
         const networkFollows = require('../social/network-follows');
@@ -701,6 +706,8 @@ router.get('/channel/:username/popular', async (req, res) => {
             media.listClips({ channel_user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.clips || (Array.isArray(r) ? r : [])).catch(() => []),
             Promise.resolve().then(() => require('../media-proxy/lookups').topContentRanges(user)).catch(() => null),
         ]);
+        for (const v of vods) takeViews(v);
+        for (const c of clips) takeViews(c);
         const data = {
             // Singular kept for back-compat; arrays let the offline screen fill the space.
             vod: vods[0] || null,
@@ -741,7 +748,7 @@ router.get('/channel/:username/clips-taken', optionalAuth, async (req, res) => {
             user_id: user.id, include_private: canSeeHidden ? 1 : 0, order: orderBy,
             source_streamer_id: sourceStreamerId || undefined, hide_self: hideSelf ? 1 : 0,
             auto_generated: 0,   // the auto-clip job cuts in the streamer's name; those clips are not ones they took
-            limit, offset,
+            limit, offset, ...(isOwner ? { real: 1 } : {}),
         }).catch(() => null);
         const clips = (await Promise.all((r?.clips || (Array.isArray(r) ? r : [])).map(async c => {
             // Overlay Live-owned source-streamer fields (Media only stores our id).
@@ -751,7 +758,7 @@ router.get('/channel/:username/clips-taken', optionalAuth, async (req, res) => {
                 c.source_streamer_username = streamer.username;
                 c.source_streamer_display_name = streamer.display_name;
             }
-            return c;
+            return takeViews(c, { owner: !!isOwner });
         })));
         const total = r?.total ?? clips.length;
         const facets = (r?.facets || []).map(f => ({ ...f, is_self: f.streamer_id === user.id }));
@@ -1616,6 +1623,7 @@ router.get('/recent-vods', async (req, res) => {
                 } catch { /* */ }
             }
         }
+        for (const v of vods) takeViews(v);
         const total = r?.total ?? vods.length;
         res.json({ vods, total, limit, offset, hasMore: offset + vods.length < total });
     } catch (err) {

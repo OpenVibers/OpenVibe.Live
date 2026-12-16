@@ -5,6 +5,7 @@
  * OpenVibe.Media. Channel-level clip *settings* and moderator logic stay local.
  */
 'use strict';
+const { takeViews, splitCounts, viewTotal } = require('./views-shape');
 const express = require('express');
 const db = require('../db/database');
 const media = require('../media-client');
@@ -155,8 +156,8 @@ router.get('/mine', requireAuth, async (req, res) => {
         // streamer's name, but the streamer did not make those. They are the AI Moments of the
         // streamer's stream (/my-stream?auto_generated=1). Checked again per row in case Media
         // ignores the filter.
-        const out = await media.listClips({ ...req.query, user_id: req.user.id, include_private: 1, auto_generated: 0 });
-        const raw = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).filter((c) => !isAiClip(c)).map(withUserFields)));
+        const out = await media.listClips({ ...req.query, user_id: req.user.id, include_private: 1, auto_generated: 0, real: 1 });
+        const raw = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).filter((c) => !isAiClip(c)).map(withUserFields))).map((c) => takeViews(c, { owner: true }));
         const clips = [];
         for (const c of raw) clips.push({ ...c, can_delete: await canActorDeleteClip(req.user, c) });
         res.json({ clips, total: out?.total ?? clips.length, limit: out?.limit ?? clips.length, offset: out?.offset ?? 0 });
@@ -169,13 +170,13 @@ router.get('/my-stream', requireAuth, async (req, res) => {
     try {
         // Clips of my streams (channel_user_id filter); app-key call. ?auto_generated=0 is the
         // clips people took, =1 the AI Moments (auto-clips); without it, both.
-        const q = { ...req.query, channel_user_id: req.user.id, include_private: 1 };
+        const q = { ...req.query, channel_user_id: req.user.id, include_private: 1, real: 1 };
         const want = q.auto_generated === '0' || q.auto_generated === '1' ? Number(q.auto_generated) : null;
         if (want === null) delete q.auto_generated; else q.auto_generated = want;
         const out = await media.listClips(q);
         const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : []))
             .filter((c) => want === null || isAiClip(c) === (want === 1))
-            .map(withUserFields))).map(c => ({ ...c, can_delete: true, ai_label: isAiClip(c) ? 'AI clip' : null }));
+            .map(withUserFields))).map((c) => takeViews(c, { owner: true })).map(c => ({ ...c, can_delete: true, ai_label: isAiClip(c) ? 'AI clip' : null }));
         res.json({ clips, total: out?.total ?? clips.length, limit: out?.limit ?? clips.length, offset: out?.offset ?? 0 });
     } catch (err) {
         mediaErr(res, err, 'Failed to list stream clips');
@@ -210,7 +211,7 @@ router.get('/', async (req, res) => {
         // Media doesn't know usernames — translate ?username= to a user filter.
         const q = { ...req.query };
         // Public list: never pass owner-view switches through under the app key (see vods.js).
-        delete q.include_private; delete q.include_unlisted;
+        delete q.include_private; delete q.include_unlisted; delete q.real;
         const username = String(q.username || '').trim();
         delete q.username;
         if (username) {
@@ -218,7 +219,7 @@ router.get('/', async (req, res) => {
             q.channel_user_id = u ? u.id : -1;
         }
         const out = await media.listClips(q);
-        const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).map(withUserFields)));
+        const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).map(withUserFields))).map((c) => takeViews(c));
         res.json({
             clips,
             total: out?.total ?? clips.length,
@@ -366,8 +367,15 @@ router.get('/:id', optionalAuth, async (req, res) => {
         } catch { /* */ }
 
         clip.comment_count = comments;
-        // The one view store (Media, GET /api/v1/views/counts): views and engaged viewers for this clip page.
-        try { clip.counts = (await media.viewCounts([{ service: 'media', kind: 'clip', id: String(clip.id) }]))[`media:clip:${clip.id}`] || null; } catch { clip.counts = null; }
+        // Views (Task 14): public counts for everyone; the clip's clipper or channel owner also gets views_real.
+        // counts.real never leaves the server.
+        const owner = !!(req.user && (Number(req.user.id) === Number(clip.user_id) || Number(req.user.id) === Number(clip.channel_user_id)));
+        try {
+            const c = (await media.viewCounts([{ service: 'media', kind: 'clip', id: String(clip.id) }], { real: owner }))[`media:clip:${clip.id}`] || null;
+            const shaped = splitCounts(c, { owner });
+            clip.counts = shaped.counts;
+            if (shaped.views_real) clip.views_real = shaped.views_real; else delete clip.views_real;
+        } catch { clip.counts = null; delete clip.views_real; }
         clip.can_delete = await canActorDeleteClip(req.user, clip);
         clip.can_edit = await canActorModerateClip(req.user, clip);
 
