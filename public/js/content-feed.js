@@ -132,10 +132,19 @@
     const aiBadge = () => el('span', { class: 'cf-ai', title: 'Made by AI' }, icon('fa-sparkles'), 'AI');
 
     // ── cards ──────────────────────────────────────────────────────────────────────────────
+    // A person's name element wears their items (12-16): data-ov-subject when known, else data-ov-user.
+    function nameAttrs(person, username) {
+        const subj = person && (person.subject || person.subject_id);
+        if (typeof subj === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(subj)) return { 'data-ov-subject': subj };
+        const u = username != null ? username : (person && person.username);
+        if (typeof u === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(u)) return { 'data-ov-user': u };
+        return {};
+    }
     function meta(it, extra) {
         const row = el('div', { class: 'cf-meta' });
         if (it.channel) {
-            const who = [avatar(it.channel), el('span', { class: 'cf-name', text: '@' + (it.channel.username || it.channel.display_name) })];
+            const chName = String(it.channel.username || it.channel.display_name || '');
+            const who = [avatar(it.channel), el('span', { class: 'cf-name' }, '@', el('span', nameAttrs(it.channel), chName))];
             row.append(it.channel.href ? spa(it.channel.href, { class: 'cf-chan' }, ...who) : el('span', { class: 'cf-chan' }, ...who));
         }
         const bits = el('span', { class: 'cf-facts' });
@@ -179,7 +188,11 @@
                 el('span', { class: 'cf-play', 'aria-hidden': 'true' }, icon('fa-play')));
         }
         const body = el('div', { class: 'cf-body' }, spa(it.href, { class: 'cf-title', text: it.title }), meta(it));
-        if (it.by) body.append(el('div', { class: 'cf-by' }, icon('fa-scissors'), ' Clipped by ', it.by.href ? spa(it.by.href, { text: it.by.display_name || it.by.username }) : it.by.display_name));
+        if (it.by) {
+            const byName = it.by.display_name || it.by.username || '';
+            const bySpan = el('span', nameAttrs(it.by), byName);
+            body.append(el('div', { class: 'cf-by' }, icon('fa-scissors'), ' Clipped by ', it.by.href ? spa(it.by.href, {}, bySpan) : bySpan));
+        }
         if (it.excerpt) body.append(el('p', { class: 'cf-excerpt', text: it.excerpt }));
         const card = el('article', { class: `cf-card cf-card--clip${it.ai ? ' cf-card--ai' : ''}` }, box, body);
         if (video && S) S.clips.observe(video);

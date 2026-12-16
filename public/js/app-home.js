@@ -2050,6 +2050,14 @@ function renderRecentlyOnline(containerId, streamers, append) {
  * apply to names all throughout"): openvibe-shared items.js gives each [data-ov-subject] name its effect, hat, badge and
  * particles from OpenVibe.Inventory. Loaded once, the first time names with a subject are on the page.
  */
+// A person's name element wears their items (12-16): data-ov-subject when the object carries the subject,
+// else data-ov-user with the username (shared 4.457.0's navbar dresses both).
+function _ovNameAttr(person, username) {
+    if (person && typeof person.subject === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(person.subject)) return ` data-ov-subject="${esc(person.subject)}"`;
+    const u = username != null ? username : (person && person.username);
+    if (typeof u === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(u)) return ` data-ov-user="${esc(u)}"`;
+    return '';
+}
 function homeDecorateNames(node) {
     if (!node || !node.querySelector || !node.querySelector('[data-ov-subject]')) return;
     const run = () => { try { if (window.OpenVibeItems) window.OpenVibeItems.decorate(node); } catch { /* names stay as they are */ } };
@@ -2090,12 +2098,13 @@ async function loadHomeTrending() {
                             <div class="stream-card-title">${esc(it.title || kindWord)}</div>
                             <div class="stream-card-streamer">
                                 ${_avatarSpan(ch.avatar_url, ch.username, ch.profile_color)}
-                                ${esc(ch.display_name || ch.username || 'Anonymous')}
+                                <span${_ovNameAttr(ch)}>${esc(ch.display_name || ch.username || 'Anonymous')}</span>
                                 <span class="muted" style="margin-left:auto;font-size:0.75rem">${kindWord} · ${timeAgo(it.created_at)}</span>
                             </div>
                         </div>
                     </a>`;
             }).join('');
+            if (typeof homeDecorateNames === 'function') homeDecorateNames(grid);
             if (window.OVDensity) OVDensity.attach(grid, { key: 'trending', header });
             homeRailArrows(grid);   // a rail with no pager: its arrows here
         };
@@ -2128,7 +2137,7 @@ async function loadHomeRecentVods(opts) {
                             <div class="stream-card-title">${esc(v.title || 'VOD')}</div>
                             <div class="stream-card-streamer">
                                 ${_avatarSpan(v.avatar_url, v.username, v.profile_color)}
-                                ${esc(v.display_name || v.username)}
+                                <span${_ovNameAttr(v)}>${esc(v.display_name || v.username)}</span>
                                 <span class="muted" style="margin-left:auto;font-size:0.75rem">${timeAgo(v.created_at)}</span>
                             </div>
                             ${_cardAiHTML(v.ai_overview_short, v.ai_overview)}
@@ -2136,6 +2145,7 @@ async function loadHomeRecentVods(opts) {
                     </a>
                 `;
             }).join(''));
+            if (typeof homeDecorateNames === 'function') homeDecorateNames(grid);
             if (window.OVDensity) OVDensity.attach(grid, { key: 'vods', header: header });
             homeRailLoaded(rail, offset, vods.length, data.total);
             renderHomePagination('home-recent-vods-pagination', rail);
@@ -2166,13 +2176,14 @@ async function loadHomeClips(opts) {
                         <div class="stream-card-title">${esc(c.title || 'Untitled Clip')}</div>
                         <div class="stream-card-streamer">
                             ${_avatarSpan(c.avatar_url, c.username, c.profile_color)}
-                            ${esc(c.username || 'Anonymous')}
+                            <span${_ovNameAttr(c)}>${esc(c.username || 'Anonymous')}</span>
                             <span class="muted" style="margin-left:auto;font-size:0.75rem">${timeAgo(c.created_at)}</span>
                         </div>
                         ${_cardAiHTML(c.ai_overview_short, c.ai_overview)}
                     </div>
                 </a>
             `).join(''));
+            if (typeof homeDecorateNames === 'function') homeDecorateNames(grid);
             if (window.OVDensity) OVDensity.attach(grid, { key: 'clips', header: header });
             homeRailLoaded(rail, offset, clips.length, data.total);
             renderHomePagination('home-clips-pagination', rail);
@@ -2205,7 +2216,7 @@ async function loadHomePastes(opts) {
                     <div class="home-paste-info">
                         <div class="home-paste-title">${esc(p.title || 'Untitled')}</div>
                         <div class="home-paste-meta">
-                            ${p.username ? esc(p.username) : 'Anonymous'}
+                            ${p.username ? `<span${_ovNameAttr(p)}>${esc(p.username)}</span>` : 'Anonymous'}
                             ${p.language && p.language !== 'plaintext' ? ` · <span class="home-paste-lang">${esc(p.language)}</span>` : ''}
                             · ${timeAgo(p.created_at)}
                         </div>
@@ -2215,6 +2226,7 @@ async function loadHomePastes(opts) {
                     </div>
                 </a>`;
             }).join(''));
+            if (typeof homeDecorateNames === 'function') homeDecorateNames(list);
             if (window.OVDensity) OVDensity.attach(list, { key: 'pastes', header: document.getElementById('home-pastes-header') });
             homeRailLoaded(rail, offset, data.raw_count || pastes.length, data.total);
             renderHomePagination('home-pastes-pagination', rail);
@@ -2399,7 +2411,7 @@ function streamCardHTML(s, isLive) {
                 ${ovLabelChips(s)}
                 <div class="stream-card-streamer">
                     ${_avatarSpan(s.avatar_url, s.username, s.profile_color)}
-                    ${esc(s.username ? '@' + s.username : 'Anonymous')}
+                    ${s.username ? `@<span${_ovNameAttr(s)}>${esc(s.username)}</span>` : 'Anonymous'}
                     ${endedAgo}
                 </div>
                 ${(isLive && s.description) ? `<div class="stream-card-desc" title="Click to expand" onclick="event.preventDefault();event.stopPropagation();this.classList.toggle('expanded')">${esc(s.description)}</div>` : ''}
@@ -2972,6 +2984,7 @@ function _renderHomeStar(data) {
     const lang = s.language || { code: 'en', name: 'English', flag: '' };
     const foreign = lang.code && lang.code !== 'en';
     const name = esc(s.display_name || s.username);
+    const nameAttr = _ovNameAttr(s);
     const path = channelPath(s.username);
     const initial = esc(String(s.display_name || s.username || '?').charAt(0).toUpperCase());
     const avatar = s.avatar_url
@@ -3023,7 +3036,7 @@ function _renderHomeStar(data) {
                 </div>
                 <div class="star-body">
                     <div class="star-kicker"><i class="fa-solid fa-star"></i> ${s.rotates ? 'Star of the day' : 'Featured streamer'}</div>
-                    <h3 class="star-name"><a href="${esc(path)}" onclick="return handleLinkClick(event, '${esc(path)}')">${name}${s.username && s.display_name && s.display_name.trim().toLowerCase() !== String(s.username).toLowerCase() ? ` <span class="star-handle">@${esc(s.username)}</span>` : ''}</a>${foreign && lang.code === 'ja' ? '<span class="star-jp">OpenVibeの看板配信者 — ようこそ！</span>' : ''}</h3>
+                    <h3 class="star-name"><a href="${esc(path)}" onclick="return handleLinkClick(event, '${esc(path)}')"><span${nameAttr}>${name}</span>${s.username && s.display_name && s.display_name.trim().toLowerCase() !== String(s.username).toLowerCase() ? ` <span class="star-handle">@${esc(s.username)}</span>` : ''}</a>${foreign && lang.code === 'ja' ? '<span class="star-jp">OpenVibeの看板配信者 — ようこそ！</span>' : ''}</h3>
                     <div class="star-chips">${chips}</div>
                 </div>
                 <div class="star-more" id="star-more" hidden>
@@ -3068,4 +3081,5 @@ function _renderHomeStar(data) {
         });
     }
     sec.style.display = '';
+    if (typeof homeDecorateNames === 'function') homeDecorateNames(sec);
 }

@@ -1165,7 +1165,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             if (_chName) {
                 // Name only — the h2 clips with ellipsis, so the staff badge lives in
                 // its own sibling span (below) to stay visible and keep its tooltip.
-                _chName.innerHTML = `<a href="${esc(_chPath)}" onclick="event.preventDefault();navigate('${esc(_chPath)}')" style="color:inherit;text-decoration:none">${esc(ch.display_name || ch.username)}</a>`;
+                _chName.innerHTML = `<a href="${esc(_chPath)}" onclick="event.preventDefault();navigate('${esc(_chPath)}')" style="color:inherit;text-decoration:none"><span${_ovNameAttr(ch)}>${esc(ch.display_name || ch.username)}</span></a>`;
             }
             const _chStaff = document.getElementById('ch-staff-badge');
             if (_chStaff) _chStaff.innerHTML = _staffBadge(ch.role, ch.is_owner);
@@ -1246,7 +1246,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
 
             // Populate offline header
             _fillChannelAvatar(document.getElementById('ch-avatar-offline'), ch);
-            document.getElementById('ch-display-name-offline').innerHTML = `${esc(ch.display_name || ch.username)} ${_staffBadge(ch.role, ch.is_owner)}`;
+            document.getElementById('ch-display-name-offline').innerHTML = `<span${_ovNameAttr(ch)}>${esc(ch.display_name || ch.username)}</span> ${_staffBadge(ch.role, ch.is_owner)}`;
             _activeChannelIsOwnerRank = !!ch.is_owner;
             document.getElementById('ch-username-offline').textContent = '@' + ch.username;
             document.getElementById('ch-description-offline').textContent = ch.description || '';
@@ -4754,6 +4754,15 @@ async function toggleChannelFollow(username) {
  * permission prompt opens from the button (a user gesture), never by itself.
  */
 const LIVE_ALERTS_DECLINED_KEY = 'ov_live_alerts_declined_at';
+
+// A person's name element wears their items (12-16): data-ov-subject when known, else data-ov-user with the username.
+function _ovNameAttr(person, username) {
+    if (person && typeof person.subject === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(person.subject)) return ` data-ov-subject="${esc(person.subject)}"`;
+    const u = username != null ? username : (person && person.username);
+    if (typeof u === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(u)) return ` data-ov-user="${esc(u)}"`;
+    return '';
+}
+
 async function offerLiveAlerts(name) {
     let n = window.OpenVibeNotifications;
     // Not on every page any more (index.html): load it the moment it is wanted, if the bar has not yet.

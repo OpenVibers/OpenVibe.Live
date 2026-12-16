@@ -10,6 +10,21 @@ let chatRenderTargetId = null;
 // `esc` is app.js's (one escaping function, not two racing on load order).
 // Spoilers masked in plain text (reply snippets, TTS): chat-spoilers.js
 const _spoilFree = (t) => (window.OpenVibeSpoilers ? OpenVibeSpoilers.mask(t) : t);
+// Names wear their items (12-16, the owner: "users are still missing their hats/equips/name effects … on user's names
+// everywhere"): openvibe-shared 4.457.0's navbar dresses every element with data-ov-subject="usr_…" (or
+// data-ov-user="<username>" when only the username is known). A marked name does not also draw Live's old per-message
+// badge, hat, name effect or particles (the hat would show twice); the old drawing stays only for a name that cannot be
+// marked: anonymous, or a relayed platform name.
+const OV_NAME_SUBJECT = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const OV_NAME_USER = /^[A-Za-z0-9_.-]{1,40}$/;
+function chatNameAttrs(msg, username) {
+    const subj = msg && (msg.subject || msg.subject_id || msg.sender_subject_id);
+    if (typeof subj === 'string' && OV_NAME_SUBJECT.test(subj)) return ` data-ov-subject="${esc(subj)}"`;
+    const u = username != null ? username : (msg && msg.core_username);
+    if (typeof u === 'string' && OV_NAME_USER.test(u)) return ` data-ov-user="${esc(u)}"`;
+    return '';
+}
+
 
 // ── toast() moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
 
@@ -1033,9 +1048,10 @@ function buildFullscreenChatEntry(msg) {
     const rawText = msg.message || msg.text || '';
     const text = (typeof parseEmotes === 'function') ? parseEmotes(rawText) : esc(rawText);
     const replyLine = msg.reply_to ? `<div style="font-size:0.72em;opacity:0.5;margin-bottom:1px"><i class="fa-solid fa-reply fa-flip-horizontal" style="font-size:0.65em"></i> @${esc(msg.reply_to.username || 'unknown')}</div>` : '';
+    const nameAttrs = chatNameAttrs(msg);
     return {
         kind: 'chat',
-        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user" style="color:${esc(nameColor)}">${badge}${_relayBadge}${(msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge">AI</span>' : ''}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
+        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${(msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge">AI</span>' : ''}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
     };
 }
 
@@ -2642,6 +2658,8 @@ function buildChatMessageEl(msg, opts = {}) {
 
     const displayName = esc(msg.username || msg.displayName || `anon${msg.anonId || ''}`);
     const coreUsername = esc(msg.core_username || '');
+    const nameAttrs = chatNameAttrs(msg);
+    const nameMarked = !!nameAttrs;
     // Avatar initial: strip any "[Twitch]/[Kick]/[RS]" relay prefix so external
     // users show their real first letter instead of "[".
     const _rawName = (msg.username || msg.displayName || `anon${msg.anonId || ''}`).replace(/^\[[^\]]+\]\s*/, '');
@@ -2768,19 +2786,19 @@ function buildChatMessageEl(msg, opts = {}) {
     let hatHtml = '';
     // A community badge (the Workshop): its reviewed image on OpenVibe.Media, before the hat and the name. Media's 96 px
     // raster (12-12): the SVG originals were invalid XML (a doubled xmlns, SDK 0.206 fixes new ones) and showed broken.
-    if (msg.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(msg.badgeFX.mediaId || ''))) {
+    if (!nameMarked && msg.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(msg.badgeFX.mediaId || ''))) {
         hatHtml += `<img class="chat-ws-badge" src="https://openvibe.media/o/${msg.badgeFX.mediaId}?w=96" alt="" width="16" height="16" loading="lazy" aria-hidden="true">`;
     }
-    if (msg.hatFX && msg.hatFX.hatChar) {
+    if (!nameMarked && msg.hatFX && msg.hatFX.hatChar) {
         const animClass = msg.hatFX.animated ? ` hat-${esc(msg.hatFX.animated)}` : '';
         hatHtml += `<span class="chat-hat${animClass}">${esc(msg.hatFX.hatChar)}</span>`;
     }
 
     // Name effect CSS class on username
-    const nameFXClass = msg.nameFX?.cssClass ? ` ${esc(msg.nameFX.cssClass)}` : '';
+    const nameFXClass = !nameMarked && msg.nameFX?.cssClass ? ` ${esc(msg.nameFX.cssClass)}` : '';
 
     // Particle wrapper
-    const hasParticles = msg.particleFX?.chars;
+    const hasParticles = !nameMarked && msg.particleFX?.chars;
     const particleWrapOpen = hasParticles ? `<span class="chat-particle-wrap ${esc(msg.particleFX.cssClass || '')}">` : '';
     const particleWrapClose = hasParticles ? `</span>` : '';
 
@@ -2795,7 +2813,7 @@ function buildChatMessageEl(msg, opts = {}) {
 
     // tts-off messages drop the ":" so it reads "name 🔇 message" after the mute marker.
     const separator = (ttsOff || msg.message_type === 'soundboard' || msg.message_type === 'channel-sound') ? ' ' : ': ';
-    el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${displayName}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}" oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}${separator}<span class="chat-text">${text}</span>`;
+    el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${displayName}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}${separator}<span class="chat-text">${text}</span>`;
     if (msg.edited_at) _chatEditedMark(el, msg.edited_at);
 
     // Auto-translation under the message (live 'chat_translation' event, or persisted
@@ -2834,7 +2852,7 @@ function buildChatMessageEl(msg, opts = {}) {
         const wrap = el.querySelector('.chat-particle-wrap');
         if (wrap) spawnChatParticles(wrap, msg.particleFX.chars);
     }
-    if (nameFXClass || (msg.hatFX && msg.hatFX.animated)) _chatFxObserve(el);
+    if (!nameMarked && (nameFXClass || (msg.hatFX && msg.hatFX.animated))) _chatFxObserve(el);
 
     // Freeze animated emotes if setting is off
     if (!chatSettings.animatedEmotes) {
@@ -2984,7 +3002,9 @@ function addGottiMessage(msg) {
 
     const badge = chatSettings.showBadges ? getBadgeHTML(msg.role) : '';
     const avatarHtml = getChatAvatarHTML(msg);
-    const hatHtml = msg.hatFX?.emoji ? `<span class="chat-hat" aria-hidden="true">${esc(msg.hatFX.emoji)}</span>` : '';
+    const nameAttrs = chatNameAttrs(msg);
+    const nameMarked = !!nameAttrs;
+    const hatHtml = !nameMarked && msg.hatFX?.emoji ? `<span class="chat-hat" aria-hidden="true">${esc(msg.hatFX.emoji)}</span>` : '';
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
     if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
 
@@ -2992,15 +3012,15 @@ function addGottiMessage(msg) {
     const coreUsername = esc(msg.core_username || '');
     const userId = esc(String(msg.user_id || ''));
     const isAnon = !msg.user_id;
-    const nameFXClass = msg.nameFX?.cssClass ? ` ${esc(msg.nameFX.cssClass)}` : '';
-    const hasParticles = msg.particleFX?.chars;
+    const nameFXClass = !nameMarked && msg.nameFX?.cssClass ? ` ${esc(msg.nameFX.cssClass)}` : '';
+    const hasParticles = !nameMarked && msg.particleFX?.chars;
     const particleWrapOpen = hasParticles ? `<span class="chat-particle-wrap ${esc(msg.particleFX.cssClass || '')}">` : '';
     const particleWrapClose = hasParticles ? '</span>' : '';
     const gifUrl = esc(msg.gif_url || '');
     const sourceUrl = esc(msg.source_url || gifUrl);
     const caption = esc(msg.message || 'GOTTI!');
 
-    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span><span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${displayName}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}" oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
+    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span><span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${displayName}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
 
     if (hasParticles) {
         const wrap = el.querySelector('.chat-particle-wrap');
@@ -3020,7 +3040,7 @@ function addGottiMessage(msg) {
 
     queueFullscreenChatEntry({
         kind: 'gotti',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user" style="color:${esc(nameColor)}">${badge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
     });
 }
 
@@ -3604,6 +3624,7 @@ function addDonationMessage(msg) {
     el.className = 'chat-msg donation';
 
     const donorName = esc(msg.username || msg.from || 'Anonymous');
+    const donorAttrs = chatNameAttrs(msg, msg.core_username || null);
     // A supporter can hide the amount (Tips privacy.hide_amount): the amount arrives as null and the line says "sent a tip".
     const hidden = msg.amount == null;
     const amount = hidden ? 0 : Math.round(msg.amount || 0);
@@ -3611,14 +3632,14 @@ function addDonationMessage(msg) {
     const rawDonText = msg.message || '';
     const text = rawDonText ? `: ${(typeof parseEmotes === 'function') ? parseEmotes(rawDonText) : esc(rawDonText)}` : '';
 
-    el.innerHTML = `<i class="fa-solid fa-coins" style="color:var(--accent)"></i> <strong>${donorName}</strong> ${did}${text}`;
+    el.innerHTML = `<i class="fa-solid fa-coins" style="color:var(--accent)"></i> <strong${donorAttrs}>${donorName}</strong> ${did}${text}`;
 
     container.appendChild(el);
     scrollChat();
     if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
     queueFullscreenChatEntry({
         kind: 'donation',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user" style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
     });
 
     // TTS for donations
@@ -4311,6 +4332,7 @@ function _renderHistoryMainMsg(m) {
         avatar_url: m.avatar_url,
         profile_color: m.profile_color,
         user_id: m.user_id,
+        subject: m.subject || undefined,
         timestamp: m.timestamp,
         reply_to: m.reply_to || null,
         source_platform: m.source_platform || undefined,
@@ -4422,6 +4444,7 @@ function _renderGlobalHistoryMessages(msgs) {
                 avatar_url: m.avatar_url,
                 profile_color: m.profile_color,
                 user_id: m.user_id,
+                subject: m.subject || null,
                 timestamp: m.timestamp,
                 stream_id: m.stream_id || null,
                 stream_channel: m.stream_channel || null,
@@ -5876,7 +5899,8 @@ function _buildCrossfeedEl(msg) {
     const cfUserId = msg.user_id || '';
     const cfIsAnon = !cfUserId && !isRelayMsg;
     const cfCore = msg.core_username || (isRelayMsg ? '' : (msg.username || ''));
-    el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${displayName}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}" oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
+    const cfNameAttrs = chatNameAttrs(msg);
+    el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${displayName}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}"${cfNameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
     if (msg.id && (!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
         el._ovMsg = { id: msg.id, username: msg.username, user_id: msg.user_id, message: rawText.slice(0, 100) };
         el._ovRaw = rawText;
@@ -7419,7 +7443,7 @@ function renderChatUsersList(users) {
             ? `<img src="${esc(ovImgW(u.avatar_url, 64))}" data-full="${esc(u.avatar_url)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.outerHTML='&lt;div class=&quot;chat-users-avatar chat-users-avatar-default&quot;&gt;&lt;i class=&quot;fa-solid fa-user&quot;&gt;&lt;/i&gt;&lt;/div&gt;'">`
             : `<div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user"></i></div>`;
         const badge = getBadgeHTML(u.role);
-        listHtml += `<div class="chat-users-row"><a href="/@${esc(u.username)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name">${esc(u.display_name)}</span>${badge}</a></div>`;
+        listHtml += `<div class="chat-users-row"><a href="/@${esc(u.username)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
     }
     if (anonCount > 0) {
         listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anonymous viewer${anonCount !== 1 ? 's' : ''}</span></div>`;

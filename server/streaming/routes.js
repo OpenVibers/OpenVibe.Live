@@ -294,6 +294,8 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
             channel = await db.getChannelByUsername(req.params.username);
             if (!channel) return res.status(404).json({ error: 'Channel not found' });
         }
+        // Their network subject: the channel header's name wears what they have equipped (12-16).
+        await require('../auth/identity-sync').attachSubjects([channel]);
 
         // Get live streams (may be multiple with different protocols)
         const liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];
