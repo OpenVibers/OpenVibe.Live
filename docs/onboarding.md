@@ -4,7 +4,7 @@ Welcome to OpenVibe.Live! This guide walks you through getting set up.
 
 ## 1. Create an Account
 
-Sign up at [openvibe.tools](https://openvibe.network) to create your OpenVibe account. This single sign-on (SSO) account works across all OpenVibe services including OpenVibe.Live.
+Make your account on [OpenVibe.Network](https://openvibe.network/signup), OpenVibe's account service. The same account signs you in on OpenVibe.Live and every other OpenVibe site: press **Sign in** at the top of any page.
 
 ## 2. Choose Your Streaming Method
 
