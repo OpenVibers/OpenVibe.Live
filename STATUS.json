@@ -7,7 +7,7 @@
   "domain": "openvibe.live (www, ingest, whip)",
   "contracts": "openvibe-contracts v0.467.0",
   "sdk": "openvibe-sdk v0.211.0",
-  "shared": "openvibe-shared v4.455.0",
+  "shared": "openvibe-shared v4.457.0",
   "capabilities": [
     "live.chat_context.read",
     "live.chat_effects.write",
