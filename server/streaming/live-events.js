@@ -100,7 +100,8 @@ function postLiveLink(stream, streamer) {
         delivery.after(delivery.message({
             stream_id: stream.id, channel_user_id: channelUserId, user_id: null, username: 'OpenVibe.Live',
             message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480), message_type: 'system',
-            metadata: { kind: 'live_link', url }, key: `live:link:${stream.id}`,
+            // 12-16: the streamer's name, title and first frame, for the card (the poster is OpenVibe.Live).
+            metadata: { kind: 'live_link', url, name, username, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${stream.id}`,
         }), () => {});
     } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
     // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).

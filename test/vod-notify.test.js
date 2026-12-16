@@ -32,7 +32,8 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     const [channel, global] = sent;
     assert.strictEqual(channel.message, '\u{1F4FC} Maticus saved a broadcast: “Robot rally: the final” (1h 02m) at https://openvibe.live/vod/501');
     assert.deepStrictEqual([channel.stream_id, channel.channel_user_id, channel.key, channel.message_type, channel.user_id], [10, 1, 'vod:link:501', 'system', null]);
-    assert.deepStrictEqual(channel.metadata, { kind: 'vod_link', url: 'https://openvibe.live/vod/501', vod_id: 501, title: 'Robot rally: the final', duration: 3725 });
+    // 12-16: the streamer's name for the card (the poster is OpenVibe.Live).
+    assert.deepStrictEqual(channel.metadata, { kind: 'vod_link', url: 'https://openvibe.live/vod/501', vod_id: 501, title: 'Robot rally: the final', name: 'Maticus', duration: 3725 });
     assert.deepStrictEqual([global.is_global, global.key, global.stream_id], [true, 'vod:link:501:global', undefined]);
 
     // A repair sends vod.ready again: Chat's keys keep it to the lines already said.
