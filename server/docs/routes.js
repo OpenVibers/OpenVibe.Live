@@ -94,8 +94,10 @@ function renderInline(escaped) {
     return text.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)]);
 }
 
+// Cells split on unescaped pipes only, and a \| in a cell (code spans included) is a literal pipe, as on GitHub
+// (12-16, UI note #1404: agent-streams' `codes\|actor\|desk` spilled into unlabelled columns, slashes showing).
 function splitTableRow(line) {
-    return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+    return line.trim().replace(/^\|/, '').replace(/(^|[^\\])\|$/, '$1').split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, '|'));
 }
 
 // ── Block renderer ───────────────────────────────────────────
