@@ -26,5 +26,7 @@ for (const f of files) {
 assert.deepStrictEqual(offenders, [], `use stream.pipeline(source, res, cb): ${offenders.join(', ')}`);
 
 const thumbs = fs.readFileSync(path.join(SERVER, 'media-proxy', 'thumbnails.js'), 'utf8');
-assert.strictEqual((thumbs.match(/pipeline\(fs\.createReadStream\(/g) || []).length, 2, 'both live-thumbnail responses use pipeline');
+// Every file the thumbnails route answers with (the live frame, a kept file, the first frame since 12-16) goes through pipeline.
+const piped = (thumbs.match(/pipeline\(fs\.createReadStream\(/g) || []).length;
+assert.ok(piped >= 3 && piped === (thumbs.match(/fs\.createReadStream\(/g) || []).length, `every live-thumbnail response uses pipeline (${piped})`);
 console.log(`stream-pipeline: ${files.length} server files checked`);

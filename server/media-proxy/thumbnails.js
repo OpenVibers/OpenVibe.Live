@@ -171,6 +171,29 @@ router.get('/:filename', async (req, res) => {
         if (/^https:\/\//.test(current.thumbUrl || '')) return res.redirect(302, current.thumbUrl);
         return res.status(404).json({ error: 'No live thumbnail' });
     }
+    // first-<id>.jpg (12-16): the stream's first frame, kept 30 days (live-thumbs.js keepFirstThumb), for the feed's card of
+    // an ended stream. Not kept (a stream from before, or no frame yet): the stream's frame now, else its recording's
+    // picture; else a 404 that is not cached, so the card shows the site's art and asks again later.
+    const first = /^first-(\d{1,12})\.jpg$/.exec(filename);
+    if (first) {
+        const id = Number(first[1]);
+        const file = liveThumbs.firstThumbPath(id);
+        if (fs.existsSync(file)) {
+            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': 'public, max-age=86400' });
+            return pipeline(fs.createReadStream(file), res, () => {});
+        }
+        res.set('Cache-Control', 'no-cache');
+        try {
+            const current = await liveThumbs.getStreamThumbnailState(id);
+            if (current.exists) return res.redirect(302, current.thumbUrl);
+        } catch { /* the recording, below */ }
+        try {
+            const vod = (await require('./lookups').publicVodsForStreams([id], { budgetMs: 1500 })).get(id);
+            const pic = vod && vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null;
+            if (/^https:\/\//.test(pic || '')) return res.redirect(302, pic);
+        } catch { /* Media slow or down */ }
+        return res.status(404).json({ error: 'No first frame yet' });
+    }
     const localPath = path.join(liveThumbs.THUMB_DIR, filename);
     if (fs.existsSync(localPath)) {
         const stat = fs.statSync(localPath);

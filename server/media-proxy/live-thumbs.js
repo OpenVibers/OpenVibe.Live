@@ -46,6 +46,28 @@ async function getCurrentLiveThumbnailUrl(streamId) {
     return (await getStreamThumbnailState(streamId)).thumbUrl || null;
 }
 
+/**
+ * A stream's first frame (12-16, the owner on an ended "went live" card in the feed: "so it doesnt look empty, add earliest
+ * thumbnail available from that stream itself, have it update if empty at first"): the first live thumbnail a stream gets
+ * (a real picture: 2 KB or more) is kept apart for 30 days, so its card still has a picture after the live frames are
+ * deleted an hour after the end. Served as /api/thumbnails/first-<id>.jpg (thumbnails.js). Made on first use, never at boot.
+ */
+const FIRST_DIR = require('../paths').dir('LIVE_FIRST_THUMBS_PATH', 'live-thumbs-first');
+const FIRST_KEEP_MS = 30 * 24 * 3600 * 1000;
+function firstThumbPath(streamId) { return path.join(FIRST_DIR, `first-${Number(streamId)}.jpg`); }
+function keepFirstThumb(streamId, filename) {
+    try {
+        if (!Number.isSafeInteger(Number(streamId)) || Number(streamId) < 1 || !/\.jpe?g$/i.test(String(filename || ''))) return false;
+        const out = firstThumbPath(streamId);
+        if (fs.existsSync(out)) return false;
+        const src = path.join(THUMB_DIR, path.basename(filename));
+        if (!fs.existsSync(src) || fs.statSync(src).size < 2000) return false;
+        fs.mkdirSync(FIRST_DIR, { recursive: true });
+        fs.copyFileSync(src, out);
+        return true;
+    } catch { return false; }
+}
+
 async function _replaceThumb(streamId, filename) {
     const oldThumb = await db.get('SELECT thumbnail_url FROM streams WHERE id = ?', [streamId]);
     if (oldThumb?.thumbnail_url) {
@@ -54,6 +76,7 @@ async function _replaceThumb(streamId, filename) {
     }
     const thumbUrl = `/api/thumbnails/${filename}`;
     await db.run('UPDATE streams SET thumbnail_url = ? WHERE id = ?', [thumbUrl, streamId]);
+    keepFirstThumb(streamId, filename);
     return thumbUrl;
 }
 
@@ -268,6 +291,14 @@ function cleanupOldThumbnails(maxAgeMs = 3600000) {
             const stat = fs.statSync(filePath);
             if (now - stat.mtimeMs > maxAgeMs) { fs.unlinkSync(filePath); cleaned++; }
         }
+        // The kept first frames go after 30 days.
+        if (fs.existsSync(FIRST_DIR)) {
+            for (const file of fs.readdirSync(FIRST_DIR)) {
+                if (!file.startsWith('first-')) continue;
+                const filePath = path.join(FIRST_DIR, file);
+                if (now - fs.statSync(filePath).mtimeMs > FIRST_KEEP_MS) { fs.unlinkSync(filePath); cleaned++; }
+            }
+        }
         if (cleaned > 0) console.log(`[Thumbnails] Cleaned up ${cleaned} old live thumbnails`);
     } catch (err) {
         console.error('[Thumbnails] Cleanup error:', err.message);
@@ -296,6 +327,9 @@ function extractFrameToFile(source, seekSeconds, outAbsPath) {
 module.exports = {
     generateWebrtcThumbnail,
     THUMB_DIR,
+    FIRST_DIR,
+    firstThumbPath,
+    keepFirstThumb,
     getStreamThumbnailState,
     shouldRefreshLiveThumbnail,
     getCurrentLiveThumbnailUrl,
