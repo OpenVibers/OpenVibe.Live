@@ -86,7 +86,7 @@ async function tick() {
             for (const r of top || []) {
                 const id = Number(r.user_id) || 0;
                 if (!id) continue;
-                try { const u = await db.getUserById(id); if (u && !u.is_banned) activeRows.push({ id, username: r.username }); } catch { /* */ }
+                try { const u = await db.getUserById(id); if (u && !u.is_banned && !Number(u.is_test)) activeRows.push({ id, username: r.username }); } catch { /* */ }   // test and probe accounts never feed the hero (UI note #1266)
             }
         } catch { /* */ }
         const usernames = activeRows.map(r => r.username).filter(Boolean);
@@ -104,7 +104,7 @@ async function tick() {
         try {
             const rows = await db.all(`SELECT u.username, COALESCE(so.overview_short, so.overview) AS ov
                 FROM streamer_overviews so JOIN users u ON so.user_id = u.id
-                WHERE COALESCE(u.is_banned,0)=0 AND so.overview IS NOT NULL
+                WHERE COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0 AND so.overview IS NOT NULL
                 ORDER BY so.generated_at DESC LIMIT 8`) || [];
             streamers = rows.map(r => ({ name: String(r.username).slice(0, 120), text: String(r.ov || '').replace(/\s+/g, ' ').slice(0, 180) }));
         } catch { /* */ }
