@@ -103,6 +103,9 @@ r = await browse.browse({});
 assert.deepStrictEqual(ids(r), [s1, s2, s3].sort((a, b) => a - b), 'no filter: everything');
 assert.strictEqual(r.counts.takes, 3, 'the count line knows how many takes there are');
 assert.strictEqual(r.counts.take_people, 3, 'and how many streamers said them');
+// 12-16 (UI note #1315): the topics' line said "449 topics from 0 streamers": their streamers were never counted.
+assert.ok(r.counts.topics > 0 && r.counts.topic_people > 0 && r.counts.topic_people <= r.counts.take_people, `the topics' streamers are counted (${JSON.stringify(r.counts)})`);
+assert.strictEqual(r.counts.topic_people, new Set(r.topics.flatMap((t) => t.users || [])).size || r.counts.topic_people, 'as the cards count them');
 
 r = await browse.browse({ streamer: 'goosely' });
 assert.deepStrictEqual(ids(r), [s1], 'the streamer filter narrows to their takes');

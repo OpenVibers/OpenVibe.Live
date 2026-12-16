@@ -192,8 +192,10 @@ async function counts(st, { users, topicId, prefix, viewer }) {
     const topf = topicFilters(st, { users, prefix, viewer });
     const t = await db.get(`SELECT COUNT(*) AS n, COUNT(DISTINCT s.user_id) AS people FROM rundown_segments s ${AUDIENCE_JOINS('s')} WHERE ${tf.where}`, tf.params);
     const e = await db.get(`SELECT COUNT(*) AS n, COUNT(DISTINCT r.user_id) AS people FROM rundown_episodes r ${AUDIENCE_JOINS('r')} WHERE ${ef.where}`, ef.params);
-    const p = await db.get(`SELECT COUNT(DISTINCT t.id) AS n FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' ${AUDIENCE_JOINS('s')} WHERE ${topf.where}`, topf.params);
-    return { takes: Number(t.n), take_people: Number(t.people), episodes: Number(e.n), episode_people: Number(e.people), topics: Number(p.n) };
+    // The topics' streamers too (12-16, UI note #1315: the page said "449 topics from 0 streamers"; the line reads
+    // topic_people, which was never counted).
+    const p = await db.get(`SELECT COUNT(DISTINCT t.id) AS n, COUNT(DISTINCT s.user_id) AS people FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' ${AUDIENCE_JOINS('s')} WHERE ${topf.where}`, topf.params);
+    return { takes: Number(t.n), take_people: Number(t.people), episodes: Number(e.n), episode_people: Number(e.people), topics: Number(p.n), topic_people: Number(p.people) };
 }
 
 /** Seven daily points for the masthead. The totals are the same filtered totals as the count line. */
