@@ -559,6 +559,10 @@
             if (st.sel && typeof _selSetContext === 'function') _selSetContext(false);
             if (S === st) S = null;
         });
+        // The filter row scrolls sideways on a phone: the kit fades the edge where more is hidden and nudges it once (UI note
+        // #1200: Recaps was cut mid-word with nothing saying so). Enhanced here, not only at the kit's load, because the page
+        // is also opened from another route (enhance is idempotent).
+        try { if (window.OpenVibeKitWeb) window.OpenVibeKitWeb.enhance(wrap); } catch { /* the row still scrolls */ }
         scope.listen(wrap.querySelector('.cf-bar'), 'click', onControl);
         scope.listen(st.feedEl, 'click', onFeedClick);
         scope.listen(wrap.querySelector('.cf-head'), 'click', (e) => {
