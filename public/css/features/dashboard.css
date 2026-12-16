@@ -579,7 +579,7 @@
 .dash-ovl-settings output { color: var(--text-secondary); font-weight: 600; font-variant-numeric: tabular-nums; }
 .dash-ovl-side { display: grid; gap: 10px; min-width: 0; }
 /* The stage stands in for your video: the overlay is see-through, so the preview shows it over a picture. */
-.dash-ovl-stage { border-radius: 14px; overflow: hidden; height: 150px; border: 1px solid var(--border-color, var(--border));
+.dash-ovl-stage { border-radius: 14px; overflow: hidden; height: 150px; border: 1px solid var(--border);
     background: radial-gradient(120% 140% at 15% 10%, color-mix(in srgb, var(--accent) 38%, var(--bg-secondary)), var(--bg-tertiary) 70%);
     transition: height var(--ov-dur-2, .2s) var(--ov-ease-out, ease); }
 /* The chat overlay is an 800 × 600 box: the preview draws it at that size and scales it down to the stage, so its text

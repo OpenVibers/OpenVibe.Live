@@ -1,5 +1,5 @@
 'use strict';
-// The dashboard's seven tabs on a narrow phone (12-13, Codex's note #718 at 360 px): they went 3 / 3 / 1, Points on a
+// The dashboard's tabs (eight since 12-16's Overlays: two even rows of four) on a narrow phone (12-13, Codex's note #718 at 360 px): they went 3 / 3 / 1, Points on a
 // row of its own. Real Chrome, the real style.css and the dashboard's own tab markup, at 320, 360 and 390 px: two rows
 // (four and three), every tab at least 44 px tall, no tab's words wider than the tab, no sideways scroll.
 //   node test/dashboard-tabs-rows-chrome.test.js
@@ -37,7 +37,7 @@ const server = http.createServer((req, res) => {
                 return { n: t.length, rows: rows.length, minH: Math.min(...t.map((x) => x.getBoundingClientRect().height)),
                     spill: t.filter((x) => x.scrollWidth > x.clientWidth + 1).map((x) => x.textContent.trim()), doc: document.documentElement.scrollWidth };
             })()`);
-            assert.strictEqual(m.n, 7);
+            assert.strictEqual(m.n, 8, `${width} px: eight tabs, Overlays among them (12-16)`);
             assert.strictEqual(m.rows, 2, `${width} px: two rows (${m.rows})`);
             assert.ok(m.minH >= 44, `${width} px: every tab 44 px tall (${m.minH})`);
             assert.deepStrictEqual(m.spill, [], `${width} px: no tab's words spill`);
