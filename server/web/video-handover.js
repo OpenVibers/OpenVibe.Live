@@ -54,6 +54,9 @@ function register(app) {
     for (const [prefix, kind] of [['vod', 'vod'], ['clip', 'clip'], ['vods', 'vod'], ['clips', 'clip']]) {
         app.get([`/${prefix}/:id`, `/${prefix}/:id/`], (req, res, next) => {
             const to = ID_RE.test(req.params.id) ? videoUrl(kind, req.params.id, secondsOf(req.query && req.query.t)) : null;
+            // A crawler fetching a recording or clip page is a public bot view (Task 11, 12-16); fire and forget,
+            // never awaited before the 301 and never an error for a person's browser.
+            if (to) require('./bot-views').noteBotView(req, kind, req.params.id);
             return to ? res.redirect(301, to) : next();
         });
     }

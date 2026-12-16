@@ -1192,6 +1192,11 @@ async function middleware(req, res, next) {
     // A Markdown twin request (openvibe-shared/agent-layer answers it after this middleware).
     if ((req.query && req.query.format === 'markdown') || req.accepts(['html', 'text/markdown']) === 'text/markdown') return next();
     const p = (req.path || '/').replace(/\/+$/, '') || '/';
+    // A recording or clip page a crawler fetched (Task 11, 12-16): /vod/<id>, /clip/<id> (and the old /vods, /clips
+    // shapes) normally 301s to OpenVibe.Video before this runs; if one reaches the SEO renderer, it still counts one
+    // public bot view, fire and forget. Person browsers send nothing.
+    const botItem = /^\/(vods?|clips?)\/([0-9]{1,15})\/?$/.exec(p);
+    if (botItem) require('../web/bot-views').noteBotView(req, botItem[1].startsWith('vod') ? 'vod' : 'clip', botItem[2]);
     if (!SEO_ROUTE_RE.test(p)) return next();
     // A paste Community owns is never rendered here (the handover answers it first; this keeps it
     // so if the mount order ever changes).
