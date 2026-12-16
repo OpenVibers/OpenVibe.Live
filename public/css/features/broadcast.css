@@ -3760,6 +3760,12 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 .gl-live-at-copy:active { transform: scale(.96); }
 .gl-live-at-copy i { font-size: 1rem; }
 .gl-live-at-copy.is-copied { border-color: var(--success, #22c55e); color: var(--success-text, var(--success, #22c55e)); }
+/* On a touch screen the address and its Copy are 44 px tall to tap (12-16, UI note #1444: the link was 243 × 21); the
+   link's padding is given back by a negative margin, so the line does not move. */
+@media (pointer: coarse) {
+    .gl-live-at-a { padding-block: 12px; margin-block: -12px; }
+    .gl-live-at-copy { width: 44px; height: 44px; }
+}
 @media (pointer: coarse) { .gl-live-at-copy { width: 44px; height: 44px; } }
 
 /* Deleting a slot: its own button at the end, never next to the settings. */
