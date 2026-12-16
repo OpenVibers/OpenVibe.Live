@@ -149,4 +149,20 @@ console.log('✅ page shell: canonical and icon');
     console.log('✅ docs inline code wraps on a phone');
 }
 
+{
+    // An escaped pipe stays in its cell, as on GitHub (12-16, UI note #1404: agent-streams' task row spilled into
+    // unlabelled columns, with the slashes showing).
+    const { html } = render('| Field | What it is |\n|---|---|\n| `task` | `{ source: codes\\|actor\\|desk }` — what |\n');
+    const row = html.split('<tbody>')[1];
+    assert.strictEqual((row.match(/<td>/g) || []).length, 2, 'two cells, as the header has');
+    assert.ok(row.includes('<code>{ source: codes|actor|desk }</code>'), 'the pipes read as pipes');
+    assert.ok(!row.includes('\\|'), 'no slash shows');
+    const real = render(fs.readFileSync(path.join(__dirname, '..', 'docs', 'agent-streams.md'), 'utf8')).html;
+    for (const t of real.split('<tr>').slice(1)) {
+        const n = (t.match(/<t[dh]>/g) || []).length;
+        assert.ok(n <= 3, 'no agent-streams row has more cells than its table');
+    }
+    console.log('✅ docs tables keep an escaped pipe in its cell');
+}
+
 console.log('\n✅ All docs renderer tests passed');
