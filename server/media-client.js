@@ -84,7 +84,7 @@ function serviceTokens() {
 }
 
 /** Drop the cached service-token client (tests flip the OAuth env): the next call rebuilds it. */
-function _reset() { tokens = null; sharedReads.clear(); }
+function _reset() { tokens = null; sharedReads.clear(); botViewsSeen.clear(); }
 
 function _qs(query) {
     if (!query) return '';
@@ -115,6 +115,45 @@ async function viewCounts(refs, { timeoutMs = 4000 } = {}) {
         const body = await res.json();
         return body && body.counts && typeof body.counts === 'object' ? body.counts : {};
     } catch { return {}; } finally { clearTimeout(timer); }
+}
+
+// Crawler page views (Task 11, 12-16): at most one per agent, item and hour in memory (Media dedupes one per bot and
+// item an hour too).
+const botViewsSeen = new Map();
+const BOT_VIEW_GAP_MS = 60 * 60 * 1000;
+
+/**
+ * One crawler fetch of a recording or clip page → one Media bot event, posted with Live's service token (audience
+ * openvibe.media): { ref: { service: 'media', kind: 'vod'|'clip', id }, how: 'bot', agent, seconds: 0 }. Media adds it
+ * to the public views only (never the real count). Never throws; a person's browser never calls this. → true when a
+ * request was sent (or at least tried), false when skipped or Media did not answer.
+ */
+async function recordBotView(kind, id, agent, { fetchImpl = globalThis.fetch, now = Date.now, timeoutMs = 2000, authorization } = {}) {
+    try {
+        if (kind !== 'vod' && kind !== 'clip') return false;
+        const itemId = String(id == null ? '' : id);
+        if (!/^\d{1,15}$/.test(itemId)) return false;
+        const name = String(agent || '').slice(0, 40);
+        if (!/^[A-Za-z0-9 ._-]{1,40}$/.test(name)) return false;
+        const at = typeof now === 'function' ? now() : Date.now();
+        const key = `${name}|${kind}|${itemId}`;
+        const seenAt = botViewsSeen.get(key);
+        if (seenAt != null && at - seenAt < BOT_VIEW_GAP_MS) return false;
+        botViewsSeen.set(key, at);
+        if (botViewsSeen.size > 5000) for (const [k, t] of botViewsSeen) if (at - t >= BOT_VIEW_GAP_MS) botViewsSeen.delete(k);
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+            const auth = authorization !== undefined ? (authorization ? { Authorization: `Bearer ${authorization}` } : {}) : await _authHeader();
+            const res = await fetchImpl(`${MEDIA_URL}/api/v1/views`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...auth },
+                body: JSON.stringify({ events: [{ ref: { service: 'media', kind, id: itemId }, how: 'bot', agent: name, seconds: 0 }] }),
+                signal: ctrl.signal,
+            });
+            return !!(res && res.ok);
+        } finally { clearTimeout(timer); }
+    } catch { return false; }
 }
 
 /**
@@ -580,7 +619,7 @@ module.exports = {
     signedMediaUrl,
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
     MediaApiError,
-    request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts,
+    request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, recordBotView, BOT_VIEW_GAP_MS,
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
