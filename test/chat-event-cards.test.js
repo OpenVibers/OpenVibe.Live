@@ -66,7 +66,13 @@ assert.ok(/line\.appendChild\(meta\)/.test(card), 'the time is on the line, not 
 assert.ok(/face\.src = `https:\/\/openvibe\.network\/avatar\/\$\{encodeURIComponent\(ev\.name\)\}\?s=64`/.test(card) && /face\.onerror = \(\) => face\.remove\(\)/.test(card), "the streamer's picture, and the live dot where there is none");
 assert.ok(!/chat-ev-copy/.test(src), 'no copy button: the link has its own menu');
 const evCss = src.slice(src.indexOf('function _chatEvCss('), src.indexOf('function _chatEvTime('));
-assert.ok(/\.chat-ev\{[^}]*min-height:36px;margin:3px 0;/.test(evCss), 'a row the height of a message');
+assert.ok(/\.chat-ev\{[^}]*flex-shrink:0;[^}]*min-height:36px;margin:6px 0;/.test(evCss), 'a row the height of a message, 6 px from its neighbours, never squeezed by the flex list');
+// 12-16 (the owner's shot: "findit…" on The Rundown, its title cut to one line): a Rundown card names its streamer, gives
+// the title two lines and puts the time under it; in a line, "on The Rundown" gives way before the name.
+assert.ok(/\.chat-ev--rundown \.chat-ev-title,\.chat-ev--vod \.chat-ev-title\{display:-webkit-box;-webkit-line-clamp:2;/.test(evCss), 'the title has two lines');
+assert.ok(/\n\.chat-ev-what\{flex:0 1000 auto;min-width:0;/.test(evCss) && /\.chat-ev-line b\{flex:0 1 auto;min-width:0;/.test(evCss), 'the words give way before the name');
+assert.ok(/const timeUnder = ev\.kind === 'rundown' \|\| ev\.kind === 'vod';/.test(card) && /sub\.className = 'chat-ev-sub'; sub\.textContent = when\.text;/.test(card), 'a Rundown card\'s time is under its title');
+assert.ok(/@container \(max-width:230px\)\{\.chat-ev-cta\{/.test(evCss), 'Read keeps its word in a normal chat column');
 assert.ok(/\.chat-ev-cta::after\{content:'';position:absolute;inset:-4px 0\}/.test(evCss), 'the whole row opens it, so the button can be small');
 assert.ok(!/prefers-reduced-motion/.test(src.slice(src.indexOf('function _chatEvCss('), src.indexOf('function _chatEvTime('))), 'Calm plays the cards (openvibe-shared 4.183.0); only motion off stops them, by the loader\'s one rule');
 // A saved broadcast (server/media-proxy/vod-notify.js): from its metadata, and from the words alone (an old row or a
