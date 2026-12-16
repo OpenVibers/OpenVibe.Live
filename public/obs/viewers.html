@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex">
+<title>Viewer count</title>
+<!-- An OBS / IRL Pro browser source (12-16, the owner for finditfixit): how many people watch, on OpenVibe and on every
+     platform the stream is restreamed to, from /api/streams/channel/<username>/viewers every 10 seconds.
+       /obs/viewers/<username>[/<slot>]
+     Query: show=total (one number, the default) | platforms (each place with its logo, and the total)
+            logos=0 (names instead of logos)   bg=1 (a dark band behind)   size=<px> (text size, default 48)
+            label=0 (no "viewers" word)   align=left|center|right   offline=show (say Offline instead of fading out)
+            demo=1 (sample numbers: the dashboard's preview while you are offline)
+     Transparent; size the source 400 x 120 for the total, 400 x 320 by platform. -->
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: transparent; overflow: hidden; }
+body {
+    --size: 48px;
+    color: #fff;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-size: var(--size);
+    padding: .25em;
+    display: flex;
+}
+body.align-center { justify-content: center; }
+body.align-right { justify-content: flex-end; }
+.vc { display: inline-flex; flex-direction: column; gap: .18em; padding: .18em .35em; border-radius: .45em;
+    text-shadow: 0 .04em .12em rgba(0, 0, 0, .75), 0 0 .04em rgba(0, 0, 0, .9);
+    transition: opacity .5s ease, transform .5s ease; }
+body.bg .vc { padding: .3em .45em; background: rgba(8, 12, 24, .72); text-shadow: none; box-shadow: 0 .08em .4em rgba(0, 0, 0, .35); }
+.vc.is-off { opacity: 0; transform: translateY(.2em); }
+body.offline-show .vc.is-off { opacity: .85; transform: none; }
+.row { display: flex; align-items: center; gap: .32em; line-height: 1; }
+.n { font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.word { font-size: .5em; font-weight: 600; opacity: .9; letter-spacing: .02em; }
+.name { font-size: .5em; font-weight: 600; opacity: .9; }
+.live { font-size: .42em; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; opacity: .9; }
+/* A place's logo on a tile in the brand's colour, like an app icon. */
+.tile { width: .9em; height: .9em; flex: none; border-radius: .22em; display: grid; place-items: center; overflow: hidden;
+    box-shadow: 0 .03em .1em rgba(0, 0, 0, .45); }
+.tile svg { width: 62%; height: 62%; }
+.tile .ov-mark { width: 82% !important; height: 82% !important; }
+.platforms .row { font-size: .7em; }
+.platforms .row.total { font-size: .8em; padding-top: .18em; margin-top: .06em; border-top: .04em solid rgba(255, 255, 255, .35); }
+.platforms .row.total .word { font-size: .55em; }
+.mark-only { width: .95em; height: .95em; flex: none; }
+@media (prefers-reduced-motion: reduce) { .vc { transition: none; } }
+</style>
+<script src="/shared/brands.js"></script>
+</head>
+<body>
+<div class="vc is-off" id="vc" aria-live="polite"></div>
+<script src="/shared/ov-mark.js"></script>
+<script>
+(function () {
+    'use strict';
+    const parts = location.pathname.split('/').filter(Boolean);   // obs, viewers, <username>, [<slot>]
+    const username = decodeURIComponent(parts[2] || '');
+    const slot = parts[3] ? decodeURIComponent(parts[3]) : '';
+    const q = new URLSearchParams(location.search);
+    const on = (k, dflt) => (q.has(k) ? ['1', 'true', 'on', 'yes'].includes(String(q.get(k)).toLowerCase()) : dflt);
+    const show = q.get('show') === 'platforms' ? 'platforms' : 'total';
+    const logos = on('logos', true);
+    const label = on('label', true);
+    const demo = on('demo', false);
+    const size = Math.max(16, Math.min(160, parseInt(q.get('size'), 10) || 48));
+    document.body.style.setProperty('--size', `${size}px`);
+    if (on('bg', false)) document.body.classList.add('bg');
+    if (q.get('offline') === 'show') document.body.classList.add('offline-show');
+    const align = q.get('align');
+    if (align === 'center' || align === 'right') document.body.classList.add(`align-${align}`);
+    const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const root = document.getElementById('vc');
+
+    // Each place's tile: the brand's colour and its mark in white (black on Kick's green); OpenVibe's own mark.
+    const TILES = {
+        twitch: { bg: '#9146ff', ink: '#fff', brand: 'twitch' },
+        kick: { bg: '#53fc19', ink: '#000', brand: 'kick' },
+        youtube: { bg: '#ff0000', ink: '#fff', brand: 'youtube' },
+        robotstreamer: { bg: '#1f2a44', ink: '#fff', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 14h.01M15 14h.01M9 17.5h6"/></svg>' },
+        custom: { bg: '#334155', ink: '#fff', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2.5"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/></svg>' },
+    };
+    function tile(key) {
+        const el = document.createElement('span');
+        el.className = 'tile';
+        if (key === 'openvibe') {
+            el.style.background = '#0b1020';
+            const m = document.createElement('span');
+            m.className = 'ov-mark';
+            m.dataset.size = String(Math.round(size * 0.74));
+            el.appendChild(m);
+            return el;
+        }
+        const t = TILES[key] || TILES.custom;
+        el.style.background = t.bg;
+        el.style.color = t.ink;
+        const art = t.brand && window.OVBrands ? window.OVBrands.svg(t.brand, { size: 24, color: t.ink }) : t.svg;
+        el.innerHTML = art || TILES.custom.svg;   // the brands module's own SVG, or ours: no outside text
+        return el;
+    }
+    function text(cls, words) { const s = document.createElement('span'); s.className = cls; s.textContent = words; return s; }
+
+    // Numbers count to their new value (a short tween; at once when motion is reduced). The widget is rebuilt only when
+    // its places change, so the mark is not drawn again every ten seconds.
+    const nums = new Map();   // id → { el, value }
+    const fmt = (n) => Math.round(n).toLocaleString('en-US');
+    function setNumber(id, to) {
+        const n = nums.get(id);
+        if (!n) return;
+        const from = n.value;
+        n.value = to;
+        if (calm || from === to) { n.el.textContent = fmt(to); return; }
+        const t0 = performance.now();
+        const step = (t) => { const k = Math.min(1, (t - t0) / 600); n.el.textContent = fmt(from + (to - from) * (1 - Math.pow(1 - k, 3))); if (k < 1) requestAnimationFrame(step); };
+        requestAnimationFrame(step);
+    }
+    function number(id, value) {
+        const el = document.createElement('span');
+        el.className = 'n';
+        el.textContent = fmt(value);
+        nums.set(id, { el, value });
+        return el;
+    }
+    const words = (total, all) => (total === 1 ? (all ? 'viewer in all' : 'viewer') : (all ? 'viewers in all' : 'viewers'));
+
+    let shape = '';
+    function draw(data) {
+        const live = !!(data && data.live);
+        root.classList.toggle('is-off', !live);
+        const places = live ? (data.places || []) : [];
+        const total = live ? Number(data.total) || 0 : 0;
+        const next = JSON.stringify([live, show, places.map((p) => [p.key, p.name, p.count == null])]);
+        if (next === shape) {
+            setNumber('total', total);
+            for (const p of places) if (p.count != null) setNumber(`p:${p.key}:${p.name}`, Number(p.count) || 0);
+            const w = root.querySelector('.word[data-total]');
+            if (w) w.textContent = words(total, show === 'platforms');
+            return;
+        }
+        shape = next;
+        nums.clear();
+        root.replaceChildren();
+        if (!live) {
+            if (document.body.classList.contains('offline-show')) { const r = document.createElement('div'); r.className = 'row'; r.appendChild(text('word', 'Offline')); root.appendChild(r); }
+            return;
+        }
+        if (show === 'total') {
+            root.classList.remove('platforms');
+            const r = document.createElement('div');
+            r.className = 'row';
+            if (logos) { const m = document.createElement('span'); m.className = 'ov-mark mark-only'; m.dataset.size = String(Math.round(size * 0.95)); r.appendChild(m); }
+            r.appendChild(number('total', total));
+            if (label) { const w = text('word', words(total, false)); w.dataset.total = '1'; r.appendChild(w); }
+            root.appendChild(r);
+        } else {
+            root.classList.add('platforms');
+            for (const p of places) {
+                const r = document.createElement('div');
+                r.className = 'row';
+                if (logos) { r.appendChild(tile(p.key)); r.title = p.name; } else r.appendChild(text('name', p.name));
+                if (p.count == null) r.appendChild(text('live', 'live'));   // a platform that gives no number (YouTube without a key)
+                else r.appendChild(number(`p:${p.key}:${p.name}`, Number(p.count) || 0));
+                root.appendChild(r);
+            }
+            const t = document.createElement('div');
+            t.className = 'row total';
+            t.appendChild(number('total', total));
+            if (label) { const w = text('word', words(total, true)); w.dataset.total = '1'; t.appendChild(w); }
+            root.appendChild(t);
+        }
+        if (window.OVMark && typeof window.OVMark.mount === 'function') { try { window.OVMark.mount(root); } catch (_) { /* its observer draws it */ } }
+    }
+
+    const DEMO = { live: true, total: 128, places: [
+        { key: 'openvibe', name: 'OpenVibe', count: 34 }, { key: 'twitch', name: 'Twitch', count: 61 },
+        { key: 'kick', name: 'Kick', count: 22 }, { key: 'youtube', name: 'YouTube', count: 11 }] };
+    async function tick() {
+        if (demo) { draw(DEMO); return; }
+        if (!username) return;
+        try {
+            const url = `/api/streams/channel/${encodeURIComponent(username)}/viewers${slot ? `?slot=${encodeURIComponent(slot)}` : ''}`;
+            const r = await fetch(url, { cache: 'no-store' });
+            if (r.ok) draw(await r.json());
+        } catch (_) { /* keep the last numbers until the next try */ }
+    }
+    tick();
+    if (!demo) setInterval(tick, 10000);
+})();
+</script>
+</body>
+</html>

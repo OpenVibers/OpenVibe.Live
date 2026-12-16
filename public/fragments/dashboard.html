@@ -37,22 +37,71 @@
             </div>
 
             <div class="dash-grid" id="dash-staging" style="display:none">
-                <div class="dash-card" id="dash-card-overlay">
-                    <h3><i class="fa-solid fa-layer-group"></i> Chat Overlay</h3>
-                    <p class="muted" style="margin-bottom:12px">Use this as a Browser Source in OBS to show your live chat on stream. This global URL shows chat from any of your live stream slots.</p>
-                    <div class="form-group">
-                        <label>Global Chat Overlay URL</label>
-                        <div class="key-display">
-                            <input type="text" id="dash-obs-chat-overlay-url" readonly class="form-input">
-                            <button class="btn btn-small" onclick="copyDashObsOverlayUrl()" title="Copy overlay URL">
-                                <i class="fa-solid fa-copy" aria-hidden="true"></i> Copy
-                            </button>
-                            <button class="btn btn-small" onclick="openDashObsOverlay()" title="Open overlay">
-                                <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Preview
-                            </button>
+                <!-- On your stream (12-16, the owner for finditfixit on IRL Pro): chat and the viewer count, each one link for
+                     OBS or IRL Pro, with its look chosen here and seen in a preview (dashboard.js initDashOverlays). -->
+                <div class="dash-card dash-ovl" id="dash-card-overlay" data-ovl="chat">
+                    <h3><i class="fa-solid fa-comments" aria-hidden="true"></i> Chat on your stream</h3>
+                    <p class="muted dash-ovl-lede">Your chat from OpenVibe and every platform you restream to, over your video.</p>
+                    <div class="dash-ovl-opts" role="group" aria-label="How the chat looks">
+                        <div class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Messages fade after</b></span>
+                            <div class="ovk-seg" role="radiogroup" aria-label="Messages fade after">
+                                <label><input type="radio" name="dash-ovl-fade" value="0"><span>Never</span></label>
+                                <label><input type="radio" name="dash-ovl-fade" value="15"><span>15 s</span></label>
+                                <label><input type="radio" name="dash-ovl-fade" value="30" checked><span>30 s</span></label>
+                                <label><input type="radio" name="dash-ovl-fade" value="60"><span>60 s</span></label>
+                            </div></div>
+                        <label class="ovk-set-row"><span class="ovk-set-text"><b>Text size <output data-ovl-out="fontsize">32 px</output></b></span>
+                            <input type="range" name="dash-ovl-fontsize" min="16" max="56" step="2" value="32"></label>
+                        <label class="ovk-set-row"><span class="ovk-set-text"><b>Dark background</b><small>A band behind the chat, for busy video</small></span>
+                            <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-bg"></label>
+                    </div>
+                    <div class="dash-ovl-link">
+                        <input type="text" id="dash-obs-chat-overlay-url" readonly class="form-input" aria-label="Chat overlay link">
+                        <div class="dash-ovl-btns">
+                            <button type="button" class="btn btn-small btn-primary" data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link</button>
+                            <button type="button" class="btn btn-small" data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Open</button>
                         </div>
                     </div>
-                    <p class="muted" style="font-size:0.82rem;margin-bottom:0">Per-slot overlay URLs are available in each stream slot's Settings tab on the <a href="/broadcast">Broadcast page</a>.<br>Browser Source size: 800×600 is a good starting point. Background stays transparent.</p>
+                    <details class="dash-ovl-how"><summary>How to add it</summary>
+                        <ol>
+                            <li><b>OBS:</b> Sources, then <b>+</b>, then <b>Browser</b>. Paste the link as the URL, width 800, height 600.</li>
+                            <li><b>IRL Pro</b> or another phone app: add a web (browser) overlay and paste the link.</li>
+                            <li>Change the look above at any time, then copy the link again: the look is in the link.</li>
+                        </ol>
+                        <p class="muted">One stream slot only? Each slot has its own link under its Settings on <a href="/broadcast">Go live</a>.</p>
+                    </details>
+                </div>
+
+                <div class="dash-card dash-ovl" id="dash-card-viewers" data-ovl="viewers">
+                    <h3><i class="fa-solid fa-eye" aria-hidden="true"></i> Viewer count</h3>
+                    <p class="muted dash-ovl-lede">How many people watch you, on OpenVibe and every platform you restream to.</p>
+                    <div class="dash-ovl-opts" role="group" aria-label="How the viewer count looks">
+                        <div class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Show</b></span>
+                            <div class="ovk-seg" role="radiogroup" aria-label="Show">
+                                <label><input type="radio" name="dash-ovl-show" value="total" checked><span>Total</span></label>
+                                <label><input type="radio" name="dash-ovl-show" value="platforms"><span>Each platform</span></label>
+                            </div></div>
+                        <label class="ovk-set-row"><span class="ovk-set-text"><b>Logos</b><small>OpenVibe's mark, and each platform's</small></span>
+                            <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-logos" checked></label>
+                        <label class="ovk-set-row"><span class="ovk-set-text"><b>Dark background</b></span>
+                            <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-vbg"></label>
+                    </div>
+                    <div class="dash-ovl-stage"><iframe class="dash-ovl-preview" title="Viewer count preview, with sample numbers" loading="lazy"></iframe></div>
+                    <p class="muted dash-ovl-note">The preview shows sample numbers. On stream it counts your real viewers, every 10 seconds, and hides while you are offline.</p>
+                    <div class="dash-ovl-link">
+                        <input type="text" id="dash-obs-viewers-url" readonly class="form-input" aria-label="Viewer count link">
+                        <div class="dash-ovl-btns">
+                            <button type="button" class="btn btn-small btn-primary" data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link</button>
+                            <button type="button" class="btn btn-small" data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Open</button>
+                        </div>
+                    </div>
+                    <details class="dash-ovl-how"><summary>How to add it</summary>
+                        <ol>
+                            <li><b>OBS:</b> Sources, then <b>+</b>, then <b>Browser</b>. Paste the link, width 420, height 120 for the total or 420 by 340 for each platform.</li>
+                            <li><b>IRL Pro</b> or another phone app: add a web (browser) overlay and paste the link.</li>
+                            <li>The background stays see-through, so place it anywhere over your video.</li>
+                        </ol>
+                    </details>
                 </div>
 
                 <!-- Scenes in your look (plan L45): Starting soon, Be right back, Thanks for watching, as browser sources. -->

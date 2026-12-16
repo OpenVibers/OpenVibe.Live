@@ -22,6 +22,21 @@ Available scopes: `chat`, `read`, `stream`. (A vibe coding feed has its own key 
 
 See [API Tokens](api-tokens.md) for full details.
 
+## On your stream: chat and the viewer count
+
+Two overlays in the dashboard's **Chat** tab, each one link you add to **OBS** (Sources, then **+**, then **Browser**)
+or to a phone app such as **IRL Pro** (a web or browser overlay). Pick the look on the card; the look is in the link,
+so copy it again after a change.
+
+- **Chat on your stream** (`/overlay/chat/<you>`): your chat from OpenVibe and every platform you restream to.
+  Messages fade after 15, 30 or 60 seconds (or never), the text size, and a dark band for busy video. Size the source
+  800 × 600. One stream slot only? Each slot has its own link under its Settings on Go live.
+- **Viewer count** (`/obs/viewers/<you>`): how many people watch, on OpenVibe and every platform you restream to,
+  updated every 10 seconds and hidden while you are offline. **Total** shows one number with the OpenVibe mark;
+  **Each platform** shows OpenVibe, RobotStreamer, Twitch, Kick and YouTube with their logos, and the total under them.
+  Size it 420 × 120 for the total or 420 × 340 for each platform. Link options: `show=platforms`, `logos=0`, `bg=1`,
+  `size=<px>`, `label=0`, `align=center|right`, `offline=show`; add `/<slot>` after your name for one stream slot.
+
 ## Vibe on stream
 
 The **Chat AI** tab's first card. Turn on **Listen for my call word** and say it on stream ("hey vibe" unless you set

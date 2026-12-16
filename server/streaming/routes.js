@@ -266,6 +266,24 @@ function resolveWhipUrlBase(config, req) {
 }
 
 // ── Get Channel by Username ──────────────────────────────────
+/**
+ * A live stream's counts by place (viewer-places.js): RobotStreamer when its restream is on, the slot's restream platforms
+ * (Twitch, Kick, YouTube, custom RTMP) and the player sockets for OpenVibe's own. The channel page and the viewer count
+ * overlay (/obs/viewers, 12-16) read the same numbers.
+ */
+async function liveCounts(ls) {
+    const slotId = ls.managed_stream_id || null;
+    const rsVc = robotStreamerService.getRsViewerCount(ls.user_id, slotId);
+    const hasBridge = robotStreamerService.chatBridges.has(ls.id);
+    let hasPublish = robotStreamerService._activePublish?.has(ls.id);
+    try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
+    const rsActive = !!(hasBridge || hasPublish);
+    const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId);
+    let sockets = 0;
+    try { sockets = require('./broadcast-server').getViewerCount(ls.id) || 0; } catch { /* no signaling */ }
+    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, sockets };
+}
+
 router.get('/channel/:username', optionalAuth, async (req, res) => {
     try {
         let channel = await db.getChannelByUsername(req.params.username);
@@ -415,12 +433,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         const restreamManager = require('./restream-manager');
         const rsInfo = {};
         for (const ls of liveStreams) {
-            const slotId = ls.managed_stream_id || null;
-            const rsVc = robotStreamerService.getRsViewerCount(ls.user_id, slotId);
-            const hasBridge = robotStreamerService.chatBridges.has(ls.id);
-            let hasPublish = robotStreamerService._activePublish?.has(ls.id);
-            try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
-            const rsActive = hasBridge || hasPublish;
+            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets } = await liveCounts(ls);
             if (rsActive) {
                 const integration = await db.getRobotStreamerIntegrationForStream(ls.user_id, slotId);
                 rsInfo[ls.id] = {
@@ -434,14 +447,11 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
                 };
             }
             // Per-slot external (Twitch/Kick/YouTube) + RS totals attached to this stream.
-            const ext = await restreamManager.getExternalViewerCountsForUser(ls.user_id, slotId);
             ls.rs_viewers = rsActive ? rsVc : 0;
             ls.platform_viewers = ext.breakdown;
             ls.external_viewer_count = ext.total + ls.rs_viewers;
             // Where it is watched, OpenVibe first (viewer-places.js): the player's count and the broadcaster's add these
             // up and list them on a tap. OpenVibe's own is the larger of Chat's count and the player sockets'.
-            let sockets = 0;
-            try { sockets = require('./broadcast-server').getViewerCount(ls.id) || 0; } catch { /* no signaling */ }
             ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown });
             ls.total_viewer_count = ls.viewer_places.total;
         }
@@ -752,6 +762,39 @@ router.get('/channel/:username/clips-taken', optionalAuth, async (req, res) => {
 
 // ── Lightweight live-only channel endpoint (fast player init) ──
 // Returns ONLY the data needed to start the player — no VODs, clips, or heavy queries
+// The viewer count overlay (public/obs/viewers.html at /obs/viewers/<username>[/<slot>], 12-16, the owner for a streamer
+// on IRL Pro): the channel's viewers by place, summed across its live slots, or one slot's (?slot=<id or slug>). Public:
+// the same numbers the channel page shows. → { username, live, total, places: [{ key, name, count }] }
+router.get('/channel/:username/viewers', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'public, max-age=5');
+        const channel = await db.getChannelByUsername(req.params.username);
+        if (!channel) return res.status(404).json({ error: 'Channel not found' });
+        const slot = String(req.query.slot || '').trim().slice(0, 80);
+        let liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];
+        if (slot) liveStreams = liveStreams.filter((ls) => String(ls.managed_stream_id) === slot || String(ls.managed_stream_slug || '') === slot);
+        const byKey = new Map();
+        for (const ls of liveStreams) {
+            const c = await liveCounts(ls);
+            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown });
+            for (const p of places) {
+                const k = p.key === 'custom' ? `custom:${p.name}` : p.key;
+                const had = byKey.get(k);
+                if (!had) byKey.set(k, { key: p.key, name: p.name, count: p.count });
+                else had.count = had.count == null && p.count == null ? null : (had.count || 0) + (p.count || 0);
+            }
+        }
+        const places = [...byKey.values()];
+        res.json({
+            username: channel.username, display_name: channel.display_name || channel.username, live: liveStreams.length > 0,
+            total: places.reduce((n, p) => n + (p.count || 0), 0), places,
+        });
+    } catch (err) {
+        console.error('[Channels] Viewers error:', err.message);
+        res.status(500).json({ error: 'Failed to get viewer counts' });
+    }
+});
+
 router.get('/channel/:username/live', async (req, res) => {
     try {
         res.set('Cache-Control', 'public, max-age=3');

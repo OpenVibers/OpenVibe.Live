@@ -371,6 +371,7 @@
     "dashboard": {
       "fragment": "dashboard",
       "css": [
+        "/shared/kit.css",
         "/css/features/dashboard.css",
         "/css/broadcast.css"
       ],
