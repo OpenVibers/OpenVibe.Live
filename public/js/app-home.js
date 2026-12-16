@@ -1647,6 +1647,52 @@ function _renderHomePulse(p) {
         const to = p.newestFollow && p.newestFollow.streamer_username ? '/@' + encodeURIComponent(p.newestFollow.streamer_username) : '/';
         add('NEW FOLLOWS TODAY', { name: 'Follows' }, Number(follows.follows), `across ${plural(Number(follows.channels) || 0, 'channel', 'channels')}`, to, { icon: 'heart' });
     }
+    // 12-16 (the owner: "maybe add new user stats … and more cool metrics to this"): the week's people and watching,
+    // each beside the week before where there is one.
+    const versus = (now, before) => {
+        const a = Number(now) || 0, b = Number(before) || 0;
+        if (!b) return '';
+        const pct = Math.round(((a - b) / b) * 100);
+        return pct === 0 ? 'same as last week' : `${pct > 0 ? 'up' : 'down'} ${Math.abs(pct)}% on last week`;
+    };
+    const joined = p.newPeople;
+    if (joined && Number(joined.count) > 0) {
+        const who = joined.newest && joined.newest.username ? joined.newest : null;
+        add('NEW PEOPLE THIS WEEK', who || { name: 'OpenVibe.Live' }, Number(joined.count),
+            [`${Number(joined.count) === 1 ? 'person' : 'people'} joined`, who ? `newest: ${who.display_name || who.username}` : '', versus(joined.count, joined.before)].filter(Boolean).join(' · '),
+            who ? '/@' + encodeURIComponent(who.username) : '/', who ? {} : { icon: 'user' });
+    }
+    const watchedWeek = p.watchedWeek;
+    if (watchedWeek && Number(watchedWeek.hours) > 0) {
+        add('WATCHED THIS WEEK', { name: 'Viewers' }, Number(watchedWeek.hours),
+            ['hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
+            { icon: 'eye', big: new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(Number(watchedWeek.hours)) });
+    }
+    const peakHour = p.busiestHour;
+    if (peakHour && Number.isFinite(Number(peakHour.hour_utc)) && Number(peakHour.viewers) > 0) {
+        // The hour in the reader's own time: the server counts it in UTC.
+        const at = new Date();
+        at.setUTCHours(Number(peakHour.hour_utc), 0, 0, 0);
+        const local = at.toLocaleTimeString([], { hour: 'numeric' });
+        add('BUSIEST HOUR', { name: 'This week' }, Number(peakHour.viewers),
+            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, '/', { icon: 'clock', big: local });
+    }
+    const longest = p.longestStream;
+    if (longest && longest.username && Number(longest.seconds) > 0) {
+        const sec = Math.round(Number(longest.seconds));
+        const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+        const title = String(longest.title || '').trim();
+        add('LONGEST STREAM THIS WEEK', longest, sec, title ? `“${title.length > 48 ? title.slice(0, 47).trimEnd() + '…' : title}”` : 'one stream, start to finish',
+            '/@' + encodeURIComponent(longest.username), { big: h ? `${h} h ${m} m` : `${Math.max(1, m)} min` });
+    }
+    const days = p.mostDaysLive;
+    if (days && days.username && Number(days.days) >= 2) {
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
+    }
+    const rising = p.risingChannel;
+    if (rising && rising.username && Number(rising.follows) > 0) {
+        add('RISING THIS WEEK', rising, Number(rising.follows), `new ${Number(rising.follows) === 1 ? 'follower' : 'followers'} this week`, '/@' + encodeURIComponent(rising.username));
+    }
     if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });
     section.style.display = cards.length ? '' : 'none';

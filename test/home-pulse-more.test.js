@@ -2,7 +2,8 @@
 // Happening Now says more (12-15, the owner: "more (recently live … channels, active people … community stats"). On the
 // test database: the last day's streams (count, channels, hours), the stream that ended last, the day's follows and the
 // week's first-time streamers, leaving out test and banned accounts; and on the page, a card for each, network-wide ones
-// wearing a glyph instead of a letter.
+// wearing a glyph instead of a letter. 12-16 (the owner: "maybe add new user stats … and more cool metrics"): the week's new
+// people, hours watched, busiest hour, longest stream, most days live and the rising channel.
 //   node --import ./test/helpers/pg-preload.mjs test/home-pulse-more.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -38,7 +39,32 @@ const H = 3600_000, D = 24 * H;
     await follow(934, 931, 2 * H);
     await follow(935, 930, 3 * D);                                // three days ago: not today
 
+    // 12-16: the week's people and watching. Joined: Eve and Faye this week (Ann and Ben joined a month ago), the test and
+    // banned accounts left out; viewer samples this week and the week before; Ann live on two days, Ben's 64-minute stream.
+    await raw.prepare(`UPDATE users SET created_at = ? WHERE id IN (930, 931)`).run(ago(30 * D));
+    await raw.prepare(`UPDATE users SET created_at = ? WHERE id = 934`).run(ago(2 * D));
+    await raw.prepare(`UPDATE users SET created_at = ? WHERE id = 935`).run(ago(1 * D));
+    await raw.prepare(`UPDATE users SET created_at = ? WHERE id IN (932, 933)`).run(ago(1 * H));
+    await raw.prepare(`UPDATE users SET created_at = ? WHERE id NOT BETWEEN 930 AND 935`).run(ago(60 * D));
+    const sample = (whenAgo, viewers) => raw.prepare('INSERT INTO viewer_samples (sampled_at, viewers, live_streams) VALUES (?, ?, 1)').run(ago(whenAgo), viewers);
+    await raw.prepare('DELETE FROM viewer_samples').run();
+    for (const [w, v] of [[1 * H, 12], [25 * H, 12], [2 * D, 6], [8 * D, 6]]) await sample(w, v);
+    await stream(9306, 930, 3 * D, 3 * D - H, 900, 1);        // Ann on a second day this week
+    await follow(935, 931, 2 * D);                              // Ben: three new followers this week (Eve, Faye, Ann);
+    await follow(930, 931, 4 * D);                              // Ann has two (Eve, Faye)
+
     const p = await db.getHomePulse();
+    assert.equal(p.newPeople.count, 2, 'Eve and Faye joined this week; the test and banned accounts are not counted');
+    assert.equal(p.newPeople.newest.username, 'fayepulse', 'the newest person');
+    assert.equal(p.watchedWeek.hours, 2.5, '(12 + 12 + 6) viewers × 5 minutes');
+    assert.equal(p.watchedWeek.before, 0.5);
+    assert.ok(Number.isInteger(p.busiestHour.hour_utc) && p.busiestHour.viewers === 12, 'the hour most people watch');
+    assert.equal(p.longestStream.username, 'annpulse');
+    assert.equal(Number(p.longestStream.seconds), 3840);
+    assert.equal(p.mostDaysLive.username, 'annpulse');
+    assert.ok(Number(p.mostDaysLive.days) >= 2);
+    assert.equal(p.risingChannel.username, 'benpulse', 'Ben gained three followers this week, Ann two');
+    assert.equal(Number(p.risingChannel.follows), 3);
     assert.equal(Number(p.streamsDay.streams), 2, 'the last day\'s streams, test and banned accounts left out');
     assert.equal(Number(p.streamsDay.channels), 2);
     assert.equal(Number(p.streamsDay.hours), 1.6, '(3840 + 1800) s');
@@ -54,12 +80,14 @@ const H = 3600_000, D = 24 * H;
     const start = source.indexOf('function _renderHomePulse(');
     const end = source.indexOf('/* ── "While you were away"', start);
     const { document } = parseHTML('<div id="home-pulse-section"><div id="pulse-grid"></div></div>');
-    const context = { document, window: {}, Intl, Number, String, Math, encodeURIComponent, timeAgo: () => '2h ago' };
+    const context = { document, window: {}, Intl, Number, String, Math, Date, encodeURIComponent, timeAgo: () => '2h ago' };
     vm.runInNewContext(source.slice(start, end) + '\nthis.render = _renderHomePulse;', context);
     context.render({
         justWrapped: { ...p.justWrapped }, streamsDay: p.streamsDay, followsDay: p.followsDay,
         newChannels: { count: 1, newest: { username: 'benpulse', display_name: 'Benpulse' } },
         chatDay: { messages: 1234, chatters: 17 }, newestFollow: { streamer_username: 'annpulse' },
+        newPeople: p.newPeople, watchedWeek: p.watchedWeek, busiestHour: p.busiestHour, longestStream: p.longestStream,
+        mostDaysLive: p.mostDaysLive, risingChannel: p.risingChannel,
     });
     const cards = [...document.querySelectorAll('.pulse-fact-card')];
     const text = (k) => { const c = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k); return c ? c.textContent.replace(/\s+/g, ' ') : ''; };
@@ -68,9 +96,15 @@ const H = 3600_000, D = 24 * H;
     assert.match(text('CHAT TODAY'), /1,234.*messages from 17 people/);
     assert.match(text('NEW THIS WEEK'), /Benpulse.*1.*channel went live for the first time/);
     assert.match(text('NEW FOLLOWS TODAY'), /2.*across 2 channels/);
+    assert.match(text('NEW PEOPLE THIS WEEK'), /Fayepulse.*2.*people joined · newest: Fayepulse/);
+    assert.match(text('WATCHED THIS WEEK'), /2\.5.*hours of live watched · up 400% on last week/);
+    assert.match(text('BUSIEST HOUR'), /when the most people watch · about 12 viewers/);
+    assert.match(text('LONGEST STREAM THIS WEEK'), /Annpulse.*1 h 4 m.*“A stream”/);
+    assert.match(text('MOST DAYS LIVE'), /Annpulse.*2 of 7.*days live in the last seven/);
+    assert.match(text('RISING THIS WEEK'), /Benpulse.*3.*new followers this week/);
     const follows = cards.find((x) => /NEW FOLLOWS/.test(x.textContent));
     assert.equal(follows.getAttribute('href'), '/@annpulse', 'follows open the newest followed channel');
-    for (const k of ['STREAMS TODAY', 'CHAT TODAY', 'NEW FOLLOWS TODAY']) {
+    for (const k of ['STREAMS TODAY', 'CHAT TODAY', 'NEW FOLLOWS TODAY', 'WATCHED THIS WEEK', 'BUSIEST HOUR']) {
         const face = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k).querySelector('.pulse-fact-face');
         assert.ok(face.classList.contains('is-glyph') && face.querySelector('i[data-ov-icon]'), `${k}: a glyph`);
         assert.equal(face.textContent.trim(), '', `${k}: no letter`);

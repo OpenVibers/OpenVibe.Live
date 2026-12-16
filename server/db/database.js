@@ -1640,7 +1640,44 @@ async function getHomePulse() {
             GROUP BY u.id, u.username HAVING MIN(s.started_at) >= datetime('now','-7 days')
             ORDER BY first_at DESC LIMIT 20`), []),
     ]);
-    return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels };
+    // 12-16 (the owner, on Happening Now: "maybe add new user stats … and more cool metrics to this"): the week's new
+    // people (and the week before), the hours of live watched (five-minute viewer samples) and the hour most people
+    // watch, the week's longest stream, the channel live on the most days and the one that gained the most followers.
+    const person = 'COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0';
+    const [newPeople, newestPerson, watched, busiestHour, longestStream, mostDays, rising] = await Promise.all([
+        safe(() => get(`SELECT SUM(CASE WHEN u.created_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) AS week,
+                SUM(CASE WHEN u.created_at < datetime('now','-7 days') THEN 1 ELSE 0 END) AS before
+            FROM users u WHERE u.created_at >= datetime('now','-14 days') AND ${person}`)),
+        safe(() => get(`SELECT u.username, u.display_name, u.avatar_url, u.profile_color FROM users u
+            WHERE u.created_at >= datetime('now','-7 days') AND ${person} ORDER BY u.created_at DESC LIMIT 1`)),
+        safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN viewers ELSE 0 END) * 5 / 60.0, 1) AS hours,
+                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN viewers ELSE 0 END) * 5 / 60.0, 1) AS before
+            FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
+        safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(viewers)::numeric, 1)::float8 AS viewers
+            FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers > 0
+            GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 1`)),
+        safe(() => get(`SELECT u.username, u.display_name, u.avatar_url, u.profile_color, s.title, ROUND(${secs}) AS seconds
+            FROM streams s JOIN users u ON u.id=s.user_id
+            WHERE s.started_at >= datetime('now','-7 days') AND ${shown}
+            ORDER BY seconds DESC, s.started_at DESC LIMIT 1`)),
+        safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url,
+                COUNT(DISTINCT substr(s.started_at, 1, 10)) AS days
+            FROM streams s JOIN users u ON u.id=s.user_id
+            WHERE s.started_at >= datetime('now','-7 days') AND ${shown}
+            GROUP BY u.id, u.username HAVING COUNT(DISTINCT substr(s.started_at, 1, 10)) >= 2
+            ORDER BY days DESC, MAX(s.started_at) DESC LIMIT 1`)),
+        safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url, COUNT(*) AS follows
+            FROM follows f JOIN users u ON u.id=f.streamer_id
+            WHERE f.created_at >= datetime('now','-7 days') AND ${person}
+            GROUP BY u.id, u.username ORDER BY follows DESC, MAX(f.created_at) DESC LIMIT 1`)),
+    ]);
+    return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels,
+        newPeople: newPeople && Number(newPeople.week) > 0 ? { count: Number(newPeople.week), before: Number(newPeople.before) || 0, newest: newestPerson || null } : null,
+        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours), before: Number(watched.before) || 0 } : null,
+        busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
+        longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
+        mostDaysLive: mostDays || null,
+        risingChannel: rising && Number(rising.follows) > 0 ? rising : null };
 }
 
 // Nearest active goal per streamer (for Recently Online cards) — one query.
