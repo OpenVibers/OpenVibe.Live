@@ -2935,12 +2935,16 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     padding: 1px 5px; border-radius: 3px;
     vertical-align: middle; margin-right: 3px;
 }
+/* The words take the page's text colour into the badge's hue, so they read on a light theme too (UI notes 873/874,
+   Bright: 2.36:1 and 2.11:1 on the light chat; the plain hue was made for a dark one). */
 .chat-crossfeed-global {
-    background: rgba(99, 179, 237, 0.18); color: #63b3ed;
+    background: rgba(99, 179, 237, 0.18); color: color-mix(in srgb, #63b3ed 55%, var(--text-primary, #fff));
 }
 .chat-crossfeed-stream {
-    background: rgba(237, 137, 54, 0.18); color: #ed8936;
+    background: rgba(237, 137, 54, 0.18); color: color-mix(in srgb, #ed8936 55%, var(--text-primary, #fff));
 }
+html[data-theme-mode="light"] .chat-crossfeed-global { color: color-mix(in srgb, #1d6fa5 70%, var(--text-primary, #111)); }
+html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb, #a04a0c 70%, var(--text-primary, #111)); }
 .csp-hint {
     font-size: .75rem; color: var(--text-muted, #888);
     margin: 0 0 6px 0; padding: 0;
@@ -9995,3 +9999,6 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
    that has not confirmed (app.js marks html.ov-adult-ok from the gate's own record); once ov-gate runs it owns the
    cover, the badge and the prompt, and a confirmed person sees it clear. */
 html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) [data-ov-labels-media] > :not(.ov-gate-cover) { filter: blur(24px) saturate(.65) brightness(.8); }
+
+/* A page that took the focus from "Skip to content" (app.js) draws no ring around the whole page. */
+.page.is-skip-target:focus { outline: none; }

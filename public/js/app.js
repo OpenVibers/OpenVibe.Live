@@ -2781,6 +2781,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 // Handle browser back/forward — wait for auth to be resolved first
+// Skip to content: the showing page takes focus (UI notes #976, #1231: no #main, focus stayed on the link).
+document.addEventListener('click', (e) => {
+    const page = e.target.closest && e.target.closest('a.ovnav-skip') && (document.querySelector('.page.active') || document.getElementById('app'));
+    if (!page) return;
+    e.preventDefault();
+    page.setAttribute('tabindex', '-1'); page.classList.add('is-skip-target');
+    page.focus({ preventScroll: true }); page.scrollIntoView({ block: 'start' });
+}, true);
+
 window.addEventListener('popstate', () => {
     if (location.pathname.startsWith('/popout')) return; // popout window: no SPA routing
     if (_userLoaded) {

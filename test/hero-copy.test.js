@@ -22,4 +22,8 @@ const kept = ['2fat’s hype squad', 'JustTwoCuteBesties fans', 'Maticus and cre
     'multi-GPU benchmark junkies', 'goosely’s loyal 3 viewers', 'class clowns', 'ara007 shirtless thoughts', 'figure-drawing nude art fans', 'button mashers', 'from Tesla GPUs to spicy memes', 'throttle the hype, not the vibes', 'Goosely chaos chat',
     'contest_king fans', 'speed-testing crew', 'testing new overlays together', 'probe-curious science fans', 'space probe watchers'];
 for (const s of kept) assert.strictEqual(publicOk(s), true, `kept: ${s}`);
+// UI note #1152: a handle with an explicit word inside it is not the headline's audience; bodies, nudity and words that
+// only contain the letters stay.
+for (const s of ['BigDickEnergy fans', 'pussyslayer99 fans', 'xX_cum_lord_Xx crew', 'SexGod99 watchers', 'onlyfansqueen viewers']) assert.strictEqual(publicOk(s), false, `refused: ${s}`);
+for (const s of ['Dickens readers', 'document lovers', 'Sussex gamers', 'analysis nerds', 'cocktail mixers', 'Scunthorpe fans', 'swanky streamers', 'thorny rose growers', 'figure-drawing nude art fans', 'naked mole rat fans']) assert.strictEqual(publicOk(s), true, `kept: ${s}`);
 console.log('hero copy: all checks passed');
