@@ -101,9 +101,39 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
     assert.strictEqual(JSON.stringify(t.posted), JSON.stringify([{ msg: { type: 'ov-chat-token', token: 'tok.en.1' }, origin: 'https://openvibe.chat' }]));
     t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: true } });
-    assert.ok(wrap.classList.contains('is-ready'));
+    assert.ok(!wrap.classList.contains('is-ready'), 'the sign-in step stays out of sight');
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello', path: '/' } });
+    assert.ok(wrap.classList.contains('is-ready'), "Chat's own page fades in");
     assert.strictEqual(t.calls.initChat, 0);
     console.log('✅ the token goes only to openvibe.chat, only when the frame itself asks');
+}
+
+// 12-16 (the owner: "feels less like an iframe and lazily thrown in … more built into the site and page"): the frame gets
+// this page's look before the token, only Chat's origin, only the theme's colours; it has no box of its own.
+{
+    const t = setup();
+    const root = { classList: { contains: () => false } };
+    t.ctx.document.documentElement = root;
+    const values = { '--bg-primary': '#0b1220', '--accent': 'rgb(45, 212, 191)', '--border': 'rgba(255,255,255,.08)', '--secret': 'nope' };
+    t.ctx.getComputedStyle = () => ({ colorScheme: 'dark', getPropertyValue: (k) => values[k] || '' });
+    t.ctx.loadChatPage();
+    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello', path: '/embed/app' } });
+    assert.strictEqual(t.posted.length, 2);
+    const look = t.posted[0];
+    assert.strictEqual(look.origin, 'https://openvibe.chat');
+    assert.strictEqual(look.msg.type, 'ov-chat-theme', 'the look first');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(look.msg.vars)), { '--bg-primary': '#0b1220', '--border': 'rgba(255,255,255,.08)', '--border-color': 'rgba(255,255,255,.08)', '--accent': 'rgb(45, 212, 191)' }, 'the theme colours only');
+    assert.strictEqual(look.msg.scheme, 'dark');
+    assert.strictEqual(look.msg.blend, true, "this page's background shows through");
+    assert.strictEqual(t.posted[1].msg.type, 'ov-chat-token');
+    const wrap = t.layout.children.find((c) => c.classList.contains('chat-app-frame'));
+    assert.ok(!wrap.classList.contains('is-ready'), 'the sign-in step is not shown');
+    assert.match(css, /\.chat-app-frame \{[^}]*border: 0; border-radius: 0; background: none; \}/, 'no box');
+    assert.match(css, /\.chat-app-frame iframe \{[^}]*opacity: 0;/);
+    assert.match(css, /\.chat-app-frame\.is-ready iframe \{ opacity: 1; \}/);
+    const wait = wrap.children.find((c) => c.classList.contains('chat-app-wait'));
+    assert.ok(wait.children.some((c) => c.classList.contains('ov-mark')), 'the mark waits');
+    console.log("✅ the frame takes this page's look and has no box of its own");
 }
 
 // "Sign in" inside Chat is Live's own sign-in.

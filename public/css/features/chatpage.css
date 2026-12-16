@@ -397,16 +397,19 @@ html[data-ov-motion="off"] .global-ai-strip .gai-t { animation: none !important;
 }
 .chat-voice-layout.is-app .vc-channel-item { flex: 0 0 auto; max-width: 240px; min-height: 44px; border-radius: 999px; padding: 6px 12px; }
 .chat-voice-layout.is-app .vc-participant-list { display: none; }
-.chat-app-frame {
-    position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden;
-    border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary);
-}
-.chat-app-frame iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
+/* 12-16 (the owner: "feels less like an iframe and lazily thrown in … more built into the site and page"): no box. Chat
+   takes this page's theme and lets its background show through (app-chatpage.js _chatAppLook), so the frame has no
+   border or ground of its own; it fades in once Chat's page is up, and until then the mark waits in its place. */
+.chat-app-frame { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; border: 0; border-radius: 0; background: none; }
+.chat-app-frame iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent;
+    opacity: 0; transition: opacity var(--ov-dur-3, .32s) var(--ov-ease-out, ease-out); }
+.chat-app-frame.is-ready iframe { opacity: 1; }
 .chat-app-wait {
-    position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none;
-    color: var(--text-muted); font-size: .9rem; transition: opacity var(--ov-dur-2, .2s) ease;
+    position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; margin: 0; pointer-events: none;
+    color: var(--text-muted); font-size: .88rem; font-weight: 600; transition: opacity var(--ov-dur-2, .2s) ease;
 }
 .chat-app-frame.is-ready .chat-app-wait { opacity: 0; }
+html[data-ov-motion=off] .chat-app-frame iframe { transition: none; }
 /* Live's own chat is display: flex, which beats [hidden]: under the frame it is gone (12-11, it squeezed the frame to
    half the phone). */
 .chat-voice-layout.is-app > .global-chat-main { display: none; }
