@@ -9,15 +9,17 @@
      platform the stream is restreamed to, from /api/streams/channel/<username>/viewers every 10 seconds.
        /obs/viewers/<username>[/<slot>]
      Query: show=total (one number, the default) | platforms (each place with its logo, and the total)
-            logos=0 (names instead of logos)   bg=1 (a dark band behind)   size=<px> (text size, default 48)
+            logos=0 (names instead of logos)   bg=1 (a dark band behind)   size=<px> (text size, default 36)
+            font=clean|display|mono (Inter, OpenVibe's bold brand face, or monospace)   shadow=0 (no text outline)
             label=0 (no "viewers" word)   align=left|center|right   offline=show (say Offline instead of fading out)
             demo=1 (sample numbers: the dashboard's preview while you are offline)
      Transparent; size the source 400 x 120 for the total, 400 x 320 by platform. -->
 <style>
+@font-face { font-family: 'OV Brand'; src: url('/shared/ov-brand.woff2') format('woff2'); font-weight: 700 900; font-display: swap; }
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { background: transparent; overflow: hidden; }
 body {
-    --size: 48px;
+    --size: 36px;
     color: #fff;
     font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     font-size: var(--size);
@@ -33,6 +35,12 @@ body.bg .vc { padding: .3em .45em; background: rgba(8, 12, 24, .72); text-shadow
 .vc.is-off { opacity: 0; transform: translateY(.2em); }
 body.offline-show .vc.is-off { opacity: .85; transform: none; }
 .row { display: flex; align-items: center; gap: .32em; line-height: 1; }
+/* The font styles (font=): Bold display is OpenVibe's own face, Mono keeps every digit the same width by its nature. */
+body.font-display .vc { font-family: 'OV Brand', Inter, -apple-system, 'Segoe UI', sans-serif; }
+body.font-display .n { font-weight: 900; letter-spacing: 0; }
+body.font-mono .vc { font-family: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace; }
+body.font-mono .n { font-weight: 700; letter-spacing: -.02em; }
+body.no-outline .vc { text-shadow: none; }
 .n { font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
 .word { font-size: .5em; font-weight: 600; opacity: .9; letter-spacing: .02em; }
 .name { font-size: .5em; font-weight: 600; opacity: .9; }
@@ -65,7 +73,10 @@ body.offline-show .vc.is-off { opacity: .85; transform: none; }
     const logos = on('logos', true);
     const label = on('label', true);
     const demo = on('demo', false);
-    const size = Math.max(16, Math.min(160, parseInt(q.get('size'), 10) || 48));
+    const size = Math.max(16, Math.min(160, parseInt(q.get('size'), 10) || 36));
+    const font = q.get('font');
+    if (font === 'display' || font === 'mono') document.body.classList.add(`font-${font}`);
+    if (q.has('shadow') && !on('shadow', true)) document.body.classList.add('no-outline');
     document.body.style.setProperty('--size', `${size}px`);
     if (on('bg', false)) document.body.classList.add('bg');
     if (q.get('offline') === 'show') document.body.classList.add('offline-show');

@@ -80,6 +80,16 @@ const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
     const dash = read('public/js/dashboard.js');
     assert.ok(dash.includes('/obs/viewers/${user}') && dash.includes("'dash-card-overlay', 'dash-card-viewers'"), 'the dashboard card, in the chat tab');
     assert.ok(read('public/fragments/dashboard.html').includes('id="dash-card-viewers"'), 'its markup');
+    // 12-16 (the owner: "their own overlays tab … better tutorial type shit"): the Overlays tab holds every browser
+    // source, after a guide with steps per app (OBS Studio, Streamlabs, IRL Pro, others); the Chat tab holds chat.
+    const frag = read('public/fragments/dashboard.html');
+    assert.ok(frag.includes('data-dtab="overlays"') && frag.includes('id="dash-grid-overlays"'), 'an Overlays tab');
+    ['obs', 'slobs', 'irlpro', 'other'].forEach((app) => assert.ok(frag.includes(`class="dash-ovl-steps" data-app="${app}"`), `steps: ${app}`));
+    assert.ok(frag.includes('id="dash-card-alerts"') && dash.includes("'/overlay/test-alert'"), 'the alerts overlay, with test alerts');
+    assert.match(dash, /chatai: +\['dash-card-vibe', 'dash-aibot-card', 'dash-bench-stream', 'dash-card-chatlogs'\]/, 'the Chat tab holds chat');
+    ['font', 'size', 'align', 'shadow', 'label'].forEach((opt) => assert.ok(dash.includes(`q.set('${opt}'`), `the viewer count's ${opt} option`));
+    assert.ok(page.includes("font === 'display' || font === 'mono'") && page.includes('|| 36)'), 'font styles and a 36 px default');
+    assert.ok(read('public/obs/chat.html').includes("params.get('demo')"), 'the chat preview has sample messages');
     console.log('obs-viewers: the count by place, total or each platform, its page and its dashboard card');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

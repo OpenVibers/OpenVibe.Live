@@ -560,24 +560,69 @@
     .dash-el-del { grid-column: 3; grid-row: 1 / span 2; }
 }
 
-/* On your stream (12-16): chat and the viewer count, one shape each: the look, a preview, the link, how to add it. */
-.dash-ovl .dash-ovl-lede { margin: 0 0 10px; }
-.dash-ovl-opts { display: grid; gap: 0; margin-bottom: 12px; }
-.dash-ovl-opts .ovk-set-row { min-height: 48px; }
-.dash-ovl-opts input[type="range"] { width: min(180px, 45%); accent-color: var(--accent); }
-.dash-ovl-stage { border-radius: 12px; overflow: hidden; margin-bottom: 6px; height: 132px;
-    background: linear-gradient(135deg, var(--bg-tertiary), color-mix(in srgb, var(--accent) 32%, var(--bg-secondary)));
+/* On your stream (12-16, then the owner: "improve the settings and customization … and the layout"): chat and the viewer
+   count, each a full-width card: grouped settings beside a preview of the real overlay (sample content), the link, and
+   how to add it. One column on a phone. */
+.dash-grid > .dash-ovl { grid-column: 1 / -1; }
+.dash-ovl-head h3 { margin-bottom: 4px; }
+.dash-ovl-head p { margin: 0 0 14px; }
+.dash-ovl-body { display: grid; gap: 16px; }
+@media (min-width: 900px) {
+    .dash-ovl-body { grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 28px; align-items: start; }
+    .dash-ovl-side { position: sticky; top: calc(var(--navbar-h, 56px) + 12px); }
+}
+.dash-ovl-settings { display: grid; min-width: 0; }
+.dash-ovl-group { margin: 14px 0 2px; font-size: .72rem; font-weight: 800; letter-spacing: .09em; text-transform: uppercase; color: var(--text-muted); }
+.dash-ovl-group:first-child { margin-top: 0; }
+.dash-ovl-settings .ovk-set-row { min-height: 48px; }
+.dash-ovl-settings input[type="range"] { width: min(170px, 46%); accent-color: var(--accent); }
+.dash-ovl-settings output { color: var(--text-secondary); font-weight: 600; font-variant-numeric: tabular-nums; }
+.dash-ovl-side { display: grid; gap: 10px; min-width: 0; }
+/* The stage stands in for your video: the overlay is see-through, so the preview shows it over a picture. */
+.dash-ovl-stage { border-radius: 14px; overflow: hidden; height: 150px; border: 1px solid var(--border-color, var(--border));
+    background: radial-gradient(120% 140% at 15% 10%, color-mix(in srgb, var(--accent) 38%, var(--bg-secondary)), var(--bg-tertiary) 70%);
     transition: height var(--ov-dur-2, .2s) var(--ov-ease-out, ease); }
-.dash-ovl-stage.is-tall { height: 300px; }
+/* The chat overlay is an 800 × 600 box: the preview draws it at that size and scales it down to the stage, so its text
+   and how many messages fit look as they will in your app (12-16, the owner: "page has weird sizing"). */
+.dash-ovl-stage--chat { position: relative; height: auto; aspect-ratio: 4 / 3; }
+.dash-ovl-stage--chat .dash-ovl-preview { position: absolute; left: 0; top: 0; width: 800px; height: 600px; transform-origin: 0 0; transform: scale(var(--ovl-scale, .6)); }
 /* color-scheme normal: an iframe whose scheme differs from the dark page's gets an opaque white backdrop. */
 .dash-ovl-preview { display: block; width: 100%; height: 100%; border: 0; background: transparent; color-scheme: normal; }
-.dash-ovl-note { font-size: .8rem; margin: 0 0 12px; }
+.dash-ovl-note { font-size: .8rem; margin: 0; }
 .dash-ovl-link { display: grid; gap: 8px; }
 .dash-ovl-link input { width: 100%; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; }
 .dash-ovl-btns { display: flex; flex-wrap: wrap; gap: 8px; }
 .dash-ovl-btns .btn { min-height: 44px; }
-@media (max-width: 520px) { .dash-ovl-opts .dash-ovl-stack { flex-direction: column; align-items: flex-start; gap: 8px; padding-block: 10px; } }
-.dash-ovl-how { margin-top: 10px; }
 .dash-ovl-how summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-weight: 600; }
 .dash-ovl-how ol { display: grid; gap: 6px; margin: 2px 0 8px 1.2em; font-size: .9rem; line-height: 1.45; }
+@media (max-width: 520px) { .dash-ovl-settings .dash-ovl-stack { flex-direction: column; align-items: flex-start; gap: 8px; padding-block: 10px; } }
 @media (prefers-reduced-motion: reduce) { .dash-ovl-stage { transition: none; } }
+/* The Overlays tab's guide: pick your app, see its steps; said once for every overlay below. */
+.dash-grid > .dash-ovl-guide { grid-column: 1 / -1; }
+.dash-ovl-guide-lede { margin: 0 0 14px; max-width: 70ch; line-height: 1.5; color: var(--text-secondary); }
+.dash-ovl-apps { margin-bottom: 14px; flex-wrap: wrap; }
+.dash-ovl-steps { display: none; max-width: 72ch; }
+.dash-ovl-guide[data-app="obs"] .dash-ovl-steps[data-app="obs"],
+.dash-ovl-guide[data-app="slobs"] .dash-ovl-steps[data-app="slobs"],
+.dash-ovl-guide[data-app="irlpro"] .dash-ovl-steps[data-app="irlpro"],
+.dash-ovl-guide[data-app="other"] .dash-ovl-steps[data-app="other"],
+.dash-ovl-guide:not([data-app]) .dash-ovl-steps[data-app="obs"] { display: block; animation: dashOvlIn var(--ov-dur-2, .2s) var(--ov-ease-out, ease) both; }
+.dash-ovl-steps ol { display: grid; gap: 8px; margin: 0 0 10px 1.2em; line-height: 1.5; }
+.dash-ovl-steps p { margin: 0; line-height: 1.5; }
+@keyframes dashOvlIn { from { opacity: 0; transform: translateY(calc(4px * var(--ov-move, 1))); } to { opacity: 1; transform: none; } }
+.dash-ovl-size { margin: 2px 0 0; font-size: .86rem; color: var(--text-secondary); line-height: 1.45; }
+.dash-ovl-size i { color: var(--accent); margin-right: 6px; }
+/* Alerts: a whole-screen overlay, previewed at 16:9 so it shows at scale. */
+.dash-ovl-stage--wide { height: auto; aspect-ratio: 16 / 9; }
+.dash-ovl-select { width: min(220px, 100%); min-height: 44px; }
+.dash-ovl-try-note { margin: 0 0 8px; font-size: .84rem; }
+.dash-ovl-tests { display: flex; flex-wrap: wrap; gap: 8px; }
+.dash-ovl-tests .btn { min-height: 44px; min-width: 72px; }
+@media (prefers-reduced-motion: reduce) { .dash-ovl-steps { animation: none !important; } }
+/* The screens card spans the tab too, its three screens side by side where they fit. */
+.dash-grid > #dash-card-scenes { grid-column: 1 / -1; }
+#dash-card-scenes .dash-scenes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px 20px; }
+.dash-ovl-tests .btn { justify-content: center; text-align: center; }
+/* One column at a reading width: every card in the tab the same width, settings beside the preview where it fits. */
+#dash-grid-overlays { grid-template-columns: minmax(0, 1fr); max-width: 1100px; }
+@media (min-width: 900px) { #dash-grid-overlays .dash-ovl-side { max-width: 620px; } }

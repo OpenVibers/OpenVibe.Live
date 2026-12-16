@@ -22,7 +22,8 @@ const home = html.slice(html.indexOf('id="dash-grid-home"'), html.indexOf('id="d
 assert.ok(!home.includes('dash-bench-stream'), 'Bench is not static markup in the Home grid');
 const staging = html.slice(html.indexOf('id="dash-staging"'));
 assert.ok(staging.includes('id="dash-bench-stream"'), 'Bench is authored in the staging grid like the other cards');
-assert.ok(/chatai:\s*\[[^\]]*'dash-card-scenes', 'dash-bench-stream'/.test(js), 'Bench is relocated into the Chat tab after Scenes');
+// 12-16: Scenes moved to the Overlays tab; Bench stays in the Chat tab, after the AI chat cards.
+assert.ok(/chatai:\s*\[[^\]]*'dash-aibot-card', 'dash-bench-stream'/.test(js), 'Bench is relocated into the Chat tab');
 assert.ok(/home:\s*\['dash-card-profile'/.test(js), 'the profile leads Home');
 assert.ok(/chat votes for the better one with !1, !2 or !tie/.test(staging), 'the card says what a round is');
 
@@ -31,8 +32,8 @@ assert.ok(/\.dash-grid \{ grid-template-columns: minmax\(0, 1fr\); \}/.test(phon
 assert.ok(/\.dash-card \.key-display \{ flex-direction: row; \}/.test(phone), 'Copy and Preview share a row on a phone');
 
 assert.ok(/fa-copy" aria-hidden="true"><\/i> Copy'/.test(js) && /aria-hidden="true"><\/i> Preview'/.test(js), 'scene buttons are labelled');
-// 12-16: the On your stream cards (chat and the viewer count) each label Copy link and Open, in a row under the link.
-assert.strictEqual((html.match(/data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"><\/i> Copy link/g) || []).length, 2, 'both overlay copy buttons are labelled');
-assert.strictEqual((html.match(/data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"><\/i> Open/g) || []).length, 2, 'and Open');
+// 12-16: the Overlays tab's cards (chat, the viewer count, alerts) each label Copy link and Open, in a row under the link.
+assert.strictEqual((html.match(/data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"><\/i> Copy link/g) || []).length, 3, 'every overlay copy button is labelled');
+assert.strictEqual((html.match(/data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"><\/i> Open/g) || []).length, 3, 'and Open');
 
 console.log('dashboard on a phone: Bench in the Chat tab, columns that shrink, labelled address buttons');

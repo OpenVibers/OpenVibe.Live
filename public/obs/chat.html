@@ -966,6 +966,20 @@ html[data-ov-motion=off] .name-fx-twofat{filter: drop-shadow(0 0 3px rgba(255, 4
 
     // ── Bootstrap ──────────────────────────────────────────────
     async function init() {
+        // demo=1: sample messages from each platform, again and again, so the dashboard's preview shows the look (fade,
+        // size, band) while you are offline (12-16). Nothing is fetched and nothing connects.
+        if (['1', 'true', 'yes'].includes(String(params.get('demo') || '').toLowerCase())) {
+            const DEMO = [
+                ['[Twitch] nightowl_88', 'this view is unreal 🔥'], ['mapmaker', 'which street is this?'],
+                ['[Kick] gravel_gus', 'W stream'], ['[YouTube] Sam Rivera', 'just found you, hi from Ohio!'],
+                ['finditfan', 'turn left at the fountain'], ['[Twitch] pixelpaige', 'the dog!! 🐕'],
+            ];
+            let i = 0;
+            const one = () => { const [username, message] = DEMO[i++ % DEMO.length]; addMessage({ type: 'chat', username, message, stream_channel: lookupUsername }); };
+            for (let k = 0; k < 4; k++) one();
+            setInterval(one, 2600);
+            return;
+        }
         const ok = await resolveStream();
         if (ok) {
             await loadEmotes();
