@@ -172,6 +172,7 @@
         "viewerPlaces"
       ],
       "js": [
+        "/js/watched-cards.js",
         "/js/channel-socials.js",
         "/js/channel-chat-resize.js",
         "/js/channel-support.js",
@@ -381,6 +382,7 @@
         "aiViewers"
       ],
       "js": [
+        "/js/watched-cards.js",
         "/shared/ov-icon-picker.js",
         "/js/settings.js",
         "/js/dashboard-moderation.js",

@@ -416,7 +416,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                             </div>
                             <div class="stream-card-info">
                                 <div class="stream-card-title">${esc(v.title || 'Live Recording')}</div>
-                                <div class="stream-card-streamer muted">Recording now · ${esc(ls.title || 'Live Stream')}</div>
+                                <div class="stream-card-streamer muted">Recording now · ${esc(ls.title || 'Live Stream')} · ${ovNumber(cardViews(v) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { channelOwner: username }) : ''}</div>
                             </div>
                         </a>`;
                 }
@@ -438,11 +438,12 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(v.title || 'VOD')}</div>
-                    <div class="stream-card-streamer muted">${formatDateTime(v.created_at)}</div>
+                    <div class="stream-card-streamer muted">${formatDateTime(v.created_at)} · ${ovNumber(cardViews(v) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { channelOwner: username }) : ''}</div>
                     ${_cardAiHTML(v.ai_overview_short, v.ai_overview)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!v.owner_is_owner)).join('');
+        if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(vodsGrid);
     } else {
         vodsGrid.innerHTML = '<p class="muted">No VODs yet</p>';
     }
@@ -522,11 +523,12 @@ function renderChannelClipsSection(username, clips, meta = {}) {
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
-                    <div class="stream-card-streamer muted">${formatDateTime(cl.created_at)}</div>
+                    <div class="stream-card-streamer muted">${formatDateTime(cl.created_at)} · ${ovNumber(cardViews(cl) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
                     ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!(cl.owner_is_owner || cl.streamer_is_owner))).join('');
+        if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(clipsGrid);
     } else {
         clipsGrid.innerHTML = '<p class="muted">No clips yet</p>';
     }
@@ -605,11 +607,12 @@ function _renderClipsTakenGrid(username, data) {
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
-                    <div class="stream-card-streamer muted">${cl.source_streamer_username ? 'of ' + esc(cl.source_streamer_display_name || cl.source_streamer_username) + ' · ' : ''}${formatDateTime(cl.created_at)}</div>
+                    <div class="stream-card-streamer muted">${cl.source_streamer_username ? 'of ' + esc(cl.source_streamer_display_name || cl.source_streamer_username) + ' · ' : ''}${formatDateTime(cl.created_at)}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
                     ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!(cl.owner_is_owner || cl.streamer_is_owner))).join('');
+    if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(grid);
     const page = Math.floor((data.offset || 0) / CLIPS_TAKEN_PAGE_SIZE) + 1;
     _channelRail(grid, data.offset || 0, clips.length, data.total || 0, () => setClipsTakenPage(page + 1), oldCards);
     const all = document.getElementById('ch-clips-taken-all');
@@ -3735,7 +3738,7 @@ function _aboutRowCard(kind, it) {
     return `<a class="ch-about-card"${ovViewAttr(kind, it.id)} href="${href}" onclick="return handleLinkClick(event, '${href}')">
         <span class="ch-about-card-thumb">${thumbImg(it.thumbnail_url, isVod ? 'fa-video' : 'fa-scissors', it.title, gen)}${it.duration_seconds ? `<span class="ch-about-card-dur">${formatDuration(it.duration_seconds)}</span>` : ''}</span>
         <span class="ch-about-card-title">${esc(it.title || (isVod ? 'Stream' : 'Clip'))}</span>
-        <span class="ch-about-card-meta">${ovNumber(views)} view${views === 1 ? '' : 's'} · ${timeAgo(it.created_at)}</span>
+        <span class="ch-about-card-meta">${ovNumber(views)} view${views === 1 ? '' : 's'}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, it, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''} · ${timeAgo(it.created_at)}</span>
     </a>`;
 }
 function _renderAboutRecent() {
@@ -3752,6 +3755,7 @@ function _renderAboutRecent() {
         <div class="ch-about-row">${items.map((it) => _aboutRowCard(kind, it)).join('')}</div>
     </section>` : '';
     host.innerHTML = row('Latest videos', 'fa-video', 'videos', 'vod', r.vods) + row('Popular clips', 'fa-scissors', 'clips', 'clip', r.clips);
+    if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(host);
 }
 
 function _renderAboutView() {
@@ -4426,11 +4430,12 @@ function _renderOfflineScreen(ch, data) {
                 <span class="ch-last-hero-info">
                     <span class="ch-last-hero-label">${isLast ? 'the last stream' : 'latest recording'}</span>
                     <b class="ch-last-hero-title">${esc(v.title || (isLast ? 'The last stream' : 'A recording'))}</b>
-                    ${meta ? `<small class="ch-last-hero-meta">${meta}</small>` : ''}
+                    ${meta ? `<small class="ch-last-hero-meta">${meta}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''}</small>` : ''}
                 </span>
             </a>
             <div class="ch-offline-explore" id="ch-offline-explore"></div>
         </div>`;
+            if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(host);
             return _fillOfflineExplore(ch && ch.username);
         }
         host.innerHTML = `<div class="ch-offline-default">
@@ -4587,6 +4592,7 @@ function _offlineCyclerRender() {
     });
     body.classList.remove('off-cyc-fade');
     body.innerHTML = cards.join('');
+    if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(body);
     // The fade starts again two frames on, once a frame was drawn without it: reading offsetWidth here made the browser
     // lay the page out at once, on every turn and in the middle of a channel's first load (2026-11-19 profile: 80 ms at
     // 4x CPU).
@@ -4607,7 +4613,7 @@ function _offlineTopCard(kind, item) {
         <div class="off-top-info">
             <div class="off-top-title">${esc(item.title || label)}</div>
             <div class="off-top-meta">
-                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>
+                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, item, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''}
                 <span class="off-top-dot">·</span>
                 <span>${timeAgo(item.created_at)}</span>
             </div>
