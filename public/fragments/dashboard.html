@@ -9,6 +9,7 @@
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="content" onclick="switchDashTab('content', this)"><i class="fa-solid fa-photo-film"></i> Content</button>
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="moderation" onclick="switchDashTab('moderation', this)"><i class="fa-solid fa-shield-halved"></i> Mode&shy;ra&shy;tion</button>
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="chatai" onclick="switchDashTab('chatai', this)"><i class="fa-solid fa-comments"></i> Chat</button>
+                <button class="ch-tab" role="tab" aria-selected="false" data-dtab="overlays" onclick="switchDashTab('overlays', this)"><i class="fa-solid fa-layer-group"></i> Overlays</button>
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="controls" onclick="switchDashTab('controls', this)"><i class="fa-solid fa-robot"></i> Robot &amp; API</button>
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="money" onclick="switchDashTab('money', this)"><i class="fa-solid fa-hand-holding-dollar"></i> Monetize</button>
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="points" onclick="switchDashTab('points', this)"><i class="fa-solid fa-star"></i> Points</button>
@@ -17,6 +18,7 @@
             <div class="ch-tab-panel dash-tab-panel active" id="dash-panel-home" role="tabpanel"><div class="dash-grid" id="dash-grid-home">
             </div></div>
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-chatai" role="tabpanel"><div class="dash-grid" id="dash-grid-chatai"></div></div>
+            <div class="ch-tab-panel dash-tab-panel" id="dash-panel-overlays" role="tabpanel"><div class="dash-grid" id="dash-grid-overlays"></div></div>
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-moderation" role="tabpanel"><div class="dash-grid" id="dash-grid-moderation"></div></div>
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-controls" role="tabpanel"><div class="dash-grid" id="dash-grid-controls"></div></div>
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-money" role="tabpanel"><div class="dash-grid" id="dash-grid-money"></div></div>
@@ -37,28 +39,162 @@
             </div>
 
             <div class="dash-grid" id="dash-staging" style="display:none">
-                <div class="dash-card" id="dash-card-overlay">
-                    <h3><i class="fa-solid fa-layer-group"></i> Chat Overlay</h3>
-                    <p class="muted" style="margin-bottom:12px">Use this as a Browser Source in OBS to show your live chat on stream. This global URL shows chat from any of your live stream slots.</p>
-                    <div class="form-group">
-                        <label>Global Chat Overlay URL</label>
-                        <div class="key-display">
-                            <input type="text" id="dash-obs-chat-overlay-url" readonly class="form-input">
-                            <button class="btn btn-small" onclick="copyDashObsOverlayUrl()" title="Copy overlay URL">
-                                <i class="fa-solid fa-copy" aria-hidden="true"></i> Copy
-                            </button>
-                            <button class="btn btn-small" onclick="openDashObsOverlay()" title="Open overlay">
-                                <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Preview
-                            </button>
+                <!-- On your stream (12-16, the owner for finditfixit on IRL Pro; then "improve the settings and customization …
+                     and the layout"): chat and the viewer count, each one link for OBS or a phone app, the look chosen in groups
+                     beside a live preview (sample messages and numbers), full width (dashboard.js initDashOverlays). -->
+                <!-- Overlays (12-16, the owner: "their own overlays tab … better tutorial type shit for different pro software …
+                     written like a human"): how to add a browser source, once, for the app you use; then each overlay. -->
+                <section class="dash-card dash-ovl-guide" id="dash-card-ovl-guide" aria-labelledby="dash-ovl-guide-h">
+                    <h3 id="dash-ovl-guide-h"><i class="fa-solid fa-layer-group" aria-hidden="true"></i> Put OpenVibe on your stream</h3>
+                    <p class="dash-ovl-guide-lede">Each overlay below is a link. Add it to your streaming app as a <b>browser source</b> and it sits on top of your video, updating by itself. Nothing to install, and the background is see-through.</p>
+                    <div class="ovk-seg dash-ovl-apps" role="radiogroup" aria-label="Your streaming app">
+                        <label><input type="radio" name="dash-ovl-app" value="obs" checked><span>OBS Studio</span></label>
+                        <label><input type="radio" name="dash-ovl-app" value="slobs"><span>Streamlabs</span></label>
+                        <label><input type="radio" name="dash-ovl-app" value="irlpro"><span>IRL Pro</span></label>
+                        <label><input type="radio" name="dash-ovl-app" value="other"><span>Other app</span></label>
+                    </div>
+                    <div class="dash-ovl-steps" data-app="obs">
+                        <ol>
+                            <li>Copy the link from the overlay you want.</li>
+                            <li>In the <b>Sources</b> box, click <b>+</b> and pick <b>Browser</b>. Name it something you'll recognise, like "OpenVibe chat".</li>
+                            <li>Paste the link into <b>URL</b>, type the width and height the overlay suggests, and click <b>OK</b>.</li>
+                            <li>Drag it where you want it in your scene.</li>
+                        </ol>
+                        <p class="muted">Changed the look later? Open the source's <b>Properties</b>, paste the new link, and click <b>OK</b>.</p>
+                    </div>
+                    <div class="dash-ovl-steps" data-app="slobs">
+                        <ol>
+                            <li>Copy the link from the overlay you want.</li>
+                            <li>Click <b>+</b> next to <b>Sources</b>, choose <b>Browser Source</b>, then <b>Add Source</b>.</li>
+                            <li>Paste the link into <b>URL</b>, set the width and height the overlay suggests, and click <b>Done</b>.</li>
+                            <li>Drag it where you want it.</li>
+                        </ol>
+                    </div>
+                    <div class="dash-ovl-steps" data-app="irlpro">
+                        <ol>
+                            <li>Copy the link from the overlay you want, on your phone.</li>
+                            <li>In IRL Pro, open the overlay settings and add a web (browser) overlay.</li>
+                            <li>Paste the link, then size and place it over your camera.</li>
+                        </ol>
+                        <p class="muted">IRL Pro renames its menus now and then. If you can't find it, look for "Overlay", "Web" or "Browser".</p>
+                    </div>
+                    <div class="dash-ovl-steps" data-app="other">
+                        <p>vMix, Prism Live Studio, Meld, XSplit and most phone apps can show a web page over your video. They call it a <b>Browser source</b>, <b>Web source</b> or <b>Web page</b>. Paste the link there and use the size the overlay suggests.</p>
+                    </div>
+                </section>
+
+                <section class="dash-card dash-ovl" id="dash-card-overlay" data-ovl="chat" aria-labelledby="dash-ovl-chat-h">
+                    <header class="dash-ovl-head"><h3 id="dash-ovl-chat-h"><i class="fa-solid fa-comments" aria-hidden="true"></i> Chat on your stream</h3>
+                        <p class="muted">Your chat from OpenVibe and every platform you restream to, over your video.</p></header>
+                    <div class="dash-ovl-body">
+                        <div class="dash-ovl-settings" role="group" aria-label="How the chat looks">
+                            <h4 class="dash-ovl-group">Messages</h4>
+                            <div class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Fade after</b></span>
+                                <div class="ovk-seg" role="radiogroup" aria-label="Fade after"><label><input type="radio" name="dash-ovl-fade" value="0"><span>Never</span></label><label><input type="radio" name="dash-ovl-fade" value="15"><span>15 s</span></label><label><input type="radio" name="dash-ovl-fade" value="30" checked><span>30 s</span></label><label><input type="radio" name="dash-ovl-fade" value="60"><span>60 s</span></label></div></div>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>On screen at most <output data-ovl-out="dash-ovl-max">40</output></b></span>
+                                <input type="range" name="dash-ovl-max" min="5" max="80" step="5" value="40" data-unit=""></label>
+                            <h4 class="dash-ovl-group">Style</h4>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Text size <output data-ovl-out="dash-ovl-fontsize">32 px</output></b></span>
+                                <input type="range" name="dash-ovl-fontsize" min="16" max="56" step="2" value="32" data-unit=" px"></label>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Dark background</b><small>A band behind the chat, for busy video</small></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-bg"></label>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Text outline</b><small>Keeps words readable over a bright picture</small></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-shadow" checked></label>
+                        </div>
+                        <div class="dash-ovl-side">
+                            <div class="dash-ovl-stage dash-ovl-stage--chat"><iframe class="dash-ovl-preview" title="Chat overlay preview, with sample messages" loading="lazy"></iframe></div>
+                            <p class="muted dash-ovl-note">The preview shows sample messages. On stream it shows your real chat.</p>
+                        <div class="dash-ovl-link">
+                            <input type="text" id="dash-obs-chat-overlay-url" readonly class="form-input" aria-label="Chat overlay link">
+                            <div class="dash-ovl-btns">
+                                <button type="button" class="btn btn-small btn-primary" data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link</button>
+                                <button type="button" class="btn btn-small" data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Open</button>
+                            </div>
+                        </div>
+                            <p class="dash-ovl-size"><i class="fa-solid fa-up-right-and-down-left-from-center" aria-hidden="true"></i> Size it 800 × 600. Want one stream slot only? Each slot has its own chat link under its Settings on <a href="/broadcast">Go live</a>.</p>
                         </div>
                     </div>
-                    <p class="muted" style="font-size:0.82rem;margin-bottom:0">Per-slot overlay URLs are available in each stream slot's Settings tab on the <a href="/broadcast">Broadcast page</a>.<br>Browser Source size: 800×600 is a good starting point. Background stays transparent.</p>
-                </div>
+                </section>
+
+                <section class="dash-card dash-ovl" id="dash-card-viewers" data-ovl="viewers" aria-labelledby="dash-ovl-viewers-h">
+                    <header class="dash-ovl-head"><h3 id="dash-ovl-viewers-h"><i class="fa-solid fa-eye" aria-hidden="true"></i> Viewer count</h3>
+                        <p class="muted">How many people watch you, on OpenVibe and every platform you restream to.</p></header>
+                    <div class="dash-ovl-body">
+                        <div class="dash-ovl-settings" role="group" aria-label="How the viewer count looks">
+                            <h4 class="dash-ovl-group">What to show</h4>
+                            <div class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Count</b></span>
+                                <div class="ovk-seg" role="radiogroup" aria-label="Count"><label><input type="radio" name="dash-ovl-show" value="total" checked><span>Total</span></label><label><input type="radio" name="dash-ovl-show" value="platforms"><span>Each platform</span></label></div></div>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Logos</b><small>OpenVibe's mark, and each platform's</small></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-logos" checked></label>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>The word “viewers”</b></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-label" checked></label>
+                            <h4 class="dash-ovl-group">Style</h4>
+                            <div class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Font</b></span>
+                                <div class="ovk-seg" role="radiogroup" aria-label="Font"><label><input type="radio" name="dash-ovl-font" value="clean" checked><span>Clean</span></label><label><input type="radio" name="dash-ovl-font" value="display"><span>Bold</span></label><label><input type="radio" name="dash-ovl-font" value="mono"><span>Mono</span></label></div></div>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Size <output data-ovl-out="dash-ovl-size">36 px</output></b></span>
+                                <input type="range" name="dash-ovl-size" min="20" max="80" step="2" value="36" data-unit=" px"></label>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Dark background</b></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-vbg"></label>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Text outline</b></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-vshadow" checked></label>
+                            <h4 class="dash-ovl-group">Position</h4>
+                            <div class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Align</b></span>
+                                <div class="ovk-seg" role="radiogroup" aria-label="Align"><label><input type="radio" name="dash-ovl-align" value="left" checked><span>Left</span></label><label><input type="radio" name="dash-ovl-align" value="center"><span>Center</span></label><label><input type="radio" name="dash-ovl-align" value="right"><span>Right</span></label></div></div>
+                        </div>
+                        <div class="dash-ovl-side">
+                            <div class="dash-ovl-stage"><iframe class="dash-ovl-preview" title="Viewer count preview, with sample numbers" loading="lazy"></iframe></div>
+                            <p class="muted dash-ovl-note">The preview shows sample numbers. On stream it counts your real viewers every 10 seconds, and hides while you are offline.</p>
+                        <div class="dash-ovl-link">
+                            <input type="text" id="dash-obs-viewers-url" readonly class="form-input" aria-label="Viewer count link">
+                            <div class="dash-ovl-btns">
+                                <button type="button" class="btn btn-small btn-primary" data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link</button>
+                                <button type="button" class="btn btn-small" data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Open</button>
+                            </div>
+                        </div>
+                            <p class="dash-ovl-size"><i class="fa-solid fa-up-right-and-down-left-from-center" aria-hidden="true"></i> Size it 420 × 120 for the total, or 420 × 340 for each platform. With Center or Right, it keeps to that edge of the box.</p>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="dash-card dash-ovl" id="dash-card-alerts" data-ovl="alerts" aria-labelledby="dash-ovl-alerts-h">
+                    <header class="dash-ovl-head"><h3 id="dash-ovl-alerts-h"><i class="fa-solid fa-bell" aria-hidden="true"></i> Alerts</h3>
+                        <p class="muted">A pop-up when someone follows, tips, subscribes or raids, and when a goal fills. It says who, and a big tip throws confetti.</p></header>
+                    <div class="dash-ovl-body">
+                        <div class="dash-ovl-settings" role="group" aria-label="How the alerts look">
+                            <h4 class="dash-ovl-group">Style</h4>
+                            <label class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Theme</b><small>The colours of any OpenVibe theme</small></span>
+                                <select name="dash-ovl-atheme" class="form-input dash-ovl-select"></select></label>
+                            <h4 class="dash-ovl-group">Position</h4>
+                            <div class="ovk-set-row dash-ovl-stack"><span class="ovk-set-text"><b>Where it pops up</b></span>
+                                <div class="ovk-seg" role="radiogroup" aria-label="Where it pops up"><label><input type="radio" name="dash-ovl-apos" value="top" checked><span>Top</span></label><label><input type="radio" name="dash-ovl-apos" value="bottom"><span>Bottom</span></label></div></div>
+                            <h4 class="dash-ovl-group">Try it on your stream</h4>
+                            <p class="muted dash-ovl-try-note">Once it's in your app, send yourself a test. Only you see it, nothing is charged.</p>
+                            <div class="dash-ovl-tests">
+                                <button type="button" class="btn btn-small" data-ovl-test="follow">Follow</button>
+                                <button type="button" class="btn btn-small" data-ovl-test="tip">Tip</button>
+                                <button type="button" class="btn btn-small" data-ovl-test="sub">Sub</button>
+                                <button type="button" class="btn btn-small" data-ovl-test="raid">Raid</button>
+                            </div>
+                        </div>
+                        <div class="dash-ovl-side">
+                            <div class="dash-ovl-stage dash-ovl-stage--wide"><iframe class="dash-ovl-preview" title="Alerts preview, with sample alerts" loading="lazy"></iframe></div>
+                            <p class="muted dash-ovl-note">The preview plays sample alerts. On stream they come from real follows, tips, subs and raids.</p>
+                            <div class="dash-ovl-link">
+                                <input type="text" id="dash-obs-alerts-url" readonly class="form-input" aria-label="Alerts link">
+                                <div class="dash-ovl-btns">
+                                    <button type="button" class="btn btn-small btn-primary" data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link</button>
+                                    <button type="button" class="btn btn-small" data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Open</button>
+                                </div>
+                            </div>
+                            <p class="dash-ovl-size"><i class="fa-solid fa-up-right-and-down-left-from-center" aria-hidden="true"></i> Size it 1920 × 1080, the whole screen. It stays clear until something happens.</p>
+                        </div>
+                    </div>
+                </section>
 
                 <!-- Scenes in your look (plan L45): Starting soon, Be right back, Thanks for watching, as browser sources. -->
                 <div class="dash-card" id="dash-card-scenes">
-                    <h3><i class="fa-solid fa-clapperboard"></i> Scenes</h3>
-                    <p class="muted" style="margin-bottom:12px">Full-screen scenes for OBS, in the theme you pick, with the OpenVibe mark arriving. Add each as a Browser Source at 1920&nbsp;&times;&nbsp;1080.</p>
+                    <h3><i class="fa-solid fa-clapperboard" aria-hidden="true"></i> Starting, break and ending screens</h3>
+                    <p class="muted" style="margin-bottom:12px">Full-screen pages for when you're off camera: <b>Starting soon</b> with a countdown, <b>Be right back</b>, and <b>Thanks for watching</b>. Pick a look, copy one, and add it as a browser source at 1920 × 1080.</p>
                     <div class="dash-scene-opts">
                         <label>Theme <select id="dash-scene-theme" onchange="updateDashScenes()"></select></label>
                         <label>Countdown <select id="dash-scene-in" onchange="updateDashScenes()"><option value="">None</option><option value="2">2 min</option><option value="5" selected>5 min</option><option value="10">10 min</option><option value="15">15 min</option></select></label>

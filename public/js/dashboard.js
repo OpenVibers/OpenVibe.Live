@@ -12,7 +12,9 @@ let activeStreams = [];
    modules (e.g. moderation) register their loader on window._dashTabLoaders. */
 const _DASH_TAB_CARDS = {
     home:       ['dash-card-profile', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
-    chatai:     ['dash-card-vibe', 'dash-aibot-card', 'dash-card-overlay', 'dash-card-scenes', 'dash-bench-stream', 'dash-card-chatlogs'],
+    chatai:     ['dash-card-vibe', 'dash-aibot-card', 'dash-bench-stream', 'dash-card-chatlogs'],
+    // 12-16 (the owner: "their own overlays tab"): everything you add to OBS or a phone app as a browser source.
+    overlays:   ['dash-card-ovl-guide', 'dash-card-overlay', 'dash-card-viewers', 'dash-card-alerts', 'dash-card-scenes'],
     moderation: [],  // injected by dashboard-moderation.js into #dash-grid-moderation
     controls:   ['dash-card-elements', 'dash-card-bot-embed', 'dash-card-tokens'],
     money:      ['dash-card-bucks', 'dash-card-goals', 'dash-card-tips-page', 'dash-powerchat-card'],
@@ -101,7 +103,8 @@ window.switchDashTab = switchDashTab;
 // Per-tab loaders (guarded so a missing fn never breaks the tab).
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
 window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
-window._dashTabLoaders.chatai = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); _call('loadAiViewers'); loadDashVibe(); };
+window._dashTabLoaders.chatai = () => { _call('loadAiViewers'); loadDashVibe(); };
+window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); };
 
 /* ── Vibe on stream (server/ai/vibe-voice.js, /api/vibe/settings) ─────────────────── */
 async function loadDashVibe() {
@@ -319,10 +322,152 @@ function copyStreamKey() {
     copyWords(key, 'Stream key copied!');
 }
 
-function getDashObsOverlayUrl() {
+/* ── On your stream (12-16, the owner for finditfixit on IRL Pro): chat and the viewer count, each one link for OBS or a
+   phone app with its look in the link, chosen on the card and seen in the viewer count's preview. ── */
+function dashOverlayUrl(kind) {
     if (!currentUser?.username) return '';
-    return `${window.location.origin}/overlay/chat/${encodeURIComponent(currentUser.username)}`;
+    const card = document.querySelector(`.dash-ovl[data-ovl="${kind}"]`);
+    const field = (name) => card?.querySelector(`[name="${name}"]`);
+    const picked = (name) => card?.querySelector(`[name="${name}"]:checked`)?.value;
+    const off = (name) => field(name) && !field(name).checked;
+    const user = encodeURIComponent(currentUser.username);
+    const q = new URLSearchParams();
+    if (kind === 'chat') {
+        // The chat overlay's own defaults (public/obs/chat.html): fade 30 s, 40 messages, 32 px, no band, an outline.
+        const fade = picked('dash-ovl-fade') || '30';
+        const max = field('dash-ovl-max')?.value || '40';
+        const size = field('dash-ovl-fontsize')?.value || '32';
+        if (fade !== '30') q.set('fade', fade);
+        if (max !== '40') q.set('max', max);
+        if (size !== '32') q.set('fontsize', size);
+        if (field('dash-ovl-bg')?.checked) q.set('bg', '0b0f17b3');
+        if (off('dash-ovl-shadow')) q.set('shadow', '0');
+        return `${window.location.origin}/overlay/chat/${user}${q.toString() ? `?${q}` : ''}`;
+    }
+    if (kind === 'alerts') {
+        // The alerts' defaults (public/obs/alerts.html): the Vibe theme, at the top.
+        const theme = field('dash-ovl-atheme')?.value;
+        if (theme && theme !== 'vibe') q.set('theme', theme);
+        if (picked('dash-ovl-apos') === 'bottom') q.set('pos', 'bottom');
+        return `${window.location.origin}/obs/alerts/${user}${q.toString() ? `?${q}` : ''}`;
+    }
+    // The viewer count's defaults (public/obs/viewers.html): total, logos, the word, Clean, 36 px, an outline, left.
+    if (picked('dash-ovl-show') === 'platforms') q.set('show', 'platforms');
+    if (off('dash-ovl-logos')) q.set('logos', '0');
+    if (off('dash-ovl-label')) q.set('label', '0');
+    const font = picked('dash-ovl-font');
+    if (font && font !== 'clean') q.set('font', font);
+    const size = field('dash-ovl-size')?.value || '36';
+    if (size !== '36') q.set('size', size);
+    if (field('dash-ovl-vbg')?.checked) q.set('bg', '1');
+    if (off('dash-ovl-vshadow')) q.set('shadow', '0');
+    const align = picked('dash-ovl-align');
+    if (align && align !== 'left') q.set('align', align);
+    return `${window.location.origin}/obs/viewers/${user}${q.toString() ? `?${q}` : ''}`;
 }
+
+// A preview frame shows the overlay with sample content (demo=1); the viewer count's stage takes its content's height.
+const withDemo = (url) => `${url}${url.includes('?') ? '&' : '?'}demo=1`;
+function setPreview(card, url) {
+    const frame = card?.querySelector('.dash-ovl-preview');
+    if (!frame || !url) return;
+    const demo = withDemo(url);
+    if (frame.dataset.src !== demo) { frame.dataset.src = demo; frame.src = demo; }
+}
+function fitViewerPreview() {
+    const card = document.querySelector('.dash-ovl[data-ovl="viewers"]');
+    const stage = card?.querySelector('.dash-ovl-stage');
+    const frame = card?.querySelector('.dash-ovl-preview');
+    try {
+        const box = frame?.contentDocument?.getElementById('vc');
+        if (!stage || !box) return;
+        const h = Math.ceil(box.getBoundingClientRect().bottom) + 20;
+        if (h > 40) stage.style.height = `${Math.max(96, Math.min(h, 420))}px`;
+    } catch { /* not loaded yet */ }
+}
+
+function updateDashOverlays() {
+    for (const out of document.querySelectorAll('.dash-ovl [data-ovl-out]')) {
+        const input = document.querySelector(`.dash-ovl [name="${out.dataset.ovlOut}"]`);
+        if (input) out.textContent = `${input.value}${input.dataset.unit || ''}`;
+    }
+    const chatUrl = dashOverlayUrl('chat');
+    const chat = document.getElementById('dash-obs-chat-overlay-url');
+    if (chat) chat.value = chatUrl;
+    setPreview(document.querySelector('.dash-ovl[data-ovl="chat"]'), chatUrl);
+    const themePick = document.querySelector('.dash-ovl [name="dash-ovl-atheme"]');
+    if (themePick && !themePick.options.length) {
+        // The same themes as the screens card: every OpenVibe theme, yours chosen first.
+        const themes = (window.OpenVibeThemeLoader && window.OpenVibeThemeLoader.THEMES) || { vibe: {} };
+        const mine = (window.OpenVibeThemeLoader && window.OpenVibeThemeLoader.getCurrent && window.OpenVibeThemeLoader.getCurrent()) || 'vibe';
+        Object.keys(themes).sort().forEach((id) => { const o = document.createElement('option'); o.value = id; o.textContent = id.split('-').map((w) => w[0].toUpperCase() + w.slice(1)).join(' '); themePick.appendChild(o); });
+        themePick.value = themes[mine] ? mine : 'vibe';
+    }
+    const alertsUrl = dashOverlayUrl('alerts');
+    const alerts = document.getElementById('dash-obs-alerts-url');
+    if (alerts) alerts.value = alertsUrl;
+    setPreview(document.querySelector('.dash-ovl[data-ovl="alerts"]'), alertsUrl);
+    const viewersUrl = dashOverlayUrl('viewers');
+    const viewers = document.getElementById('dash-obs-viewers-url');
+    if (viewers) viewers.value = viewersUrl;
+    setPreview(document.querySelector('.dash-ovl[data-ovl="viewers"]'), viewersUrl);
+}
+
+// The guide's app picker: the steps for the app you use, remembered on this device.
+function initDashOverlayGuide() {
+    const guide = document.getElementById('dash-card-ovl-guide');
+    if (!guide || guide.dataset.ovlReady) return;
+    guide.dataset.ovlReady = '1';
+    let app = 'obs';
+    try { app = localStorage.getItem('ov-overlay-app') || 'obs'; } catch { /* private mode */ }
+    const radio = guide.querySelector(`input[name="dash-ovl-app"][value="${app}"]`) || guide.querySelector('input[name="dash-ovl-app"]');
+    if (radio) { radio.checked = true; guide.dataset.app = radio.value; }
+    guide.addEventListener('change', (e) => {
+        if (e.target.name !== 'dash-ovl-app') return;
+        guide.dataset.app = e.target.value;
+        try { localStorage.setItem('ov-overlay-app', e.target.value); } catch { /* private mode */ }
+    });
+}
+
+function initDashOverlays() {
+    initDashOverlayGuide();
+    for (const card of document.querySelectorAll('.dash-ovl')) {
+        if (card.dataset.ovlReady) continue;
+        card.dataset.ovlReady = '1';
+        const frame = card.querySelector('.dash-ovl-preview');
+        if (frame && card.dataset.ovl === 'viewers') frame.addEventListener('load', () => { setTimeout(fitViewerPreview, 250); setTimeout(fitViewerPreview, 900); });
+        // The chat preview draws the real 800 × 600 box and scales it to the stage's width.
+        const chatStage = card.dataset.ovl === 'chat' && card.querySelector('.dash-ovl-stage--chat');
+        if (chatStage && typeof ResizeObserver === 'function') {
+            new ResizeObserver(([e]) => { chatStage.style.setProperty('--ovl-scale', String(Math.max(0.2, (e.contentRect.width || 480) / 800))); }).observe(chatStage);
+        }
+        card.addEventListener('input', updateDashOverlays);
+        card.addEventListener('change', updateDashOverlays);
+        card.addEventListener('click', (e) => {
+            const kind = card.dataset.ovl;
+            if (e.target.closest('[data-ovl-copy]')) {
+                const url = dashOverlayUrl(kind);
+                if (!url) return toast('Sign in to get your link', 'error');
+                copyWords(url, kind === 'chat' ? 'Chat overlay link copied' : 'Viewer count link copied');
+            } else if (e.target.closest('[data-ovl-open]')) {
+                const url = dashOverlayUrl(kind);
+                if (url) window.open(url, '_blank', 'noopener');
+            } else if (e.target.closest('[data-ovl-test]')) {
+                // A sample into your own room only (server/overlay/routes.js): no money moves, nobody else sees it.
+                const btn = e.target.closest('[data-ovl-test]');
+                btn.disabled = true;
+                api('/overlay/test-alert', { method: 'POST', body: { kind: btn.dataset.ovlTest } })
+                    .then(() => toast(`Test ${btn.textContent.trim().toLowerCase()} sent. Look at your stream.`, 'success'))
+                    .catch((err) => toast(err?.message || 'The test did not send. Try again in a minute.', 'error'))
+                    .finally(() => { setTimeout(() => { btn.disabled = false; }, 1500); });
+            }
+        });
+    }
+    updateDashOverlays();
+}
+
+// The names the dashboard's stubs and older markup call (public/features.json).
+function getDashObsOverlayUrl() { return dashOverlayUrl('chat'); }
 
 /* ── Scenes in your look (plan L45): /obs/scene/<kind>/<username>?theme=…&in=… ── */
 const DASH_SCENES = [['starting', 'Starting soon', 'fa-hourglass-start'], ['brb', 'Be right back', 'fa-mug-hot'], ['ending', 'Thanks for watching', 'fa-hand']];
@@ -363,11 +508,7 @@ function updateDashScenes() {
     }));
 }
 
-function updateDashObsOverlayUrl() {
-    const input = document.getElementById('dash-obs-chat-overlay-url');
-    if (!input) return;
-    input.value = getDashObsOverlayUrl();
-}
+function updateDashObsOverlayUrl() { initDashOverlays(); }
 
 function copyDashObsOverlayUrl() {
     const url = getDashObsOverlayUrl();

@@ -1166,6 +1166,12 @@ app.get(/^\/obs\/alerts\/[A-Za-z0-9_.-]{1,40}\/?$/, (req, res) => {
     sendDocument(res, 'obs/alerts.html');
 });
 
+// The viewer count (12-16): the total across OpenVibe and every restream platform, or each platform with its logo.
+//   /obs/viewers/<username>[/<slot>]?show=total|platforms&logos=0&bg=1&size=<px>&label=0&align=left|center|right
+app.get(/^\/obs\/viewers\/[A-Za-z0-9_.-]{1,40}(?:\/[A-Za-z0-9_.-]{1,80})?\/?$/, (req, res) => {
+    sendDocument(res, 'obs/viewers.html');
+});
+
 // New overlay routes — per-slot and global
 app.get('/overlay/chat/:username/:slotIdOrSlug', (req, res) => {
     sendDocument(res, 'obs/chat.html');

@@ -22,6 +22,27 @@ Available scopes: `chat`, `read`, `stream`. (A vibe coding feed has its own key 
 
 See [API Tokens](api-tokens.md) for full details.
 
+## Overlays: chat, viewer count, alerts and screens
+
+The dashboard's **Overlays** tab (`/dashboard/overlays`) holds everything you add to your streaming app as a browser
+source. Its guide shows the steps for **OBS Studio**, **Streamlabs**, **IRL Pro** and other apps. Each overlay has a live
+preview with sample content; pick the look on the card, and the look is in the link, so copy it again after a change.
+
+- **Chat on your stream** (`/overlay/chat/<you>`): your chat from OpenVibe and every platform you restream to.
+  Messages fade after 15, 30 or 60 seconds (or never), how many stay on screen, the text size, a dark band for busy
+  video, and a text outline. Size the source
+  800 × 600. One stream slot only? Each slot has its own link under its Settings on Go live.
+- **Viewer count** (`/obs/viewers/<you>`): how many people watch, on OpenVibe and every platform you restream to,
+  updated every 10 seconds and hidden while you are offline. **Total** shows one number with the OpenVibe mark;
+  **Each platform** shows OpenVibe, RobotStreamer, Twitch, Kick and YouTube with their logos, and the total under them.
+  Size it 420 × 120 for the total or 420 × 340 for each platform. Link options: `show=platforms`, `logos=0`, `bg=1`,
+  `font=display|mono`, `size=<px>` (36 by default), `label=0`, `shadow=0`, `align=center|right`, `offline=show`;
+  add `/<slot>` after your name for one stream slot.
+- **Alerts** (`/obs/alerts/<you>`): a pop-up for follows, tips, subs, raids and goals, in any theme, at the top or
+  bottom. Size it 1920 × 1080. The card's test buttons send yourself a sample (only you see it, nothing is charged).
+- **Starting, break and ending screens** (`/obs/scene/<starting|brb|ending>/<you>`): full-screen pages for when
+  you're off camera, with a countdown on Starting soon. Size them 1920 × 1080.
+
 ## Vibe on stream
 
 The **Chat AI** tab's first card. Turn on **Listen for my call word** and say it on stream ("hey vibe" unless you set
