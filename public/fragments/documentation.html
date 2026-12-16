@@ -129,7 +129,7 @@
 └──────────────────────────────────────────────────────┘</code></pre>
 
 <h3>Event Flow: Stream Goes Live</h3>
-<pre><code>1. Streamer goes live (Go-Live API, RTMP, WHIP or the OpenRestream mirror)
+<pre><code>1. Streamer goes live (Go-Live API, RTMP, WHIP or the OpenRe.Stream mirror)
 2. OpenVibe.Live creates the stream record and publishes live.stream.started to OpenVibe.Events
 3. openvibe.network's Events consumer tells the streamer's followers (its own follows):
    inbox notification, Web Push (VAPID), email and Discord, at most once per streamer per window

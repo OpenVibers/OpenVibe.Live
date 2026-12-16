@@ -116,7 +116,7 @@
                         </ul>
                     </figure>
                 </div>
-                <p class="tour-out-note"><i class="fa-solid fa-circle-nodes" aria-hidden="true"></i><span>Powered by <a href="https://openre.stream" rel="noopener">openre.stream</a> and your OpenVibe account: switch sites on and off in one place. New ones keep arriving.</span></p>
+                <p class="tour-out-note"><i class="fa-solid fa-circle-nodes" aria-hidden="true"></i><span>Powered by <a href="https://openre.stream" rel="noopener" data-ov-site>OpenRe.Stream</a> and your OpenVibe account: switch sites on and off in one place. New ones keep arriving.</span></p>
                 <ul class="tour-features">${FEATURES.map(([i, t, s, c], k) => `<li class="tour-feat" style="--i:${k};--c:${c}"><span class="tour-feat-ico"><i class="${i.startsWith('fa-brands') ? i : 'fa-solid ' + i}" aria-hidden="true"></i></span><span class="tour-feat-txt"><b>${esc(t)}</b><small>${esc(s)}</small></span></li>`).join('')}</ul>
                 <!-- Filled by setupNextUp() in guides-live.js: the progress quest for signed-in streamers, the join
                      panel for everyone else. The link below is the no-JS fallback and what a crawler sees. -->
@@ -130,6 +130,9 @@
             if (typeof setupHeroNextUp === 'function') setupHeroNextUp(document.getElementById('hero-next-up'));
         };
         setTimeout(nextUp, 900); setTimeout(nextUp, 3500);
+        // OpenRe.Stream drawn as itself, its mark and its name (openvibe-shared 4.453.0 site chips; the owner, 12-16: "make it
+        // stand out better and have a clear/clean visual"). An older Shared leaves the link as words.
+        try { if (window.OpenVibeNavbar && typeof OpenVibeNavbar.upgradeSiteLinks === 'function') OpenVibeNavbar.upgradeSiteLinks(el); } catch { /* the link stays a link */ }
 
         const tour = el.querySelector('.tour');
         const flow = el.querySelector('.tour-flow');

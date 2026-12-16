@@ -1764,7 +1764,7 @@ router.get('/managed/:managedStreamId/profile', requireAuth, async (req, res) =>
         if (openreAuthority.authorityOf(ms) === 'openre') {
             const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
             Object.assign(body, { stream_key: null, whip_url_base: null, whip_url_source: null, whip_url_warning: null }, await openreAuthority.ingestFor(ms, subject).catch((err) => ({
-                ingest_authority: 'openre', stream_key_managed_by: 'openre', rtmp_url: null, whip_url: null, jsmpeg_url: null, stream_key_hint: `OpenRestream is unreachable (${err.message})`,
+                ingest_authority: 'openre', stream_key_managed_by: 'openre', rtmp_url: null, whip_url: null, jsmpeg_url: null, stream_key_hint: `OpenRe.Stream is unreachable (${err.message})`,
             })));
         }
         res.json(body);
@@ -2228,7 +2228,7 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
                 const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
                 return res.json(await openreAuthority.rotateFor(ms, subject));
             } catch (err) {
-                return res.status(502).json({ error: `Could not rotate the key on OpenRestream: ${err.message}` });
+                return res.status(502).json({ error: `Could not rotate the key on OpenRe.Stream: ${err.message}` });
             }
         }
 
@@ -2642,7 +2642,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
             endpoint = {
                 ...serverUrl,
                 streamKey: null,
-                streamKeyHint: ingest.stream_key_hint || 'Press Regenerate to get your OpenRestream stream key',
+                streamKeyHint: ingest.stream_key_hint || 'Press Regenerate to get your OpenRe.Stream stream key',
                 keyManagedBy: 'openre',
                 ...(stream.protocol === 'rtmp' ? { flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv` } : {}),
             };
@@ -2883,7 +2883,7 @@ router.get('/rtmp-proxy/:streamId.flv', async (req, res) => {
             url = `http://127.0.0.1:${nmsPort}/live/${flvKey}.flv`;
         }
 
-        if (req.destroyed) return undefined; // the viewer left while OpenRestream was asked
+        if (req.destroyed) return undefined; // the viewer left while OpenRe.Stream was asked
         const http = require('http');
         const upstream = http.get(url, (nmsRes) => {
             if (nmsRes.statusCode !== 200) {
