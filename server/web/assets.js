@@ -434,6 +434,7 @@ function fragment(name) {
  * A rewritten HTML document from public/, cached until the file or any asset hash changes.
  * Returns { html, version } — `version` changes whenever the output could have changed.
  */
+
 const docs = new Map(); // abs path -> { html, mtimeMs, gen, checkedAt, version }
 function document(relPath) {
     const file = path.resolve(PUBLIC_DIR, relPath);
@@ -449,7 +450,7 @@ function document(relPath) {
         manifest();
         if (cached.gen === generation) { cached.checkedAt = now; return cached; }
     }
-    const raw = fs.readFileSync(file, 'utf8');
+    let raw = fs.readFileSync(file, 'utf8');
     const refs = new Set();
     raw.replace(REF_RE, (m, q, urlPath) => { refs.add(urlPath); return m; });
     const html = rewriteHtml(raw);

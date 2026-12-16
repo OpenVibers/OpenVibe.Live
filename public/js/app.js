@@ -1014,6 +1014,27 @@ function ovViewsBadge(n) {
     return `<span class="stream-card-viewers" title="${ovNumber(v)} view${v === 1 ? '' : 's'}"><i class="fa-solid fa-eye"></i><b>${label}</b></span>`;
 }
 
+// Views (Task 14, 12-16): a card's public number prefers Media's new counts.views, keeping view_count as the
+// fallback; never reads counts.real. ovViewAttr() gives a VOD/clip card its data-ov-view ref for impressions.
+function cardViews(it) {
+    const c = it && it.counts;
+    if (c && c.views != null && Number.isFinite(Number(c.views))) return Math.max(0, Number(c.views));
+    return it && it.view_count != null && Number.isFinite(Number(it.view_count)) ? Math.max(0, Number(it.view_count)) : null;
+}
+function ovViewAttr(kind, id) {
+    const n = String(id == null ? '' : id);
+    return (kind === 'clip' || kind === 'vod') && /^\d{1,15}$/.test(n) ? ` data-ov-view="media:${kind}:${n}"` : '';
+}
+// OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
+// with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).
+function whenOpenVibeViews(fn, tries) {
+    if (typeof fn !== 'function') return;
+    if (window.OpenVibeViews) { try { fn(window.OpenVibeViews); } catch (e) { /* counting is optional */ } return; }
+    const left = tries == null ? 80 : tries;
+    if (left <= 0) return;
+    setTimeout(function () { whenOpenVibeViews(fn, left - 1); }, 150);
+}
+
 function handleLinkClick(event, urlPath, replace = false) {
     if (isModifiedLinkClick(event)) return true;
     if (isOffSite(urlPath)) return true;   // the link's own href leaves Live

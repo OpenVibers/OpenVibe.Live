@@ -406,7 +406,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                     const pic = ls.thumbnail_url || v.thumbnail_url;
                     const bg = typeof _liveBg === 'function' ? _liveBg(pic) : '';
                     liveVodHtml += `
-                        <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''}${bg ? ` style="--live-bg:${esc(bg)}"` : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
+                        <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${ovViewAttr('vod', v.id)}${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''}${bg ? ` style="--live-bg:${esc(bg)}"` : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
                             <div class="stream-card-thumb">
                                 ${thumbImg(pic, 'fa-video', v.title, ls.thumbnail_url ? null : `/api/thumbnails/generate/vod/${v.id}`)}
                                 ${audioChip(v)}
@@ -428,7 +428,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
         const canManage = _channelCanManage(username);
         _selSetContext(canManage, () => _reloadChannelContent(username));
         vodsGrid.innerHTML = liveVodHtml + vods.map(v => _selWrap('vod', v.id, `
-            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(v) : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
+            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(v) : ''}${ovViewAttr('vod', v.id)} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
                 <div class="stream-card-thumb">
                     ${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`)}
                     ${_visBadge(v.visibility, v.is_public, canManage)}
@@ -513,7 +513,7 @@ function renderChannelClipsSection(username, clips, meta = {}) {
         const canManage = _channelCanManage(username);
         _selSetContext(canManage, () => _reloadChannelContent(username));
         clipsGrid.innerHTML = clips.map(cl => _selWrap('clip', cl.id, `
-            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
+            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
                 <div class="stream-card-thumb">
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
@@ -596,11 +596,11 @@ function _renderClipsTakenGrid(username, data) {
         return;
     }
     grid.innerHTML = clips.map(cl => _selWrap('clip', cl.id, `
-            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
+            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
                 <div class="stream-card-thumb">
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
-                    ${ovViewsBadge(cl.view_count)}
+                    ${ovViewsBadge(cardViews(cl))}
                     <span class="stream-card-duration">${formatDuration(cl.duration_seconds)}</span>
                 </div>
                 <div class="stream-card-info">
@@ -643,7 +643,7 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
 
     if (clips.length) {
         grid.innerHTML = clips.map(cl => `
-            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
+            <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
                 <div class="stream-card-thumb">
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
@@ -684,6 +684,7 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
         const href = `${videoHref('clip', Number(cl.id))}`;
         const card = document.createElement('a');
         card.className = 'stream-card';
+        card.setAttribute('data-ov-view', `media:clip:${Number(cl.id)}`);
         card.href = href;
         card.addEventListener('click', (event) => handleLinkClick(event, href));
         const thumb = document.createElement('div');
@@ -1057,6 +1058,13 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // The wallet pill shows this channel's points once they are known (Shared 4.212.0, `purse.streamer`): the
         // channel-points ledger keys a streamer by the owner's numeric user id, ch.user_id, and only now is it here.
         if (ch && currentChannelUsername === username && window.LiveNav) window.LiveNav.setStreamer(ch.user_id);
+        // One channel page view counts as one open (Task 14, 12-16); OpenVibeViews arrives with the shared navbar.
+        if (isNewChannel && typeof whenOpenVibeViews === 'function') {
+            whenOpenVibeViews(function (ov) {
+                if (currentChannelUsername !== username) return;
+                try { ov.open({ service: 'live', kind: 'channel', id: username }); } catch (e) { /* counting is optional */ }
+            });
+        }
         { const page = document.getElementById('page-channel'); if (page) page.classList.add('ch-data'); if (page && !page.classList.contains('ch-ready')) _channelReadyTimer = setTimeout(_channelReady, 2500); }
         // The tab says whose channel this is, as the server-rendered <title> did (a live stream
         // replaces it with the stream's title in activateChannelStream).
@@ -1071,7 +1079,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const clips = data.clips || [];
         const clipsOfStreams = data.clipsOfStreams || [];
         // About's "Latest videos" / "Popular clips" rows reuse what this load already fetched.
-        _aboutRecent = { username, vods: vods.slice(0, 8), clips: clipsOfStreams.slice().sort((a, b) => (b.view_count || 0) - (a.view_count || 0)).slice(0, 8) };
+        _aboutRecent = { username, vods: vods.slice(0, 8), clips: clipsOfStreams.slice().sort((a, b) => (cardViews(b) || 0) - (cardViews(a) || 0)).slice(0, 8) };
         _renderAboutRecent();
         const managedStreams = data.managed_streams || [];
         const liveStreams = streams.filter(s => s && s.is_live);
@@ -3723,8 +3731,8 @@ function _aboutRowCard(kind, it) {
     const isVod = kind === 'vod';
     const href = isVod ? `${videoHref('vod', it.id)}` : `${videoHref('clip', it.id)}`;
     const gen = isVod ? `/api/thumbnails/generate/vod/${it.id}` : `/api/thumbnails/generate/clip/${it.id}`;
-    const views = Number(it.view_count || 0);
-    return `<a class="ch-about-card" href="${href}" onclick="return handleLinkClick(event, '${href}')">
+    const views = Number(cardViews(it) || 0);
+    return `<a class="ch-about-card"${ovViewAttr(kind, it.id)} href="${href}" onclick="return handleLinkClick(event, '${href}')">
         <span class="ch-about-card-thumb">${thumbImg(it.thumbnail_url, isVod ? 'fa-video' : 'fa-scissors', it.title, gen)}${it.duration_seconds ? `<span class="ch-about-card-dur">${formatDuration(it.duration_seconds)}</span>` : ''}</span>
         <span class="ch-about-card-title">${esc(it.title || (isVod ? 'Stream' : 'Clip'))}</span>
         <span class="ch-about-card-meta">${ovNumber(views)} view${views === 1 ? '' : 's'} · ${timeAgo(it.created_at)}</span>
@@ -4406,12 +4414,12 @@ function _renderOfflineScreen(ch, data) {
         // layout/organization overhaul"; on a phone the avatar, name and "Offline" pill took 230 px saying it twice).
         if (v && v.id) {
             const href = videoHref('vod', v.id);
-            const views = Number(v.view_count || 0);
+            const views = Number((typeof cardViews === 'function' ? cardViews(v) : (v && v.counts && v.counts.views != null ? v.counts.views : v && v.view_count)) || 0);
             const meta = [secs ? formatDuration(secs) : '', views ? `${typeof _fmtCount === 'function' ? _fmtCount(views) : views} ${views === 1 ? 'view' : 'views'}` : '',
                 (v.ended_at || v.created_at) ? timeAgo(v.ended_at || v.created_at) : ''].filter(Boolean).map((x) => esc(String(x))).join(' · ');
             host.innerHTML = `<div class="ch-offline-default ch-offline-default--hero">
             <p class="ch-offline-state"><span class="ch-offline-dot" aria-hidden="true"></span>Offline${when}</p>
-            <a class="ch-last-hero" href="${href}" onclick="return handleLinkClick(event, '${href}')">
+            <a class="ch-last-hero"${typeof ovViewAttr === 'function' ? ovViewAttr('vod', v.id) : ''} href="${href}" onclick="return handleLinkClick(event, '${href}')">
                 <span class="ch-last-hero-thumb">${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`).replace('loading="lazy"', 'fetchpriority="high"')}
                     <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play"></i></span>
                     ${secs ? `<span class="ch-last-hero-dur">${esc(formatDuration(secs))}</span>` : ''}</span>
@@ -4590,7 +4598,7 @@ function _offlineTopCard(kind, item) {
     const icon = isVod ? 'fa-video' : 'fa-scissors';
     const label = isVod ? 'VOD' : 'Clip';
     const thumbGen = isVod ? `/api/thumbnails/generate/vod/${item.id}` : `/api/thumbnails/generate/clip/${item.id}`;
-    return `<a class="off-top-card" href="${href}" onclick="return handleLinkClick(event, '${href}')">
+    return `<a class="off-top-card"${ovViewAttr(kind, item.id)} href="${href}" onclick="return handleLinkClick(event, '${href}')">
         <div class="off-top-thumb">
             ${thumbImg(item.thumbnail_url, icon, item.title, thumbGen).replace('loading="lazy"', 'fetchpriority="high"')}
             <span class="off-top-rank">#1 ${label}</span>
@@ -4599,7 +4607,7 @@ function _offlineTopCard(kind, item) {
         <div class="off-top-info">
             <div class="off-top-title">${esc(item.title || label)}</div>
             <div class="off-top-meta">
-                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(item.view_count || 0) : (item.view_count || 0)}</span>
+                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>
                 <span class="off-top-dot">·</span>
                 <span>${timeAgo(item.created_at)}</span>
             </div>

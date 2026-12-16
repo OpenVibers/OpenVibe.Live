@@ -98,19 +98,21 @@ function _qs(query) {
 }
 
 /**
- * The one view store's numbers for a batch of refs ({ service, kind, id }), from Media's public
- * GET /api/v1/views/counts. No token needed: the counters are public. An unreachable Media answers {} (a card
- * without a view count), never an error: a page must still render.
- * → { "media:vod:12": { views, engaged, previews, preview_share, peak_concurrent }, … }
+ * The one view store's numbers for a batch of refs ({ service, kind, id }), from Media's
+ * GET /api/v1/views/counts. The public answer needs no token; with `real: true` Live's service token (audience
+ * openvibe.media) asks Media for counts.real as well — only after Live has checked the caller owns the items
+ * (Task 14, 12-16). An unreachable Media answers {} (a card without a view count), never an error.
+ * → { "media:vod:12": { views, peak_concurrent, real? }, … }
  */
-async function viewCounts(refs, { timeoutMs = 4000 } = {}) {
+async function viewCounts(refs, { timeoutMs = 4000, real = false } = {}) {
     const list = (Array.isArray(refs) ? refs : [refs]).filter((r) => r && r.service && r.kind && r.id != null).slice(0, 50);
     if (!list.length) return {};
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-        const url = `${MEDIA_URL}/api/v1/views/counts?refs=${encodeURIComponent(JSON.stringify(list))}`;
-        const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: ctrl.signal });
+        const url = `${MEDIA_URL}/api/v1/views/counts?refs=${encodeURIComponent(JSON.stringify(list))}${real ? '&real=1' : ''}`;
+        const headers = { Accept: 'application/json', ...(real ? await _authHeader() : {}) };
+        const res = await fetch(url, { headers, signal: ctrl.signal });
         if (!res.ok) return {};
         const body = await res.json();
         return body && body.counts && typeof body.counts === 'object' ? body.counts : {};

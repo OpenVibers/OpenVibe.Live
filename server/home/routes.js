@@ -10,6 +10,7 @@
  *              site_settings), with a rich static fallback so the hero is always lively.
  */
 'use strict';
+const { takeViews, viewTotal } = require('../media-proxy/views-shape');
 const express = require('express');
 const db = require('../db/database');
 const { can } = require('../auth/permissions');
@@ -60,8 +61,8 @@ const MEDIA_POOL_TTL_MS = 30_000;
 async function _mediaContent() {
     if (Date.now() - _mediaPool.at < MEDIA_POOL_TTL_MS) return _mediaPool;
     const [vods, clips, pastes] = await Promise.all([
-        media.listVods({ limit: 12 }, { whole: true }).then(r => r?.vods || (Array.isArray(r) ? r : [])).catch(() => _mediaPool.vods),
-        media.listClips({ limit: 12 }).then(r => r?.clips || (Array.isArray(r) ? r : [])).catch(() => _mediaPool.clips),
+        media.listVods({ limit: 12 }, { whole: true }).then(r => (r?.vods || (Array.isArray(r) ? r : [])).map((v) => takeViews(v))).catch(() => _mediaPool.vods),
+        media.listClips({ limit: 12 }).then(r => (r?.clips || (Array.isArray(r) ? r : [])).map((c) => takeViews(c))).catch(() => _mediaPool.clips),
         require('../pastes-client').listPastes({ limit: 12, visibility: 'public' }).then(r => r?.pastes || (Array.isArray(r) ? r : [])).catch(() => _mediaPool.pastes),
     ]);
     _mediaPool = { vods, clips, pastes, at: Date.now() };
@@ -697,7 +698,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
             const all = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => (c.status === 'ready' || !c.status) && (c.visibility == null || c.visibility === 'public') && (c.channel_user_id || c.user_id) !== exclude);
             const weekAgo = Date.now() - 7 * 86400000;
             const fresh = all.filter(c => Date.parse(String(c.created_at || '').replace(' ', 'T') + 'Z') >= weekAgo);
-            clips = (fresh.length >= 4 ? fresh : all).slice(0, 8).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: Number(c.view_count) || 0, username: c.streamer_username || c.channel_username || c.username || null, display_name: c.streamer_display_name || c.channel_display_name || c.display_name || null, created_at: c.created_at, fresh: fresh.length >= 4 }));
+            clips = (fresh.length >= 4 ? fresh : all).slice(0, 8).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), username: c.streamer_username || c.channel_username || c.username || null, display_name: c.streamer_display_name || c.channel_display_name || c.display_name || null, created_at: c.created_at, fresh: fresh.length >= 4 }));
         } catch { clips = []; }
         let recaps = [];
         try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude); } catch { recaps = []; }

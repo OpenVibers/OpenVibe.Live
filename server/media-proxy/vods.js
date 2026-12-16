@@ -8,6 +8,7 @@
  * authority and ./access decides who may see a private VOD.
  */
 'use strict';
+const { takeViews, splitCounts, viewTotal } = require('./views-shape');
 const express = require('express');
 const multer = require('multer');
 const db = require('../db/database');
@@ -167,7 +168,7 @@ async function usernameToUserId(query) {
     const q = { ...query };
     // Public lists only. Media honours these for the app key, which every call through here carries,
     // so a browser adding ?include_private=1 listed anyone's private VODs. Owner lists live on /mine.
-    delete q.include_private; delete q.include_unlisted;
+    delete q.include_private; delete q.include_unlisted; delete q.real;
     const username = String(q.username || '').trim();
     delete q.username;
     if (username) {
@@ -355,7 +356,7 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
 router.get('/', optionalAuth, async (req, res) => {
     try {
         const out = await media.listVods(await usernameToUserId(req.query), { whole: true });
-        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(v => !isGhostVod(v)).map(withUserFields)));
+        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(v => !isGhostVod(v)).map(withUserFields))).map((v) => takeViews(v));
         res.json({
             vods,
             total: out?.total ?? vods.length,
@@ -374,8 +375,8 @@ router.get('/mine', requireAuth, async (req, res) => {
     try {
         // App-key call (not the user's JWT): Live already authenticated the owner,
         // and Media only honors include_private for the owning app.
-        const out = await media.listVods({ ...req.query, user_id: req.user.id, include_private: 1 });
-        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(v => !isGhostVod(v)).map(withUserFields)));
+        const out = await media.listVods({ ...req.query, user_id: req.user.id, include_private: 1, real: 1 });
+        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(v => !isGhostVod(v)).map(withUserFields))).map((v) => takeViews(v, { owner: true }));
         res.json({ vods, total: out?.total ?? vods.length, limit: out?.limit ?? vods.length, offset: out?.offset ?? 0 });
     } catch (err) {
         mediaErr(res, err, 'Failed to list VODs');
@@ -512,7 +513,7 @@ async function privateStreamClips(req, vod) {
         const co = await media.listClips({ stream_id: vod.stream_id, include_private: 1, order: 'views', limit: 24 });
         return (co?.clips || (Array.isArray(co) ? co : []))
             .filter((c) => c.visibility === 'private' && (c.status === 'ready' || !c.status))
-            .map((c) => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, start_time: c.start_time, view_count: Number(c.view_count) || 0, by: c.display_name || c.username || null, created_at: c.created_at }));
+            .map((c) => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, start_time: c.start_time, view_count: viewTotal(c), by: c.display_name || c.username || null, created_at: c.created_at }));
     } catch { return []; }
 }
 
@@ -569,7 +570,7 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
             // page is its first part's VOD, and a clip cut from a later part (stream 2795: VOD 6025 and 6026)
             // belongs to that page (the same list the VOD detail route answers, by stream).
             const co = await media.listClips(vod.stream_id ? { stream_id: vod.stream_id, order: 'views', limit: 12 } : { vod_id: id, order: 'views', limit: 12 });
-            clips = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => c.status === 'ready' || !c.status).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, start_time: c.start_time, view_count: Number(c.view_count) || 0, by: c.display_name || c.username || null, created_at: c.created_at }));
+            clips = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => c.status === 'ready' || !c.status).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, start_time: c.start_time, view_count: viewTotal(c), by: c.display_name || c.username || null, created_at: c.created_at }));
         } catch { clips = []; }
         // The recording's private clips: Media's public list has none of them, and the streamer (or staff)
         // must still find them on the recording's page. They never go into the shared cache below.
@@ -577,7 +578,7 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         let recap = null;
         try { const r = stream ? await require('../recap/recap').getRecap(stream.id) : null; if (r) recap = { stream_id: stream.id, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null }; } catch { recap = null; }
         const data = {
-            vod: { id: vod.id, title: vod.title, thumbnail_url: vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null, duration_seconds: vod.duration_seconds || vod.duration || 0, view_count: Number(vod.view_count) || 0, created_at: vod.created_at, visibility: vod.visibility || 'public', is_recording: !!vod.is_recording },
+            vod: { id: vod.id, title: vod.title, thumbnail_url: vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null, duration_seconds: vod.duration_seconds || vod.duration || 0, view_count: viewTotal(vod), created_at: vod.created_at, visibility: vod.visibility || 'public', is_recording: !!vod.is_recording },
             stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: stream.ai_category || stream.category || null, protocol: stream.protocol, is_live: !!stream.is_live } : null,
             streamer: streamer ? { id: streamer.id, username: streamer.username, display_name: streamer.display_name || streamer.username, avatar_url: streamer.avatar_url || null, profile_color: streamer.profile_color || null } : null,
             stats, clips, recap,
@@ -691,7 +692,16 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
         vod.comment_count = comments;
         // The one view store (Media, POST /api/v1/views): views and engaged viewers for this recording page.
-        try { vod.counts = (await media.viewCounts([{ service: 'media', kind: 'vod', id: String(vod.id) }]))[`media:vod:${vod.id}`] || null; } catch { vod.counts = null; }
+        // Views (Task 14): public counts for everyone; the owner's own recording also gets real numbers under
+        // views_real (counts.real never leaves the server).
+        const owner = !!(req.user && Number(req.user.id) === Number(vod.user_id));
+        try {
+            const c = (await media.viewCounts([{ service: 'media', kind: 'vod', id: String(vod.id) }], { real: owner }))[`media:vod:${vod.id}`] || null;
+            const shaped = splitCounts(c, { owner });
+            vod.counts = shaped.counts;
+            if (shaped.views_real) vod.views_real = shaped.views_real; else delete vod.views_real;
+        } catch { vod.counts = null; delete vod.views_real; }
+        for (const c of clips) takeViews(c);
         res.json({ vod, clips });
     } catch {
         res.status(500).json({ error: 'Failed to get VOD' });
