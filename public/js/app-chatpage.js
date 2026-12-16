@@ -39,10 +39,15 @@ function _chatAppMount() {
     frame.setAttribute('allow', 'microphone; camera; display-capture; autoplay; clipboard-write; fullscreen');
     frame.referrerPolicy = 'origin';
     frame.src = `${CHAT_APP_ORIGIN}/embed/app?path=${encodeURIComponent('/')}`;
+    // Waiting is the mark's (12-16): the frame stays out of sight until Chat's own page says hello, then fades in.
     const wait = document.createElement('p');
     wait.className = 'chat-app-wait';
     wait.setAttribute('role', 'status');
-    wait.textContent = 'Opening OpenVibe.Chat…';
+    const mark = document.createElement('span');
+    mark.className = 'ov-mark'; mark.setAttribute('data-state', 'busy'); mark.setAttribute('data-size', '44'); mark.setAttribute('aria-hidden', 'true');
+    const words = document.createElement('span');
+    words.textContent = 'Opening chat';
+    wait.append(mark, words);
     wrap.append(frame, wait);
     layout.insertBefore(wrap, main);
     layout.classList.add('is-app');
@@ -53,6 +58,12 @@ function _chatAppMount() {
         window.addEventListener('message', _chatAppOnMessage);
         // Another account (or signing out): the frame opens again as that person.
         window.addEventListener('openvibe-auth-changed', () => { if (_chatApp && !_chatApp.failed && _chatApp.frame.isConnected) _chatApp.frame.src = _chatApp.frame.src; });
+        // Another theme picked while the chat is open: the frame takes it too.
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+            let soon = 0;
+            new MutationObserver(() => { clearTimeout(soon); soon = setTimeout(() => _chatAppSendTheme(), 120); })
+                .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'style'] });
+        }
     }
     // The token Chat holds lasts an hour: a fresh one every half hour, besides the one each page gets when it opens.
     _chatApp.refresh = setInterval(() => _chatAppSendToken(), 30 * 60 * 1000);
@@ -68,12 +79,39 @@ function _chatAppSendToken(target) {
     try { win.postMessage({ type: 'ov-chat-token', token }, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
 }
 
+/* The page's look, for the frame (12-16, the owner: "feels less like an iframe and lazily thrown in … more built into the
+   site and page", "make everything blend in better"): the theme's colours as this page has them, light or dark, and
+   blend, so Chat lets this page's background show through (OpenVibe.Chat public/web/embed-app.js 'ov-chat-theme'). */
+const CHAT_APP_THEME_VARS = ['--bg-primary', '--bg-secondary', '--bg-tertiary', '--bg-card', '--bg-hover', '--text-primary', '--text-secondary',
+    '--text-muted', '--border', '--border-color', '--accent', '--accent-light', '--accent-strong', '--accent-hover', '--on-accent',
+    '--on-accent-strong', '--danger', '--danger-text', '--success', '--success-text', '--warning', '--warning-text'];
+function _chatAppLook() {
+    if (typeof getComputedStyle !== 'function' || !document.documentElement) return null;
+    const cs = getComputedStyle(document.documentElement);
+    const vars = {};
+    CHAT_APP_THEME_VARS.forEach((k) => { const v = cs.getPropertyValue(k).trim(); if (v && v.length <= 200) vars[k] = v; });
+    if (!vars['--border-color'] && vars['--border']) vars['--border-color'] = vars['--border'];
+    const scheme = /dark/.test(cs.colorScheme || '') && !/light/.test(cs.colorScheme || '') ? 'dark'
+        : (/light/.test(cs.colorScheme || '') && !/dark/.test(cs.colorScheme || '') ? 'light' : (document.documentElement.classList.contains('light') ? 'light' : 'dark'));
+    return { type: 'ov-chat-theme', vars, scheme, blend: true };
+}
+function _chatAppSendTheme(target) {
+    if (!_chatApp || _chatApp.failed) return;
+    const win = target || (_chatApp.frame && _chatApp.frame.contentWindow);
+    const look = _chatAppLook();
+    if (!win || !look) return;
+    try { win.postMessage(look, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
+}
+
 function _chatAppOnMessage(e) {
     if (!_chatApp || _chatApp.failed || e.origin !== CHAT_APP_ORIGIN || !e.data || typeof e.data !== 'object') return;
     if (_chatApp.frame && e.source !== _chatApp.frame.contentWindow) return;
     if (e.data.type === 'ov-chat-hello') {
         clearTimeout(_chatApp.timer);
+        _chatAppSendTheme(e.source);
         _chatAppSendToken(e.source);
+        // Chat's own page (not the sign-in step) is up: it fades in, in this page's look.
+        if (e.data.path && !/^\/embed\//.test(String(e.data.path))) _chatApp.wrap.classList.add('is-ready');
         return;
     }
     // "Sign in" inside Chat: Live's own sign-in, then the frame gets the token (12-11, never a sign-in inside the frame).
@@ -84,7 +122,7 @@ function _chatAppOnMessage(e) {
     if (e.data.type === 'ov-chat-ready') {
         // Sent a token but the frame is not signed in: this browser keeps no cookie in a frame. Live's own chat, then.
         if (_chatApp.sent && !e.data.signed_in) { _chatAppFallback('not signed in'); return; }
-        _chatApp.wrap.classList.add('is-ready');
+        // Shown once Chat's own page says hello (above), not this sign-in step's page.
     }
 }
 
