@@ -9,7 +9,7 @@ const path = require('path');
 const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'public', 'js', f), 'utf8');
 const home = read('app-home.js');
 const cards = read('context-cards.js');
-assert.ok(home.includes('<h3 class="star-name"><a href="${esc(path)}" onclick="return handleLinkClick(event, \'${esc(path)}\')">${name}${s.username && s.display_name && s.display_name.trim().toLowerCase() !== String(s.username).toLowerCase() ?'),
+assert.ok(home.includes('<h3 class="star-name"><a href="${esc(path)}" onclick="return handleLinkClick(event, \'${esc(path)}\')"><span${nameAttr}>${name}</span>${s.username && s.display_name && s.display_name.trim().toLowerCase() !== String(s.username).toLowerCase() ?'),
     'the Star card: the name, the handle only when it is a different name');
 assert.ok(home.includes('const name = esc(s.display_name || s.username);'));
 assert.ok(!home.includes("esc('@' + s.username)"), 'never the @handle as the Star card name');

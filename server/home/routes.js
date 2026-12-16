@@ -441,6 +441,8 @@ router.get('/star', async (req, res) => {
                 rotates: !String(await db.getSetting('star_streamer_pinned') || '').trim(),
             },
         };
+        // Their network subject: the Star card's name wears what they have equipped (12-16).
+        await require('../auth/identity-sync').attachSubjects([data.star]);
         _starCache = { at: Date.now(), key: uname.toLowerCase(), data };
         res.json(data);
     } catch (err) {
