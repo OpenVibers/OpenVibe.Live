@@ -30,6 +30,9 @@
         }
 
         html { scroll-behavior: smooth; }
+        /* Every link readable on the page and its cards (12-16, UI note #1359: one fell back to the browser's blue, 2.07:1). */
+        a { color: var(--accent-l); }
+        a:hover { color: #c4b5fd; }
         body {
             background: var(--bg);
             color: var(--text);
@@ -125,8 +128,8 @@
             font-weight: 600;
             color: var(--text);
         }
-        .contact-card .value a { color: var(--accent); }
-        .contact-card .value a:hover { color: var(--accent-l); }
+        .contact-card .value a { color: var(--accent-l); }
+        .contact-card .value a:hover { color: #c4b5fd; }
 
         /* ── Ordered / unordered lists ── */
         ol, ul {
@@ -198,8 +201,8 @@
             align-items: center;
             gap: 6px 12px;
         }
-        .page-footer a { color: var(--accent); text-decoration: none; }
-        .page-footer a:hover { color: var(--accent-l); }
+        .page-footer a { color: var(--accent-l); text-decoration: none; }
+        .page-footer a:hover { color: #c4b5fd; }
         .page-footer .sep { color: var(--border); }
     </style>
 <!-- The OpenVibe glyphs draw every fa- icon here (no Font Awesome since 2026-11-01). -->
