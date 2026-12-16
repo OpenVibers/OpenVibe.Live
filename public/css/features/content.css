@@ -101,6 +101,7 @@
 .cf-chip[aria-pressed="true"] { background: var(--accent-strong, var(--accent, #3472d8)); border-color: var(--accent-strong, var(--accent, #3472d8)); color: var(--on-accent-strong, var(--on-accent, #fff)); }
 .cf-wrap--ai .cf-chip[aria-pressed="true"] { background: var(--cf-ai-fill); border-color: transparent; color: #fff; }
 .cf-chip:focus-visible, .cf-seg button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.cf-chip-break { display: none; }
 
 .cf-sorts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cf-seg {
@@ -530,6 +531,14 @@ a.cf-recap-band:hover .cf-recap-sub { text-decoration: underline; text-underline
 }
 /* Design rule 201 (the owner, 11-14): a page starts within 12 px of the bar, 8 px on a phone. */
 @media (max-width: 640px) { .cf-wrap { padding-top: 8px; } }
+/* 12-16 (UI note #1394, the recheck of #1200): the rail still cut Recaps mid-word and hid Made by people, and a fade is
+   no visible control. Where the five chips do not fit one line they take two, three over two (never one alone, #708):
+   /moments needs 551 px of row, /content 461 (12 px gutters, 24 px spare for fonts). */
+@media (max-width: 599px) {
+    .cf-chips { flex-wrap: wrap; row-gap: 4px; overflow: visible; -webkit-mask-image: none !important; mask-image: none !important; }
+    .cf-chip-break:not(.cf-chip-break--narrow) { display: block; flex-basis: 100%; height: 0; }
+}
+@media (max-width: 509px) { .cf-chip-break--narrow { display: block; flex-basis: 100%; height: 0; } }
 
 /* 11-28: the site's footer waits for a feed's end (content-feed.js marks the page while more pages load by themselves),
    so a page loading above it never pushes it out of view (tablet CLS 0.58-1.0 on /moments, /vods, /content). */
