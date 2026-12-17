@@ -79,13 +79,20 @@ forces strict behavior. Live does not receive Network's switch automatically.
 
 Every bare `GET` or `HEAD /@name` still asks Network first. Only an unsupported
 selector (400 or a valid current projection without the legacy marker), service
-authentication unavailable (including 401/403), transport failures, timeouts or
-5xx may use the existing local channel or account page. This preserves the
-normal SEO, shell and hydration with no redirect, no cache and no inferred
-identity. Different-owner history can only veto; it cannot select a destination.
-Missing, ambiguous, banned or conflicting local records, a Network 404 or
-explicit negative, and malformed guarded responses cannot use this exception.
-It never applies to `/u/`, `ov_subject`, subpaths, actions or writes.
+authentication unavailable (including 401/403), transport failures, timeouts,
+429 or 5xx (including 502) may use the existing local channel or account page.
+This preserves normal SEO, shell and hydration with no redirect or inferred
+identity and no caching. Different-owner history can veto but not select a destination.
+Missing, deleted, ambiguous, banned or conflicting local records, explicit
+negative decisions and malformed guarded responses cannot use this exception.
+
+A Network 404 intentionally does not distinguish an unknown name from a
+suppressed or reused one. In this pre-reuse window only, a genuinely Live-only
+page can still render on 404. It must have one eligible local owner, no Network
+link (including pending subject backfill), no matching Network link elsewhere
+or subject projection, and no other historical owner. Do not infer ownership
+from the 404 or retry via public name discovery. Neither exception applies to
+`/u/`, `ov_subject`, subpaths, actions or writes.
 
 **In the same GO that enables renames/reuse, strict mode goes first.** Verify
 the guarded Network resolver and grant. Set `LIVE_LEGACY_PROFILE_STRICT=1` on

@@ -508,7 +508,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
             delete process.env.NETWORK_USERNAME_ENABLED;
             delete process.env.LIVE_NETWORK_HANDLES;
             delete process.env.LIVE_LEGACY_PROFILE_STRICT;
-            for (reply of [400, 503]) {
+            for (reply of [400, 404, 429, 502, 503]) {
                 assert.strictEqual(titleOf(await request('/@alice', 200)), 'Alice (@alice) — OpenVibe.Live');
                 await request('/@Alice/?sub=cancel', 200, 'HEAD');
             }
@@ -529,7 +529,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
             process.env.LIVE_NETWORK_HANDLES = '0';
             const baseline = await get('/@Alice/?sub=success');
             const legacy = { current: 'alice', subject_id: sid, network_id: 57, renamed: false };
-            for (reply of [400, 401, 403, legacy, 503, Object.assign(new Error('timeout'), { name: 'TimeoutError' }),
+            for (reply of [400, 401, 403, 404, 429, 502, legacy, 503, Object.assign(new Error('timeout'), { name: 'TimeoutError' }),
                 new TypeError('fetch failed', { cause: Object.assign(new Error('offline'), { code: 'ECONNREFUSED' }) })]) {
                 const body = await request('/@Alice/?sub=success', 200);
                 assert.strictEqual(titleOf(body), titleOf(baseline.body));
@@ -554,13 +554,35 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
             await request('/u/' + sid, 503);
             await db.run('UPDATE users SET is_banned = 1 WHERE id = 4');
             await request('/@bob', 404);
-            for (reply of [404, { ...legacy, legacy_link: false }, { ...legacy, banned: true }, { ...legacy, suppressed: true }]) {
+            reply = 404;
+            await request('/@not_here', 404);
+            await request('/@bob', 404);
+            await request('/@alice?ov_subject=' + sid, 404);
+            await request('/u/' + sid, 404);
+            await request('/@alice', 200);
+            reply = { ...legacy, legacy_link: false };
+            await request('/@alice', 404); // an explicit denial is never generic absence
+            reply = 404;
+            process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
+            await request('/@alice', 404);
+            delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+            await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, service_username) VALUES (3, 'twitch', '77', 'Alice')");
+            await request('/@alice', 200); // an unrelated platform is not a Network account
+            await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, service_username) VALUES (3, 'network', '57', 'Dave')");
+            await request('/@alice', 404); // a link without a subject is still a link
+            await request('/@dave', 404); // handle still associated with another account
+            await db.run("UPDATE users SET deleted_at = ov_now() WHERE id = 6");
+            await request('/@carol', 404);
+            await request('/@finditfixit', 200);
+            await db.run("INSERT INTO subject_projection (subject_id, revision, username, role) VALUES (?, 1, 'FindItFixIt', 'user')", [sid]);
+            await request('/@finditfixit', 404); // projection without a matching link
+            for (reply of [{ ...legacy, legacy_link: false }, { ...legacy, banned: true }, { ...legacy, suppressed: true }]) {
                 await request('/@alice', 404);
                 process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
                 await request('/@alice', 404);
                 delete process.env.LIVE_LEGACY_PROFILE_STRICT;
             }
-            for (reply of [429, new SyntaxError('bad JSON'),
+            for (reply of [new SyntaxError('bad JSON'),
                 { ...legacy, legacy_link: 'true' },
                 { ...legacy, legacy_link: true, subject_id: 'invalid' }]) await request('/@alice', 503);
         } finally {

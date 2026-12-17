@@ -122,23 +122,30 @@ function resolverUnavailable(err) {
     // N-1 rejects this single selector with 400. OAuth and the service-grant
     // middleware can return 400/401/403 before a person is looked up. A target
     // denial is always 404 or an explicit negative, never an auth failure.
-    return [400, 401, 403, 408].includes(err.status) || (err.status >= 500 && err.status < 600)
+    return [400, 401, 403, 408, 429].includes(err.status) || (err.status >= 500 && err.status < 600)
         || err.code === 'LIVE_NETWORK_UNCONFIGURED' || err.name === 'TimeoutError' || err.name === 'AbortError'
         || (err instanceof TypeError && NETWORK_FAILURES.has(err.cause?.code));
 }
 
-async function localPage(key, hint) {
+async function localPage(key, { hint, localOnly = false } = {}) {
     // History can veto a link, never select its destination. Reject ambiguous
     // rows and known bans or stale projections even if the authority is down.
-    const rows = await db.all(`SELECT u.is_banned, l.subject_id, l.service_user_id,
-            p.banned, p.username AS projected, p.subject_id AS projected_id
+    const rows = await db.all(`SELECT u.is_banned, u.deleted_at, l.subject_id, l.service_user_id,
+            p.banned, p.username AS projected, p.subject_id AS projected_id,
+            EXISTS (SELECT 1 FROM username_history h WHERE h.user_id IS DISTINCT FROM u.id
+                AND lower(u.username) IN (lower(h.old_username), lower(h.new_username))) AS other_owner,
+            EXISTS (SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
+                AND other.user_id != u.id AND lower(other.service_username) = lower(u.username)) AS other_link,
+            l.id IS NULL AND EXISTS (SELECT 1 FROM subject_projection s
+                WHERE lower(s.username) = lower(u.username)) AS unlinked_projection
         FROM users u LEFT JOIN linked_accounts l ON l.user_id = u.id AND l.service = 'network'
         LEFT JOIN subject_projection p ON p.subject_id = l.subject_id OR CAST(p.network_user_id AS text) = l.service_user_id
-        WHERE lower(u.username) = ? AND NOT EXISTS
-            (SELECT 1 FROM username_history h WHERE lower(h.old_username) = ? AND h.user_id IS DISTINCT FROM u.id)
-        LIMIT 2`, [key, key]);
+        WHERE lower(u.username) = ? LIMIT 2`, [key]);
     const [row] = rows;
-    if (rows.length !== 1 || row.is_banned || row.banned || (row.projected && row.projected.toLowerCase() !== key)) return null;
+    if (rows.length !== 1 || row.deleted_at != null || row.is_banned || row.banned
+        || row.other_owner || row.other_link || row.unlinked_projection) return null;
+    if (localOnly && row.service_user_id != null) return null; // even a link awaiting subject backfill
+    if (row.projected && row.projected.toLowerCase() !== key) return null;
     if (row.subject_id && row.projected_id && row.subject_id !== row.projected_id) return null;
     if (hint && (hint.renamed || (row.subject_id && row.subject_id !== hint.subject_id)
         || (row.service_user_id && row.service_user_id !== String(hint.network_id)))) return null;
@@ -156,7 +163,10 @@ async function profileTarget({ subject, name, allowLocal }) {
     try {
         rec = await require('../net/network-json').client().json({ path: '/internal/identity/resolve', query, timeoutMs: 1500, expectedStatus: 200 });
     } catch (err) {
-        if (err.status === 404) return null;
+        // Network deliberately returns the same 404 for unknown and ambiguous.
+        // Never override it for a Network account. A public, Live-only account
+        // can still render its own page before reuse, without a Network identity.
+        if (err.status === 404) return allowLocal ? localPage(key, { localOnly: true }) : null;
         if (allowLocal && resolverUnavailable(err)) return localPage(key);
         throw err;
     }
@@ -173,7 +183,7 @@ async function profileTarget({ subject, name, allowLocal }) {
         throw new Error('Invalid Network profile resolution');
     }
     if (!bound && rec.legacy_link !== true) {
-        if (allowLocal && !Object.hasOwn(rec, 'legacy_link')) return localPage(key, rec);
+        if (allowLocal && !Object.hasOwn(rec, 'legacy_link')) return localPage(key, { hint: rec });
         throw new Error('Missing Network legacy decision');
     }
     const row = await bySubject(sid, networkId);

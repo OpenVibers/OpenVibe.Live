@@ -20,6 +20,7 @@ console.warn = () => {};
     const unsafe = new Set();
     const calls = [];
     let offline = false, noMarker = false, missingToken = false, oldNetwork = false, stall = false;
+    let statusOverride = 0;
     let rejectOnce = false, dropped = 0, subjectOverride = {};
     const net = http.createServer((req, res) => {
         const { pathname, searchParams: params } = new URL(req.url, 'http://localhost');
@@ -27,6 +28,7 @@ console.warn = () => {};
         if (offline) return res.writeHead(503).end();
         if (stall) return; // the real resolver deadline must abort this loopback request
         if (pathname === '/internal/identity/resolve') {
+            if (statusOverride) return res.writeHead(statusOverride).end();
             if (rejectOnce || req.headers.authorization !== 'Bearer fixture') {
                 rejectOnce = false;
                 return res.writeHead(401).end();
@@ -150,6 +152,25 @@ console.warn = () => {};
         offline = true;
         assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
         offline = false;
+        for (statusOverride of [429, 502]) {
+            assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
+            await failsClosed(currentA, 503);
+            process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
+            await failsClosed('/@ann_latest', 503);
+            delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+        }
+        statusOverride = 404;
+        await failsClosed('/@ann_latest'); // linked
+        await failsClosed('/@bob'); // linked even without a subject
+        await add('localonly');
+        assert.deepStrictEqual(await get('/@LocalOnly?ref=old'), { status: 200, location: null, cache: 'no-store' });
+        await failsClosed('/@localonly?ov_subject=' + annSubject);
+        process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
+        await failsClosed('/@localonly');
+        delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+        await db.run("INSERT INTO username_history (user_id, old_username, new_username) VALUES (?, 'before', 'LocalOnly')", [bob]);
+        await failsClosed('/@localonly'); // another holder appears in the local audit trail
+        statusOverride = 0;
         process.env.LIVE_NETWORK_HANDLES = '0';
         missingToken = true;
         assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
