@@ -86,6 +86,28 @@ const stub = http.createServer((req, res) => {
     const st = published[1].payload.stats;
     assert.ok(st && ['peak_viewers', 'avg_viewers', 'unique_chatters', 'messages', 'watch_minutes'].every((k) => typeof st[k] === 'number' && st[k] >= 0), JSON.stringify(st));
     assert.deepStrictEqual(Object.keys(st).sort(), ['avg_viewers', 'messages', 'peak_viewers', 'unique_chatters', 'watch_minutes'], 'no people in it');
+    assert.strictEqual(published[1].payload.dataset_eligible, true, 'producer verifies public dataset eligibility');
+
+    // Dataset eligibility is Live's own verified fact: NSFW, test accounts, missing stable subjects, 18+ labels and
+    // private agent streams are false. The ended event always carries the boolean.
+    assert.strictEqual(streamEvents.datasetEligible({ content_labels: { labels: ['18+'] } }, 'usr_01J0000000000000000000000Z'), false, '18+ label is not dataset eligible');
+    assert.strictEqual(streamEvents.datasetEligible({ managed_kind: 'agent', agent_visibility: 'private' }, 'usr_01J0000000000000000000000Z'), false, 'private agent stream is not dataset eligible');
+    assert.strictEqual(streamEvents.datasetEligible({ managed_kind: 'agent', agent_visibility: 'public' }, 'usr_01J0000000000000000000000Z'), true, 'public agent stream is eligible');
+    const nsfw = await db.createStream({ user_id: 501, title: 'nsfw', is_nsfw: 1 });
+    await db.endStream(Number(nsfw.lastInsertRowid));
+    await outbox.flush();
+    assert.strictEqual(published.at(-1).payload.dataset_eligible, false, 'NSFW stream is not dataset eligible');
+    await d.prepare("INSERT INTO users (id, username, password_hash, is_test) OVERRIDING SYSTEM VALUE VALUES (502, 'probe', 'x', 1)").run();
+    await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (502, 'network', '78', 'usr_01J0000000000000000000001Z')").run();
+    const testStream = await db.createStream({ user_id: 502, title: 'test account' });
+    await db.endStream(Number(testStream.lastInsertRowid));
+    await outbox.flush();
+    assert.strictEqual(published.at(-1).payload.dataset_eligible, false, 'test account is not dataset eligible');
+    await d.prepare("INSERT INTO users (id, username, password_hash) OVERRIDING SYSTEM VALUE VALUES (503, 'nosubject', 'x')").run();
+    const noSubject = await db.createStream({ user_id: 503, title: 'no subject' });
+    await db.endStream(Number(noSubject.lastInsertRowid));
+    await outbox.flush();
+    assert.strictEqual(published.at(-1).payload.dataset_eligible, false, 'missing stable subject is not dataset eligible');
 
     // A rolled-back go-live leaves no event.
     await assert.rejects(d.tx(async () => { await db.createStream({ user_id: 501, title: 'rolled back' }); throw new Error('abort'); }), /abort/);
@@ -101,7 +123,7 @@ const stub = http.createServer((req, res) => {
     await d.prepare('UPDATE event_outbox SET next_attempt_at = 0').run();
     await outbox.flush();
     assert.strictEqual(await outbox.pending(), 0);
-    assert.strictEqual(published[2].payload.title, 'while down');
+    assert.strictEqual(published.at(-1).payload.title, 'while down');
 
     // Shutdown: after stop() the relay sends nothing; a stream that ends while the process drains is queued for
     // the next boot.
