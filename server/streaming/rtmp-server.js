@@ -272,6 +272,11 @@ class RTMPServer extends EventEmitter {
             const info = this.activeStreams.get(streamKey);
 
             if (info) {
+                // A publisher that sent media and left between two checks: its session's last look, made now, while
+                // node-media-server still has it (first-media.js). By session id: the key's entry may be a newer
+                // publisher's.
+                require('./first-media').noteRtmpSession(this.nms, id).catch(() => {});
+
                 // Stop VOD recording first (SIGINT → FFmpeg writes trailer → finalize)
                 recorder.stopRecording(info.streamId);
 

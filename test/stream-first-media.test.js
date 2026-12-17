@@ -14,8 +14,38 @@ console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 
 const db = require('../server/db/database');
 const first = require('../server/streaming/first-media');
+const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
 const { summarizeHistory } = require('../server/home/recent-facts');
+const http = require('http');
+const net = require('net');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitFor = async (fn, ms = 1000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(10); } };
+// An encoder request to the JSMPEG relay: a first chunk, then either a proper end or an abort (the socket is dropped).
+const post = (port, key, { abort = false } = {}) => new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/' + key, method: 'POST', agent: false, headers: { 'Content-Length': abort ? 4096 : 16 } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    req.on('error', () => resolve('error'));
+    req.write(Buffer.alloc(16, 1));
+    if (abort) setTimeout(() => { req.destroy(); resolve('aborted'); }, 30);
+    else req.end();
+});
+const freePort = () => new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+});
+const freePair = async () => {
+    for (let i = 0; i < 20; i++) {
+        const port = await freePort();
+        const next = await new Promise((resolve) => {
+            const s = net.createServer();
+            s.once('error', () => resolve(false));
+            s.listen(port + 1, '127.0.0.1', () => s.close(() => resolve(true)));
+        });
+        if (next) return port;
+    }
+    throw new Error('no free port pair');
+};
+const listening = (server) => (server.listening ? null : new Promise((resolve) => server.once('listening', resolve)));
 
 (async () => {
     await db.initDb();
@@ -72,6 +102,34 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     first.watchSfuProducer(`stream-${b}`, { getStats: async () => { throw new Error('never asked'); } });
     await sleep(40);
 
+    // The SFU, on ingress: a producer that sends one packet and leaves before the first byte-count poll is still seen.
+    const d = await stream(u1);
+    const heard = {};
+    const asked = [];
+    let polls = 0;
+    const quick = {
+        id: 'p4', kind: 'video', closed: false,
+        getStats: async () => { polls++; return [{ byteCount: 0 }]; },
+        on: (ev, fn) => { heard[ev] = fn; },
+        off: (ev, fn) => { if (heard[ev] === fn) delete heard[ev]; },
+        once() {},
+        enableTraceEvent: async (types) => { asked.push(types); },
+    };
+    first.watchSfuProducer('stream-' + d, quick, { everyMs: 5000 });
+    assert.deepStrictEqual(asked[0], ['rtp'], 'the producer is asked to report each packet it receives');
+    heard.trace({ type: 'rtp', direction: 'in', info: { rtpPacket: { payloadType: 127, size: 20, payloadSize: 0 }, isRtx: false } });
+    heard.trace({ type: 'keyframe', direction: 'in', info: {} });
+    heard.trace({ type: 'rtp', direction: 'out', info: { rtpPacket: { payloadType: 96, payloadSize: 100 } } });
+    heard.trace({ type: 'rtp', direction: 'in', info: null });
+    await sleep(20);
+    assert.strictEqual(await seenAt(d), null, 'padding only, another event, a sent packet and no packet are not media');
+    quick.closed = true;   // the source leaves before the first poll
+    heard.trace({ type: 'rtp', direction: 'in', info: { rtpPacket: { payloadType: 96, size: 1200, payloadSize: 1180 }, isRtx: false } });
+    assert.ok(await waitFor(() => seenAt(d)), 'the first real packet: the stream is a stream');
+    assert.strictEqual(polls, 0, 'seen on ingress, with no poll');
+    assert.strictEqual(heard.trace, undefined, 'the listener is removed');
+    assert.deepStrictEqual(asked[1], [], 'and no packet report is asked for any more');
+
     // RTMP: the publisher's session has a codec once its first packet of that kind is in.
     const e = await stream(u1, { protocol: 'rtmp' });
     const sessions = new Map([['sess-1', { audioCodec: 0, videoCodec: 0 }]]);
@@ -92,7 +150,35 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.strictEqual(asks, askedAt, 'the watch ends when the publisher is gone');
     assert.strictEqual(await seenAt(f), null);
 
-    // JSMPEG: the live stream of the key that got data; an ended one is not.
+    // RTMP, on ingress: a publisher that sends and leaves between two checks is seen by the last look as it leaves.
+    const i2 = await stream(u1, { protocol: 'rtmp' });
+    const one = new Map([['sess-3', { audioCodec: 0, videoCodec: 0 }]]);
+    const nmsOne = { getSession: (id) => one.get(id) || null };
+    first.watchRtmpSession(nmsOne, 'sess-3', i2, { everyMs: 5000 });
+    one.get('sess-3').videoCodec = 7;   // its first video packet arrives and it disconnects at once
+    assert.strictEqual(await first.noteRtmpSession(nmsOne, 'sess-3'), true, 'the last look as the publisher leaves sees it');
+    assert.ok(await seenAt(i2));
+    assert.strictEqual(await first.noteRtmpSession(nmsOne, 'sess-3'), false, 'once');
+    assert.strictEqual(await first.noteRtmpSession(nmsOne, 'nobody'), false, 'a session nobody watches');
+    // A publisher that already sent its first packet is noted at once.
+    const j2 = await stream(u1, { protocol: 'rtmp' });
+    first.watchRtmpSession({ getSession: () => ({ audioCodec: 10, videoCodec: 0 }) }, 'sess-4', j2, { everyMs: 5000 });
+    assert.ok(await waitFor(() => seenAt(j2)), 'a publisher that already sent its first packet');
+    // An encoder that reconnects: the first publisher sent nothing and left, the next one sends.
+    const k2 = await stream(u1, { protocol: 'rtmp' });
+    const two = new Map([['sess-5', { audioCodec: 0, videoCodec: 0 }]]);
+    const nmsTwo = { getSession: (id) => two.get(id) || null };
+    first.watchRtmpSession(nmsTwo, 'sess-5', k2, { everyMs: 10 });
+    await sleep(30);
+    assert.strictEqual(await first.noteRtmpSession(nmsTwo, 'sess-5'), false, 'the first publisher sent nothing');
+    two.delete('sess-5');
+    await sleep(30);
+    two.set('sess-6', { audioCodec: 7, videoCodec: 0 });
+    first.watchRtmpSession(nmsTwo, 'sess-6', k2, { everyMs: 10 });
+    assert.ok(await waitFor(() => seenAt(k2)), 'the next publisher of the stream: the stream is a stream');
+    assert.strictEqual(first._watching.size, 0, 'no publisher is left being watched');
+
+    // JSMPEG: the newest stream of the key that got data, live or not: an encoder that sends its first bytes and drops at once is still a stream that had media.
     const js = await slot(u1, 'js');
     const g = await stream(u1, { protocol: 'jsmpeg', ms: js, live: true });
     assert.strictEqual(await first.noteJsmpegKey(`js-key-${u1}`), true);
@@ -100,8 +186,41 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.strictEqual(await first.noteJsmpegKey('no-such-key'), false);
     const js2 = await slot(u2, 'js');
     const h = await stream(u2, { protocol: 'jsmpeg', ms: js2 });
-    assert.strictEqual(await first.noteJsmpegKey(`js-key-${u2}`), false, 'an ended stream is not noted');
-    assert.strictEqual(await seenAt(h), null);
+    assert.strictEqual(await first.noteJsmpegKey(`js-key-${u2}`), true, 'the newest stream of the key, ended or not');
+    assert.ok(await seenAt(h), 'and it is stamped');
+
+    // JSMPEG: one notifier per encoder request — its first chunk notes the key, its later chunks do not.
+    const js3 = await slot(u1, 'js3');
+    const once = first.jsmpegRequestNotifier('js3-key-' + u1);
+    once();
+    await sleep(30);
+    const m = await stream(u1, { protocol: 'jsmpeg', ms: js3 });
+    once();
+    await sleep(30);
+    assert.strictEqual(await seenAt(m), null, 'one request notes once');
+    first.jsmpegRequestNotifier('js3-key-' + u1)();
+    assert.ok(await waitFor(() => seenAt(m)), 'the next request has its own');
+    // The relay itself: an encoder that aborts can never leave the next request unobserved.
+    const js4 = await slot(u1, 'js4');
+    const key4 = 'js4-key-' + u1;
+    const relay = new JSMPEGRelay({ basePort: await freePair() });
+    const ports = relay.createChannel(key4);
+    await listening(relay.channels.get(key4).videoServer);
+    await listening(relay.channels.get(key4).audioServer);
+    const n1 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
+    await post(ports.videoPort, key4, { abort: true });
+    assert.ok(await waitFor(() => seenAt(n1)), 'the encoder that aborted had sent data: noted');
+    const n2 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
+    await post(ports.videoPort, key4);
+    assert.ok(await waitFor(() => seenAt(n2)), 'the next encoder request is watched on its own');
+    const js5 = await slot(u1, 'js5');
+    const key5 = 'js5-key-' + u1;
+    const ports5 = relay.createChannel(key5);
+    await listening(relay.channels.get(key5).audioServer);
+    const n3 = await stream(u1, { protocol: 'jsmpeg', ms: js5 });
+    await post(ports5.audioPort, key5);
+    assert.ok(await waitFor(() => seenAt(n3)), 'sound alone is media too');
+    relay.closeAll();
 
     // The card's numbers leave a stream that never started out; its row stays, marked.
     const now = Date.parse('2026-12-17T12:00:00Z');
@@ -120,7 +239,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(read('server/streaming/broadcast-server.js').includes("require('./first-media').watchSfuProducer(roomId, made.producer);"));
     assert.ok(read('server/streaming/whip-handler.js').includes("require('./first-media').watchSfuProducer(roomId, producer);"));
     assert.ok(read('server/streaming/rtmp-server.js').includes("require('./first-media').watchRtmpSession(this.nms, id, streamId);"));
-    assert.ok(read('server/streaming/jsmpeg-relay.js').includes("require('./first-media').noteJsmpegKey(streamKey)"));
+    const relaySrc = read('server/streaming/jsmpeg-relay.js');
+    assert.strictEqual(relaySrc.split("require('./first-media').jsmpegRequestNotifier(streamKey)").length - 1, 2, 'each encoder request, picture or sound, has its own notifier');
+    assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
+    assert.ok(read('server/streaming/rtmp-server.js').includes("require('./first-media').noteRtmpSession(this.nms, id)"));
+    assert.ok(read('server/streaming/first-media.js').includes("producer.enableTraceEvent(['rtp'])"), 'the SFU watch asks for each packet');
     assert.ok(read('server/openre/mirror.js').includes('await db.noteStreamMedia(streamId);'));
     assert.ok(read('server/openre/recording-link.js').includes('db.noteStreamMedia(streamId)'));
     const home = read('public/js/app-home.js');

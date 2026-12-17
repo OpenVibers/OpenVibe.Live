@@ -41,11 +41,12 @@ async function refusedByOpenre(streamKey) {
 }
 
 class JSMPEGRelay {
-    constructor() {
+    /** basePort: the first port pair (9710/9711 in production; a test gives it a free one). */
+    constructor({ basePort = 9710 } = {}) {
         /** @type {Map<string, { videoWss: WebSocket.Server, audioWss: WebSocket.Server, videoServer: http.Server, audioServer: http.Server }>} */
         this.channels = new Map();
-        this.nextVideoPort = 9710;
-        this.nextAudioPort = 9711;
+        this.nextVideoPort = basePort;
+        this.nextAudioPort = basePort + 1;
     }
 
     /**
@@ -66,14 +67,6 @@ class JSMPEGRelay {
 
         // Shared data tap set — restream manager registers callbacks here
         const dataTaps = new Set();
-        // First data for this key: the live JSMPEG stream of the key has media (streams.media_seen_at, migration 0055).
-        // Each POST is a new encoder connection, so the next one says it again (it may be another stream).
-        let mediaNoted = false;
-        const noteMedia = () => {
-            if (mediaNoted) return;
-            mediaNoted = true;
-            require('./first-media').noteJsmpegKey(streamKey).catch(() => {});
-        };
 
         // ── Video relay ──────────────────────────────────────
         const videoWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
@@ -81,6 +74,9 @@ class JSMPEGRelay {
             // FFmpeg sends MPEG1 data via HTTP POST
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
+                // This encoder request's first data: the stream of the key has media (streams.media_seen_at, migration
+                // 0055). One notifier per request, so an encoder that aborts can never leave the next one unobserved.
+                const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
                 req.on('data', (chunk) => {
                     noteMedia();
                     // Broadcast to WebSocket viewers
@@ -99,7 +95,6 @@ class JSMPEGRelay {
                     }
                 });
                 req.on('end', () => {
-                    mediaNoted = false;
                     res.writeHead(200);
                     res.end();
                 });
@@ -128,6 +123,8 @@ class JSMPEGRelay {
         const audioServer = http.createServer(async (req, res) => {
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
+                // This encoder request's first data (see the video relay): one notifier per request.
+                const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
                 req.on('data', (chunk) => {
                     noteMedia();
                     // Broadcast to WebSocket viewers
@@ -146,7 +143,6 @@ class JSMPEGRelay {
                     }
                 });
                 req.on('end', () => {
-                    mediaNoted = false;
                     res.writeHead(200);
                     res.end();
                 });
@@ -247,3 +243,4 @@ class JSMPEGRelay {
 }
 
 module.exports = new JSMPEGRelay();
+module.exports.JSMPEGRelay = JSMPEGRelay;
