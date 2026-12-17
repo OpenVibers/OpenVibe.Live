@@ -116,6 +116,7 @@
             /** Total time the picture stood still, including the freeze that is running now. */
             get freezeMs() { return freezeMs + (freezeStartedAt !== null ? Math.max(0, now() - freezeStartedAt) : 0); },
             get connected() { return connected; },
+            get hasFrame() { return hasFrame; },
             get stalledFor() { return now() - lastFrameAt; },
             get held() { return held; },
             get holdReason() { return holdReason; },
@@ -626,13 +627,17 @@
                 const packetsRose = pr !== null && lastPacketsReceived !== null && pr > lastPacketsReceived;
                 const fr = num(sample.framesReceived);
                 const framesReceivedRose = fr !== null && lastFramesReceived !== null && fr > lastFramesReceived;
-                // When available, complete encoded frames are evidence a decoder has work. Padding or RTX packets
-                // on a still screen are not. Without that counter, keep the RTP fallback for older browsers.
-                if (framesReceivedRose || (fr === null && packetsRose)) ladder.markPackets();
+                const emitted = num(sample.jitterBufferEmittedCount);
+                const previousEmitted = lastDelay?.jitterBufferEmittedCount;
+                const emittedRose = emitted !== null && previousEmitted != null && emitted > previousEmitted;
+                // After startup, demand actual video-frame progress. Packet counts alone include padding and RTX,
+                // even on browsers exposing neither frame counter. Startup can still use packets to probe sooner.
+                const videoProgress = framesReceivedRose || (fr === null && emittedRose) || (!ladder.hasFrame && packetsRose);
+                if (videoProgress) ladder.markPackets();
                 lastFramesReceived = fr;
                 if (pr !== null) lastPacketsReceived = pr;
-                // Held for a source that sends nothing: packets arriving again mean it is back.
-                if (packetsRose && held && holdReason === 'source-silent') hold(false);
+                // A silent source comes back when video returns, not when only padding returns.
+                if (videoProgress && held && holdReason === 'source-silent') hold(false);
                 const fd = num(sample.framesDecoded);
                 // The first sample is where the count starts, not a frame that arrived: a transport restarted by the ladder
                 // (startStage 2) must not be put back to the first step by it, and a wait for the source must not be lifted.

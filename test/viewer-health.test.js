@@ -695,7 +695,7 @@ const { WebSocket } = require('ws');
         rig.mon = VH.createMonitor({
             now: () => rig.t,
             isHidden: () => rig.hidden,
-            getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: rig.packets, framesDecoded: rig.frames }]]) }),
+            getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: rig.packets, framesDecoded: rig.frames, framesReceived: rig.packets / 50 }]]) }),
             send: (m) => rig.sent.push(m),
             restartTransport: () => { rig.restarts++; },
             rebuild: () => { rig.rebuilds++; },
@@ -716,7 +716,7 @@ function hiddenRig({ framesMove }) {
     rig.mon = VH.createMonitor({
         now: () => rig.t,
         isHidden: () => rig.hidden,
-        getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: rig.packets, framesDecoded: rig.frames }]]) }),
+        getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: rig.packets, framesDecoded: rig.frames, framesReceived: rig.packets / 50 }]]) }),
         send: (m) => rig.sent.push(m),
         restartTransport: () => { rig.restarts++; },
         rebuild: () => { rig.rebuilds++; },
@@ -909,6 +909,27 @@ function hiddenRig({ framesMove }) {
         }
         assert.deepEqual([r.asks(), r.restarts, r.rebuilds, r.mon.ladder.freezeCount], [0, 0, 0, 0]);
     });
+    await checkAsync('D25 without framesReceived, padding is quiet and emitted frames still trigger recovery', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        await r.step(0);
+        for (let i = 0; i < 75; i++) await r.step(1000, { packets: 5 });
+        assert.deepEqual([r.asks(), r.restarts, r.rebuilds, r.mon.ladder.freezeCount], [0, 0, 0, 0]);
+        await r.step(1000, { frames: 1, packets: 8 });
+        for (let i = 0; i < 20; i++) {
+            r.jitter.count++;
+            await r.step(1000);
+        }
+        assert.deepEqual([r.asks(), r.restarts, r.rebuilds], [3, 1, 1]);
+    });
+    await checkAsync('D25 without either frame counter, packet growth alone never rebuilds playing video', async () => {
+        const r = sourceRig();
+        r.sample.jitterBufferEmittedCount = undefined;
+        r.mon.connected();
+        await r.step(0);
+        for (let i = 0; i < 75; i++) await r.step(1000);
+        assert.deepEqual([r.asks(), r.restarts, r.rebuilds, r.mon.ladder.freezeCount], [0, 0, 0, 0]);
+    });
     await checkAsync('D25 complete video frames without a decode still recover after startup', async () => {
         const r = sourceRig();
         r.sample.framesReceived = r.frames;
@@ -937,6 +958,7 @@ function hiddenRig({ framesMove }) {
         r.mon.connected();
         await r.step(0, { frames: 30 });
         for (let i = 0; i < 40; i++) {
+            r.jitter.count += 30; // complete frames leave the buffer but the decoder produces none
             await r.step(1000);
             r.mon.sourceStatus('sending');   // what the server answers each ask
         }
@@ -968,6 +990,7 @@ function hiddenRig({ framesMove }) {
             r.mon.connected();
             let firstRestartAt = null;
             for (let i = 0; i < 60 && firstRestartAt === null; i++) {
+                r.jitter.count += 30;
                 await r.step(1000);
                 if (r.restarts) firstRestartAt = r.t;
             }
@@ -1018,7 +1041,10 @@ function hiddenRig({ framesMove }) {
         const r = sourceRig();
         r.mon.connected();
         await r.step(0, { frames: 30 });
-        for (let i = 0; i < 40; i++) await r.step(1000);   // frozen: three asks, a restart, a rebuild
+        for (let i = 0; i < 40; i++) {
+            r.jitter.count += 30;
+            await r.step(1000);   // frozen: three asks, a restart, a rebuild
+        }
         assert.deepEqual([r.asks(), r.restarts, r.rebuilds], [3, 1, 1]);
         // The ladder asked for the restart: the fresh transport goes straight to the rebuild step.
         r.freshTransport({ startStage: 2, restarts: 0 });
