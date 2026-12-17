@@ -1540,8 +1540,10 @@ const _HOME_STATS_TTL = 30 * 1000; // 30s memo for the windowed COUNTs
 
 // ── Viewer trend sampling (home hero sparkline) ──────────────
 // One row every ~5 minutes: total native viewers + live stream count.
-async function recordViewerSample() {
+async function recordViewerSample(viewers = null) {
     const r = await get(`SELECT COALESCE(SUM(viewer_count)::float8,0) AS v, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, n: 0 };
+    // The caller's count of everyone watching, every place counted (viewer-totals.js), when it has one.
+    if (Number.isFinite(viewers)) r.v = Math.max(0, viewers);
     await run('INSERT INTO viewer_samples (viewers, live_streams) VALUES (?, ?)', [r.v || 0, r.n || 0]);
     // A year of five-minute samples is ~105k small rows; it is what the "over time" charts for the
     // two live readings are drawn from.
@@ -1665,7 +1667,7 @@ async function getHomePulse() {
     // people (and the week before), the hours of live watched (five-minute viewer samples) and the hour most people
     // watch, the week's longest stream, the channel live on the most days and the one that gained the most followers.
     const person = 'COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0';
-    const [newPeople, newestPerson, watched, busiestHour, longestStream, mostDays, rising] = await Promise.all([
+    const [newPeople, newestPerson, watched, busiestHour, longestStream, mostDays, rising, peakCounts, peakBest] = await Promise.all([
         safe(() => get(`SELECT SUM(CASE WHEN u.created_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) AS week,
                 SUM(CASE WHEN u.created_at < datetime('now','-7 days') THEN 1 ELSE 0 END) AS before
             FROM users u WHERE u.created_at >= datetime('now','-14 days') AND ${person}`)),
@@ -1691,6 +1693,24 @@ async function getHomePulse() {
             FROM follows f JOIN users u ON u.id=f.streamer_id
             WHERE f.created_at >= datetime('now','-7 days') AND ${person}
             GROUP BY u.id, u.username ORDER BY follows DESC, MAX(f.created_at) DESC LIMIT 1`)),
+        // 12-16 (the owner: "more cool metrics to this"): streams that beat their channel's previous best (a channel's
+        // first stream has nothing to beat), this week and the week before, test and banned accounts left out.
+        safe(() => get(`SELECT SUM(CASE WHEN q.started_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) AS week,
+                SUM(CASE WHEN q.started_at < datetime('now','-7 days') THEN 1 ELSE 0 END) AS before
+            FROM (SELECT s.started_at, s.peak_viewers AS peak,
+                    (SELECT MAX(p.peak_viewers) FROM streams p WHERE p.user_id = s.user_id
+                        AND (p.started_at < s.started_at OR (p.started_at = s.started_at AND p.id < s.id)) AND COALESCE(p.is_nsfw,0)=0) AS prev_best
+                FROM streams s JOIN users u ON u.id = s.user_id
+                WHERE s.started_at >= datetime('now','-14 days') AND ${shown}) q
+            WHERE q.prev_best IS NOT NULL AND q.peak > q.prev_best AND q.peak > 0`)),
+        safe(() => get(`SELECT u.username, u.display_name, u.avatar_url, u.profile_color, s.title, s.peak_viewers AS peak,
+                (SELECT MAX(p.peak_viewers) FROM streams p WHERE p.user_id = s.user_id
+                    AND (p.started_at < s.started_at OR (p.started_at = s.started_at AND p.id < s.id)) AND COALESCE(p.is_nsfw,0)=0) AS prev_best
+            FROM streams s JOIN users u ON u.id = s.user_id
+            WHERE s.started_at >= datetime('now','-7 days') AND ${shown} AND s.peak_viewers > 0
+                AND s.peak_viewers > (SELECT MAX(p.peak_viewers) FROM streams p WHERE p.user_id = s.user_id
+                    AND (p.started_at < s.started_at OR (p.started_at = s.started_at AND p.id < s.id)) AND COALESCE(p.is_nsfw,0)=0)
+            ORDER BY s.peak_viewers DESC, s.started_at DESC LIMIT 1`)),
     ]);
     return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels,
         newPeople: newPeople && Number(newPeople.week) > 0 ? { count: Number(newPeople.week), before: Number(newPeople.before) || 0, newest: newestPerson || null } : null,
@@ -1698,7 +1718,8 @@ async function getHomePulse() {
         busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,
-        risingChannel: rising && Number(rising.follows) > 0 ? rising : null };
+        risingChannel: rising && Number(rising.follows) > 0 ? rising : null,
+        newPeaks: peakCounts && Number(peakCounts.week) > 0 ? { count: Number(peakCounts.week), before: Number(peakCounts.before) || 0, best: peakBest || null } : null };
 }
 
 // Nearest active goal per streamer (for Recently Online cards) — one query.

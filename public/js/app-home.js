@@ -1623,7 +1623,7 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.viewer_count, 'viewers watching', '/@' + encodeURIComponent(p.liveNow.username));
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, 'viewers watching', '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -1681,7 +1681,7 @@ function _renderHomePulse(p) {
         at.setUTCHours(Number(peakHour.hour_utc), 0, 0, 0);
         const local = at.toLocaleTimeString([], { hour: 'numeric' });
         add('BUSIEST HOUR', { name: 'This week' }, Number(peakHour.viewers),
-            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, '/', { icon: 'clock', big: local });
+            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, '/stats', { icon: 'clock', big: local });
     }
     const longest = p.longestStream;
     if (longest && longest.username && Number(longest.seconds) > 0) {
@@ -1698,6 +1698,28 @@ function _renderHomePulse(p) {
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
         add('RISING THIS WEEK', rising, Number(rising.follows), `new ${Number(rising.follows) === 1 ? 'follower' : 'followers'} this week`, '/@' + encodeURIComponent(rising.username));
+    }
+    // 12-16 (the owner: "more cool metrics to this"): first-time chatters, Chat's own count, beside the week before.
+    const firsts = p.firstChattersWeek;
+    if (firsts && Number(firsts.count) > 0) {
+        add('FIRST-TIME CHATTERS THIS WEEK', { name: 'Chat' }, Number(firsts.count),
+            [`${Number(firsts.count) === 1 ? 'person' : 'people'} chatted for the first time`, versus(firsts.count, firsts.before)].filter(Boolean).join(' · '), '/chat', { icon: 'chat' });
+    }
+    // 12-16 (the owner: "more cool metrics to this"): clips made (OpenVibe.Media's own count, never a frozen table)
+    // and streams that beat their channel's previous best, each beside the week before.
+    const clips = p.clipsWeek;
+    if (clips && Number(clips.count) > 0) {
+        add('CLIPS MADE THIS WEEK', { name: 'Clips' }, Number(clips.count),
+            ['clips made', versus(clips.count, clips.before)].filter(Boolean).join(' · '), '/clips', { icon: 'scissors' });
+    }
+    const peaks = p.newPeaks;
+    if (peaks && Number(peaks.count) > 0) {
+        const best = peaks.best && peaks.best.username ? peaks.best : null;
+        add('NEW PEAKS THIS WEEK', best || { name: 'Streams' }, Number(peaks.count),
+            [`${Number(peaks.count) === 1 ? 'stream' : 'streams'} beat their channel's best`,
+                best ? `biggest yet: ${plural(Number(best.peak) || 0, 'viewer', 'viewers')}` : '',
+                versus(peaks.count, peaks.before)].filter(Boolean).join(' · '),
+            best ? '/@' + encodeURIComponent(best.username) : '/', best ? {} : { icon: 'live' });
     }
     if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });

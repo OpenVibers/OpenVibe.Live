@@ -231,6 +231,8 @@ async function heroStats(timing) {
     const mark = (k, a) => { if (timing) timing[k] = Date.now() - a; };
     let a = Date.now();
     const stats = { ...await db.getHomeStats() };
+    // Everyone watching, every place counted: the same number as the studio and the live cards (viewer-totals.js).
+    try { stats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
     mark('db', a);
     // Media stats and the network coin ledger are independent upstream calls; they used to be awaited
     // one after the other, so a cold cache paid for both in sequence.
@@ -281,6 +283,7 @@ router.get('/featured', async (req, res) => {
         require('../media-proxy/live-preview').attach(live);
         require('../streaming/live-thumb-cadence').markListed(live.map((x) => x.id));
         if (!live.length) return res.json({ stream: null, count: 0 });
+        await require('../streaming/viewer-totals').attach(live);   // the same count as the studio and Live Now
         let idx = Math.floor(Date.now() / FEATURED_ROTATE_MS) % live.length;
         const not = parseInt(req.query.not, 10);
         if (not && live.length > 1) {
@@ -321,7 +324,8 @@ router.get('/stats-live', async (req, res) => {
     try {
         res.set('Cache-Control', 'public, max-age=5');
         if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json(_liveStats.data);
-        const s = await db.getHomeStats();
+        const s = { ...await db.getHomeStats() };
+        try { s.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
         const data = {
             liveNow: s.liveNow, viewersNow: s.viewersNow, weeklyActive: s.weeklyActive,
             users: s.users, weeklyVisitors: s.weeklyVisitors, anons: s.anons, chatMessages: s.chatMessages,
@@ -475,6 +479,17 @@ router.get('/pulse', async (req, res) => {
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
+    if (channels.length) {
+        // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
+        try {
+            const totals = await require('../streaming/viewer-totals').totalsById();
+            for (const c of channels) {
+                const t = totals.get(Number(c.stream_id));
+                c.total_viewer_count = t != null ? t : Number(c.viewer_count) || 0;
+            }
+            channels.sort((x, y) => y.total_viewer_count - x.total_viewer_count);
+        } catch { /* the stored counts */ }
+    }
     pulse.liveNow = channels[0] || null;
     pulse.busiestChat = null;
     if (channels.length) {
@@ -491,6 +506,25 @@ async function buildPulse() {
     // The last day's chat across the site (Chat's own numbers; outside chat mode they are zero and there is no card).
     const day = await require('../chat/chat-reads').windowStats({ since: Date.now() - 24 * 3600_000 }).catch(() => null);
     pulse.chatDay = day && Number(day.messages) > 0 ? { messages: Number(day.messages), chatters: Number(day.chatters) || 0 } : null;
+    // First-time chatters this week (12-16, the owner: "more cool metrics to this"): Chat's first-chats count over
+    // the last seven days beside the seven before. Chat not answering (or the read not deployed yet) is no card,
+    // never a zero.
+    const chattersNow = Date.now();
+    const [firstsWeek, firstsBefore] = await Promise.all([
+        require('../chat/chat-reads').firstChats({ since: chattersNow - 7 * 86400000, until: chattersNow }).catch(() => null),
+        require('../chat/chat-reads').firstChats({ since: chattersNow - 14 * 86400000, until: chattersNow - 7 * 86400000 }).catch(() => null),
+    ]);
+    pulse.firstChattersWeek = firstsWeek && firstsBefore ? { count: Number(firstsWeek.firsts) || 0, before: Number(firstsBefore.firsts) || 0 } : null;
+    // Clips made this week (12-16, the owner: "more cool metrics to this"): Media's daily clip series for this app,
+    // the last seven days beside the seven before it. Media not answering is no card, never a zero (frozen tables
+    // are never read; test/frozen-tables.test.js).
+    pulse.clipsWeek = null;
+    if (!require('../drill').enabled) {
+        try {
+            const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
+            if (series && Number.isFinite(Number(series.total))) pulse.clipsWeek = { count: Number(series.total), before: Number(series.prev_total) || 0 };
+        } catch { /* no card */ }
+    }
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
@@ -499,7 +533,7 @@ async function buildPulse() {
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
-        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel]);
+        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.newPeaks && pulse.newPeaks.best]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }
@@ -692,6 +726,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
         const media = require('../media-client');
         const strip = (s) => { if (!s) return s; const { stream_key, managed_stream_key, ...rest } = s; return rest; };
         const live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter(s => s.user_id !== exclude).slice(0, 6).map(strip);
+        await require('../streaming/viewer-totals').attach(live);
         let clips = [];
         try {
             const co = await media.listClips({ order: 'views', limit: 40 });
@@ -759,8 +794,14 @@ router.post('/star/rotate', requireAuth, async (req, res) => {
 let _samplerTimer = null;
 async function startViewerSampler() {
     if (_samplerTimer) return;
-    try { await db.recordViewerSample(); } catch { /* */ }
-    _samplerTimer = setInterval(async () => { try { await db.recordViewerSample(); } catch { /* */ } }, 5 * 60 * 1000);
+    // The samples are the baseline "Watching" is compared with, so they count the same way (viewer-totals.js).
+    const sample = async () => {
+        let viewers = null;
+        try { viewers = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ }
+        try { await db.recordViewerSample(viewers); } catch { /* */ }
+    };
+    await sample();
+    _samplerTimer = setInterval(sample, 5 * 60 * 1000);
     if (_samplerTimer.unref) _samplerTimer.unref();
     console.log('[Home] viewer sampler started (5m)');
 }

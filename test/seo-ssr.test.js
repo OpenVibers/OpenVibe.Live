@@ -136,6 +136,15 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     base = `http://127.0.0.1:${server.address().port}`;
     quiet('Server-rendered pages');
 
+    await check('verified profile pages use only the pinned Live account before hydration', async () => {
+        const pages = require('../server/seo/pages');
+        const identity = { userId: 3, username: 'alice', subject: 'usr_01JZ00000000000000000000D1' };
+        const meta = await pages._pageMeta('/@alice', { identity });
+        assert.ok(head(pages.render(meta, '/@alice')).includes('name="ov-channel-subject" content="' + identity.subject + '" data-channel="alice"'));
+        assert.strictEqual(await pages._pageMeta('/@bob', { identity }), null, 'not the new owner of a stale address');
+        assert.strictEqual(await pages._pageMeta('/@bob', { identity, query: { section: 'videos' } }), null);
+    });
+
     await check('/@alice: its own title, canonical, OG and JSON-LD for every client', async () => {
         for (const c of CLIENTS) {
             const r = await get('/@alice', c.headers);

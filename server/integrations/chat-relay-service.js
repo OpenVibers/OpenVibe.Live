@@ -483,7 +483,29 @@ class ChatRelayService {
      * own pre-retirement copy. A second line within Chat's short "first" cache window is deduped
      * in-process; the cached answer is dropped after the send so the next check sees Chat's record.
      */
+    /** A relayed "!sound [args]" that the channel has: Chat plays it as the relayed person. true when it was one. */
+    async _relaySoundCommand(delivery, bridge, prefixedUsername, color, extras, message) {
+        const trimmed = String(message || '').trim();
+        if (!trimmed.startsWith('!')) return false;
+        const parts = trimmed.split(/\s+/);
+        const scmd = parts[0].slice(1).toLowerCase();
+        if (!scmd) return false;
+        let stream = null;
+        try { stream = await db.getStreamById(bridge.streamId); } catch { return false; }
+        if (!stream?.user_id || !await chatReads.soundByCommand(stream.user_id, scmd)) return false;
+        await delivery.event({ kind: 'stream', id: bridge.streamId }, {
+            type: 'channel-sound', streamId: bridge.streamId, command: scmd, args: parts.slice(1).map((a) => a.slice(0, 120)).slice(0, 20),
+            relay: { username: prefixedUsername, role: 'external', profile_color: color, avatar_url: extras.avatar_url || null, sourcePlatform: bridge.platform },
+        });
+        return true;
+    }
+
     async _deliverToChat(delivery, bridge, username, prefixedUsername, color, extras, message) {
+        // A channel's !sound commands (and the ones with a picture) work for Twitch, Kick and YouTube chatters too, as
+        // they do for OpenVibe accounts and RobotStreamer (12-16, the owner: "users on other platforms … can't use
+        // emotes or sound commands"). A registered !sound is played by Chat, attributed to the relayed name, and its
+        // raw "!cmd" text is not mirrored as well — the same as a native chatter.
+        if (await this._relaySoundCommand(delivery, bridge, prefixedUsername, color, extras, message)) return;
         let first = false;
         let welcomeKey = null;
         try {

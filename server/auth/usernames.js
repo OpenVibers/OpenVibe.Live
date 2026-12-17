@@ -76,13 +76,14 @@ async function channelTarget(name, opts) {
 
 // A durable link is never translated through an unverified name. One Network
 // subject, one Live account. Refuse ambiguous data until an operator reconciles it.
-async function bySubject(subject) {
+async function bySubject(subject, networkId) {
     if (typeof subject !== 'string' || !SUBJECT_RE.test(subject)) return null;
-    const rows = await db.all(`SELECT u.id, u.username FROM linked_accounts l
+    const rows = await db.all(`SELECT u.id, u.username, l.service_user_id FROM linked_accounts l
         JOIN users u ON u.id = l.user_id WHERE l.service = 'network' AND l.subject_id = ?
         AND NOT EXISTS (SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
             AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id)) LIMIT 2`, [subject]);
-    return rows.length === 1 ? rows[0] : null;
+    if (rows.length !== 1 || (networkId != null && rows[0].service_user_id !== String(networkId))) return null;
+    return { id: rows[0].id, username: rows[0].username };
 }
 
 // Actions use the immutable ID observed on the page. N-1 clients may still name a
@@ -104,32 +105,67 @@ async function activeUser(name, expectedSubject) {
     return user;
 }
 
-/** Resolve before SEO or SPA HTML caches. This is staged so the registry and the
- * legacy link preflight can ship first. The old 301/history shortcut is gone in both modes.
+// A pasted /@name could be an old wallet link. Only Network knows whether the
+// name still identifies one owner. A current-name lookup is NOT a substitute.
+// Never cache or coalesce this decision with the public discovery endpoint.
+async function profileTarget({ subject, name }) {
+    if (subject != null && !SUBJECT_RE.test(subject)) return null;
+    const key = name?.toLowerCase();
+    const query = subject != null ? { subject_id: subject } : { legacy_username: key };
+    let rec;
+    try {
+        rec = await require('../net/network-json').client().json({ path: '/internal/identity/resolve', query, timeoutMs: 1500, expectedStatus: 200 });
+    } catch (err) {
+        if (err.status === 404) return null;
+        throw err;
+    }
+    if (rec?.deleted || rec?.banned) return null;
+    const bound = subject != null;
+    const current = bound ? rec?.username : rec?.current;
+    const networkId = bound ? rec?.network_user_id : rec?.network_id;
+    const sid = bound ? rec?.subject?.id : rec?.subject_id;
+    if (typeof current !== 'string' || !NAME_RE.test(current) || !Number.isSafeInteger(networkId) || networkId <= 0
+        || typeof sid !== 'string' || !SUBJECT_RE.test(sid)
+        || (bound ? rec.subject.type !== 'user' || sid !== subject
+            : rec.legacy_link !== true || rec.renamed !== (current.toLowerCase() !== key))) {
+        throw new Error('Invalid Network profile resolution');
+    }
+    const row = await bySubject(sid, networkId);
+    if (!row) return null;
+    const username = current.toLowerCase();
+    if (row.username.toLowerCase() !== username) throw new Error('Channel identity update pending');
+    if (bound && key && key !== username) return null; // delayed or stale redirect
+    return { username, userId: row.id, subject: sid };
+}
+
+/** Resolve before SEO or SPA caches. Saved profile URLs stay guarded on rollback;
+ * only unrelated stream/agent subpaths retain the staged handle lookup.
  */
 async function channelGuard(req, res, next) {
     if (!['GET', 'HEAD'].includes(req.method)) return next();
     const durable = /^\/u\/(usr_[0-9A-HJKMNP-TV-Z]{26})\/?$/.exec(req.path);
-    if (durable) {
-        res.set('Cache-Control', 'no-store');
-        try {
-            const current = await bySubject(durable[1]);
-            if (!current || !NAME_RE.test(current.username)) return res.status(404).type('text/plain').send('Channel not found');
-            const target = await channelTarget(current.username);
-            if (target?.userId === current.id && target.subject === durable[1]) return redirect(req, res, target.username);
-            return res.status(404).type('text/plain').send('Channel not found');
-        } catch {
-            return res.status(503).set('Retry-After', '5').type('text/plain').send('Channel temporarily unavailable');
-        }
-    }
-    if (process.env.LIVE_NETWORK_HANDLES !== '1') return next();
-    const m = /^\/@([A-Za-z0-9_]{3,24})(\/(?:[^/]+|agents\/ags_[0-9A-HJKMNP-TV-Z]{26}))?\/?$/.exec(req.path);
-    if (!m) return next();
+    // The SPA trims repeated slashes and leading @ signs too.
+    const m = /^\/+@+([A-Za-z0-9_]{3,24})(\/(?:[^/]+|agents\/ags_[0-9A-HJKMNP-TV-Z]{26}))?\/*$/.exec(req.path);
+    if (!durable && !m) return next();
+    const q = req.originalUrl.indexOf('?');
+    const params = new URLSearchParams(q >= 0 ? req.originalUrl.slice(q + 1) : '');
+    const pins = params.getAll('ov_subject');
+    const subpath = m?.[2] && !pins.length;
+    if (subpath && process.env.LIVE_NETWORK_HANDLES !== '1') return next();
     res.set('Cache-Control', 'no-store');
+    const missing = () => res.status(404).type('text/plain').send('Channel not found');
     try {
-        const target = await channelTarget(m[1]);
-        if (!target) return res.status(404).type('text/plain').send('Channel not found');
-        if (target.username !== m[1]) return redirect(req, res, target.username, m[2]);
+        if (!durable && pins.length > 1) return missing();
+        const target = subpath ? await channelTarget(m[1])
+            : await profileTarget({ subject: durable ? durable[1] : pins[0], name: m?.[1] });
+        if (!target) return missing();
+        if (durable || target.username !== m[1]) {
+            if (subpath) return redirect(req, res, target.username, m[2]);
+            // Pin the second hop, including aliases and payment-return queries.
+            // The /u/ path wins over any caller-supplied pins, even duplicates.
+            params.set('ov_subject', target.subject);
+            return res.redirect(302, '/@' + target.username + (m?.[2] || '') + '?' + params);
+        }
         req.liveIdentity = target;
         return next();
     } catch {

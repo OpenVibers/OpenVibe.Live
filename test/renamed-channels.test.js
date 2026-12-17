@@ -12,9 +12,33 @@ console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 console.warn = () => {};
 
 (async () => {
-    // Stub Network: GET /api/v1/users/names/:name
+    // Public discovery can resolve the new owner. Only the authenticated legacy
+    // resolver decides that an old unbound wallet URL is still unambiguous.
     const names = Object.create(null);
+    const unsafe = new Set();
+    const calls = [];
+    let offline = false, noMarker = false, missingToken = false, oldNetwork = false;
+    let rejectOnce = false, dropped = 0, subjectOverride = {};
     const net = http.createServer((req, res) => {
+        const { pathname, searchParams: params } = new URL(req.url, 'http://localhost');
+        calls.push(req.url);
+        if (offline) return res.writeHead(503).end();
+        if (pathname === '/internal/identity/resolve') {
+            if (rejectOnce || req.headers.authorization !== 'Bearer fixture') {
+                rejectOnce = false;
+                return res.writeHead(401).end();
+            }
+            const sid = params.get('subject_id'), key = params.get('legacy_username');
+            assert.strictEqual(params.size, 1);
+            if (oldNetwork && key) return res.writeHead(400).end();
+            const row = sid ? Object.values(names).find(x => x.subject_id === sid && !x.renamed)
+                : !unsafe.has(key) && names[key];
+            if (!row) return res.writeHead(404).end();
+            res.writeHead(200, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify(sid ? { subject: { type: 'user', id: sid },
+                username: row.current, network_user_id: row.network_id, banned: false, ...subjectOverride }
+                : { ...row, legacy_link: noMarker ? undefined : true }));
+        }
         const m = /^\/api\/v1\/users\/names\/([^/?]+)/.exec(req.url);
         const rec = m && names[decodeURIComponent(m[1]).toLowerCase()];
         res.writeHead(rec ? 200 : 404, { 'content-type': 'application/json' });
@@ -26,6 +50,13 @@ console.warn = () => {};
     const express = require('express');
     const db = require('../server/db/database');
     await db.initDb();
+    const principal = require('../server/net/network-principal');
+    principal.headersFor = async (path) => {
+        assert.strictEqual(path, '/internal/identity/resolve');
+        if (missingToken) throw new Error('missing fixture credential');
+        return { Authorization: 'Bearer fixture' };
+    };
+    principal.tokenRejected = () => { dropped++; };
     const usernames = require('../server/auth/usernames');
     const auth = require('../server/auth/auth');
     const pageStatus = require('../server/web/page-status');
@@ -38,11 +69,30 @@ console.warn = () => {};
 
     const app = express();
     app.use(usernames.channelGuard);
+    app.use((req, res, next) => {
+        if (req.liveIdentity) res.set('X-Test-Subject', req.liveIdentity.subject);
+        next();
+    });
     app.use('/api/streams', require('../server/streaming/routes'));
     app.get('*', pageStatus.spaFallback((res) => { res.type('html').send('<shell>'); return true; }));
     const srv = http.createServer(app);
     await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-    const get = (p) => fetch(`http://127.0.0.1:${srv.address().port}${p}`, { redirect: 'manual' }).then((r) => ({ status: r.status, location: r.headers.get('location'), cache: r.headers.get('cache-control') }));
+    const request = (p, method = 'GET') => fetch(`http://127.0.0.1:${srv.address().port}${p}`, { redirect: 'manual', method });
+    const get = (p) => request(p).then((r) => ({ status: r.status, location: r.headers.get('location'), cache: r.headers.get('cache-control') }));
+    const verifyLanding = async (url, sid) => {
+        const r = await request(url);
+        assert.strictEqual(r.status, 200, url);
+        assert.strictEqual(r.headers.get('cache-control'), 'no-store');
+        assert.strictEqual(r.headers.get('x-test-subject'), sid);
+    };
+    const failsClosed = async (url, status = 404, method = 'GET') => {
+        const r = await request(url, method);
+        assert.strictEqual(r.status, status, url);
+        assert.strictEqual(r.headers.get('location'), null);
+        assert.strictEqual(r.headers.get('x-test-subject'), null);
+        assert.strictEqual(r.headers.get('cache-control'), 'no-store');
+        assert.strictEqual(await r.text(), method === 'HEAD' ? '' : status === 404 ? 'Channel not found' : 'Channel temporarily unavailable');
+    };
     try {
         const annSubject = 'usr_01JZ00000000000000000000D1';
         const otherSubject = 'usr_01JZ00000000000000000000D2';
@@ -51,6 +101,16 @@ console.warn = () => {};
             network_user_id: 57, role: 'user', banned: false, revision, username: name, display_name: display });
         const session = () => auth.resolveNetworkUser({ sub: 57, subject_id: annSubject, username: 'ann_old', role: 'user' });
         assert.strictEqual((await session()).id, ann);
+        names.ann_old = { network_id: 57, subject_id: annSubject, current: 'ann_old', renamed: false };
+        await verifyLanding('/@ann_old', annSubject);
+        const original = await get('/u/' + annSubject);
+        assert.deepStrictEqual(original, { status: 302, location: '/@ann_old?ov_subject=' + annSubject, cache: 'no-store' });
+        await verifyLanding(original.location, annSubject);
+        assert.deepStrictEqual(calls.slice(-3), [
+            '/internal/identity/resolve?legacy_username=ann_old',
+            '/internal/identity/resolve?subject_id=' + annSubject,
+            '/internal/identity/resolve?subject_id=' + annSubject,
+        ]);
         assert.strictEqual(await event(1, 'ann_new', 'Ann_New'), 'updated');
         assert.strictEqual((await session()).username, 'ann_new', 'old token did not rename the channel');
         assert.strictEqual((await session()).display_name, 'Ann_New');
@@ -67,9 +127,36 @@ console.warn = () => {};
         names.ann_old = { network_id: 57, subject_id: annSubject, current: 'ann_latest', renamed: true };
         names.ann_latest = { ...names.ann_old, renamed: false };
         assert.deepStrictEqual(await get('/@Ann_Old/slot2?ref=hat'), { status: 302, location: '/@ann_latest/slot2?ref=hat', cache: 'no-store' });
-        assert.deepStrictEqual(await get('/@Ann_Latest'), { status: 302, location: '/@ann_latest', cache: 'no-store' });
-        assert.strictEqual((await get('/@ann_latest')).status, 200);
-        assert.deepStrictEqual(await get(`/u/${annSubject}?ref=hat`), { status: 302, location: '/@ann_latest?ref=hat', cache: 'no-store' });
+        const currentA = '/@ann_latest?ov_subject=' + annSubject;
+        assert.deepStrictEqual(await get('/@Ann_Latest'), { status: 302, location: currentA, cache: 'no-store' });
+        await verifyLanding('/@ann_latest', annSubject);
+        const held = await get('/@Ann_Old/?sub=success');
+        assert.deepStrictEqual(held, { status: 302, location: '/@ann_latest?sub=success&ov_subject=' + annSubject, cache: 'no-store' });
+        await verifyLanding(held.location, annSubject);
+        assert.deepStrictEqual(await get(`/u/${annSubject}?ref=hat&ov_subject=${otherSubject}&ov_subject=x`),
+            { status: 302, location: '/@ann_latest?ref=hat&ov_subject=' + annSubject, cache: 'no-store' });
+        await failsClosed(original.location);
+        rejectOnce = true;
+        await verifyLanding('/@ann_latest', annSubject);
+        assert.strictEqual(dropped, 1);
+        oldNetwork = true;
+        await failsClosed('/@ann_latest', 503);
+        oldNetwork = false;
+        noMarker = true;
+        await failsClosed('/@ann_latest', 503);
+        noMarker = false;
+        missingToken = true;
+        await failsClosed('/@ann_latest', 503);
+        await failsClosed(currentA, 503);
+        missingToken = false;
+        for (const [overrides, status] of [
+            [{ subject: { type: 'user', id: otherSubject } }, 503], [{ network_user_id: 71 }, 404],
+            [{ deleted: true }, 404], [{ banned: true }, 404], [{ username: 'ann_pending' }, 503],
+        ]) {
+            subjectOverride = overrides;
+            await failsClosed('/u/' + annSubject, status);
+        }
+        subjectOverride = {};
         assert.strictEqual(await usernames.activeUser('ann_old'), null, 'aliases cannot receive actions');
         assert.strictEqual((await usernames.activeUser('Ann_Latest', annSubject)).id, ann);
         assert.strictEqual(await usernames.activeUser('Ann_Latest', otherSubject), null);
@@ -83,16 +170,31 @@ console.warn = () => {};
         assert.strictEqual((await get(`/api/streams/channel/by-subject/${otherSubject}`)).status, 404);
         assert.strictEqual((await get('/ann_old')).status, 404);
         delete names.ann_old;
-        assert.strictEqual((await get('/@ann_old')).status, 404, 'expiry or suppression supersedes local history');
+        await failsClosed('/@ann_old');
+        unsafe.add('ann_old');
         names.ann_old = { network_id: 71, subject_id: otherSubject, current: 'ann_old', renamed: false };
         assert.strictEqual((await get('/@ann_old')).status, 404, 'neither alias nor link');
         const incoming = { sub: 71, subject_id: otherSubject, username: 'ann_old', role: 'user', display_name: 'Unrelated' };
         const newUser = await auth.resolveNetworkUser(incoming);
         assert.notStrictEqual(newUser.id, ann);
         assert.strictEqual(newUser.display_name, 'ann_old');
-        assert.strictEqual((await get('/@ann_old')).status, 200);
+        const currentB = '/@ann_old?ov_subject=' + otherSubject;
+        for (const flag of ['0', '1']) {
+            process.env.LIVE_NETWORK_HANDLES = flag;
+            for (const path of ['/@ann_old', '/@ANN_OLD/?sub=cancel', '/@@ann_old///', original.location,
+                '/@ann_old?ov_subject=', currentB + '&ov_subject=' + annSubject]) await failsClosed(path);
+            await failsClosed('/@ann_old', 404, 'HEAD');
+            assert.strictEqual((await get('/u/' + annSubject)).location, currentA);
+            assert.strictEqual((await get('/u/' + otherSubject)).location, currentB);
+            await verifyLanding(currentA, annSubject);
+            await verifyLanding(currentB, otherSubject);
+            await verifyLanding('/@ann_latest', annSubject);
+            offline = true;
+            for (const path of ['/@ann_old', '/u/' + annSubject, currentA, currentB]) await failsClosed(path, 503);
+            offline = false;
+        }
+        assert.strictEqual((await usernames.activeUser('ann_old', otherSubject)).id, newUser.id, 'fresh current discovery still works');
         assert.strictEqual(await usernames.activeUser('ann_old', annSubject), null, 'stale page cannot target the new owner');
-        assert.strictEqual((await get(`/u/${annSubject}`)).location, '/@ann_latest');
         assert.strictEqual((await session()).id, ann);
         assert.strictEqual(await auth.resolveNetworkUser({ ...incoming, sub: 57 }), null, 'mismatched subject');
         assert.strictEqual(await auth.resolveNetworkUser({ sub: 88, username: 'ann_old' }).then(u => u.id), carl);

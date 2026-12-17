@@ -45,29 +45,48 @@ same-named account. Legacy collisions require manual identity verification.
 
    No index or backfill in this runbook is executed by startup. The existing
    lower(username), linked user, subject and service indexes support these reads.
-3. Deploy Network's authoritative name lookup, subject batch resolution and
-   signed `network.user.updated` events first. Grant Live `identity.subject.resolve`,
-   set `OV_OAUTH_CLIENT_SECRET` and verify Events delivery and replay before
-   enabling the flag. Replay authoritative **current** snapshots with ascending
+3. **Network before Live, even with all rename flags off.** Deploy the
+   authenticated `/internal/identity/resolve` with both `subject_id` and
+   `legacy_username` (including the `legacy_link: true` reuse decision),
+   authoritative name lookup, subject batch resolution and signed
+   `network.user.updated` events first. Grant Live `identity.subject.resolve`,
+   configure `OV_OAUTH_CLIENT_SECRET` and verify both reads with disposable
+   accounts in staging. A previous Network version or missing credential
+   leaves bare profile links unavailable. Verify Events delivery and replay
+   before enabling the flag. Replay authoritative **current** snapshots with ascending
    revisions for every linked account, including legacy invalid display names.
    Keep the old display data only in access-controlled backups subject to retention.
    Conflicts roll back the revision and make delivery retryable; investigate
    repeated 503s or unmatched links. A delayed JWT cannot rename a channel.
-4. Upgrade the web clients before `LIVE_NETWORK_HANDLES=1`. With this flag,
-   the channel page checks Network before SEO lookup; aliases use one no-store
-   302, not history or permanent 301s. Suppression and expiry take effect on
+4. Upgrade the web clients before `LIVE_NETWORK_HANDLES=1`. This switch gates
+   ordinary current-handle actions and stream subpaths, **not** saved profile
+   links. Aliases use one no-store 302, not history or permanent 301s.
+   Suppression and expiry take effect on
    the next lookup. Purge prior edge redirect/HTML caches. Old client-side
    cached 301s cannot be revoked by an origin change. Subscriptions must echo
    the `subject_id` from the channel quote; stale quotes fail closed. Retire old
    verification-key creation. Do not enable public handle recycling on a
-   rollback; replay pending events before resuming.
+   rollback; replay pending events before resuming. Once any name is recycled,
+   do not roll back to a Live version without this profile guard.
 
 ## Clients and validation
 
 - `GET /api/streams/channel/by-subject/:subject_id` is the same public channel
   shape as its username counterpart and never follows a name to someone else.
-  `GET /u/:subject_id` resolves one verified account to its current Live page.
-  Missing or conflicting links do not yield someone else's profile.
+  Live wallet payments, subscription notices and Stripe subscription returns
+  use `GET /u/:subject_id`. The existing SPA needs a channel name to boot:
+  a no-store 302 carries `ov_subject` to `/@current` and preserves unrelated
+  query fields. Both hops resolve the exact subject, not the displayed name,
+  and verify the local provider/user mapping. A stale second hop is refused.
+  SSR reads that user ID; early loading and hydration use the bound subject.
+- An old wallet's `/@name` and a fresh pasted bare `/@name` are indistinguishable.
+  Both require Network's affirmative legacy-link decision before SEO or SPA
+  lookup. A held alias may redirect to its verified owner's pinned page.
+  Reused, expired, suppressed, deleted or unprovable names are neutral (404);
+  missing credentials, unsupported responses and outages are unavailable (503).
+  Neither response redirects, discloses history or uses cached discovery data.
+  A new owner of a recycled name can still use their own `/u/:subject_id`.
+  Current-name discovery and unpinned `/@name/slot` links are not wallet links.
 - `channel.subject_id` on the channel and live-only responses and
   `creator_subject_id` / `channel_subject_id` on attributed media are account
   references. Never use historical names to decide edit rights.

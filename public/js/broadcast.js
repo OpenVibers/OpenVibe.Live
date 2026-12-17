@@ -4546,8 +4546,25 @@ function connectSignaling(streamId) {
 
     ws.onclose = (ev) => {
         console.log(`[Broadcast] Signaling closed for stream ${streamId} (code=${ev.code}, intentional=${ss.signalingIntentionalClose})`);
+        // A socket that was already replaced (connectSignaling swapped it, e.g. after a network change) says nothing about
+        // the current one: its late close must not schedule a reconnect that tears the new socket down.
+        if (ss.signalingWs !== ws) return;
         // Only reconnect if this was NOT an intentional close and the stream is still active
         if (ss.signalingIntentionalClose) return;
+
+        // 4005: the server ended this stream (the studio was gone longer than the server waited). Sending on would reach
+        // nobody (stream 3407, 04:27: "No picture", 0 viewers, the timer still running), so stop and say so plainly.
+        if (ev.code === 4005) {
+            console.log(`[Broadcast] Stream ${streamId} has ended on the server — stopping`);
+            if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('disconnected');
+            toast('Your stream ended while the studio was away. Tap Go live to start again.', 'warning');
+            cleanupStream(streamId);
+            if (!isStreaming()) {
+                hideBroadcastTabs(); clearGlobalDisplayTimers();
+                setNavLiveIndicator(false); showStreamManager(); loadExistingStreams();
+            }
+            return;
+        }
 
         // If server reconnect is disabled, clean up the stream on signaling disconnect
         if (broadcastState.settings.serverReconnect === false) {
@@ -4608,6 +4625,64 @@ const _sfuProduceStates = new Map();
 
 /** Pending SFU message resolvers, keyed by streamId */
 const _sfuPendingMessages = new Map();
+
+/** Produce retries after a lost transport, keyed by streamId: { n, timer } */
+const _sfuProduceRetries = new Map();
+const SFU_DISCONNECTED_MS = 12000;
+
+/**
+ * The send transport failed (or stayed disconnected) while the stream is live: drop it and produce again on a fresh
+ * one, 1 s, 2 s, 4 s … 15 s apart, until one connects. Before 12-16 the page only cleaned up, and produced again only
+ * after a whole signaling reconnect: stream 3407 (2026-12-17 03:57, a phone moving from mobile data to Wi-Fi) kept
+ * its socket and sent no picture until the streamer reloaded. The server also asks again (broadcast-server
+ * _scheduleSfuReproduce); the two cannot double up, as a request while producing is answered "already-producing".
+ */
+/**
+ * What the phone is really sending, for the server's log (the owner, 12-17: "frozen frames when you first start
+ * streaming and it's kind of laggy"; the studio read 3 fps). Every 15 s the video producer's outbound stats are read;
+ * a weak reading (under 15 fps, or limited by CPU or bandwidth) is reported at most once a minute, and the first
+ * reading 30 s in always, so a stream's start can be judged.
+ */
+const BC_SEND_STATS_MS = 15000;
+async function _bcSendStats(streamId) {
+    const state = _sfuProduceStates.get(streamId);
+    const ss = getStreamState(streamId);
+    if (!state || !state.active || !state.videoProducer || state.videoProducer.closed || !ss) return;
+    const stats = await state.videoProducer.getStats();
+    let fps = null, limit = null, bytes = 0, rtt = null, w = 0, h = 0;
+    stats.forEach((s) => {
+        if (s.type === 'outbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
+            if (s.framesPerSecond != null) fps = Math.max(fps || 0, Math.round(s.framesPerSecond));
+            if (s.qualityLimitationReason && s.qualityLimitationReason !== 'none') limit = s.qualityLimitationReason;
+            bytes += Number(s.bytesSent) || 0;
+            w = Math.max(w, s.frameWidth || 0); h = Math.max(h, s.frameHeight || 0);
+        }
+        if (s.type === 'remote-inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video') && s.roundTripTime != null) rtt = Math.round(s.roundTripTime * 1000);
+    });
+    const now = Date.now();
+    const prev = ss._sendStatsPrev;
+    ss._sendStatsPrev = { bytes, at: now };
+    const kbps = prev && now > prev.at ? Math.round(((bytes - prev.bytes) * 8) / (now - prev.at)) : null;
+    const reading = { fps, limit, kbps, rtt_ms: rtt, w, h };
+    const weak = (fps != null && fps < 15) || !!limit;
+    if (!ss._sendStatsFirst && prev) { ss._sendStatsFirst = now; _bcCamDiag(ss, 'send-first', reading); return; }
+    if (weak && now - (ss._sendWeakAt || 0) >= 60000) { ss._sendWeakAt = now; _bcCamDiag(ss, 'send-weak', reading); }
+}
+
+function _sfuProduceLost(streamId, why) {
+    console.warn(`[SFU Produce] Transport lost for stream ${streamId} (${why}): producing again on a new one`);
+    _cleanupSfuProduce(streamId);
+    const r = _sfuProduceRetries.get(streamId) || { n: 0, timer: null };
+    if (r.timer) clearTimeout(r.timer);
+    const delay = Math.min(1000 * 2 ** r.n, 15000);
+    r.n += 1;
+    r.timer = setTimeout(() => {
+        r.timer = null;
+        if (!getStreamState(streamId)) { _sfuProduceRetries.delete(streamId); return; }   // the stream ended meanwhile
+        _ensureSfuBroadcastReady(streamId, 'transport-lost');
+    }, delay);
+    _sfuProduceRetries.set(streamId, r);
+}
 
 function _resolveSfuMessage(streamId, msg) {
     const pending = _sfuPendingMessages.get(streamId);
@@ -4754,14 +4829,33 @@ async function _handleSfuProduceRequest(streamId) {
 
         transport.on('connectionstatechange', (connState) => {
             console.log('[SFU Produce] Transport state:', connState);
+            // Only the stream's current transport counts: a late event from one already replaced (or closed by
+            // _cleanupSfuProduce itself) must not tear down the producers that replaced it.
+            const current = () => { const s = _sfuProduceStates.get(streamId); return !!s && s.active && s.transport === transport; };
+            if (state.disconnectTimer) { clearTimeout(state.disconnectTimer); state.disconnectTimer = null; }
+            // The server's log gets the send connection's changes (a flip at 04:14 on 12-17 lost it with nothing logged).
+            if (connState !== 'new' && connState !== 'connecting' && (connState !== 'connected' || state.wasLost)) {
+                _bcCamDiag(getStreamState(streamId), 'sfu-' + connState, { after_ms: state.lostAt ? Date.now() - state.lostAt : null });
+            }
+            if (connState === 'disconnected' || connState === 'failed') { state.wasLost = true; if (!state.lostAt) state.lostAt = Date.now(); }
+            if (connState === 'connected') { state.lostAt = 0; }
             if (connState === 'connected') {
                 console.log('[SFU Produce] Transport connected — RTP data flowing to SFU');
                 _goLiveMarkOnce('transport', streamId);
+                _sfuProduceRetries.delete(streamId);
             }
             // Drive the broadcaster status label off the REAL ingest transport state,
             // not just the signaling socket — otherwise it stays stuck on "Connecting…".
             updateBroadcastStatusFromConnections(streamId);
-            if (connState === 'failed' || connState === 'closed') {
+            if (connState === 'disconnected') {
+                // A phone changing networks often stays "disconnected" rather than reaching "failed": 12 s of it is a
+                // lost transport too.
+                state.disconnectTimer = setTimeout(() => {
+                    state.disconnectTimer = null;
+                    if (current() && transport.connectionState !== 'connected') _sfuProduceLost(streamId, 'disconnected 12 s');
+                }, SFU_DISCONNECTED_MS);
+            }
+            if ((connState === 'failed' || connState === 'closed') && current()) {
                 // Log ICE/DTLS stats before cleanup for debugging
                 try {
                     transport.getStats().then(stats => {
@@ -4772,7 +4866,7 @@ async function _handleSfuProduceRequest(streamId) {
                         });
                     }).catch(() => {});
                 } catch {}
-                _cleanupSfuProduce(streamId);
+                _sfuProduceLost(streamId, connState);
             }
         });
 
@@ -4840,6 +4934,8 @@ async function _handleSfuProduceRequest(streamId) {
 
         const tracks = liveStream() ? `tracks=v${liveStream().getVideoTracks().length}a${liveStream().getAudioTracks().length}` : 'tracks=none';
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'ok', detail: `video=${!!state.videoProducer} audio=${!!state.audioProducer} ${tracks}` });
+        if (state.statsTimer) clearInterval(state.statsTimer);
+        state.statsTimer = setInterval(() => { _bcSendStats(streamId).catch(() => {}); }, BC_SEND_STATS_MS);
         if (!state.videoProducer) {
             // The streamer must know: their preview may still show the camera while viewers see none.
             toast('Viewers are not getting your camera yet. It will start as soon as the camera does; if it does not, switch the camera off and on.', 'warning');
@@ -4856,6 +4952,8 @@ function _cleanupSfuProduce(streamId) {
     if (!state) return;
 
     state.active = false;
+    if (state.disconnectTimer) { clearTimeout(state.disconnectTimer); state.disconnectTimer = null; }
+    if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
     if (state.videoProducer) { try { state.videoProducer.close(); } catch {} }
     if (state.audioProducer) { try { state.audioProducer.close(); } catch {} }
     if (state.transport) { try { state.transport.close(); } catch {} }
@@ -5096,6 +5194,9 @@ async function handleSignalingMessage(streamId, msg) {
             break;
 
         // ── SFU Produce (for server-side WebRTC → RTMP restreaming) ──
+        case 'pong':
+            ss._pongAt = Date.now();   // _bcCheckAfterNetworkChange: the socket answers
+            break;
         case 'sfu-produce-request':
             // Server is asking us to produce our tracks into the Mediasoup SFU
             // so the restream manager can consume them via PlainRtpTransport
@@ -5758,10 +5859,18 @@ function _bcAwayReport(awayMs, camera) {
     const s = Math.max(1, Math.round(awayMs / 1000));
     toast(`You were in another app for ${s} s. A phone's browser stops the camera there, so your viewers saw "Camera paused" (they still heard you). Stay on this tab to stay on camera.`, 'info');
 }
+/** Tell the server the studio went to the background (true) or came back (false): a drop while away is waited for
+    30 minutes, not 5 (broadcast-server AWAY_GRACE_MS; stream 3407 ended while the owner was in another app). */
+function _bcSayAway(away) {
+    for (const [, ss] of broadcastState.streams) {
+        if (ss && ss.signalingWs && ss.signalingWs.readyState === WebSocket.OPEN) sendBroadcastSignal(ss, { type: 'away', away });
+    }
+}
 document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { _bcHiddenAt = Date.now(); return; }
+    if (document.hidden) { _bcHiddenAt = Date.now(); _bcSayAway(true); return; }
     const away = _bcHiddenAt ? Date.now() - _bcHiddenAt : 0;
     _bcHiddenAt = 0;
+    _bcSayAway(false);
     // 12-11 (the owner: "when I went back to the tab after switching apps, I can't hear tts from chat anymore"): Chrome
     // on Android can leave its speech engine stuck after the tab was hidden, an utterance "speaking" that never plays,
     // so every later message was cut silently. Back in the tab, the engine starts over and the queue goes on.
@@ -5786,12 +5895,41 @@ function _bcReconnectNow(reason) {
     if (!isStreaming()) return;
     for (const [streamId, ss] of broadcastState.streams) {
         if (!ss || ss.signalingIntentionalClose || !ss.streamData) continue;
-        if (ss.signalingWs && ss.signalingWs.readyState <= WebSocket.OPEN) continue;   // connecting or open
+        if (ss.signalingWs && ss.signalingWs.readyState === WebSocket.OPEN) { _bcCheckAfterNetworkChange(streamId, ss, reason); continue; }
+        if (ss.signalingWs && ss.signalingWs.readyState === WebSocket.CONNECTING) continue;
         if (ss.signalingReconnectTimer) { clearTimeout(ss.signalingReconnectTimer); ss.signalingReconnectTimer = null; }
         ss.signalingReconnectDelay = 3000;
         console.log(`[Broadcast] ${reason}: reconnecting signalling for stream ${streamId} now`);
         connectSignaling(streamId);
     }
+}
+/**
+ * After the network changes, an open socket may be dead (a phone moving from mobile data to Wi-Fi leaves the old
+ * connection half-open, still "open" to the page), and the send transport may be on the old network (stream 3407,
+ * 2026-12-17: no picture until the streamer reloaded). The socket must answer a ping within 5 s or it is replaced; the
+ * transport must be connected again within 5 s or it is produced again on a new one.
+ */
+const BC_NET_CHECK_MS = 5000;
+function _bcCheckAfterNetworkChange(streamId, ss, reason) {
+    const ws = ss.signalingWs;
+    const t = Date.now();
+    ss._pingSentAt = t;
+    if (!sendBroadcastSignal(ss, { type: 'ping', t })) return;
+    if (ss._netCheckTimer) clearTimeout(ss._netCheckTimer);
+    ss._netCheckTimer = setTimeout(() => {
+        ss._netCheckTimer = null;
+        if (getStreamState(streamId) !== ss || ss.signalingIntentionalClose) return;
+        if (ss.signalingWs === ws && ws.readyState === WebSocket.OPEN && !((ss._pongAt || 0) >= t)) {
+            console.warn(`[Broadcast] ${reason}: the signalling socket did not answer in ${BC_NET_CHECK_MS / 1000} s: replacing it`);
+            ss.signalingReconnectDelay = 3000;
+            connectSignaling(streamId);   // closes the dead socket as intentional and opens a new one
+            return;   // the new socket's open produces again on a fresh transport
+        }
+        const sfu = _sfuProduceStates.get(streamId);
+        if (sfu && sfu.active && sfu.transport && sfu.transport.connectionState !== 'connected') {
+            _sfuProduceLost(streamId, `${reason}, transport ${sfu.transport.connectionState}`);
+        }
+    }, BC_NET_CHECK_MS);
 }
 window.addEventListener('online', () => _bcReconnectNow('Network back'));
 try { if (navigator.connection) navigator.connection.addEventListener('change', () => { if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }

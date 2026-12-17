@@ -55,7 +55,7 @@ const SEED_PG = `
         const fan = Number((await db.createUser({ username: 'n1fan', display_name: 'N1 Fan', password_hash: 'x', stream_key: 'n1fankey' })).lastInsertRowid);
         await db.run("UPDATE users SET role = 'streamer', bio = 'Seeded for the N-1 test' WHERE id = ?", [star]);
         // Production SSO binds by provider ID, never a matching username.
-        await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id) VALUES (?, 'network', 'n1-network-user')", [star]);
+        await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', '101', 'usr_01JZ00000000000000000000D1')", [star]);
         await db.ensureChannel(star); await db.ensureChannel(fan);
         const slot = Number((await db.run("INSERT INTO managed_streams (user_id, title, category, protocol, stream_key) VALUES (?, 'N1 Star', 'tech', 'webrtc', 'n1starkey') RETURNING id", [star])).lastInsertRowid);
         await db.run("INSERT INTO streams (user_id, managed_stream_id, title, category, protocol, is_live, viewer_count, started_at, last_heartbeat) VALUES (?, ?, 'N-1 live stream', 'tech', 'webrtc', 1, 2, datetime('now', '-10 minutes'), ov_now())", [star, slot]);
@@ -103,7 +103,7 @@ module.exports = {
     /** Seeds a database with the release in `dir` (its initDb migrates first). */
     seed({ dir, dataDir }) {
         const r = spawnSync(process.execPath, ['-e', SEED_PG], { cwd: dir, encoding: 'utf8', timeout: 120000, env: baseEnv({ DATA_DIR: dataDir }) });
-        if (r.status !== 0) throw new Error(`seeding failed:\n${String(r.stderr || '').slice(-2000)}`);
+        if (r.status !== 0) throw new Error(`seeding failed (${r.signal || r.error?.code || r.status}):\n${String(r.stderr || '').slice(-2000)}`);
     },
 
     /** Boots the release in `dir` → { url, headers(auth), close() }. */
@@ -129,7 +129,7 @@ module.exports = {
             await new Promise((r) => setTimeout(r, 100));
         }
         const jwt = require('jsonwebtoken');
-        const token = jwt.sign({ sub: 'n1-network-user', username: 'n1star', display_name: 'N1 Star', role: 'streamer' },
+        const token = jwt.sign({ sub: '101', subject_id: 'usr_01JZ00000000000000000000D1', username: 'n1star', display_name: 'N1 Star', role: 'streamer' },
             keys.privateKey, { algorithm: 'RS256', issuer: ISSUER, expiresIn: '1h' });
         return {
             url,
