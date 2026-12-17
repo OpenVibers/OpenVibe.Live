@@ -4387,8 +4387,12 @@ function hopToStreamSlot(el) {
     }
     const ch = el && el.dataset ? el.dataset.channel : '';
     const ref = el && el.dataset ? el.dataset.ref : '';
-    if (!ch || typeof navigate !== 'function' || typeof channelPath !== 'function') return;
-    navigate(channelPath(ch, ref || null));
+    if (!ch || typeof channelPath !== 'function') return;
+    const target = channelPath(ch, ref || null);
+    // From the standalone chat page, the SPA router mounted the channel inside /chat (two page shells). A live chip is a
+    // page change: use a full navigation there; inside a channel, keep the SPA hop.
+    if (typeof currentPage !== 'undefined' && currentPage === 'chat') { window.location.assign(target); return; }
+    if (typeof navigate === 'function') navigate(target);
 }
 
 // Render a "Also live:" hop bar above the chat when the streamer has other live slots.
