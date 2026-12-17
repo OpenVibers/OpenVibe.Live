@@ -33,6 +33,7 @@ const jsmpegRelay = require('./jsmpeg-relay');
 const webrtcSFU = require('./webrtc-sfu');
 const { viewerPlaces } = require('./viewer-places');
 const recorder = require('./recorder');
+const utcTimeline = require('../media-proxy/utc-timeline');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
 
@@ -2348,6 +2349,9 @@ router.get('/:id/history', optionalAuth, async (req, res) => {
 });
 
 // ── Get Stream Details ───────────────────────────────────────
+// UTC discovery looks up the durable stream, not an active in-process recording. Old DVR/seek stays unchanged.
+router.get('/:id/timeline', utcTimeline.gate, optionalAuth, utcTimeline.makeHandler());
+
 router.get('/:id', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
@@ -2376,6 +2380,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // it goes with the controls tables' contract migration.
         stream.controls = [];
         stream.channel = publicChannel(await db.getChannelByUserId(stream.user_id)) || null;
+        if (utcTimeline.enabled() && (!req.get('authorization') || req.user) &&
+            await utcTimeline.canDiscover(req.user, Number(stream.id)).catch(() => false)) {
+            stream.timeline_url = `/api/streams/${stream.id}/timeline`;
+        }
 
         // Picture-in-picture camera overlay: another SLOT of this owner's whose live
         // stream should be drawn on top of this one. It is a normal stream in its own
