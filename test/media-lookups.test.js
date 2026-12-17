@@ -50,6 +50,8 @@ media.listVods = async (q = {}) => {
     asked.push({ kind: 'vods', ...q });
     let rows = VODS.filter((v) => matches(v, q) && visible(v, q) && (q.include_recording || !v.is_recording));
     if (q.order === 'views') rows = rows.sort((a, b) => b.view_count - a.view_count);
+    // A stream's parts come the way Media lists them (its server/db/database.js): newest first, unless the oldest are asked for.
+    else if (q.include_parts && q.stream_id != null) rows = rows.sort((a, b) => (q.order === 'oldest' ? 1 : -1) * (Date.parse(a.created_at) - Date.parse(b.created_at)));
     return { vods: rows.slice(q.offset || 0, (q.offset || 0) + (q.limit || 50)), total: rows.length };
 };
 media.listClips = async (q = {}) => {
@@ -61,6 +63,15 @@ media.listClips = async (q = {}) => {
 media.request = async (method, p) => {
     if (p === '/stats') return { vods: 11, clips: 22, pastes: 33, pasteImages: 3, pasteText: 30, durationSeconds: 7200, recent: { vods: { d: 1, w: 2, m: 3 } } };
     throw new media.MediaApiError('unexpected', 500);
+};
+// A stream's recording (media-client.getRecording goes through Media's own request helper, so it is stood in here).
+// Each check says what Media answers; with nothing set it answers as it does for a stream that has no recording.
+const recordingAsked = [];
+let recordingAnswer = null;
+media.getRecording = async (key, opts) => {
+    recordingAsked.push({ key, opts });
+    if (!recordingAnswer) throw new media.MediaApiError('Recording not found', 404);
+    return await recordingAnswer(key);
 };
 
 // ── OpenVibe.Community stand-in (pastes-client.request) ──
@@ -107,7 +118,7 @@ function call(method, p, user) {
 
 let failures = 0;
 async function check(name, fn) {
-    try { asked.length = 0; communityCalls.length = 0; lookups._resetCaches(); await fn(); quiet('  ✓', name); }
+    try { asked.length = 0; communityCalls.length = 0; recordingAsked.length = 0; recordingAnswer = null; lookups._resetCaches(); await fn(); quiet('  ✓', name); }
     catch (e) { failures++; quiet('  ✗', name, '\n     ', e.stack.split('\n').slice(0, 3).join('\n      ')); }
 }
 
@@ -164,20 +175,108 @@ async function check(name, fn) {
         assert.ok('vod_duration' in row);
     });
 
-    await check('the tile length is every part of the recording; the first part is still the one that opens', async () => {
-        // A stream recorded in two parts (a reconnect rolls the recording to a new part): the home's card must not show
-        // the first part's length alone (12-17, the X8 audit: 2:36 recorded as 0:58 + 0:07 + 0:24, shown as 0:58).
-        VODS.push({ id: 9, user_id: 3, stream_id: s1, managed_stream_id: msA, visibility: 'public', is_public: true, view_count: 0, created_at: day(3), thumbnail_url: 'https://media.test/t/9.jpg', duration_seconds: 20.5 });
-        try {
-            const [row] = await lookups.attachPublicVods([{ id: s1 }]);
-            assert.strictEqual(row.vod_id, 9, 'the first part is the one that opens');
-            assert.strictEqual(row.vod_duration, 80.5, '0:20 + 1:00, not the first part alone');
-            assert.ok(asked.some((q) => q.kind === 'vods' && q.stream_id === s1 && q.include_parts === 1), 'every part is asked for');
-            const [one] = await lookups.attachPublicVods([{ id: s2 }]);
-            assert.strictEqual(one.vod_duration, 0, 'a recording with no length stays at zero');
-            const [none] = await lookups.attachPublicVods([{ id: 987654 }]);
-            assert.deepStrictEqual([none.vod_id, none.vod_is_public, none.vod_duration], [null, null, null], 'no recording: nulls');
-        } finally { VODS.pop(); }
+    // A stream recorded in parts (a reconnect rolls the recording to a new part), on a stream id of its own so the rows
+    // above stay as they are: n public parts of `len` seconds each, the first the oldest, each carrying Media's recording
+    // summary when the parts are grouped.
+    const SID = 987655;
+    const partsOf = (n, len, grouped = true) => Array.from({ length: n }, (_, i) => ({
+        id: 8001 + i, user_id: 3, stream_id: SID, managed_stream_id: msA, visibility: 'public', is_public: true, view_count: 0,
+        created_at: day(30 - i), thumbnail_url: `https://media.test/t/${8001 + i}.jpg`, duration_seconds: len,
+        ...(grouped ? { recording: { recording_id: 'rec_1', seq: i + 1, parts: n, start_ms: i * len * 1000, duration_ms: n * len * 1000, first_vod_id: 8001 } } : {}),
+    }));
+    const withParts = async (rows, fn) => {
+        VODS.push(...rows); lookups._resetCaches();
+        try { return await fn(); } finally { VODS.splice(VODS.length - rows.length, rows.length); lookups._resetCaches(); }
+    };
+
+    await check('the tile length is the joined recording\'s once Media confirms it plays whole', async () => {
+        // 12-17, the X8 audit: a 2:36 stream recorded as 0:58 + 0:07 + 0:24 opened its first part, which said 0:58. The
+        // card shows what its video plays: here Media has joined the parts (hls_url), so the joined video's own length,
+        // which is neither the first part's nor the parts added up.
+        await withParts(partsOf(2, 20), async () => {
+            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'closed', duration_ms: 79_400, duration_seconds: 79, vod_id: 8001,
+                parts: [{ seq: 1, vod_id: 8001, start_ms: 0, duration_ms: 19_400 }, { seq: 2, vod_id: 8002, start_ms: 19_400, duration_ms: 60_000 }],
+                hls_url: 'https://media.test/o/rec_1/master.m3u8' });
+            const [row] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(row.vod_id, 8001, 'the first part is the one that opens');
+            assert.strictEqual(row.vod_duration, 79, 'Media\'s own length for the joined video: not 20 (the first part) and not 40 (the parts added up)');
+            assert.deepStrictEqual(recordingAsked.map((r) => r.key), [`stream:${SID}`], 'Media\'s recording for this stream is the judge');
+            assert.ok(recordingAsked.every((r) => r.opts && r.opts.timeoutMs > 0 && r.opts.timeoutMs <= 5000), 'and the read has a short deadline');
+        });
+    });
+
+    await check('the tile length is the first part\'s own until Media has joined the parts', async () => {
+        const two = partsOf(2, 20);
+        // Grouped, but not joined yet (a part Media has not cut): the first part plays alone.
+        await withParts(two, async () => {
+            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'open', duration_ms: 40_000, duration_seconds: 40, vod_id: 8001, parts: [] });
+            const [row] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(row.vod_id, 8001);
+            assert.strictEqual(row.vod_duration, 20, 'the first part\'s own length, never the 40 the parts would add up to');
+        });
+        // Joined, but Media gives it no length of its own: the part's own, rather than nothing.
+        await withParts(two, async () => {
+            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'closed', vod_id: 8001, hls_url: 'https://media.test/o/rec_1/master.m3u8' });
+            const [noLen] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(noLen.vod_duration, 20, 'joined, with no length of its own');
+            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'closed', duration_ms: 0, duration_seconds: 0, vod_id: 8001, hls_url: 'https://media.test/o/rec_1/master.m3u8' });
+            const [zero] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(zero.vod_duration, 20, 'joined, with a length of zero');
+        });
+        // Media has no recording for it, or does not answer: still the first part's own.
+        await withParts(two, async () => {
+            const [none] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(none.vod_duration, 20, 'no recording at Media (404)');
+            recordingAnswer = () => { throw new media.MediaApiError('Media unreachable', 0); };
+            const [down] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(down.vod_duration, 20, 'Media down');
+        });
+        // A recording of one part: that part is the video, and there is nothing to ask about.
+        await withParts(partsOf(1, 20), async () => {
+            const before = recordingAsked.length;
+            const [row] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(row.vod_duration, 20);
+            assert.strictEqual(recordingAsked.length, before, 'one part is its own video');
+        });
+        // Parts Media never grouped: nothing to ask about.
+        await withParts(partsOf(2, 20, false), async () => {
+            const before = recordingAsked.length;
+            const [row] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(row.vod_duration, 20);
+            assert.strictEqual(recordingAsked.length, before, 'a stream with no recording is not asked about');
+        });
+        // The first part is hidden: the card opens the second, which plays alone.
+        await withParts(two.map((p, i) => (i ? p : { ...p, visibility: 'private', is_public: false })), async () => {
+            const before = recordingAsked.length;
+            const [row] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(row.vod_id, 8002);
+            assert.strictEqual(row.vod_duration, 20);
+            assert.strictEqual(recordingAsked.length, before, 'a later part is not the recording\'s face');
+        });
+        const [one] = await lookups.attachPublicVods([{ id: s2 }]);
+        assert.strictEqual(one.vod_duration, 0, 'a recording with no length stays at zero');
+        const [none] = await lookups.attachPublicVods([{ id: 987654 }]);
+        assert.deepStrictEqual([none.vod_id, none.vod_is_public, none.vod_duration], [null, null, null], 'no recording: nulls');
+    });
+
+    await check('more parts than the page holds: part one still opens, and the length is never a sum of the page', async () => {
+        // 25 parts and a page of 20: asked newest first, part one is not on the page and the card would open part six.
+        const many = partsOf(25, 20);
+        await withParts(many, async () => {
+            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'closed', duration_ms: 499_000, duration_seconds: 499, vod_id: 8001,
+                hls_url: 'https://media.test/o/rec_1/master.m3u8' });
+            const [row] = await lookups.attachPublicVods([{ id: SID }]);
+            const ask = asked.find((q) => q.kind === 'vods' && q.stream_id === SID);
+            assert.deepStrictEqual([ask.order, ask.limit, ask.include_parts], ['oldest', 20, 1], 'the oldest parts are asked for');
+            assert.strictEqual(row.vod_id, 8001, 'the first part is on the page and opens');
+            assert.strictEqual(row.vod_duration, 499, 'Media\'s own length for the joined video: not the 400 the page\'s parts add up to');
+        });
+        await withParts(many, async () => {
+            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'open', duration_ms: 500_000, duration_seconds: 500, vod_id: 8001 });
+            const [row] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(row.vod_id, 8001);
+            assert.strictEqual(row.vod_duration, 20, 'not joined: the first part\'s own length, never the 400 of the page');
+        });
     });
 
     await check('workspace history: each session gets its VOD (private included, owner only)', async () => {

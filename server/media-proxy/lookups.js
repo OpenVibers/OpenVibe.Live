@@ -98,8 +98,9 @@ async function publicPartsForStreams(streamIds, { budgetMs = 4000 } = {}) {
             const parts = await _streamVod.get(sid, async () => {
                 // Every part (include_parts): Media lists only a recording's first part unless asked, so a stream recorded in
                 // two parts read as its first part's length (the owner, 2026-11-18: iZoR_One's 36:51 stream said "Replay ·
-                // 14:46 of 36:51" though 32:15 was recorded, in two parts Media had joined into one video).
-                const r = await media.listVods({ stream_id: sid, limit: 20, include_parts: 1 }, { timeoutMs: Math.min(TIMEOUT_MS, left) });
+                // 14:46 of 36:51" though 32:15 was recorded, in two parts Media had joined into one video). Oldest first:
+                // the page is 20 rows, and the first part has to be on it however many parts a long stream rolled into.
+                const r = await media.listVods({ stream_id: sid, limit: 20, order: 'oldest', include_parts: 1 }, { timeoutMs: Math.min(TIMEOUT_MS, left) });
                 return rowsOf(r, 'vods').filter((v) => isPublic(v) && finished(v))
                     .sort((a, b) => Number(a.id) - Number(b.id));
             });
@@ -126,26 +127,51 @@ async function publicVodsForStreams(streamIds, opts = {}) {
  * which getRecentStreams used to join from the local table. A public VOD or nothing: never the id
  * or thumbnail of a private or unlisted one.
  *
- * `vod_duration` is the whole recording: every part's length added up, not only the first part's. A stream recorded in
- * parts (a reconnect, a camera switch, rolls the recording to a new part) showed its first part's length on the home's
- * card: stream 3344 was 2:36 long, recorded as 0:58 + 0:07 + 0:24, and the card said 0:58 (12-17, the X8 audit). The
- * first part is still the one that opens; once Media has joined the parts it plays all of them.
+ * `vod_duration` is what the card's VOD really plays (playableSeconds): the first part's own length, or the whole
+ * recording's once Media confirms it has joined the parts. Never the parts added up — a stream recorded in parts (a
+ * reconnect, a camera switch, rolls the recording to a new part) opens its first part, which plays alone until then:
+ * stream 3344 was 2:36 long, recorded as 0:58 + 0:07 + 0:24, and the card said 0:58 (12-17, the X8 audit).
  */
 async function attachPublicVods(streams) {
     const list = Array.isArray(streams) ? streams : [];
     const parts = await module.exports.publicPartsForStreams(list.map((s) => s && s.id));
-    for (const s of list) {
-        const all = parts.get(Number(s.id)) || [];
-        const v = all[0] || null;
+    const firsts = list.map((s) => (parts.get(Number(s.id)) || [])[0] || null);
+    const lengths = await Promise.all(list.map((s, i) => playableSeconds(Number(s.id), firsts[i])));
+    list.forEach((s, i) => {
+        const v = firsts[i];
         s.vod_id = v ? v.id : null;
         s.vod_is_public = v ? 1 : null;
         s.vod_thumbnail_url = v ? media.publicUrl(v.thumbnail_url) : null;
-        s.vod_duration = v ? all.reduce((n, p) => n + (Number(p.duration_seconds ?? p.duration) || 0), 0) : null;
+        s.vod_duration = v ? lengths[i] : null;
         // The recording's six-second preview (Media's preview.make, ask 355), for the card's moving preview.
         s.vod_preview_url = v && v.preview_url ? media.publicUrl(v.preview_url) : null;
         s.vod_preview_webm_url = v && v.preview_webm_url ? media.publicUrl(v.preview_webm_url) : null;
-    }
+    });
     return list;
+}
+
+const RECORDING_READ_MS = 1500;
+/**
+ * The seconds the card's VOD really plays: the first part's own length, or the whole recording's once Media confirms
+ * that it plays whole.
+ *
+ * A stream recorded in parts is one video once Media has joined the parts, and the first part then plays all of them;
+ * until then it plays alone. Media's own recording is the judge (GET /recordings/stream:<id>): it carries hls_url only
+ * when every part is playable, and its length is the joined video's. The parts are never added up here — the card
+ * opens the first part, so a sum is not what it plays before the join, and after it Media's own number is the one to
+ * show (its parts' timelines, not their rows). A stream with one part, a part that is not the recording's first, a
+ * recording that is not joined and a Media that does not answer all give the part's own length.
+ */
+async function playableSeconds(streamId, part) {
+    if (!part) return null;
+    const own = Number(part.duration_seconds ?? part.duration) || 0;
+    const listed = part.recording;
+    if (!listed || !(Number(listed.parts) > 1) || Number(listed.first_vod_id) !== Number(part.id)) return own;
+    try {
+        const whole = await media.getRecording(require('../streaming/recordings').keyOf(streamId), { timeoutMs: RECORDING_READ_MS });
+        const len = Number(whole && (whole.duration_seconds ?? whole.duration_ms / 1000));
+        return whole && whole.hls_url && Number.isFinite(len) && len > 0 ? len : own;
+    } catch { return own; }
 }
 
 /**
