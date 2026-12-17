@@ -99,12 +99,42 @@ const fmtGap = (s) => {
 function summarize(stream, { reconnects = [], shapes = [], events = [] } = {}) {
     const streamId = stream && stream.id != null ? Number(stream.id) : null;
     const evs = (Array.isArray(events) ? events : []).filter((e) => e && KINDS.has(e.kind));
-    const clientDrops = evs.filter((e) => e.kind === 'reconnect');
-    // Server signaling reconnects already know every drop and its gap; client reconnect events add the
-    // network type where the browser reported it. Prefer client events when present, else server rows.
-    const drops = clientDrops.length ? clientDrops : (Array.isArray(reconnects) ? reconnects : [])
-        .filter((r) => r && Number.isFinite(Number(r.gap_s)))
-        .map((r) => ({ kind: 'reconnect', gap_s: Math.max(1, Math.round(Number(r.gap_s))), at: r.at }));
+    const clientDrops = evs.filter((e) => e.kind === 'reconnect').map((e) => ({
+        kind: 'reconnect', gap_s: Math.max(1, Math.round(Number(e.gap_s) || 0)),
+        network: NETWORKS.has(e.network) ? e.network : 'unknown',
+        timestamp: e.timestamp, _atMs: e.timestamp && Number.isFinite(Date.parse(e.timestamp)) ? Date.parse(e.timestamp) : null,
+    }));
+    const serverDrops = (Array.isArray(reconnects) ? reconnects : [])
+        .filter((r) => r && Number.isFinite(Number(r.gap_s)) && Number(r.gap_s) > 0)
+        .map((r) => ({ kind: 'reconnect', gap_s: Math.max(1, Math.round(Number(r.gap_s))), at: r.at, network: 'unknown', _atMs: atMs(stream, r.at), _server: true }));
+    // Server signaling reconnects are the baseline (every drop and its measured gap). Browser
+    // reconnect observations join the matching server drop to add the network label where reported;
+    // they never replace the baseline. Without server rows (e.g. a client-only recording), the
+    // browser observations are the drops.
+    let drops;
+    if (serverDrops.length) {
+        drops = serverDrops;
+        for (const c of clientDrops) {
+            let best = null;
+            let bestScore = Infinity;
+            for (const d of drops) {
+                if (!d._server || d._joined) continue;
+                const gapDiff = Math.abs(d.gap_s - c.gap_s);
+                const gapOk = gapDiff <= Math.max(2, d.gap_s * 0.25);
+                const timeDiff = d._atMs != null && c._atMs != null ? Math.abs(d._atMs - c._atMs) : null;
+                if (timeDiff != null && timeDiff > 15000) continue;
+                if (!gapOk && timeDiff == null) continue;
+                const score = (timeDiff != null ? timeDiff / 1000 : 0) + (gapOk ? 0 : 500) + gapDiff * 0.1;
+                if (score < bestScore) { best = d; bestScore = score; }
+            }
+            if (best) {
+                best._joined = true;
+                if (c.network !== 'unknown') best.network = c.network;
+            }
+        }
+    } else {
+        drops = clientDrops;
+    }
     const dropCount = drops.length;
     const longest = drops.reduce((m, d) => Math.max(m, Number(d.gap_s) || 0), 0);
     const netCounts = {};
@@ -160,10 +190,14 @@ function summarize(stream, { reconnects = [], shapes = [], events = [] } = {}) {
     switches.sort((a, b) => a.order - b.order);
     for (const s of switches.slice(0, 3)) if (!lines.includes(s.line)) lines.push(s.line);
     const mobileDrops = netCounts.mobile || 0;
+    const turns = switches.filter((s) => /^Turned /.test(s.line)).length;
+    const switchCount = switches.filter((s) => /^Switched .*→/.test(s.line)).length;
     let tip = null;
-    if (mobileDrops >= 2) tip = `Wi-Fi would have avoided ${mobileDrops} drops`;
-    else if (switches.filter((s) => /^Turned /.test(s.line)).length >= 3) tip = 'Lock the orientation to keep the picture steady';
-    else if (switches.filter((s) => /^Switched .*→/.test(s.line)).length >= 3) tip = 'Switching devices or sources interrupted the stream';
+    // Advice is phrased from what was observed, not as a counterfactual we cannot measure: we saw
+    // which network the drops happened on, not that another network would have prevented them.
+    if (mobileDrops >= 2) tip = `${mobileDrops} of ${dropCount} drops were on mobile data — try Wi-Fi or another connection if you can`;
+    else if (turns >= 3) tip = `The picture turned ${turns} times — consider locking the orientation`;
+    else if (switchCount >= 3) tip = `Switched devices or sources ${switchCount} times — consider fewer switches during a stream`;
     const hasData = dropCount > 0 || switches.length > 0;
     return { stream_id: streamId, has_data: hasData, drops: { count: dropCount, longest_gap_s: longest, networks: netCounts }, lines, tip };
 }

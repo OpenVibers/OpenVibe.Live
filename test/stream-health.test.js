@@ -18,18 +18,34 @@ assert.strictEqual(s.drops.count, 3);
 assert.strictEqual(s.drops.longest_gap_s, 25);
 assert.strictEqual(s.drops.networks.mobile, 3);
 assert.strictEqual(s.lines[0], 'Dropped 3 times, all on mobile data · longest gap 25 s');
-assert.strictEqual(s.tip, 'Wi-Fi would have avoided 3 drops');
+assert.strictEqual(s.tip, '3 of 3 drops were on mobile data — try Wi-Fi or another connection if you can');
 
 // 2. Two mobile drops -> the example's tip; mixed networks name the main one.
 s = health.summarize(stream, { events: [
     { kind: 'reconnect', gap_s: 10, network: 'mobile', timestamp: isoAt(20, 10) },
     { kind: 'reconnect', gap_s: 5, network: 'mobile', timestamp: isoAt(20, 20) },
 ] });
-assert.strictEqual(s.tip, 'Wi-Fi would have avoided 2 drops');
+assert.strictEqual(s.tip, '2 of 2 drops were on mobile data — try Wi-Fi or another connection if you can');
 s = health.summarize(stream, { events: [
     { kind: 'reconnect', gap_s: 10, network: 'mobile' }, { kind: 'reconnect', gap_s: 5, network: 'wifi' }, { kind: 'reconnect', gap_s: 3, network: 'mobile' },
 ] });
 assert.strictEqual(s.lines[0], 'Dropped 3 times, 2 on mobile data · longest gap 10 s');
+
+// 2b. Mixed sources: the server's reconnect baseline is kept, and one browser observation only labels its match.
+s = health.summarize(stream, {
+    reconnects: [{ at: 10, gap_s: 25 }, { at: 60, gap_s: 4 }],
+    events: [{ kind: 'reconnect', gap_s: 25, network: 'mobile', timestamp: '2026-12-17T20:00:10.000Z' }],
+});
+assert.strictEqual(s.drops.count, 2, 'both server reconnects remain (one browser event does not discard the baseline)');
+assert.strictEqual(s.drops.longest_gap_s, 25);
+assert.deepStrictEqual(s.drops.networks, { mobile: 1, unknown: 1 });
+assert.strictEqual(s.lines[0], 'Dropped 2 times, 1 on mobile data · longest gap 25 s');
+s = health.summarize(stream, {
+    reconnects: [{ at: 10, gap_s: 4 }, { at: 60, gap_s: 4 }],
+    events: [{ kind: 'reconnect', gap_s: 25, network: 'mobile', timestamp: isoAt(21, 0) }],
+});
+assert.strictEqual(s.drops.count, 2, 'an unmatched browser observation does not replace or duplicate the server baseline');
+assert.strictEqual(s.drops.longest_gap_s, 4);
 
 // 3. Server reconnect rows without network still give a kind line.
 s = health.summarize(stream, { reconnects: [{ at: 10, gap_s: 12 }, { at: 30, gap_s: 25 }] });

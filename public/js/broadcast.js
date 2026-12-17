@@ -2998,9 +2998,9 @@ function startHeartbeat(streamId) {
         } catch {
             // Network error — don't clean up, server may be restarting
         }
+        try { _bcHealthObserve(ss); } catch { /* optional */ }
         // Only capture thumbnail if this is the active stream (has the preview element)
         if (broadcastState.activeStreamId === streamId) captureLiveThumbnail(streamId);
-        try { _bcHealthObserve(ss); } catch { /* optional */ }
     }, 30000);
 }
 
@@ -6132,7 +6132,8 @@ function _bcCheckAfterNetworkChange(streamId, ss, reason) {
         }
     }, BC_NET_CHECK_MS);
 }
-window.addEventListener('online', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } _bcReconnectNow('Network back'); });
+window.addEventListener('online', () => _bcReconnectNow('Network back'));
+window.addEventListener('online', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } });
 try { if (navigator.connection) navigator.connection.addEventListener('change', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }
 
 async function chooseBroadcastCamera(cameraId, buttonEl = null) {
