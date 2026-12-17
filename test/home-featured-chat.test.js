@@ -286,6 +286,13 @@ const chatStub = http.createServer((req, res) => {
         assert.deepStrictEqual(c18b.body, { stream_id: sid, live: true, available: false, messages: [] }, 'the 18+ content label hides chat too');
         assert.strictEqual(historyRequests.length, reqBefore18);
         await db.run('UPDATE streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: [], suggested: [] }), sid]);
+        // The channel's admin force_nsfw is authoritative: a channel forced 18+ after go-live (stream row
+        // still is_nsfw = 0) makes zero Chat calls too.
+        await db.run('UPDATE channels SET force_nsfw = 1 WHERE id = ?', [channel.id]);
+        const c18c = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
+        assert.deepStrictEqual(c18c.body, { stream_id: sid, live: true, available: false, messages: [] }, 'a channel forced 18+ after go-live hides chat');
+        assert.strictEqual(historyRequests.length, reqBefore18, 'the forced 18+ channel makes zero Chat calls');
+        await db.run('UPDATE channels SET force_nsfw = 0 WHERE id = ?', [channel.id]);
 
         // Signed-in viewer: their Network token is passed to Chat, so Chat's block filter applies; an
         // anonymous caller and a Live API-token caller see the anonymous room; never public-cached.

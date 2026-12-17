@@ -339,11 +339,12 @@ router.get('/featured', async (req, res) => {
 // token is passed to Chat so its block filter applies; anonymous and API-token callers get the
 // anonymous room. Responses are per-viewer and never public-cached. Fail-soft: Chat away →
 // `available: false`, no lines.
-function _isAdultStream(s) {
+function _isAdultStream(s, channel) {
     if (!s) return false;
     if (s.is_nsfw === true || Number(s.is_nsfw) === 1) return true;
     if (s.force_nsfw === true || Number(s.force_nsfw) === 1) return true;
     if (s.channel_force_nsfw === true || Number(s.channel_force_nsfw) === 1) return true;
+    if (channel && (channel.force_nsfw === true || Number(channel.force_nsfw) === 1)) return true;
     if (s.channel && (s.channel.force_nsfw === true || Number(s.channel.force_nsfw) === 1)) return true;
     try { return require('../labels').labelsOf(s).labels.includes('18+'); } catch { return false; }
 }
@@ -355,7 +356,10 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
     try {
         const stream = await db.getStreamById(streamId);
         if (!stream || !Number(stream.is_live)) return res.json({ stream_id: streamId, live: false, messages: [] });
-        if (_isAdultStream(stream)) return res.json({ stream_id: streamId, live: true, available: false, messages: [] });
+        // The channel's admin force_nsfw is authoritative and is not on getStreamById's row: load it before
+        // deciding, so a channel forced 18+ after go-live still never reaches Chat.
+        const channel = stream.user_id != null ? await db.getChannelByUserId(stream.user_id) : null;
+        if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, messages: [] });
         const viewerToken = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
         const out = await featuredChat.recent(stream, { limit, viewerToken });
         res.json({ stream_id: streamId, live: true, ...out });
