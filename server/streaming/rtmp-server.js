@@ -31,8 +31,9 @@ const RECORD_WAIT_VIDEO_MS = 20000;        // how long the recording waits for t
  * Media's ffmpeg maps only the streams it sees in its first seconds, and an OBS whose encoder starts late sends audio
  * first: 8 of iZoR_One's 13 recordings (2026-10-08..18) were audio only while the stream had a picture. Resolves
  * 'video', 'timeout' (an audio-only stream still records) or 'gone' (the publisher left).
+ * The session is in this process, so it is polled every 50 ms: the recording starts with the first video packet.
  */
-async function waitForVideo(nms, sessionId, { timeoutMs = RECORD_WAIT_VIDEO_MS, stepMs = 250 } = {}) {
+async function waitForVideo(nms, sessionId, { timeoutMs = RECORD_WAIT_VIDEO_MS, stepMs = 50 } = {}) {
     const until = Date.now() + timeoutMs;
     for (;;) {
         const session = nms.getSession(sessionId);
@@ -40,6 +41,28 @@ async function waitForVideo(nms, sessionId, { timeoutMs = RECORD_WAIT_VIDEO_MS, 
         if (session.videoCodec) return 'video';
         if (Date.now() >= until) return 'timeout';
         await new Promise((resolve) => setTimeout(resolve, stepMs));
+    }
+}
+
+/**
+ * Start a stream's recording once its publisher has sent video (waitForVideo), then ask the recorder for it.
+ * It used to sit behind a fixed 2 s timer ("for NMS to register the stream") and poll every 250 ms, so the recording
+ * began 2-7 s after the stream on every one of the 17 RTMP streams of 12-10..17 (the X8 audit): Media's pull joined
+ * the publisher's second or third GOP instead of its first. It starts with the first video packet now.
+ * Resolves 'video' | 'timeout' | 'gone' | 'none' (recording off for the stream) | 'failed'; never rejects.
+ */
+async function startRecordingAtFirstVideo({ nms, sessionId, streamId, streamKey }) {
+    try {
+        const seen = await waitForVideo(nms, sessionId);
+        if (seen === 'gone') return seen;
+        if (seen === 'timeout') console.log(`[RTMP] No video from stream ${streamId} after ${RECORD_WAIT_VIDEO_MS / 1000} s: recording what it sends`);
+        const mode = await db.resolveStreamRecordingMode(await db.getStreamById(streamId));
+        if (mode === 'none') return 'none';
+        await recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode });
+        return seen;
+    } catch (e) {
+        console.warn(`[RTMP] recording start for stream ${streamId} failed: ${e.message}`);
+        return 'failed';
     }
 }
 
@@ -248,19 +271,9 @@ class RTMPServer extends EventEmitter {
             // Followers hear it from Network (live.stream.started via Events); the page banner comes from live-events.
             try { require('./live-events').announceGoLive(stream || { id: streamId }, resolvedUser); } catch { /* */ }
 
-            // Start server-side VOD recording via FFmpeg: 2 s for NMS to register the stream, then once the first
-            // video has arrived (waitForVideo), so Media's ffmpeg sees the picture as well as the sound.
-            setTimeout(async () => {
-                try {
-                    const seen = await waitForVideo(this.nms, id);
-                    if (seen === 'gone') return;
-                    if (seen === 'timeout') console.log(`[RTMP] No video from stream ${streamId} after ${RECORD_WAIT_VIDEO_MS / 1000} s: recording what it sends`);
-                    const mode = await db.resolveStreamRecordingMode(await db.getStreamById(streamId));
-                    if (mode !== 'none') {
-                        recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode });
-                    }
-                } catch (e) { console.warn(`[RTMP] recording start for stream ${streamId} failed: ${e.message}`); }
-            }, 2000);
+            // Start server-side VOD recording via FFmpeg at the publisher's first video (waitForVideo), so Media's
+            // ffmpeg sees the picture as well as the sound and joins the first GOP. Never rejects.
+            startRecordingAtFirstVideo({ nms: this.nms, sessionId: id, streamId, streamKey });
         });
 
         this.nms.on('donePublish', async (id, streamPath, args) => {
