@@ -1014,6 +1014,30 @@ function _takeEarly(path) {
     return Date.now() - e.at < 20000 ? e.p : null;
 }
 
+// The verified landing and the head's early fetch address the same person.
+// Don't consume another owner's response if a handle changes during hydration.
+function _profileSubject(username) {
+    const pins = new URLSearchParams(location.search).getAll('ov_subject');
+    const meta = document.querySelector('meta[name="ov-channel-subject"]');
+    const verified = meta?.dataset.channel?.toLowerCase() === username.toLowerCase() ? meta.content : null;
+    const sid = pins[0] ?? verified;
+    if (sid == null) return null;
+    if (pins.length > 1 || !/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(sid) || (verified && sid !== verified)) {
+        throw Object.assign(new Error('Channel not found'), { status: 404 });
+    }
+    return sid;
+}
+
+function _channelRecordKey(username) {
+    const sid = _profileSubject(username);
+    return sid ? 'by-subject/' + encodeURIComponent(sid) : username;
+}
+
+function _channelSlotAddress(username, slot) {
+    const sid = _profileSubject(username);
+    return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
+}
+
 async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null) {
     _restoreChannelChat();
     _watchTabsClip();
@@ -1054,9 +1078,15 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // The channel's data address. Never name it channelPath: that is app.js's channelPath(), which this function calls
         // further down (the live branch's name link and its URL fixes); a local of that name made every live channel
         // stop at "d is not a function" before its player started (11-19 to 11-20).
-        const channelApi = `/streams/channel/${username}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}`;
+        const channelKey = _channelRecordKey(username);
+        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}`;
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
+        if (currentChannelUsername !== username || channelKey !== _channelRecordKey(username)) return;
+        const subject = _profileSubject(username);
+        if (subject && (data.channel?.subject_id !== subject || data.channel.username?.toLowerCase() !== username.toLowerCase())) {
+            throw Object.assign(new Error('Channel not found'), { status: 404 });
+        }
         const ch = data.channel;
         // The wallet pill shows this channel's points once they are known (Shared 4.212.0, `purse.streamer`): the
         // channel-points ledger keys a streamer by the owner's numeric user id, ch.user_id, and only now is it here.
@@ -1138,7 +1168,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
                     ? '<i class="fa-solid fa-check" aria-hidden="true"></i><span>Following</span>'
                     : '<i class="fa-solid fa-heart" aria-hidden="true"></i><span>Follow</span>';
                 btn.title = ch.is_following ? 'Unfollow' : 'Follow';
-                btn.onclick = () => toggleChannelFollow(username);
+                btn.onclick = () => toggleChannelFollow(username, ch.subject_id);
                 btn.onpointerdown = event => {
                     if (event.pointerType === 'touch' && btn.classList.contains('following')) {
                         clearTimeout(btn._unfollowTimer);
@@ -1217,7 +1247,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
                 // Clean up stale ?stream= param — the requested stream isn't live
                 if (preferredStreamId && targetStream) {
                     const msRef = targetStream.managed_stream_slug || targetStream.managed_stream_id || null;
-                    history.replaceState(null, '', channelPath(username, msRef));
+                    history.replaceState(null, '', _channelSlotAddress(username, msRef));
                 }
             }
 
@@ -1225,7 +1255,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             rememberLastStream(username, targetStream.id);
             if (!preferredStreamId && liveStreams.length > 1) {
                 const msRef = targetStream.managed_stream_slug || targetStream.managed_stream_id || null;
-                history.replaceState(null, '', channelPath(username, msRef));
+                history.replaceState(null, '', _channelSlotAddress(username, msRef));
             }
 
             loadLiveStreamTabs(username, targetStream.id, liveStreams, rsRestream);
@@ -1617,7 +1647,8 @@ function _setChannelOwnerActions(username) {
 
 /** The channel's own address, with no section: what Share, history and announced links carry (ask 285). */
 function _channelAddress() {
-    return `${location.origin}${location.pathname}`;
+    const sid = new URLSearchParams(location.search).get('ov_subject');
+    return `${location.origin}${location.pathname}` + (/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(sid) ? '?ov_subject=' + sid : '');
 }
 
 /** What the channel's Share button shares: the address, the name, a line about it, and the picture. */
@@ -2066,7 +2097,7 @@ function switchToLiveStream(username, streamId, btn) {
     if (typeof destroyPlayer === 'function') destroyPlayer();
 
     // Fetch the full stream data (with endpoint info) from the /channel API
-    api(`/streams/channel/${username}`).then(data => {
+    api(`/streams/channel/${_channelRecordKey(username)}`).then(data => {
         // A newer switch superseded this one — drop the stale result.
         if (myToken !== _streamSwitchToken) return;
         const streams = data.streams || [];
@@ -2075,7 +2106,7 @@ function switchToLiveStream(username, streamId, btn) {
             activateChannelStream(target);
             // Push a history entry so Back returns to the previous slot.
             const msRef = target.managed_stream_slug || target.managed_stream_id || null;
-            history.pushState({ streamHop: true, streamId }, '', channelPath(username, msRef));
+            history.pushState({ streamHop: true, streamId }, '', _channelSlotAddress(username, msRef));
             // Remember for return visits
             rememberLastStream(username, streamId);
             // Update cumulative viewers with fresh data
@@ -4026,7 +4057,7 @@ function _mediaItemHTML(m, pos) {
     // A request that cannot play should say so where it sits, not look like a normal item.
     const problem = (m.download_status === 'failed' || m.status === 'failed')
         ? `<div class="ch-media-problem"><i class="fa-solid fa-triangle-exclamation"></i> ${esc(_mediaShortError(m.last_error))}</div>` : '';
-    return `<div class="ch-media-item">${pos ? `<span class="ch-media-pos">${pos}</span>` : ''}<div class="ch-media-thumb">${thumb}</div><div class="ch-media-meta"><div class="ch-media-title">${esc(m.title || m.input || 'Media')}</div><div class="ch-media-sub muted">${dur ? dur + ' · ' : ''}requested by ${esc(m.username || 'someone')} ${cost}</div>${problem}</div>${controls}</div>`;
+    return `<div class="ch-media-item">${pos ? `<span class="ch-media-pos">${pos}</span>` : ''}<div class="ch-media-thumb">${thumb}</div><div class="ch-media-meta"><div class="ch-media-title">${esc(m.title || m.input || 'Media')}</div><div class="ch-media-sub muted">${dur ? dur + ' · ' : ''}requested by ${esc(m.display_name || m.username || 'someone')} ${cost}</div>${problem}</div>${controls}</div>`;
 }
 // yt-dlp errors are paragraphs; the queue only has room for the part that matters.
 function _mediaShortError(err) {
@@ -4639,7 +4670,7 @@ function startStreamStatusPoll(stream) {
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
-            const data = await api(`/streams/channel/${username}?pollOnly=1`);
+            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1`);
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -4674,7 +4705,7 @@ function startStreamStatusPoll(stream) {
                 updateCumulativeViewers(liveStreams, rsRestream, restreamLinks, extViewers);
                 rememberLastStream(username, best.id);
                 const bestMsRef = best.managed_stream_slug || best.managed_stream_id || null;
-                history.replaceState(null, '', channelPath(username, bestMsRef));
+                history.replaceState(null, '', _channelSlotAddress(username, bestMsRef));
                 toast(`Stream ended — switched to "${bestTitle}"`, 'info');
                 return;
             }
@@ -4714,7 +4745,7 @@ function startOfflineStatusPoll(username) {
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
-            const data = await api(`/streams/channel/${username}/live`);
+            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1` : `/streams/channel/${username}/live`);
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();
@@ -4737,10 +4768,10 @@ function startOfflineStatusPoll(username) {
     if (Date.now() < _streamPollFastUntil) tick();
 }
 
-async function toggleChannelFollow(username) {
+async function toggleChannelFollow(username, subject_id) {
     if (!currentUser) return showModal('login');
     try {
-        const data = await api(`/streams/channel/${username}/follow`, { method: 'POST' });
+        const data = await api(`/streams/channel/${username}/follow`, { method: 'POST', body: { subject_id } });
         // Update both live and offline follow buttons
         ['ch-btn-follow', 'ch-btn-follow-offline'].forEach(id => {
             const btn = document.getElementById(id);
@@ -4882,7 +4913,8 @@ function _setupChannelMore(ch) {
         if (action === 'stats') {
             if (typeof toggleStreamStats === 'function') toggleStreamStats(true);
         } else if (action === 'copy') {
-            await copyWords(`${location.origin}${channelPath(username)}`, 'Channel link copied');
+            const path = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(ch.subject_id) ? '/u/' + ch.subject_id : channelPath(username);
+            await copyWords(location.origin + path, 'Channel link copied');
         } else if (action === 'ban' && staff) {
             banChannelUser(ch.user_id, username);
         } else if (action === 'timeout' && !group.hidden) {
@@ -4953,8 +4985,9 @@ async function openStream(streamId) {
         }
 
         document.getElementById('stream-title').textContent = s.title || 'Untitled';
-        document.getElementById('stream-streamer').textContent = s.username || 'Unknown';
-        document.getElementById('streamer-avatar').textContent = (s.username || '?')[0].toUpperCase();
+        const streamerName = s.display_name || s.username;
+        document.getElementById('stream-streamer').textContent = streamerName || 'Unknown';
+        document.getElementById('streamer-avatar').textContent = (streamerName || '?')[0].toUpperCase();
         document.getElementById('stream-description').textContent = s.description || '';
         document.getElementById('follower-count').textContent = `${s.follower_count || 0} followers`;
 

@@ -274,18 +274,28 @@ function resolveWhipUrlBase(config, req) {
  */
 async function liveCounts(ls) { return await require('./viewer-totals').liveCounts(ls); }
 
-router.get('/channel/:username', optionalAuth, async (req, res) => {
+router.get('/channel/by-subject/:subject_id', optionalAuth, channelPage);
+router.get('/channel/:username', optionalAuth, channelPage);
+async function channelPage(req, res) {
     try {
-        let channel = await db.getChannelByUsername(req.params.username);
+        res.set('Cache-Control', 'private, no-store');
+        const handles = require('../auth/usernames');
+        const sid = req.params.subject_id;
+        const authoritative = !!sid || process.env.LIVE_NETWORK_HANDLES === '1';
+        const person = sid ? await handles.bySubject(sid)
+            : authoritative ? await handles.activeUser(req.params.username) : null;
+        if (authoritative && !person) return res.status(404).json({ error: 'Channel not found' });
+        const load = () => person ? db.getPublicChannelByUserId(person.id) : db.getChannelByUsername(req.params.username);
+        let channel = await load();
         if (!channel) {
-            const user = await db.getUserByUsername(req.params.username);
+            const user = person || await db.getUserByUsername(req.params.username);
             if (!user) return res.status(404).json({ error: 'Channel not found' });
             await db.ensureChannel(user.id);
-            channel = await db.getChannelByUsername(req.params.username);
+            channel = await load();
             if (!channel) return res.status(404).json({ error: 'Channel not found' });
         }
-        // Their network subject: the channel header's name wears what they have equipped (12-16).
-        await require('../auth/identity-sync').attachSubjects([channel]);
+        channel.subject_id = channel.subject = await require('../auth/identity-sync').subjectOf(channel.user_id);
+        if (sid && channel.subject_id !== sid) return res.status(404).json({ error: 'Channel not found' });
 
         // Get live streams (may be multiple with different protocols)
         const liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];
@@ -677,7 +687,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         console.error('[Channels] Get error:', err.message);
         res.status(500).json({ error: 'Failed to get channel' });
     }
-});
+}
 
 // ── Most-popular recent VOD + clip (offline-screen "explore" cards) ──
 // One answer per channel for a minute, its three Media reads in parallel: they ran one after another on every view
@@ -796,8 +806,11 @@ router.get('/channel/:username/viewers', async (req, res) => {
 
 router.get('/channel/:username/live', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=3');
-        const channel = await db.getChannelByUsername(req.params.username);
+        const enforce = process.env.LIVE_NETWORK_HANDLES === '1';
+        res.set('Cache-Control', enforce ? 'no-store' : 'public, max-age=3');
+        const person = enforce ? await require('../auth/usernames').activeUser(req.params.username) : null;
+        if (enforce && !person) return res.status(404).json({ error: 'Channel not found' });
+        const channel = person ? await db.getPublicChannelByUserId(person.id) : await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
 
         const liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];
@@ -825,7 +838,8 @@ router.get('/channel/:username/live', async (req, res) => {
         }
 
         res.json({
-            channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id },
+            channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
+                subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id) },
             streams: liveStreams,
         });
     } catch (err) {
@@ -2868,7 +2882,7 @@ router.post('/:id/follow', requireAuth, async (req, res) => {
 // ── Follow/Unfollow by Username ──────────────────────────────
 router.post('/channel/:username/follow', requireAuth, async (req, res) => {
     try {
-        const user = await db.getUserByUsername(req.params.username);
+        const user = await require('../auth/usernames').activeUser(req.params.username, req.body?.subject_id);
         if (!user) return res.status(404).json({ error: 'User not found' });
         await toggleFollow(req, res, user.id);
     } catch (err) {

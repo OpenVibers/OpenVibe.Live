@@ -295,6 +295,33 @@ async function check(name, fn) {
         assert.strictEqual((await call('GET', '/api/admin/stats', 7)).status, 403, 'still admin-only');
     });
 
+    await check('admin storage: only a verified Live ID supplies the recording owner label', async () => {
+        const path = '/api/admin/storage/vods';
+        assert.strictEqual((await call('GET', path, 7)).status, 403);
+        assert.strictEqual(asked.length, 0, 'no request to Media for a non-admin');
+        const labels = require('../server/auth/request-labels');
+        const lookup = labels.verifiedNamesByUserId;
+        const saved = media.listVods;
+        const data = [{ id: 88, user_id: '3', username: 'mallory', file_size: 123 },
+            { id: 89, user_id: 7, owner_display_name: 'Unverified' }, { id: 90, user_id: '03' },
+            { id: 91, user_id: 3, app_id: 'other' }, { id: 92, user_id: [3] }, { id: 93, user_id: '9007199254740992' }];
+        media.listVods = async () => ({ vods: data, total: 300 });
+        try {
+            await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (3, 'network', '103', ?)")
+                .run(require('openvibe-contracts').ids.newId('user'));
+            const r = await call('GET', path, 1);
+            assert.strictEqual(r.status, 200);
+            assert.deepStrictEqual(r.json.vods.map(v => v.owner_display_name), ['ALICE', null, null, null, null, null]);
+            assert.strictEqual(r.json.total, 300);
+            assert.strictEqual(r.json.vods[0].diskSize, 123);
+            assert.ok(!('subject_id' in r.json.vods[0]));
+            labels.verifiedNamesByUserId = async () => { throw new Error('lookup unavailable'); };
+            const degraded = await call('GET', path, 1);
+            assert.strictEqual(degraded.status, 200, 'the storage list still loads');
+            assert.deepStrictEqual(degraded.json.vods.map(v => v.owner_display_name), data.map(() => null));
+        } finally { media.listVods = saved; labels.verifiedNamesByUserId = lookup; }
+    });
+
     await check('home stats: Live counts none of the archive itself; Media and Community fill it in', async () => {
         const local = await db._computeHomeStats();
         for (const k of ['vods', 'clips', 'pastes', 'pasteImages', 'pasteText', 'streamHours']) assert.strictEqual(local[k], null, k);

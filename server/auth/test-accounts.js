@@ -47,12 +47,15 @@ async function refresh({ fetchImpl = globalThis.fetch } = {}) {
                 ON CONFLICT (subject_id) DO UPDATE SET is_test = 1,
                     network_user_id = COALESCE(excluded.network_user_id, subject_projection.network_user_id)`)
                 .run(r.subject, r.network_user_id, r.username);
-            if (r.username) await d.prepare('UPDATE users SET is_test = 1 WHERE lower(username) = lower(?)').run(r.username);
+            // A name can be reassigned. Only the provider link may identify a probe.
+            if (r.network_user_id) await d.prepare(`UPDATE users SET is_test = 1 WHERE id IN
+                (SELECT user_id FROM linked_accounts WHERE service = 'network' AND service_user_id = ? AND subject_id IS NULL)`)
+                .run(String(r.network_user_id));
         }
         // The subject link is the authority when a local name and the Network's current name differ (a rename).
         await d.prepare(`UPDATE users SET is_test = 1 WHERE id IN (
             SELECT la.user_id FROM linked_accounts la JOIN subject_projection sp ON sp.subject_id = la.subject_id
-            WHERE sp.is_test = 1)`).run();
+            WHERE sp.is_test = 1 AND la.service = 'network')`).run();
     });
     last = { at: new Date().toISOString(), count: rows.length, error: null };
     if (rows.length) console.log(`[Test accounts] ${rows.length} marked (users.is_test)`);

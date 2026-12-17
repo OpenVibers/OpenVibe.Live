@@ -119,6 +119,54 @@ async function viewCounts(refs, { timeoutMs = 4000, real = false } = {}) {
     } catch { return {}; } finally { clearTimeout(timer); }
 }
 
+/**
+ * Watching now (12-16, the owner: people watching live right now across every site): Media's aggregate
+ * totals.live_now — distinct people with a live heartbeat in the last 90 seconds — plus live_busiest, the item
+ * with most of them (counts only, never a person). The bare site total is public open stats, so no token is
+ * sent. Media down, or an older Media without the read, answers null (a card without a count), never an error.
+ * → { count, busiest: { service, kind, item_id, live_now } | null } | null
+ */
+async function viewLiveNow({ timeoutMs = 4000 } = {}) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const res = await fetch(`${MEDIA_URL}/api/v1/views/aggregate?scope=site&days=1&now=1`, {
+            headers: { Accept: 'application/json' }, signal: ctrl.signal,
+        });
+        if (!res.ok) return null;
+        const body = await res.json().catch(() => null);
+        const count = Number(body && body.totals && body.totals.live_now);
+        if (!body || !Number.isFinite(count)) return null;
+        const b = body.live_busiest;
+        const busiest = b && b.service && b.kind && b.item_id != null
+            ? { service: String(b.service), kind: String(b.kind), item_id: String(b.item_id), live_now: Number(b.live_now) || 0 } : null;
+        return { count, busiest };
+    } catch { return null; } finally { clearTimeout(timer); }
+}
+
+/**
+ * New vs returning people, network-wide (12-16, the owner: returning viewers): Media's aggregate people=1 at
+ * scope=creator without an id, which only a service or an admin may read, asked with Live's service token.
+ * `offsetDays` moves the window back (the period before). Under Media's privacy floor (fewer than 5 people) or
+ * on any failure there is no split to show, so this answers null, never a partial or zero dressed as a count.
+ * → { total, new, returning } | null
+ */
+async function viewNetworkPeople({ days = 7, offsetDays = 0, timeoutMs = 4000 } = {}) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const auth = await _authHeader();
+        const res = await fetch(`${MEDIA_URL}/api/v1/views/aggregate?scope=creator&days=${days}&offset_days=${offsetDays}&real=1&people=1`, {
+            headers: { Accept: 'application/json', ...auth }, signal: ctrl.signal,
+        });
+        if (!res.ok) return null;
+        const body = await res.json().catch(() => null);
+        const people = body && body.people;
+        if (!people || people.hidden || !Number.isFinite(Number(people.total))) return null;
+        return { total: Number(people.total), new: Number(people.new) || 0, returning: Number(people.returning) || 0 };
+    } catch { return null; } finally { clearTimeout(timer); }
+}
+
 // Crawler page views (Task 11, 12-16): at most one per agent, item and hour in memory (Media dedupes one per bot and
 // item an hour too).
 const botViewsSeen = new Map();
@@ -621,7 +669,7 @@ module.exports = {
     signedMediaUrl,
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
     MediaApiError,
-    request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, recordBotView, BOT_VIEW_GAP_MS,
+    request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,

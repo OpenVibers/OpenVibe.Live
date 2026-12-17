@@ -60,9 +60,20 @@ function getDb() {
     return db;
 }
 
+/** Optional, once only. Do not guess an owner from a handle. */
+async function bootstrapOwner(subject) {
+    if (!/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(subject || ''))) return false;
+    const result = await run(`UPDATE users u SET is_owner = 1, role = 'admin'
+        WHERE u.id = (SELECT min(user_id) FROM linked_accounts
+                      WHERE service = 'network' AND subject_id = ? HAVING count(*) = 1)
+        AND (SELECT count(*) FROM linked_accounts WHERE service = 'network' AND user_id = u.id) = 1
+        AND NOT EXISTS (SELECT 1 FROM users WHERE is_owner = 1)`, [subject]);
+    return Boolean(result.changes);
+}
+
 /**
  * Every boot: transcript jobs a restart interrupted go back to the queue (their progress is kept), exhausted ones get a
- * fresh ladder unless the source itself can never work; and OWNER_USERNAME (default alex; goosely until 2026-11-29) is the owner.
+ * fresh ladder unless the source itself can never work; an optional owner bootstrap uses a previously linked Network subject.
  */
 async function bootRecovery() {
     try {
@@ -76,8 +87,7 @@ async function bootRecovery() {
         }
     } catch (e) { console.warn('[DB] transcript recovery:', e.message); }
     try {
-        const ownerName = (process.env.OWNER_USERNAME || 'alex').toLowerCase();
-        await run("UPDATE users SET is_owner = 1, role = 'admin' WHERE lower(username) = ? AND is_owner != 1", [ownerName]);
+        await bootstrapOwner(process.env.OWNER_SUBJECT_ID);
     } catch (e) { console.warn('[DB] owner bootstrap:', e.message); }
 }
 
@@ -158,6 +168,13 @@ async function getUserById(id) {
     return await get('SELECT * FROM users WHERE id = ?', [id]);
 }
 
+async function getChannelIdentity(userId) {
+    return get(`SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color, u.is_banned,
+            (SELECT min(subject_id) FROM linked_accounts WHERE service = 'network' AND user_id = u.id
+                HAVING count(*) = 1) AS subject_id
+        FROM users u WHERE u.id = ?`, [userId]);
+}
+
 async function getUserByUsername(username) {
     return await get('SELECT * FROM users WHERE lower(username) = lower(?)', [username]);
 }
@@ -206,7 +223,8 @@ async function getOrCreateAnonGameUser(anonId) {
 
 async function getLiveStreams() {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
                ms.browser_mode, ms.streaming_method,
@@ -238,7 +256,8 @@ async function getStreamTagUsage() {
 // OpenVibe.Media: media-proxy/lookups.js attachPublicVods.
 async function getRecentStreams(limit = 20) {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM streams s
         JOIN (
             SELECT user_id, MAX(ended_at) AS latest_ended_at
@@ -255,7 +274,8 @@ async function getRecentStreams(limit = 20) {
 
 async function getStreamById(id) {
     return await get(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol
         FROM streams s
@@ -294,7 +314,8 @@ function publicStream(row) {
 
 async function getLiveStreamsByUserId(userId) {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach
         FROM streams s
@@ -371,7 +392,7 @@ async function fireStreamLifecycle(kind, streamId) {
 }
 
 async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null }) {
-    return await getDb().tx(async () => {
+    const result = await getDb().tx(async () => {
         // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
         let labels = content_labels;
         if (!labels && managed_stream_id) {
@@ -387,6 +408,10 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
         await fireStreamLifecycle('started', result.lastInsertRowid);
         return result;
     });
+    // IndexNow (12-17, M16): a fresh broadcast pings its channel page. Not awaited — a search-engine
+    // ping must never slow or fail going live; the notifier swallows its own errors.
+    try { require('../indexnow-notify').pingStreamStarted(user_id); } catch { /* pinging is optional */ }
+    return result;
 }
 
 /** The reasons a stream ends (streams.end_reason, migration 0014). */
@@ -2075,6 +2100,11 @@ async function setChannelPointsConfig(streamerId, fields) {
     if (!cols.length) return;
     vals.push(ch.id);
     await run(`UPDATE channels SET ${cols.join(', ')} WHERE id = ?`, vals);
+}
+
+async function getPublicChannelByUserId(userId) {
+    return get(`SELECT c.*, u.username, u.display_name, u.avatar_url, u.profile_color, u.bio, u.stream_key, u.role, u.is_owner
+        FROM channels c JOIN users u ON c.user_id = u.id WHERE c.user_id = ?`, [userId]);
 }
 
 async function getChannelByUsername(username) {
@@ -3955,13 +3985,13 @@ module.exports = {
     getHomeStatSeries, homeSeriesLocal, HOME_SERIES_KEYS, vibesStatsSince, _computeHomeStats,
     getVodAiState, getClipAiState, forgetMediaItem,
     scheduleClipNotifyState, bumpClipNotifyNowState, markClipNotifiedState, getDueClipNotifies, clipAiWindow, setClipAiWindow,
-    getDb, initDb, run, get, all, tx, close,
+    getDb, initDb, bootstrapOwner, run, get, all, tx, close,
     getTimelineSpeechSince,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
     createDonationGoal, updateDonationGoal, deleteDonationGoal, addToDonationGoal,
     // Users
-    getUserById, getUserByUsername, getUserByStreamKey, createUser, getOrCreateAnonGameUser,
+    getUserById, getChannelIdentity, getUserByUsername, getUserByStreamKey, createUser, getOrCreateAnonGameUser,
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
@@ -3990,7 +4020,7 @@ module.exports = {
     getRecentlyOnlineStreamers, countRecentlyOnlineStreamers,
     getHomeStats,
     // Channels
-    getChannelByUserId, getChannelsByUserIds, getChannelByUsername, isAiDerivationEnabled, createChannel, updateChannel, ensureChannel, setUserBio,
+    getChannelByUserId, getChannelsByUserIds, getPublicChannelByUserId, getChannelByUsername, isAiDerivationEnabled, createChannel, updateChannel, ensureChannel, setUserBio,
     getChannelPointsConfig, setChannelPointsConfig,
     getChannelVodRecordingPolicyByUserId, resolveStreamRecordingMode, resolveStreamVodVisibility, resolveStreamClipVisibility, isStreamClipRecordingEnabled,
     // RobotStreamer integration

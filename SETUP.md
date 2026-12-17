@@ -112,7 +112,7 @@ On startup, the server:
 - refreshes URL registry values from OpenVibe.Network (needs `OV_NETWORK_INTERNAL_URL` + `OV_OAUTH_CLIENT_SECRET`).
 - initializes the database and schema.
 - seeds/refreshes built-in themes (default theme slug: `vibe`).
-- creates an admin user from `ADMIN_USERNAME` / `ADMIN_PASSWORD` if no admin exists (dev defaults `admin` / `changeme123`).
+- makes an already linked Network account the first owner only when configured by immutable `OWNER_SUBJECT_ID` (see [username rollout](docs/network-usernames.md)).
 
 ## Protocol-specific notes
 
