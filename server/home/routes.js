@@ -536,7 +536,8 @@ async function buildPulse() {
             const b = liveNow.busiest;
             if (b && b.service === 'live' && b.kind === 'stream') {
                 const ch = channels.find((c) => String(c.stream_id) === b.item_id);
-                if (ch) busiest = { username: ch.username, display_name: ch.display_name, avatar_url: ch.avatar_url, profile_color: ch.profile_color };
+                // The busiest stream's own count is the one viewer total (viewer-totals.js, already on the channel row).
+                if (ch) busiest = { username: ch.username, display_name: ch.display_name, avatar_url: ch.avatar_url, profile_color: ch.profile_color, viewers: Number(ch.total_viewer_count) || 0 };
             }
             pulse.watchingNow = { count: Number(liveNow.count), busiest };
         }

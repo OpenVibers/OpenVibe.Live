@@ -1389,7 +1389,7 @@ function _renderLiveStreamCard(s) {
     const via = { webrtc: 'from a browser', whip: 'from an app (WHIP)', rtmp: 'from OBS or an app (RTMP)', jsmpeg: 'from a command line' }[s.protocol] || '';
     return `<div class="bc-live-card">
         <div class="bc-live-card-top"><span class="bc-live-card-pill"><span class="bc-live-card-dot" aria-hidden="true"></span>Live${forTime ? ` · ${forTime}` : ''}</span>
-            <span class="bc-live-card-watch"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${Number(s.viewer_count) || 0} watching</span></div>
+            <span class="bc-live-card-watch"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${Number(s.total_viewer_count ?? s.viewer_count) || 0} watching</span></div>
         <h3 class="bc-live-card-title">${esc(s.title || 'Untitled')}</h3>
         <p class="bc-live-card-sub">${via ? `Streaming ${esc(via)}` : 'Streaming'}${here ? ' · on this page' : ''}</p>
         <div class="bc-live-card-acts">
@@ -4972,6 +4972,16 @@ function _cleanupSfuProduce(streamId) {
  * This ensures server-side SFU consumers (VOD restream, etc.) receive the updated tracks.
  * Called after any track switch — camera, mic, screen share toggle, etc.
  */
+/** Produce the video track on the send transport (the codec-less retry is the late-camera path's, kept). */
+async function _sfuProduceVideoNow(state, videoTrack) {
+    const opts = sfuVideoProduceOptions(state.device, videoTrack);
+    try { return await state.transport.produce(opts); } catch (err) {
+        if (!opts.codec) throw err;
+        delete opts.codec;
+        return await state.transport.produce(opts);
+    }
+}
+
 async function _syncSfuProducerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss?.localStream) return;
@@ -4983,12 +4993,7 @@ async function _syncSfuProducerTracks(streamId) {
     // reaches viewers and the recording (the server's recorder rolls to a part that has it).
     if (!state.videoProducer && videoTrack && state.transport && state.device && !state.transport.closed) {
         try {
-            const opts = sfuVideoProduceOptions(state.device, videoTrack);
-            try { state.videoProducer = await state.transport.produce(opts); } catch (err) {
-                if (!opts.codec) throw err;
-                delete opts.codec;
-                state.videoProducer = await state.transport.produce(opts);
-            }
+            state.videoProducer = await _sfuProduceVideoNow(state, videoTrack);
             await applyVideoSenderPrefs(state.videoProducer);
             console.log('[SFU] Video producer created for a camera that arrived late:', state.videoProducer.id);
             sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'ok', detail: 'video=true audio=' + !!state.audioProducer + ' late-video' });
@@ -5009,9 +5014,36 @@ async function _syncSfuProducerTracks(streamId) {
         try {
             await state.videoProducer.replaceTrack({ track: videoTrack });
             console.log('[SFU] Video producer track replaced');
+            // The encoder may now be sending frames built on the old camera's picture (a flip changes size and
+            // orientation): a keyframe is what unfreezes viewers (stream 3407 froze for 34 s on a flip). The
+            // server PLIs every consumer of this producer; when the size changed, a short mute/unmute blip also
+            // makes Chrome restart its encoder at once instead of waiting for the next periodic keyframe.
+            sendBroadcastSignal(ss, { type: 'sfu-track-replaced', kind: 'video' });
+            if (ss._bcSwitchKeyframeBlip) {
+                ss._bcSwitchKeyframeBlip = false;
+                try {
+                    videoTrack.enabled = false;
+                    setTimeout(() => { if (videoTrack.readyState === 'live') videoTrack.enabled = true; }, 60);
+                } catch { /* the server's keyframe ask still went out */ }
+            }
         } catch (e) {
             console.warn('[SFU] Video replaceTrack failed:', e.message);
             _bcCamDiag(ss, 'sfu-replace-failed', { error: String(e && e.message).slice(0, 100) });
+            // A closed producer can never take the new track: produce it again now, in place, rather than leaving
+            // viewers frozen until a full restart notices. (A dead transport is the produce-again path's; this is
+            // a dead producer on a live one.)
+            if (state.videoProducer.closed && state.transport && state.device && !state.transport.closed) {
+                try { state.videoProducer.close(); } catch { /* */ }
+                state.videoProducer = null;
+                try {
+                    state.videoProducer = await _sfuProduceVideoNow(state, videoTrack);
+                    await applyVideoSenderPrefs(state.videoProducer);
+                    console.log('[SFU] Video producer recreated after replaceTrack failure:', state.videoProducer.id);
+                    sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'ok', detail: 'video=true audio=' + !!state.audioProducer + ' replaced-failed' });
+                } catch (e2) {
+                    console.warn('[SFU] Video re-produce after replaceTrack failure failed:', e2.message);
+                }
+            }
         }
     }
     if (state.audioProducer && audioTrack) {
@@ -5633,7 +5665,55 @@ async function _switchActiveAudio(audioId) {
     toast('Microphone switched', 'success');
 }
 
+/** Waits until a just-opened camera track actually delivers frames (unmute, a presented frame, or its own frame
+ * counter moving), at most `timeoutMs`; resolves false on timeout — the caller swaps anyway, since a held last
+ * frame beats delivering a track that has produced nothing yet. A flip swaps only once the new camera has a
+ * picture (stream 3407, 12-17: the producer took the new track at once and viewers froze on the encoder's
+ * reconfiguration). */
+function _bcWaitTrackFrames(track, timeoutMs = 1500) {
+    return new Promise((resolve) => {
+        if (!track || track.readyState !== 'live') return resolve(false);
+        let done = false;
+        let timer = null, poll = null, rvc = 0;
+        const base = _trackFrameCount(track);
+        const cleanup = () => {
+            clearTimeout(timer); clearInterval(poll);
+            try { track.removeEventListener?.('unmute', check); } catch { /* */ }
+            if (rvc && track.cancelVideoFrameCallback) { try { track.cancelVideoFrameCallback(rvc); } catch { /* */ } }
+        };
+        const finish = (v) => { if (!done) { done = true; cleanup(); resolve(v); } };
+        function check() {
+            if (track.readyState !== 'live') return finish(false);
+            const c = _trackFrameCount(track);
+            if (c != null && (base == null || c > base)) return finish(true);
+            if (c == null && base == null && !track.muted) return finish(true); // no counter on this browser: live and unmuted is the signal there is
+        }
+        try { track.addEventListener?.('unmute', check); } catch { /* */ }
+        if (typeof track.requestVideoFrameCallback === 'function') {
+            try { rvc = track.requestVideoFrameCallback(() => finish(true)); } catch { /* */ }
+        }
+        poll = setInterval(check, 80);
+        timer = setTimeout(() => finish(false), timeoutMs);
+        check();
+    });
+}
+
 async function _switchActiveCamera(cameraId, opts = {}) {
+    const ss = getActiveStreamState();
+    if (!ss) return;
+    // One switch at a time (a flip-flip on a phone interleaved two opens and landed on neither): a switch asked
+    // for while one runs is kept — the latest — and opened right after it, as the go-live preview kept its change.
+    if (ss._cameraSwitch) { ss._cameraSwitchPending = { cameraId, opts }; return; }
+    ss._cameraSwitch = true;
+    try { await _switchActiveCameraNow(cameraId, opts); } finally {
+        ss._cameraSwitch = false;
+        const pending = ss._cameraSwitchPending;
+        ss._cameraSwitchPending = null;
+        if (pending) _switchActiveCamera(pending.cameraId, pending.opts).catch(() => {});
+    }
+}
+
+async function _switchActiveCameraNow(cameraId, opts = {}) {
     const ss = getActiveStreamState();
     if (!ss || !ss.localStream) return;
 
@@ -5677,26 +5757,51 @@ async function _switchActiveCamera(cameraId, opts = {}) {
     const recording = !!(ss.vodRecorder && ss.vodRecorder.state !== 'inactive');
     if (recording) await uploadVodRecording(streamId, { finalizeStream: false });
 
-    ss._suppressRecovery = true; // prevent track.ended from triggering recovery
-    const suppressTimeout = setTimeout(() => { ss._suppressRecovery = false; }, 15000);
-    _stopBroadcastLight(ss);   // the light watch lets go of the camera it read before that camera stops (12-14)
-    videoTrack.stop();
-    ss.localStream.removeTrack(videoTrack);
-
-    try {
-        let newStream = null;
-        let lastError = null;
+    // Open the new camera before stopping the old one where the phone allows it, and either way keep the old
+    // track in the stream until the new camera delivers frames (12-17, stream 3407: a flip froze every viewer
+    // within 5 s — the old track stopped first, then the encoder had to reconfigure to the new camera with no
+    // keyframe asked for). Android usually refuses a second camera beside the first, so that try is short; then
+    // the old camera closes and the new one opens at once, the producer holding its last frame throughout rather
+    // than going "source unavailable".
+    let suppressTimeout = null;
+    const suppressRecovery = () => {
+        ss._suppressRecovery = true; // prevent track.ended from triggering recovery
+        suppressTimeout = setTimeout(() => { ss._suppressRecovery = false; }, 15000);
+    };
+    let lastError = null;
+    const tryOpen = async (timeoutMs) => {
         for (const constraints of candidateConstraints) {
             try {
-                newStream = await _getUserMediaWithTimeout(constraints);
-                if (newStream?.getVideoTracks?.().length) break;
-            } catch (err) {
-                lastError = err;
-            }
+                const s = await _getUserMediaWithTimeout(constraints, timeoutMs);
+                if (s?.getVideoTracks?.().length) return s;
+            } catch (err) { lastError = err; }
+        }
+        return null;
+    };
+
+    try {
+        let newStream = await tryOpen(3000);
+        if (!newStream) {
+            // The phone will not open a second camera beside the first: close it and open the new one now.
+            suppressRecovery();
+            _stopBroadcastLight(ss);   // the light watch lets go of the camera it read before that camera stops (12-14)
+            videoTrack.stop();
+            ss.localStream.removeTrack(videoTrack);
+            newStream = await tryOpen(15000);
         }
         if (!newStream?.getVideoTracks?.().length) throw (lastError || new Error('Could not access the selected camera'));
 
         const newTrack = newStream.getVideoTracks()[0];
+        await _bcWaitTrackFrames(newTrack);
+        if (!ss._suppressRecovery) suppressRecovery();
+        _stopBroadcastLight(ss);
+        if (videoTrack.readyState === 'live') videoTrack.stop();
+        ss.localStream.removeTrack(videoTrack);
+        // A new picture at a new size or orientation is exactly what stalls a phone encoder after replaceTrack
+        // (stream 3407): flag it so the sync asks the server for a keyframe and blips the track (see there).
+        const ns = newTrack.getSettings?.() || {};
+        ss._bcSwitchKeyframeBlip = !!(ns.width && ns.height && oldSettings.width && oldSettings.height
+            && (ns.width !== oldSettings.width || ns.height !== oldSettings.height));
         ss.localStream.addTrack(newTrack);
         syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
         _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
@@ -5705,6 +5810,7 @@ async function _switchActiveCamera(cameraId, opts = {}) {
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
         attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        ss._watchdogResetRequested = true;   // the frame watchdog counts from the new track now, never the stopped one
         if (recording) startVodRecording(streamId);
         const appliedDeviceId = newTrack.getSettings?.().deviceId || cameraId || 'default';
         // Warn if browser gave us a different camera than requested
@@ -5722,6 +5828,9 @@ async function _switchActiveCamera(cameraId, opts = {}) {
         try {
             const recovery = await _getUserMediaWithTimeout({ video: { deviceId: oldDeviceId ? { ideal: oldDeviceId } : undefined, facingMode: { ideal: oldSettings.facingMode || 'user' }, width: { ideal: trackWidth }, height: { ideal: trackHeight }, frameRate: { ideal: trackFrameRate } } });
             const recoveryTrack = recovery.getVideoTracks()[0];
+            const rs = recoveryTrack.getSettings?.() || {};
+            ss._bcSwitchKeyframeBlip = !!(rs.width && rs.height && oldSettings.width && oldSettings.height
+                && (rs.width !== oldSettings.width || rs.height !== oldSettings.height));
             ss.localStream.addTrack(recoveryTrack);
             syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
             _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
@@ -5732,6 +5841,7 @@ async function _switchActiveCamera(cameraId, opts = {}) {
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
         attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        ss._watchdogResetRequested = true;
         if (recording) startVodRecording(streamId);
         throw err;
     }
@@ -7053,7 +7163,7 @@ function _renderMediaPip() {
         emptyEl.style.display = 'none';
         controlsEl.style.display = '';
         document.getElementById('bc-media-pip-track').textContent = np.title || 'Unknown';
-        document.getElementById('bc-media-pip-requester').textContent = `Requested by ${np.username || '?'}`;
+        document.getElementById('bc-media-pip-requester').textContent = `Requested by ${np.display_name || np.username || '?'}`;
 
         // Load player if different request
         if (_mediaPipCurrentId !== np.id) {
@@ -7075,7 +7185,7 @@ function _renderMediaPip() {
         queueEl.innerHTML = queue.slice(0, 10).map(q =>
             `<div class="bc-pip-queue-item">
                 <span class="bc-pip-queue-title">${_escPip(q.title)}</span>
-                <span class="bc-pip-queue-user">${_escPip(q.username)}</span>
+                <span class="bc-pip-queue-user">${_escPip(q.display_name || q.username)}</span>
             </div>`
         ).join('');
         if (queue.length > 10) {
