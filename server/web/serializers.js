@@ -110,6 +110,98 @@ function publicFeedItem(item) {
     return out;
 }
 
+// ── Chat preview messages (server/home/featured-chat.js) ───────────────────────────────────────
+// The home's Live Now card shows the featured stream's last few chat lines. Chat's history rows
+// carry much more (subject ids, metadata, reply ids, internal flags); a preview needs only the
+// line itself: who said it, their chat colour, their role/platform badges, and the text as plain
+// text (the page builds text nodes and <img> emotes itself, never markup).
+const CHAT_PREVIEW_RELAYS = {
+    twitch: { platform: 'twitch', color: '#9146ff' },
+    kick: { platform: 'kick', color: '#53fc18' },
+    youtube: { platform: 'youtube', color: '#ff0000' },
+    yt: { platform: 'youtube', color: '#ff0000' },
+    rs: { platform: 'rs', color: '#7dd3fc' },
+    robotstreamer: { platform: 'rs', color: '#7dd3fc' },
+};
+const CHAT_PREVIEW_ROLE_COLORS = { owner: '#f39c12', admin: '#f39c12', streamer: '#e74c3c', global_mod: '#2ecc71', mod: '#2ecc71', moderator: '#2ecc71', subscriber: '#3498db' };
+const CHAT_PREVIEW_COLOR = /^(?:#[0-9a-f]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
+const previewColor = (v) => (typeof v === 'string' && CHAT_PREVIEW_COLOR.test(v.trim()) ? v.trim() : '');
+const previewMs = (v) => {
+    if (!v) return NaN;
+    const raw = String(v);
+    const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw) ? `${raw.replace(' ', 'T')}Z` : raw;
+    return Date.parse(iso);
+};
+const previewTime = (v) => {
+    const d = previewMs(v);
+    return Number.isFinite(d) ? new Date(d).toISOString() : null;
+};
+const previewText = (v, max) => String(v == null ? '' : v)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+/** The relay platform of a row (source_platform, or the "[Twitch] name" / "kick:name" prefix), canonical or null. */
+function previewRelay(row) {
+    let platform = String(row.source_platform || '').trim().toLowerCase();
+    let username = String(row.username || '').trim();
+    const m = /^\[([a-z]+)\]\s*(.+)$/i.exec(username) || /^([a-z]+):(.+)$/i.exec(username);
+    if (m) {
+        const byPrefix = CHAT_PREVIEW_RELAYS[m[1].toLowerCase()];
+        if (byPrefix) { platform = CHAT_PREVIEW_RELAYS[platform] ? platform : byPrefix.platform; username = m[2].trim(); }
+    }
+    const spec = CHAT_PREVIEW_RELAYS[platform];
+    return spec ? { platform: spec.platform, color: spec.color, username } : null;
+}
+/**
+ * One serialized chat line for the home preview, or null when the row has nothing to show.
+ * opts: { streamerId, moderatorIds } — the channel owner and its moderators get their badges.
+ */
+function publicChatPreviewMessage(row, opts = {}) {
+    if (!row || typeof row !== 'object') return null;
+    if (row.is_deleted || Number(row.is_deleted) === 1 || row.deleted_at) return null;
+    if (row.is_filtered || Number(row.is_filtered) === 1) return null;
+    if (row.message_type && row.message_type !== 'chat') return null;
+    if (row.auto_delete_at) {
+        const at = previewMs(row.auto_delete_at);
+        if (!Number.isFinite(at) || at <= Date.now()) return null;
+    }
+    const id = Number(row.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const rawText = previewText(row.message, 600);
+    if (!rawText) return null;
+    const platform = String(row.source_platform || '').trim().toLowerCase();
+    const relay = previewRelay(row);
+    const role = String(row.role || '').trim().toLowerCase();
+    const profileColor = previewColor(row.profile_color || row.color);
+    const color = relay ? relay.color : (profileColor || CHAT_PREVIEW_ROLE_COLORS[role] || '#9a9a9a');
+    let rawName = relay && !row.display_name ? relay.username : String(row.display_name || row.username || (row.user_id ? 'Someone' : 'Anon'));
+    if (relay) rawName = rawName.replace(/^\[[^\]]+\]\s*/, '');
+    const name = previewText(rawName, 80) || 'Anon';
+    const badges = [];
+    const add = (b) => { if (b && !badges.includes(b)) badges.push(b); };
+    if (role === 'owner' || role === 'admin') add('admin');
+    else if (role === 'global_mod') add('global_mod');
+    const uid = Number(row.user_id) || 0;
+    if (role === 'streamer' || (opts.streamerId != null && uid && uid === Number(opts.streamerId))) add('streamer');
+    const mods = opts.moderatorIds instanceof Set ? opts.moderatorIds : new Set(Array.isArray(opts.moderatorIds) ? opts.moderatorIds.map(Number) : []);
+    if (role === 'mod' || role === 'moderator' || (uid && mods.has(uid))) add('moderator');
+    if (role === 'subscriber') add('subscriber');
+    if (relay) add(relay.platform);
+    let meta = null;
+    if (row.metadata) { try { meta = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata; } catch { meta = null; } }
+    if (row.is_ai || platform === 'ai') add('ai');
+    if (row.vip_badge || (meta && meta.vip_badge)) add('vip');
+    return {
+        id,
+        name,
+        color,
+        badges,
+        text: rawText,
+        timestamp: previewTime(row.timestamp),
+    };
+}
+
 /**
  * Defence in depth for JSON that is about to be sent to an unprivileged caller: walks the value and
  * reports any ALWAYS_SECRET key with a non-empty value. Used by tests over real route responses.
@@ -125,4 +217,4 @@ function findSecrets(value, path = '$', out = []) {
     return out;
 }
 
-module.exports = { ALWAYS_SECRET, omit, publicManagedStream, publicChannel, publicStream, publicUserProfile, publicBenchPoll, publicFeedItem, findSecrets };
+module.exports = { ALWAYS_SECRET, omit, publicManagedStream, publicChannel, publicStream, publicUserProfile, publicBenchPoll, publicFeedItem, publicChatPreviewMessage, findSecrets };
