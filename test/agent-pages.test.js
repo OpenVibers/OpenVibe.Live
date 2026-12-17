@@ -2,6 +2,7 @@
 // Every page the SEO renderer serves has a Markdown twin, since its Link header names one (11-03: /content, /moments,
 // /rundown, /chat, /documentation and /updates named twins that answered 404). Recordings, clips and pastes are handed
 // over to OpenVibe.Video and OpenVibe.Community and are not twinned here; a path the renderer does not serve is not.
+process.env.NODE_ENV = 'test';
 const assert = require('assert');
 const { createAgentPages } = require('../server/agent-pages');
 const seoPages = require('../server/seo/pages');
@@ -28,9 +29,8 @@ const seoPages = require('../server/seo/pages');
     const http = require('http');
     const docs = require('../server/docs/routes');
     const app = express();
-    app.get(['/docs.md', '/docs/:name.md'], docs.sendTwin);
+    docs.mount(app);
     require('openvibe-shared/agent-layer').mount(app, { descriptor: require('../server/agent-descriptor'), render: renderPublicPage });
-    app.use('/docs', docs);
     const server = await new Promise((ok) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => ok(s)); });
     const base = `http://127.0.0.1:${server.address().port}`;
     try {
@@ -38,7 +38,7 @@ const seoPages = require('../server/seo/pages');
         const text = await whip.text();
         assert.strictEqual(whip.status, 200);
         assert.match(whip.headers.get('content-type'), /^text\/markdown/);
-        assert.ok(text.startsWith('# ') && !/<html/i.test(text), 'the doc as written');
+        assert.ok(text.startsWith('---\ntitle: "WHIP Ingest API"') && text.includes('# WHIP Ingest API') && !/<html/i.test(text), 'the doc twin (agent layer)');
         assert.match(whip.headers.get('link'), /\/docs\/whip>; rel="canonical"/);
         assert.ok(!/\]\((?!https?:|\/|#|mailto:)[^)]+\)/.test(text.replace(/^(```|~~~)[\s\S]*?^\1/gm, '')), 'no relative link is left outside code');
         assert.strictEqual((await fetch(`${base}/docs.md`)).status, 200, 'the index');

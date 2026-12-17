@@ -713,11 +713,13 @@ try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not regi
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
 // 30 s cache; it reads only the rows GET /api/streams already serves anonymously.
 app.get('/.well-known/openvibe-menu.json', require('./menu-card').handler);
+// The docs (/docs, /docs/<name>, /docs.md, /docs/<name>.md, /docs.json and /api/v1/docs) are openvibe-shared/docs.
+// Mounted before the agent layer so a doc's own Markdown twin answers, and before static/SPA fallback.
+require('./docs/routes').mount(app);
 // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the home,
 // channel pages and VOD/clip lists. Mounted after the SEO middleware, so a browser keeps the page's own head and
 // cache (which now names the twin) and only a twin request reaches this renderer; before the static files and the
-// SPA fallback, so an unknown .md is a 404 rather than a page. A doc's twin is its own Markdown file (AGT-5).
-app.get(['/docs.md', '/docs/:name.md'], require('./docs/routes').sendTwin);
+// SPA fallback, so an unknown .md is a 404 rather than a page.
 require('openvibe-shared/agent-layer').mount(app, {
     descriptor: require('./agent-descriptor'),
     render: require('./agent-pages').createAgentPages().renderPublicPage,
@@ -1158,12 +1160,6 @@ app.post('/api/csp-report', express.json({ type: ['application/csp-report', 'app
     res.status(204).end();
 });
 app.locals.cspCounts = _cspCounts;
-
-// ── Docs ─────────────────────────────────────────────────────
-// docs/*.md rendered as HTML at /docs/<name> (+ /docs/<name>.md) with GitHub-compatible
-// heading anchors, so https://openvibe.live/docs/whip#publishing-from-a-browser is a
-// link people can be sent to without leaving the site.
-app.use('/docs', require('./docs/routes'));
 
 // ── OBS Overlay Widgets ──────────────────────────────────────
 // Modular system: /obs/<widget>/<username>
