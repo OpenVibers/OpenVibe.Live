@@ -217,11 +217,12 @@ async function tick(deps = {}) {
 
 function init() {
     if (process.env.LIVE_AUTO_TITLE === 'off') return false;
+    if (process.env.LIVE_AUTO_TITLE_V2 === '1') return require('./auto-title-v2').init();
     require('../utils/jobs').every('auto-title', 60 * 1000, () => tick(), { initialDelayMs: 45 * 1000, jitterMs: 10 * 1000 });
     return true;
 }
 
-function mount(router, { requireAuth, staffMayModerate = null }) {
+function mount(router, { requireAuth, staffMayModerate = null, legacyManaged = true }) {
     const own = async (req, res) => {
         const id = parseInt(req.params.id, 10);
         const ms = Number.isFinite(id) ? await db().getManagedStreamById(id) : null;
@@ -229,7 +230,7 @@ function mount(router, { requireAuth, staffMayModerate = null }) {
         if (ms.user_id !== req.user.id && !(staffMayModerate && await staffMayModerate(req.user, ms.user_id))) { res.status(403).json({ error: 'Not your managed stream' }); return null; }
         return ms;
     };
-    router.get('/managed/:id/auto-title', requireAuth, async (req, res) => {
+    if (legacyManaged) router.get('/managed/:id/auto-title', requireAuth, async (req, res) => {
         try {
             const ms = await own(req, res);
             if (!ms) return;
@@ -237,7 +238,7 @@ function mount(router, { requireAuth, staffMayModerate = null }) {
             res.set('Cache-Control', 'no-store').json({ enabled: s.enabled, instructions: s.instructions, every_minutes: s.every_minutes, history: await historyOf({ msId: ms.id, limit: 20 }) });
         } catch (err) { console.error('[AutoTitle]', err.message); res.status(500).json({ error: 'Auto title is unavailable right now' }); }
     });
-    router.put('/managed/:id/auto-title', requireAuth, async (req, res) => {
+    if (legacyManaged) router.put('/managed/:id/auto-title', requireAuth, async (req, res) => {
         try {
             const ms = await own(req, res);
             if (!ms) return;
