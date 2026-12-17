@@ -500,6 +500,16 @@ async function buildPulse() {
         require('../chat/chat-reads').firstChats({ since: chattersNow - 14 * 86400000, until: chattersNow - 7 * 86400000 }).catch(() => null),
     ]);
     pulse.firstChattersWeek = firstsWeek && firstsBefore ? { count: Number(firstsWeek.firsts) || 0, before: Number(firstsBefore.firsts) || 0 } : null;
+    // Clips made this week (12-16, the owner: "more cool metrics to this"): Media's daily clip series for this app,
+    // the last seven days beside the seven before it. Media not answering is no card, never a zero (frozen tables
+    // are never read; test/frozen-tables.test.js).
+    pulse.clipsWeek = null;
+    if (!require('../drill').enabled) {
+        try {
+            const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
+            if (series && Number.isFinite(Number(series.total))) pulse.clipsWeek = { count: Number(series.total), before: Number(series.prev_total) || 0 };
+        } catch { /* no card */ }
+    }
     // Watching now (12-16, the owner: people watching now across all sites): Media's liveNow total over the last
     // 90 seconds of heartbeats. The busiest item is named only when it is a Live stream already on this pulse, so
     // the card can link its channel; Media not answering is no card, never a zero.
@@ -517,7 +527,7 @@ async function buildPulse() {
         }
     }
     // Returning viewers this week (12-16, the owner: returning viewers network-wide): Media's network people
-    // split over the last seven days beside the seven before. Under Media's privacy floor, or unanswered, there
+    // split over the last seven days beside the seven before. Under Media's privacy floor or unanswered there
     // is no split to show, so no card, never a made-up number.
     pulse.returningViewers = null;
     if (!require('../drill').enabled) {
@@ -535,7 +545,7 @@ async function buildPulse() {
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
-        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.watchingNow && pulse.watchingNow.busiest]);
+        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.newPeaks && pulse.newPeaks.best, pulse.watchingNow && pulse.watchingNow.busiest]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }

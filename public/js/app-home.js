@@ -1705,6 +1705,22 @@ function _renderHomePulse(p) {
         add('FIRST-TIME CHATTERS THIS WEEK', { name: 'Chat' }, Number(firsts.count),
             [`${Number(firsts.count) === 1 ? 'person' : 'people'} chatted for the first time`, versus(firsts.count, firsts.before)].filter(Boolean).join(' · '), '/chat', { icon: 'chat' });
     }
+    // 12-16 (the owner: "more cool metrics to this"): clips made (OpenVibe.Media's own count, never a frozen table)
+    // and streams that beat their channel's previous best, each beside the week before.
+    const clips = p.clipsWeek;
+    if (clips && Number(clips.count) > 0) {
+        add('CLIPS MADE THIS WEEK', { name: 'Clips' }, Number(clips.count),
+            ['clips made', versus(clips.count, clips.before)].filter(Boolean).join(' · '), '/clips', { icon: 'scissors' });
+    }
+    const peaks = p.newPeaks;
+    if (peaks && Number(peaks.count) > 0) {
+        const best = peaks.best && peaks.best.username ? peaks.best : null;
+        add('NEW PEAKS THIS WEEK', best || { name: 'Streams' }, Number(peaks.count),
+            [`${Number(peaks.count) === 1 ? 'stream' : 'streams'} beat their channel's best`,
+                best ? `biggest yet: ${plural(Number(best.peak) || 0, 'viewer', 'viewers')}` : '',
+                versus(peaks.count, peaks.before)].filter(Boolean).join(' · '),
+            best ? '/@' + encodeURIComponent(best.username) : '/', best ? {} : { icon: 'live' });
+    }
     // 12-16 (the owner: people watching now across all sites): Media's live total over the last 90 seconds of
     // heartbeats, naming the busiest channel when it is one of ours already on the pulse.
     const watching = p.watchingNow;
