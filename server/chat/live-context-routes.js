@@ -110,8 +110,7 @@ contextRouter.get('/users/profile', async (req, res) => {
     // The same card /api/chat/user/:username/profile built in Live.
     try {
         const name = String(req.query.username || '');
-        let user = await db.getUserByUsername(name);
-        if (!user) user = await db.get('SELECT * FROM users WHERE lower(display_name) = lower(?)', [name]);
+        const user = await db.getUserByUsername(name);
         if (!user) return fail(res, 404, 'User not found');
         const profile = await db.getUserProfile(user.id);
         if (!profile) return fail(res, 404, 'Profile not found');

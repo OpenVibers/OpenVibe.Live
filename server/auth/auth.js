@@ -82,11 +82,6 @@ async function verifyTokenWithReason(token) {
     return { ok: true, decoded };
 }
 
-/**
- * Resolve a openvibe.network user to a local OpenVibe.Live user.
- * Checks linked_accounts first, falls back to username match,
- * auto-creates a local account if none found.
- */
 // Keep the local user's role + profile fields in sync with the openvibe.network SSO token
 // on EVERY auth — not just at account creation — so role changes (e.g. an admin grant
 // in openvibe.network/admin) propagate. Only writes when a value actually changed. The local
@@ -95,35 +90,22 @@ const _ROLE_RANK = { user: 0, streamer: 1, global_mod: 2, admin: 3 };
 
 async function _syncSsoUserFields(user, decoded) {
     if (!user || !decoded) return user;
-    // Renamed on the Network (staff only; the old name stays theirs there): follow it here, and
-    // /@old keeps working as a 301 (server/auth/usernames.js, WS-B task 6).
-    // A token lives up to a week, so one signed before a rename still carries the old name (11-29: the owner's channel,
-    // renamed to @alex on the Network, went back to @goosely from his phone's older token). The Network's word on the
-    // name now is the projection kept from network.user.updated: a token renames only when it agrees, or when Live has
-    // no projection for the person yet.
-    if (typeof decoded.username === 'string' && user.username && decoded.username.toLowerCase() !== String(user.username).toLowerCase()) {
-        let now = null;
-        try { now = decoded.subject_id ? await require('./subject-projection').get(decoded.subject_id) : null; } catch { now = null; }
-        if (!now || !now.username || String(now.username).toLowerCase() === decoded.username.toLowerCase()) {
-            try { if (await require('./usernames').syncUsername(user.id, decoded.username)) user = await db.getUserById(user.id) || user; } catch { /* keep the old name */ }
-        }
-    }
+    // A token can predate a rename. Only a signed, versioned Network event can
+    // move an existing channel. In particular, an old token cannot move it back.
     const updates = [];
     const params = [];
     if (decoded.avatar_url && decoded.avatar_url !== user.avatar_url) { updates.push('avatar_url = ?'); params.push(decoded.avatar_url); }
     if (decoded.profile_color && decoded.profile_color !== user.profile_color) { updates.push('profile_color = ?'); params.push(decoded.profile_color); }
-    // Sync role from the SSO token, but NEVER downgrade based on it. Access tokens
-    // live 24h, so a just-promoted admin's older token still carries role:'user'
-    // and would otherwise strip their role (and Staff badge) on every connect.
-    // Upgrades apply immediately; downgrades arrive from openvibe.network as
-    // network.user.updated (server/auth/subject-projection.js) instead of trusting a stale token.
-    if (decoded.role && _ROLE_RANK[decoded.role] !== undefined && decoded.role !== user.role
+    // An old access token cannot reinstate permissions an event took away.
+    // A projected role outranks token metadata; is_owner remains local.
+    if (decoded.role && Object.hasOwn(_ROLE_RANK, decoded.role)
         && _ROLE_RANK[decoded.role] > (_ROLE_RANK[user.role] ?? 0)) {
-        updates.push('role = ?'); params.push(decoded.role);
+        const projected = decoded.subject_id ? await require('./subject-projection').get(decoded.subject_id) : null;
+        if ((!projected || projected.role === decoded.role) && !projected?.banned) {
+            updates.push('role = ?'); params.push(decoded.role);
+        }
     }
-    // The probe tooling's sign-up prefix (OpenVibe.Network /api/auth/register marks the same names is_test): a probe
-    // that signs in is marked at once, before the hourly identity list reaches this account.
-    if (/^ovprobe_/i.test(String(decoded.username || '')) && !Number(user.is_test)) updates.push('is_test = 1');
+    if (decoded.is_test === true && !Number(user.is_test)) updates.push('is_test = 1');
     if (!updates.length) return user;
     try {
         params.push(user.id);
@@ -132,71 +114,75 @@ async function _syncSsoUserFields(user, decoded) {
     } catch { return user; }
 }
 
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+/** Never bind a legacy account, or let someone sign in, by matching a mutable username. */
 async function resolveNetworkUser(decoded) {
-    const openvibeToolsId = String(decoded.sub || decoded.id);
-
-    // Check linked_accounts for existing link
-    const linked = await db.getDb().prepare(
-        "SELECT * FROM linked_accounts WHERE service = 'network' AND service_user_id = ?"
-    ).get(openvibeToolsId);
-
-    if (linked) {
-        const user = await _syncSsoUserFields(await db.getUserById(linked.user_id), decoded);
-        if (user && decoded.subject_id) {
-            user.subject_id = decoded.subject_id;
-            await require('./identity-sync').noteSubject(user.id, openvibeToolsId, decoded.subject_id);
+    if (!decoded) return null;
+    const id = String(decoded.sub ?? decoded.id ?? '');
+    const sid = decoded.subject_id;
+    if (!id || (decoded.id != null && String(decoded.id) !== id) || (sid != null && !SUBJECT_RE.test(String(sid)))) return null;
+    const link = () => db.get(`SELECT l.user_id, l.subject_id,
+        EXISTS(SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
+        AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id)) AS ambiguous
+        FROM linked_accounts l WHERE l.service = 'network' AND l.service_user_id = ?`, [id]);
+    const fromLink = async (row) => {
+        if (!row || row.ambiguous || (row.subject_id && sid && row.subject_id !== sid)) return null;
+        if (sid && !row.subject_id) {
+            // A concurrent subject backfill must agree. Never overwrite a different subject.
+            await require('./identity-sync').noteSubject(row.user_id, id, sid);
+            const committed = await link();
+            if (!committed || committed.ambiguous || committed.subject_id !== sid || committed.user_id !== row.user_id) return null;
         }
+        const user = await _syncSsoUserFields(await db.getUserById(row.user_id), { ...decoded, subject_id: sid || row.subject_id });
+        if (user && (sid || row.subject_id)) user.subject_id = sid || row.subject_id;
         return user;
-    }
+    };
+    const existing = await link();
+    if (existing) return fromLink(existing);
 
-    // Try matching by username (case-insensitive)
-    let user = await db.getUserByUsername(decoded.username);
-    if (user) {
-        // Auto-link this user to the openvibe.network account
+    // First sign-in may follow a rename made before Live saw this person. Resolve by
+    // immutable ID when the Network client is configured, never a name from a stale JWT.
+    let identity = decoded;
+    let subject = sid || null;
+    if (require('../net/network-principal').configured() && /^[1-9][0-9]*$/.test(id)) {
         try {
-            await db.getDb().prepare(
-                "INSERT INTO linked_accounts (service, service_user_id, service_username, user_id) VALUES ('network', ?, ?, ?) ON CONFLICT DO NOTHING"
-            ).run(openvibeToolsId, decoded.username, user.id);
-            console.log(`[Auth] Auto-linked ${decoded.username} to openvibe.network id ${openvibeToolsId}`);
-        } catch { /* already linked */ }
-        return await _syncSsoUserFields(user, decoded);
+            const response = await require('./identity-sync').networkPost('/internal/identity/resolve-batch',
+                { system: 'network', type: 'user', ids: [id] });
+            const item = response.ok && (await response.json()).results?.[id];
+            if (!item || item.banned || String(item.network_user_id) !== id || item.subject?.type !== 'user'
+                || !SUBJECT_RE.test(String(item.subject.id)) || (sid && sid !== item.subject.id)) return null;
+            subject = item.subject.id;
+            identity = item;
+        } catch { return null; }
     }
-
-    // Auto-create a local user for this openvibe.network account
+    const handles = require('./usernames');
+    if (typeof identity.username !== 'string' || !handles.NAME_RE.test(identity.username)) return null;
+    const username = identity.username.toLowerCase();
+    if (process.env.LIVE_NETWORK_HANDLES === '1' && process.env.NODE_ENV === 'production' && (!subject || identity === decoded)) return null;
     try {
-        const stream_key = uuidv4().replace(/-/g, '');
-        const result = await db.createUser({
-            username: decoded.username,
-            display_name: decoded.display_name || decoded.username,
-            stream_key,
-        });
-        user = await db.getUserById(result.lastInsertRowid);
-
-        // Sync profile fields from token claims
-        const updates = [];
-        const params = [];
-        if (decoded.avatar_url) { updates.push('avatar_url = ?'); params.push(decoded.avatar_url); }
-        if (decoded.profile_color) { updates.push('profile_color = ?'); params.push(decoded.profile_color); }
-        if (decoded.role && ['user', 'streamer', 'global_mod', 'admin'].includes(decoded.role)) {
-            updates.push('role = ?'); params.push(decoded.role);
-        }
-        // A probe account is marked when it is created here too (server/auth/test-accounts.js keeps the list).
-        if (/^ovprobe_/i.test(String(decoded.username || ''))) updates.push('is_test = 1');
-        if (updates.length > 0) {
-            params.push(user.id);
-            await db.getDb().prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).run(...params);
-            user = await db.getUserById(user.id);
-        }
-
-        // Create linked_accounts entry
-        await db.getDb().prepare(
-            "INSERT INTO linked_accounts (user_id, service, service_user_id, service_username) VALUES (?, 'network', ?, ?) ON CONFLICT DO NOTHING"
-        ).run(user.id, openvibeToolsId, decoded.username);
-
-        console.log(`[Auth] Auto-created local account for openvibe.network user ${decoded.username} (local id: ${user.id})`);
-        return user;
+        const row = await db.tx(async () => {
+            const current = await link();
+            if (current) return current;
+            // Collisions (including a legacy account with no immutable link) require
+            // review: do not silently merge, or create a second user for this subject.
+            if (subject && await db.get("SELECT 1 FROM linked_accounts WHERE service = 'network' AND subject_id = ?", [subject])) return null;
+            if (await db.getUserByUsername(username)) return null;
+            const { lastInsertRowid } = await db.createUser({
+                username, display_name: handles.display(username, identity.display_name),
+                stream_key: uuidv4().replace(/-/g, ''),
+            });
+            if (decoded.bio) await db.run('UPDATE users SET bio = ? WHERE id = ?', [decoded.bio, lastInsertRowid]);
+            // Deliberately not ON CONFLICT DO NOTHING: a competing first sign-in must
+            // roll back this insert and resolve the committed winner by provider ID.
+            await db.run(`INSERT INTO linked_accounts (user_id, service, service_user_id, service_username, subject_id)
+                VALUES (?, 'network', ?, ?, ?)`, [lastInsertRowid, id, username, subject]);
+            return { user_id: lastInsertRowid, subject_id: subject };
+        }, { isolation: 'serializable' });
+        return await fromLink(row);
     } catch (err) {
-        console.error(`[Auth] Failed to auto-create user for ${decoded.username}:`, err.message);
+        if ((err.code || err.cause?.code) === '23505') return fromLink(await link());
+        console.warn('[Auth] first sign-in could not be completed');
         return null;
     }
 }

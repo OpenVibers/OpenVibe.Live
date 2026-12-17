@@ -1213,7 +1213,7 @@ async function middleware(req, res, next) {
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
     const send = (html, ttl) => {
         setRobotsHeader(res, html);
-        res.set('Cache-Control', `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
+        res.set('Cache-Control', req.liveIdentity ? 'no-store' : `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
         res.set('Link', seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
@@ -1224,7 +1224,7 @@ async function middleware(req, res, next) {
         // Check for a changed index.html before trusting the page cache: a cache hit would otherwise
         // skip the check and keep serving pages that point at the previous asset versions.
         _base();
-        const cached = _cacheGet(key);
+        const cached = req.liveIdentity ? null : _cacheGet(key);
         if (cached) {
             if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, cached.ttl);
             _cache.delete(key);
@@ -1234,7 +1234,7 @@ async function middleware(req, res, next) {
         const html = render(meta, p);
         if (!html) return next();
         const ttl = meta.cacheTtlMs || CACHE_TTL_MS;
-        _cacheSet(key, html, ttl);
+        if (!req.liveIdentity) _cacheSet(key, html, ttl);
         return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl);
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);
@@ -1243,4 +1243,7 @@ async function middleware(req, res, next) {
 }
 
 // _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
-module.exports = { CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+function invalidateChannels() {
+    for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
+}
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

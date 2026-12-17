@@ -1138,7 +1138,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
                     ? '<i class="fa-solid fa-check" aria-hidden="true"></i><span>Following</span>'
                     : '<i class="fa-solid fa-heart" aria-hidden="true"></i><span>Follow</span>';
                 btn.title = ch.is_following ? 'Unfollow' : 'Follow';
-                btn.onclick = () => toggleChannelFollow(username);
+                btn.onclick = () => toggleChannelFollow(username, ch.subject_id);
                 btn.onpointerdown = event => {
                     if (event.pointerType === 'touch' && btn.classList.contains('following')) {
                         clearTimeout(btn._unfollowTimer);
@@ -4737,10 +4737,10 @@ function startOfflineStatusPoll(username) {
     if (Date.now() < _streamPollFastUntil) tick();
 }
 
-async function toggleChannelFollow(username) {
+async function toggleChannelFollow(username, subject_id) {
     if (!currentUser) return showModal('login');
     try {
-        const data = await api(`/streams/channel/${username}/follow`, { method: 'POST' });
+        const data = await api(`/streams/channel/${username}/follow`, { method: 'POST', body: { subject_id } });
         // Update both live and offline follow buttons
         ['ch-btn-follow', 'ch-btn-follow-offline'].forEach(id => {
             const btn = document.getElementById(id);

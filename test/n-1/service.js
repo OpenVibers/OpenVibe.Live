@@ -54,6 +54,8 @@ const SEED_PG = `
         const star = Number((await db.createUser({ username: 'n1star', display_name: 'N1 Star', password_hash: 'x', stream_key: 'n1starkey' })).lastInsertRowid);
         const fan = Number((await db.createUser({ username: 'n1fan', display_name: 'N1 Fan', password_hash: 'x', stream_key: 'n1fankey' })).lastInsertRowid);
         await db.run("UPDATE users SET role = 'streamer', bio = 'Seeded for the N-1 test' WHERE id = ?", [star]);
+        // Production SSO binds by provider ID, never a matching username.
+        await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id) VALUES (?, 'network', 'n1-network-user')", [star]);
         await db.ensureChannel(star); await db.ensureChannel(fan);
         const slot = Number((await db.run("INSERT INTO managed_streams (user_id, title, category, protocol, stream_key) VALUES (?, 'N1 Star', 'tech', 'webrtc', 'n1starkey') RETURNING id", [star])).lastInsertRowid);
         await db.run("INSERT INTO streams (user_id, managed_stream_id, title, category, protocol, is_live, viewer_count, started_at, last_heartbeat) VALUES (?, ?, 'N-1 live stream', 'tech', 'webrtc', 1, 2, datetime('now', '-10 minutes'), ov_now())", [star, slot]);

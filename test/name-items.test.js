@@ -25,7 +25,7 @@ assert.ok(chat.includes('class="fullscreen-chat-user"${nameAttrs}'), 'fullscreen
 assert.ok(chat.includes('<span class="chat-users-name"${chatNameAttrs(u, u.username)}>'), 'the who\'s-here list carries it');
 assert.ok(chat.includes('subject: m.subject || undefined,') && chat.includes('subject: m.subject || null,'), 'history rows keep the subject');
 assert.ok(channel.includes('_ovNameAttr(ch)'), 'the channel header name carries it');
-assert.ok(read('server/streaming/routes.js').includes('attachSubjects([channel])'), 'the channel API answers with the owner\'s subject');
+assert.ok(read('server/streaming/routes.js').includes('subjectOf(channel.user_id)'), 'the channel API answers with the owner\'s subject');
 assert.ok(home.includes('const nameAttr = _ovNameAttr(s);') && home.includes('<span${nameAttr}>${name}</span>'), 'the Star card name carries it');
 assert.ok(read('server/home/routes.js').includes('attachSubjects([data.star])'), 'the Star API answers with their subject');
 assert.ok(home.includes('<span${_ovNameAttr(ch)}>'), 'trending cards mark the creator');

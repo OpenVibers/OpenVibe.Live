@@ -36,14 +36,14 @@ const OTHER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
     };
 
     assert.strictEqual(await testAccounts.refresh({ fetchImpl }), 1);
-    assert.strictEqual(Number((await d.prepare('SELECT is_test FROM users WHERE id = ?').get(user.id)).is_test), 1, 'the probe name is marked');
+    assert.strictEqual(Number((await d.prepare('SELECT is_test FROM users WHERE id = ?').get(user.id)).is_test), 0, 'an unrelated account is never marked by name');
     assert.strictEqual(Number((await d.prepare('SELECT is_test FROM users WHERE id = ?').get(linked.id)).is_test), 1, 'a renamed account follows its subject link');
     assert.strictEqual(Number((await d.prepare('SELECT is_test FROM subject_projection WHERE subject_id = ?').get(SUBJECT)).is_test), 1, 'the projection carries the flag');
 
     // A failed refresh changes nothing.
     down = true;
     await assert.rejects(testAccounts.refresh({ fetchImpl }));
-    assert.strictEqual(Number((await d.prepare('SELECT is_test FROM users WHERE id = ?').get(user.id)).is_test), 1, 'the last good list stays after an outage');
+    assert.strictEqual(Number((await d.prepare('SELECT is_test FROM users WHERE id = ?').get(linked.id)).is_test), 1, 'the last good list stays after an outage');
 
     // A successful refresh with an empty list unmarks everyone (the Network no longer calls them test accounts).
     down = false; answer = { subjects: [] };
@@ -56,6 +56,6 @@ const OTHER = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
     answer = { subjects: [{ subject: { type: 'user', id: OTHER }, network_user_id: 411, username: 'ovprobe_two' }, { subject: { type: 'user', id: 'nope' } }] };
     assert.strictEqual(await testAccounts.refresh({ fetchImpl }), 1);
 
-    console.log('test accounts: marked by name and by subject link, kept through an outage, unmarked by a new list');
+    console.log('test accounts: marked by subject link only, kept through an outage, unmarked by a new list');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -60,9 +60,20 @@ function getDb() {
     return db;
 }
 
+/** Optional, once only. Do not guess an owner from a handle. */
+async function bootstrapOwner(subject) {
+    if (!/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(subject || ''))) return false;
+    const result = await run(`UPDATE users u SET is_owner = 1, role = 'admin'
+        WHERE u.id = (SELECT min(user_id) FROM linked_accounts
+                      WHERE service = 'network' AND subject_id = ? HAVING count(*) = 1)
+        AND (SELECT count(*) FROM linked_accounts WHERE service = 'network' AND user_id = u.id) = 1
+        AND NOT EXISTS (SELECT 1 FROM users WHERE is_owner = 1)`, [subject]);
+    return Boolean(result.changes);
+}
+
 /**
  * Every boot: transcript jobs a restart interrupted go back to the queue (their progress is kept), exhausted ones get a
- * fresh ladder unless the source itself can never work; and OWNER_USERNAME (default alex; goosely until 2026-11-29) is the owner.
+ * fresh ladder unless the source itself can never work; an optional owner bootstrap uses a previously linked Network subject.
  */
 async function bootRecovery() {
     try {
@@ -76,8 +87,7 @@ async function bootRecovery() {
         }
     } catch (e) { console.warn('[DB] transcript recovery:', e.message); }
     try {
-        const ownerName = (process.env.OWNER_USERNAME || 'alex').toLowerCase();
-        await run("UPDATE users SET is_owner = 1, role = 'admin' WHERE lower(username) = ? AND is_owner != 1", [ownerName]);
+        await bootstrapOwner(process.env.OWNER_SUBJECT_ID);
     } catch (e) { console.warn('[DB] owner bootstrap:', e.message); }
 }
 
@@ -156,6 +166,13 @@ async function tx(fn, opts) {
 
 async function getUserById(id) {
     return await get('SELECT * FROM users WHERE id = ?', [id]);
+}
+
+async function getChannelIdentity(userId) {
+    return get(`SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color,
+            (SELECT min(subject_id) FROM linked_accounts WHERE service = 'network' AND user_id = u.id
+                HAVING count(*) = 1) AS subject_id
+        FROM users u WHERE u.id = ?`, [userId]);
 }
 
 async function getUserByUsername(username) {
@@ -2029,6 +2046,11 @@ async function setChannelPointsConfig(streamerId, fields) {
     if (!cols.length) return;
     vals.push(ch.id);
     await run(`UPDATE channels SET ${cols.join(', ')} WHERE id = ?`, vals);
+}
+
+async function getPublicChannelByUserId(userId) {
+    return get(`SELECT c.*, u.username, u.display_name, u.avatar_url, u.profile_color, u.bio, u.stream_key, u.role, u.is_owner
+        FROM channels c JOIN users u ON c.user_id = u.id WHERE c.user_id = ?`, [userId]);
 }
 
 async function getChannelByUsername(username) {
@@ -3909,13 +3931,13 @@ module.exports = {
     getHomeStatSeries, homeSeriesLocal, HOME_SERIES_KEYS, vibesStatsSince, _computeHomeStats,
     getVodAiState, getClipAiState, forgetMediaItem,
     scheduleClipNotifyState, bumpClipNotifyNowState, markClipNotifiedState, getDueClipNotifies, clipAiWindow, setClipAiWindow,
-    getDb, initDb, run, get, all, tx, close,
+    getDb, initDb, bootstrapOwner, run, get, all, tx, close,
     getTimelineSpeechSince,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
     createDonationGoal, updateDonationGoal, deleteDonationGoal, addToDonationGoal,
     // Users
-    getUserById, getUserByUsername, getUserByStreamKey, createUser, getOrCreateAnonGameUser,
+    getUserById, getChannelIdentity, getUserByUsername, getUserByStreamKey, createUser, getOrCreateAnonGameUser,
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
@@ -3943,7 +3965,7 @@ module.exports = {
     getRecentlyOnlineStreamers, countRecentlyOnlineStreamers,
     getHomeStats,
     // Channels
-    getChannelByUserId, getChannelsByUserIds, getChannelByUsername, isAiDerivationEnabled, createChannel, updateChannel, ensureChannel, setUserBio,
+    getChannelByUserId, getChannelsByUserIds, getPublicChannelByUserId, getChannelByUsername, isAiDerivationEnabled, createChannel, updateChannel, ensureChannel, setUserBio,
     getChannelPointsConfig, setChannelPointsConfig,
     getChannelVodRecordingPolicyByUserId, resolveStreamRecordingMode, resolveStreamVodVisibility, resolveStreamClipVisibility, isStreamClipRecordingEnabled,
     // RobotStreamer integration

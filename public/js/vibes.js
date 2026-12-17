@@ -20,6 +20,7 @@ async function _initSubscribe() {
     let cfg, info;
     try { [cfg, info] = await Promise.all([api('/payments/config'), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
     catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
+    box.dataset.subject = info.subject_id || '';
     const priceLine = document.getElementById('sub-price-line');
     if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 4.99).toFixed(2)}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
@@ -58,7 +59,9 @@ async function doSubscribe(username, provider) {
     if (!currentUser) return showModal('login');
     const autoRenew = !!document.getElementById('sub-auto-renew')?.checked;
     try {
-        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, auto_renew: autoRenew } });
+        const box = document.getElementById('subscribe-options');
+        if (box?.dataset.streamer !== username) return;
+        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew } });
         if (data.powerchat && data.url) {
             window.open(data.url, '_blank', 'noopener');
             toast(data.note || 'Complete your tip on PowerChat — your subscription activates automatically once it confirms.', 'success');
