@@ -713,9 +713,15 @@ let dvrState = {
     framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
-    earlier: [],         // finished parts before the recording one: [{ vodId, at, end, src, hls }] (at/end: stream seconds)
+    earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
+                         // seconds; end: null or playable: false → nothing to play it with, it stays on the bar)
     activeAt: null,      // where the recording part starts, in stream seconds (null: no history, the bar is that part)
     playingPart: null,   // the earlier part playing while rewound, or null for the recording part
+    partEnds: {},        // a finished part's end, read from its own recording's length, by VOD id (the history may not carry it)
+    recorded: null,      // seconds of the recording part its DVR playlist really has (null: not measured yet)
+    serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
+    serverNowAt: 0,
+    seekSeq: 0,          // the newest seek asked for: an older one still waiting for the playlist gives up
 };
 
 function loadExternalScriptOnce(src) {
@@ -2950,7 +2956,11 @@ async function pollDVR(streamId) {
                 const info = await api(`/vods/${vod.id}/live-info`);
                 dvrState.duration = info.duration || 0;
                 dvrState.seekable = info.seekable || false;
-                dvrState.hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
+                const hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
+                if (hlsUrl !== dvrState.hlsUrl) dvrState.recorded = null;   // another recording part: its playlist starts again
+                dvrState.hlsUrl = hlsUrl;
+                // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
+                if (hlsUrl) await _probeDvrPlaylist();
                 const framesUrl = typeof info.frames_url === 'string' && /^https:\/\//.test(info.frames_url) ? info.frames_url : null;
                 if (framesUrl !== dvrState.framesUrl) {
                     dvrState.framesUrl = framesUrl;
@@ -2981,58 +2991,158 @@ async function pollDVR(streamId) {
     dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 20000);
 }
 
-/** The stream's recording parts (its history): the earlier, finished ones to rewind into, and where the recording one starts. */
+/**
+ * The stream's recording parts (its history): every part before the recording one stays on the bar, and where the
+ * recording one starts. A part can be played when the history gave a URL for it and its end is known: the history's
+ * own, or the length of its finished recording. Nothing is guessed: a part with no URL for this viewer, or whose end
+ * cannot be verified, is on the bar with nothing to play.
+ */
 async function _pollDvrParts(streamId) {
     let h = null;
     try { h = await api(`/streams/${streamId}/history`); } catch { return; }
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
+    // The stream's own clock (seconds since it started), so the bar's live edge does not rest on the viewer's.
+    if (h && Number.isFinite(h.now_sec)) { dvrState.serverNow = h.now_sec; dvrState.serverNowAt = Date.now(); }
     const rec = parts.find((p) => p.recording) || null;
     dvrState.activeAt = rec ? rec.at : null;
-    dvrState.earlier = rec ? parts
-        .filter((p) => !p.recording && p.vod_id && typeof p.src === 'string' && /^https:\/\//.test(p.src) && Number.isFinite(p.end) && p.end > p.at + 1 && p.at < rec.at)
-        .map((p) => ({ vodId: p.vod_id, at: p.at, end: Math.min(p.end, rec.at), src: p.src, hls: !!p.hls })) : [];
+    const before = rec ? parts.filter((p) => !p.recording && p.at < rec.at) : [];
+    dvrState.earlier = await Promise.all(before.map(async (p) => {
+        const src = typeof p.src === 'string' && /^https:\/\//.test(p.src) ? p.src : null;
+        let end = Number.isFinite(p.end) && p.end > p.at + 1 ? Math.min(p.end, rec.at) : null;
+        if (src && end == null) {
+            end = dvrState.partEnds[p.vod_id] ?? await _dvrPartEnd(p.vod_id, p.at, rec.at);
+            if (end != null) dvrState.partEnds[p.vod_id] = end;
+        }
+        return { vodId: p.vod_id || null, at: p.at, end, src, hls: !!(src && p.hls), playable: !!(src && end != null) };
+    }));
 }
 
 /**
- * The bar's span in seconds: from the first earlier part's start to the live edge of the recording part, in stream time;
- * without history, the recording part alone. → { start, total } (start in stream seconds).
+ * Where a finished part ends, from the length of its own recording (GET /api/vods/:id/live-info, which answers 404 for
+ * a recording this viewer may not see): only a recording that is no longer being written, with a length, whose end
+ * falls before the recording part starts. Anything else is not an end: null.
+ */
+async function _dvrPartEnd(vodId, at, before) {
+    if (!vodId) return null;
+    try {
+        const info = await api(`/vods/${vodId}/live-info`);
+        const length = Number(info && info.duration);
+        if (!info || info.isRecording || !Number.isFinite(length) || length <= 1) return null;
+        const end = at + length;
+        return end <= before ? end : null;
+    } catch { return null; }
+}
+
+/**
+ * How many seconds of the recording part can be played now: its DVR playlist's own total. (Media's `duration` is the
+ * recording's wall clock, which runs ahead of the playlist: by a segment, or by everything once the playlist has stopped
+ * growing.) While the playlist itself is playing, hls.js's last read of it is the freshest number there is.
+ */
+function _dvrRecorded() {
+    if (dvrState.hlsUrl) {
+        const hls = dvrState.dvrHls;
+        const details = hls && hls.levels && hls.levels[0] && hls.levels[0].details;
+        if (dvrState.dvrSrc === dvrState.hlsUrl && details && details.totalduration > 0) return details.totalduration;
+        // Nothing has been read from the playlist yet (its first probe failed, or is on its way): the bar may not
+        // offer the recorder's wall clock as if the playlist had it.
+        return dvrState.recorded != null ? dvrState.recorded : 0;
+    }
+    return dvrState.duration;
+}
+
+/** Read the recording's DVR playlist for its own total (Media serves it CORS-open and never cached). */
+async function _probeDvrPlaylist() {
+    const url = dvrState.hlsUrl;
+    if (!url) return;
+    try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok || dvrState.hlsUrl !== url) return;   // the recording rolled to another part meanwhile
+        const p = OVDvrTime.playlist(await res.text());
+        if (p.total > 0 && dvrState.hlsUrl === url) dvrState.recorded = p.total;
+    } catch { /* the last measurement stands */ }
+}
+
+/** The stream's live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
+function _dvrLiveEdge() {
+    if (dvrState.serverNow != null) return dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000);
+    return getLiveStreamElapsedSeconds();
+}
+
+/** The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the live edge. */
+function _dvrModel() {
+    return OVDvrTime.model({
+        parts: dvrState.earlier,
+        recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0,
+        recorded: _dvrRecorded(),
+        liveEdge: _dvrLiveEdge(),
+    });
+}
+
+/**
+ * Where on the bar (0–1) the part a seek can land in ends: the recording's own end, or the bar's end when the recording
+ * is within a few seconds of live (those last seconds are live for the viewer).
+ */
+function _dvrLandable(m) { return m.gap > OVDvrTime.LIVE_SLACK ? m.pending : 1; }
+
+/**
+ * The bar's span in seconds: from the earliest moment there is anything for to the live edge, in stream time.
+ * → { start, total } (start in stream seconds).
  */
 function _dvrSpan() {
-    const first = dvrState.earlier[0];
-    if (!first || dvrState.activeAt == null) return { start: dvrState.activeAt || 0, total: dvrState.duration };
-    return { start: first.at, total: dvrState.activeAt - first.at + dvrState.duration };
+    const m = _dvrModel();
+    return { start: m.start, total: m.total };
 }
 
 /** Where the rewound video is on the bar, in seconds from its start. */
 function _dvrBarTime(video) {
-    const span = _dvrSpan();
-    const p = dvrState.playingPart;
-    const base = p ? p.at : (dvrState.activeAt != null && dvrState.earlier.length ? dvrState.activeAt : span.start);
-    return (base - span.start) + (video ? video.currentTime : 0);
+    const m = _dvrModel();
+    return m.at(dvrState.playingPart, video ? video.currentTime : 0) - m.start;
 }
 
-/** Seek to a point of the bar (seconds from its start): the recording part, or the earlier part that holds it. */
-function _dvrSeekBar(barTime) {
-    const span = _dvrSpan();
-    const t = span.start + Math.max(0, Math.min(barTime, span.total));
-    if (!dvrState.earlier.length || dvrState.activeAt == null || t >= dvrState.activeAt) {
-        if (dvrState.seekable && (dvrState.vodFile || dvrState.hlsUrl)) return switchToDVR(t - (dvrState.earlier.length ? dvrState.activeAt : span.start));
-        if (!dvrState.earlier.length) return;
+/**
+ * Is there anything to play the recording part with? Its playlist when it has one, and then only once its own total has
+ * been read (its file is what a playlist that fails falls back to, not a second answer); else its file.
+ */
+function _dvrRecordingReady() {
+    if (!dvrState.seekable) return false;
+    if (dvrState.hlsUrl) return _dvrRecorded() > 0;
+    return !!dvrState.vodFile;
+}
+
+/** Go where the model resolves a moment to: the recording part, the earlier part that holds it, or live. */
+function _dvrGo(m, r) {
+    if (r.toLive) return jumpToLive();
+    if (!r.partRef && !_dvrRecordingReady()) {
+        // Nothing to play the recording part with yet (its file or playlist is not there): the newest moment of the
+        // part before it, instead of a picture with nothing behind it.
+        const last = m.parts[m.parts.length - 1];
+        if (!last || OVDvrTime.samePart(last.ref, dvrState.playingPart)) return;
+        return switchToDVR(Math.max(0, last.end - last.at - OVDvrTime.END_MARGIN), last.ref);
     }
-    let part = dvrState.earlier[0];
-    for (const p of dvrState.earlier) if (p.at <= t) part = p;
-    switchToDVR(Math.max(0, Math.min(t - part.at, part.end - part.at - 0.5)), part);
+    switchToDVR(r.local, r.partRef || null);
+}
+
+/** Seek to a point of the bar (seconds from its start): the recording part, the earlier part that holds it, or live. */
+function _dvrSeekBar(barTime) {
+    const m = _dvrModel();
+    _dvrGo(m, m.resolve(m.start + Math.max(0, Math.min(barTime, m.total))));
 }
 
 /** Move the rewound video by `delta` seconds: within what it is playing, or on to the part that holds the new time. */
 function _dvrNudge(video, delta) {
-    const span = _dvrSpan();
-    const target = Math.max(0, Math.min(_dvrBarTime(video) + delta, span.total));
-    const p = dvrState.playingPart;
-    const local = target - ((p ? p.at : (dvrState.earlier.length ? dvrState.activeAt : span.start)) - span.start);
-    const length = p ? p.end - p.at : dvrState.duration;
-    if (local >= 0 && local <= length) { video.currentTime = local; updateDVRUI(); return; }
-    _dvrSeekBar(target);
+    const m = _dvrModel();
+    const playing = dvrState.playingPart || null;
+    const r = m.resolve(m.at(playing, video.currentTime) + delta);
+    if (r.toLive) return jumpToLive();
+    if (OVDvrTime.samePart(r.partRef, playing)) { video.currentTime = r.local; updateDVRUI(); return; }
+    _dvrGo(m, r);
+}
+
+/** Five seconds on from where the rewound video is: within what the recording has, or back to live past its end. */
+function _dvrForward(video) {
+    const m = _dvrModel();
+    if (m.resolve(_dvrBarTime(video) + m.start + 5).pending) return jumpToLive();
+    _dvrNudge(video, 5);
 }
 
 /**
@@ -3074,27 +3184,52 @@ function updateDVRUI() {
     if (!dvrState.active) return;
 
     const fill = document.getElementById('dvr-progress-fill');
+    const pending = document.getElementById('dvr-progress-pending');
     const timeEl = document.getElementById('dvr-time-display');
     const container = document.getElementById('video-container');
+    const m = _dvrModel();
+    const landable = _dvrLandable(m);
+
+    // The part the recording does not have yet (its playlist's end → the live edge): drawn apart, never landed in.
+    if (pending) {
+        pending.hidden = landable >= 0.999;
+        pending.style.left = (landable * 100) + '%';
+        pending.style.width = ((1 - landable) * 100) + '%';
+    }
+
+    // The stretches with nothing to play (a part that cannot be played): drawn apart from the fill, never hit.
+    const missing = document.getElementById('dvr-progress-missing');
+    if (missing) {
+        const holes = m.unavailable;
+        while (missing.children.length < holes.length) missing.appendChild(document.createElement('div'));
+        for (let i = 0; i < missing.children.length; i++) {
+            const el = missing.children[i];
+            const hole = holes[i];
+            el.hidden = !hole;
+            if (!hole) continue;
+            el.style.left = (hole.from * 100) + '%';
+            el.style.width = ((hole.to - hole.from) * 100) + '%';
+        }
+        missing.hidden = !holes.length;
+    }
 
     if (dvrState.isLive) {
         // At the live edge the bar shows no time of its own: the uptime beside it is the one clock. This read the DVR
         // buffer's length, which trails the stream by a segment or more ("1:30:00 [LIVE]" next to "1:30:17").
-        if (fill) fill.style.width = '100%';
+        if (fill && !dvrState.seeking) fill.style.width = '100%';   // while a press is held the thumb is where the pointer put it
         if (timeEl) { timeEl.hidden = true; timeEl.textContent = ''; }
         if (container) container.classList.remove('dvr-rewound');
     } else {
-        // Rewound: how far behind live, with the position in the buffer as its title
+        // Rewound: how far behind live, with the position in the stream as its title
         const video = document.getElementById('video-element');
-        const span = _dvrSpan();
-        if (video && span.total > 0 && !dvrState.seeking) {
-            const at = _dvrBarTime(video);
-            const pct = (at / span.total) * 100;
+        if (video && m.total > 0 && !dvrState.seeking) {
+            const at = m.at(dvrState.playingPart, video.currentTime);
+            const pct = m.fraction(at) * 100;
             if (fill) fill.style.width = Math.min(pct, 100) + '%';
             if (timeEl) {
                 timeEl.hidden = false;
-                timeEl.textContent = `\u2212${_dvrFmtTime(span.total - at)}`;
-                timeEl.title = `${_dvrFmtTime(at)} of ${_dvrFmtTime(span.total)} recorded; behind live`;
+                timeEl.textContent = `\u2212${_dvrFmtTime(m.live - at)}`;
+                timeEl.title = `${_dvrFmtTime(at)} of ${_dvrFmtTime(m.live)}; behind live`;
             }
         }
         if (container) container.classList.add('dvr-rewound');
@@ -3359,41 +3494,58 @@ function setupDVRSeek() {
     if (wrap._dvrListenersAttached) return;
     wrap._dvrListenersAttached = true;
 
-    const seekToPercent = (pct) => {
-        const span = _dvrSpan();
-        if (!(dvrState.seekable || dvrState.earlier.length) || span.total <= 0) return;
-        _dvrSeekBar(pct * span.total);
+    // The wrap's padding makes the bar easy to hit; where on the bar a press is, is measured on the bar itself (on the
+    // wrap, a click at the drawn end of the bar was 12 px short of it: about 24 s on a 33-minute stream).
+    const bar = document.getElementById('dvr-progress-bar');
+    const pctAt = (clientX) => {
+        const rect = (bar || wrap).getBoundingClientRect();
+        return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    };
+
+    // While the pointer is down the thumb follows it, but stops where the part a seek can land in ends.
+    const preview = (pct) => { if (fill) fill.style.width = Math.min(pct, _dvrLandable(_dvrModel())) * 100 + '%'; };
+
+    const seekToPercent = async (pct) => {
+        let m = _dvrModel();
+        if (!(dvrState.seekable || dvrState.earlier.length) || m.total <= 0) return;
+        const target = m.streamSec(pct);
+        const seq = ++dvrState.seekSeq;
+        // Aimed at the part the recording may not have yet: ask its playlist again before deciding where that is
+        // (hls.js's own read of the playlist, while it is playing, is fresher than any probe).
+        const playing = dvrState.dvrHls && dvrState.dvrSrc === dvrState.hlsUrl;
+        if (target >= m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK && dvrState.hlsUrl && !playing) {
+            await _probeDvrPlaylist();
+            if (seq !== dvrState.seekSeq) return;   // a newer seek took over meanwhile
+            m = _dvrModel();
+        }
+        _dvrSeekBar(target - m.start);
     };
 
     wrap.addEventListener('click', (e) => {
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        seekToPercent(pct);
+        const pct = pctAt(e.clientX);
+        seekToPercent(pct).catch(() => {});
     });
 
     // Drag to seek
     wrap.addEventListener('mousedown', (e) => {
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
         dvrState.seeking = true;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.clientX);
+        preview(pct);
     });
 
     const onMove = (e) => {
         if (!dvrState.seeking) return;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.clientX);
+        preview(pct);
         _dvrPreviewPaint(e.clientX);
     };
     const onUp = (e) => {
         if (!dvrState.seeking) return;
         dvrState.seeking = false;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        seekToPercent(pct);
+        const pct = pctAt(e.clientX);
+        seekToPercent(pct).catch(() => {});
         _dvrPreviewHide();
     };
     document.addEventListener('mousemove', onMove);
@@ -3403,27 +3555,23 @@ function setupDVRSeek() {
     wrap.addEventListener('touchstart', (e) => {
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length) || !e.touches[0]) return;
         dvrState.seeking = true;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.touches[0].clientX);
+        preview(pct);
         _dvrPreviewPaint(e.touches[0].clientX);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchmove', (e) => {
         if (!dvrState.seeking || !e.touches[0]) return;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.touches[0].clientX);
+        preview(pct);
         _dvrPreviewPaint(e.touches[0].clientX);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchend', (e) => {
         if (!dvrState.seeking) return;
         dvrState.seeking = false;
-        const rect = wrap.getBoundingClientRect();
-        const t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : rect.left;
-        const pct = Math.max(0, Math.min(1, (t - rect.left) / rect.width));
-        seekToPercent(pct);
+        const t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : 0;
+        seekToPercent(pctAt(t)).catch(() => {});
         _dvrPreviewHide();
     });
 
@@ -3448,7 +3596,7 @@ function setupDVRSeek() {
  * @param {number} targetTime - Seek position in seconds
  */
 function switchToDVR(targetTime, part = null) {
-    if (!part && ((!dvrState.vodFile && !dvrState.hlsUrl) || !dvrState.seekable)) return;
+    if (!part && !_dvrRecordingReady()) return;
 
     const video = document.getElementById('video-element');
     const canvas = document.getElementById('video-canvas');
@@ -3457,7 +3605,8 @@ function switchToDVR(targetTime, part = null) {
     const liveBtn = document.getElementById('dvr-live-btn');
 
     // Save the live state for later restoration
-    if (dvrState.isLive) {
+    const leavingLive = dvrState.isLive;
+    if (leavingLive) {
         if (playerType === 'webrtc' && video.srcObject) {
             dvrState.savedSrcObject = video.srcObject;
         } else if (playerType === 'jsmpeg') {
@@ -3486,7 +3635,10 @@ function switchToDVR(targetTime, part = null) {
     // Ensure the video element is visible (JSMPEG normally hides it)
     video.style.display = 'block';
 
-    video.srcObject = null;
+    // Let go of the live picture when leaving it, and only then: setting srcObject again while the recording's own
+    // source plays closes hls.js's MediaSource, which starts over, and goes back to where it was before the click when
+    // its first segment arrives before the element is ready. The click is lost.
+    if (leavingLive) video.srcObject = null;
     dvrState.playingPart = part;
     if (part) {
         if (part.hls) _playDvrHls(video, targetTime, part.src);
@@ -3504,7 +3656,7 @@ function switchToDVR(targetTime, part = null) {
 function _dvrPartEnded() {
     const p = dvrState.playingPart;
     if (!p || dvrState.isLive) return;
-    const next = dvrState.earlier.find((x) => x.at > p.at);
+    const next = _dvrModel().parts.find((x) => x.at > p.at);
     const at = next ? next.at : dvrState.activeAt;
     if (at == null) return;
     _dvrSeekBar(at - _dvrSpan().start + 0.01);
@@ -3660,8 +3812,13 @@ function destroyDVR() {
     _destroyDvrHls();
     dvrState.hlsUrl = null;
     dvrState.earlier = [];
+    dvrState.partEnds = {};
     dvrState.activeAt = null;
     dvrState.playingPart = null;
+    dvrState.recorded = null;
+    dvrState.serverNow = null;
+    dvrState.serverNowAt = 0;
+    dvrState.seekSeq = 0;
     dvrState.active = false;
     dvrState.isLive = true;
     dvrState.vodId = null;
@@ -3839,21 +3996,18 @@ function setupVideoControls() {
             if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
             const video = document.getElementById('video-element');
             if (!video) return;
-            const span = _dvrSpan();
+            const m = _dvrModel();
 
             switch (e.key) {
                 case 'ArrowLeft':
                     e.preventDefault();
                     // First rewind: 10 s before the live edge; then 5 s more each time, into an earlier part when it gets there
-                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, span.total - 10));
+                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.total - 10));
                     else _dvrNudge(video, -5);
                     break;
                 case 'ArrowRight':
                     e.preventDefault();
-                    if (!dvrState.isLive) {
-                        if (_dvrBarTime(video) + 5 >= span.total - 2) jumpToLive();
-                        else _dvrNudge(video, 5);
-                    }
+                    if (!dvrState.isLive) _dvrForward(video);
                     break;
             }
         });

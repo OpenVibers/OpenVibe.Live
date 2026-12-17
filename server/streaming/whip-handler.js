@@ -1245,7 +1245,7 @@ async function runWhipOffer(req, res, { stream, userId, agent = null, ticket = n
 
         res.status(201)
             .set('Content-Type', 'application/sdp')
-            .set(buildWhipResponseHeaders(req, streamId, resourceId, agent ? '/whip/agent' : '/whip'))
+            .set(buildWhipResponseHeaders(req, agent ? agent.public_id : streamId, resourceId, agent ? '/whip/agent' : '/whip'))
             .send(answerSdp);
 
     } catch (err) {

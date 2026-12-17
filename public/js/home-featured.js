@@ -25,8 +25,11 @@
     const OFF_KEY = 'ov_home_featured_off';
     const POLL_MS = 30000;
     const FRAME_MS = 10000;
+    const CHAT_POLL_MS = 5000;
+    const CHAT_LIMIT = 6;
 
-    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, gen: 0, skip: null, retryTimer: 0, retries: 0, broken: false };
+    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, gen: 0, skip: null, retryTimer: 0, retries: 0, broken: false,
+        chat: { id: null, timer: 0, ctrl: null, gen: 0, messages: [], emotes: null, emotesFor: null, loading: false, ready: false } };
     const $ = (sel) => st.el && st.el.querySelector(sel);
     const escText = (v) => (typeof esc === 'function' ? esc(String(v == null ? '' : v)) : String(v == null ? '' : v));
     const constrained = () => {
@@ -119,6 +122,251 @@
         return { pause() { }, resume() { }, setMuted() { }, destroy() { clearInterval(st.frame); st.frame = 0; img.remove(); } };
     }
 
+    // ── Live chat preview ─────────────────────────────────────────────────────
+    // The last 6 chat lines of the featured stream (3 on a phone, by CSS) are built as DOM nodes from
+    // text only: names and messages are textContent/text nodes, emotes are <img> elements created with
+    // document.createElement, and nothing a chatter typed can become markup. Polling (every 5 s) runs
+    // only while the card is on screen and the tab is visible.
+    const SAFE_CHAT_COLOR = /^(?:#[0-9a-f]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
+    const CHAT_BADGES = {
+        admin: { icon: 'shield', label: 'Staff' },
+        global_mod: { icon: 'shield', label: 'Global mod' },
+        streamer: { icon: 'live', label: 'Streamer' },
+        moderator: { icon: 'gavel', label: 'Moderator' },
+        subscriber: { icon: 'star', label: 'Subscriber' },
+        twitch: { icon: 'video', label: 'Twitch' },
+        kick: { icon: 'zap', label: 'Kick' },
+        youtube: { icon: 'play', label: 'YouTube' },
+        yt: { icon: 'play', label: 'YouTube' },
+        rs: { icon: 'robot', label: 'RobotStreamer' },
+        robotstreamer: { icon: 'robot', label: 'RobotStreamer' },
+        ai: { icon: 'spark', label: 'AI' },
+        vip: { icon: 'crown', label: 'VIP' },
+    };
+    const safeChatColor = (c) => (typeof c === 'string' && SAFE_CHAT_COLOR.test(c.trim()) ? c.trim() : '');
+    const safeImage = (u) => {
+        const v = String(u == null ? '' : u).trim();
+        return /^https?:\/\//i.test(v) || (v.startsWith('/') && !v.startsWith('//')) ? v : '';
+    };
+    function chatNowText(d, s) {
+        const fromServer = d && d.now && typeof d.now === 'object' ? String(d.now.text || '').trim() : '';
+        if (fromServer) return fromServer;
+        const overview = s ? String(s.ai_overview_short || '').trim() : '';
+        if (overview) return overview;
+        return d && d.topic && typeof d.topic === 'object' ? String(d.topic.title || '').trim() : '';
+    }
+    function setNowLine(text) {
+        const el = $('.hf-livechat-now');
+        const v = $('.hf-livechat-now-v');
+        if (!el || !v) return;
+        const next = String(text || '').trim();
+        if (v.textContent !== next) v.textContent = next;
+        el.hidden = !next;
+    }
+    function renderChatEmpty(list) {
+        if (!list) return;
+        const li = document.createElement('li');
+        li.className = 'hf-chat-empty';
+        const icon = document.createElement('i');
+        icon.setAttribute('data-ov-icon', 'chat');
+        icon.setAttribute('aria-hidden', 'true');
+        const span = document.createElement('span');
+        span.textContent = 'Say hi first';
+        li.append(icon, span);
+        list.replaceChildren(li);
+    }
+    function renderChatText(el, text, emotes) {
+        const raw = String(text == null ? '' : text);
+        if (!emotes || !emotes.size) { el.textContent = raw; return; }
+        const parts = raw.split(/(\s+)/);
+        for (const part of parts) {
+            if (!part) continue;
+            if (!/^\s+$/.test(part) && emotes.has(part)) {
+                const e = emotes.get(part);
+                const src = e && safeImage(e.url);
+                if (src) {
+                    const img = document.createElement('img');
+                    img.className = 'hf-emote' + (e.animated ? ' hf-emote--animated' : '');
+                    img.src = src;
+                    img.alt = part;
+                    img.title = part;
+                    img.loading = 'lazy';
+                    img.decoding = 'async';
+                    img.draggable = false;
+                    el.appendChild(img);
+                    continue;
+                }
+            }
+            el.appendChild(document.createTextNode(part));
+        }
+    }
+    function buildChatLine(m, emotes, isNew) {
+        const li = document.createElement('li');
+        li.className = `hf-chat-line${isNew ? ' is-new' : ''}`;
+        li.dataset.msgId = String(m.id);
+        li._sig = JSON.stringify([m.name, m.color, m.badges, m.text]);
+        const badges = document.createElement('span');
+        badges.className = 'hf-chat-badges';
+        for (const kind of (Array.isArray(m.badges) ? m.badges : [])) {
+            const meta = CHAT_BADGES[String(kind)];
+            if (!meta) continue;
+            const b = document.createElement('span');
+            b.className = `hf-chat-badge hf-chat-badge--${String(kind).replace(/[^a-z0-9-]/gi, '')}`;
+            b.title = meta.label;
+            b.setAttribute('aria-label', meta.label);
+            b.setAttribute('role', 'img');
+            const icon = document.createElement('i');
+            icon.setAttribute('data-ov-icon', meta.icon);
+            icon.setAttribute('aria-hidden', 'true');
+            b.appendChild(icon);
+            badges.appendChild(b);
+        }
+        if (badges.childNodes.length) li.appendChild(badges);
+        const name = document.createElement('span');
+        name.className = 'hf-chat-name';
+        name.textContent = String(m.name || 'Anon');
+        const color = safeChatColor(m.color);
+        if (color) name.style.color = color;
+        li.appendChild(name);
+        const sep = document.createElement('span');
+        sep.className = 'hf-chat-sep';
+        sep.textContent = ':';
+        li.appendChild(sep);
+        const text = document.createElement('span');
+        text.className = 'hf-chat-text';
+        renderChatText(text, m.text, emotes);
+        li.appendChild(text);
+        return li;
+    }
+    async function loadPreviewEmotes(streamId) {
+        if (st.chat.emotesFor === streamId && st.chat.emotes) return st.chat.emotes;
+        const map = new Map();
+        try {
+            const data = await api(`/emotes/all/${encodeURIComponent(String(streamId))}`);
+            if (data && typeof data === 'object') {
+                for (const key of ['bttv', '7tv', 'ffz', 'defaults', 'global', 'channel']) {
+                    for (const e of (Array.isArray(data[key]) ? data[key] : [])) {
+                        if (!e || !e.code || !e.url) continue;
+                        const code = String(e.code);
+                        const url = safeImage(e.url);
+                        if (code && url && !map.has(code)) map.set(code, { url, animated: !!e.animated });
+                    }
+                }
+            }
+        } catch { /* plain text is fine */ }
+        st.chat.emotes = map;
+        st.chat.emotesFor = streamId;
+        return map;
+    }
+    function updateChatList(list, messages, emotes) {
+        if (!list) return;
+        const unique = [];
+        const seen = new Set();
+        for (const m of messages || []) {
+            if (!m || m.id == null || seen.has(String(m.id))) continue;
+            seen.add(String(m.id));
+            unique.push(m);
+        }
+        const clean = unique.slice(-CHAT_LIMIT);
+        if (!clean.length) {
+            if (!list.querySelector('.hf-chat-empty')) renderChatEmpty(list);
+            st.chat.messages = [];
+            st.chat.ready = true;
+            return;
+        }
+        const existing = new Map();
+        for (const li of Array.from(list.querySelectorAll('.hf-chat-line'))) existing.set(li.dataset.msgId, li);
+        const wanted = new Set(clean.map((m) => String(m.id)));
+        for (const li of Array.from(list.children)) {
+            if (li.classList.contains('hf-chat-empty')) li.remove();
+            else if (li.dataset.msgId && !wanted.has(li.dataset.msgId)) li.remove();
+        }
+        for (const m of clean) {
+            const id = String(m.id);
+            let li = existing.get(id);
+            const sig = JSON.stringify([m.name, m.color, m.badges, m.text]);
+            if (li && li._sig !== sig) {
+                const fresh = buildChatLine(m, emotes, false);
+                li.replaceWith(fresh);
+                existing.set(id, fresh);
+                continue;
+            }
+            if (li) continue;
+            li = buildChatLine(m, emotes, st.chat.ready);
+            list.appendChild(li);
+            existing.set(id, li);
+        }
+        // Keep the DOM in the server's order (oldest → newest).
+        let cursor = list.firstElementChild;
+        for (const m of clean) {
+            const li = existing.get(String(m.id));
+            if (!li) continue;
+            if (li !== cursor) list.insertBefore(li, cursor);
+            else cursor = cursor.nextElementSibling;
+        }
+        st.chat.messages = clean;
+        st.chat.ready = true;
+    }
+    function chatActive() {
+        return !!(st.el && !st.el.hidden && st.current && st.visible && !document.hidden && !isOff());
+    }
+    function stopChat() {
+        if (st.chat.timer) { clearTimeout(st.chat.timer); st.chat.timer = 0; }
+        if (st.chat.ctrl) { try { st.chat.ctrl.abort(); } catch { /* */ } st.chat.ctrl = null; }
+        st.chat.gen++;
+        st.chat.id = null;
+        st.chat.messages = [];
+        st.chat.emotes = null;
+        st.chat.emotesFor = null;
+        st.chat.loading = false;
+        st.chat.ready = false;
+    }
+    function scheduleChat(delay = CHAT_POLL_MS) {
+        if (st.chat.timer) clearTimeout(st.chat.timer);
+        st.chat.timer = 0;
+        if (!chatActive()) return;
+        st.chat.timer = setTimeout(() => {
+            st.chat.timer = 0;
+            if (chatActive()) pollChat();
+        }, delay);
+    }
+    async function pollChat() {
+        const s = st.current;
+        const list = $('.hf-livechat-list');
+        if (!s || !list || !chatActive() || st.chat.loading) return;
+        const gen = st.chat.gen;
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        st.chat.ctrl = ctrl;
+        st.chat.loading = true;
+        try {
+            const data = await api(`/home/featured/chat?stream_id=${encodeURIComponent(String(s.id))}&limit=${CHAT_LIMIT}`, ctrl ? { signal: ctrl.signal } : {});
+            if (gen !== st.chat.gen || !chatActive() || !st.current || String(st.current.id) !== String(s.id)) return;
+            // Chat away (available:false) keeps the last lines already shown, or the "Say hi first" state, never wipes them.
+            if (data && data.available === false) return;
+            const msgs = Array.isArray(data && data.messages) ? data.messages : [];
+            let emotes = st.chat.emotes;
+            if (msgs.length && !emotes) {
+                emotes = await loadPreviewEmotes(s.id);
+                if (gen !== st.chat.gen || !chatActive()) return;
+            }
+            updateChatList(list, msgs, emotes || new Map());
+        } catch { /* keep the last lines; the next tick tries again */ } finally {
+            if (gen === st.chat.gen) {
+                st.chat.loading = false;
+                if (st.chat.ctrl === ctrl) st.chat.ctrl = null;
+                scheduleChat();
+            }
+        }
+    }
+    function startChat(s) {
+        stopChat();
+        if (!s) return;
+        st.chat.id = s.id;
+        renderChatEmpty($('.hf-livechat-list'));
+        setNowLine(chatNowText(st.lastData, s));
+        if (chatActive()) scheduleChat(0);
+    }
+
     // ── Render ─────────────────────────────────────────────────────────────────
     function render(d) {
         const s = d.stream;
@@ -133,22 +381,22 @@
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
         const inferred = s.ai_category && s.ai_category === s.category;
-        // The session overview only when it says something Right now does not (a young stream's overview is that note).
-        const ovText = String(s.ai_overview_short || s.ai_overview || '').trim();
-        const same = (a, b) => !!a && !!b && a.slice(0, 48) === b.slice(0, 48);
-        const overview = ovText && !same(ovText, now) ? ovText : '';
+        const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
+        const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
+        const nowText = chatNowText(d, s);
+        st.lastData = d;
         st.el.innerHTML = `
-            <div class="hf" data-stream-id="${escText(s.id)}">
+            <div class="hf" data-stream-id="${escText(s.id)}"${labelAttr}>
                 <div class="hf-media">
                     ${s.thumbnail_url ? `<div class="hf-poster" style="background-image:url('${escText(s.thumbnail_url)}')"></div>` : ''}
                     <a class="hf-media-link" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')" aria-label="Watch ${escText(s.title || 'the stream')} with ${escText(s.display_name || s.username)}"></a>
                     <div class="hf-top">
-                        <span class="hf-live" title="Featured live stream"><i class="fa-solid fa-circle"></i> LIVE</span>
-                        <span class="hf-viewers" title="Watching now"><i class="fa-solid fa-eye"></i> ${viewers.toLocaleString()}</span>
+                        <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
+                        <span class="hf-viewers" title="Watching now"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}</span>
                         ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
-                            ${canPlay ? `<button type="button" class="hf-sound" aria-pressed="${st.unmuted}" aria-label="${st.unmuted ? 'Mute' : 'Unmute'}" title="${st.unmuted ? 'Mute' : 'Unmute'}"><i class="fa-solid ${st.unmuted ? 'fa-volume-high' : 'fa-volume-xmark'}"></i></button>` : ''}
-                            <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i class="fa-solid fa-xmark"></i></button>
+                            ${canPlay ? `<button type="button" class="hf-sound" aria-pressed="${st.unmuted}" aria-label="${st.unmuted ? 'Mute' : 'Unmute'}" title="${st.unmuted ? 'Mute' : 'Unmute'}"><i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i></button>` : ''}
+                            <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i data-ov-icon="close" aria-hidden="true"></i></button>
                         </span>
                     </div>
                     <div class="hf-cap" aria-hidden="true">
@@ -157,8 +405,9 @@
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
                             <b>${escText('@' + (s.username || s.display_name || ''))}</b>
                             ${typeof _catChipHtml === 'function' ? _catChipHtml(s.category, inferred, 'hf-tag') : (s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : '')}
-                            ${up ? `<span class="hf-up"><i class="fa-solid fa-clock"></i> ${escText(up)}</span>` : ''}
+                            ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </span>
+                        ${labelChips}
                     </div>
                 </div>
                 <div class="hf-panel">
@@ -168,16 +417,20 @@
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
                             <b>${escText('@' + (s.username || s.display_name || ''))}</b>
                             ${s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : ''}
-                            ${up ? `<span class="hf-up"><i class="fa-solid fa-clock"></i> ${escText(up)}</span>` : ''}
+                            ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </a>
+                        ${labelChips}
                     </div>
-                    ${now ? `<div class="hf-now"><span class="hf-now-head"><i class="fa-solid fa-sparkles"></i> Right now <span>${m.captured_at ? escText(typeof timeAgo === 'function' ? timeAgo(m.captured_at) : '') : ''}</span></span>${escText(now)}</div>` : ''}
-                    ${overview ? `<div class="hf-overview">${escText(overview)}</div>` : ''}
+                    ${now ? `<div class="hf-now"><span class="hf-now-head"><i data-ov-icon="spark" aria-hidden="true"></i> Right now <span>${m.captured_at ? escText(typeof timeAgo === 'function' ? timeAgo(m.captured_at) : '') : ''}</span></span>${escText(now)}</div>` : ''}
+                    <a class="hf-livechat" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')" aria-label="Watch &amp; chat on ${escText(s.display_name || s.username || 'the stream')}">
+                        <span class="hf-livechat-now"${nowText ? '' : ' hidden'}><span class="hf-now-k">Now:</span> <span class="hf-livechat-now-v">${escText(nowText)}</span></span>
+                        <ul class="hf-livechat-list" aria-label="Live chat preview"></ul>
+                    </a>
                     <div class="hf-actions">
-                        <a class="hf-watch" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')"><i class="fa-solid fa-play"></i> Watch &amp; chat</a>
-                        ${d.count > 1 ? `<button type="button" class="hf-next" title="The next live stream"><i class="fa-solid fa-forward"></i> Next <small>${d.count} live</small></button>` : ''}
+                        <a class="hf-watch" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')"><i data-ov-icon="play" aria-hidden="true"></i> Watch &amp; chat</a>
+                        ${d.count > 1 ? `<button type="button" class="hf-next" title="The next live stream"><i data-ov-icon="fast-forward" aria-hidden="true"></i> Next <small>${d.count} live</small></button>` : ''}
                     </div>
-                    <span class="hf-chat"><i class="fa-solid fa-comments"></i> Anyone can chat, no account needed</span>
+                    <span class="hf-chat"><i data-ov-icon="chat" aria-hidden="true"></i> Anyone can chat, no account needed</span>
                 </div>
             </div>`;
         $('.hf-hide').addEventListener('click', () => setOff(true));
@@ -187,11 +440,12 @@
             if (st.player) st.player.setMuted(!st.unmuted);
             sound.setAttribute('aria-pressed', String(st.unmuted));
             sound.setAttribute('aria-label', st.unmuted ? 'Mute' : 'Unmute'); sound.title = st.unmuted ? 'Mute' : 'Unmute';
-            sound.innerHTML = `<i class="fa-solid ${st.unmuted ? 'fa-volume-high' : 'fa-volume-xmark'}"></i>`;
+            sound.innerHTML = `<i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i>`;
         });
         const next = $('.hf-next');
         if (next) next.addEventListener('click', () => { st.skip = s.id; load(true); });
         startPlayer(s);
+        startChat(s);
     }
 
     async function startPlayer(s) {
@@ -241,7 +495,7 @@
     function update(d) {
         const s = d.stream;
         const v = $('.hf-viewers');
-        if (v) v.innerHTML = `<i class="fa-solid fa-eye"></i> ${Number(s.total_viewer_count || s.viewer_count || 0).toLocaleString()}`;
+        if (v) v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${Number(s.total_viewer_count || s.viewer_count || 0).toLocaleString()}`;
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
         const now = $('.hf-now');
         const m = d.moment;
@@ -256,6 +510,11 @@
             }
         }
         if (st.player && st.player.video === undefined && s.thumbnail_url && st.current) st.current.thumbnail_url = s.thumbnail_url;
+        if (d.stream) {
+            st.lastData = { ...(st.lastData || {}), ...d };
+            setNowLine(chatNowText(d, s));
+            if (st.chat.id === s.id && !st.chat.timer && !st.chat.loading && chatActive()) scheduleChat(0);
+        }
     }
 
     async function load(force) {
@@ -273,12 +532,21 @@
             render(d);
         } else update(d);
         st.el.hidden = false;
+        if (!st.chat.timer && !st.chat.loading && chatActive()) scheduleChat(0);
         markGrid();
     }
 
     function watchVisibility() {
         if (st.io) return;
-        const onVis = () => { if (!st.player) return; (document.hidden || !st.visible) ? st.player.pause() : st.player.resume(); };
+        const onVis = () => {
+            if (st.player) (document.hidden || !st.visible) ? st.player.pause() : st.player.resume();
+            if (chatActive()) {
+                if (!st.chat.timer && !st.chat.loading) scheduleChat(0);
+            } else {
+                if (st.chat.timer) { clearTimeout(st.chat.timer); st.chat.timer = 0; }
+                if (st.chat.ctrl) { try { st.chat.ctrl.abort(); } catch { /* */ } st.chat.ctrl = null; }
+            }
+        };
         document.addEventListener('visibilitychange', onVis);
         try {
             st.io = new IntersectionObserver((entries) => { st.visible = !!(entries[0] && entries[0].isIntersecting); onVis(); }, { threshold: 0.15 });
@@ -315,8 +583,10 @@
     function stop() {
         clearInterval(st.poll); st.poll = 0;
         if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }
+        stopChat();
         destroyPlayer();
         st.current = null;
+        st.lastData = null;
         if (st.el) { st.el.hidden = true; st.el.innerHTML = ''; }
         markGrid();
     }
