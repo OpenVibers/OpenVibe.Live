@@ -25,7 +25,11 @@ async function transcriptionEnabled() {
     try { return on && require('./transcribe').available(); } catch { return false; }
 }
 async function captureIntervalSec() { return Math.max(30, await num('ai_stream_capture_interval_sec', 120)); }
-async function withinBudget() { return await llm.withinBudget(); }
+async function withinBudget(opts = {}) { return await llm.withinBudget(opts); }
+async function bulkWithinBudget() {
+    const reserve = typeof llm.BULK_RESERVE === 'number' ? llm.BULK_RESERVE : 0.15;
+    return await module.exports.withinBudget({ reserve });
+}
 
 // The transport lives in ./llm (a run on OpenVibe.AI, uniform metering). Every feature's prompt is an OpenVibe.AI
 // template now (roadmap WS-O task 2); this single-prompt call is left for the status probe (testStatus).
@@ -38,12 +42,14 @@ async function _complete({ prompt, image = null, maxTokens = 400, kind, temperat
 
 /** Is Live's AI usable right now (enabled + within the global budget)? viewers/budget.js asks under this name. */
 async function sharedKeyReady() { return await isEnabled() && await withinBudget(); }
+/** Background analysis jobs stop at the bulk reserve (85 % of the cap), leaving room for one-call jobs. */
+async function bulkKeyReady() { return await isEnabled() && await bulkWithinBudget(); }
 
 // ── Public analysis functions ──
 
 /** Describe an image paste → { description, tags }. */
 async function analyzeImagePaste(image, title, kind = 'paste_image') {
-    if (!await sharedKeyReady()) return null;
+    if (!await bulkKeyReady()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 1280 });
     const o = img ? await aiService.structured('live.paste.describe_image', { title: String(title || '').slice(0, 500), image: img }, { meter: { kind, role: 'vision' } }) : null;
     return o && o.description ? { description: o.description, tags: o.tags || [] } : null;
@@ -51,7 +57,7 @@ async function analyzeImagePaste(image, title, kind = 'paste_image') {
 
 /** Summarize a text paste → { description }. */
 async function analyzeTextPaste(content, title) {
-    if (!await sharedKeyReady() || !String(content || '').trim()) return null;
+    if (!await bulkKeyReady() || !String(content || '').trim()) return null;
     const o = await aiService.structured('live.paste.summarize_text', { title: String(title || '').slice(0, 500), content: String(content || '').slice(0, 200000) }, { meter: { kind: 'paste_text', role: 'legacy' } });
     return o && o.description ? { description: o.description, tags: [] } : null;
 }
@@ -60,7 +66,7 @@ async function analyzeTextPaste(content, title) {
 async function analyzeStreamFrame(image) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
-    if (!await sharedKeyReady()) return null;
+    if (!await bulkKeyReady()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
     const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' } }) : null;
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
@@ -75,7 +81,7 @@ async function summarizeStreamMemories(memories, streamId = null) {
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
     const observations = (memories || []).slice(-80).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
-    if (!observations.length || !await sharedKeyReady()) return null;
+    if (!observations.length || !await bulkKeyReady()) return null;
     // The audio timeline, when one exists, goes along with its timestamps: what was SAID and what
     // was HEARD, both anchored in time.
     const input = { observations };
@@ -98,7 +104,7 @@ async function summarizeStreamMemories(memories, streamId = null) {
  * their streams (memories), VODs, and pastes. Returns the overview text or null.
  */
 async function generateStreamerOverview(userId) {
-    if (!await sharedKeyReady()) return null;
+    if (!await bulkKeyReady()) return null;
     const user = await db.getUserById(userId);
     if (!user) return null;
     const channel = (typeof db.getChannelByUserId === 'function') ? await db.getChannelByUserId(userId) : null;
@@ -175,7 +181,7 @@ const _overviewInFlight = new Set();
 async function generateVodOverview(vod) {
     if (!vod) return null;
     if (require('./ai-media-analyze').enabled()) return require('./ai-media-analyze').analyze('vod', vod);
-    if (!await isEnabled() || !await withinBudget()) return null;
+    if (!await isEnabled() || !await bulkWithinBudget()) return null;
     // Guard against the on-finalize trigger and the backfill poller processing the same
     // VOD at once (that would double-extract frames + duplicate timeline memories).
     if (_overviewInFlight.has(vod.id)) return null;
@@ -214,8 +220,8 @@ async function _generateVodOverviewInner(vod) {
             try { await db.setVodAiOverview(vod.id, String(text)); } catch (e) { console.warn(`[AI backfill] vod ${vod.id} overview not saved: ${e.message}`); }
             return String(text);
         }
-        // AI off or over today's budget: wait (the media pass below would mark it done with nothing to say).
-        if (!await sharedKeyReady()) return null;
+        // AI off or over today's bulk budget: wait (the media pass below would mark it done with nothing to say).
+        if (!await bulkKeyReady()) return null;
         // No summary from its memories (the model said nothing, or none answered): the media itself is analysed below,
         // which always marks the VOD done, so one VOD never holds the queue.
     }
@@ -247,7 +253,7 @@ async function ensureVodTimeline(vod) {
     if (!vod || !vod.stream_id) return;
     if (vod.audio_only) return;   // no frames to anchor (Media#240/R4); the transcript pass carries the moments
     if (require('./ai-media-analyze').enabled()) return;
-    if (!await isEnabled() || !await withinBudget()) return;
+    if (!await isEnabled() || !await bulkWithinBudget()) return;
     const ma = require('./media-analysis');
     const src = await _mediaSource(vod);
     if (!src) return;
@@ -377,7 +383,7 @@ async function generateClipTranscript(clip) {
 async function generateClipOverview(clip) {
     if (!clip) return null;
     if (require('./ai-media-analyze').enabled()) return require('./ai-media-analyze').analyze('clip', clip);
-    if (!await isEnabled() || !await withinBudget()) return null;
+    if (!await isEnabled() || !await bulkWithinBudget()) return null;
     const src = await _mediaSource(clip, 'clip');
     if (!src) { try { await db.setClipAiOverview(clip.id, { overview: ' ', transcript: null }); } catch { /* */ } return null; }
     const r = await require('./media-analysis').analyzeMedia(src, {
@@ -427,7 +433,7 @@ async function testStatus({ probe = true } = {}) {
 
 module.exports = {
     CATEGORIES, normalizeCategory,
-    isEnabled, withinBudget, pasteAnalysisEnabled, streamMemoryEnabled, transcriptionEnabled, captureIntervalSec,
+    isEnabled, withinBudget, bulkWithinBudget, pasteAnalysisEnabled, streamMemoryEnabled, transcriptionEnabled, captureIntervalSec,
     analyzeImagePaste, analyzeTextPaste, analyzeStreamFrame, summarizeStreamMemories,
     generateStreamerOverview, generateVodOverview, generateClipOverview, ensureVodTimeline,
     generateVodTranscript, generateClipTranscript, clipOverviewSpeech, testStatus,
