@@ -1737,8 +1737,9 @@ require('./title-ideas').mount(router, { requireAuth, db });
 // Keep the old settings and public history when v2 is off; the dark node rejects v2 writes.
 const managedTitleRoutes = require('./managed-title-routes');
 const managedTitleV2 = managedTitleRoutes.enabled();
+const titleRollout = require('./auto-title-v2-rollout');
 managedTitleRoutes.mount(router, { requireAuth, db, v2: managedTitleV2 });
-require('./auto-title').mount(router, { requireAuth, staffMayModerate, legacyManaged: !managedTitleV2 });
+require('./auto-title').mount(router, { requireAuth, staffMayModerate, legacyManaged: !managedTitleV2 || titleRollout.pilot() });
 const manualTitles = require('./manual-title-write').createManualTitleWrites({ db });
 
 // Get past stream sessions for a managed stream (workspace history panel)
@@ -2134,7 +2135,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             fields.bot_attach = attach.value;
         }
 
-        if (managedTitleV2 && fields.title !== undefined) {
+        if (titleRollout.allows(ms.user_id) && fields.title !== undefined) {
             if (!await manualTitles.slot({ slot: ms, fields })) return res.status(404).json({ error: 'Managed stream not found' });
         } else {
             await db.updateManagedStream(msId, ms.user_id, fields);
@@ -2602,7 +2603,7 @@ router.put('/:id', requireAuth, async (req, res) => {
         const update = async () => {
             if (updates.length) await db.run(`UPDATE streams SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`, [...params, stream.id, stream.user_id]);
         };
-        if (managedTitleV2 && title !== undefined && stream.managed_stream_id) {
+        if (titleRollout.allows(stream.user_id) && title !== undefined && stream.managed_stream_id) {
             if (!await manualTitles.session({ stream, title, update })) return res.status(409).json({ error: 'Stream changed, try again' });
         } else {
             await update();
@@ -2820,6 +2821,10 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 router.post('/:id/heartbeat', requireAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
+        // The studio's mic switch (12-17): quiet on purpose is not "no sound".
+        if (stream && req.body && typeof req.body.mic === 'string' && Number(stream.user_id) === Number(req.user && req.user.id)) {
+            try { require('./audio-health').setMic(stream.id, req.body.mic, stream.user_id); } catch { /* never blocks the heartbeat */ }
+        }
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
         if (stream.user_id !== req.user.id) {
             return res.status(403).json({ error: 'Not your stream' });

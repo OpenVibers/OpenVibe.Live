@@ -221,3 +221,46 @@ test('grounding cannot add unsupported facts, and normalizing evidence does not 
     assert.equal(v2.safeSignal({ ...good,atMs:initial-480001 },initial),null);
 });
 test.after(async () => { await globalThis.__ovLiveTestDbClose?.(); });
+
+test('rolling hour counts refused admissions, preserves pending evidence and survives settings changes', async () => {
+    const db = globalThis.__ovLiveTestDb;
+    const run = (sql,...a) => db.prepare(sql).run(...a);
+    const get = (sql,...a) => db.prepare(sql).get(...a);
+    await run("INSERT INTO users (id,username,display_name,stream_key) OVERRIDING SYSTEM VALUE VALUES (9800,'cap-owner','Cap owner','unique-cap-owner')");
+    await run("INSERT INTO managed_streams (id,user_id,title,stream_key) OVERRIDING SYSTEM VALUE VALUES (9801,9800,'Old title','unique-cap-slot')");
+    await run("INSERT INTO streams (id,user_id,managed_stream_id,title,protocol,is_live,started_at) OVERRIDING SYSTEM VALUE VALUES (9802,9800,9801,'Old title','rtmp',1,?)",start);
+    let time=initial+7200000, calls=0;
+    const first=time, stream=9802, hour=3600000;
+    const opts={db,minMs:0,freshMs:v2.FRESH_MS,allowedOwnerIds:[9800]};
+    const store=createStore(opts), second=createStore(opts), outsider=createStore({...opts,allowedOwnerIds:[]});
+    const complete=async()=>{ calls++; throw Error('refused'); };
+    const engine=v2.createEngine({store,now:()=>time,complete});
+    const replica=v2.createEngine({store:second,now:()=>time,complete});
+    const signal=(sourceId)=>({streamId:stream,kind:'frame',sourceId,atMs:time,category:'scene',
+        confidence:'confirmed',fingerprint:'forest',label:'Forest path'});
+    await store.saveSettings(9801,9800,{enabled:true},time);
+    assert.equal(await outsider.note(signal('not-enrolled')),false);
+    for (let i=0;i<29;i++,time+=1000) {
+        assert.equal(await engine.noteSignal(signal('cap-'+i)),true);
+        assert.equal(await engine.run(stream),'unavailable');
+    }
+    assert.equal(await engine.noteSignal(signal('cap-29')),true);
+    assert.deepEqual((await Promise.all([engine.run(stream),replica.run(stream)])).sort(),['skipped','unavailable']);
+    assert.equal(calls,30);
+    await store.saveSettings(9801,9800,{enabled:false},time);
+    await store.saveSettings(9801,9800,{enabled:true},time);
+    time=first+hour-1;
+    assert.equal(await engine.noteSignal(signal('deferred')),true);
+    assert.deepEqual(await store.due(time),[]);
+    assert.equal(await store.nextDue(time),first+hour);
+    assert.deepEqual(await outsider.due(time),[]);
+    assert.equal(await outsider.nextDue(time),null);
+    assert.equal(await engine.run(stream),'skipped');
+    assert.equal((await get("SELECT consumed FROM stream_auto_title_signal WHERE stream_id=? AND source_id='deferred'",stream)).consumed,false);
+    time++;
+    assert.deepEqual(await store.due(time),[stream]);
+    assert.equal(await engine.run(stream),'unavailable');
+    assert.equal(calls,31);
+    await store.prune(time);
+    assert.equal(Number((await get('SELECT count(*) AS n FROM stream_auto_title_attempt WHERE stream_id=?',stream)).n),31);
+});

@@ -1,6 +1,9 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const HOUR_MS = 3600000;
+const ATTEMPT_LIMIT = 30;
+const PRUNE_MARGIN_MS = 300000;
 const STALE = Symbol('auto title state changed');
 const clip = (v, n) => typeof v === 'string' ? v.trim().replace(/\s+/gu,' ').slice(0,n) : '';
 function toMs(value) {
@@ -11,7 +14,19 @@ function toMs(value) {
 const iso = (value) => Number.isFinite(value) && value > 0 ? new Date(value).toISOString() : null;
 const same = (a,b) => String(a) === String(b);
 
-function createStore({ db, minMs, freshMs }) {
+function createStore({ db, minMs, freshMs, allowedOwnerIds = null }) {
+    // Only trusted positive integer pilot IDs can be interpolated. An explicitly
+    // empty or invalid list admits nobody; omitted is for unrestricted callers.
+    const ownerIds = Array.isArray(allowedOwnerIds)
+        ? [...new Set(allowedOwnerIds.filter((id) => Number.isSafeInteger(id) && id > 0))] : [];
+    const ownerFilter = allowedOwnerIds === null ? '' :
+        ownerIds.length ? ` AND s.user_id IN (${ownerIds.join(',')})` : ' AND FALSE';
+    // If thirty attempts exist, the 30th newest determines the next available
+    // millisecond. Equality is available: only attempts strictly newer than
+    // now − one hour count. The index bounds this lookup to thirty rows.
+    const hourFloor = (stream) => `COALESCE((SELECT attempt_ms + ${HOUR_MS}
+        FROM stream_auto_title_attempt WHERE stream_id = ${stream}
+        ORDER BY attempt_ms DESC,id DESC LIMIT 1 OFFSET ${ATTEMPT_LIMIT - 1}),0)`;
     const get = (sql,...params) => db.prepare(sql).get(...params);
     const all = (sql,...params) => db.prepare(sql).all(...params);
     const run = (sql,...params) => db.prepare(sql).run(...params);
@@ -28,14 +43,14 @@ function createStore({ db, minMs, freshMs }) {
             SELECT s.id, ?, ?, ?, ?, ?, ?, ? FROM streams s
             JOIN stream_auto_title a ON a.managed_stream_id = s.managed_stream_id AND a.user_id = s.user_id
             JOIN managed_streams m ON m.id = s.managed_stream_id AND m.user_id = s.user_id
-            WHERE s.id = ? AND s.is_live = 1 AND a.v2_enabled AND a.v2_mode = 'auto' AND ? > GREATEST(a.v2_manual_ms,a.v2_last_run_ms)
+            WHERE s.id = ? AND s.is_live = 1${ownerFilter} AND a.v2_enabled AND a.v2_mode = 'auto' AND ? > GREATEST(a.v2_manual_ms,a.v2_last_run_ms)
               AND s.id = (SELECT max(other.id) FROM streams other WHERE other.managed_stream_id = s.managed_stream_id AND other.is_live = 1)
             ON CONFLICT (stream_id, kind, source_id) DO NOTHING`,s.kind,s.sourceId,s.atMs,s.category,s.confidence,s.fingerprint,s.label,s.streamId,s.atMs);
         return inserted.changes === 1;
     }
     const READY = `FROM stream_auto_title a JOIN streams s ON s.managed_stream_id = a.managed_stream_id AND s.user_id = a.user_id
             JOIN stream_auto_title_signal x ON x.stream_id = s.id
-            WHERE s.is_live = 1 AND a.v2_enabled AND a.v2_mode = 'auto' AND NOT x.consumed
+            WHERE s.is_live = 1${ownerFilter} AND a.v2_enabled AND a.v2_mode = 'auto' AND NOT x.consumed
                 AND x.observed_ms >= ? AND x.observed_ms > GREATEST(a.v2_manual_ms,a.v2_last_run_ms)
                 AND s.id = (SELECT max(other.id) FROM streams other WHERE other.managed_stream_id = s.managed_stream_id AND other.is_live = 1)
                 AND (x.confidence = 'confirmed' OR EXISTS (
@@ -45,24 +60,31 @@ function createStore({ db, minMs, freshMs }) {
                 ))`;
     async function due(now) {
         const rows = await all(`SELECT s.id ${READY}
-            AND a.v2_last_run_ms <= ? AND a.v2_manual_ms <= ?
-            GROUP BY s.id ORDER BY min(x.observed_ms), s.id LIMIT 12`,now-freshMs,now-freshMs,now-minMs,now-minMs);
+            AND a.v2_last_run_ms <= ? AND a.v2_manual_ms <= ? AND ${hourFloor('s.id')} <= ?
+            GROUP BY s.id ORDER BY min(x.observed_ms), s.id LIMIT 12`,now-freshMs,now-freshMs,now-minMs,now-minMs,now);
         return rows.map((r) => Number(r.id));
     }
     async function nextDue(now) {
-        const row = await get(`SELECT min(GREATEST(a.v2_last_run_ms,a.v2_manual_ms) + ?) AS due_ms ${READY}`,
-            minMs,now-freshMs,now-freshMs);
+        const row = await get(`SELECT min(due_ms) AS due_ms FROM (
+            SELECT GREATEST(GREATEST(a.v2_last_run_ms,a.v2_manual_ms) + ?,${hourFloor('s.id')}) AS due_ms,
+                x.observed_ms ${READY}
+            ) candidates WHERE due_ms <= observed_ms + ?`,
+            minMs,now-freshMs,now-freshMs,freshMs);
         return row?.due_ms == null ? null : Number(row.due_ms);
     }
     async function claim(streamId,now,selectNovel) {
         return await db.tx(async () => {
-            const row = await get('SELECT user_id, managed_stream_id FROM streams WHERE id = ? AND is_live = 1',streamId);
+            const row = await get(`SELECT user_id, managed_stream_id FROM streams s WHERE id = ? AND is_live = 1${ownerFilter}`,streamId);
             if (!row?.managed_stream_id) return null;
             const a = await config(row.managed_stream_id,row.user_id,true);
             if (!a?.v2_enabled || a.v2_mode !== 'auto' || now-Number(a.v2_last_run_ms) < minMs || now-Number(a.v2_manual_ms) < minMs) return null;
             const current = await live(row.managed_stream_id,row.user_id);
             const m = await slot(row.managed_stream_id,row.user_id);
             if (!current || !m || !same(current.id,streamId)) return null;
+            // Serialize with the same config row as the cadence, settings and
+            // admission updates. Check before even loading or consuming evidence.
+            const budget = await get(`SELECT ${hourFloor('?')} AS due_ms`,streamId);
+            if (Number(budget.due_ms) > now) return null;
             const floor = Math.max(Number(a.v2_manual_ms),Number(a.v2_last_run_ms));
             const signals = await all(`SELECT x.id, x.kind, x.source_id, x.observed_ms, x.category, x.confidence, x.fingerprint, x.label, TRUE AS qualified
                 FROM stream_auto_title_signal x WHERE x.stream_id = ? AND NOT x.consumed AND x.observed_ms >= ? AND x.observed_ms > ?
@@ -79,6 +101,7 @@ function createStore({ db, minMs, freshMs }) {
             await run(`UPDATE stream_auto_title_signal SET consumed = true WHERE stream_id = ? AND id IN (${signals.map(() => '?').join(',')})`,streamId,...signals.map((e)=>e.id));
             if (!evidence.length) return null;
             const key = 'live-title-' + randomUUID();
+            await run('INSERT INTO stream_auto_title_attempt (stream_id,attempt_ms) VALUES (?,?)',streamId,now);
             await run(`UPDATE stream_auto_title SET v2_last_run_ms = ?, v2_run_key = ?
                 WHERE managed_stream_id = ? AND user_id = ?`,now,key,row.managed_stream_id,row.user_id);
             const style = await all(`SELECT title FROM stream_title_history WHERE user_id = ? AND managed_stream_id = ?
@@ -132,7 +155,8 @@ function createStore({ db, minMs, freshMs }) {
         }
         const history = await all(`SELECT title,source,created_at,reason FROM stream_title_history WHERE managed_stream_id = ?
             AND user_id = ? ORDER BY id DESC LIMIT 20`,msId,userId);
-        return { ...base, next_check_at: pending ? iso(Math.max(now,Number(a.v2_last_run_ms)+minMs,Number(a.v2_manual_ms)+minMs)) : null,
+        const budget = pending ? await get(`SELECT ${hourFloor('?')} AS due_ms`,s.id) : null;
+        return { ...base, next_check_at: pending ? iso(Math.max(now,Number(a.v2_last_run_ms)+minMs,Number(a.v2_manual_ms)+minMs,Number(budget.due_ms))) : null,
             last_signal: signal ? { kind: signal.kind, at: iso(Number(signal.observed_ms)) } : null,
             history: history.map((h) => ({ title:h.title,source:h.source,at:iso(toMs(h.created_at)),reason:h.reason || null })) };
     }
@@ -165,6 +189,10 @@ function createStore({ db, minMs, freshMs }) {
         return r.changes === 1;
     }
     async function prune(before) {
+        // before is already now minus the evidence TTL. Keep an extra five
+        // minutes beyond the rolling hour, and delete in bounded indexed batches.
+        await run('DELETE FROM stream_auto_title_attempt WHERE id IN (SELECT id FROM stream_auto_title_attempt WHERE attempt_ms < ? ORDER BY attempt_ms,id LIMIT 500)',
+            before - HOUR_MS - PRUNE_MARGIN_MS);
         await run('DELETE FROM stream_auto_title_signal WHERE id IN (SELECT id FROM stream_auto_title_signal WHERE observed_ms < ? ORDER BY observed_ms,id LIMIT 500)',before);
     }
     return { note,due,nextDue,claim,finish,settingsOf,saveSettings,markManualEdit,prune };

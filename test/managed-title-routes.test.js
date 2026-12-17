@@ -101,12 +101,21 @@ async function start() {
     darkRouter.put('/managed/:id/auto-title', (_req,res) => res.json({ legacy: true }));
     dark.use('/api/streams', darkRouter);
 
+    const pilotApp = express();
+    pilotApp.use(express.json());
+    const pilotRouter = express.Router();
+    titleRoutes.mount(pilotRouter, { requireAuth, db, v2: true, pilot: true, allows: id => id === 1 });
+    pilotRouter.get('/managed/:id/auto-title', (_req,res) => res.json({ legacy: true }));
+    pilotRouter.put('/managed/:id/auto-title', (_req,res) => res.json({ legacy: true }));
+    pilotApp.use('/api/streams', pilotRouter);
+    const pilotService = titleRoutes.createManagedTitleService({ db, v2: true, allows: id => id === 1 });
+
     const listen = async (a) => {
         const s = http.createServer(a).listen(0, '127.0.0.1');
         if (!s.listening) await new Promise(r => s.once('listening',r));
         return s;
     };
-    const [server, testServer, darkServer] = await Promise.all([listen(app),listen(isolated),listen(dark)]);
+    const [server, testServer, darkServer, pilotServer] = await Promise.all([listen(app),listen(isolated),listen(dark),listen(pilotApp)]);
     const req = (method, path, token = owner, body, extra) => request(server,method,path,token,body,extra);
     const aiReq = (path = pathFor(slot,'title-suggestions'), token = owner) => request(testServer,'GET',path,token);
     try {
@@ -216,6 +225,19 @@ async function start() {
 
         const noEvidence = await req('GET',pathFor(empty,'title-suggestions')+'?limit=10');
         assert.deepEqual(noEvidence.json.suggestions.map(s => s.title),['Wrong slot title'],'honest shortage');
+        const nonPilotSettings = pathFor(alien);
+        const pilotCall = (method,path,token,body,extra) => request(pilotServer,method,path,token,body,extra);
+        assert.equal((await pilotCall('GET',config,owner)).headers[MARKER],'2');
+        assert.deepEqual((await pilotCall('GET',nonPilotSettings,other)).json,{legacy:true});
+        assert.deepEqual((await pilotCall('PUT',nonPilotSettings,other,{enabled:true})).json,{legacy:true});
+        assert.equal((await pilotCall('PUT',nonPilotSettings,other,{enabled:true,mode:'lock'})).status,409);
+        assert.equal((await pilotCall('PUT',nonPilotSettings,other,{enabled:true},{[MARKER]:'2'})).status,409);
+        assert.equal((await pilotCall('GET',pathFor(alien,'title-suggestions'),other)).status,409);
+        assert.equal((await pilotCall('GET',suggest,other)).status,404);
+        assert.equal((await pilotCall('GET',pathFor(alien,'title-suggestions'),null)).status,401);
+        await assert.rejects(pilotService.set({actor:{id:2},slotId:alien,settings:{enabled:true}}),{status:409});
+        await assert.rejects(pilotService.suggest({actor:{id:2},slotId:slot}),{status:404});
+
         assert.equal((await request(darkServer,'PUT',config,owner,{mode:'lock',enabled:true})).status,409);
         assert.equal((await request(darkServer,'PUT',config,owner,{enabled:true}, {'X-OpenVibe-Auto-Title':'2'})).status,409);
         assert.deepEqual((await request(darkServer,'PUT',config,owner,{enabled:true})).json,{legacy:true});
@@ -223,7 +245,7 @@ async function start() {
         console.log('managed title HTTP: actual stream-scope tokens, dark fallback, 6–10 bounded evidence and shortage, one AI call, title fence and timeline');
     } finally {
         if (pendingRelease) pendingRelease();
-        await Promise.all([server,testServer,darkServer].map(s => new Promise(r => s.close(r))));
+        await Promise.all([server,testServer,darkServer,pilotServer].map(s => new Promise(r => s.close(r))));
     }
 }
 start().catch(err => { console.error(err); process.exitCode = 1; });

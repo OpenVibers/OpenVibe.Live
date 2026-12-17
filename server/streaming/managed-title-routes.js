@@ -12,7 +12,10 @@ const owns = (obj, key) => Object.hasOwn(obj || {}, key);
 const instructionsText = value => boundedText(typeof value === 'string' ? value.replace(/[\t\r\n]+/g, ' ') : value, 600);
 const SETTINGS_KEYS = new Set(['enabled', 'mode', 'seed_title', 'keyword', 'instructions', 'every_minutes']);
 const WINDOW_MS = 10 * 60 * 1000;
-const enabled = () => process.env.LIVE_AUTO_TITLE_V2 === '1';
+const rollout = require('./auto-title-v2-rollout');
+const enabled = rollout.enabled;
+const unavailable = () => new TitleProblem(409, 'Auto title v2 is unavailable');
+const v2Write = req => req.get(VERSION_HEADER) || ['mode', 'seed_title', 'keyword'].some(key => owns(req.body, key));
 
 function positiveId(raw) {
     if (!/^[1-9]\d{0,15}$/.test(String(raw || ''))) return null;
@@ -107,11 +110,11 @@ const missing = () => new TitleProblem(404, 'Managed stream not found');
 /** Shared domain surface for HTTP or a separately authenticated owner-scoped agent tool. */
 function createManagedTitleService({
     db = require('../db/database'), settingsService, completeTitle, suggest = suggestions.suggest,
-    allow = limiter(), v2 = enabled(),
+    allow = limiter(), v2 = enabled(), allows = rollout.allows,
 } = {}) {
     const svc = () => settingsService || require('./auto-title-v2');
     const owner = async (actor, rawSlotId, { lockGrant = false } = {}) => {
-        if (!v2) throw new TitleProblem(409, 'Auto title v2 is unavailable');
+        if (!v2) throw unavailable();
         const ownerId = positiveId(actor?.id);
         const id = positiveId(rawSlotId);
         if (!ownerId) throw new TitleProblem(401, 'Authentication required');
@@ -128,6 +131,7 @@ function createManagedTitleService({
             try { scopes = grant && (Array.isArray(grant.scopes) ? grant.scopes : JSON.parse(grant.scopes)); } catch { /* invalid stored grant */ }
             if (!Array.isArray(scopes) || !scopes.includes('stream') || (grant.expires_at != null && !(Date.parse(grant.expires_at) > Date.now()))) throw missing();
         }
+        if (!allows(ownerId)) throw unavailable();
         return slot;
     };
     return {
@@ -172,19 +176,19 @@ function createManagedTitleService({
     };
 }
 
-function mount(router, { requireAuth, v2 = enabled(), log = console, service: sharedService, ...deps }) {
+function mount(router, { requireAuth, v2 = enabled(), pilot = rollout.pilot(), allows = rollout.allows, log = console, service: sharedService, ...deps }) {
     const noStore = (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); };
     // An upgraded but dark node must never let a v2 client silently update legacy enabled/settings.
     if (!v2) {
         router.put(SETTINGS_PATH, (req, res, next) => {
-            if (req.get(VERSION_HEADER) || ['mode', 'seed_title', 'keyword'].some(k => owns(req.body, k))) {
+            if (v2Write(req)) {
                 return res.set('Cache-Control', 'no-store').status(409).json({ error: 'Auto title v2 is unavailable' });
             }
             return next();
         });
         return;
     }
-    const service = sharedService || createManagedTitleService({ ...deps, v2 });
+    const service = sharedService || createManagedTitleService({ ...deps, v2, allows });
     const grant = (req, res, next) => {
         if (req.authSource === 'api_token' && !(req.tokenScopes || []).includes('stream')) {
             return res.status(403).json({ error: 'Stream permission required' });
@@ -195,9 +199,30 @@ function mount(router, { requireAuth, v2 = enabled(), log = console, service: sh
         }
         return next();
     };
+    // Apply the owner gate even for a supplied service, so HTTP and an injected
+    // service cannot disagree about who is inside the rollout.
+    const enforceRollout = async (input) => {
+        const ownerId = positiveId(input.actor?.id);
+        if (ownerId && allows(ownerId)) return;
+        const id = positiveId(input.slotId);
+        if (!ownerId) throw new TitleProblem(401, 'Authentication required');
+        if (!id) throw new TitleProblem(400, 'Invalid managed stream ID');
+        const db = deps.db || require('../db/database');
+        const slot = await db.getManagedStreamById(id);
+        if (!slot || positiveId(slot.user_id) !== ownerId) throw missing();
+        throw unavailable();
+    };
+    const fallback = (req, _res, next) => {
+        const ownerId = positiveId(req.user?.id);
+        const marked = req.method === 'PUT' ? v2Write(req) : req.get(VERSION_HEADER);
+        if (pilot && ownerId && !allows(ownerId) && !marked) return next('route');
+        return next();
+    };
     const route = (action) => async (req, res) => {
         try {
-            const result = await action(req, { actor: req.user, slotId: req.params.id });
+            const input = { actor: req.user, slotId: req.params.id };
+            await enforceRollout(input);
+            const result = await action(req, input);
             // CORS only reaches existing allowed origins; expose this non-sensitive version
             // marker so browser SDKs can prove v2 before they do a settings mutation.
             return res.set(VERSION_HEADER, '2').append('Access-Control-Expose-Headers', VERSION_HEADER).json(result);
@@ -211,8 +236,8 @@ function mount(router, { requireAuth, v2 = enabled(), log = console, service: sh
             return res.status(503).json({ error: 'Stream title settings are unavailable right now' });
         }
     };
-    router.get(SETTINGS_PATH, noStore, requireAuth, grant, route((_req, input) => service.get(input)));
-    router.put(SETTINGS_PATH, noStore, requireAuth, grant, route((req, input) => service.set({ ...input, settings: req.body })));
+    router.get(SETTINGS_PATH, noStore, requireAuth, fallback, grant, route((_req, input) => service.get(input)));
+    router.put(SETTINGS_PATH, noStore, requireAuth, fallback, grant, route((req, input) => service.set({ ...input, settings: req.body })));
     // Express otherwise services HEAD through the budget-bearing GET.
     router.head(SUGGESTIONS_PATH, noStore, (_req, res) => res.set('Allow', 'GET').sendStatus(405));
     router.get(SUGGESTIONS_PATH, noStore, requireAuth, grant, route((req, input) => service.suggest({

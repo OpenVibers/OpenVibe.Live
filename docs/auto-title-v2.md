@@ -1,6 +1,6 @@
 # Event-driven auto title (D20, default off)
 
-Auto title v2 is opt-in per creator slot and process. It replaces, not supplements, the old periodic generator only under `LIVE_AUTO_TITLE_V2=1`; `LIVE_AUTO_TITLE=off` and restore drills disable it. Existing v1 settings are not silently opted into v2. Once the creator explicitly saves v2 settings, that slot’s old enabled bit is cleared: a flag rollback cannot turn the legacy writer back on or undo a creator lock. Drain old running workers before switching versions. Do not enable v2 until the private, creator-budgeted, externally verified completion route is implemented and measured. An unavailable route returns no title. Never fall back to viewer BYO, a shared provider route, guessed content, or raw capture.
+Auto title v2 is opt-in per creator slot and process. It replaces, not supplements, the old periodic generator for rollout-eligible owners only. `LIVE_AUTO_TITLE_V2=1` enables the capability; `LIVE_AUTO_TITLE=off` and restore drills disable v2. Existing v1 settings are not silently opted into v2. Once a creator saves effective v2 settings, the slot's old enabled bit is cleared: rollback cannot turn the legacy writer back on or undo a creator lock. Drain old workers before changing eligibility.
 
 Approved producers call `noteSignal` after commit with a stable source ID, observation time, and bounded vetted semantic label (topic/scene/game/place). No transcript fragments, chat excerpts, media bytes, identifiers about participants, private locations or device diagnostics. The engine admits confirmed changes or independently corroborated observations. Keep undifferentiated signals, low-confidence labels, and post-End artifacts out of the pipeline until they have a genuine safe source. Pins do not enable new producer permissions.
 
@@ -31,12 +31,29 @@ No player assets or media ingest changes. This slice does not prove live source 
   registered on a public server. A future host needs authenticated owner
   context, the stream grant, and the same approval and rollout checks.
 
-## Activation checklist
+## Pilot and rollback
 
-Keep the feature off beyond disposable testing until there is a dedicated
-private, owner-authorized completion path. Reserve a hard owner cap before
-dispatch, pin exactly one first-party no-retention model, and never retry an
-uncertain provider attempt or fall back to a shared, viewer or BYO route.
+1. Apply the additive migrations in the ordinary Live release, with the v2 flag
+   off on the entire fleet. Upgrade and drain old workers before any pilot.
+2. On every Live node use `LIVE_AUTO_TITLE_V2=1` and
+   `LIVE_AUTO_TITLE_V2_OWNER_IDS=<numeric Live user ID>` for the pilot owner.
+   IDs separated by commas allow more owners; invalid nonblank values allow
+   nobody. This is the Live owner ID, not a handle or Network subject. Restart
+   workers together when editing either setting. Nonpilot owners keep v1.
+3. Enable v2 on an eligible slot through Studio/SDK. Monitor actual title
+   quality and skip/refusal events before widening. Only remove the allowlist
+   after reviewing the pilot and upgrading all clients. Disable new clients
+   and drain v2 workers first if rolling back.
+
+The scheduled runner uses the same OpenVibe.AI chat workflow, model alias and
+owner attribution as legacy Auto Title. Live adds no second account-level
+AI budget. It atomically admits at most 30 logical attempts per Live stream
+ID in a rolling hour, counting failures and refusals. A refusal skips the
+current observation; another eligible signal can try after cooldown, never
+an immediate retry loop. Existing AI routing is responsible for model
+selection and provider-side metering. The limit counts Live calls into that
+workflow, not internal provider attempts made by regular AI routing.
+
 Measure signal commit to legal dispatch, model latency and final title write
 separately; a scene observed just after a model call cannot both respect the
 two-minute cooldown and publish within two minutes if inference takes time.

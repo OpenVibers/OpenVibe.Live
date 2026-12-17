@@ -1,10 +1,10 @@
 'use strict';
 
 /**
- * Generic Live completion is service-budgeted, and AI viewers' quota and
- * credentials are not a title grant. A dedicated provider must enforce current
- * owner quota and first-party, no-retention routing before returning options.
- * The installed default is intentionally dark; callers must not fall back.
+ * Reserved for an optional model-backed, on-demand suggestions adapter.
+ * Scheduled titles use the existing Auto Title AI completion instead.
+ * The installed suggestions route ranks grounded history and live facts
+ * without consuming a model call.
  */
 async function completionOptions(_ownerUserId) {
     return null;
