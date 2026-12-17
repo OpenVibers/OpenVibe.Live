@@ -537,12 +537,13 @@ async function buildPulse() {
     if (channels.length) {
         // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
         try {
-            const totals = await require('../streaming/viewer-totals').totalsById();
+            const totals = await require('../streaming/viewer-totals').totalsInfoById();
             for (const c of channels) {
                 const t = totals.get(Number(c.stream_id));
-                c.total_viewer_count = t != null ? t : Number(c.viewer_count) || 0;
+                c.total_viewer_count = t && t.total != null ? t.total : Number(c.viewer_count) || 0;
+                c.viewer_count_complete = !!(t && t.complete);
             }
-            channels.sort((x, y) => y.total_viewer_count - x.total_viewer_count);
+            channels.sort((x, y) => Number(y.total_viewer_count || 0) - Number(x.total_viewer_count || 0));
         } catch { /* the stored counts */ }
     }
     pulse.liveNow = channels[0] || null;
@@ -681,7 +682,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
         // minute; the other sites' cards refresh behind the page.
         const [followed, liveRows, streamedAll, stats, changes, newPeople, topics] = await Promise.all([
             uid ? db.all('SELECT streamer_id FROM follows WHERE follower_id = ?', [uid]).then((rows) => new Set((rows || []).map(r => r.streamer_id))) : new Set(),
-            db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.title, s.viewer_count, s.started_at
+            db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.id, s.managed_stream_id, s.title, s.viewer_count, s.started_at
             FROM streams s JOIN users u ON u.id = s.user_id WHERE s.is_live = 1 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
             ORDER BY s.viewer_count DESC, s.started_at DESC LIMIT 10`),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color,
@@ -721,6 +722,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
                 } catch { return []; }
             })(),
         ]);
+        try { await require('../streaming/viewer-totals').attach(liveRows); } catch { /* stored counts */ }
         const liveNow = (liveRows || []).map(r => ({ ...r, followed: followed.has(r.user_id) }));
         const liveIds = new Set(liveNow.map(r => r.user_id));
         const streamed = (streamedAll || []).filter(r => !liveIds.has(r.user_id)).map(r => ({ ...r, followed: followed.has(r.user_id), recap_stream_id: null }));
