@@ -7053,7 +7053,7 @@ function _renderMediaPip() {
         emptyEl.style.display = 'none';
         controlsEl.style.display = '';
         document.getElementById('bc-media-pip-track').textContent = np.title || 'Unknown';
-        document.getElementById('bc-media-pip-requester').textContent = `Requested by ${np.username || '?'}`;
+        document.getElementById('bc-media-pip-requester').textContent = `Requested by ${np.display_name || np.username || '?'}`;
 
         // Load player if different request
         if (_mediaPipCurrentId !== np.id) {
@@ -7075,7 +7075,7 @@ function _renderMediaPip() {
         queueEl.innerHTML = queue.slice(0, 10).map(q =>
             `<div class="bc-pip-queue-item">
                 <span class="bc-pip-queue-title">${_escPip(q.title)}</span>
-                <span class="bc-pip-queue-user">${_escPip(q.username)}</span>
+                <span class="bc-pip-queue-user">${_escPip(q.display_name || q.username)}</span>
             </div>`
         ).join('');
         if (queue.length > 10) {
