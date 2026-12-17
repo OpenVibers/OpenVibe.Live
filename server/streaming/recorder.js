@@ -42,6 +42,8 @@ class StreamRecorder {
         // retried while the stream stays live so the drain freeing space still yields
         // a (partial) recording instead of none at all.
         this._diskRetryTimers = new Map();
+        // streamId → the part a roll is waiting to start (it found nothing to record yet): the next start takes its number.
+        this._pendingParts = new Map();
     }
 
     _title(stream, opts = {}) {
@@ -78,18 +80,18 @@ class StreamRecorder {
             const rec = this.activeRecordings.get(streamId);
             if (!rec || rec.type !== 'rtp' || rec._rolling) return;
             if (rec.audioOnly) {
-                // The recording has only sound so far: the camera that just arrived rolls it to a part with the picture.
-                if (kind === 'video' && rec.vodId) this._rollRecording(streamId, rec, 'a camera arrived while the recording had only sound');
+                // The recording has only sound so far: a camera that arrives rolls it to a part with the picture — once
+                // it really sends (_watchForSending), not when it is merely there.
                 return;
             }
             if (!rec.videoProducerId) return;
             const room = webrtcSFU.rooms?.get(roomId);
             const alive = (id) => { const e = id && room?.producers?.get(id); return !!(e && e.producer && !e.producer.closed); };
             if (kind === 'audio') {
-                // A microphone that arrives after the recording settled without one (or after its own died): the
-                // recording so far is silent, so it rolls to a part that has the sound. A second microphone beside a
-                // live one is not followed.
-                if (!rec.audioSettled || rec.audioProducerId === producerId || alive(rec.audioProducerId)) return;
+                // A microphone that arrives after the recorded one died: the recording rolls to a part that has the
+                // sound. A second microphone beside a live one is not followed. A first microphone is left to
+                // _watchForSending, which rolls once it sends.
+                if (!rec.audioSettled || !rec.audioProducerId || rec.audioProducerId === producerId || alive(rec.audioProducerId)) return;
                 this._rollRecording(streamId, rec, 'a microphone arrived while the recording had no live one');
                 return;
             }
@@ -104,11 +106,54 @@ class StreamRecorder {
         webrtcSFU.on('producer-added', this._producerWatch);
     }
 
+    /**
+     * A recording that started without a picture (or without sound) because no producer of that kind was sending yet
+     * watches for one that starts sending, and rolls to a part that has it — like a camera or microphone that arrives
+     * later (_installProducerWatch). A camera the browser paused and resumed sends on the producer that is already
+     * there, so no new producer arrives to roll on; without this the rest of the stream would be recorded without it.
+     */
+    _watchForSending(streamId, rec) {
+        if (rec.type !== 'rtp' || rec._sendingWatch) return;
+        const missing = [];
+        if (!rec.videoProducerId) missing.push('video');
+        if (rec.audioSettled && !rec.audioProducerId) missing.push('audio');
+        if (!missing.length) return;
+        const roomId = `stream-${streamId}`;
+        let busy = false;
+        const timer = setInterval(async () => {
+            if (busy) return;
+            busy = true;
+            try {
+                if (rec._cancel || rec._rolling || this.activeRecordings.get(streamId) !== rec) return this._stopWatching(rec);
+                for (const kind of missing) {
+                    let list = [];
+                    try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind); } catch { continue; }
+                    if (!list.some((p) => p.state === 'sending')) continue;
+                    this._stopWatching(rec);
+                    this._rollRecording(streamId, rec, kind === 'video'
+                        ? 'a camera started sending while the recording had only sound'
+                        : 'a microphone started sending while the recording had no live one');
+                    return;
+                }
+            } finally { busy = false; }
+        }, StreamRecorder.SENDING_WATCH_MS);
+        if (timer.unref) timer.unref();
+        rec._sendingWatch = timer;
+    }
+
+    _stopWatching(rec) {
+        if (rec && rec._sendingWatch) { clearInterval(rec._sendingWatch); rec._sendingWatch = null; }
+    }
+
     /** Stop a WebRTC recording and start its next part a moment later, on the producers there are then. */
     _rollRecording(streamId, rec, why) {
+        // Only the stream's current recording rolls: a watch that saw a producer sending a moment before the
+        // recording ended must not start a part for it.
+        if (this.activeRecordings.get(streamId) !== rec || rec._rolling) return;
         rec._rolling = true;
         const next = { mode: rec.mode, part: (rec.part || 1) + 1, baseTitle: rec.baseTitle, why };
         console.log(`[VOD] Stream ${streamId}: ${why} — rolling recording to part ${next.part}`);
+        this._pendingParts.set(streamId, next);
         this.stopRecording(streamId);
         const timer = setTimeout(async () => {
             try {
@@ -122,6 +167,10 @@ class StreamRecorder {
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
         this._installProducerWatch();
+        // A roll that found nothing to record yet left its next part here: this start continues its numbering (and
+        // keeps the rolled recording's title) instead of starting over at part 1.
+        const pending = this._pendingParts.get(streamId);
+        if (pending && opts.part == null) opts = { mode: pending.mode, baseTitle: pending.baseTitle, ...opts, part: pending.part, why: pending.why };
         if (this.activeRecordings.has(streamId)) {
             console.log(`[VOD] Already recording stream ${streamId}`);
             return;
@@ -189,6 +238,8 @@ class StreamRecorder {
     // when the camera arrives). Was 60 s with no fallback, so a stream whose camera never arrived had no VOD at all.
     static get VIDEO_WAIT_MS() { return Number(process.env.VOD_VIDEO_WAIT_MS) || 20000; }
     /** How often a WebRTC recording asks the broadcaster for a keyframe (webrtc-sfu.js createPlainConsumer); 0 turns it off. */
+    /** How often a recording that lacks a picture or sound looks for a producer of that kind that started sending. */
+    static get SENDING_WATCH_MS() { return 500; }
     static get KEYFRAME_SEC() { const v = process.env.VOD_KEYFRAME_SEC; const n = Number(v); return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : 4; }
     static get DISK_RETRY_DELAY_MS() { return 5 * 60 * 1000; }
     static get DISK_RETRY_MAX() { return 12; } // ≈ 1 h of a still-live stream
@@ -264,39 +315,63 @@ class StreamRecorder {
         console.log(`[VOD] Media RTMP ingest started: stream ${streamId} to vod ${rec.vodId} (${rec.mode})`);
     }
 
+    /** A producer of one kind that is really sending right now (webrtc-sfu.producerLiveness), or null. */
+    async _sendingProducer(roomId, kind) {
+        try { return (await require('./webrtc-sfu').producerLiveness(roomId, kind)).find((p) => p.state === 'sending') || null; }
+        catch { return null; }
+    }
+
+    /**
+     * Wait for a producer of one kind that is really sending (transport up, bytes received), polling every 150 ms.
+     * The newest producer is the one to record — a roll exists to move to it — so while it may still come up an older
+     * one that still sends is not taken; a newest producer that is dead does not hold the start up. Null on timeout
+     * (or when the recording was stopped meanwhile) with nothing sending.
+     */
+    async _waitForSendingProducer(roomId, kind, timeoutMs, rec, streamId) {
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+            if (rec._cancel || !this.activeRecordings.has(streamId)) return null;
+            let list = [];
+            try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind); } catch { list = []; }   // newest first
+            const newest = list[0];
+            if (newest && newest.state === 'sending') return newest;
+            const older = list.find((p) => p.state === 'sending') || null;
+            if (Date.now() >= deadline || (newest && newest.state === 'dead')) return older;
+            await new Promise((resolve) => { const t = setTimeout(resolve, 150); if (t.unref) t.unref(); });
+        }
+    }
+
     async _startRtpRecording(streamId, stream, rec) {
         const webrtcSFU = require('./webrtc-sfu');
         const roomId = `stream-${streamId}`;
 
-        // Wait for the broadcaster's video producer. Without one, a stream that has sound records its sound (stream
-        // 2827, 2026-10-30, had no VOD at all: the camera never reached the server, and this gave up), and the
-        // recording rolls to a part with the picture when a camera arrives (_installProducerWatch).
-        let videoProducer = null;
-        try {
-            videoProducer = await webrtcSFU.waitForProducer(roomId, 'video', StreamRecorder.VIDEO_WAIT_MS);
-        } catch {
-            videoProducer = null;
-        }
+        // Wait for a producer that is really sending: its transport is up and it has received bytes. waitForProducer
+        // and findProducerByKind answer with the newest producer open even when none is up, and a part started on a
+        // producer whose transport is dead, or never connected, records nothing and ends as a zero-byte VOD (8 streams
+        // in the week to 2026-12-17, 3400 and 3309 for their whole length). Without a picture, a stream that has sound
+        // records its sound (stream 2827, 2026-10-30, had no VOD at all: the camera never reached the server, and this
+        // gave up), and the recording rolls to a part with the picture when a camera arrives (_installProducerWatch).
+        const videoProducer = await this._waitForSendingProducer(roomId, 'video', StreamRecorder.VIDEO_WAIT_MS, rec, streamId);
         if (rec._cancel || !this.activeRecordings.has(streamId)) return;
-        if (!videoProducer && !webrtcSFU.findProducerByKind(roomId, 'audio')) {
-            console.warn(`[VOD] No video or audio producer for stream ${streamId} within timeout: recording not started`);
-            this.activeRecordings.delete(streamId);
-            return;
-        }
+        let audioProducer = null;
         if (!videoProducer) {
-            console.warn(`[VOD] No video producer for stream ${streamId} within timeout: recording its sound alone until a camera arrives`);
+            audioProducer = await this._sendingProducer(roomId, 'audio');
+            if (!audioProducer) {
+                console.warn(`[VOD] No producer is sending for stream ${streamId} within timeout: recording not started`);
+                this.activeRecordings.delete(streamId);
+                return;
+            }
+            console.warn(`[VOD] No video producer is sending for stream ${streamId} within timeout: recording its sound alone until a camera arrives`);
             rec.audioOnly = true;
-        }
-        rec.videoProducerId = videoProducer ? videoProducer.id : null;
-        // A browser produces its audio a moment after its video. Asked once, the instant the video arrived, the answer
-        // was "no audio" and the whole recording was silent (VOD 5986, 2026-10-25: both producers in the same second).
-        // So wait a few seconds for it: a stream with no microphone then records video only, and a microphone that
-        // comes later rolls the recording to a part with sound (_installProducerWatch).
-        let audioProducer = webrtcSFU.findProducerByKind(roomId, 'audio');
-        if (!audioProducer) {
-            try { audioProducer = await webrtcSFU.waitForProducer(roomId, 'audio', StreamRecorder.AUDIO_WAIT_MS); } catch { audioProducer = null; }
+        } else {
+            // A browser produces its audio a moment after its video. Asked once, the instant the video arrived, the answer
+            // was "no audio" and the whole recording was silent (VOD 5986, 2026-10-25: both producers in the same second).
+            // So wait a few seconds for it: a stream with no microphone then records video only, and a microphone that
+            // comes later rolls the recording to a part with sound (_installProducerWatch).
+            audioProducer = await this._waitForSendingProducer(roomId, 'audio', StreamRecorder.AUDIO_WAIT_MS, rec, streamId);
             if (rec._cancel || !this.activeRecordings.has(streamId)) return;
         }
+        rec.videoProducerId = videoProducer ? videoProducer.id : null;
         rec.audioProducerId = audioProducer ? audioProducer.id : null;
         rec.audioSettled = true;
 
@@ -368,6 +443,7 @@ class StreamRecorder {
 
         rec.webrtcState = webrtcState;
         this._partStarted(stream, rec);
+        this._watchForSending(streamId, rec);
         console.log(`[VOD] Media RTP ingest started: stream ${streamId} to vod ${rec.vodId} (${videoPort ? `v:${videoPort}` : 'audio only'}${audioPort ? ` a:${audioPort}` : ''}, ${rec.mode})`);
         this._tellBroadcaster(streamId, { type: 'recording-status', state: 'recording' });
     }
@@ -378,6 +454,7 @@ class StreamRecorder {
      * part (stream-history.js), so stream time can be turned into this VOD's time later.
      */
     _partStarted(stream, rec) {
+        this._pendingParts.delete(stream.id);
         if (!rec.mediaStartedAt) rec.mediaStartedAt = Date.now();
         if (rec.clipsOnly) return;
         require('./stream-history').partStarted(stream, { vodId: rec.vodId, part: rec.part, why: rec.why, atMs: rec.mediaStartedAt }).catch(() => {});
@@ -393,6 +470,7 @@ class StreamRecorder {
     }
 
     async _abort(streamId, rec) {
+        this._stopWatching(rec);
         this.activeRecordings.delete(streamId);
         if (rec.vodId) {
             // Recording never really started — drop the empty VOD shell in Media.
@@ -480,7 +558,11 @@ class StreamRecorder {
     stopRecording(streamId) {
         this._clearDiskRetry(streamId); // stream ending cancels any pending disk-space retry
         const rec = this.activeRecordings.get(streamId);
+        // A part a roll is still waiting to start goes on with the stream (the roll's own stop keeps it). Any other
+        // stop is the stream ending, or the recording being dropped: nothing is waiting to continue.
+        if (!rec || !rec._rolling) this._pendingParts.delete(streamId);
         if (!rec) return;
+        this._stopWatching(rec);
         rec._cancel = true;
         this.activeRecordings.delete(streamId);
         this._finalizing.add(streamId);
@@ -565,6 +647,7 @@ class StreamRecorder {
 
         const liveIds = new Set(streams.map(s => s.id));
         for (const id of Array.from(this._healAttempts.keys())) if (!liveIds.has(id)) this._healAttempts.delete(id);
+        for (const id of Array.from(this._pendingParts.keys())) if (!liveIds.has(id)) this._pendingParts.delete(id);
     }
 
     /**

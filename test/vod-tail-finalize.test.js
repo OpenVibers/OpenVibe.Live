@@ -65,14 +65,16 @@ comments.commentCount = async () => 0;
 // ── SFU stub for the WebRTC/WHIP ingest (PlainRTP consumers pointed at Media's ports) ──
 const sfu = require('../server/streaming/webrtc-sfu');
 const plain = { opened: [], closed: [] };
-sfu.waitForProducer = async (roomId, kind) => ({ id: `${roomId}-${kind}` });
-sfu.findProducerByKind = (roomId, kind) => ({ id: `${roomId}-${kind}` });
 sfu.rooms = new Map();
+// A room the real SFU reads: a transport that is up, and producers of both kinds that have sent bytes (the recorder
+// starts a part only on a producer that is really sending: webrtc-sfu.producerLiveness).
+const producer = (kind, codec) => ({ kind, closed: false, paused: false, getStats: async () => [{ byteCount: 1000 }], rtpParameters: { codecs: [codec] } });
 const room = (roomId) => ({
     router: { rtpCapabilities: { codecs: [{ mimeType: 'video/VP8', preferredPayloadType: 96 }, { mimeType: 'audio/opus', preferredPayloadType: 100 }] } },
+    transports: new Map([['b-t1', { iceState: 'connected', dtlsState: 'connected' }]]),
     producers: new Map([
-        [`${roomId}-video`, { producer: { rtpParameters: { codecs: [{ mimeType: 'video/VP8', clockRate: 90000, payloadType: 96 }] } }, transportId: 't1' }],
-        [`${roomId}-audio`, { producer: { rtpParameters: { codecs: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 100 }] } }, transportId: 't1' }],
+        [`${roomId}-video`, { peerId: 'b', transportId: 't1', producer: producer('video', { mimeType: 'video/VP8', clockRate: 90000, payloadType: 96 }) }],
+        [`${roomId}-audio`, { peerId: 'b', transportId: 't1', producer: producer('audio', { mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 100 }) }],
     ]),
 });
 sfu.createPlainConsumer = async (roomId, producerId, ip, rtpPort) => {

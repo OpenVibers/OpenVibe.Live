@@ -1,0 +1,368 @@
+'use strict';
+/**
+ * A recording part starts only on a producer that is really sending (server/streaming/recorder.js _startRtpRecording,
+ * server/streaming/webrtc-sfu.js producerLiveness).
+ *
+ * Production, the week to 2026-12-17: 8 streams have a zero-byte part. The recorder took the newest producer that was
+ * open — one whose transport had dropped, or never connected — so Media recorded nothing ("All N producer(s) are
+ * stale", then the empty recording is deleted), and a roll started the next part on stale producers again. 3400 and
+ * 3309 sent nothing for their whole stream.
+ *
+ * The real producerLiveness on fake rooms, and the real recorder against it:
+ *   - what counts as sending, waiting and dead;
+ *   - nothing starts on a producer that sends nothing; it starts when the bytes arrive;
+ *   - the newest producer is the one to record: an older one that still sends is not taken while the new one may
+ *     come up, and a dead newest one does not hold the start up;
+ *   - a roll that finds nothing to record makes no part, and the next start continues its numbering;
+ *   - a camera or microphone that starts sending later, on a producer that was already there, rolls the recording
+ *     to a part that has it.
+ *
+ *   node --import ./test/helpers/pg-preload.mjs test/recorder-live-producer.test.js
+ */
+const assert = require('assert');
+
+process.env.VOD_AUDIO_WAIT_MS = '300';
+process.env.VOD_VIDEO_WAIT_MS = '1000';
+
+const sfu = require('../server/streaming/webrtc-sfu');
+const db = require('../server/db/database');
+const media = require('../server/media-client');
+const history = require('../server/streaming/stream-history');
+const recorder = require('../server/streaming/recorder');
+
+const CODECS = {
+    video: { mimeType: 'video/VP8', payloadType: 96, clockRate: 90000 },
+    audio: { mimeType: 'audio/opus', payloadType: 111, clockRate: 48000, channels: 2 },
+};
+
+function makeRoom() {
+    return {
+        router: { rtpCapabilities: { codecs: [
+            { mimeType: 'video/VP8', preferredPayloadType: 96 },
+            { mimeType: 'audio/opus', preferredPayloadType: 111 },
+        ] } },
+        transports: new Map(),
+        producers: new Map(),
+    };
+}
+
+/** A transport as the room keeps it, keyed '<peerId>-<transportId>'. */
+function addTransport(room, id, { iceState = 'connected', dtlsState = 'connected', closed = false } = {}) {
+    const transport = { iceState, dtlsState, closed };
+    room.transports.set('b-' + id, transport);
+    return transport;
+}
+
+/** A producer of the room; the returned state is what the test changes (bytes arriving, a pause, closing). */
+function addProducer(room, id, kind, transportId, state = {}) {
+    const s = { bytes: 0, paused: false, closed: false, ...state };
+    const producer = {
+        id, kind,
+        get paused() { return s.paused; },
+        get closed() { return s.closed; },
+        rtpParameters: { codecs: [CODECS[kind]] },
+        getStats: async () => [{ byteCount: s.bytes }],
+    };
+    room.producers.set(id, { producer, peerId: 'b', transportId });
+    return s;
+}
+
+// ── Media, the database and stream history: what the recorder calls, kept ──
+const live = new Set();
+const titles = new Map();
+db.getStreamById = async (id) => ({ id, user_id: 1, title: titles.get(id) || 'Seattle', is_live: live.has(id) ? 1 : 0 });
+db.resolveStreamVodVisibility = async () => 'public';
+const vods = [];        // { id, body }
+const ingests = [];     // { vodId, video, audio }
+const consumers = [];   // { roomId, producerId, port }
+const parts = [];       // what stream history was told
+let vodSeq = 7000;
+media.createVod = async (body) => { const id = ++vodSeq; vods.push({ id, body }); return { id }; };
+media.ingestRtpStart = async (vodId, { video, audio }) => { ingests.push({ vodId, video, audio }); return { videoPort: video ? 12000 : null, audioPort: audio ? 12002 : null }; };
+media.ingestRtpStop = async () => {};
+media.finalizeVod = async () => {};
+media.deleteVod = async () => {};
+history.partStarted = async (stream, p) => { parts.push({ streamId: stream.id, ...p }); };
+history.partEnded = async () => {};
+sfu.createPlainConsumer = async (roomId, producerId, ip, port) => {
+    consumers.push({ roomId, producerId, port });
+    return { transportId: 'plain-' + producerId, payloadType: producerId[0] === 'v' ? 96 : 111 };
+};
+sfu.closePlainConsumer = () => {};
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn, ms = 3000) => { const end = Date.now() + ms; while (!fn()) { if (Date.now() > end) throw new Error('timed out'); await wait(10); } };
+const nextIngest = async (ms = 3000) => { const n = ingests.length; await until(() => ingests.length > n, ms); return ingests[n]; };
+const recorded = (roomId) => consumers.filter((c) => c.roomId === roomId).map((c) => c.producerId);
+const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, { mode: 'vod' }); };
+
+(async () => {
+    // ── What counts as sending, waiting and dead ──
+    const a = makeRoom();
+    sfu.rooms.set('stream-1', a);
+    addTransport(a, 't1');
+    addTransport(a, 't2', { iceState: 'disconnected' });
+    addTransport(a, 't3', { iceState: 'failed' });
+    addTransport(a, 't4', { dtlsState: 'connecting' });
+    addTransport(a, 't5', { closed: true });
+    const quiet = addProducer(a, 'v1', 'video', 't1', { bytes: 0 });           // up, nothing received yet
+    const sending = addProducer(a, 'v2', 'video', 't1', { bytes: 1200 });      // up, bytes received
+    addProducer(a, 'v3', 'video', 't1', { bytes: 900, paused: true });         // paused
+    addProducer(a, 'v4', 'video', 't2', { bytes: 900 });                       // the connection dropped: may come back
+    addProducer(a, 'v5', 'video', 't3', { bytes: 900 });                       // ICE failed
+    addProducer(a, 'v6', 'video', 't4', { bytes: 900 });                       // DTLS still connecting
+    addProducer(a, 'v7', 'video', 't5', { bytes: 900 });                       // transport closed
+    addProducer(a, 'v8', 'video', 't9', { bytes: 900 });                       // no transport at all
+    addProducer(a, 'v9', 'video', 't1', { bytes: 900, closed: true });         // closed: not there
+    addProducer(a, 'a1', 'audio', 't1', { bytes: 40 });
+    const video = await sfu.producerLiveness('stream-1', 'video');
+    assert.deepStrictEqual(video.map((p) => p.id), ['v8', 'v7', 'v6', 'v5', 'v4', 'v3', 'v2', 'v1'], 'newest first; a closed producer is not there');
+    assert.deepStrictEqual(Object.fromEntries(video.map((p) => [p.id, p.state])), {
+        v1: 'waiting', v2: 'sending', v3: 'waiting', v4: 'waiting', v5: 'dead', v6: 'waiting', v7: 'dead', v8: 'dead',
+    });
+    assert.deepStrictEqual(video.find((p) => p.id === 'v2'), { id: 'v2', peerId: 'b', transportId: 't1', state: 'sending' });
+    assert.deepStrictEqual((await sfu.producerLiveness('stream-1', 'audio')).map((p) => [p.id, p.state]), [['a1', 'sending']]);
+    assert.deepStrictEqual(await sfu.producerLiveness('stream-404', 'video'), [], 'a room that does not exist');
+    quiet.bytes = 5;
+    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v1').state, 'sending', 'the first byte is enough');
+    a.transports.get('b-t2').iceState = 'connected';
+    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v4').state, 'sending', 'a dropped connection that came back');
+    sending.paused = true;
+    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v2').state, 'waiting', 'a paused producer sends nothing');
+    sfu.rooms.delete('stream-1');
+    console.log('✅ liveness: sending needs the transport up and bytes; dead is a transport that is gone or failed');
+
+    // ── 1. Only stale producers (3400, 3309 sent nothing for their whole stream): nothing is recorded ──
+    const r1 = makeRoom();
+    sfu.rooms.set('stream-201', r1);
+    addTransport(r1, 't1', { iceState: 'disconnected' });
+    addTransport(r1, 't2', { iceState: 'new', dtlsState: 'connecting' });
+    addProducer(r1, 'v1', 'video', 't1', { bytes: 50000 });
+    addProducer(r1, 'v2', 'video', 't2', { bytes: 0 });
+    addProducer(r1, 'a1', 'audio', 't1', { bytes: 900 });
+    start(201);
+    await wait(1300);
+    assert.strictEqual(vods.length, 0, 'no VOD for a producer that sends nothing');
+    assert.strictEqual(ingests.length, 0);
+    assert.deepStrictEqual(consumers, []);
+    assert.ok(!recorder.activeRecordings.has(201), 'and nothing is left half started');
+    assert.strictEqual(recorder._pendingParts.size, 0);
+    console.log('✅ stale producers only: no VOD, no ingest, no consumer');
+
+    // ── 2. Up, but not a byte yet: nothing starts; it starts when the bytes arrive ──
+    const r2 = makeRoom();
+    sfu.rooms.set('stream-202', r2);
+    addTransport(r2, 't1');
+    const cam2 = addProducer(r2, 'v1', 'video', 't1', { bytes: 0 });
+    addProducer(r2, 'a1', 'audio', 't1', { bytes: 4000 });
+    start(202);
+    await wait(200);
+    assert.strictEqual(ingests.length, 0, 'a producer that has not sent a byte is not recorded');
+    cam2.bytes = 900;
+    const i2 = await nextIngest();
+    assert.ok(i2.video && i2.audio);
+    assert.deepStrictEqual(recorded('stream-202'), ['v1', 'a1']);
+    console.log('✅ up but silent: nothing until the first byte, then it records');
+
+    // ── 3. The newest producer is still coming up while an older one sends: the newer one is the one to record ──
+    const r3 = makeRoom();
+    sfu.rooms.set('stream-203', r3);
+    addTransport(r3, 't1');
+    const t3 = addTransport(r3, 't2', { iceState: 'new', dtlsState: 'connecting' });
+    addProducer(r3, 'v1', 'video', 't1', { bytes: 80000 });
+    const cam3 = addProducer(r3, 'v2', 'video', 't2', { bytes: 0 });
+    start(203);
+    await wait(450);
+    assert.strictEqual(ingests.length, 1, 'the old producer is not recorded while the new one may still come up');
+    t3.iceState = 'connected'; t3.dtlsState = 'connected';
+    cam3.bytes = 700;
+    await nextIngest();
+    assert.deepStrictEqual(recorded('stream-203'), ['v2'], 'the new producer');
+    console.log('✅ a newer producer still connecting: the older one is not taken, the newer one is recorded');
+
+    // ── 4. The newest producer is dead: it does not hold the start up; the older one that sends is recorded ──
+    const r4 = makeRoom();
+    sfu.rooms.set('stream-204', r4);
+    addTransport(r4, 't1');
+    addTransport(r4, 't2', { iceState: 'failed' });
+    addProducer(r4, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r4, 'v2', 'video', 't2', { bytes: 0 });
+    addProducer(r4, 'a1', 'audio', 't1', { bytes: 4000 });
+    const t0 = Date.now();
+    start(204);
+    await nextIngest();
+    assert.ok(Date.now() - t0 < 600, 'at once, without waiting out the dead producer (took ' + (Date.now() - t0) + ' ms)');
+    assert.deepStrictEqual(recorded('stream-204'), ['v1', 'a1']);
+    console.log('✅ a dead newest producer: the older sending one is recorded at once');
+
+    // ── 5. A roll whose restart finds nothing to record: no empty part, and the next start continues at part 2 ──
+    const r5 = makeRoom();
+    sfu.rooms.set('stream-205', r5);
+    const t5 = addTransport(r5, 't1');
+    const t5b = addTransport(r5, 't2', { iceState: 'new', dtlsState: 'connecting' });
+    addProducer(r5, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r5, 'a1', 'audio', 't1', { bytes: 4000 });
+    const cam5 = addProducer(r5, 'v2', 'video', 't2', { bytes: 0 });
+    start(205);
+    await nextIngest();
+    assert.strictEqual(recorder.activeRecordings.get(205).part, 1);
+    const partsBefore5 = parts.length;
+    // The broadcaster re-produces video on a new transport, which never connects, and the old one fails.
+    sfu.emit('producer-added', { roomId: 'stream-205', producerId: 'v2', kind: 'video', peerId: 'b' });
+    t5.iceState = 'failed';
+    await wait(2900);        // the roll's restart (1.5 s) and its wait for a producer that never sends (1 s)
+    assert.strictEqual(vods.length, 4, 'the roll made no VOD for a producer that sends nothing');
+    assert.strictEqual(ingests.length, 4);
+    assert.strictEqual(parts.length, partsBefore5, 'and stream history has no new part');
+    assert.ok(!recorder.activeRecordings.has(205));
+    t5b.iceState = 'connected'; t5b.dtlsState = 'connected';
+    cam5.bytes = 800;
+    titles.set(205, 'Seattle at night');       // the streamer renamed the stream in the meantime
+    start(205);
+    await nextIngest();
+    assert.strictEqual(recorder.activeRecordings.get(205).part, 2, 'the next part is part 2, not part 1 again');
+    assert.strictEqual(vods[4].body.title, 'Seattle (Part 2)', 'under the title the rolled recording had, like the roll itself');
+    assert.strictEqual(vods[4].body.meta.part, 2);
+    assert.deepStrictEqual(recorded('stream-205'), ['v1', 'a1', 'v2']);
+    console.log('✅ a roll with nothing to record: no empty part; the next start is part 2 on the new producer');
+
+    // The part the roll was waiting for has started: nothing is left pending, so a later start (Media stopped
+    // recording the part, and the reconcile starts the next one) is part 1, as it is today.
+    recorder.onVodSettled(recorder.activeRecordings.get(205).vodId);
+    start(205);
+    await nextIngest();
+    assert.strictEqual(recorder.activeRecordings.get(205).part, 1);
+    assert.strictEqual(vods[5].body.title, 'Seattle at night', 'a part that is not a roll takes the stream title as it is now');
+    console.log('✅ once the pending part has started, nothing is left pending');
+
+    // ── 6. A camera that was already there and starts sending later rolls the recording to a part with the picture ──
+    const r6 = makeRoom();
+    sfu.rooms.set('stream-206', r6);
+    addTransport(r6, 't1');
+    const cam6 = addProducer(r6, 'v1', 'video', 't1', { bytes: 0 });      // there, but the browser is not sending it
+    addProducer(r6, 'a1', 'audio', 't1', { bytes: 4000 });
+    start(206);
+    const i6 = await nextIngest();
+    assert.strictEqual(i6.video, undefined, 'no picture to record yet: the sound alone');
+    assert.strictEqual(recorder.activeRecordings.get(206).audioOnly, true);
+    cam6.bytes = 500;
+    const i6b = await nextIngest(5000);
+    assert.ok(i6b.video && i6b.audio, 'the next part has the picture and the sound');
+    assert.strictEqual(recorder.activeRecordings.get(206).part, 2);
+    console.log('✅ a camera that starts sending later rolls the recording to a part with the picture');
+
+    // ── 6b. A camera that arrives but never sends does not roll a sound-only recording ──
+    const r6b = makeRoom();
+    sfu.rooms.set('stream-210', r6b);
+    addTransport(r6b, 't1');
+    addTransport(r6b, 't2', { iceState: 'new', dtlsState: 'connecting' });
+    addProducer(r6b, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r6b, 'v1', 'video', 't2', { bytes: 0 });
+    start(210);
+    await nextIngest();
+    const before6b = ingests.length;
+    sfu.emit('producer-added', { roomId: 'stream-210', producerId: 'v1', kind: 'video', peerId: 'b' });
+    await wait(3000);
+    assert.strictEqual(ingests.length, before6b, 'no second part for a camera that sends nothing');
+    assert.strictEqual(recorder.activeRecordings.get(210).part, 1);
+    console.log('✅ a camera that arrives but never sends: the sound-only recording goes on in one part');
+
+    // ── 7. A microphone that was already there and starts sending later rolls the recording to a part with sound ──
+    const r7 = makeRoom();
+    sfu.rooms.set('stream-207', r7);
+    addTransport(r7, 't1');
+    addProducer(r7, 'v1', 'video', 't1', { bytes: 80000 });
+    const mic7 = addProducer(r7, 'a1', 'audio', 't1', { bytes: 0 });
+    start(207);
+    const i7 = await nextIngest();
+    assert.strictEqual(i7.audio, undefined, 'no sound to record yet');
+    mic7.bytes = 300;
+    const i7b = await nextIngest(5000);
+    assert.ok(i7b.audio, 'the next part has the sound');
+    assert.strictEqual(recorder.activeRecordings.get(207).part, 2);
+    console.log('✅ a microphone that starts sending later rolls the recording to a part with sound');
+
+    // ── 7b. A microphone that arrives but never sends does not roll the recording ──
+    const r7b = makeRoom();
+    sfu.rooms.set('stream-211', r7b);
+    addTransport(r7b, 't1');
+    addTransport(r7b, 't2', { iceState: 'new', dtlsState: 'connecting' });
+    addProducer(r7b, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r7b, 'a1', 'audio', 't2', { bytes: 0 });
+    start(211);
+    await nextIngest();
+    const before7b = ingests.length;
+    sfu.emit('producer-added', { roomId: 'stream-211', producerId: 'a1', kind: 'audio', peerId: 'b' });
+    await wait(3000);
+    assert.strictEqual(ingests.length, before7b, 'no second part for a microphone that sends nothing');
+    assert.strictEqual(recorder.activeRecordings.get(211).part, 1);
+    console.log('✅ a microphone that arrives but never sends: no second part without sound');
+
+    // ── 8. A stop ends what was being waited for: no part afterwards, and a later session starts at part 1 ──
+    const r8 = makeRoom();
+    sfu.rooms.set('stream-208', r8);
+    addTransport(r8, 't1');
+    addTransport(r8, 't2', { iceState: 'new', dtlsState: 'connecting' });
+    addProducer(r8, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r8, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r8, 'v2', 'video', 't2', { bytes: 0 });
+    start(208);
+    await nextIngest();
+    const before8 = ingests.length;
+    sfu.emit('producer-added', { roomId: 'stream-208', producerId: 'v2', kind: 'video', peerId: 'b' });   // rolls to part 2
+    await wait(50);
+    assert.strictEqual(recorder._pendingParts.get(208).part, 2, 'the roll is waiting to start part 2');
+    recorder.stopRecording(208);          // the stream ends before the roll's restart
+    live.delete(208);
+    await wait(1900);
+    assert.strictEqual(ingests.length, before8, 'nothing started after the stop');
+    live.add(208);
+    start(208);
+    await nextIngest();
+    assert.strictEqual(recorder.activeRecordings.get(208).part, 1, 'a new session starts at part 1');
+    assert.strictEqual(vods[vods.length - 1].body.title, 'Seattle');
+    console.log('✅ a stop ends the pending part: nothing afterwards, and a new session starts at part 1');
+
+    // A pending part for a stream that is no longer live is dropped by the reconcile.
+    recorder._pendingParts.set(212, { mode: 'vod', part: 2, baseTitle: 'Seattle', why: 'x' });
+    db.getLiveStreams = async () => [];
+    await recorder.reconcileLiveRecordings();
+    assert.strictEqual(recorder._pendingParts.size, 0, 'a pending part for a stream that ended is dropped');
+
+    // ── 9. A stopped recording does not watch any more ──
+    const r9 = makeRoom();
+    sfu.rooms.set('stream-209', r9);
+    addTransport(r9, 't1');
+    const cam9 = addProducer(r9, 'v1', 'video', 't1', { bytes: 0 });
+    addProducer(r9, 'a1', 'audio', 't1', { bytes: 4000 });
+    start(209);
+    await nextIngest();
+    recorder.stopRecording(209);
+    const before9 = ingests.length;
+    cam9.bytes = 500;
+    await wait(1500);
+    assert.strictEqual(ingests.length, before9, 'no part for a recording that was stopped');
+    assert.ok(!recorder.activeRecordings.has(209));
+    console.log('✅ a stopped recording does not watch for a producer that starts sending');
+
+    // The same when Media reports the VOD settled (onVodSettled), which ends the recording without a stop.
+    const r9b = makeRoom();
+    sfu.rooms.set('stream-213', r9b);
+    addTransport(r9b, 't1');
+    const cam9b = addProducer(r9b, 'v1', 'video', 't1', { bytes: 0 });
+    addProducer(r9b, 'a1', 'audio', 't1', { bytes: 4000 });
+    start(213);
+    await nextIngest();
+    recorder.onVodSettled(recorder.activeRecordings.get(213).vodId);
+    const before9b = ingests.length;
+    cam9b.bytes = 500;
+    await wait(3000);       // a watch that outlived it polls within 0.5 s, and its roll restarts 1.5 s later
+    assert.strictEqual(ingests.length, before9b, 'no part for a recording Media reported finished');
+    console.log('✅ nor does one Media reported finished');
+
+    for (const id of [202, 203, 204, 205, 206, 207, 208, 210, 211]) recorder.stopRecording(id);
+    for (const id of [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 213]) sfu.rooms.delete('stream-' + id);
+    sfu.removeListener('producer-added', recorder._producerWatch);
+    console.log('\n✅ recorder live producer: a part starts only on a producer that is really sending');
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

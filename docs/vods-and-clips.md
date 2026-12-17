@@ -43,6 +43,12 @@ VOD 5986 (2026-10-25) was recorded silent because the recorder asked for the aud
 arrived, just before the microphone did. A stream with no microphone records video only after the wait. A microphone
 that comes later, or a new one after the recorded one stopped, rolls the recording to a new part that has the sound.
 
+A part is only started on a producer that is really sending: its transport is up and the SFU has received bytes from it.
+In the week to 2026-12-17, 8 streams had a zero-byte part because the recorder started on a producer whose transport
+had dropped or never connected, and Media deleted the empty recording. A roll whose new producer never sends makes no
+part, and the next start continues its numbering. A camera or microphone that starts sending later, on a producer that
+was already there, rolls the recording to a new part that has it.
+
 A browser encoder sends a keyframe only when something asks for one, and the recording grows a keyframe at a time: until
 the next keyframe, the newest footage is not in the file. Stream 2795 (2026-10-26) went up to 100 s between keyframes,
 so a live clip of the last 30 s was cut from footage 80 s old and the live rewind moved in minute-long steps. The

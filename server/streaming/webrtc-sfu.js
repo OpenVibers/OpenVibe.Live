@@ -615,6 +615,41 @@ class WebRTCSFU extends EventEmitter {
     }
 
     /**
+     * What a room's producers of one kind are doing, newest first, for a caller that must not start anything on a
+     * producer that sends nothing (the recorder):
+     *   - 'sending': its transport is up (DTLS connected, ICE connected or completed) and it has received bytes;
+     *   - 'dead': it has no transport, or one that is closed or has failed;
+     *   - 'waiting': anything else — connecting, a connection that dropped and may come back, paused, or a transport
+     *     that is up but has not sent a byte yet.
+     * findProducerByKind answers the newest producer open when none is up, which is right for "does this room have a
+     * producer" and wrong for "record this": a part started on a producer whose transport is dead, or that never
+     * connected, records nothing and ends as a zero-byte VOD (8 streams in the week to 2026-12-17).
+     * @param {string} roomId
+     * @param {string} kind - 'audio' or 'video'
+     * @returns {Promise<Array<{ id: string, peerId: string, transportId: string, state: 'sending'|'waiting'|'dead' }>>}
+     */
+    async producerLiveness(roomId, kind) {
+        const room = this.rooms.get(roomId);
+        if (!room) return [];
+        const list = [];
+        for (const [id, { producer, peerId, transportId }] of room.producers) {
+            if (!producer || producer.kind !== kind || producer.closed) continue;
+            const transport = room.transports?.get(`${peerId}-${transportId}`);
+            const dead = !transport || transport.closed || transport.dtlsState === 'failed' || transport.dtlsState === 'closed'
+                || transport.iceState === 'failed' || transport.iceState === 'closed';
+            const up = !dead && !producer.paused && transport.dtlsState === 'connected'
+                && (transport.iceState === 'connected' || transport.iceState === 'completed');
+            list.push({ id, peerId, transportId, state: dead ? 'dead' : (up ? 'up' : 'waiting') });
+        }
+        list.reverse();   // newest first (a Map keeps insertion order)
+        const bytes = await this.producerBytesById(roomId, kind);
+        for (const p of list) {
+            if (p.state === 'up') p.state = (bytes.get(p.id)?.bytes || 0) > 0 ? 'sending' : 'waiting';
+        }
+        return list;
+    }
+
+    /**
      * Wait for a producer of a given kind to appear in a room.
      * Resolves with the producer info, or rejects on timeout.
      * @param {string} roomId
