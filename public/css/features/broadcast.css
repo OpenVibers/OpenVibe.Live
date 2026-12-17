@@ -3131,6 +3131,9 @@ html[data-ov-motion=off] .bc-clip-name-timer{display: none}
 .gl-fix-title { display: flex; gap: 8px; align-items: flex-start; margin: 0 0 6px; font-size: 0.95rem; line-height: 1.35; font-weight: 700; color: var(--text-primary); }
 .gl-fix-title i { color: #f59e0b; margin-top: 3px; }
 .gl-fix-steps { margin: 0; padding-left: 22px; display: grid; gap: 4px; font-size: 0.9rem; line-height: 1.4; color: var(--text-secondary); }
+/* What can be pressed about it (Try again, Go live with sound only, Pick another camera …). */
+.gl-fix-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.gl-fix-actions .btn { font-size: 0.85rem; padding: 7px 12px; }
 @keyframes gl-mark-work { 50% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--accent) 12%, transparent); transform: scale(1.04); } }
 /* "Camera on" only while the picture is on (12-14, the owner's phone: it showed over "The camera did not open"). */
 .gl-preview.is-allowed[data-state="on"]::before { content: '● Camera on'; position: absolute; z-index: 2; top: 12px; left: 12px; color: #4ade80; background: rgba(8,12,20,.78); border: 2px solid #4ade80; border-radius: 99px; padding: 6px 10px; font-size: .76rem; font-weight: 750; }
