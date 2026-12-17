@@ -25,6 +25,19 @@ function chatNameAttrs(msg, username) {
     return '';
 }
 
+// A display name is only text; keep username/core_username unchanged for menu
+// actions, handles and relayed platform identities (including prefix-only history).
+function chatRawUsername(msg) {
+    return msg.username || msg.displayName || `anon${msg.anonId || ''}`;
+}
+
+function chatPersonLabel(msg) {
+    const username = chatRawUsername(msg);
+    const platform = String(msg.source_platform || parseRelayUsername(username).platform).toLowerCase();
+    if (msg.role === 'external' || Object.hasOwn(RELAY_BADGE, platform)) return username;
+    return msg.display_name || msg.displayName || username;
+}
+
 
 // ── toast() moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
 
@@ -1041,7 +1054,7 @@ function buildFullscreenChatEntry(msg) {
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
     // The fullscreen overlay is dark in every theme (.fullscreen-chat-msg): names are judged on it, always (12-10).
     nameColor = ensureReadableColor(nameColor, [12, 15, 24]);
-    const displayName = esc(msg.username || msg.displayName || `anon${msg.anonId || ''}`);
+    const displayName = esc(chatPersonLabel(msg));
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || msg.displayName || '').platform || '').toLowerCase();
     const _relayBadge = relayBadgeHTML(_relayPlatform);
     const _visibleName = _relayBadge ? esc((msg.username || msg.displayName || '').replace(/^\[[^\]]+\]\s*/, '')) : displayName;
@@ -2656,13 +2669,13 @@ function buildChatMessageEl(msg, opts = {}) {
     // Readable colors — ensure minimum contrast against dark backgrounds
     if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
 
-    const displayName = esc(msg.username || msg.displayName || `anon${msg.anonId || ''}`);
+    const displayName = esc(chatPersonLabel(msg));
     const coreUsername = esc(msg.core_username || '');
     const nameAttrs = chatNameAttrs(msg);
     const nameMarked = !!nameAttrs;
     // Avatar initial: strip any "[Twitch]/[Kick]/[RS]" relay prefix so external
     // users show their real first letter instead of "[".
-    const _rawName = (msg.username || msg.displayName || `anon${msg.anonId || ''}`).replace(/^\[[^\]]+\]\s*/, '');
+    const _rawName = chatPersonLabel(msg).replace(/^\[[^\]]+\]\s*/, '');
     const avatarInitial = esc((_rawName.charAt(0) || '?').toUpperCase());
     // Relay platform badge (icon) replaces the "[Twitch]/[RS]" text prefix. The
     // visible name is the clean name; data-username keeps the prefix so relay
@@ -2813,7 +2826,7 @@ function buildChatMessageEl(msg, opts = {}) {
 
     // tts-off messages drop the ":" so it reads "name 🔇 message" after the mute marker.
     const separator = (ttsOff || msg.message_type === 'soundboard' || msg.message_type === 'channel-sound') ? ' ' : ': ';
-    el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${displayName}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}${separator}<span class="chat-text">${text}</span>`;
+    el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}${separator}<span class="chat-text">${text}</span>`;
     if (msg.edited_at) _chatEditedMark(el, msg.edited_at);
 
     // Auto-translation under the message (live 'chat_translation' event, or persisted
@@ -2985,7 +2998,7 @@ function getChatAvatarHTML(msg) {
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
     if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
     // Strip any "[Twitch]/[Kick]/[RS]" relay prefix so the initial is the real letter.
-    const raw = (msg.username || msg.displayName || `anon${msg.anonId || ''}`).replace(/^\[[^\]]+\]\s*/, '');
+    const raw = chatPersonLabel(msg).replace(/^\[[^\]]+\]\s*/, '');
     const initial = esc((raw.charAt(0) || '?').toUpperCase());
     return msg.avatar_url
         ? `<img class="chat-avatar" src="${esc(ovImgW(msg.avatar_url, 64))}" data-full="${esc(msg.avatar_url)}" alt="" onerror="${OV_IMG_RETRY}this.style.display='none';this.nextElementSibling.style.display=''">`
@@ -3008,7 +3021,7 @@ function addGottiMessage(msg) {
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
     if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
 
-    const displayName = esc(msg.username || msg.displayName || `anon${msg.anonId || ''}`);
+    const displayName = esc(chatPersonLabel(msg));
     const coreUsername = esc(msg.core_username || '');
     const userId = esc(String(msg.user_id || ''));
     const isAnon = !msg.user_id;
@@ -3020,7 +3033,7 @@ function addGottiMessage(msg) {
     const sourceUrl = esc(msg.source_url || gifUrl);
     const caption = esc(msg.message || 'GOTTI!');
 
-    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span><span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${displayName}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
+    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span><span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
 
     if (hasParticles) {
         const wrap = el.querySelector('.chat-particle-wrap');
@@ -4321,6 +4334,7 @@ function _renderHistoryMainMsg(m) {
     addChatMessage({
         id: m.id,
         username: m.username || m.display_name || `anon${m.user_id || ''}`,
+        display_name: m.display_name,
         core_username: m.core_username || null,
         message: m.message,
         message_type: m.message_type,
@@ -4437,6 +4451,7 @@ function _renderGlobalHistoryMessages(msgs) {
             addChatMessage({
                 id: m.id,
                 username: m.username || m.display_name || `anon${m.user_id || ''}`,
+                display_name: m.display_name,
                 core_username: m.core_username || null,
                 message: m.message,
                 role: m.role || 'user',
@@ -5875,7 +5890,7 @@ function _buildCrossfeedEl(msg) {
     const badge = chatSettings.showBadges ? getBadgeHTML(msg.role) : '';
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
     if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
-    const displayName = esc(msg.username || msg.displayName || `anon${msg.anonId || ''}`);
+    const displayName = esc(chatPersonLabel(msg));
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || msg.displayName || '').platform || '').toLowerCase();
     const _relayBadge = relayBadgeHTML(_relayPlatform);
     const _aiBadge = (msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge">AI</span>' : '';
@@ -5900,7 +5915,7 @@ function _buildCrossfeedEl(msg) {
     const cfIsAnon = !cfUserId && !isRelayMsg;
     const cfCore = msg.core_username || (isRelayMsg ? '' : (msg.username || ''));
     const cfNameAttrs = chatNameAttrs(msg);
-    el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${displayName}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}"${cfNameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
+    el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}"${cfNameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
     if (msg.id && (!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
         el._ovMsg = { id: msg.id, username: msg.username, user_id: msg.user_id, message: rawText.slice(0, 100) };
         el._ovRaw = rawText;

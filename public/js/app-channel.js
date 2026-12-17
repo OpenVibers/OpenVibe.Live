@@ -4953,8 +4953,9 @@ async function openStream(streamId) {
         }
 
         document.getElementById('stream-title').textContent = s.title || 'Untitled';
-        document.getElementById('stream-streamer').textContent = s.username || 'Unknown';
-        document.getElementById('streamer-avatar').textContent = (s.username || '?')[0].toUpperCase();
+        const streamerName = s.display_name || s.username;
+        document.getElementById('stream-streamer').textContent = streamerName || 'Unknown';
+        document.getElementById('streamer-avatar').textContent = (streamerName || '?')[0].toUpperCase();
         document.getElementById('stream-description').textContent = s.description || '';
         document.getElementById('follower-count').textContent = `${s.follower_count || 0} followers`;
 
