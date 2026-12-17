@@ -83,8 +83,12 @@ async function check(name, fn) {
     // The object-id projection's resolver (M41): owning-tenant v2 reads by legacy ref.
     const OBJECT_IDS = { 'legacy:live:vod:100': 'med_01M41V0D100ABJECT000000001', 'legacy:live:vod:101': 'med_01M41V0D101ABJECT000000002', 'legacy:live:vod:103': 'med_01M41V0D103ABJECT000000003', 'legacy:live:clip:200': 'med_01M41C11P200ABJECT00000004', 'legacy:live:clip:201': 'med_01M41C11P201ABJECT00000005' };
     let objectResolveFails = false;
-    media.getObjectV2 = async (ref) => {
+    let objectHang = false;
+    let lastObjectTimeoutMs = null;
+    media.getObjectV2 = async (ref, opts = {}) => {
         if (objectResolveFails) throw new Error('media v2 down');
+        lastObjectTimeoutMs = opts.timeoutMs ?? null;
+        if (objectHang) { await new Promise((r) => setTimeout(r, opts.timeoutMs || 30000)); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
         const id = OBJECT_IDS[String(ref)];
         if (!id) throw missing('Object');
         return { id };
@@ -158,12 +162,22 @@ async function check(name, fn) {
         assert.strictEqual(clip.json.clip.object_id, 'med_01M41C11P200ABJECT00000004', 'public clip carries its object id');
         const privClip = await call('GET', '/api/clips/201', 3);
         assert.strictEqual(privClip.json.clip.object_id, 'med_01M41C11P201ABJECT00000005', 'the channel owner gets the private clip object id');
+        assert.ok(lastObjectTimeoutMs && lastObjectTimeoutMs <= 5000, `the optional lookup carries a short deadline (${lastObjectTimeoutMs} ms)`);
         objectResolveFails = true;
         try {
             const degraded = await call('GET', '/api/vods/100', null);
             assert.strictEqual(degraded.status, 200, 'detail still answers when the projection cannot resolve');
             assert.ok(!degraded.json.vod.object_id, 'no object id is invented on failure');
         } finally { objectResolveFails = false; }
+        objectHang = true;
+        try {
+            const started = Date.now();
+            const hung = await call('GET', '/api/vods/100', null);
+            const elapsed = Date.now() - started;
+            assert.strictEqual(hung.status, 200, 'detail answers while Media hangs');
+            assert.ok(!hung.json.vod.object_id, 'no object id from a hung lookup');
+            assert.ok(elapsed < 10000, `the hang does not stall the detail (${elapsed} ms)`);
+        } finally { objectHang = false; }
     });
 
     await check('VOD detail: private and legacy-private look missing to anonymous and other users', async () => {
