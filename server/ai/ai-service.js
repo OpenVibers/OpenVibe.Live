@@ -113,6 +113,15 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
     return r;
 }
 
+/**
+ * POST one of AI's direct audio routes (M33: registering the source captions track).
+ * Fire-and-log like run(): parsed body on success, null on any refusal (already warned).
+ */
+async function postAudioRoute(path, body) {
+    if (!enabled()) return null;
+    return await _fetchJson('POST', path, body, 30000);
+}
+
 /** A usable (real, finished) output or null. */
 function usable(r) {
     if (!r || !['succeeded', 'cached'].includes(r.status)) return null;
@@ -268,4 +277,4 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
 }
 
 module.exports = {
-    refusalRule, enabled, run, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };
+    refusalRule, enabled, run, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };

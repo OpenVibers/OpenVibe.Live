@@ -26,6 +26,38 @@ async function source(kind, item) {
     return kind === 'vod' ? media.vodPlaybackUrl(item.id) : media.clipUrl(item.id);
 }
 
+const MAX_SOURCE_TRACK_CHARS = 200000;   // AI's /v1/audio/translate total cap
+
+/**
+ * Publish the just-stored transcript as the object's source captions track in OpenVibe.AI
+ * (M33): Media serves it (and, later, translations of it) from AI's track store, so the
+ * watch page can advertise real caption languages. Best-effort by design: the transcript
+ * already landed in Live's own state, so a store refusal (AI resting/down, an epic stream
+ * over the registration cap, authority) warns once and never makes the analysis retry over
+ * it. The owning-app service authority for this write is AI #917's sourceTrack rule.
+ */
+async function publishSourceCaptions(kind, item, segments, language) {
+    const objectId = item && item.object_id;
+    const lang = String(language || '').trim();
+    if (!objectId || lang.toLowerCase() === 'auto' || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang)) return false;
+    const segs = (segments || [])
+        .filter((x) => x && Number.isFinite(Number(x.start)) && Number.isFinite(Number(x.end)) && Number(x.end) > Number(x.start) && String(x.text || '').trim())
+        .map((x) => ({ from: Number(x.start), to: Number(x.end), text: String(x.text) }));
+    if (!segs.length) return false;
+    const total = segs.reduce((n, x) => n + x.text.length, 0);
+    if (total > MAX_SOURCE_TRACK_CHARS) {
+        console.warn(`[AI media] ${kind} ${item.id}: source captions track skipped (${total} chars over AI's registration cap)`);
+        return false;
+    }
+    try {
+        const out = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs });
+        return Boolean(out);
+    } catch (e) {
+        console.warn(`[AI media] ${kind} ${item.id}: source captions registration failed: ${e.message}`);
+        return false;
+    }
+}
+
 async function analyze(kind, item) {
     if (!item || !item.id || !['vod', 'clip'].includes(kind)) return null;
     const key = `${kind}:${item.id}`;
@@ -84,6 +116,7 @@ async function analyze(kind, item) {
             if (hasSpeech || !state || !state.ai_transcript_json) {
                 if (kind === 'vod') await db.setVodTranscript(item.id, out.transcript.text || ' ', segments);
                 else await db.setClipTranscript(item.id, out.transcript.text || ' ', segments);
+                await publishSourceCaptions(kind, item, segments, out.transcript.language);
             }
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {
@@ -110,4 +143,4 @@ async function analyze(kind, item) {
     }
 }
 
-module.exports = { enabled, analyze, registerMetrics, stats: () => ({ failures }) };
+module.exports = { enabled, analyze, publishSourceCaptions, registerMetrics, stats: () => ({ failures }) };

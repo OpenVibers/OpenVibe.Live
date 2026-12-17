@@ -11,10 +11,12 @@ const backfill = require('../server/ai/backfill-job');
 process.env.LIVE_MEDIA_ANALYSIS = 'ai';
 let calls = [];
 let refuse = false;
+let refuseTranslate = false;
 let stillRunning = false;
 function answer(body) {
     calls.push(body);
     if (refuse) return { status: 503, body: { code: 'media.no_space', detail: 'disk is full' } };
+    if (refuseTranslate && body && Array.isArray(body.segments)) return { status: 503, body: { code: 'track.store_failed', detail: 'store down' } };
     if (stillRunning) return { status: 202, body: { run: { id: `run_${calls.length}`, status: 'running' } } };
     return { status: 201, body: { run: {
         id: `run_${calls.length}`, status: 'succeeded', synthetic: false,
@@ -137,6 +139,36 @@ const server = http.createServer((req, res) => {
         assert.strictEqual((await db.getVodAiState(804)).transcript_status, 'done');
         delete process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS;
 
+        // Source captions registration (M33): a stored transcript with an object id publishes
+        // to AI's track store; a refused store never fails the analysis it rode along with.
+        {
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (805)');
+            const item805 = { id: 805, status: 'ready', user_id: 7, duration_seconds: 30, object_id: 'med_01M33TESTOBJECT000000001' };
+            const before805 = calls.length;
+            await remote.analyze('vod', item805);
+            assert.strictEqual((await db.getVodAiState(805)).transcript_status, 'done', 'the analysis landed');
+            const published = calls.slice(before805).filter((c) => c && c.object_id === item805.object_id);
+            assert.strictEqual(published.length, 1, 'one source-track registration for the object');
+            assert.strictEqual(published[0].lang, 'en');
+            assert.strictEqual(published[0].source_lang, 'en');
+            assert.deepStrictEqual(published[0].segments, [{ from: 1.25, to: 2.8, text: 'Welcome' }, { from: 2.9, to: 4.1, text: 'everyone.' }], 'segments map start/end to from/to');
+
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (806)');
+            refuseTranslate = true;
+            const item806 = { ...item805, id: 806, object_id: 'med_01M33TESTOBJECT000000002' };
+            await remote.analyze('vod', item806);
+            refuseTranslate = false;
+            const state806 = await db.getVodAiState(806);
+            assert.strictEqual(state806.transcript_status, 'done', 'a refused track store does not fail the analysis');
+            assert.ok(JSON.parse(state806.ai_transcript_json).length === 2, 'the transcript itself still landed locally');
+
+            const callsBeforeUnits = calls.length;
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807 }, [{ start: 0, end: 1, text: 'x' }], 'en'), false, 'no object id, no registration');
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807, object_id: 'med_x' }, [{ start: 0, end: 1, text: 'x' }], 'auto'), false, 'an unnameable language registers nothing');
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807, object_id: 'med_x' }, [{ start: 0, end: 1, text: 'x'.repeat(200001) }], 'en'), false, 'an over-cap transcript is skipped, not sent to fail');
+            assert.strictEqual(calls.length, callsBeforeUnits, 'the skipped registrations made no AI call');
+        }
+
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");
         global.fetch = async () => { throw new Error('AI connection refused'); };
         await backfill.tick();
@@ -150,7 +182,7 @@ const server = http.createServer((req, res) => {
 
         delete process.env.LIVE_MEDIA_ANALYSIS;
         assert.strictEqual(remote.enabled(), false, 'default remains local');
-        console.log('AI media analyze: VOD, clip, retry, and default mode passed');
+        console.log('AI media analyze: VOD, clip, retry, default mode, source captions registration passed');
     } finally {
         global.fetch = originalFetch;
         if (listening) server.close();
