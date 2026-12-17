@@ -6,7 +6,7 @@
 // part shows the time on the quiet glyph, and leaving the bar hides the preview.
 //
 //   node test/player-dvr-preview-chrome.test.js
-//   OV_TIMELINE_PATH=/path/to/ov-timeline.js node test/player-dvr-preview-chrome.test.js  (before the 4.464.0 pin)
+//   OV_TIMELINE_PATH=/path/to/ov-timeline.js node test/player-dvr-preview-chrome.test.js  (override; the pin serves it from 4.465.0)
 //
 // Skips (exit 0) where Chrome is unavailable or the pinned openvibe-shared has no ov-timeline.js yet.
 const assert = require('assert');
@@ -25,9 +25,11 @@ const root = path.join(__dirname, '..');
 function findTimelineJs() {
     if (process.env.OV_TIMELINE_PATH && fs.existsSync(process.env.OV_TIMELINE_PATH)) return process.env.OV_TIMELINE_PATH;
     try {
-        const p = require.resolve('openvibe-shared/ov-timeline.js');
+        const p = require.resolve('openvibe-shared/ov-timeline');
         if (fs.existsSync(p)) return p;
-    } catch { /* not in the pin yet */ }
+    } catch { /* fall through to the direct path */ }
+    const direct = path.join(__dirname, '..', 'node_modules', 'openvibe-shared', 'ov-timeline.js');
+    if (fs.existsSync(direct)) return direct;
     return null;
 }
 const timelineJs = findTimelineJs();
