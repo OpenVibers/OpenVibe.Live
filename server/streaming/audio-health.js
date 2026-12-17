@@ -11,13 +11,42 @@
  *   - its streamer gets one notification ("Your stream has no sound"), again only after sound came back and went;
  *   - GET /api/streams/:id/health and the player's Stream stats say "No sound from the streamer".
  * State lives in this process and is forgotten an hour after a stream's last segment; nothing runs on a timer.
+ *
+ * Quiet on purpose is not a fault (the owner, 12-17: "my stream is just quiet, my mic is muted … but it spams hella"):
+ *   - the studio's heartbeat says when the streamer switched their own mic off (setMic): then nothing is sent;
+ *   - one blip of sound no longer re-arms the alert: sound has to last REARM_MS first;
+ *   - one alert per streamer per USER_COOLDOWN_MS, remembered in DATA_DIR across restarts and stream parts;
+ *   - the advice fits how they stream (the browser studio's mic, or OBS's audio sources).
  */
 const fs = require('fs');
 
 const SILENT_DB = -60;
 const ALERT_AFTER_MS = 60 * 1000;
 const FORGET_MS = 60 * 60 * 1000;
-const state = new Map();   // stream id → { peakDb, at, silentSince, lastSoundAt, alerted, user_id }
+const REARM_MS = 60 * 1000;                  // sound has to last this long before a new silence can alert again
+const USER_COOLDOWN_MS = 6 * 60 * 60 * 1000; // at most one alert per streamer in this long
+const state = new Map();   // stream id → { peakDb, at, silentSince, lastSoundAt, soundSince, alerted, user_id, micOff }
+
+// When each streamer was last told, kept across restarts (DATA_DIR/audio-health-alerts.json).
+let sent = null;
+function sentFile() { return require('../paths').data('audio-health-alerts.json'); }
+function lastSent(userId) {
+    if (!sent) { try { sent = JSON.parse(fs.readFileSync(sentFile(), 'utf8')) || {}; } catch { sent = {}; } }
+    return Number(sent[userId]) || 0;
+}
+function markSent(userId, at) {
+    lastSent(userId); sent[userId] = at;
+    for (const [k, v] of Object.entries(sent)) if (at - Number(v) > USER_COOLDOWN_MS * 4) delete sent[k];
+    try { fs.writeFileSync(sentFile() + '.new', JSON.stringify(sent)); fs.renameSync(sentFile() + '.new', sentFile()); } catch { /* best effort */ }
+}
+
+/** The studio's own mic switch (its heartbeat): 'off' when the streamer turned their mic off on purpose. */
+function setMic(streamId, mic, userId) {
+    if (streamId == null) return;
+    const s = state.get(streamId) || { peakDb: null, at: Date.now(), silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, user_id: userId };
+    s.micOff = mic === 'off';
+    state.set(streamId, s);
+}
 
 /** The loudest sample of a 16-bit PCM WAV, in dBFS (−96 for digital silence); null when it is not one. */
 function peakDbOfWav(file) {
@@ -58,22 +87,36 @@ function forgetOld(now) {
 function note(stream, peakDb, at = Date.now(), { notify = null } = {}) {
     if (!stream || stream.id == null || peakDb == null) return null;
     forgetOld(at);
-    const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, alerted: false, user_id: stream.user_id };
+    const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, user_id: stream.user_id };
     s.peakDb = peakDb; s.at = at;
     if (peakDb <= SILENT_DB) {
         if (s.silentSince == null) s.silentSince = at;
+        s.soundSince = null;
     } else {
-        s.silentSince = null; s.lastSoundAt = at; s.alerted = false;
+        s.silentSince = null; s.lastSoundAt = at;
+        if (s.soundSince == null) s.soundSince = at;
+        if (at - s.soundSince >= REARM_MS) s.alerted = false;   // real sound for a minute, not a blip
     }
     state.set(stream.id, s);
     if (s.silentSince != null && !s.alerted && at - s.silentSince >= ALERT_AFTER_MS) {
         s.alerted = true;
+        if (s.micOff) {
+            console.log(`[AudioHealth] stream ${stream.id}: quiet, and the streamer switched their mic off: not told`);
+            return s;
+        }
+        if (at - lastSent(stream.user_id) < USER_COOLDOWN_MS) {
+            console.log(`[AudioHealth] stream ${stream.id}: no sound, the streamer was told less than ${USER_COOLDOWN_MS / 3600000} h ago: not told again`);
+            return s;
+        }
+        markSent(stream.user_id, at);
         console.log(`[AudioHealth] stream ${stream.id}: no sound for ${Math.round((at - s.silentSince) / 1000)} s (peak ${peakDb} dBFS), the streamer is told`);
         const push = notify || ((p) => require('../utils/notify').pushNotification(p));
         try {
             push({
                 user_id: stream.user_id, type: 'STREAM_SUMMARY', category: 'stream', title: 'Your stream has no sound',
-                message: 'OpenVibe has heard only silence from your stream for a minute. In OBS, check that a microphone or desktop audio source is on and its meter moves (Settings → Audio, and the Audio Mixer); in the browser studio, check that the microphone is not muted.',
+                message: /^(webrtc|whip)$/.test(String(stream.protocol || ''))
+                    ? 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: check the mic button in your studio and that your browser may use the microphone.'
+                    : 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: in OBS, check that a microphone or desktop audio source is on and its meter moves (Settings → Audio, and the Audio Mixer).',
                 url: 'https://openvibe.live/broadcast',
             });
         } catch { /* a notification never stops the timeline */ }
@@ -98,4 +141,4 @@ function stateOf(streamId, now = Date.now()) {
     return out;
 }
 
-module.exports = { peakDbOfWav, note, noteSegment, stateOf, SILENT_DB, ALERT_AFTER_MS, _reset: () => state.clear() };
+module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; } };
