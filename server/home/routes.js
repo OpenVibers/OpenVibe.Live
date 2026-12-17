@@ -18,6 +18,7 @@ const media = require('../media-client');
 const { videoUrl } = require('../web/video-url');
 const { render: renderDigest, selectTopics } = require('./digest');
 const rundownRead = require('../rundown/read');
+const featuredChat = require('./featured-chat');
 
 const router = express.Router();
 const SLOGAN_INTERVAL_MS = 6 * 60 * 60 * 1000; // must match slogan-job INTERVAL_MS
@@ -277,9 +278,9 @@ const FEATURED_ROTATE_MS = 4 * 60 * 1000;
 router.get('/featured', async (req, res) => {
     res.set('Cache-Control', 'public, max-age=10');
     try {
-        // The same streams Live Now lists (streaming/routes.js GET /): nothing labelled 18+ on the home page.
-        const labels = require('../labels');
-        const live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !s.is_nsfw && !labels.labelsOf(s).labels.includes('18+'));
+        // The same streams Live Now lists (streaming/routes.js GET /): 18+ streams are listed too; their cards carry
+        // the label and Shared's ov-labels/ov-gate blurs, gates or hides them by the viewer's own setting.
+        const live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []);
         require('../media-proxy/live-preview').attach(live);
         require('../streaming/live-thumb-cadence').markListed(live.map((x) => x.id));
         if (!live.length) return res.json({ stream: null, count: 0 });
@@ -308,9 +309,63 @@ router.get('/featured', async (req, res) => {
             const text = m && db.publicMemoryText(m.description);
             if (text) moment = { description: text, captured_at: m.captured_at || m.created_at || null, thumbnail_url: m.thumbnail_url || null };
         } catch { /* */ }
-        res.json({ stream, moment, count: live.length, index: idx, next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
+        // The one-line "Now:" above the chat preview: the stream's short AI overview, else the Rundown topic
+        // its live desk is discussing now. A missing desk/topic never holds up the card.
+        let topic = null;
+        try {
+            const t = await db.get(`SELECT t.slug, t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id
+                LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(g.stream_id AS text)
+                LEFT JOIN rundown_visibility v ON v.stream_id = g.stream_id
+                WHERE g.stream_id = ? AND g.status = 'live' AND t.status = 'live'
+                  AND COALESCE(sh.audience, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
+                ORDER BY g.start_sec DESC, g.id DESC LIMIT 1`, [pick.id]);
+            if (t && t.title) topic = { slug: t.slug || null, title: String(t.title).slice(0, 160) };
+        } catch { /* no Rundown topic is fine */ }
+        const overviewShort = String(pick.ai_overview_short || '').trim();
+        const now = overviewShort ? { kind: 'overview', text: overviewShort.slice(0, 240) }
+            : topic ? { kind: 'topic', text: topic.title } : null;
+        res.json({ stream, moment, topic, now, count: live.length, index: idx, next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
     } catch (err) {
         res.status(500).json({ error: 'featured unavailable' });
+    }
+});
+
+// ── GET /api/home/featured/chat ─────────────────────────────────────
+// The last few public chat lines of a live stream for the featured Live Now card. Chat's public
+// history is the source (the popout's source); server/home/featured-chat.js filters the stream's
+// visible lines and server/web/serializers.js allow-lists what leaves. Deleted, expired/moderated
+// and hidden relay lines never appear. An 18+ stream returns no chat lines at all (confirmation is
+// a device/viewer gate, not something this public route can verify). A signed-in viewer's Network
+// token is passed to Chat so its block filter applies; anonymous and API-token callers get the
+// anonymous room. Responses are per-viewer and never public-cached. Fail-soft: Chat away →
+// `available: false`, no lines.
+function _isAdultStream(s, channel) {
+    if (!s) return false;
+    if (s.is_nsfw === true || Number(s.is_nsfw) === 1) return true;
+    if (s.force_nsfw === true || Number(s.force_nsfw) === 1) return true;
+    if (s.channel_force_nsfw === true || Number(s.channel_force_nsfw) === 1) return true;
+    if (channel && (channel.force_nsfw === true || Number(channel.force_nsfw) === 1)) return true;
+    if (s.channel && (s.channel.force_nsfw === true || Number(s.channel.force_nsfw) === 1)) return true;
+    try { return require('../labels').labelsOf(s).labels.includes('18+'); } catch { return false; }
+}
+router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const streamId = Number.parseInt(req.query.stream_id, 10);
+    if (!Number.isSafeInteger(streamId) || streamId <= 0) return res.status(400).json({ error: 'stream_id required' });
+    const limit = Math.max(1, Math.min(12, Number.parseInt(req.query.limit, 10) || 6));
+    try {
+        const stream = await db.getStreamById(streamId);
+        if (!stream || !Number(stream.is_live)) return res.json({ stream_id: streamId, live: false, messages: [] });
+        // The channel's admin force_nsfw is authoritative and is not on getStreamById's row: load it before
+        // deciding, so a channel forced 18+ after go-live still never reaches Chat.
+        const channel = stream.user_id != null ? await db.getChannelByUserId(stream.user_id) : null;
+        if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, messages: [] });
+        const viewerToken = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
+        const out = await featuredChat.recent(stream, { limit, viewerToken });
+        res.json({ stream_id: streamId, live: true, ...out });
+    } catch (err) {
+        console.warn('[Home] Featured chat error:', err.message);
+        res.json({ stream_id: streamId, live: true, available: false, messages: [] });
     }
 });
 
@@ -482,12 +537,13 @@ async function buildPulse() {
     if (channels.length) {
         // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
         try {
-            const totals = await require('../streaming/viewer-totals').totalsById();
+            const totals = await require('../streaming/viewer-totals').totalsInfoById();
             for (const c of channels) {
                 const t = totals.get(Number(c.stream_id));
-                c.total_viewer_count = t != null ? t : Number(c.viewer_count) || 0;
+                c.total_viewer_count = t && t.total != null ? t.total : Number(c.viewer_count) || 0;
+                c.viewer_count_complete = !!(t && t.complete);
             }
-            channels.sort((x, y) => y.total_viewer_count - x.total_viewer_count);
+            channels.sort((x, y) => Number(y.total_viewer_count || 0) - Number(x.total_viewer_count || 0));
         } catch { /* the stored counts */ }
     }
     pulse.liveNow = channels[0] || null;
@@ -626,7 +682,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
         // minute; the other sites' cards refresh behind the page.
         const [followed, liveRows, streamedAll, stats, changes, newPeople, topics] = await Promise.all([
             uid ? db.all('SELECT streamer_id FROM follows WHERE follower_id = ?', [uid]).then((rows) => new Set((rows || []).map(r => r.streamer_id))) : new Set(),
-            db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.title, s.viewer_count, s.started_at
+            db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.id, s.managed_stream_id, s.title, s.viewer_count, s.started_at
             FROM streams s JOIN users u ON u.id = s.user_id WHERE s.is_live = 1 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
             ORDER BY s.viewer_count DESC, s.started_at DESC LIMIT 10`),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color,
@@ -666,6 +722,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
                 } catch { return []; }
             })(),
         ]);
+        try { await require('../streaming/viewer-totals').attach(liveRows); } catch { /* stored counts */ }
         const liveNow = (liveRows || []).map(r => ({ ...r, followed: followed.has(r.user_id) }));
         const liveIds = new Set(liveNow.map(r => r.user_id));
         const streamed = (streamedAll || []).filter(r => !liveIds.has(r.user_id)).map(r => ({ ...r, followed: followed.has(r.user_id), recap_stream_id: null }));

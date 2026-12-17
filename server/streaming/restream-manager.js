@@ -163,6 +163,21 @@ class RestreamManager extends EventEmitter {
         /** Kick Dev API App Access Token cache */
         this._kickToken = null;
         this._kickTokenExpiry = 0;
+        /**
+         * Source-selection timings in ms. Overridable so tests do not wait in real time.
+         */
+        this.timings = {
+            settleMs: 400,          // gap between the two byte readings that decide which producer is sending
+            patienceMs: 3000,       // how long a start waits for a producer that is really sending before taking the room's
+            audioWaitMs: 2500,      // how long a start waits for audio (a studio publishes video first, the microphone a moment later)
+            sourceRestartMs: 300,   // delay of a restart caused by the source changing, not by the destination failing
+            roomCheckMs: 300,       // how long after a producer appears or goes away its sessions are looked at again
+            sourceCheckMs: 5000,    // how often a running session looks at whether the room's sending producer moved
+            producerWaitMs: 30000,  // how long a start waits for a video producer at all
+            exitWaitMs: 2000,       // how long a restart waits for the FFmpeg it replaces to be gone before connecting
+        };
+        /** @type {Map<string, any>} roomId → the pending "look again in a moment" timer */
+        this._roomCheckTimers = new Map();
     }
 
     /**
@@ -188,8 +203,10 @@ class RestreamManager extends EventEmitter {
         // Twitch/Kick for the rest of the session, with nothing in the logs to say why.
         // Restart the session so the SDP and the -map arguments are rebuilt with audio.
         webrtcSFU.on('producer-added', ({ roomId, kind }) => {
-            if (kind !== 'audio') return;
-            this._handleAudioProducerAdded(roomId);
+            if (kind === 'audio') { this._handleAudioProducerAdded(roomId); return; }
+            // A new video producer is the other half of a reconnect: sessions still on the old one (it stays open
+            // until its transport closes) are looked at again once the new one has had a moment to send.
+            if (kind === 'video') this._checkRoomSoon(roomId);
         });
     }
 
@@ -207,14 +224,16 @@ class RestreamManager extends EventEmitter {
             if (session.streamId !== streamId) continue;
             if (session.streamInfo?.protocol !== 'webrtc') continue;
             if (session.status === 'stopped') continue;
-            if (session.webrtcState?.hasAudio) continue;     // already carrying audio
+            const state = session.webrtcState;
+            if (!state) continue;                        // still choosing its producers: the start looks at audio itself
+            if (state.hasAudio) {
+                // Already carrying audio — from which producer? A reconnect leaves the old audio producer open
+                // while the new one appears, and a run on the old one is silent. Look again in a moment.
+                this._checkRoomSoon(roomId);
+                continue;
+            }
             console.log(`[Restream] Audio producer appeared in ${roomId} — restarting ${key} to include it`);
-            this._killProcess(session);
-            session.status = 'error';
-            session.lastError = 'Audio source added';
-            session.restartAttempts = 0;
-            session.restartDelay = RESTART_BASE_DELAY;
-            this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
+            this._restartForSourceChange(session, 'Audio source added');
             restarted++;
         }
         if (restarted > 0) {
@@ -239,20 +258,179 @@ class RestreamManager extends EventEmitter {
             if (session.streamInfo?.protocol !== 'webrtc') continue;
             if (session.status === 'stopped') continue;
 
+            const state = session.webrtcState;
+            if (state?.videoProducerId && state.videoProducerId !== producerId) {
+                // This run is on another producer already, so the one that went away is somebody else's (a
+                // reconnect whose old producer outlived its socket). Knocking a healthy output off the air for that
+                // is the gap this is meant to remove; look again once the room has settled instead.
+                this._checkRoomSoon(roomId);
+                continue;
+            }
+            if (!state && session.status === 'starting') continue;   // still choosing a producer: the start waits by itself
+
             console.log(`[Restream] Producer removed in ${roomId} — restarting ${key}`);
             // Kill current FFmpeg (it's receiving no data anyway)
-            this._killProcess(session);
-            session.status = 'error';
-            session.lastError = 'Source producer reconnected';
-            // Reset backoff so restart is quick
-            session.restartAttempts = 0;
-            session.restartDelay = RESTART_BASE_DELAY;
-            this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
+            this._restartForSourceChange(session, 'Source producer reconnected');
             restarted++;
         }
         if (restarted > 0) {
             console.log(`[Restream] Restarting ${restarted} WebRTC restream(s) for stream ${streamId} after producer change`);
         }
+    }
+
+    /** A start that is no longer wanted — the session was stopped or replaced while it waited — must not spawn anything. */
+    _isCurrent(session) {
+        return session.status !== 'stopped' && this.sessions.get(session.key) === session;
+    }
+
+    /**
+     * Which producer of each kind in a room is really sending right now. Two byte readings `settleMs` apart: a
+     * producer counts when its byte count rose (or it appeared during the sample), it is not paused and its
+     * transport's ICE is up. A broadcaster that reconnects leaves its old producers open on a dead transport for a
+     * while, so "the newest one open" is the wrong answer about half the time (stream 3400, 2026-12-16: a restream
+     * sat on a producer that sent nothing) — what is on screen is the one whose bytes move.
+     * @param {{ video?: string|null, audio?: string|null }} [on] producers to report on: `onVideo` / `onAudio` say
+     *   whether each of them was seen sending in this sample.
+     * @returns {Promise<{ video: string|null, audio: string|null, onVideo?: boolean, onAudio?: boolean }>} producer ids
+     */
+    async _sendingProducers(roomId, on = null) {
+        const webrtcSFU = require('./webrtc-sfu');
+        const read = () => Promise.all([
+            webrtcSFU.producerBytesById(roomId, 'video'),
+            webrtcSFU.producerBytesById(roomId, 'audio'),
+        ]);
+        const [videoBefore, audioBefore] = await read();
+        await new Promise((r) => setTimeout(r, this.timings.settleMs));
+        const [videoAfter, audioAfter] = await read();
+        const sending = (id, before, after) => {
+            const now = after.get(id);
+            if (!now || now.paused) return false;
+            if (now.iceState !== 'connected' && now.iceState !== 'completed') return false;
+            const then = before.get(id);
+            return then ? now.bytes > then.bytes : now.bytes > 0;
+        };
+        const pick = (kind, before, after) => {
+            const ids = [];
+            for (const id of after.keys()) {        // oldest producer first
+                if (sending(id, before, after)) ids.push(id);
+            }
+            if (!ids.length) return null;
+            // The SFU's own choice (the first producer on the newest healthy transport) wins when it is sending,
+            // so a screen share next to the camera does not replace the camera; otherwise the newest sending one.
+            const preferred = webrtcSFU.findProducerByKind(roomId, kind)?.id;
+            if (preferred && ids.includes(preferred)) return preferred;
+            return ids[ids.length - 1];
+        };
+        const out = { video: pick('video', videoBefore, videoAfter), audio: pick('audio', audioBefore, audioAfter) };
+        if (on) {
+            out.onVideo = sending(on.video, videoBefore, videoAfter);
+            out.onAudio = sending(on.audio, audioBefore, audioAfter);
+        }
+        return out;
+    }
+
+    /**
+     * Wait for the producer of one kind that is really sending. Returns its id, or null when the wait was cut short
+     * (the session was stopped or replaced) or nothing turned up within `timeoutMs`. After `patienceMs` the room's
+     * producer is taken as it is, so a source that sends next to nothing (a paused camera) does not starve a start.
+     */
+    async _waitForSendingProducer(session, roomId, kind, timeoutMs) {
+        const webrtcSFU = require('./webrtc-sfu');
+        const began = Date.now();
+        for (;;) {
+            if (!this._isCurrent(session)) return null;
+            const sending = await this._sendingProducers(roomId);
+            if (!this._isCurrent(session)) return null;
+            if (sending[kind]) return sending[kind];
+            const waited = Date.now() - began;
+            if (waited >= this.timings.patienceMs) {
+                const any = webrtcSFU.findProducerByKind(roomId, kind);
+                if (any) return any.id;
+            }
+            if (waited >= timeoutMs) return null;
+        }
+    }
+
+    /**
+     * The audio producer for a start: the one that is sending; failing that, whatever the room has once
+     * `audioWaitMs` has passed (a muted microphone still belongs in the output); null when there is no audio at all
+     * — the output then starts without it, and picks the audio up with a quick restart if it appears later.
+     */
+    async _waitForAudioProducer(session, roomId) {
+        const webrtcSFU = require('./webrtc-sfu');
+        const began = Date.now();
+        for (;;) {
+            if (!this._isCurrent(session)) return null;
+            const sending = await this._sendingProducers(roomId);
+            if (!this._isCurrent(session)) return null;
+            if (sending.audio) return sending.audio;
+            if (Date.now() - began >= this.timings.audioWaitMs) {
+                return webrtcSFU.findProducerByKind(roomId, 'audio')?.id || null;
+            }
+        }
+    }
+
+    /**
+     * The source changed under a running output (its producer went away, the room's sending producer moved, audio
+     * appeared): stop the run now and start another one in a fraction of a second. This is not a destination
+     * failure — it must not go through the crash back-off or count toward the circuit breaker.
+     */
+    _restartForSourceChange(session, why) {
+        this._killProcess(session);
+        session.status = 'error';
+        session.lastError = why;
+        this._scheduleRestart(session, { sourceChange: true })
+            .catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
+    }
+
+    /** While a run is up, look every few seconds at whether the room's sending producer is still the one it consumes. */
+    _startSourceCheck(session) {
+        if (session.sourceTimer) return;
+        const timer = setInterval(() => {
+            this._checkSessionSource(session).catch((e) => console.warn('[Restream] source check failed:', e && e.message));
+        }, this.timings.sourceCheckMs);
+        timer.unref?.();
+        session.sourceTimer = timer;
+    }
+
+    /**
+     * Has this run's own producer gone quiet while the room sends from another one? A reconnect leaves the old
+     * producer open until its transport closes, the new one appears and sends, and nothing else notices that the
+     * output is still on the old one. Audio counts as well: a run on an old audio producer is silent.
+     */
+    async _checkSessionSource(session) {
+        if (session.status === 'stopped') return;
+        const state = session.webrtcState;
+        if (!state || !state.videoProducerId) return;      // between runs: the next start picks the producers itself
+        const sending = await this._sendingProducers(state.roomId, { video: state.videoProducerId, audio: state.audioProducerId });
+        if (session.status === 'stopped' || session.webrtcState !== state) return;    // it changed while we looked
+        // Only a run whose own producer has gone quiet moves. While its picture is still arriving a restart buys
+        // nothing and costs the destination a gap, and a newer producer whose transport flaps would otherwise bounce
+        // the output between the two every few seconds.
+        const videoMoved = !sending.onVideo && !!sending.video && sending.video !== state.videoProducerId;
+        const audioMoved = !sending.onAudio && !!sending.audio && sending.audio !== state.audioProducerId;
+        if (!videoMoved && !audioMoved) return;
+        const kind = videoMoved ? 'video' : 'audio';
+        const on = kind === 'video' ? state.videoProducerId : state.audioProducerId;
+        console.log(`[Restream] ${session.key}: the ${kind} producer sending in ${state.roomId} is ${sending[kind]}, this run is on ${on} — restarting`);
+        this._restartForSourceChange(session, videoMoved ? 'Source producer reconnected' : 'Audio source changed');
+    }
+
+    /**
+     * A producer appeared or went away in a room: look at its sessions again once it has had a moment to send, so a
+     * session on the wrong producer moves within a second instead of waiting for the next periodic look.
+     */
+    _checkRoomSoon(roomId) {
+        if (this._roomCheckTimers.has(roomId)) return;
+        const timer = setTimeout(() => {
+            this._roomCheckTimers.delete(roomId);
+            for (const session of this.sessions.values()) {
+                if (`stream-${session.streamId}` !== roomId) continue;
+                this._checkSessionSource(session).catch((e) => console.warn('[Restream] source check failed:', e && e.message));
+            }
+        }, this.timings.roomCheckMs);
+        timer.unref?.();
+        this._roomCheckTimers.set(roomId, timer);
     }
 
     _key(streamId, destId) {
@@ -365,6 +543,9 @@ class RestreamManager extends EventEmitter {
         if (protocol === 'rtmp') {
             // Delay to let NMS HTTP-FLV endpoint be ready
             await new Promise(r => setTimeout(r, FFMPEG_STARTUP_DELAY_RTMP));
+            // A stop (or a newer start for the same destination) that landed during the delay owns the outcome now:
+            // spawning here would leave an output nobody knows about on the stream key.
+            if (!this._isCurrent(session)) return null;
             this._startRtmpRestream(session, streamKey, destUrl);
         } else if (protocol === 'jsmpeg') {
             this._startJsmpegRestream(session, streamKey, destUrl);
@@ -550,74 +731,83 @@ class RestreamManager extends EventEmitter {
 
         const roomId = `stream-${session.streamId}`;
 
-        // Step 1: If no producers yet, ask the broadcaster to produce into the SFU
-        if (!webrtcSFU.hasProducers(roomId)) {
-            const signaled = broadcastServer.requestSfuProduce(session.streamId);
-            if (!signaled) {
-                console.warn(`[Restream] WebRTC: No broadcaster connected for stream ${session.streamId}`);
-                session.lastError = 'Broadcaster not connected';
-                session.status = 'error';
-                this.emit('status-change', {
-                    streamId: session.streamId, destId: session.destId,
-                    status: 'error', error: session.lastError,
-                });
-                this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
-                return;
-            }
-            console.log(`[Restream] WebRTC: Signaled broadcaster to produce into SFU for stream ${session.streamId}`);
-        }
-
-        // Step 2: Wait for video producer (audio is optional)
-        let videoProducer;
-        try {
-            videoProducer = await webrtcSFU.waitForProducer(roomId, 'video', 30000);
-        } catch (err) {
-            console.warn(`[Restream] WebRTC: ${err.message}`);
-            session.lastError = 'No video producer available';
+        const stopped = () => !this._isCurrent(session);
+        const fail = (message) => {
+            session.lastError = message;
             session.status = 'error';
+            // Nothing was spawned for this attempt, so it says nothing about the destination: it is retried on the
+            // normal schedule but must not count as a crash of FFmpeg (the rapid-crash rule).
+            session.noSpawnThisAttempt = true;
             this.emit('status-change', {
                 streamId: session.streamId, destId: session.destId,
                 status: 'error', error: session.lastError,
             });
             this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
+        };
+
+        // Step 1: Ask the broadcaster to produce into the SFU. With no producers that is the only way to get a
+        // source; with producers that send nothing it is a harmless nudge for a studio that reconnected and has not
+        // produced on its new socket yet (a browser that is already producing answers so and does nothing).
+        const hasProducers = webrtcSFU.hasProducers(roomId);
+        const signaled = broadcastServer.requestSfuProduce(session.streamId);
+        if (!signaled && !hasProducers) {
+            console.warn(`[Restream] WebRTC: No broadcaster connected for stream ${session.streamId}`);
+            fail('Broadcaster not connected');
             return;
         }
+        if (signaled && !hasProducers) {
+            console.log(`[Restream] WebRTC: Signaled broadcaster to produce into SFU for stream ${session.streamId}`);
+        }
 
-        // Check for audio producer (don't block on it — start without if not available)
-        const audioProducer = webrtcSFU.findProducerByKind(roomId, 'audio');
+        // Step 2: the producer that is really sending. Audio is optional, and waited for only briefly: a studio
+        // publishes video first and the microphone a moment later, and restarting the output to add it costs the
+        // destination a reconnect.
+        const videoProducerId = await this._waitForSendingProducer(session, roomId, 'video', this.timings.producerWaitMs);
+        if (videoProducerId === null) {
+            if (stopped()) return;      // stopped or replaced while it waited: whoever did that owns what comes next
+            console.warn(`[Restream] WebRTC: no video producer in ${roomId} after ${this.timings.producerWaitMs / 1000}s`);
+            fail('No video producer available');
+            return;
+        }
+        const audioProducerId = await this._waitForAudioProducer(session, roomId);
+        if (stopped()) return;
 
         // Step 3: Allocate ports and create PlainRtpTransport consumers
+        // A stop can only land at an await, so the checks after the wait loops and after each consumer below cover
+        // every place one can land: nothing is spawned, and whatever was created is closed first.
         const videoRtpPort = await this._allocateFreePort();
         const videoRtcpPort = videoRtpPort + 1;
         let audioRtpPort, audioRtcpPort;
 
         let videoConsumer, audioConsumer;
+        const closeConsumers = () => {
+            if (videoConsumer) webrtcSFU.closePlainConsumer(roomId, videoConsumer.transportId);
+            if (audioConsumer) webrtcSFU.closePlainConsumer(roomId, audioConsumer.transportId);
+            videoConsumer = null;
+            audioConsumer = null;
+        };
         try {
             videoConsumer = await webrtcSFU.createPlainConsumer(
-                roomId, videoProducer.id, '127.0.0.1', videoRtpPort, videoRtcpPort
+                roomId, videoProducerId, '127.0.0.1', videoRtpPort, videoRtcpPort
             );
             console.log(`[Restream] WebRTC: Video consumer created — PT:${videoConsumer.payloadType} SSRC:${videoConsumer.ssrc} port:${videoRtpPort}`);
+            if (stopped()) { closeConsumers(); return; }
 
-            if (audioProducer) {
+            if (audioProducerId) {
                 audioRtpPort = await this._allocateFreePort();
                 audioRtcpPort = audioRtpPort + 1;
                 audioConsumer = await webrtcSFU.createPlainConsumer(
-                    roomId, audioProducer.id, '127.0.0.1', audioRtpPort, audioRtcpPort
+                    roomId, audioProducerId, '127.0.0.1', audioRtpPort, audioRtcpPort
                 );
                 console.log(`[Restream] WebRTC: Audio consumer created — PT:${audioConsumer.payloadType} SSRC:${audioConsumer.ssrc} port:${audioRtpPort}`);
+                if (stopped()) { closeConsumers(); return; }
             }
         } catch (err) {
             console.error(`[Restream] WebRTC: Failed to create PlainRTP consumers: ${err.message}`);
             // Clean up any created consumers
-            if (videoConsumer) webrtcSFU.closePlainConsumer(roomId, videoConsumer.transportId);
-            if (audioConsumer) webrtcSFU.closePlainConsumer(roomId, audioConsumer.transportId);
-            session.lastError = err.message;
-            session.status = 'error';
-            this.emit('status-change', {
-                streamId: session.streamId, destId: session.destId,
-                status: 'error', error: session.lastError,
-            });
-            this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
+            closeConsumers();
+            if (stopped()) return;
+            fail(err.message);
             return;
         }
 
@@ -633,6 +823,10 @@ class RestreamManager extends EventEmitter {
         session.webrtcState = {
             roomId,
             sdpPath,
+            // Which producers this run consumes: the source check compares them with what the room is really
+            // sending, and a producer that goes away restarts only the sessions that are on it.
+            videoProducerId,
+            audioProducerId: audioProducerId || null,
             videoTransportId: videoConsumer.transportId,
             audioTransportId: audioConsumer?.transportId || null,
             // Whether THIS ffmpeg invocation was built with an audio mapping. Read by
@@ -668,6 +862,7 @@ class RestreamManager extends EventEmitter {
         ];
 
         this._spawnFFmpeg(session, args);
+        this._startSourceCheck(session);
 
         // On FFmpeg close, clean up this run's SFU consumers + SDP (never a newer run's).
         const runState = session.webrtcState;
@@ -924,11 +1119,13 @@ class RestreamManager extends EventEmitter {
         session.startedAt = Date.now();
         session.liveAt = null;
         session.liveConfirmedThisRun = false; // reset per ffmpeg run; set true once this run reaches 'live'
+        session.noSpawnThisAttempt = false;
         session.progress = null;
         session.lastErrorRaw = null;
 
         let stderrBuf = '';
         let liveConfirmed = false;
+        let ackTimedOut = false;      // this run was killed because the ingest never took its data
 
         const confirmLive = () => {
             if (liveConfirmed) return;
@@ -1029,14 +1226,19 @@ class RestreamManager extends EventEmitter {
             console.log(`[Restream] FFmpeg exited for ${session.key}: code=${code}, ran ${(duration / 1000).toFixed(1)}s`);
             if (lastLines) console.log(`[Restream]   stderr: ${lastLines.slice(0, 300)}`);
 
-            if (code === 0) {
+            if (code === 0 && !ackTimedOut) {
                 session.status = 'idle';
                 this.emit('status-change', {
                     streamId: session.streamId, destId: session.destId, status: 'idle',
                 });
             } else {
-                session.lastErrorRaw = lastLines || `FFmpeg exit code ${code}`;
-                session.lastError = RestreamManager.friendlyFfmpegError(session.lastErrorRaw, session.destination?.platform);
+                // A run killed because the ingest never took its data exits 0, like a clean end. That is a failure,
+                // not an idle restream: both outputs of stream 3400 went idle that way on 2026-12-17 and never came
+                // back while the stream was still live. Its message is already set; a real crash gets the friendly one.
+                if (!ackTimedOut) {
+                    session.lastErrorRaw = lastLines || `FFmpeg exit code ${code}`;
+                    session.lastError = RestreamManager.friendlyFfmpegError(session.lastErrorRaw, session.destination?.platform);
+                }
                 session.status = 'error';
                 this.emit('status-change', {
                     streamId: session.streamId, destId: session.destId,
@@ -1053,6 +1255,7 @@ class RestreamManager extends EventEmitter {
         setTimeout(async () => {
             if (liveConfirmed || session.process !== proc || session.status !== 'starting') return;
             if (progressSeenAt) { confirmLive(); return; }      // progress arrived but no frames yet: treat as connected
+            ackTimedOut = true;
             session.lastErrorRaw = require('../utils/redact').redactUrl(stderrBuf.split('\n').filter(Boolean).slice(-3).join(' | ')) || 'no output progress';
             session.lastError = `No response from the ingest within ${LIVE_ACK_TIMEOUT_MS / 1000}s — ${RestreamManager.friendlyFfmpegError(session.lastErrorRaw, session.destination?.platform)}`;
             console.warn(`[Restream] ${session.key}: ${session.lastError}`);
@@ -1063,8 +1266,25 @@ class RestreamManager extends EventEmitter {
     /**
      * Schedule a restart with exponential backoff.
      */
-    async _scheduleRestart(session) {
+    async _scheduleRestart(session, { sourceChange = false } = {}) {
         if (session.status === 'stopped') return;
+        if (sourceChange) {
+            // The source changed under the output, so the run that just ended says nothing about the destination:
+            // it must not count as a crash (the rapid-crash rule doubled the wait to 10 s on every video-first
+            // start — stream 3407, 2026-12-16) nor toward the circuit breaker, and it goes out in a fraction of a
+            // second. A restart already waiting on a back-off is replaced, never joined.
+            if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
+            session.restartAttempts = 0;
+            session.restartDelay = RESTART_BASE_DELAY;
+            session.rapidCrashCount = 0;
+            const delay = this.timings.sourceRestartMs;
+            console.log(`[Restream] Scheduling restart for ${session.key} in ${(delay / 1000).toFixed(1)}s (source changed)`);
+            session.nextRestartAt = Date.now() + delay;
+            session.restartTimer = setTimeout(() => {
+                this._runRestart(session).catch((e) => console.warn('[Restream] restart failed:', e && e.message));
+            }, delay);
+            return;
+        }
         // One pending restart per session: a second timer would start a second FFmpeg alongside the first.
         if (session.restartTimer) return;
 
@@ -1092,7 +1312,10 @@ class RestreamManager extends EventEmitter {
         // transient disconnect on a working ingest, NOT a connection failure, so it must never count
         // toward the circuit breaker (that was falsely pausing live Twitch/Kick restreams).
         const runtime = Date.now() - (session.startedAt || Date.now());
-        if (!session.liveConfirmedThisRun && runtime < RAPID_CRASH_THRESHOLD_MS) {
+        // A start that never got as far as spawning FFmpeg (no broadcaster, no producer yet, the SFU refused the
+        // consumers) is not a crash of FFmpeg and says nothing about the destination: it is retried on the normal
+        // schedule, with no doubling and no circuit breaker.
+        if (!session.noSpawnThisAttempt && !session.liveConfirmedThisRun && runtime < RAPID_CRASH_THRESHOLD_MS) {
             session.rapidCrashCount = (session.rapidCrashCount || 0) + 1;
             session.restartDelay = Math.min(session.restartDelay * 2, RESTART_MAX_DELAY);
         } else {
@@ -1113,51 +1336,97 @@ class RestreamManager extends EventEmitter {
         console.log(`[Restream] Scheduling restart for ${session.key} in ${(delay / 1000).toFixed(1)}s (attempt ${session.restartAttempts}/${MAX_RESTART_ATTEMPTS}, ran ${(runtime / 1000).toFixed(1)}s)`);
         session.nextRestartAt = Date.now() + delay;
 
-        session.restartTimer = setTimeout(async () => {
-            session.restartTimer = null;
-            session.nextRestartAt = null;
-            if (session.status === 'stopped') return;
-
-            // Lazy-require db to avoid circular dependency at module load
-            const db = require('../db/database');
-
-            // Re-check destination still exists and is enabled
-            const dest = await db.getRestreamDestinationById(session.destId);
-            if (!dest || !dest.enabled) {
-                console.log(`[Restream] Destination ${session.destId} disabled/deleted — not restarting`);
-                this._cleanup(session.key);
-                return;
-            }
-
-            // Re-check stream is still live
-            const stream = await db.getStreamById(session.streamId);
-            if (!stream?.is_live) {
-                console.log(`[Restream] Stream ${session.streamId} no longer live — not restarting`);
-                this._cleanup(session.key);
-                return;
-            }
-
-            const destUrl = this._buildDestUrl(dest);
-            if (!destUrl) return;
-
-            session.status = 'starting';
-            this.emit('status-change', {
-                streamId: session.streamId, destId: session.destId, status: 'starting',
-            });
-
-            if (session.streamInfo.protocol === 'rtmp') {
-                this._startRtmpRestream(session, session.streamInfo.streamKey, destUrl);
-            } else if (session.streamInfo.protocol === 'jsmpeg') {
-                this._startJsmpegRestream(session, session.streamInfo.streamKey, destUrl);
-            } else if (session.streamInfo.protocol === 'webrtc') {
-                this._startWebrtcRestream(session, destUrl).catch(err => {
-                    console.warn(`[Restream] WebRTC restart failed for ${session.key}:`, err.message);
-                    session.lastError = err.message;
-                    session.status = 'error';
-                    this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
-                });
-            }
+        session.restartTimer = setTimeout(() => {
+            this._runRestart(session).catch((e) => console.warn('[Restream] restart failed:', e && e.message));
         }, delay);
+    }
+
+    /**
+     * Resolve once an FFmpeg this session replaced has really exited, or after `exitWaitMs` (SIGKILL follows 5 s
+     * after the SIGTERM). Two FFmpeg on one stream key make the platform refuse both, so the next run waits for the
+     * old one instead of racing it — normally a few milliseconds.
+     */
+    _waitForExit(proc) {
+        if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+        return new Promise((resolve) => {
+            const done = () => {
+                clearTimeout(timer);
+                proc.removeListener('exit', done);
+                proc.removeListener('close', done);
+                resolve();
+            };
+            // The timeout is only a permission to SIGKILL: it does not resolve this promise. A replacement stays
+            // pending until the old process has really exited, so two FFmpeg can never own one destination.
+            const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* gone */ } }, this.timings.exitWaitMs);
+            timer.unref?.();
+            proc.once('exit', done);
+            proc.once('close', done);
+        });
+    }
+
+    /**
+     * The restart itself: the destination and the stream are looked at again, then the right start runs. A stop
+     * that lands while the database answers must end here — otherwise the session would be started again after the
+     * user (or the end of the stream) stopped it, leaving an output nobody knows about.
+     */
+    async _runRestart(session) {
+        session.restartTimer = null;
+        session.nextRestartAt = null;
+        if (!this._isCurrent(session)) return;
+
+        // Lazy-require db to avoid circular dependency at module load
+        const db = require('../db/database');
+
+        // Re-check destination still exists and is enabled
+        const dest = await db.getRestreamDestinationById(session.destId);
+        if (!dest || !dest.enabled) {
+            console.log(`[Restream] Destination ${session.destId} disabled/deleted — not restarting`);
+            this._cleanup(session.key);
+            return;
+        }
+
+        // Re-check stream is still live
+        const stream = await db.getStreamById(session.streamId);
+        if (!stream?.is_live) {
+            console.log(`[Restream] Stream ${session.streamId} no longer live — not restarting`);
+            this._cleanup(session.key);
+            return;
+        }
+
+        const destUrl = this._buildDestUrl(dest);
+        if (!destUrl) return;
+
+        // One output per destination: the run this one replaces has to be gone before the next one connects, and a
+        // stop can have landed while the database answered or while that run was ending. A crash path may still hold
+        // the old process in session.process; stop it and wait there too rather than racing a second FFmpeg.
+        if (session.process) {
+            const old = session.process;
+            try { old.stdin?.end(); } catch {}
+            try { old.kill('SIGTERM'); } catch {}
+            await this._waitForExit(old);
+            if (session.process === old) session.process = null;
+        }
+        await this._waitForExit(session.replaced);
+        session.replaced = null;
+        if (!this._isCurrent(session)) return;
+
+        session.status = 'starting';
+        this.emit('status-change', {
+            streamId: session.streamId, destId: session.destId, status: 'starting',
+        });
+
+        if (session.streamInfo.protocol === 'rtmp') {
+            this._startRtmpRestream(session, session.streamInfo.streamKey, destUrl);
+        } else if (session.streamInfo.protocol === 'jsmpeg') {
+            this._startJsmpegRestream(session, session.streamInfo.streamKey, destUrl);
+        } else if (session.streamInfo.protocol === 'webrtc') {
+            this._startWebrtcRestream(session, destUrl).catch(err => {
+                console.warn(`[Restream] WebRTC restart failed for ${session.key}:`, err.message);
+                session.lastError = err.message;
+                session.status = 'error';
+                this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
+            });
+        }
     }
 
     /**
@@ -1199,6 +1468,7 @@ class RestreamManager extends EventEmitter {
     _killProcess(session) {
         if (session.restartTimer) { clearTimeout(session.restartTimer); session.restartTimer = null; }
         if (session.stableTimer) { clearTimeout(session.stableTimer); session.stableTimer = null; }
+        if (session.sourceTimer) { clearInterval(session.sourceTimer); session.sourceTimer = null; }
         if (session.dataTapCleanup) { session.dataTapCleanup(); session.dataTapCleanup = null; }
         if (session.process) {
             try { session.process.stdin?.end(); } catch {}
@@ -1207,6 +1477,7 @@ class RestreamManager extends EventEmitter {
             const proc = session.process;
             setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 5000);
             session.process = null;
+            session.replaced = proc;      // the next run waits for this one to be gone before it connects
         }
     }
 
@@ -1299,6 +1570,7 @@ class RestreamManager extends EventEmitter {
         const dests = await db.getRestreamDestinationsForSlot(userId, managedStreamId || null) || [];
         const breakdown = [];
         let total = 0;
+        let complete = true;
         for (const d of dests) {
             if (!d.enabled) continue;
             const count = this.getCachedViewerCount(d.id);
@@ -1311,9 +1583,10 @@ class RestreamManager extends EventEmitter {
             } else if (platformLive === true || (platformLive == null && this._restreamLiveTo(d.id))) {
                 // Live on the platform, which gives no viewer count (YouTube without an API key, Kick without OAuth).
                 breakdown.push({ ...place, count: null });
+                complete = false;
             }
         }
-        return { total, breakdown };
+        return { total, breakdown, complete };
     }
 
     /** Whether a restream session to this destination is sending now. */

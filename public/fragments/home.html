@@ -8,7 +8,7 @@
         <!-- The first word and quip ship in the HTML so the hero is complete at first paint; the
              rotators take over once the page's data arrives. No aria-live: a slogan that changes
              every few seconds would be read out to screen-reader users over and over. -->
-        <p class="hero-tagline">Live streaming for <span class="hero-rotate-wrap"><span class="hero-rotate visible" id="hero-rotate">stealth campers</span></span></p>
+        <p class="hero-tagline">Go live from your browser, watch streams and catch up on recordings from independent creators.</p>
         <p class="hero-quip visible" id="hero-quip">No investors. No suits. Just vibes.</p>
         <!-- Holds its line from the first paint (the countdown fills it with the page's data), so the buttons below do not move. -->
         <div class="hero-slogan-timer" id="hero-slogan-timer">&nbsp;</div>
@@ -64,7 +64,7 @@
     <div class="section-header" style="--sc:#ef4444">
         <h2><i class="fa-solid fa-circle live-dot"></i> Live Now<small class="section-kicker" title="Sorted by when each stream started, so a channel that just went live is seen">newest first, never by crowd</small></h2>
         <span id="live-count" class="badge">0</span>
-        <button type="button" class="home-featured-toggle" id="home-featured-toggle" hidden><i class="fa-solid fa-satellite-dish"></i> Show featured stream</button>
+        <button type="button" class="home-featured-toggle" id="home-featured-toggle" hidden><i data-ov-icon="live" aria-hidden="true"></i> Show featured stream</button>
     </div>
     <!-- Featured live stream (public/js/home-featured.js): filled only when someone is live. It sits under the Live Now
          header (the owner, 12-11: "header should go above feature"), so the section is named before its first stream. -->

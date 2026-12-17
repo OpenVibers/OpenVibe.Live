@@ -110,6 +110,7 @@
         "/js/ov-viewer-health.js",
         "/js/ov-mini-player.js",
         "/js/ov-playback-life.js",
+        "/js/dvr-time.js",
         "/js/stream-player.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"
@@ -339,6 +340,7 @@
         "/js/call.js",
         "/js/broadcast-workspace.js",
         "/js/broadcast-events.js",
+        "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",
         "/shared/ov-float.js",
