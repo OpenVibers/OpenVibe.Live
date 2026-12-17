@@ -346,7 +346,7 @@ async function fireStreamLifecycle(kind, streamId) {
 }
 
 async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null }) {
-    return await getDb().tx(async () => {
+    const result = await getDb().tx(async () => {
         // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
         let labels = content_labels;
         if (!labels && managed_stream_id) {
@@ -362,6 +362,10 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
         await fireStreamLifecycle('started', result.lastInsertRowid);
         return result;
     });
+    // IndexNow (12-17, M16): a fresh broadcast pings its channel page. Not awaited — a search-engine
+    // ping must never slow or fail going live; the notifier swallows its own errors.
+    try { require('../indexnow-notify').pingStreamStarted(user_id); } catch { /* pinging is optional */ }
+    return result;
 }
 
 /** The reasons a stream ends (streams.end_reason, migration 0014). */

@@ -148,6 +148,20 @@ const whipHandler = require('./streaming/whip-handler');
 const app = express();
 // Times leave with their zone (openvibe.design rule 148): the SQLite-era text columns are UTC.
 app.use(require('./iso-times').isoJsonTimes);
+// IndexNow (openvibe-shared/indexnow): created once at boot from INDEXNOW_KEY. Unset → off (no key
+// file, nothing sent); a malformed key disables it instead of failing the boot. The notifier pings
+// the channel page when a stream goes live (server/indexnow-notify.js, db.createStream).
+{
+    let indexnow;
+    try {
+        indexnow = require('openvibe-shared/indexnow').createIndexNow({ host: config.baseUrl, key: config.indexnow.key });
+    } catch (err) {
+        console.warn('[IndexNow] disabled:', err.message);
+        indexnow = require('openvibe-shared/indexnow').createIndexNow({ host: config.baseUrl, key: '' });
+    }
+    require('./indexnow-notify').use(indexnow);
+    if (indexnow.enabled) app.use(indexnow.keyFile);
+}
 // GET /openapi.json (SEO-3): this service's public API as OpenAPI 3.1, generated from the contracts
 // (openvibe-contracts); the operations they mark internal-only are left out.
 app.get('/openapi.json', (_req, res) => {
