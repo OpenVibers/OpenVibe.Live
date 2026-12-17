@@ -88,7 +88,7 @@ test('End command repository preserves owner, revision and durable retry across 
     assert.deepEqual(await repo.acknowledge({ ...scope, requestKey: 'nonexistent-key-fixture', evidence: receipt }), { status: 'missing' });
 });
 
-test('independent PostgreSQL connections reject a disagreeing verified CAS loser', {
+test('concurrent PostgreSQL acknowledgements reject a disagreeing verified CAS loser', {
     skip: process.env.LIVE_TEST_STORE !== 'pg',
     timeout: 20000,
 }, async () => {
@@ -97,8 +97,8 @@ test('independent PostgreSQL connections reject a disagreeing verified CAS loser
     const fixture = await createTestDb({ store: 'pg', service: 'end-intent', max: 1, seed: async (db) => db.exec(ddl) });
     const second = fixture.open({ max: 1 });
     try {
-        const pid = async (db) => (await db.prepare('SELECT pg_backend_pid() AS pid').get()).pid;
-        assert.notEqual(await pid(fixture.db), await pid(second));
+        // PgBouncer can reuse the same backend between transactions. The barrier makes both
+        // callers read the pending row before either writes, even with a single pooled backend.
         let reachBarrier;
         const barrier = new Promise((resolve) => { reachBarrier = resolve; });
         let verifications = 0;
