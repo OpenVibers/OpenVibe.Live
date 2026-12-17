@@ -34,7 +34,9 @@ const MAX_FAILS = 3;            // a stretch the AI refused this often is skippe
 const BACKFILL_DAYS = 7;
 const CALLS_PER_TICK = 4;
 const CALLS_PER_HOUR = 40;
-const KNOWN_TOPICS = 50;
+const KNOWN_TOPICS = 20;         // the 20 most relevant titles per segment call (12-17: 50 cost too many input tokens)
+const TOPIC_REFRESH_MS = 2 * 60 * 60 * 1000;   // topic pages rewrite at most every 2 h (12-17)
+const TOPIC_REFRESH_TAKES = 2;                  // ...and only with 2 or more new takes
 const MIN_SCORE = 3;            // a 1-2 is filler ("heading out for coffee", a garbled stretch): not kept
 const PER_STREAM_TOPIC = 2;     // a stream keeps its best 2 takes on one topic (and 2 with no topic): more is play-by-play
 const ANNOUNCE_PER_HOUR = 3;
@@ -99,9 +101,32 @@ async function mentionsIn(text, speakerId) {
 }
 
 // ── Topics ───────────────────────────────────────────────────
-async function knownTopics() {
-    return (await db.all("SELECT title FROM rundown_topics WHERE status = 'live' AND last_seen_at >= ? ORDER BY last_seen_at DESC LIMIT ?", [daysAgo(30), KNOWN_TOPICS * 2]))
-        .map((r) => r.title).filter((t) => !filters.vagueTopic(t)).slice(0, KNOWN_TOPICS);
+/** The 20 most relevant known topics for a segment call: this streamer's recent topics first, then the newest. */
+async function knownTopics(userId = null) {
+    const since = daysAgo(30);
+    const out = [];
+    const seen = new Set();
+    const add = (rows) => {
+        for (const r of rows) {
+            const title = String(r.title || '').trim();
+            if (!title || seen.has(title) || filters.vagueTopic(title)) continue;
+            seen.add(title); out.push(title);
+            if (out.length >= KNOWN_TOPICS) return;
+        }
+    };
+    if (userId != null) {
+        const mine = await db.all(`SELECT t.title, MAX(s.said_at) AS used_at
+            FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id
+            WHERE s.user_id = ? AND s.status = 'live' AND t.status = 'live' AND t.last_seen_at >= ?
+            GROUP BY t.id, t.title ORDER BY used_at DESC LIMIT ?`, [Number(userId), since, KNOWN_TOPICS]);
+        add(mine);
+    }
+    if (out.length < KNOWN_TOPICS) {
+        const recent = await db.all("SELECT title FROM rundown_topics WHERE status = 'live' AND last_seen_at >= ? ORDER BY last_seen_at DESC LIMIT ?",
+            [since, KNOWN_TOPICS * 2]);
+        add(recent);
+    }
+    return out.slice(0, KNOWN_TOPICS);
 }
 /** The topic for a name: the same slug, else a recent topic with most of the same key words, else a new one. */
 async function topicFor(title, kind, at) {
@@ -356,7 +381,7 @@ async function readStretch(stream, user) {
     const earlier = (await db.all('SELECT title FROM rundown_segments WHERE stream_id = ? ORDER BY start_sec DESC LIMIT 6', [stream.id])).map((r) => r.title).reverse().join('; ');
     const out = await ai('live.rundown.segment', {
         streamer: user.display_name || user.username, title: String(stream.title || '').slice(0, 200), category: String(stream.category || '').slice(0, 80),
-        topics: await knownTopics(), earlier: earlier.slice(0, 800), lines: stretch.lines.map(({ t, text }) => ({ t, text })),
+        topics: await knownTopics(stream.user_id), earlier: earlier.slice(0, 800), lines: stretch.lines.map(({ t, text }) => ({ t, text })),
     }, user.id);
     if (!out || !Array.isArray(out.segments)) {
         // Refused or failed: try again next tick, but a stretch that keeps failing is skipped rather than retried forever.
@@ -429,24 +454,26 @@ async function announce(stream, user, title) {
 
 // ── Topic pages ──────────────────────────────────────────────
 async function refreshTopic(topicId) {
-    const topic = await db.get('SELECT id, title FROM rundown_topics WHERE id = ?', [topicId]);
+    const topic = await db.get('SELECT id, title, takes FROM rundown_topics WHERE id = ?', [topicId]);
     if (!topic) return { called: false };
     const takes = await db.all(`SELECT s.what, s.take, s.quotes_json, s.said_at, u.username, u.display_name FROM rundown_segments s JOIN users u ON u.id = s.user_id
         WHERE s.topic_id = ? AND s.status = 'live' ORDER BY s.said_at ASC LIMIT 30`, [topicId]);
     if (!takes.length) return { called: false };
+    const takeCount = Number(topic.takes) || takes.length;
     const out = await ai('live.rundown.topic', { topic: topic.title, takes: takes.map((t) => ({ streamer: t.display_name || t.username, when: String(t.said_at).slice(0, 10), what: t.what, take: t.take || null, quote: (parseJson(t.quotes_json, [])[0] || {}).text || null })) }, null);
     const source = takes.map((t) => `${t.what} ${t.take || ''} ${parseJson(t.quotes_json, []).map((q) => q.text).join(' ')}`).join('\n');
     if (!out || !out.summary || filters.addsAccusation(`${out.headline || ''} ${out.summary}`, source) || filters.privateDetail(`${out.headline || ''} ${out.summary}`)) {
-        await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [takes.length, topicId]);
+        await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [takeCount, topicId]);
         return { called: true, failed: true };
     }
-    await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), takes.length, topicId]);
+    await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), takeCount, topicId]);
     return { called: true };
 }
-/** Topics with new takes since their page was written: two or more takes, the busiest first. */
-async function staleTopics(limit) {
-    return await db.all(`SELECT id FROM rundown_topics WHERE status = 'live' AND takes >= 2 AND takes > summary_takes
-        AND (summary_at IS NULL OR summary_at <= ?) ORDER BY streamers DESC, takes DESC, last_seen_at DESC LIMIT ?`, [sqlTime(Date.now() - 20 * 60 * 1000), limit]);
+/** Topics with 2+ new takes since their page was written, rewritten at most every 2 h; the busiest first. */
+async function staleTopics(limit, now = Date.now()) {
+    return await db.all(`SELECT id FROM rundown_topics WHERE status = 'live' AND takes >= 2 AND takes - summary_takes >= ?
+        AND (summary_at IS NULL OR summary_at <= ?) ORDER BY streamers DESC, takes DESC, last_seen_at DESC LIMIT ?`,
+    [TOPIC_REFRESH_TAKES, sqlTime(now - TOPIC_REFRESH_MS), limit]);
 }
 
 // ── The tick ─────────────────────────────────────────────────
@@ -457,7 +484,7 @@ async function tick() {
     try {
         let calls = 0;
         for (const stream of await candidates()) {
-            if (calls >= CALLS_PER_TICK || !budgetLeft()) break;
+            if (calls >= CALLS_PER_TICK || !budgetLeft() || !await aiOn()) break;
             const user = await db.get('SELECT id, username, display_name FROM users WHERE id = ?', [stream.user_id]);
             if (!user || await optedOut(user.id)) { await setProgress(stream.id, stream.read_to_sec, 1); continue; }
             const r = await readStretch(stream, user);
@@ -467,13 +494,14 @@ async function tick() {
                 const fresh = await db.get('SELECT read_to_sec FROM rundown_progress WHERE stream_id = ?', [stream.id]);
                 const left = await db.get("SELECT COUNT(*) AS n FROM stream_timeline_events WHERE stream_id = ? AND kind = 'speech' AND start_sec > ?", [stream.id, fresh ? fresh.read_to_sec : -1]);
                 if (!Number(left && left.n)) {
+                    if (!await aiOn()) break;
                     const e = await writeEpisode({ ...stream, read_to_sec: fresh ? fresh.read_to_sec : stream.read_to_sec }, user);
                     if (e.called) { calls++; if (e.episode) done.episodes++; }
                 }
             }
         }
         for (const t of await staleTopics(Math.max(0, CALLS_PER_TICK - calls))) {
-            if (!budgetLeft()) break;
+            if (!budgetLeft() || !await aiOn()) break;
             const r = await refreshTopic(t.id);
             if (r.called) { calls++; if (!r.failed) done.topics++; }
         }
@@ -490,4 +518,4 @@ function start() {
 }
 function stop() { if (typeof _job === 'function') _job(); _job = null; }
 
-module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, MAX_LINES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); } } };
+module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); } } };

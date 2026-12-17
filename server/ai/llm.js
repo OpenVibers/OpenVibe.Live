@@ -31,17 +31,25 @@ async function num(k, d) { const v = parseFloat(await db.getSetting(k)); return 
 async function isEnabled() { return await b('ai_enabled') && aiService.enabled(); }
 // 12-17: the $1/day cap was gone before the hero-slogan batch could run because the Rundown spent the last of it.
 // Bulk background loops stop at 85 % of the cap; the remaining 15 % is kept for one-call jobs (hero slogans, recaps).
+// 12-17 (owner: "optimize our AI analysis, we keep hitting the $1"): bulk AI is also paced across the UTC day:
+// at most cap x (hours since UTC midnight + 1) / 24 may be spent so far today, so the $1 lasts all day.
 const BULK_RESERVE = 0.15;
-async function withinBudget({ reserve = 0 } = {}) {
+async function withinBudget({ reserve = 0, pace = false } = {}) {
     const cap = await num('ai_max_cost_usd_per_day', 0);
     if (!cap || cap <= 0) return true;
     // A reserve is a fraction held back from the cap; it can only lower the threshold, never raise it.
     const held = Math.min(1, Math.max(0, Number(reserve) || 0));
-    try { return await db.getAiCostToday() < cap * (1 - held); } catch { return true; }
+    let limit = cap * (1 - held);
+    if (pace) {
+        const d = new Date(Date.now());
+        const hours = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600 + d.getUTCMilliseconds() / 3600000;
+        limit = Math.min(limit, cap * Math.min(1, (hours + 1) / 24));
+    }
+    try { return await db.getAiCostToday() < limit; } catch { return true; }
 }
 async function bulkWithinBudget() {
     // Through module.exports so a test stub of withinBudget still gates bulk work.
-    return await module.exports.withinBudget({ reserve: BULK_RESERVE });
+    return await module.exports.withinBudget({ reserve: BULK_RESERVE, pace: true });
 }
 
 // ── Images ───────────────────────────────────────────────────

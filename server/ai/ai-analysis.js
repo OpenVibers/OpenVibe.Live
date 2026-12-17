@@ -28,7 +28,7 @@ async function captureIntervalSec() { return Math.max(30, await num('ai_stream_c
 async function withinBudget(opts = {}) { return await llm.withinBudget(opts); }
 async function bulkWithinBudget() {
     const reserve = typeof llm.BULK_RESERVE === 'number' ? llm.BULK_RESERVE : 0.15;
-    return await module.exports.withinBudget({ reserve });
+    return await module.exports.withinBudget({ reserve, pace: true });
 }
 
 // The transport lives in ./llm (a run on OpenVibe.AI, uniform metering). Every feature's prompt is an OpenVibe.AI
@@ -42,7 +42,7 @@ async function _complete({ prompt, image = null, maxTokens = 400, kind, temperat
 
 /** Is Live's AI usable right now (enabled + within the global budget)? viewers/budget.js asks under this name. */
 async function sharedKeyReady() { return await isEnabled() && await withinBudget(); }
-/** Background analysis jobs stop at the bulk reserve (85 % of the cap), leaving room for one-call jobs. */
+/** Background analysis jobs stop at the bulk reserve (85 % of the cap) and the day's pace, leaving room for one-call jobs. */
 async function bulkKeyReady() { return await isEnabled() && await bulkWithinBudget(); }
 
 // ── Public analysis functions ──

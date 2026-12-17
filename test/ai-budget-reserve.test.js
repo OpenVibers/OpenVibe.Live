@@ -16,6 +16,10 @@ const aiService = require('../server/ai/ai-service');
         await db.run('DELETE FROM ai_usage');
         if (usd > 0) await db.recordAiUsage({ kind: 'budget_fixture', cost_usd: usd });
     };
+    const date = (await db.get("SELECT substr(ov_now(), 1, 10) AS d")).d;
+    const realNow = Date.now;
+    let clock = Date.parse(`${date}T23:30:00Z`); // late enough in the UTC day that the 85 % reserve is the limit, not pacing
+    Date.now = () => clock;
 
     // ── The reserve helper: bulk stops at 85 %, one-call jobs stay open until the cap itself ──
     await setCost(0.84);
@@ -34,7 +38,6 @@ const aiService = require('../server/ai/ai-service');
     assert.strictEqual(await llm.withinBudget({ reserve: -5 }), false, 'a negative reserve cannot raise the cap above 100 %');
 
     // ── The Rundown stops at the reserve; the slogan job still runs below the cap ──
-    const date = (await db.get("SELECT substr(ov_now(), 1, 10) AS d")).d;
     await db.createUser({ username: 'blgoose', email: 'blgoose@example.test', password_hash: 'x', display_name: 'blgoose', stream_key: 'blgoose'.padEnd(32, '0') });
     const user = await db.get('SELECT id FROM users WHERE username = ?', ['blgoose']);
     const streamId = Number((await db.createStream({ user_id: user.id, title: 'Budget stream', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
@@ -85,7 +88,6 @@ const aiService = require('../server/ai/ai-service');
         calls.length = 0;
         const seen = [];
         const savedLog = console.log, savedWarn = console.warn;
-        const realNow = Date.now;
         try {
             console.log = (...a) => { const s = a.join(' '); if (/^(?!\[DB\] )/.test(s)) { if (/\[Slogans\]/.test(s)) seen.push(s); } };
             console.warn = (...a) => { const s = a.join(' '); if (/\[Slogans\]/.test(s)) seen.push(s); };
@@ -94,20 +96,20 @@ const aiService = require('../server/ai/ai-service');
             assert.strictEqual(calls.filter((c) => c.workflow === 'live.hero.slogans').length, 0, 'no slogan AI call at the cap');
             assert.strictEqual(seen.length, 1, `one skip log in the hour (got ${JSON.stringify(seen)})`);
             assert.match(seen[0], /daily AI budget/, 'the skip log names the budget');
-            Date.now = () => realNow() + 60 * 60 * 1000 + 5000;
+            clock += 60 * 60 * 1000 + 5000;
             await sloganJob.tick();
             assert.strictEqual(seen.length, 2, 'a second skip log after an hour');
             await db.setSetting('ai_enabled', 'false');
-            Date.now = () => realNow() + 2 * 60 * 60 * 1000 + 5000;
+            clock += 60 * 60 * 1000;
             await sloganJob.tick();
             assert.strictEqual(seen.length, 3, 'one skip log an hour for AI off too');
             assert.match(seen[2], /AI is off/, 'the skip log names AI off');
         } finally {
-            Date.now = realNow;
             console.log = savedLog;
             console.warn = savedWarn;
         }
     } finally {
+        Date.now = realNow;
         aiService.structured = oldStructured;
     }
     console.log('ai-budget-reserve: bulk stops at 85 %, one-call slogan runs, skips log once an hour: passed');
