@@ -110,7 +110,7 @@ function whoWasOn(d) {
         const details = u.spoke
             ? 'On the Rundown'
             : u.live
-                ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.viewer_count || 0)} watching`
+                ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.total_viewer_count != null ? u.total_viewer_count : u.viewer_count || 0)} watching (all platforms)`
                 : `Streamed ${Number(u.sessions) === 1 ? 'once' : `${Number(u.sessions)} times`} · ${mins >= 90 ? `${Math.round(mins / 6) / 10} h` : `${mins} min`} · peak ${Number(u.peak_viewers || 0)}`;
         // The two ways in are icons with their names on them, so the person's name and line keep the row's width.
         const who = name(u);
