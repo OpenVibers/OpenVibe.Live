@@ -135,6 +135,12 @@ const stub = http.createServer((req, res) => {
     await db.endStream(flipPublic.streamId);
     await outbox.flush();
     assert.strictEqual(endedFor(flipPublic.streamId).payload.dataset_eligible, false, 'private→public before End is not dataset eligible (not public whole session)');
+    const roundTrip = await mkAgentSession('public', 'D');
+    const madePrivate = await agentService.setVisibility(roundTrip.row, 'private');
+    await agentService.setVisibility(await agentService.getByManagedStreamId(madePrivate.managed_stream_id), 'public');
+    await db.endStream(roundTrip.streamId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(roundTrip.streamId).payload.dataset_eligible, false, 'public→private→public agent session End event is ineligible');
     const stayedPublic = await mkAgentSession('public', 'C');
     await db.endStream(stayedPublic.streamId);
     await outbox.flush();
