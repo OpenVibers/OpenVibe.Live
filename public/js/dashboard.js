@@ -571,7 +571,7 @@ async function loadDashActiveStreams() {
                 <i class="fa-solid ${icon}" style="color:var(--accent)"></i>
                 <div style="flex:1;min-width:0">
                     <strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(s.title || 'Untitled')}</strong>
-                    <span class="muted" style="font-size:0.8rem">${proto} · ${formatDuration(elapsed)} live</span>
+                    <span class="muted" style="font-size:0.8rem">${proto} · ${formatDuration(elapsed)} live${s.destination_peaks ? ` · peak ${Object.entries(s.destination_peaks).map(([p, n]) => `${p[0].toUpperCase()}${p.slice(1)} ${n}`).join(' · ')}` : ''}</span>
                 </div>
                 <button class="btn btn-small" onclick="showEndpointInfoById(${s.id})"><i class="fa-solid fa-info-circle"></i></button>
                 <button class="btn btn-small btn-danger" onclick="endStreamById(${s.id})"><i class="fa-solid fa-stop"></i> End</button>

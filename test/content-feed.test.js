@@ -32,6 +32,8 @@ const addUser = async (id, username, banned = 0) => await raw.prepare(
 await addUser(3, 'alice');
 await addUser(4, 'bob');
 await addUser(9, 'banned', 1);
+const sid = id => `usr_01JZ00000000000000000000D${id}`;
+for (const id of [3, 4, 9]) await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', ?, ?)", [id, String(id + 100), sid(id)]);
 await db.ensureChannel(3);
 const chan = await db.getChannelByUserId(3);
 const streamId = Number((await db.createStream({ user_id: 3, channel_id: chan.id, title: 'Night stream', protocol: 'rtmp' })).lastInsertRowid);
@@ -87,12 +89,12 @@ media.listClips = async (q = {}) => {
 
 // ── OpenVibe.Community stand-in ──
 const pastesClient = require('../server/pastes-client');
-const paste = (slug, mins, extra = {}) => ({ id: slug.length, slug, origin: 'user', type: 'paste', title: `Paste ${slug}`, content: `print("${slug}")`, language: 'python', visibility: 'public', burn_after_read: false, views: 0, likes: 0, username: 'bob', display_name: 'Bob', avatar_url: 'https://media.test/a/bob.png', owner_subject: 'usr_bob', created_at: at(mins), ...extra });
+const paste = (slug, mins, extra = {}) => ({ id: slug.length, slug, origin: 'user', type: 'paste', title: `Paste ${slug}`, content: `print("${slug}")`, language: 'python', visibility: 'public', burn_after_read: false, views: 0, likes: 0, username: 'bob', display_name: 'Bob', avatar_url: 'https://media.test/a/bob.png', owner_subject: sid(4), created_at: at(mins), ...extra });
 const PASTES = [
     paste('p-one', 8, { likes: 20 }), paste('p-two', 28), paste('p-three', 48, { views: 10 }),
     paste('p-private', 12, { visibility: 'private', title: 'SECRET PASTE' }),
     paste('p-burn', 14, { burn_after_read: true, title: 'BURN PASTE' }),
-    paste('p-banned', 16, { username: 'banned', title: 'Banned author paste' }),
+    paste('p-banned', 16, { username: 'bob', owner_subject: sid(9), title: 'Banned author paste' }),
     paste('ai-shot', 20, { origin: 'ai', type: 'screenshot', title: 'AI shot', content: 'long text', username: null, display_name: 'OpenVibe AI', owner_subject: null, stream_id: streamId, screenshot_url: 'https://media.test/f/s.jpg', ai_summary: 'Everyone laughed', metadata: JSON.stringify({ ai_moment: true, vod_link: '/vod/1?t=42', username: 'alice' }) }),
     paste('ai-live', 38, { origin: 'ai', type: 'screenshot', title: 'Caught live', username: null, owner_subject: null, stream_id: streamId, screenshot_url: 'https://media.test/f/l.jpg', metadata: JSON.stringify({ ai_moment: true, live: true, vod_link: 'javascript:alert(1)' }) }),
 ];
@@ -208,7 +210,7 @@ server.on('listening', async () => {
         assert.ok(communityCalls.every((c) => !c.query.include_unlisted && !c.act.staff && c.act.liveUserId == null), 'Community is read as nobody in particular');
         const r = await get('/api/content/feed?limit=30');
         assert.deepStrictEqual(findSecrets(r.json), []);
-        const allowed = new Set(['key', 'kind', 'id', 'watch_id', 'href', 'title', 'created_at', 'views', 'likes', 'duration_seconds', 'thumbnail_url', 'preview_url', 'image_url', 'excerpt', 'paste_type', 'language', 'nsfw', 'ai', 'ai_label', 'moment_href', 'grade', 'stream_title', 'audio_only', 'channel', 'by']);
+        const allowed = new Set(['key', 'kind', 'id', 'watch_id', 'href', 'title', 'created_at', 'views', 'likes', 'duration_seconds', 'thumbnail_url', 'preview_url', 'image_url', 'excerpt', 'paste_type', 'language', 'nsfw', 'ai', 'ai_label', 'moment_href', 'grade', 'stream_title', 'audio_only', 'channel', 'by', 'creator_subject_id', 'channel_subject_id']);
         for (const it of r.json.items) for (const k of Object.keys(it)) assert.ok(allowed.has(k), `unexpected field ${k} on ${it.key}`);
         const v1 = r.json.items.find((i) => i.key === 'vod:1');
         assert.strictEqual(v1.watch_id, 'dQw4w9WgXcQ', 'the card carries the watch id');
@@ -218,10 +220,14 @@ server.on('listening', async () => {
         assert.strictEqual(v1.preview_url, `${media.MEDIA_PUBLIC_URL}/p/vod-1-preview.mp4`, 'Media\'s six-second preview, absolute (the feed plays it in view)');
         assert.strictEqual(r.json.items.find((i) => i.key === 'vod:3').preview_url, null, 'none until Media made it');
         assert.strictEqual((await get('/api/content/feed?type=vods&limit=30')).json.items.find((i) => i.key === 'vod:2').audio_only, true, 'an audio-only recording carries the flag to the card');
-        assert.deepStrictEqual(v1.channel, { username: 'alice', display_name: 'ALICE', avatar_url: 'https://media.test/a/alice.png', profile_color: '#8b5cf6', href: '/@alice' });
+        assert.deepStrictEqual(v1.channel, { username: 'alice', display_name: 'ALICE', avatar_url: 'https://media.test/a/alice.png', profile_color: '#8b5cf6', subject_id: sid(3), href: `/u/${sid(3)}` });
+        assert.strictEqual(v1.creator_subject_id, sid(3));
+        assert.strictEqual((await db.getStreamById(streamId)).creator_subject_id, sid(3));
         assert.ok(!('file_path' in v1) && !('storage_key' in v1));
         const c11 = r.json.items.find((i) => i.key === 'clip:11');
         assert.strictEqual(c11.channel.username, 'alice', 'a clip belongs to the clipped channel');
+        assert.strictEqual(c11.creator_subject_id, sid(4));
+        assert.strictEqual(c11.channel_subject_id, sid(3));
         assert.strictEqual(c11.by.username, 'bob', 'and names who clipped it');
         assert.strictEqual(c11.preview_url, 'https://media.test/c/11');
         assert.match(r.headers['cache-control'], /public, max-age=\d+/);

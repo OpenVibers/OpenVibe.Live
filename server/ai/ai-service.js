@@ -219,10 +219,13 @@ async function imageInput(image, { toVisionJpeg, maxWidth = 1024 } = {}) {
 }
 
 /**
- * llm.complete() over the service. Same argument object; same result shape
- * ({ text, json, usage, model, provider, shared, latencyMs, cost }) or null.
+ * llm.complete() through the service. An optional durable idempotencyKey identifies one run.
+ * Returns { text, json, usage, model, provider, shared, latencyMs, cost } or null.
  */
 async function complete(o = {}, { toVisionJpeg } = {}) {
+    const idempotencyKey = o.idempotencyKey;
+    // An invalid explicit key is not permission to charge for a new unkeyed run.
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey))) return null;
     const role = ROLES.includes(o.role) ? o.role : 'legacy';
     let image = null;
     if (o.image) {
@@ -245,7 +248,8 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
     };
     if (!input.user && !input.messages) input.user = '';
     const started = Date.now();
-    const r = await run(workflowFor(o.kind), input, { attribution: ownerRef(o.ownerUserId), waitMs: Math.max(30000, (o.timeoutMs || 30000) * 2), credentialSubject: o.credentialSubject || null });
+    const r = await run(workflowFor(o.kind), input, { attribution: ownerRef(o.ownerUserId), idempotencyKey,
+        waitMs: Math.max(30000, (o.timeoutMs || 30000) * 2), credentialSubject: o.credentialSubject || null });
     const out = usable(r);
     if (!out) return null;
     const usage = { input: (r.usage && r.usage.tokens_in) || 0, output: (r.usage && r.usage.tokens_out) || 0, cached: 0 };

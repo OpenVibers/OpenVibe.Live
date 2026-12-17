@@ -19,6 +19,9 @@ const db = require('../server/db/database');
 
     await db.createUser({ username: 'recapper', email: 'recapper@x', password_hash: 'x', display_name: 'recapper', stream_key: 'recapper'.padEnd(32, '0') });
     const owner = Number((await db.get('SELECT id FROM users WHERE username = ?', ['recapper'])).id);
+    const subject = 'usr_01J0000000000000000000000A';
+    const other = 'usr_01J0000000000000000000000B';
+    await db.run("INSERT INTO linked_accounts (user_id,service,service_user_id,service_username,subject_id) VALUES (?,'network','11','recapper',?)", [owner, subject]);
     const mkStream = async (title) => {
         const id = Number((await db.createStream({ user_id: owner, title, category: 'Just Chatting', protocol: 'rtmp' })).lastInsertRowid);
         await db.run("UPDATE streams SET is_live = 0, duration_seconds = 7200 WHERE id = ?", [id]);
@@ -32,6 +35,7 @@ const db = require('../server/db/database');
 
     const app = express();
     app.use('/api/recap', require('../server/recap/routes'));
+    app.use('/api/rundown', require('../server/rundown/routes'));
     const server = await new Promise((ok) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => ok(s)); });
     const base = `http://127.0.0.1:${server.address().port}`;
     try {
@@ -43,6 +47,22 @@ const db = require('../server/db/database');
         assert.match(shown.headers.get('cache-control') || '', /public/);
         const list = await (await fetch(`${base}/api/recap/channel/recapper`)).json();
         assert.deepStrictEqual(list.recaps.map((r) => r.stream_id), [publicId], 'the list leaves the private one out');
+        const byId = await fetch(`${base}/api/recap/channel/by-subject/${subject}`);
+        assert.strictEqual(byId.status, 200);
+        assert.match(byId.headers.get('cache-control'), /no-store/);
+        const linked = await byId.json();
+        assert.strictEqual(linked.subject_id, subject);
+        assert.deepStrictEqual(linked.recaps.map((r) => r.stream_id), [publicId]);
+        assert.strictEqual((await fetch(`${base}/api/recap/channel/by-subject/${other}`)).status, 404);
+        await db.run("UPDATE users SET username = 'recapperdev' WHERE id = ?", [owner]);
+        const recapAfter = await (await fetch(`${base}/api/recap/channel/by-subject/${subject}`)).json();
+        assert.strictEqual(recapAfter.username, 'recapperdev');
+        assert.deepStrictEqual(recapAfter.recaps.map((r) => r.stream_id), [publicId]);
+        const speaker = await fetch(`${base}/api/rundown/s/by-subject/${subject}`);
+        assert.strictEqual(speaker.status, 200);
+        assert.match(speaker.headers.get('cache-control'), /no-store/);
+        assert.strictEqual((await speaker.json()).user.subject_id, subject);
+        assert.strictEqual((await fetch(`${base}/api/rundown/s/by-subject/${other}`)).status, 404);
         console.log('recap audience: a private recording has no public report, and lists leave it out');
     } finally {
         server.close();

@@ -83,24 +83,28 @@ function parseJson(v) {
     try { const o = JSON.parse(v); return o && typeof o === 'object' ? o : null; } catch { return null; }
 }
 
-const _users = new Map();   // per page build: id/username → row (or null)
+const _users = new Map();   // per page build: id/subject → row (or null)
 async function userById(id) {
     if (id == null || id === '') return null;
     const key = `i:${id}`;
-    if (!_users.has(key)) { let u = null; try { u = await db.getUserById(Number(id)) || null; } catch { /* */ } _users.set(key, u); }
+    if (!_users.has(key)) { let u = null; try { u = await db.getChannelIdentity(Number(id)) || null; } catch { /* */ } _users.set(key, u); }
     return _users.get(key);
 }
-async function userByName(name) {
-    if (!name) return null;
-    const key = `n:${String(name).toLowerCase()}`;
-    if (!_users.has(key)) { let u = null; try { u = await db.getUserByUsername(String(name)) || null; } catch { /* */ } _users.set(key, u); }
+async function userBySubject(sid) {
+    if (typeof sid !== 'string' || !/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(sid)) return null;
+    const key = `s:${sid}`;
+    if (!_users.has(key)) {
+        const linked = await require('../auth/usernames').bySubject(sid);
+        const row = linked ? await userById(linked.id) : null;
+        _users.set(key, row?.subject_id === sid ? row : null);
+    }
     return _users.get(key);
 }
 const banned = (u) => !!(u && (u.is_banned === 1 || u.is_banned === true));
 /** The public face of a Live account, with its channel link. */
 function person(u) {
     if (!u || !u.username) return null;
-    return { username: u.username, display_name: u.display_name || u.username, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null, href: `/@${u.username}` };
+    return { username: u.username, display_name: u.display_name || u.username, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null, subject_id: u.subject_id || null, href: u.subject_id ? `/u/${u.subject_id}` : null };
 }
 
 // ── sources ──────────────────────────────────────────────────────────────────────────────────
@@ -134,7 +138,7 @@ async function vodItem(v) {
         preview_url: v.preview_url ? (media.publicUrl(v.preview_url) || null) : null,
         audio_only: !!v.audio_only,
         excerpt: v.description ? clean(v.description, 220) : null,
-        channel: person(owner), ai: false,
+        channel: person(owner), creator_subject_id: owner?.subject_id || null, ai: false,
     };
 }
 
@@ -158,7 +162,8 @@ async function clipItem(c, { ai }) {
         audio_only: !!c.audio_only,
         preview_url: media.publicUrl(c.playback_url) || media.clipUrl(c.id),
         excerpt: summary ? clean(summary, 220) : (c.description ? clean(c.description, 220) : null),
-        channel: person(channelOwner || creator), by, ai,
+        channel: person(channelOwner), by, ai, channel_subject_id: channelOwner?.subject_id || null,
+        creator_subject_id: !ai ? creator?.subject_id || null : null,
         ai_label: ai ? 'Auto-clip' : null,
     };
 }
@@ -173,13 +178,13 @@ async function pasteItem(p, { ai }) {
         // AI pastes have no author; they belong to the stream they came from.
         let stream = null;
         try { stream = p.stream_id ? await db.getStreamById(Number(p.stream_id)) : null; } catch { /* */ }
-        const owner = stream ? await userById(stream.user_id) : await userByName(meta.username);
+        const owner = stream ? await userById(stream.user_id) : null;
         if (banned(owner)) return null;
         channel = person(owner);
     } else {
         // The author is a network account: their Live channel when they have one, else just the name.
         // Community's avatar is used only as an absolute https URL (it may be relative to Community).
-        const local = await userByName(p.username);
+        const local = await userBySubject(p.subject_id || p.owner_subject);
         if (banned(local)) return null;
         const theirAvatar = typeof p.avatar_url === 'string' && /^https:\/\//i.test(p.avatar_url) ? p.avatar_url : null;
         channel = local ? person(local)

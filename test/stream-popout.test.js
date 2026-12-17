@@ -28,7 +28,7 @@ const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers
     assert.match(bySlug.body, /window\.__OV_POPOUT=\{"username":"alex","slotId":265,"label":"@alex\/adeept"\}/, 'the slot by its slug');
     assert.match(bySlug.body, /<title>Adeept · OpenVibe Live<\/title>/);
     const scripts = [...bySlug.body.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
-    assert.deepStrictEqual(scripts, ['/js/stream-player.js', '/js/stream-popout.js'], 'the player and the popout, no chat and no page script');
+    assert.deepStrictEqual(scripts, ['/js/dvr-time.js', '/js/stream-player.js', '/js/stream-popout.js'], 'the bar\'s time model, the player and the popout, no chat and no page script');
     assert.ok(/id="pv-vol" type="range"/.test(bySlug.body) && bySlug.body.includes('id="pv-mute"'), 'a volume and a mute');
     assert.match(bySlug.headers['Content-Security-Policy'], /frame-ancestors \*/, 'any page may frame it');
     assert.ok(!/muted autoplay/.test(bySlug.body), 'sound on by default (a browser source plays it)');

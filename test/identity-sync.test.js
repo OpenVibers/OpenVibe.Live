@@ -83,6 +83,9 @@ const network = http.createServer((req, res) => {
     await sync.noteSubject(uid, 9999, 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR');
     assert.strictEqual(await sync.subjectOf(uid), 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', 'a token for a different network id cannot rewrite the link');
 
+    await sync.noteSubject(uid, 1001, 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR');
+    assert.strictEqual(await sync.subjectOf(uid), 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ', 'the first verified subject is immutable');
+
     // Backfill: every link without a subject is asked by Network user id, in batches; only an answer
     // naming the same Network user id with a well-formed subject is stored, and a known one is kept.
     const back = await sync.backfillSubjects();

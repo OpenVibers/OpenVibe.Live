@@ -23,7 +23,7 @@ let failures = 0;
 const check = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (err) { failures++; console.log(`  ✗ ${name}\n    ${err.stack}`); } };
 
 /** Run the head's script in a stand-in window: { asked: [paths], early: window.__ovEarly }. */
-function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel = { channel: { username: 'maticus' } }, search = '', hidden = false, webrtc = true } = {}) {
+function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel = { channel: { username: 'maticus' } }, search = '', hidden = false, webrtc = true, subject = null } = {}) {
     const asked = [];
     const sockets = [];
     const timers = [];
@@ -37,7 +37,8 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
     const win = {
         location: { pathname, search, protocol: 'https:', hostname: 'openvibe.live', port: '' },
         localStorage: { getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null) },
-        document: { cookie, visibilityState: hidden ? 'hidden' : 'visible' },
+        document: { cookie, visibilityState: hidden ? 'hidden' : 'visible',
+            querySelector: (s) => s === 'meta[name="ov-channel-subject"]' && subject ? { content: subject } : null },
         fetch: (url, opts) => { asked.push({ url, opts }); return Promise.resolve({ ok: true, json: () => Promise.resolve(/\/popular$/.test(url) ? { channel: { username: 'maticus' }, url } : channel) }); },
         WebSocket: FakeSocket,
         RTCPeerConnection: webrtc ? function RTCPeerConnection() {} : undefined,
@@ -57,7 +58,8 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
         const clips = Number((/const CHANNEL_CLIPS_PAGE_SIZE = (\d+);/.exec(appChannel) || [])[1]);
         assert.ok(vods > 0 && clips > 0, 'app-channel.js page sizes');
         assert.ok(CHANNEL_EARLY.includes(`'?vodLimit=${vods}&vodOffset=0&clipLimit=${clips}&clipOffset=0'`), 'the channel path with the same sizes');
-        assert.match(appChannel, /const channelApi = `\/streams\/channel\/\$\{username\}\?vodLimit=\$\{CHANNEL_VODS_PAGE_SIZE\}&vodOffset=\$\{channelVodOffset\}&clipLimit=\$\{CHANNEL_CLIPS_PAGE_SIZE\}&clipOffset=\$\{channelClipOffset\}\$\{initialVodExtra\}`;/);
+        assert.match(appChannel, /const channelKey = _channelRecordKey\(username\);/);
+        assert.match(appChannel, /const channelApi = `\/streams\/channel\/\$\{channelKey\}\?vodLimit=\$\{CHANNEL_VODS_PAGE_SIZE\}&vodOffset=\$\{channelVodOffset\}&clipLimit=\$\{CHANNEL_CLIPS_PAGE_SIZE\}&clipOffset=\$\{channelClipOffset\}\$\{initialVodExtra\}`;/);
         assert.match(appChannel, /const popularPath = `\/streams\/channel\/\$\{encodeURIComponent\(username\)\}\/popular`;/);
         assert.match(appChannel, /const earlyChannel = isNewChannel \? _takeEarly\(channelApi\) : null;/);
     });
@@ -69,6 +71,29 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
         assert.deepStrictEqual(Object.keys(r.early).sort(), ['/streams/channel/maticus/popular', '/streams/channel/maticus?vodLimit=12&vodOffset=0&clipLimit=12&clipOffset=0']);
         assert.strictEqual((await r.early['/streams/channel/maticus/popular'].p).channel.username, 'maticus');
         assert.deepStrictEqual(runEarly({ pathname: '/@maticus/' }).asked.length, 2, 'a trailing slash is the same page');
+    });
+
+    await check('a verified wallet landing stays on its subject across early fetch, hydration, slot changes and sharing', async () => {
+        const subject = 'usr_01JZ00000000000000000000D1';
+        const other = 'usr_01JZ00000000000000000000D2';
+        const early = runEarly({ subject });
+        assert.strictEqual(early.asked[0], '/api/streams/channel/by-subject/' + subject + '?vodLimit=12&vodOffset=0&clipLimit=12&clipOffset=0');
+        const helpers = ['_profileSubject', '_channelRecordKey', '_channelSlotAddress', '_channelAddress']
+            .map((name) => new RegExp('function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n\\}').exec(appChannel)[0]);
+        const location = { origin: 'https://openvibe.live', pathname: '/@maticus', search: '?sub=success&ov_subject=' + subject };
+        const meta = { content: subject, dataset: { channel: 'maticus' } };
+        const ctx = { location, URLSearchParams, document: { querySelector: () => meta }, channelPath: (u, slot) => '/@' + u + '/' + slot };
+        vm.runInNewContext(helpers.join('\n'), ctx);
+        assert.strictEqual(ctx._channelRecordKey('maticus'), 'by-subject/' + subject);
+        assert.strictEqual(ctx._channelSlotAddress('maticus', 'demo'), '/@maticus/demo?ov_subject=' + subject);
+        assert.strictEqual(ctx._channelAddress(), 'https://openvibe.live/@maticus?ov_subject=' + subject, 'never share checkout parameters');
+        for (const pin of [other, '', subject + '&ov_subject=' + other]) {
+            location.search = '?ov_subject=' + pin;
+            assert.throws(() => ctx._channelRecordKey('maticus'), { status: 404 });
+        }
+        location.search = '';
+        assert.strictEqual(ctx._channelRecordKey('maticus'), 'by-subject/' + subject, 'server binding remains authoritative');
+        assert.strictEqual(ctx._channelRecordKey('newuser'), 'newuser', 'ordinary SPA navigation is not pinned to the previous channel');
     });
 
     await check('a stored sign-in, another path or a name the router refuses: nothing is asked', async () => {

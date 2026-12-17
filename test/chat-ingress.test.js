@@ -125,6 +125,8 @@ function assertSigned(c, what) {
         return id;
     };
     const admin = await mkUser('admin2', 'admin');
+    // Existing staff link to a verified provider ID, not a coincidental matching handle.
+    await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id) VALUES (?, 'network', ?)").run(admin, '601');
     const streamer = await mkUser('streamer', 'streamer');
     const viewer = await mkUser('viewer');
     await db.createChannel({ user_id: streamer, title: 'Streamer TV' });

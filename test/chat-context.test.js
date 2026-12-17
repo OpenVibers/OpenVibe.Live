@@ -299,6 +299,8 @@ const waitFor = async (pred, what, ms = 3000) => {
     };
     const owner = await mkUser('owner', 'admin', { owner: true });
     const admin = await mkUser('admin2', 'admin');
+    // Existing staff link to a verified provider ID, not a coincidental matching handle.
+    await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id) VALUES (?, 'network', ?)").run(admin, String(admin));
     const streamer = await mkUser('streamer', 'streamer');
     const mod = await mkUser('moddy');
     const viewer = await mkUser('viewer');

@@ -210,11 +210,6 @@ function renderPage() {
     document.getElementById('mp-owner-controls').hidden = !mpOwner;
     document.getElementById('mp-settings-card').hidden = !mpOwner;
 
-    const np = mpState.now_playing;
-    document.getElementById('mp-now-meta').textContent = np
-        ? `Requested by ${np.username}`
-        : 'Nothing is playing right now.';
-
     renderNowPlaying();
     renderQueue();
     renderHistory();
@@ -224,6 +219,9 @@ function renderPage() {
 
 function renderNowPlaying() {
     const current = mpState.now_playing;
+    document.getElementById('mp-now-meta').textContent = current
+        ? `Requested by ${current.display_name || current.username}`
+        : 'Nothing is playing right now.';
     const empty = document.getElementById('mp-player-empty');
     const host = document.getElementById('mp-player-host');
     const card = document.getElementById('mp-now-card');
@@ -247,7 +245,7 @@ function renderNowPlaying() {
     card.innerHTML = `
         <div class="mp-now-title">${esc(current.title)}</div>
         <div class="mp-now-meta-row">
-            <span><i class="fa-solid fa-user"></i> ${esc(current.username)}</span>
+            <span><i class="fa-solid fa-user"></i> ${esc(current.display_name || current.username)}</span>
             <span><i class="fa-solid fa-circle-play"></i> ${esc(current.provider)}</span>
             <span><i class="fa-solid fa-coins"></i> ${current.cost} coins</span>
             ${durText ? `<span class="mp-duration"><i class="fa-solid fa-clock"></i> ${durText}</span>` : ''}
@@ -700,7 +698,7 @@ function renderQueue() {
                     <div class="mp-item-body">
                         <div class="mp-item-title">#${index + 1} ${esc(item.title)}</div>
                         <div class="mp-item-meta">
-                            ${esc(item.username)} · ${esc(item.provider)} · ${item.cost} coins
+                            ${esc(item.display_name || item.username)} · ${esc(item.provider)} · ${item.cost} coins
                             ${dur ? ` · ${dur}` : ''}
                             ${statusBadge}
                         </div>
@@ -733,7 +731,7 @@ function renderHistory() {
             <div class="mp-item-title">${esc(item.title)}</div>
             <div class="mp-item-meta">
                 <i class="fa-solid ${statusIcon}" style="color:${statusColor}"></i>
-                ${esc(item.username)} · ${esc(item.status)} · ${esc(item.provider)}
+                ${esc(item.display_name || item.username)} · ${esc(item.status)} · ${esc(item.provider)}
                 ${item.refunded ? ' · <span style="color:var(--mp-accent)">refunded</span>' : ''}
             </div>
         </article>`;

@@ -154,14 +154,14 @@ assert.ok([home.lead, ...home.streams.flatMap((x) => x.takes)].some((k) => k && 
 assert.ok(!await db.get("SELECT 1 FROM rundown_segments WHERE title = 'Filler bit'"), 'a score-2 segment is filler: not kept');
 assert.strictEqual(home.trending[0].slug, 'supermarket-fridges-hacked-in-france');
 assert.strictEqual(home.trending[0].streamers, 2);
-assert.deepStrictEqual(Object.keys(home.streams[0].user).sort(), ['avatar_url', 'display_name', 'id', 'profile_color', 'username'], 'a person is five fields, never a users row');
+assert.deepStrictEqual(Object.keys(home.streams[0].user).sort(), ['avatar_url', 'display_name', 'id', 'profile_color', 'subject_id', 'username'], 'a person is six fields, never a users row');
 assert.ok(home.lead && home.lead.score >= 4, 'the lead is a take scored 4 or 5');
 const fridgeNight = home.streams.find((x) => x.stream_id === s1);
 assert.ok(fridgeNight && fridgeNight.episode && fridgeNight.episode.title === 'The Fridge Files', 'stream by stream: a stream carries its episode');
 assert.ok(home.streams.every((x) => x.takes.length >= 1 && x.takes.length <= 3 && !x.takes.some((k) => k.id === home.lead.id)), 'at most 3 takes a stream, never the lead again');
 assert.ok(home.streams.every((x) => x.takes.every((k, i) => i === 0 || x.takes[i - 1].sec <= k.sec)), 'a stream\'s takes in the order they were said');
 assert.ok(home.streams.some((x) => x.live && x.user.username === 'iZoR_One' && !x.episode), 'a live stream shows what it has so far');
-assert.deepStrictEqual(Object.keys(fridgeNight.user).sort(), ['avatar_url', 'display_name', 'id', 'profile_color', 'username']);
+assert.deepStrictEqual(Object.keys(fridgeNight.user).sort(), ['avatar_url', 'display_name', 'id', 'profile_color', 'subject_id', 'username']);
 const older = await read.streamsFeed({ before: home.streams[0].last_at });
 assert.ok(!older.streams.some((x) => x.stream_id === home.streams[0].stream_id), 'the next page starts after the first stream');
 assert.ok(home.on_air.some((x) => x.user.username === 'iZoR_One' && x.talking_about), 'on air, with what they are talking about');

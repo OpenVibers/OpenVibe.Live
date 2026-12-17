@@ -136,6 +136,8 @@ class WebRTCSFU extends EventEmitter {
         }
 
         const transport = await room.router.createWebRtcTransport(transportOptions);
+        // Its age tells a producer still connecting from a dead one (broadcast-server: viewers wait for a new one).
+        try { transport.appData.createdAt = Date.now(); } catch { /* appData is mediasoup's own object */ }
 
         console.log(`[WebRTC] Transport ${transport.id} (${peerId}) listenIp=${config.mediasoup.listenIp}, announcedIp=${config.mediasoup.announcedIp}`);
 
@@ -155,6 +157,10 @@ class WebRTCSFU extends EventEmitter {
 
         transport.on('icestatechange', (iceState) => {
             console.log(`[WebRTC] Transport ${transport.id} (${peerId}) ICE: ${iceState}`);
+            // A studio's send transport (sfu-peer-N) is up: viewers queued while it connected can watch now.
+            if ((iceState === 'connected' || iceState === 'completed') && String(peerId).startsWith('sfu-')) {
+                this.emit('sfu-ice-connected', { roomId });
+            }
         });
 
         room.transports.set(`${peerId}-${transport.id}`, transport);
@@ -652,7 +658,9 @@ class WebRTCSFU extends EventEmitter {
                 const transport = room.transports.get(tKey);
                 const dtlsState = transport ? transport.dtlsState : 'no-transport';
                 const iceState = transport ? transport.iceState : 'no-transport';
-                return { id, peerId, kind: producer.kind, paused: producer.paused, dtlsState, iceState };
+                const createdAt = transport && transport.appData && transport.appData.createdAt;
+                const ageMs = createdAt ? Date.now() - createdAt : null;
+                return { id, peerId, kind: producer.kind, paused: producer.paused, dtlsState, iceState, ageMs };
             });
     }
 

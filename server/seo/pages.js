@@ -197,7 +197,7 @@ function iso8601Duration(sec) {
 // Returns { title, description, canonicalPath, image, ogType, robots, jsonLd:[...], snapshot }
 // or null to fall through (unknown / private / not found).
 
-async function _pageMeta(routePath, { page = 1, query = null } = {}) {
+async function _pageMeta(routePath, { page = 1, query = null, identity = null } = {}) {
     const p = routePath.replace(/\/+$/, '') || '/';
     const bu = baseUrl();
 
@@ -217,7 +217,7 @@ async function _pageMeta(routePath, { page = 1, query = null } = {}) {
     if ((m = p.match(CHANNEL_PATH_RE))) {
         const section = query && typeof query.section === 'string' ? query.section : '';
         return ['videos', 'clips', 'clips-taken', 'pastes'].includes(section)
-            ? await _channelSectionMeta(m[1], section, page) : await _channelMeta(m[1], page);
+            ? await _channelSectionMeta(m[1], section, page, identity) : await _channelMeta(m[1], page, identity);
     }
     if ((m = p.match(/^\/recap\/(\d+)$/))) return await _recapMeta(parseInt(m[1], 10));
     if (p === '/rundown' || p.startsWith('/rundown/')) return await _rundownMeta(p, query, page);
@@ -250,8 +250,8 @@ function _channelRailHtml(rows, kind) {
         return `<a class="stream-card" href="${esc(url)}"><div class="stream-card-thumb">${thumb}</div><div class="stream-card-info"><div class="stream-card-title">${esc(title)}</div><time class="stream-card-streamer muted" datetime="${esc(when || '')}">${esc(_day(row.created_at) || '')}</time></div></a>`;
     }).join('');
 }
-async function _channelSectionMeta(username, section, page) {
-    const acct = await _channelAccount(username);
+async function _channelSectionMeta(username, section, page, identity) {
+    const acct = await _channelAccount(username, identity);
     if (!acct || acct.banned) return null;
     page = Math.min(CHANNEL_MAX_PAGE, Math.max(1, Math.floor(Number(page) || 1)));
     const offset = (page - 1) * CHANNEL_PAGE_SIZE;
@@ -290,11 +290,13 @@ const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
 /** The account behind /@<name>: its channel row, or just the account when it has none yet. */
-async function _channelAccount(username) {
+async function _channelAccount(username, identity) {
     let ch = null;
-    try { ch = await db.getChannelByUsername(username); } catch { ch = null; }
+    try { ch = identity ? await db.getPublicChannelByUserId(identity.userId) : await db.getChannelByUsername(username); } catch { ch = null; }
     let user = null;
-    try { user = await db.getUserById(ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id); } catch { user = null; }
+    try { user = await db.getUserById(identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id); } catch { user = null; }
+    if (identity && (!user || user.username.toLowerCase() !== username.toLowerCase()
+        || (ch && (ch.user_id !== identity.userId || ch.username.toLowerCase() !== username.toLowerCase())))) return null;
     if (!ch && !user) return null;
     // The links a viewer can follow the channel on (its OpenVibe profile, the platforms it restreams to, and
     // the links the streamer saved): the same list the channel page renders as pills, for the Markdown twin.
@@ -314,8 +316,8 @@ async function _channelAccount(username) {
     };
 }
 
-async function _channelMeta(username, page = 1) {
-    const acct = await _channelAccount(username);
+async function _channelMeta(username, page = 1, identity) {
+    const acct = await _channelAccount(username, identity);
     if (!acct) return null;
     page = Math.min(CHANNEL_MAX_PAGE, Math.max(1, Math.floor(Number(page) || 1)));
     const name = acct.displayName;
@@ -379,16 +381,16 @@ async function _channelMeta(username, page = 1) {
             creator: { '@type': 'Person', name: clean(name, 80), url: abs(basePath) },
         });
     }
-    if (vods.length) {
-        ld.push({
-            '@context': 'https://schema.org', '@type': 'ItemList', name: `${name}'s videos${page > 1 ? `, page ${page}` : ''}`,
-            itemListElement: vods.map((v, i) => ({ '@type': 'ListItem', position: offset + i + 1, url: videoUrl('vod', v.id, null, v.watch_id), name: clean(v.title || 'Stream recording', 110) })),
-        });
-    }
-    for (const [heading, rows, kind] of [['Clips', clips, 'clip'], ['Clips taken', taken, 'clip'], ['Pastes', pastes, 'paste']]) {
-        if (!rows.length) continue;
-        ld.push({ '@context': 'https://schema.org', '@type': 'ItemList', name: `${name}'s ${heading.toLowerCase()}`,
-            itemListElement: rows.map((row, i) => ({ '@type': 'ListItem', position: i + 1, url: abs(kind === 'paste' ? pasteHref(row.slug) : videoUrl('clip', row.id, null, row.watch_id)), name: clean(row.title || heading, 110) })) });
+    const mediaRows = [
+        ...vods.map((v) => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'Stream recording' })),
+        ...[['Clips', clips], ['Clips taken', taken], ['Pastes', pastes]].flatMap(([, rows]) => rows.map((row) => ({
+            url: row.slug && row.slug !== undefined && !row.watch_id && !row.id ? pasteHref(row.slug) : (row.slug && pasteHref(row.slug)) || videoUrl('clip', row.id, null, row.watch_id),
+            name: row.title || 'Untitled media',
+        }))),
+    ].filter((r) => r && r.url);
+    if (mediaRows.length) {
+        ld.push({ '@context': 'https://schema.org', '@type': 'ItemList', name: `${name}'s media${page > 1 ? `, page ${page}` : ''}`,
+            itemListElement: mediaRows.map((row, i) => ({ '@type': 'ListItem', position: (page - 1) * CHANNEL_PAGE_SIZE + i + 1, url: abs(row.url), name: clean(row.name, 110) })) });
     }
     ld.push(_breadcrumb([{ name: 'Home', url: '/' }, { name, url: basePath }, ...(page > 1 ? [{ name: `Videos, page ${page}`, url: canonicalPath }] : [])]));
 
@@ -442,6 +444,7 @@ async function _channelMeta(username, page = 1) {
         playerShape: page === 1 && liveNow && !acct.banned ? require('../streaming/live-shape').liveShape(liveNow.thumbnail_url) : null,
         // The channel's own data starts with the page too (CHANNEL_EARLY), and an offline channel's picture with it.
         channelEarly: page === 1 && !acct.banned,
+        channelSubject: identity?.subject,
         heroImage: page === 1 && !liveNow && !acct.banned && acct.offlineImage ? acct.offlineImage : null,
         rails: page === 1 ? {
             'ch-vods-grid': _channelRailHtml(vods, 'vod'),
@@ -542,13 +545,13 @@ async function _rundownMeta(p, query, page = 1) {
         if (page === 1) {
             try { todayHtml = require('../rundown/today').ssrHtml(await require('../rundown/today').get(new Date().toISOString().slice(0, 10))); } catch { todayHtml = ''; }
         }
-        const body = feed ? `<header class="rd-mast"><h1 class="rd-title">The Rundown</h1><p class="rd-tagline">${esc(desc)}</p></header>${todayHtml}<main class="rd-ssr-feed"><h2 class="rd-h2">Latest takes</h2>${takes.map((s) => `<article class="rd-card rd-take"><p class="rd-meta">${esc(s.user && (s.user.display_name || s.user.username) || '')} · ${esc(s.topic && s.topic.title || '')}</p><h3 class="rd-h3">${esc(s.title)}</h3><p class="rd-what">${esc((s.quotes && s.quotes[0] && s.quotes[0].text) || s.what || '')}</p></article>`).join('')}<h2 class="rd-h2">Episodes</h2>${episodes.map((e) => `<article class="rd-card rd-episode"><h3 class="rd-h3"><a href="/rundown/e/${Number(e.stream_id)}">${esc(e.title)}</a></h3><p class="rd-logline">${esc(e.logline || '')}</p></article>`).join('')}${feed.next_page ? `<a class="rd-next" rel="next" href="/rundown?page=${feed.next_page}">More takes and episodes</a>` : ''}</main>` : null;
+        const body = feed ? `<header class="rd-mast"><h1 class="rd-title">The Rundown</h1><p class="rd-tagline">${esc(desc)}</p></header>${todayHtml}<main class="rd-ssr-feed"><h2 class="rd-h2">Latest takes</h2>${takes.map((s) => `<article class="rd-card rd-take"><p class="rd-meta">${esc(s.user && (s.user.display_name || s.user.username) || '')} · ${esc(s.topic && s.topic.title || '')}</p><h3 class="rd-h3"><a href="/rundown/e/${s.stream_id}#rd-take-${s.id}">${esc(s.title)}</a></h3><p class="rd-what">${esc((s.quotes && s.quotes[0] && s.quotes[0].text) || s.what || '')}</p></article>`).join('')}<h2 class="rd-h2">Episodes</h2>${episodes.map((e) => `<article class="rd-card rd-episode"><h3 class="rd-h3"><a href="/rundown/e/${Number(e.stream_id)}">${esc(e.title)}</a></h3><p class="rd-logline">${esc(e.logline || '')}</p></article>`).join('')}${feed.next_page ? `<a class="rd-next" rel="next" href="/rundown?page=${feed.next_page}">More takes and episodes</a>` : ''}</main>` : null;
         return { ...base, title: `${title} | ${SITE_NAME}`, description: desc, canonicalPath: page > 1 ? `/rundown?page=${page}` : '/rundown', robots: 'index,follow', rundownBody: body,
             jsonLd: [seo.jsonLd.webPage({ type: 'CollectionPage', name: title, url: abs('/rundown'), description: desc }),
                 ...(takes.length ? [seo.jsonLd.itemList('Latest takes', takes.map((s) => ({ name: clean(s.title, 110), url: abs(`/rundown/e/${s.stream_id}#rd-take-${s.id}`) })))] : []),
                 ...(episodes.length ? [seo.jsonLd.itemList('Latest episodes', episodes.map((e) => ({ name: clean(e.title, 110), url: abs(`/rundown/e/${e.stream_id}`) })))] : []),
                 _breadcrumb(crumbs)],
-            snapshot: page === 1 ? _detailSnapshot({ title: 'The Rundown', byline: topics.length ? `Trending: ${topics.slice(0, 6).join(', ')}` : null, desc, overview: eps.slice(0, 6).map((e) => e.title).join(' · ') || null, transcript: null, canonicalPath: '/rundown', watchLabel: 'Open The Rundown' }) : null };
+            snapshot: page === 1 && body ? body : null };
     }
     if (p === '/rundown/topics') {
         const plain = await _rundownMeta('/rundown', null);
@@ -696,7 +699,9 @@ async function _homeMeta() {
     // Rich JSON-LD: WebSite + one ItemList per section of the snapshot, named by that section's visible
     // heading (structured data names what a visitor sees; the browser check compares them).
     const itemList = (name, items) => seo.jsonLd.itemList(name, items.slice(0, 10).map((it) => ({ url: abs(it.url), name: clean(it.name, 110) })));
-    const lists = [['Live now', liveItems], ['Recent VODs', vodItems], ['Recent clips', clipItems]].filter(([, items]) => items.length).map(([n, items]) => itemList(n, items));
+    const mediaSections = [['Live now', liveItems], ['Recent VODs', vodItems], ['Recent clips', clipItems]];
+    const shownMedia = mediaSections.find(([, items]) => items.some((it) => it && it.url));
+    const lists = shownMedia ? [itemList(shownMedia[0], shownMedia[1])] : [];
     const jsonLd = [
         seo.jsonLd.website({ name: SITE_NAME, url: baseUrl(), description: clean(description, 300) }),
         {
@@ -712,6 +717,8 @@ async function _homeMeta() {
                 'Live chat, VODs, clips and restreaming to Twitch, YouTube and Kick',
                 'Open source and community run',
             ],
+            isAccessibleForFree: true,
+            offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD', availability: 'https://schema.org/InStock', url: baseUrl() },
         },
         // The OpenVibe organisation every site names (openvibe-shared/seo); sameAs is how a search
         // engine learns these properties are one brand rather than unrelated sites sharing a name.
@@ -960,7 +967,7 @@ const PLAYER_PRELOAD = {
 // OpenRestream's), no ?stream= choice, a page in front, a browser with WebSocket and WebRTC.
 const VIEWER_EARLY = "function(d){try{var L=d&&(d.streams||(d.stream?[d.stream]:[])).filter(function(s){return s&&s.is_live});if(!L||L.length!==1||/[?&]stream=/.test(location.search)||!window.WebSocket||!window.RTCPeerConnection||document.visibilityState==='hidden')return;var s=L[0];if(s.protocol!=='webrtc'||(s.endpoint&&s.endpoint.signalingUrl))return;try{import('/js/vendor/mediasoup-client-3.18.7.min.js').catch(function(){})}catch(x){}var url=(location.protocol==='https:'?'wss':'ws')+'://'+location.hostname+(location.port?':'+location.port:'')+'/ws/broadcast?streamId='+s.id+'&role=viewer&token=',w=new WebSocket(url),k=E.ws={url:url,ws:w,at:Date.now(),buf:[],openAt:0,watchAt:0};w.onopen=function(){k.openAt=performance.now()};w.onmessage=function(e){var t='';try{t=JSON.parse(e.data).type}catch(x){}k.buf.push({ev:e,t:performance.now(),answered:!k.watchAt&&t==='broadcaster-ready'});if(!k.watchAt&&(t==='broadcaster-ready'||t==='welcome')){w.send('{\"type\":\"watch\"}');k.watchAt=Date.now()}};setTimeout(function(){if(E.ws===k){delete E.ws;try{w.close()}catch(x){}}},20000)}catch(x){}}";
 
-const CHANNEL_EARLY = `<script>(function(){try{var m=/^\\/@([A-Za-z0-9_]{3,24})\\/?$/.exec(location.pathname);if(!m||!window.fetch)return;try{if(localStorage.getItem('token')||localStorage.getItem('ov_token'))return}catch(e){return}if(/(?:^|; )ov_token=/.test(document.cookie))return;var u=m[1],E=window.__ovEarly=window.__ovEarly||{},a=Date.now();function g(p){E[p]={at:a,p:fetch('/api'+p,{headers:{'Content-Type':'application/json'}}).then(function(r){return r.ok?r.json():null}).catch(function(){return null})};return E[p].p}var c=g('/streams/channel/'+u+'?vodLimit=12&vodOffset=0&clipLimit=12&clipOffset=0');g('/streams/channel/'+encodeURIComponent(u)+'/popular');c.then(${VIEWER_EARLY})}catch(e){}})();</script>`;
+const CHANNEL_EARLY = `<script>(function(){try{var m=/^\\/@([A-Za-z0-9_]{3,24})\\/?$/.exec(location.pathname);if(!m||!window.fetch)return;try{if(localStorage.getItem('token')||localStorage.getItem('ov_token'))return}catch(e){return}if(/(?:^|; )ov_token=/.test(document.cookie))return;var u=m[1],b=document.querySelector&&document.querySelector('meta[name="ov-channel-subject"]'),s=b&&b.content,E=window.__ovEarly=window.__ovEarly||{},a=Date.now();function g(p){E[p]={at:a,p:fetch('/api'+p,{headers:{'Content-Type':'application/json'}}).then(function(r){return r.ok?r.json():null}).catch(function(){return null})};return E[p].p}var c=g('/streams/channel/'+(s?'by-subject/'+encodeURIComponent(s):u)+'?vodLimit=12&vodOffset=0&clipLimit=12&clipOffset=0');g('/streams/channel/'+encodeURIComponent(u)+'/popular');c.then(${VIEWER_EARLY})}catch(e){}})();</script>`;
 
 function _headBlock(meta) {
     const canonical = abs(meta.canonicalPath || '/');
@@ -980,6 +987,7 @@ function _headBlock(meta) {
         parts.push(`<meta property="video:duration" content="${meta.video.duration}">`);
     }
     if (meta.snapshot) parts.push(NOJS_STYLE);
+    if (meta.channelSubject) parts.push(`<meta name="ov-channel-subject" content="${esc(meta.channelSubject)}" data-channel="${esc(meta.channelUsername)}">`);
     if (meta.channelEarly) parts.push(CHANNEL_EARLY);
     // An offline channel's picture is preloaded as the page will ask for it: its sized copies (offline-sizes.js), so a
     // phone fetches one ~100 KB copy, once, instead of the ~300 KB upload.
@@ -1212,9 +1220,10 @@ async function middleware(req, res, next) {
     const key = combo ? `${p}?${combo}` : (section ? `${p}?section=${section}${page > 1 ? `&page=${page}` : ''}` : (page > 1 ? `${p}?page=${page}` : p));
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
+    const noStore = req.liveIdentity || req.liveLocalProfile;
     const send = (html, ttl) => {
         setRobotsHeader(res, html);
-        res.set('Cache-Control', `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
+        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
         res.set('Link', seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
@@ -1225,17 +1234,17 @@ async function middleware(req, res, next) {
         // Check for a changed index.html before trusting the page cache: a cache hit would otherwise
         // skip the check and keep serving pages that point at the previous asset versions.
         _base();
-        const cached = _cacheGet(key);
+        const cached = noStore ? null : _cacheGet(key);
         if (cached) {
             if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, cached.ttl);
             _cache.delete(key);
         }
-        const meta = await _pageMeta(p, { page, query: req.query });
+        const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
         const html = render(meta, p);
         if (!html) return next();
         const ttl = meta.cacheTtlMs || CACHE_TTL_MS;
-        _cacheSet(key, html, ttl);
+        if (!noStore) _cacheSet(key, html, ttl);
         return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl);
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);
@@ -1244,4 +1253,7 @@ async function middleware(req, res, next) {
 }
 
 // _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
-module.exports = { CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+function invalidateChannels() {
+    for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
+}
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

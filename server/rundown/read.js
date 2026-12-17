@@ -87,12 +87,14 @@ async function thumbnailsFor(rows) {
 }
 
 function person(u) {
-    return u ? { id: Number(u.id), username: u.username, display_name: u.display_name || u.username, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null } : null;
+    return u ? { id: Number(u.id), subject_id: u.subject_id || null, username: u.username, display_name: u.display_name || u.username, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null } : null;
 }
 async function people(ids) {
     const list = [...new Set(ids.map(Number).filter(Boolean))];
     if (!list.length) return new Map();
-    const rows = await db.all('SELECT id, username, display_name, avatar_url, profile_color FROM users WHERE id = ANY(?)', [list]);
+    const rows = await db.all(`SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color,
+        (SELECT min(l.subject_id) FROM linked_accounts l WHERE l.service = 'network' AND l.user_id = u.id HAVING count(*) = 1) AS subject_id
+        FROM users u WHERE u.id = ANY(?)`, [list]);
     return new Map(rows.map((r) => [Number(r.id), person(r)]));
 }
 async function topicsById(ids) {
@@ -383,9 +385,11 @@ async function episode(streamId, { viewer = null } = {}) {
 }
 
 /** A streamer's own page: their episodes, topics, lines and the crossovers (takes that name them). */
-async function streamer(username, { viewer = null } = {}) {
+async function streamer(username, { viewer = null, userId = null } = {}) {
     const v = who(viewer);
-    const u = await db.get('SELECT id, username, display_name, avatar_url, profile_color FROM users WHERE lower(username) = lower(?)', [String(username || '').replace(/^@/, '').slice(0, 64)]);
+    const columns = 'id, username, display_name, avatar_url, profile_color';
+    const u = userId !== null ? await db.get(`SELECT ${columns} FROM users WHERE id = ?`, [userId])
+        : await db.get(`SELECT ${columns} FROM users WHERE lower(username) = lower(?)`, [String(username || '').replace(/^@/, '').slice(0, 64)]);
     if (!u) return null;
     const out = !!await db.get('SELECT 1 FROM arena_opt_outs WHERE user_id = ?', [u.id]);
     const mine = v.userId != null && Number(v.userId) === Number(u.id);
