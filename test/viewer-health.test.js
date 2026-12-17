@@ -19,7 +19,9 @@
  *   I. A picture stuck on screen while frames decode.
  *   J. The source, not the viewer (12-16): a paused camera, a dead producer or a source that sends nothing is waited
  *      for, not recovered from.
- *   K. Repeated restarts slow the ladder down; a viewer far behind live gets a fresh transport.
+ *   K. Repeated restarts slow the ladder down; a viewer far behind live gets a fresh transport — measured on the
+ *      frames since the previous sample, and with one cooldown for as long as the viewer stays on.
+ *   L. The player keeps one monitor for as long as the viewer session lives.
  *
  *   node test/viewer-health.test.js
  */
@@ -304,6 +306,23 @@ check('C3 how far behind live: the jitter-buffer sum over the frames it was coun
     assert.equal(msg.data.jitterBufferEmittedCount, 668);
 });
 
+check('C4 how far behind live now: the frames since the previous sample, not the average since the stream started', () => {
+    const before = { jitterBufferDelay: 24.31, jitterBufferEmittedCount: 638 };
+    assert.equal(Math.round(VH.delayMs({ jitterBufferDelay: 24.43, jitterBufferEmittedCount: 668 }, before)), 4,
+        '0.12 s more over 30 frames is 4 ms a frame');
+    // An hour at 30 ms a frame, then one second at 3 s: the average says 31 ms, the last second says 3,000.
+    const hour = { jitterBufferDelay: 3240, jitterBufferEmittedCount: 108000 };
+    const now = { jitterBufferDelay: 3240 + 90, jitterBufferEmittedCount: 108000 + 30 };
+    assert.equal(Math.round(VH.bufferMs(now)), 31);
+    assert.equal(Math.round(VH.delayMs(now, hour)), 3000);
+    assert.equal(VH.delayMs(now, null), null, 'the first sample has nothing to compare with');
+    assert.equal(VH.delayMs(now, now), null, 'no frame emitted since: nothing to measure');
+    assert.equal(VH.delayMs(hour, now), null, 'the sums went down: a new receiver counts from zero');
+    assert.equal(VH.delayMs({ jitterBufferDelay: 24.43 }, before), null, 'the sum alone says nothing');
+    assert.equal(VH.buildTelemetry({ streamId: 1, stats: {}, delayMs: 3000 }).data.delayMs, 3000, 'the telemetry carries what was measured');
+    assert.equal(VH.buildTelemetry({ streamId: 1, stats: {} }).data.delayMs, null);
+});
+
 // ── D: the report the viewer copies ─────────────────────────────────────────────────────────────
 check('D1 the report names the stream, the codec, the decoder, the sample and the steps', () => {
     const text = VH.buildDebugReport({
@@ -433,9 +452,17 @@ check('E7 the server reads the same number, and a freeze says why the player was
     }, 6000);
     assert.equal(seen.hold, 'source-gone');
     assert.equal(seen.bufferMs, 20);
+    assert.equal(seen.delayMs, null, 'a player that did not measure it sends nothing');
     assert.ok(seen.detail.includes('bufferMs=20'));
     assert.ok(seen.detail.includes('path=udp/relay'));
     assert.ok(seen.detail.includes('rttMs=85'));
+    // The player's own measurement (the frames since its previous sample) is what the log line shows as the delay.
+    const measured = tracker.observe({
+        framesDecoded: 40, packetsReceived: 450, jitterBufferDelay: 2, jitterBufferEmittedCount: 100, delayMs: 3000,
+    }, 11000);
+    assert.equal(measured.delayMs, 3000);
+    assert.ok(measured.detail.includes('delayMs=3000'), measured.detail);
+    assert.ok(measured.detail.includes('bufferMs=20'), 'next to the average since the stream started');
 });
 
 // ── F: the server's keyframe asks, and what it answers when there is nothing to ask ────────
@@ -805,17 +832,27 @@ function hiddenRig({ framesMove }) {
     // that died under the viewer, or a source that sent nothing — and the viewer spent the time restarting transports
     // and rebuilding its session for nothing) ──
     const sourceRig = (over = {}) => {
-        const r = { t: 0, packets: 0, frames: 10, sent: [], restarts: 0, rebuilds: 0, catchUps: 0, sample: {} };
+        const r = { t: 0, packets: 0, frames: 10, sent: [], restarts: 0, rebuilds: 0, catchUps: 0, sample: {}, jitter: { delay: 0, count: 0 } };
         r.mon = VH.createMonitor(Object.assign({
             now: () => r.t,
             isHidden: () => false,
-            getReceiver: () => ({ getStats: async () => new Map([['v', Object.assign({ type: 'inbound-rtp', kind: 'video', packetsReceived: r.packets, framesDecoded: r.frames }, r.sample)]]) }),
+            getReceiver: () => ({ getStats: async () => new Map([['v', Object.assign({
+                type: 'inbound-rtp', kind: 'video', packetsReceived: r.packets, framesDecoded: r.frames,
+                jitterBufferDelay: r.jitter.delay, jitterBufferEmittedCount: r.jitter.count,
+            }, r.sample)]]) }),
             send: (m) => r.sent.push(m),
             restartTransport: () => { r.restarts++; },
             rebuild: () => { r.rebuilds++; },
             catchUp: () => { r.catchUps++; },
         }, over));
-        r.step = async (ms, { packets = 50, frames = 0 } = {}) => { r.t += ms; r.packets += packets; r.frames += frames; await r.mon.poll(); };
+        // behindMs: how long the frames of this step waited in the jitter buffer (what the browser's sums grow by).
+        r.step = async (ms, { packets = 50, frames = 0, behindMs = 0 } = {}) => {
+            r.t += ms; r.packets += packets; r.frames += frames;
+            r.jitter.count += frames; r.jitter.delay += frames * behindMs / 1000;
+            await r.mon.poll();
+        };
+        // What the player does when the server hands it a fresh transport: the same monitor, its receiver's sums from zero.
+        r.freshTransport = (opts) => { r.packets = 0; r.frames = 0; r.jitter = { delay: 0, count: 0 }; return r.mon.retarget(opts); };
         r.asks = () => r.sent.filter((m) => m && m.type === 'sfu-viewer-keyframe').length;
         r.telemetry = () => r.sent.filter((m) => m && m.type === 'sfu-viewer-telemetry').pop();
         return r;
@@ -886,19 +923,17 @@ function hiddenRig({ framesMove }) {
     // ── K. Repeated restarts, and a viewer far behind live ──
     await checkAsync('K1 far behind live while the picture moves: one fresh transport, and not again for two minutes', async () => {
         const r = sourceRig();
-        r.sample = { jitterBufferDelay: 30, jitterBufferEmittedCount: 100 };   // 300 ms a frame
         r.mon.connected();
-        for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30 });
-        assert.equal(r.catchUps, 0, '300 ms behind is not far (the worst seen in two days was 455 ms)');
-        r.sample = { jitterBufferDelay: 400, jitterBufferEmittedCount: 100 };  // 4 s a frame
-        for (let i = 0; i < 2; i++) await r.step(1000, { frames: 30 });
+        for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30, behindMs: 300 });
+        assert.equal(r.catchUps, 0, '300 ms behind is not far');
+        for (let i = 0; i < 2; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
         assert.equal(r.catchUps, 0, 'two samples are not yet a pattern');
-        await r.step(1000, { frames: 30 });
+        await r.step(1000, { frames: 30, behindMs: 4000 });
         assert.equal(r.catchUps, 1, 'three samples in a row: a fresh transport brings it to the live edge');
         assert.equal(r.restarts, 0, '…and it is not counted as a failed recovery');
-        for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30 });
+        for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
         assert.equal(r.catchUps, 1, 'not again inside two minutes');
-        for (let i = 0; i < 115; i++) await r.step(1000, { frames: 30 });
+        for (let i = 0; i < 115; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
         assert.equal(r.catchUps, 2, 'after two minutes it may do it again');
         assert.equal(r.asks() + r.restarts + r.rebuilds, 0, 'a moving picture never climbs the ladder');
     });
@@ -928,6 +963,133 @@ function hiddenRig({ framesMove }) {
         assert.equal(r.rebuilds, 0, 'not before 8 s');
         await r.step(1000);
         assert.equal(r.rebuilds, 1, '8 s of a still picture on a restarted transport rebuilds the session');
+    });
+    await checkAsync('K4 the average since the stream started is not the delay: an hour at 30 ms, then 3 s', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        r.jitter = { delay: 3240, count: 108000 };   // an hour at 30 ms a frame
+        await r.step(0);
+        for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30, behindMs: 30 });
+        assert.equal(r.catchUps, 0);
+        for (let i = 0; i < 3; i++) await r.step(1000, { frames: 30, behindMs: 3000 });
+        const average = VH.bufferMs({ jitterBufferDelay: r.jitter.delay, jitterBufferEmittedCount: r.jitter.count });
+        assert.ok(average < 100, `the session average is still ${Math.round(average)} ms`);
+        assert.equal(r.catchUps, 1, 'the last three samples were 3 s behind: a fresh transport');
+        assert.equal(r.mon.delayMs, 3000, 'and the monitor says what it measured');
+        for (let i = 0; i < 2; i++) await r.step(1000, { frames: 30, behindMs: 3000 });   // the telemetry goes out every 5 s
+        assert.equal(r.catchUps, 1, 'the cooldown holds');
+        assert.equal(r.telemetry().data.delayMs, 3000, 'and the measurement goes to the server');
+    });
+    await checkAsync('K5 a catch-up restarts the transport, and the fresh one does not begin with a new cooldown', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        for (let i = 0; i < 5; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
+        assert.equal(r.catchUps, 1);
+        // The server hands the player a fresh transport: the same monitor is pointed at it, its sums start from zero.
+        assert.equal(r.freshTransport({ startStage: 0 }), true);
+        for (let i = 0; i < 60; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
+        assert.equal(r.catchUps, 1, 'still far behind a minute later: no second fresh transport inside two minutes');
+        for (let i = 0; i < 60; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
+        assert.equal(r.catchUps, 2, 'two minutes after the first one it may do it again');
+    });
+    await checkAsync('K6 a fresh transport starts its ladder where a new monitor\'s would, and the steps are kept', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        await r.step(0, { frames: 30 });
+        for (let i = 0; i < 40; i++) await r.step(1000);   // frozen: three asks, a restart, a rebuild
+        assert.deepEqual([r.asks(), r.restarts, r.rebuilds], [3, 1, 1]);
+        // The ladder asked for the restart: the fresh transport goes straight to the rebuild step.
+        r.freshTransport({ startStage: 2, restarts: 0 });
+        assert.equal(r.mon.ladder.connected, false, 'nothing is judged until its stats arrive');
+        await r.step(0);
+        for (let i = 0; i < 7; i++) await r.step(1000);
+        assert.equal(r.asks(), 3, 'no keyframe asks: they were spent on the old transport');
+        assert.equal(r.rebuilds, 1, 'not before 8 s');
+        await r.step(1000);
+        assert.equal(r.rebuilds, 2, '8 s of a still picture on the fresh transport rebuilds the session');
+        assert.ok(r.mon.steps.some((s) => /rebuilt the viewer session/.test(s)), 'the steps of the transport before are still in the report');
+        // A viewer that keeps needing restarts gets more time on the next fresh transport.
+        r.freshTransport({ startStage: 2, restarts: 2 });
+        await r.step(0);
+        for (let i = 0; i < 31; i++) await r.step(1000);
+        assert.equal(r.rebuilds, 2, 'two restarts lately: 32 s before the next rebuild, not 8');
+        await r.step(1000);
+        assert.equal(r.rebuilds, 3);
+    });
+    await checkAsync('K7 a fresh transport after a catch-up starts the ladder from its first step', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        for (let i = 0; i < 5; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
+        assert.equal(r.catchUps, 1);
+        r.freshTransport({ startStage: 0 });
+        for (let i = 0; i < 7; i++) await r.step(1000);
+        assert.equal(r.asks(), 3, 'a picture that does not arrive on the fresh transport is asked for a keyframe first');
+        assert.equal(r.restarts, 0, 'and only then is it restarted');
+        await r.step(1000);
+        assert.equal(r.restarts, 1);
+    });
+    await checkAsync('K8 a sample still being read from the transport that was just replaced is not used', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        await r.step(0, { frames: 30 });
+        r.packets += 50; r.frames += 30;
+        const pending = r.mon.poll();   // its getStats has not answered yet
+        r.freshTransport({ startStage: 0 });
+        await pending;
+        assert.equal(r.mon.lastStats, null, 'the replaced transport\'s sample is dropped');
+        assert.equal(r.mon.ladder.connected, false, 'and it does not connect the ladder');
+        await r.step(0);
+        assert.equal(r.mon.ladder.connected, true, 'the fresh transport\'s first sample does');
+        r.mon.stop();
+        assert.equal(r.mon.retarget({}), false, 'a stopped monitor is not pointed at a transport');
+        assert.equal(r.mon.stopped, true);
+    });
+
+    // ── L. The player: one monitor for as long as the viewer session lives (12-17) ──
+    const playerSrc = fs.readFileSync(path.join(__dirname, '../public/js/stream-player.js'), 'utf8');
+    const playerFn = (name) => {
+        const at = playerSrc.search(new RegExp(`\\n(async )?function ${name}\\(`));
+        assert.ok(at >= 0, `${name} is there`);
+        let i = playerSrc.indexOf(') {', at) + 2, depth = 0;   // the body's brace (a parameter may default to {})
+        for (; i < playerSrc.length; i++) { if (playerSrc[i] === '{') depth++; else if (playerSrc[i] === '}' && --depth === 0) break; }
+        return playerSrc.slice(at, i + 1);
+    };
+    check('L1 the player keeps one monitor across transports', () => {
+        const created = [];
+        const ctx = {
+            window: { OVViewerHealth: { createMonitor: (options) => {
+                created.push(options);
+                return { started: 0, retargets: [], stopped: false, start() { this.started++; }, retarget(o) { this.retargets.push(o); return true; } };
+            } } },
+            player: null,
+        };
+        vm.createContext(ctx);
+        vm.runInContext(`${playerFn('_monitorForTransport')}\nthis._monitorForTransport = _monitorForTransport;`, ctx);
+        const t1 = { id: 1 }, t2 = { id: 2 };
+        ctx.player = { _sfuRecvTransport: t1 };
+        const first = ctx._monitorForTransport(t1, () => ({ startStage: 0, restarts: 0 }));
+        assert.ok(first, 'the first transport gets a monitor');
+        assert.equal(created.length, 1);
+        assert.equal(first.started, 1, 'and it is started');
+        assert.equal(ctx._monitorForTransport(t1, () => ({})), null, 'the same transport again: nothing to do');
+        assert.equal(ctx._monitorForTransport(t2, () => ({})), null, 'a transport that is not the player\'s current one is not watched');
+        ctx.player._sfuRecvTransport = t2;
+        const second = ctx._monitorForTransport(t2, () => ({ startStage: 2, restarts: 1 }));
+        assert.strictEqual(second, first, 'a fresh transport is pointed out to the monitor that is already watching');
+        assert.equal(created.length, 1, 'no second monitor');
+        assert.deepEqual(first.retargets, [{ startStage: 2, restarts: 1 }]);
+        // A session whose monitor was stopped (the viewer left) starts a new one.
+        first.stopped = true;
+        ctx.player._sfuRecvTransport = { id: 3 };
+        const third = ctx._monitorForTransport(ctx.player._sfuRecvTransport, () => ({ startStage: 0 }));
+        assert.notStrictEqual(third, first);
+        assert.equal(created.length, 2);
+    });
+    check('L2 a fresh transport does not stop the monitor; a rebuilt session does', () => {
+        const ready = playerFn('handleSfuViewerReady');
+        assert.ok(!/if \(player\._viewerHealth\) \{ try \{ player\._viewerHealth\.stop\(\)/.test(ready), 'the monitor of the previous transport stays');
+        assert.ok(/_monitorForTransport\(recvTransport, \(\) => \(\{/.test(ready), 'the fresh transport is pointed out to it');
+        assert.ok(/rebuild: \(\) => \{[\s\S]{0,300}?_viewerHealth\?\.stop\(\)/.test(ready), 'a rebuilt session stops the monitor that watched the old one');
     });
 
     if (failures) {

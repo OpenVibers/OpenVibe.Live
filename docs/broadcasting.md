@@ -187,7 +187,9 @@ back), and each method plugs in an adapter.
   (`hold=source-paused|source-black|source-gone|source-silent`). The server tells it at once when a producer goes
   under a viewer — watch the current one, or the source is unavailable — instead of leaving it to find out from a
   keyframe ask that has nothing to ask. A session that keeps needing a fresh transport gets more time before the
-  next one, and a viewer far behind the live edge (over 1.5 s in the jitter buffer, three samples running) gets one.
+  next one, and a viewer far behind the live edge (frames waiting over 1.5 s in the jitter buffer, three samples running)
+  gets one — measured on the frames since the previous sample, and never more often than every two minutes for as
+  long as the viewer stays on the stream.
 
 Every case above is exercised on a playback rig (a real channel page in Chrome, its stream pointed at a local live
 source): switching away for 25 s with and without sound, a 20 s network drop while away, and the page frozen and

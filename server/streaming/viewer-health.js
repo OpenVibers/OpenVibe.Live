@@ -48,10 +48,12 @@ const num = (v) => (typeof v === 'number' && isFinite(v) ? v : null);
 const str = (v, max = 64) => (typeof v === 'string' ? v.slice(0, max) : '');
 
 /**
- * How long, on average, a frame sat in the viewer's jitter buffer, in ms: how far behind live that viewer is.
+ * How long, on average, a frame sat in the viewer's jitter buffer since the receiver was created, in ms.
  * `jitterBufferDelay` is the SUM over every frame (seconds) and `jitterBufferEmittedCount` the number of frames, so the
  * sum on its own says nothing: 24 s over 668 frames is 37 ms a frame, not 24 s late (the 48 h to 2026-12-17 logged the
- * sum as if it were the delay). Null when the browser does not report the counts.
+ * sum as if it were the delay). It is an average over the whole session, so it is not how far behind live the viewer
+ * is now: that is the `delayMs` the player measures (the frames since its previous sample). Null when the browser
+ * does not report the counts.
  */
 function bufferMs(sample) {
     const s = sample && typeof sample === 'object' ? sample : {};
@@ -75,6 +77,8 @@ function normalize(sample) {
         jitter: num(s.jitter),
         jitterBufferDelay: num(s.jitterBufferDelay),
         jitterBufferEmittedCount: num(s.jitterBufferEmittedCount),
+        // How far behind live the player measured at this sample, in ms (null when it could not).
+        delayMs: num(s.delayMs),
         frameWidth: num(s.frameWidth),
         frameHeight: num(s.frameHeight),
         rttMs: num(s.rttMs),
@@ -109,12 +113,12 @@ class ViewerTracker {
      */
     observe(sample, now = Date.now()) {
         const s = normalize(sample);
-        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, bufferMs: bufferMs(s) };
+        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, bufferMs: bufferMs(s), delayMs: s.delayMs };
         const prev = this.last;
         this.last = { ...s, at: now };
         // What tells a decoder waiting for a keyframe (no keyframe decoded) from one that cannot keep up (keyframes
         // decoded, frames still not arriving), and how the viewer's media reaches the server (udp/host, tcp/relay …).
-        const more = `bufferMs=${out.bufferMs ?? '?'} keyFramesDecoded=${s.keyFramesDecoded ?? '?'} framesReceived=${s.framesReceived ?? '?'} framesDiscarded=${s.framesDiscarded ?? '?'} path=${s.path || '?'} rttMs=${s.rttMs ?? '?'}`;
+        const more = `delayMs=${s.delayMs ?? '?'} bufferMs=${out.bufferMs ?? '?'} keyFramesDecoded=${s.keyFramesDecoded ?? '?'} framesReceived=${s.framesReceived ?? '?'} framesDiscarded=${s.framesDiscarded ?? '?'} path=${s.path || '?'} rttMs=${s.rttMs ?? '?'}`;
 
         // The player saw a freeze: that is the strongest signal, and it counts each freeze once.
         const cf = s.freezeCount;
