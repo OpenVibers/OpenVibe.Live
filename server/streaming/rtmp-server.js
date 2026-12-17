@@ -128,18 +128,26 @@ class RTMPServer extends EventEmitter {
             const parts = streamPath.split('/');
             const streamKey = parts[parts.length - 1];
 
-            if (!streamPath.startsWith('/live/') || !/^[a-zA-Z0-9_-]{8,128}$/.test(streamKey)) {
-                console.log(`[RTMP] Rejected malformed publish path: ${redactUrl(streamPath)}`);
+            // What this publisher sends, watched from its first moment: setting its stream up below takes several
+            // database calls, and a publisher that sends its first packets and disconnects in that time is still a
+            // stream that had media (first-media.js keeps what it sent until the stream is known).
+            const publisher = require('./first-media').watchRtmpSession(this.nms, id);
+            const refuse = () => {
+                publisher.forget();
                 const session = this.nms.getSession(id);
                 if (session) session.reject();
+            };
+
+            if (!streamPath.startsWith('/live/') || !/^[a-zA-Z0-9_-]{8,128}$/.test(streamKey)) {
+                console.log(`[RTMP] Rejected malformed publish path: ${redactUrl(streamPath)}`);
+                refuse();
                 return;
             }
 
             const existingActive = this.activeStreams.get(streamKey);
             if (existingActive && existingActive.sessionId !== id) {
                 console.log(`[RTMP] Rejected duplicate publisher for stream key ${maskKey(streamKey)}`);
-                const session = this.nms.getSession(id);
-                if (session) session.reject();
+                refuse();
                 return;
             }
 
@@ -149,15 +157,13 @@ class RTMPServer extends EventEmitter {
             const resolvedUser = user || (managedStream ? await db.getUserById(managedStream.user_id) : null);
             if (!resolvedUser) {
                 console.log(`[RTMP] Rejected: invalid stream key ${maskKey(streamKey)}`);
-                const session = this.nms.getSession(id);
-                if (session) session.reject();
+                refuse();
                 return;
             }
 
             if (resolvedUser.is_banned) {
                 console.log(`[RTMP] Rejected: banned user ${resolvedUser.username}`);
-                const session = this.nms.getSession(id);
-                if (session) session.reject();
+                refuse();
                 return;
             }
 
@@ -166,8 +172,7 @@ class RTMPServer extends EventEmitter {
             // untouched. See server/openre/authority.js.
             if (await require('../openre/authority').refusesLiveIngest({ managedStream, user: managedStream ? null : resolvedUser, protocol: 'rtmp' })) {
                 console.log(`[RTMP] Rejected: ${managedStream ? `slot ${managedStream.id}` : `personal key of ${resolvedUser.username}`} is ingested by OpenRestream`);
-                const session = this.nms.getSession(id);
-                if (session) session.reject();
+                refuse();
                 return;
             }
 
@@ -207,6 +212,10 @@ class RTMPServer extends EventEmitter {
                 streamId = result.lastInsertRowid;
             }
 
+            // The stream is known: what the publisher has sent since it connected counts for it now, and the watch
+            // goes on for its first packet (first-media.js).
+            publisher.bind(streamId);
+
             // Dedup: end any other stale live session on this slot (keep this one).
             try {
                 const streamRow2 = await db.getStreamById(streamId);
@@ -240,9 +249,6 @@ class RTMPServer extends EventEmitter {
             });
             console.log(`[RTMP] Stream started: ${resolvedUser.username} (stream ${streamId})`);
 
-            // First audio or video packet from the publisher: the stream is a stream (streams.media_seen_at, migration 0055).
-            require('./first-media').watchRtmpSession(this.nms, id, streamId);
-
             // Emit event for restream auto-start
             this.emit('publish', { streamId, userId: resolvedUser.id, streamKey });
 
@@ -269,14 +275,14 @@ class RTMPServer extends EventEmitter {
         this.nms.on('donePublish', async (id, streamPath, args) => {
             const parts = streamPath.split('/');
             const streamKey = parts[parts.length - 1];
+            // A publisher that sent media and left between two checks, or while its stream was still being set up (the
+            // key has no entry yet): its session's last look, made now, while node-media-server still has it
+            // (first-media.js). By session id: the key's entry may be a newer publisher's.
+            require('./first-media').noteRtmpSession(id).catch(() => {});
+
             const info = this.activeStreams.get(streamKey);
 
             if (info) {
-                // A publisher that sent media and left between two checks: its session's last look, made now, while
-                // node-media-server still has it (first-media.js). By session id: the key's entry may be a newer
-                // publisher's.
-                require('./first-media').noteRtmpSession(this.nms, id).catch(() => {});
-
                 // Stop VOD recording first (SIGINT → FFmpeg writes trailer → finalize)
                 recorder.stopRecording(info.streamId);
 
