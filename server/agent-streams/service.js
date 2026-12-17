@@ -298,6 +298,11 @@ async function update(row, { set = {}, event = null }) {
             `UPDATE agent_streams SET ${names.map((n) => `${n} = ?`).join(', ')}, updated_at = now() WHERE managed_stream_id = ?`,
             [...names.map((n) => set[n]), row.managed_stream_id]
         );
+        if (Object.prototype.hasOwnProperty.call(set, 'visibility') && set.visibility !== 'public') {
+            // An agent session that was not public for the whole session is never dataset-eligible, even if made public again.
+            await db.run(`UPDATE stream_dataset_eligibility SET public_whole_session = false
+                WHERE stream_id IN (SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1)`, [row.managed_stream_id]);
+        }
         if (env) outbox = await require('../events/stream-events').enqueue(env);
         if (stepEnv) stepOutbox = await require('../events/stream-events').enqueue(stepEnv);
     });

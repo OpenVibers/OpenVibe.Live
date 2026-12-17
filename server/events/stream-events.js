@@ -23,6 +23,7 @@ const { createEventsClient, createPgOutbox } = require('openvibe-sdk/events');
 const db = require('../db/database');
 const identity = require('../auth/identity-sync');
 
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const EVENTS_URL = (process.env.EVENTS_URL || '').replace(/\/+$/, '');
 const NETWORK_INTERNAL_URL = (process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
 const CLIENT_ID = process.env.OV_OAUTH_CLIENT_ID || 'live';
@@ -32,13 +33,44 @@ const PRUNE_EVERY_MS = 6 * 60 * 60 * 1000;
 let outbox = null;
 const stats = { queued: 0, lastError: null };
 
+const DATASET_LABELS = new Set(['nudity', 'language', 'graphic', '18+', 'flashing', 'spoilers']);
+const zeroFlag = (v) => v != null && (v === false || Number(v) === 0);
+const validLabelList = (v) => Array.isArray(v) && v.every((l) => typeof l === 'string' && DATASET_LABELS.has(l));
+
+/** Whether Live's own authoritative facts allow this ended stream into public open datasets. Unknown is never affirmative. */
+function datasetEligible(s, subjectId) {
+    if (!subjectId || !SUBJECT_RE.test(String(subjectId))) return false;
+    if (s.managed_kind !== 'normal' && s.managed_kind !== 'agent') return false;
+    if (s.managed_kind === 'agent' && s.agent_visibility !== 'public') return false;
+    if (!zeroFlag(s.is_nsfw) || !zeroFlag(s.channel_force_nsfw) || !zeroFlag(s.channel_nsfw)) return false;
+    if (!zeroFlag(s.is_banned) || !zeroFlag(s.is_test) || s.deleted_at != null) return false;
+    const raw = s.content_labels;
+    let labels = raw;
+    if (typeof labels === 'string') { try { labels = JSON.parse(labels); } catch { return false; } }
+    if (!labels || typeof labels !== 'object' || Array.isArray(labels) || !validLabelList(labels.labels)) return false;
+    if (labels.suggested !== undefined && !validLabelList(labels.suggested)) return false;
+    if (labels.labels.includes('18+')) return false;
+    return true;
+}
+
 /** The envelope for one lifecycle change, read inside the caller's transaction. */
 async function envelopeFor(kind, streamId) {
     const s = await db.getDb().prepare(`SELECT s.id, s.user_id, s.title, s.category, s.protocol, s.is_nsfw, s.started_at, s.ended_at,
-            s.duration_seconds, s.managed_stream_id, u.username, u.display_name
-        FROM streams s JOIN users u ON u.id = s.user_id WHERE s.id = ?`).get(streamId);
+            s.duration_seconds, s.managed_stream_id, s.content_labels, u.username, u.display_name, u.is_banned, u.is_test, u.deleted_at,
+            ms.kind AS managed_kind, a.visibility AS agent_visibility, ch.force_nsfw AS channel_force_nsfw, ch.is_nsfw AS channel_nsfw
+        FROM streams s JOIN users u ON u.id = s.user_id
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
+        LEFT JOIN channels ch ON ch.user_id = s.user_id
+        WHERE s.id = ?`).get(streamId);
     if (!s) return null;
     const subjectId = await identity.subjectOf(s.user_id);
+    const eligibleNow = datasetEligible(s, subjectId);
+    if (kind === 'started') {
+        // Snapshot the producer-verified public facts at the start: an absent row later is unknown and not eligible.
+        await db.getDb().prepare(`INSERT INTO stream_dataset_eligibility (stream_id, eligible_at_start, public_whole_session)
+            VALUES (?, ?, ?) ON CONFLICT(stream_id) DO NOTHING`).run(s.id, eligibleNow, eligibleNow);
+    }
     const channel = { username: s.username, display_name: s.display_name || s.username, url: `https://openvibe.live/@${encodeURIComponent(s.username)}` };
     if (subjectId) channel.subject = { type: 'user', id: subjectId };
     const payload = {
@@ -53,6 +85,9 @@ async function envelopeFor(kind, streamId) {
     if (kind === 'ended') {
         payload.ended_at = toIso(s.ended_at);
         payload.duration_seconds = s.duration_seconds == null ? null : Number(s.duration_seconds);
+        // Producer-verified public-dataset eligibility: Live's own facts for the WHOLE session, never inferred by a consumer.
+        const session = await db.getDb().prepare('SELECT public_whole_session FROM stream_dataset_eligibility WHERE stream_id = ?').get(s.id);
+        payload.dataset_eligible = Boolean(session && session.public_whole_session === true && eligibleNow);
         // Contracts 0.68.0 (WS-E task 6): the stream's totals for creator analytics on Network. Counts only,
         // computed here in the transaction that ends the row (stream_analytics is refreshed as a side effect).
         try {
@@ -156,4 +191,4 @@ function stop() {
 
 function _reset() { stop(); outbox = null; db.onStreamLifecycle(null); stats.queued = 0; stats.lastError = null; }
 
-module.exports = { init, enqueue, kick, stop, status, counts, envelopeFor, _reset };
+module.exports = { init, enqueue, kick, stop, status, counts, envelopeFor, datasetEligible, _reset };
