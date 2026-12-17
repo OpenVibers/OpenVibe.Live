@@ -491,6 +491,16 @@ async function buildPulse() {
     // The last day's chat across the site (Chat's own numbers; outside chat mode they are zero and there is no card).
     const day = await require('../chat/chat-reads').windowStats({ since: Date.now() - 24 * 3600_000 }).catch(() => null);
     pulse.chatDay = day && Number(day.messages) > 0 ? { messages: Number(day.messages), chatters: Number(day.chatters) || 0 } : null;
+    // Clips made this week (12-16, the owner: "more cool metrics to this"): Media's daily clip series for this app,
+    // the last seven days beside the seven before it. Media not answering is no card, never a zero (frozen tables
+    // are never read; test/frozen-tables.test.js).
+    pulse.clipsWeek = null;
+    if (!require('../drill').enabled) {
+        try {
+            const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
+            if (series && Number.isFinite(Number(series.total))) pulse.clipsWeek = { count: Number(series.total), before: Number(series.prev_total) || 0 };
+        } catch { /* no card */ }
+    }
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
@@ -499,7 +509,7 @@ async function buildPulse() {
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
-        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel]);
+        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.newPeaks && pulse.newPeaks.best]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }

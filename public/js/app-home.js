@@ -1699,6 +1699,22 @@ function _renderHomePulse(p) {
     if (rising && rising.username && Number(rising.follows) > 0) {
         add('RISING THIS WEEK', rising, Number(rising.follows), `new ${Number(rising.follows) === 1 ? 'follower' : 'followers'} this week`, '/@' + encodeURIComponent(rising.username));
     }
+    // 12-16 (the owner: "more cool metrics to this"): clips made (OpenVibe.Media's own count, never a frozen table)
+    // and streams that beat their channel's previous best, each beside the week before.
+    const clips = p.clipsWeek;
+    if (clips && Number(clips.count) > 0) {
+        add('CLIPS MADE THIS WEEK', { name: 'Clips' }, Number(clips.count),
+            ['clips made', versus(clips.count, clips.before)].filter(Boolean).join(' · '), '/clips', { icon: 'scissors' });
+    }
+    const peaks = p.newPeaks;
+    if (peaks && Number(peaks.count) > 0) {
+        const best = peaks.best && peaks.best.username ? peaks.best : null;
+        add('NEW PEAKS THIS WEEK', best || { name: 'Streams' }, Number(peaks.count),
+            [`${Number(peaks.count) === 1 ? 'stream' : 'streams'} beat their channel's best`,
+                best ? `biggest yet: ${plural(Number(best.peak) || 0, 'viewer', 'viewers')}` : '',
+                versus(peaks.count, peaks.before)].filter(Boolean).join(' · '),
+            best ? '/@' + encodeURIComponent(best.username) : '/', best ? {} : { icon: 'live' });
+    }
     if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });
     section.style.display = cards.length ? '' : 'none';
