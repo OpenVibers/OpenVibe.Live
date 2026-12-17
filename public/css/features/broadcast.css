@@ -3280,6 +3280,32 @@ html[data-ov-motion="off"] .bc-live-card { animation: none; }
     .bc-act-label { display: inline; }
 }
 
+/* Stream health after a stream (Task AC): the studio's plain-words summary card. */
+.bc-health-section { margin: 12px 0 18px; }
+.bc-health-section[hidden] { display: none; }
+.bc-health-card {
+    padding: 12px 14px; border-radius: 14px; border: 1px solid var(--border);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%), color-mix(in srgb, var(--bg-secondary) 78%, transparent);
+    color: var(--text-primary); min-width: 0;
+}
+.bc-health-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.bc-health-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.bc-health-title { font-size: 0.92rem; font-weight: 800; }
+.bc-health-sub { font-size: 0.78rem; color: var(--text-muted); }
+.bc-health-lines { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
+.bc-health-line { font-size: 0.88rem; line-height: 1.4; overflow-wrap: anywhere; color: var(--text-secondary); }
+.bc-health-line:first-child { color: var(--text-primary); font-weight: 600; }
+.bc-health-tip {
+    display: flex; align-items: flex-start; gap: 6px; margin: 9px 0 0; padding-top: 8px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+    font-size: 0.82rem; line-height: 1.4; color: var(--text-secondary); overflow-wrap: anywhere;
+}
+.bc-health-tip .ovk-i { color: var(--accent); flex: none; margin-top: 1px; }
+@media (max-width: 520px) {
+    .bc-health-card { padding: 10px 12px; }
+    .bc-health-line { font-size: 0.84rem; }
+}
+
 .bc-last-streams { margin-top: 20px; }
 .bc-last-streams h3 { margin: 0 0 8px; font-size: 0.95rem; font-weight: 800; color: var(--text-secondary); }
 .bc-last-item {
