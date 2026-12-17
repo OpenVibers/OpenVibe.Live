@@ -31,6 +31,8 @@ const RESUME_GRACE_MS = Math.max(30000, Number(process.env.BROADCAST_RESUME_GRAC
 // timers do not run until it is back. Stream 3407 (2026-12-17) ended at 04:25 while the owner was in another app for
 // 9 minutes; coming back found it over. The phone, not the streamer, decides when to come back, so 30 minutes.
 const AWAY_GRACE_MS = Math.max(RESUME_GRACE_MS, Number(process.env.BROADCAST_AWAY_GRACE_MS) || 30 * 60 * 1000);
+// A studio's send transport younger than this whose ICE is not up yet is connecting: its viewers wait for it.
+const SFU_CONNECTING_MS = 20000;
 const { turnEntries } = require('../net/turn');
 const whipHandler = require('./whip-handler');
 const viewerHealth = require('./viewer-health');
@@ -190,6 +192,11 @@ class BroadcastServer extends EventEmitter {
         // can now be served — the producers are truly live.
         webrtcSFU.on('whip-ice-connected', ({ streamId }) => {
             this._notifyPendingWatchers(streamId);
+        });
+        // The same for a studio's send transport (going live, or producing again after a lost connection).
+        webrtcSFU.on('sfu-ice-connected', ({ roomId }) => {
+            const m = String(roomId || '').match(/^stream-(\d+)$/);
+            if (m) this._notifyPendingWatchers(parseInt(m[1], 10));
         });
 
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
@@ -1130,13 +1137,17 @@ class BroadcastServer extends EventEmitter {
                 const recentWhipSession = Array.from(whipHandler.sessions.values()).find(
                     s => s.streamId === client.streamId && (Date.now() - (s.createdAt || 0)) < 30000
                 );
-                if (recentWhipSession) {
+                // A studio's producers on a transport made seconds ago are connecting, not dead (going live: four viewers
+                // were told "source unavailable" in the first second of stream 3407 and froze while they retried).
+                const connecting = allProducers.every((p) => p.ageMs != null && p.ageMs < SFU_CONNECTING_MS
+                    && p.iceState !== 'disconnected' && p.iceState !== 'closed');
+                if (recentWhipSession || connecting) {
                     const room = this.rooms.get(client.streamId);
                     if (room) {
                         if (!room._pendingWatchers) room._pendingWatchers = new Set();
                         room._pendingWatchers.add(client.peerId);
                     }
-                    console.log(`[Broadcast] WHIP ICE establishing for stream ${client.streamId} — queueing viewer ${client.peerId} as pending`);
+                    console.log(`[Broadcast] ${recentWhipSession ? 'WHIP' : 'Studio'} ICE establishing for stream ${client.streamId} — queueing viewer ${client.peerId} as pending`);
                     this.safeSend(ws, { type: 'watch-queued' });
                     return true;
                 }
