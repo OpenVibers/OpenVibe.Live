@@ -292,7 +292,15 @@ async function openPlainIngest(sfu, roomId, producerId) {
     });
     try { socket.setRecvBufferSize?.(4 * 1024 * 1024); } catch { /* best effort */ }
     const port = socket.address().port;
-    const info = await sfu.createPlainConsumer(roomId, producerId, '127.0.0.1', port, port + 1);
+    let info;
+    try {
+        info = await sfu.createPlainConsumer(roomId, producerId, '127.0.0.1', port, port + 1);
+    } catch (err) {
+        // The socket was bound before the consumer was asked for, and nobody else knows about it: close it here or
+        // it stays open (with its receive buffer) for the life of the process.
+        try { socket.close(); } catch { /* already closed */ }
+        throw err;
+    }
     return {
         socket, port, producerId, transportId: info.transportId, consumerId: info.consumerId,
         payloadType: info.payloadType, kind: info.kind, ssrc: info.ssrc,
