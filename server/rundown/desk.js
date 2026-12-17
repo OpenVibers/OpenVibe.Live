@@ -21,6 +21,7 @@
  */
 const db = require('../db/database');
 const filters = require('./filters');
+const titleSources = require('../streaming/auto-title-sources');
 
 const TICK_MS = 5 * 60 * 1000;
 const READ_WORDS = 700;
@@ -329,12 +330,16 @@ async function keepSegments(stream, stretch, segments, user, others = []) {
             await db.run('DELETE FROM rundown_segments WHERE id = ?', [mine[0].id]);
         }
         const vod = (span.find((l) => l.vod_id) || stretch.lines.find((l) => l.vod_id) || {}).vod_id || null;
-        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, quip, score, quotes_json, mentions, vod_id, said_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        const useTitleSource = Boolean(topic && Number(stream.is_live) === 1 && titleSources.enabled());
+        const stored = await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, quip, score, quotes_json, mentions, vod_id, said_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${useTitleSource ? ' RETURNING id' : ''}`,
         [stream.id, user.id, topic ? topic.id : null, Number(s.start) || 0, Number(s.end) || Number(s.start) || 0, title, what, take, quip,
             score, JSON.stringify(quotes), await mentionsIn(spanText, user.id), vod, at]);
         if (topic) await recountTopic(topic.id);
         await ensureShare(stream.id, user.id);
+        if (useTitleSource && stored?.changes) {
+            titleSources.rundown(db.getDb(), { streamId: stream.id, rowId: stored.lastInsertRowid });
+        }
         kept++;
     }
     return kept;

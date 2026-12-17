@@ -7,6 +7,12 @@ const embed = require('../server/streaming/channel-embed');
 
 assert.ok(embed.html().includes('/js/stream-player.js'));
 assert.ok(embed.html().includes('/js/channel-embed.js'));
+// The DVR bar's time model (public/js/dvr-time.js) is loaded before the player, which needs it as soon as a live
+// embed's recording can be rewound (the dot's review of #1462: live embeds and popouts threw when DVR started).
+for (const page of [embed.html(), embed.popoutHtml({ username: 'alice' })]) {
+    const loaded = [...page.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(loaded.indexOf('/js/dvr-time.js') >= 0 && loaded.indexOf('/js/dvr-time.js') < loaded.indexOf('/js/stream-player.js'), 'the bar\'s time model is loaded before the player: ' + loaded.join(', '));
+}
 assert.ok(embed.html(['https://openvibe.live']).includes('https://openvibe.live'));
 // 12-13 (the owner's phone on openvibe.video: a carried live card showed "WebRTC SFU · Step 5 of 6 · LIVE · Almost there"
 // as raw stacked text): the embed draws the player's loading card compact, as the popout does: its title, never its steps.
@@ -20,7 +26,7 @@ assert.match(embed.LOADER_CSS, /\.player-loader-steps[^{]*\.player-loader-kicker
 const clientSource = fs.readFileSync(require('path').join(__dirname, '../public/js/channel-embed.js'), 'utf8');
 assert.match(clientSource, /if \(!stream\)/, 'offline channels render an offline state');
 assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate');
-const scripts = ['public/js/stream-player.js', 'public/js/channel-embed.js'];
+const scripts = ['public/js/dvr-time.js', 'public/js/stream-player.js', 'public/js/channel-embed.js'];
 const bytes = scripts.reduce((n, f) => n + zlib.brotliCompressSync(fs.readFileSync(require('path').join(__dirname, '..', f))).length, 0);
 assert.ok(bytes < 60 * 1024, `embed scripts are ${bytes} bytes brotli`);
 

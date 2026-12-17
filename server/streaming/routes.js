@@ -33,6 +33,7 @@ const jsmpegRelay = require('./jsmpeg-relay');
 const webrtcSFU = require('./webrtc-sfu');
 const { viewerPlaces } = require('./viewer-places');
 const recorder = require('./recorder');
+const utcTimeline = require('../media-proxy/utc-timeline');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
 
@@ -1733,8 +1734,13 @@ router.get('/channel/:username/resolve/:ref', optionalAuth, async (req, res) => 
 
 // ✨ Suggest on the go-live card: three titles for the slot's next stream (title-ideas.js).
 require('./title-ideas').mount(router, { requireAuth, db });
-// Auto title (12-11): the AI keeps a live stream's title current in the streamer's style; every title is kept.
-require('./auto-title').mount(router, { requireAuth, staffMayModerate });
+// Keep the old settings and public history when v2 is off; the dark node rejects v2 writes.
+const managedTitleRoutes = require('./managed-title-routes');
+const managedTitleV2 = managedTitleRoutes.enabled();
+const titleRollout = require('./auto-title-v2-rollout');
+managedTitleRoutes.mount(router, { requireAuth, db, v2: managedTitleV2 });
+require('./auto-title').mount(router, { requireAuth, staffMayModerate, legacyManaged: !managedTitleV2 || titleRollout.pilot() });
+const manualTitles = require('./manual-title-write').createManualTitleWrites({ db });
 
 // Get past stream sessions for a managed stream (workspace history panel)
 router.get('/managed/:managedStreamId/history', requireAuth, async (req, res) => {
@@ -2129,13 +2135,17 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             fields.bot_attach = attach.value;
         }
 
-        await db.updateManagedStream(msId, ms.user_id, fields);
-        // The streamer's own title goes into the slot's title history (auto-title.js), and wins over Auto title for a while.
-        if (hasOwn(req.body, 'title') && fields.title && fields.title !== ms.title) {
-            try {
-                const live = await db.get('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 ORDER BY id DESC LIMIT 1', [msId]);
-                await require('./auto-title').record({ userId: ms.user_id, msId, streamId: live ? live.id : null, title: fields.title, source: 'streamer' });
-            } catch { /* the history is not the save */ }
+        if (titleRollout.allows(ms.user_id) && fields.title !== undefined) {
+            if (!await manualTitles.slot({ slot: ms, fields })) return res.status(404).json({ error: 'Managed stream not found' });
+        } else {
+            await db.updateManagedStream(msId, ms.user_id, fields);
+            // Legacy title history remains best-effort when v2 is off.
+            if (hasOwn(req.body, 'title') && fields.title && fields.title !== ms.title) {
+                try {
+                    const live = await db.get('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 ORDER BY id DESC LIMIT 1', [msId]);
+                    await require('./auto-title').record({ userId: ms.user_id, msId, streamId: live ? live.id : null, title: fields.title, source: 'streamer' });
+                } catch { /* the history is not the save */ }
+            }
         }
         // The one PIP an older page sets (pip_source_msid, pip_defaults) becomes the slot's whole PIP list (stream_pips).
         if (hasOwn(req.body, 'pip_source_msid')) {
@@ -2348,6 +2358,9 @@ router.get('/:id/history', optionalAuth, async (req, res) => {
 });
 
 // ── Get Stream Details ───────────────────────────────────────
+// UTC discovery looks up the durable stream, not an active in-process recording. Old DVR/seek stays unchanged.
+router.get('/:id/timeline', utcTimeline.gate, optionalAuth, utcTimeline.makeHandler());
+
 router.get('/:id', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
@@ -2376,6 +2389,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // it goes with the controls tables' contract migration.
         stream.controls = [];
         stream.channel = publicChannel(await db.getChannelByUserId(stream.user_id)) || null;
+        if (utcTimeline.enabled() && (!req.get('authorization') || req.user) &&
+            await utcTimeline.canDiscover(req.user, Number(stream.id)).catch(() => false)) {
+            stream.timeline_url = `/api/streams/${stream.id}/timeline`;
+        }
 
         // Picture-in-picture camera overlay: another SLOT of this owner's whose live
         // stream should be drawn on top of this one. It is a normal stream in its own
@@ -2583,12 +2600,16 @@ router.put('/:id', requireAuth, async (req, res) => {
         if (tags !== undefined) { updates.push('tags = ?'); params.push(JSON.stringify(tags)); }
         if (labels !== undefined) { updates.push('content_labels = ?'); params.push(JSON.stringify(contentLabels.confirmed(stream.content_labels, labels))); }
 
-        if (updates.length > 0) {
-            params.push(req.params.id);
-            await db.run(`UPDATE streams SET ${updates.join(', ')} WHERE id = ?`, params);
-        }
-        if (title && title !== stream.title) {
-            try { await require('./auto-title').record({ userId: stream.user_id, msId: stream.managed_stream_id || null, streamId: stream.id, title, source: 'streamer' }); } catch { /* the history is not the save */ }
+        const update = async () => {
+            if (updates.length) await db.run(`UPDATE streams SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`, [...params, stream.id, stream.user_id]);
+        };
+        if (titleRollout.allows(stream.user_id) && title !== undefined && stream.managed_stream_id) {
+            if (!await manualTitles.session({ stream, title, update })) return res.status(409).json({ error: 'Stream changed, try again' });
+        } else {
+            await update();
+            if (title && title !== stream.title) {
+                try { await require('./auto-title').record({ userId: stream.user_id, msId: stream.managed_stream_id || null, streamId: stream.id, title, source: 'streamer' }); } catch { /* the history is not the save */ }
+            }
         }
 
         const updated = await db.getStreamById(req.params.id);
@@ -2800,6 +2821,10 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 router.post('/:id/heartbeat', requireAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
+        // The studio's mic switch (12-17): quiet on purpose is not "no sound".
+        if (stream && req.body && typeof req.body.mic === 'string' && Number(stream.user_id) === Number(req.user && req.user.id)) {
+            try { require('./audio-health').setMic(stream.id, req.body.mic, stream.user_id); } catch { /* never blocks the heartbeat */ }
+        }
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
         if (stream.user_id !== req.user.id) {
             return res.status(403).json({ error: 'Not your stream' });

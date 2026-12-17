@@ -8,6 +8,8 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+// Its "told already" memory lives in DATA_DIR: a fresh one for this test.
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-audio-health-data-'));
 const health = require('../server/streaming/audio-health');
 
 function wav(samples) {
@@ -36,29 +38,51 @@ try {
     assert.ok(health.peakDbOfWav(hiss) < health.SILENT_DB, 'a few bits of noise is still silence');
     assert.strictEqual(health.peakDbOfWav(path.join(os.tmpdir(), 'nope.wav')), null);
 
-    // A minute of silence tells the streamer once; sound resets it; silence again tells them again.
+    // A minute of silence tells the streamer once (OBS advice for an RTMP stream); never twice for the same silence.
     health._reset();
     const told = [];
     const notify = (p) => told.push(p);
-    const stream = { id: 3291, user_id: 424 };
+    const stream = { id: 3291, user_id: 424, protocol: 'rtmp' };
     const t0 = Date.parse('2026-12-11T15:12:00Z');
     segments(0, 6, silent, t0, stream, notify);
     assert.strictEqual(told.length, 1, 'after a minute, once');
     assert.strictEqual(told[0].user_id, 424);
-    assert.ok(/no sound/i.test(told[0].title) && /OBS/.test(told[0].message));
+    assert.ok(/no sound/i.test(told[0].title) && /OBS/.test(told[0].message) && /on purpose/.test(told[0].message));
     segments(7, 12, silent, t0, stream, notify);
     assert.strictEqual(told.length, 1, 'never twice for the same silence');
     let st = health.stateOf(3291, t0 + 120000);
     assert.deepStrictEqual([st.state, st.silent_for_s], ['silent', 120]);
+    // One blip of sound (12-17: a quiet room, a muted mic) does not re-arm it.
     health.noteSegment(stream, { path: loud, endedAtMs: t0 + 130000 }, { notify });
     st = health.stateOf(3291);
     assert.strictEqual(st.state, 'sound');
     assert.ok(st.last_sound_at);
     segments(14, 20, silent, t0, stream, notify);
-    assert.strictEqual(told.length, 2, 'sound came back and went: told again');
+    assert.strictEqual(told.length, 1, 'a blip of sound then silence again: not told again');
+    // Real sound for a minute re-arms it, but the same streamer is told at most once in USER_COOLDOWN_MS.
+    segments(21, 28, loud, t0, stream, notify);
+    segments(29, 36, silent, t0, stream, notify);
+    assert.strictEqual(told.length, 1, 'within the cooldown: not told again');
+    // A restart (and a new stream part) remembers who was told.
+    health._reset();
+    segments(0, 7, silent, t0 + 600000, { id: 3292, user_id: 424, protocol: 'rtmp' }, notify);
+    assert.strictEqual(told.length, 1, 'after a restart, still remembered');
+    // After the cooldown, a new silence tells them again.
+    segments(0, 7, silent, t0 + health.USER_COOLDOWN_MS + 60000, { id: 3293, user_id: 424, protocol: 'rtmp' }, notify);
+    assert.strictEqual(told.length, 2, 'after the cooldown: told again');
+    // The studio's mic switched off on purpose: never told.
+    health.setMic(4001, 'off', 500);
+    segments(0, 8, silent, t0, { id: 4001, user_id: 500, protocol: 'webrtc' }, notify);
+    assert.strictEqual(told.length, 2, 'mic off on purpose: not told');
+    // A browser stream with its mic on gets the studio's advice, not OBS's.
+    health.setMic(4002, 'on', 501);
+    segments(0, 7, silent, t0, { id: 4002, user_id: 501, protocol: 'webrtc' }, notify);
+    assert.strictEqual(told.length, 3);
+    assert.ok(/studio/.test(told[2].message) && !/OBS/.test(told[2].message), 'browser advice');
     assert.deepStrictEqual(health.stateOf(9999), { state: 'unknown' });
 } finally {
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
+    fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
 }
 
 // The route and the player read it; the timeline job measures before transcribing.
