@@ -267,6 +267,21 @@ function windowStatsPeek(o = {}) {
     return peek(windowKey(b), () => remoteWindowStats(b), () => localWindowStats(b));
 }
 
+/** First-time chatters in [since, until), site-wide (12-16, the owner on Happening Now: first-time chatters):
+ *  Chat's first-chats count of people whose earliest first chat in any channel falls in the window. Chat not
+ *  answering (or not yet deployed with the read) answers null, never a zero dressed as a count; outside chat
+ *  mode there is no local record to ask, so it is null there too. Cached like the window stats above. */
+async function remoteFirstChats({ since, until } = {}) {
+    const out = await client.readFirstChats({ since, until });
+    if (!out || !Number.isFinite(Number(out.firsts))) throw unavailable('first-chats');
+    return { firsts: Number(out.firsts) || 0 };
+}
+/** Distinct first-time chatters over [since, until) (async), or null when Chat does not answer. */
+function firstChats(o = {}) {
+    const b = bucketWindow(o);
+    return load(`firsts:${b.since || 0}:${b.until || 0}`, async () => await remoteFirstChats(b), () => null);
+}
+
 function localStreamStats() { return { messages: 0, chatters: 0, sounds: 0 }; }
 async function remoteStreamStats(streamId) {
     const out = await client.readStats({ kind: 'stream', stream_id: Number(streamId) });
@@ -754,7 +769,7 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 
 module.exports = {
     siteStats, siteStatsPeek, topChatters, homeSeries, homeSeriesPeek,
-    windowStats, windowStatsPeek, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
+    windowStats, windowStatsPeek, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
     messageById, channelMessages, channelMessagesPeek, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
