@@ -48,7 +48,7 @@ function extract(name) {
     }
     throw new Error(`unbalanced ${name}`);
 }
-const DVR_FNS = ['_dvrSpan', '_dvrFmtTime', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrPreviewHide', '_dvrPreviewPaint', 'setupDVRSeek'].map(extract).join('\n');
+const DVR_FNS = ['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrFmtTime', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker', '_probeDvrPlaylist', '_dvrPreviewHide', '_dvrPreviewPaint', 'setupDVRSeek'].map(extract).join('\n');
 
 // Span shape (player-dvr-parts): part 1 at 28..706 s, recording since 709 s, 900 s long (total 1581).
 const FRAMES = {
@@ -88,8 +88,10 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 </div>
 </section>
 <script src="/ov-timeline.js"></script>
+<script src="/dvr-time.js"></script>
 <script>
 window.__paused = true;
+window.getLiveStreamElapsedSeconds = () => 1609;
 const __video = document.getElementById('video-element');
 Object.defineProperty(__video, 'paused', { get: () => window.__paused });
 function switchToDVR() {}
@@ -122,6 +124,7 @@ const server = http.createServer((req, res) => {
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/channel.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/channel.css'))); }
     if (p === '/ov-timeline.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(timelineJs)); }
+    if (p === '/dvr-time.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(path.join(root, 'public/js/dvr-time.js'))); }
     if (p.startsWith('/frames/')) { res.writeHead(200, { 'content-type': 'image/svg+xml' }); return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="90"><rect width="1920" height="90" fill="#345"/></svg>'); }
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(html);
 });
