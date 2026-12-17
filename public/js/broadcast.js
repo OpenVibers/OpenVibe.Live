@@ -322,8 +322,9 @@ function sendBroadcastSignal(ss, msg) {
 function _ensureSfuBroadcastReady(streamId, reason = 'startup') {
     const ss = getStreamState(streamId);
     if (!ss?.localStream || !ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return Promise.resolve(false);
-    // Resolves true once the studio produces again, false when it could not (so a caller can report the outcome).
-    return _handleSfuProduceRequest(streamId).then(() => true).catch((err) => {
+    // Answers true only when the studio is producing afterwards: false when producing failed, was skipped, or made
+    // neither a picture nor a sound (so a caller can report what came of a recovery).
+    return _handleSfuProduceRequest(streamId).then((ok) => ok === true).catch((err) => {
         console.warn(`[SFU Produce] Auto-start failed for stream ${streamId} during ${reason}:`, err.message);
         return false;
     });
@@ -4853,14 +4854,14 @@ async function _handleSfuProduceRequest(streamId) {
     if (!ss?.localStream || !ss?.signalingWs) {
         console.warn('[SFU Produce] No local stream or signaling — cannot produce');
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'skipped', detail: !ss?.localStream ? 'no-localStream' : 'no-signalingWs' });
-        return;
+        return false;   // nothing was produced: a caller that reports a recovery says it failed
     }
 
     // Already producing?
     if (_sfuProduceStates.has(streamId)) {
         console.log('[SFU Produce] Already producing for stream', streamId);
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'already-producing' });
-        return;
+        return true;   // the studio is producing
     }
 
     console.log('[SFU Produce] Starting SFU produce for stream', streamId);
@@ -5067,10 +5068,13 @@ async function _handleSfuProduceRequest(streamId) {
             // The streamer must know: their preview may still show the camera while viewers see none.
             toast('Viewers are not getting your camera yet. It will start as soon as the camera does; if it does not, switch the camera off and on.', 'warning');
         }
+        // True only when something is really produced: a run that made neither a picture nor a sound is not a recovery.
+        return !!(state.videoProducer || state.audioProducer);
     } catch (err) {
         console.error('[SFU Produce] Failed:', err.message);
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'error', error: err.message });
         _cleanupSfuProduce(streamId);
+        return false;
     }
 }
 

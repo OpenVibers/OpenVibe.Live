@@ -199,12 +199,11 @@ const server = require('../server/streaming/broadcast-server');
     assert.ok(lost.includes("_bcCamDiag(getStreamState(streamId), ok ? 'send-lost-ok' : 'send-lost-failed'"),
         'and what came of producing again');
     const ready = page.slice(page.indexOf('function _ensureSfuBroadcastReady('), page.indexOf('function _ensureSfuBroadcastReady(') + 800);
-    assert.ok(ready.includes('return _handleSfuProduceRequest(streamId).then(() => true)') && ready.includes('return Promise.resolve(false)'),
-        'producing again answers true or false');
+    assert.ok(ready.includes('return _handleSfuProduceRequest(streamId).then((ok) => ok === true)') && ready.includes('return Promise.resolve(false)'),
+        'producing again answers true or false (studio-recovery-report.test.js runs it)');
 
     const player = read('public/js/stream-player.js');
-    const unavailable = player.slice(player.indexOf("case 'sfu-source-unavailable':"), player.indexOf("case 'sfu-source-unavailable':") + 1500);
-    assert.ok(unavailable.includes("detail: msg.reason === 'ingest_stale'"), 'a viewer told the source dropped out reads that it dropped out');
+    // What a viewer is told for each reason the server sends: viewer-source-unavailable-text.test.js.
 
     console.log('sfu-send-transport-down: ok');
     process.exit(0);
