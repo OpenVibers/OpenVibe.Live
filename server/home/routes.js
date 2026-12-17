@@ -485,9 +485,9 @@ async function buildPulse() {
             const totals = await require('../streaming/viewer-totals').totalsById();
             for (const c of channels) {
                 const t = totals.get(Number(c.stream_id));
-                c.total_viewer_count = t != null ? t : Number(c.viewer_count) || 0;
+                c.total_viewer_count = t != null ? t : null;
             }
-            channels.sort((x, y) => y.total_viewer_count - x.total_viewer_count);
+            channels.sort((x, y) => (y.total_viewer_count != null ? y.total_viewer_count : Number(y.viewer_count) || 0) - (x.total_viewer_count != null ? x.total_viewer_count : Number(x.viewer_count) || 0));
         } catch { /* the stored counts */ }
     }
     pulse.liveNow = channels[0] || null;

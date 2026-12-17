@@ -700,7 +700,7 @@ async function _homeMeta() {
     // heading (structured data names what a visitor sees; the browser check compares them).
     const itemList = (name, items) => seo.jsonLd.itemList(name, items.slice(0, 10).map((it) => ({ url: abs(it.url), name: clean(it.name, 110) })));
     const mediaItems = [...liveItems, ...vodItems, ...clipItems].filter((it) => it && it.url);
-    const mediaName = liveItems.length ? 'Live now' : vodItems.length ? 'Recent VODs' : 'Recent clips';
+    const mediaName = 'OpenVibe.Live: streams, recent VODs and clips';
     const lists = mediaItems.length ? [itemList(mediaName, mediaItems)] : [];
     const jsonLd = [
         seo.jsonLd.website({ name: SITE_NAME, url: baseUrl(), description: clean(description, 300) }),
