@@ -21,10 +21,21 @@ const cache = new Map();   // cache key (stream:<id>, or slot:<id> without one) 
  * zone-less `YYYY-MM-DD HH:MM:SS` (as Postgres hands back started_at) is read as UTC, never local time:
  * the broadcast gate must not shift by hours on a server or test machine outside UTC (12-17, M12b). */
 const ZONELESS_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
+const ISO_PARTS_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})/;
+/** Date.parse normalizes impossible calendar dates (2026-02-30 becomes Mar 2); reject them instead (batch 7). */
+function calendarValid(s) {
+    const m = ISO_PARTS_RE.exec(s);
+    if (!m) return true;
+    const [y, mo, d, h, mi, sec] = m.slice(1).map(Number);
+    const dt = new Date(Date.UTC(y, mo - 1, d, h, mi, sec));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d
+        && dt.getUTCHours() === h && dt.getUTCMinutes() === mi && dt.getUTCSeconds() === sec;
+}
 function atMs(v) {
     if (v == null || v === '') return null;
     if (typeof v === 'number') return Number.isFinite(v) ? v : null;
     const s = String(v);
+    if (!calendarValid(s)) return null;
     const zoneless = ZONELESS_RE.exec(s);
     const t = Date.parse(zoneless ? `${zoneless[1]}T${zoneless[2]}Z` : s);
     return Number.isFinite(t) ? t : null;

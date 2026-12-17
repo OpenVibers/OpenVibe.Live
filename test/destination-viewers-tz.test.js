@@ -29,4 +29,12 @@ const from = dv._atMs('2026-12-17 03:47:54');
 assert.ok(dv._atMs('2026-12-17 03:47:53') < from, 'a second earlier belongs to the previous broadcast');
 assert.ok(dv._atMs('2026-12-17 03:47:54') >= from, 'the start second itself belongs to this broadcast');
 
-console.log('destination-viewers tz: zone-less times parse as UTC under TZ=America/Los_Angeles');
+// Batch 7: impossible calendar dates are unreadable, never normalized into a neighbouring day
+// (a stamped sample from such a date must not sneak past the broadcast gate either way).
+assert.strictEqual(dv._atMs('2026-02-30 10:00:00'), null, 'Feb 30 does not become Mar 2');
+assert.strictEqual(dv._atMs('2026-02-30T10:00:00Z'), null, 'nor with a zone');
+assert.strictEqual(dv._atMs('2026-04-31 10:00:00'), null, 'Apr 31 does not become May 1');
+assert.strictEqual(dv._atMs('2026-12-17 24:00:00'), null, 'hour 24 is not next-day midnight');
+assert.ok(Number.isFinite(dv._atMs('2028-02-29 10:00:00')), 'a real leap day still parses');
+
+console.log('destination-viewers tz: zone-less times parse as UTC under TZ=America/Los_Angeles, impossible dates rejected');
