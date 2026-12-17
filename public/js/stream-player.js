@@ -706,6 +706,8 @@ let dvrState = {
     dvrSrc: null,        // the source the rewound video is playing (the recording's playlist or file, or an earlier part's)
     framesUrl: null,     // hover-preview frames index URL (Media /v1/timelines/<objectId>, M24)
     frames: null,        // the loaded frames index (sheets/recent/template)
+    gaps: null,          // D17 snapshot gaps on the object (elapsed ms + reason, M27)
+    markers: null,       // D17 snapshot markers on the object (elapsed ms + kind, M27)
     framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
@@ -2951,6 +2953,8 @@ async function pollDVR(streamId) {
                 if (framesUrl !== dvrState.framesUrl) {
                     dvrState.framesUrl = framesUrl;
                     dvrState.frames = null;
+                    dvrState.gaps = null;
+                    dvrState.markers = null;
                     dvrState.framesPreloaded = new Set();
                     if (framesUrl) _loadDvrFrames();
                 }
@@ -3091,6 +3095,7 @@ function updateDVRUI() {
         }
         if (container) container.classList.add('dvr-rewound');
     }
+    _dvrGapPaint();
 }
 
 /**
@@ -3174,8 +3179,68 @@ async function _loadDvrFrames(retryPending = true) {
         const body = await r.json();
         if (dvrState.framesUrl !== url || !body) return;
         if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
+        // The D17 snapshot fields ride the same answer (M27): gaps and markers in elapsed ms on
+        // the object, for the preview naming and the reconnecting chip.
+        if (Array.isArray(body.gaps)) {
+            dvrState.gaps = body.gaps.map((g) => ({ from: +g.from_ms, to: +g.to_ms, ...(g.reason ? { reason: String(g.reason) } : {}) }))
+                .filter((g) => Number.isFinite(g.from) && Number.isFinite(g.to) && g.to > g.from);
+        }
+        if (Array.isArray(body.markers)) {
+            dvrState.markers = body.markers.filter((m) => m && Number.isFinite(+m.at_ms))
+                .map((m) => ({ at_ms: +m.at_ms, ...(m.kind ? { kind: String(m.kind) } : {}), ...(m.label || m.title ? { label: String(m.label || m.title) } : {}) }));
+        }
         if (retryPending && dvrState.frames && dvrState.frames.status === 'pending') setTimeout(() => _loadDvrFrames(false), 30000);
     } catch { /* no index yet: previews show the time */ }
+}
+
+const _DVR_GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
+
+/** The D17 gap an object moment (elapsed ms) sits in, or null. */
+function _dvrGapAt(elapsedMs) {
+    if (elapsedMs == null || !Array.isArray(dvrState.gaps)) return null;
+    return dvrState.gaps.find((g) => elapsedMs >= g.from && elapsedMs < g.to) || null;
+}
+
+/** The nearest D17 marker within 15 s of an object moment, or null (for the preview naming). */
+function _dvrNearMarker(elapsedMs) {
+    if (elapsedMs == null || !Array.isArray(dvrState.markers)) return null;
+    let best = null, bestD = Infinity;
+    for (const m of dvrState.markers) {
+        const d = Math.abs(m.at_ms - elapsedMs);
+        if (d <= 15000 && d < bestD) { bestD = d; best = m; }
+    }
+    return best;
+}
+
+/**
+ * The reconnecting chip over the last frame (M27): shown while the rewound playhead sits in a
+ * snapshot gap, naming the reason and the wait left in it. Painted from the 1 s DVR tick.
+ */
+function _dvrGapPaint() {
+    const container = document.getElementById('video-container');
+    if (!container) return;
+    let chip = document.getElementById('dvr-reconnecting');
+    const video = document.getElementById('video-element');
+    const elapsedMs = (dvrState.active && video && !dvrState.isLive) ? _dvrObjectElapsedMs(_dvrBarTime(video)) : null;
+    const gap = _dvrGapAt(elapsedMs);
+    if (!gap) { if (chip) chip.hidden = true; return; }
+    if (!chip) {
+        chip = document.createElement('div');
+        chip.className = 'dvr-reconnecting';
+        chip.id = 'dvr-reconnecting';
+        chip.setAttribute('role', 'status');
+        const label = document.createElement('p');
+        label.textContent = 'Reconnecting… ';
+        const sub = document.createElement('span');
+        sub.className = 'dvr-reconnecting-sub';
+        label.appendChild(sub);
+        chip.appendChild(label);
+        container.appendChild(chip);
+    }
+    const leftSec = Math.max(0, (gap.to - elapsedMs) / 1000);
+    const sub = chip.querySelector('.dvr-reconnecting-sub');
+    if (sub) sub.textContent = `${_DVR_GAP_WORDS[gap.reason] || 'Gap in the stream'} · back in ${_dvrFmtTime(leftSec)}`;
+    chip.hidden = false;
 }
 
 function _dvrPreviewHide() {
@@ -3229,7 +3294,19 @@ function _dvrPreviewPaint(clientX) {
     const sEl = prev.querySelector('.dvr-preview-t span');
     if (bEl) bEl.textContent = _dvrFmtTime(t);
     const behind = span.total - barSec;
-    if (sEl) sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
+    if (sEl) {
+        const gap = _dvrGapAt(elapsedMs);
+        const marker = gap ? null : _dvrNearMarker(elapsedMs);
+        if (gap) {
+            sEl.textContent = `Gap · ${_DVR_GAP_WORDS[gap.reason] || 'in the stream'} · ${_dvrFmtTime((gap.to - gap.from) / 1000)}`;
+        } else if (marker) {
+            const OT = window.OpenVibeTimeline;
+            const badge = OT && OT.markerBadge ? OT.markerBadge(marker.kind) : (marker.kind ? marker.kind[0].toUpperCase() + marker.kind.slice(1) : '');
+            sEl.textContent = marker.label ? `${badge}: ${marker.label}` : badge;
+        } else {
+            sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
+        }
+    }
     const x = Math.max(92, Math.min(clientX - rect.left, Math.max(92, rect.width - 92)));
     prev.style.left = `${x}px`;
     prev.hidden = false;

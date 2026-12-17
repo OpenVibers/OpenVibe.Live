@@ -37,7 +37,7 @@ Object.defineProperty(ImageStub.prototype, 'src', { set(v) { this._src = v; imag
 
 const ctx = { Math, Number, URL, window: { OpenVibeTimeline: fakeOT }, Image: ImageStub };
 vm.createContext(ctx);
-vm.runInContext(['_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker'].map(extract).join('\n'), ctx);
 const set = (state) => vm.runInContext(`var dvrState = ${JSON.stringify(state)};`, ctx);
 
 // Stream 2795's shape again: part 1 at 28..706 s, recording since 709 s, 900 s long so far (span start 28, total 1581).
@@ -99,4 +99,12 @@ assert.strictEqual(abs.sheets[1].url, 'https://cdn.test/x.webp', 'an absolute UR
 assert.strictEqual(abs.recent[0].url, 'https://openvibe.media/v1/timelines/r.webp', 'a relative URL resolves against the index URL');
 assert.strictEqual(abs.frame_url_template, 'https://openvibe.media/v1/frames/image?at_ms={at_ms}');
 
-console.log('player-dvr-preview: bar\u2192object elapsed (parts/no-parts), paused still vs tile, preload once, URL resolution');
+// M27: the snapshot gaps/markers name the preview and drive the reconnecting chip.
+set({ duration: 900, seekable: true, earlier: [], activeAt: 0, frames: FRAMES, framesPreloaded: [], gaps: [{ from: 120000, to: 145000, reason: 'restart' }], markers: [{ at_ms: 300000, kind: 'restart' }, { at_ms: 600000, kind: 'chapter', label: 'Q and A' }] });
+assert.strictEqual(vm.runInContext('JSON.stringify(_dvrGapAt(130000))', ctx), JSON.stringify({ from: 120000, to: 145000, reason: 'restart' }));
+assert.strictEqual(vm.runInContext('_dvrGapAt(145000)', ctx), null, 'the gap end is watchable again');
+assert.strictEqual(vm.runInContext('_dvrGapAt(null)', ctx), null);
+assert.strictEqual(vm.runInContext('_dvrNearMarker(605000) && _dvrNearMarker(605000).kind', ctx), 'chapter');
+assert.strictEqual(vm.runInContext('_dvrNearMarker(500000)', ctx), null, 'too far from any marker: no naming');
+
+console.log('player-dvr-preview: bar\u2192object elapsed (parts/no-parts), paused still vs tile, preload once, URL resolution, M27 gap/marker naming');
