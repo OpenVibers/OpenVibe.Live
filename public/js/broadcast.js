@@ -1288,6 +1288,11 @@ async function loadExistingStreams(excludeStreamId) {
         const ended = all.filter(s => !s.is_live).slice(0, 4);
         activeListEl.innerHTML = live.map(s => renderStreamItem(s)).join('')
             + (ended.length ? `<div class="bc-last-streams"><h3>Your last streams</h3>${ended.map(_renderEndedStream).join('')}</div>` : '');
+        // The streamer's own recent session health, in plain words (Task AC): the just-ended stream if it
+        // is the one excluded from the list, else the newest ended stream.
+        const healthStream = (excludeStreamId && (data.streams || []).find(s => Number(s.id) === Number(excludeStreamId) && !s.is_live))
+            || (data.streams || []).find(s => !s.is_live);
+        _bcLoadHealthSummary(healthStream ? healthStream.id : null).catch(() => {});
         window._bcMyLive = live;
         window._bcMyLoaded = true;
         _updateBroadcastTopTabs(live.length, live);
@@ -2238,6 +2243,7 @@ function updateBroadcastSetting(key, value) {
     broadcastState.settings[key] = value; saveBroadcastSettings();
     // Size, frame rate and bitrate apply to a live broadcast at once (no restart).
     if (['broadcastRes', 'broadcastFps', 'broadcastBps'].includes(key) && broadcastState.activeStreamId) applyBroadcastQuality().catch(() => {});
+    if (['screenShare', 'micOnly'].includes(key)) for (const [, ss] of broadcastState.streams) { try { _bcHealthObserve(ss); } catch { /* optional */ } }
 }
 
 /**
@@ -2472,6 +2478,7 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
     const ws = ss.signalingWs;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try { ws.send(JSON.stringify({ type: 'shape', width: Number(m[1]), height: Number(m[2]), why: how.why || null, kbps: how.kbps || null })); ss._reportedShape = resolution; } catch { /* next tick */ }
+    try { _bcHealthObserve(ss); } catch { /* optional */ }
 }
 
 /**
@@ -2908,6 +2915,77 @@ function clearGlobalDisplayTimers() {
     _stopViewerPlacesPoll();
 }
 
+/* ── Stream health session facts (Task AC) ──────────────────────
+   The streamer's own studio reports device/orientation/source/network/reconnect facts to Live
+   (POST /api/streams/:id/health-event, owner-only, stored in stream_history scope) and, after the
+   stream, shows GET /api/streams/:id/health-summary in plain words. Same facts Task AA reports. */
+function _bcHealthOrientation(ss) {
+    try {
+        const E = window.OVStreamHealthEvents;
+        if (!E) return null;
+        const v = document.getElementById('bc-video-preview');
+        if (v && v.videoWidth && v.videoHeight) return E.orientationOf(v.videoWidth, v.videoHeight);
+        const track = ss && ss.localStream && ss.localStream.getVideoTracks()[0];
+        const set = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+        if (set && set.width && set.height) return E.orientationOf(set.width, set.height);
+        if (screen.orientation && /^(portrait|landscape)/.test(screen.orientation.type || '')) return screen.orientation.type.split('-')[0];
+        if (window.innerWidth && window.innerHeight) return E.orientationOf(window.innerWidth, window.innerHeight);
+    } catch { /* optional */ }
+    return null;
+}
+function _bcHealthSnapshot(ss) {
+    const E = window.OVStreamHealthEvents;
+    if (!E) return null;
+    const ms = (ss && ss.streamData) || {};
+    return {
+        device: E.deviceClass(navigator),
+        orientation: _bcHealthOrientation(ss),
+        source: E.sourceOf({
+            method: ms.streaming_method || ms.protocol || (typeof broadcastState !== 'undefined' ? broadcastState.selectedMethod : null) || 'browser',
+            screenShare: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.screenShare),
+            micOnly: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.micOnly),
+            browserMode: ms.browser_mode || (typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.browserMode),
+        }),
+        network: E.networkKind(typeof navigator !== 'undefined' ? navigator : null),
+    };
+}
+function _bcHealthPost(ss, event) {
+    if (!ss || !ss.streamData || !event) return;
+    try {
+        fetch(`/api/streams/${ss.streamData.id}/health-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(event),
+            keepalive: true,
+        }).catch(() => {});
+    } catch { /* never stops the stream */ }
+}
+function _bcHealthTracker(ss) {
+    if (!window.OVStreamHealthEvents || !ss || !ss.streamData) return null;
+    if (!ss._bcHealth) ss._bcHealth = window.OVStreamHealthEvents.create({ post: (ev) => _bcHealthPost(ss, ev) });
+    return ss._bcHealth;
+}
+function _bcHealthObserve(ss) {
+    const tr = _bcHealthTracker(ss);
+    if (!tr) return;
+    const snap = _bcHealthSnapshot(ss);
+    if (!snap) return;
+    if (!tr.snapshot()) { tr.init(snap); return; }
+    tr.observe(snap);
+}
+function _bcHealthDrop(ss) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.dropped(); } catch { /* optional */ } }
+function _bcHealthReconnect(ss, gapMs) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.reconnect(gapMs); } catch { /* optional */ } }
+async function _bcLoadHealthSummary(streamId) {
+    const el = document.getElementById('bc-stream-health');
+    if (!el) return;
+    if (!streamId) { el.hidden = true; el.replaceChildren(); return; }
+    try {
+        const summary = await api(`/streams/${streamId}/health-summary`);
+        if (window.OVStreamHealthEvents) window.OVStreamHealthEvents.renderSummary(el, summary);
+        else { el.hidden = true; el.replaceChildren(); }
+    } catch { el.hidden = true; el.replaceChildren(); }
+}
+
 /* ── Per-Stream Heartbeat ────────────────────────────────────── */
 
 function startHeartbeat(streamId) {
@@ -2957,6 +3035,7 @@ function startHeartbeat(streamId) {
         } catch {
             // Network error — don't clean up, server may be restarting
         }
+        try { _bcHealthObserve(ss); } catch { /* optional */ }
         // Only capture thumbnail if this is the active stream (has the preview element)
         if (broadcastState.activeStreamId === streamId) captureLiveThumbnail(streamId);
     }, 30000);
@@ -4566,6 +4645,11 @@ function connectSignaling(streamId) {
         console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
         _goLiveMarkOnce('signal', streamId);
         ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
+        const _hGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
+        if (_hGap != null) ss._bcDropAt = null;
+        try {
+            if (_hGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _hGap); } else _bcHealthObserve(ss);
+        } catch { /* optional */ }
         // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
         // so any old producers are invalid and would cause "already-producing" false positives.
         if (_sfuProduceStates.has(streamId)) {
@@ -4622,6 +4706,8 @@ function connectSignaling(streamId) {
         }
 
         if (broadcastState.streams.has(streamId) && ss.streamData) {
+            if (!ss._bcDropAt) ss._bcDropAt = Date.now();
+            try { _bcHealthDrop(ss); } catch { /* optional */ }
             const delay = ss.signalingReconnectDelay;
             // At most 15 s between tries: the server keeps the stream live for five minutes.
             ss.signalingReconnectDelay = Math.min(ss.signalingReconnectDelay * 1.5, 15000);
@@ -6088,7 +6174,8 @@ function _bcCheckAfterNetworkChange(streamId, ss, reason) {
     }, BC_NET_CHECK_MS);
 }
 window.addEventListener('online', () => _bcReconnectNow('Network back'));
-try { if (navigator.connection) navigator.connection.addEventListener('change', () => { if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }
+window.addEventListener('online', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } });
+try { if (navigator.connection) navigator.connection.addEventListener('change', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }
 
 async function chooseBroadcastCamera(cameraId, buttonEl = null) {
     const previousCameraId = _getPreferredCameraId();
@@ -6128,6 +6215,7 @@ async function toggleScreenShare() {
             startVodRecording(streamId);
             _replaceAllViewerTracks(streamId);
             ss._suppressRecovery = false;
+            try { _bcHealthObserve(ss); } catch { /* optional */ }
             toast(broadcastState.settings.screenShare ? 'Screen share on' : 'Camera on', 'success');
         } catch (err) {
             ss._suppressRecovery = false;

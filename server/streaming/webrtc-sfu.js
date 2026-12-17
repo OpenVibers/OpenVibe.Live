@@ -261,6 +261,10 @@ class WebRTCSFU extends EventEmitter {
             console.log(`[WebRTC] Consumer ${consumer.id} (${consumer.kind}) producer closed — closing consumer`);
             try { consumer.close(); } catch {}
             room.consumers.delete(consumer.id);
+            // The viewer is now consuming nothing of this kind: its picture is frozen and a keyframe ask has nothing to
+            // ask (asked=0). The broadcast server moves it to the current producer, or says the source is gone, at once
+            // (streams 3400 and 3407, 2026-12-17: 20-24 s frozen waiting for a ladder that could not help).
+            this.emit('consumer-closed', { roomId, consumerId: consumer.id, peerId, kind: consumer.kind, reason: 'producerclose' });
         });
 
         // Log the producer state and consumer startup state
@@ -673,6 +677,33 @@ class WebRTCSFU extends EventEmitter {
             try { for (const st of await producer.getStats()) total += Number(st.byteCount) || 0; } catch { /* closed meanwhile */ }
         }
         return total;
+    }
+
+    /**
+     * Bytes each open producer of one kind has received, oldest producer first (Map id → { kind, bytes, paused,
+     * iceState, dtlsState }). Two readings a moment apart tell which producer is really sending: a broadcaster that
+     * reconnects leaves its old producers open on a dead transport for a while, so "the newest one open" is then the
+     * wrong answer (stream 3400, 2026-12-16: a restream sat on a producer that sent nothing). A producer that closes
+     * while its stats are read is left out. Empty for a room that does not exist.
+     */
+    async producerBytesById(roomId, kind) {
+        const out = new Map();
+        const room = this.rooms.get(roomId);
+        if (!room) return out;
+        for (const [id, { producer, peerId, transportId }] of room.producers) {
+            if (!producer || producer.closed || producer.kind !== kind) continue;
+            let bytes = 0;
+            try { for (const st of await producer.getStats()) bytes += Number(st.byteCount) || 0; } catch { continue; }
+            const transport = room.transports.get(`${peerId}-${transportId}`);
+            out.set(id, {
+                kind: producer.kind,
+                bytes,
+                paused: !!producer.paused,
+                iceState: transport ? transport.iceState : 'no-transport',
+                dtlsState: transport ? transport.dtlsState : 'no-transport',
+            });
+        }
+        return out;
     }
 
     /**
