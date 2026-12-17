@@ -305,6 +305,31 @@ async function getLiveStreamsByUserId(userId) {
     `, [userId]);
 }
 
+/** The most viewers a stream ever had on one restream platform (12-16, the owner: viewers by destination),
+ *  kept from every numeric platform count a live read saw. A null count keeps no row: nothing was ever seen. */
+async function recordDestinationPeak(streamId, platform, viewers) {
+    const sid = Number(streamId);
+    const n = Number(viewers);
+    if (!Number.isFinite(sid) || !platform || !Number.isFinite(n) || n < 0) return;
+    await run(`INSERT INTO stream_destination_peaks (stream_id, platform, peak_viewers, updated_at) VALUES (?, ?, ?, ov_now())
+        ON CONFLICT (stream_id, platform)
+        DO UPDATE SET peak_viewers = GREATEST(stream_destination_peaks.peak_viewers, EXCLUDED.peak_viewers), updated_at = ov_now()`,
+        [sid, String(platform), Math.trunc(n)]);
+}
+
+/** { [streamId]: { [platform]: peak } } for the given streams ({} when none). */
+async function getDestinationPeaks(streamIds) {
+    const ids = (Array.isArray(streamIds) ? streamIds : [streamIds]).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+    const out = {};
+    if (!ids.length) return out;
+    const rows = await all(`SELECT stream_id, platform, peak_viewers FROM stream_destination_peaks WHERE stream_id IN (${ids.map(() => '?').join(',')})`, ids).catch(() => []);
+    for (const r of rows || []) {
+        out[r.stream_id] = out[r.stream_id] || {};
+        out[r.stream_id][r.platform] = Number(r.peak_viewers) || 0;
+    }
+    return out;
+}
+
 async function getStreamsByUserId(userId, limit = 50) {
     return await all(`
         SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
@@ -3949,6 +3974,7 @@ module.exports = {
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getStreamsByUserId, getStreamHistoryByManagedStream,
+    recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,

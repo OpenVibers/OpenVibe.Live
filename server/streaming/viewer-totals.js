@@ -21,6 +21,22 @@ async function liveCounts(ls) {
     try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
     const rsActive = !!(hasBridge || hasPublish);
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId);
+    // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
+    // restream list does not already count join ext.breakdown (never the same platform twice, so no surface
+    // double-counts), and every numeric count is kept as this stream's peak there. Cached 60 s in
+    // destination-viewers; OpenRestream off or down adds none and the count without it stands.
+    try {
+        const destViewers = require('../openre/destination-viewers');
+        const destinations = await destViewers.destinationsForSlot(slotId);
+        if (destinations.length) {
+            const extra = destViewers.placesFromDestinations(destinations, (ext.breakdown || []).map((b) => b.platform));
+            if (extra.length) {
+                ext.breakdown = [...(ext.breakdown || []), ...extra];
+                ext.total = (Number(ext.total) || 0) + extra.reduce((n, p) => n + (p.count || 0), 0);
+            }
+            await destViewers.notePeaks(ls.id, destinations);
+        }
+    } catch { /* OpenRestream is optional */ }
     let sockets = 0;
     try { sockets = require('./broadcast-server').getViewerCount(ls.id) || 0; } catch { /* no signaling */ }
     return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, sockets };
