@@ -706,6 +706,7 @@ let dvrState = {
     dvrSrc: null,        // the source the rewound video is playing (the recording's playlist or file, or an earlier part's)
     framesUrl: null,     // hover-preview frames index URL (Media /v1/timelines/<objectId>, M24)
     frames: null,        // the loaded frames index (sheets/recent/template)
+    ranges: null,        // D17 snapshot watchable ranges on the object (elapsed ms, M27)
     gaps: null,          // D17 snapshot gaps on the object (elapsed ms + reason, M27)
     markers: null,       // D17 snapshot markers on the object (elapsed ms + kind, M27)
     framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
@@ -2953,6 +2954,7 @@ async function pollDVR(streamId) {
                 if (framesUrl !== dvrState.framesUrl) {
                     dvrState.framesUrl = framesUrl;
                     dvrState.frames = null;
+                    dvrState.ranges = null;
                     dvrState.gaps = null;
                     dvrState.markers = null;
                     dvrState.framesPreloaded = new Set();
@@ -3119,7 +3121,11 @@ function _dvrFramesCell(elapsedMs, paused) {
     const fr = dvrState.frames;
     const OT = window.OpenVibeTimeline;
     if (!fr || !OT || elapsedMs == null) return null;
-    const ranges = dvrState.duration > 0 ? [{ from: 0, to: dvrState.duration * 1000 }] : undefined;
+    // The snapshot's own ranges when Media sent them (a restarted recording is parts with gaps
+    // between: a moment in a gap must not resolve to a frame across it); the whole-object span
+    // only as the fallback for an older snapshot.
+    const ranges = dvrState.ranges && dvrState.ranges.length ? dvrState.ranges
+        : dvrState.duration > 0 ? [{ from: 0, to: dvrState.duration * 1000 }] : undefined;
     if (paused && OT.frameUrlFor) {
         const u = OT.frameUrlFor(fr, elapsedMs, ranges);
         if (u) return { url: u, cover: true };
@@ -3179,8 +3185,12 @@ async function _loadDvrFrames(retryPending = true) {
         const body = await r.json();
         if (dvrState.framesUrl !== url || !body) return;
         if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
-        // The D17 snapshot fields ride the same answer (M27): gaps and markers in elapsed ms on
-        // the object, for the preview naming and the reconnecting chip.
+        // The D17 snapshot fields ride the same answer (M27): ranges, gaps and markers in elapsed
+        // ms on the object, for the preview naming and the reconnecting chip.
+        if (Array.isArray(body.ranges)) {
+            dvrState.ranges = body.ranges.map((r) => ({ from: +r.from_ms, to: +r.to_ms }))
+                .filter((r) => Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from);
+        }
         if (Array.isArray(body.gaps)) {
             dvrState.gaps = body.gaps.map((g) => ({ from: +g.from_ms, to: +g.to_ms, ...(g.reason ? { reason: String(g.reason) } : {}) }))
                 .filter((g) => Number.isFinite(g.from) && Number.isFinite(g.to) && g.to > g.from);

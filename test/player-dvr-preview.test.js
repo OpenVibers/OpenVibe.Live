@@ -29,7 +29,7 @@ function extract(name) {
 const images = [];
 const otCalls = [];
 const fakeOT = {
-    frameFor: (frames, atMs, ranges) => { otCalls.push(['frameFor', atMs, ranges]); return { kind: 'sheet', url: '/f/s0.webp', x: 160, y: 0, w: 160, h: 90, cols: 12, rows: 1 }; },
+    frameFor: (frames, atMs, ranges) => { otCalls.push(['frameFor', atMs, ranges]); if (ranges && !ranges.some((r) => atMs >= r.from && atMs <= r.to)) return null; return { kind: 'sheet', url: '/f/s0.webp', x: 160, y: 0, w: 160, h: 90, cols: 12, rows: 1 }; },
     frameUrlFor: (frames, atMs, ranges) => { otCalls.push(['frameUrlFor', atMs, ranges]); return atMs >= 0 && atMs <= 60000 ? `/f/image?at_ms=${Math.round(atMs)}` : null; },
 };
 function ImageStub() { this._src = ''; }
@@ -107,4 +107,13 @@ assert.strictEqual(vm.runInContext('_dvrGapAt(null)', ctx), null);
 assert.strictEqual(vm.runInContext('_dvrNearMarker(605000) && _dvrNearMarker(605000).kind', ctx), 'chapter');
 assert.strictEqual(vm.runInContext('_dvrNearMarker(500000)', ctx), null, 'too far from any marker: no naming');
 
-console.log('player-dvr-preview: bar\u2192object elapsed (parts/no-parts), paused still vs tile, preload once, URL resolution, M27 gap/marker naming');
+// Two-part rollover (batch 7): with the snapshot ranges on the state, a moment inside the gap
+// between the recording's parts resolves to no frame (quiet glyph), never a tile across the gap;
+// and an earlier-part moment (elapsed null) never reaches the frames at all.
+set({ duration: 900, seekable: true, earlier: [part1], activeAt: 709, frames: FRAMES, framesPreloaded: [], ranges: [{ from: 0, to: 120000 }, { from: 145000, to: 900000 }] });
+assert.strictEqual(vm.runInContext('_dvrFramesCell(130000, false)', ctx), null, 'in the gap between parts: no frame');
+assert.ok(vm.runInContext('_dvrFramesCell(200000, false)', ctx), 'inside the later part: a frame');
+assert.strictEqual(vm.runInContext('_dvrFramesCell(null, false)', ctx), null, 'an earlier part moment has no cell on this object');
+assert.strictEqual(JSON.stringify(otCalls[otCalls.length - 1][2]), JSON.stringify([{ from: 0, to: 120000 }, { from: 145000, to: 900000 }]), 'the snapshot ranges are what the resolver is handed');
+
+console.log('player-dvr-preview: bar\u2192object elapsed (parts/no-parts), paused still vs tile, preload once, URL resolution, M27 gap/marker naming, batch-7 ranges');
