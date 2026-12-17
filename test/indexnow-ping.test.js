@@ -27,7 +27,7 @@ const notify = require('../server/indexnow-notify');
 
     assert.strictEqual(await notify.pingStreamStarted(9701), true, 'a normal streamer pings');
     assert.strictEqual(captured.length, 1);
-    assert.ok(captured[0].endsWith('/liveping'), captured[0]);
+    assert.ok(captured[0].endsWith('/@liveping'), captured[0]);
     assert.strictEqual(await notify.pingStreamStarted(9702), false, 'banned accounts never ping');
     assert.strictEqual(await notify.pingStreamStarted(9703), false, 'test accounts never ping');
     assert.strictEqual(captured.length, 1);
@@ -42,7 +42,7 @@ const notify = require('../server/indexnow-notify');
     assert.ok(created.lastInsertRowid > 0);
     await new Promise((ok) => setTimeout(ok, 100));
     assert.strictEqual(captured.length, 2, 'createStream pinged the channel page');
-    assert.ok(captured[1].endsWith('/liveping'), captured[1]);
+    assert.ok(captured[1].endsWith('/@liveping'), captured[1]);
 
     console.log('indexnow ping (Live): go-live pings the channel, banned/test/disabled never do');
 })().catch((e) => { console.error(e); process.exit(1); });

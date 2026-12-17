@@ -27,7 +27,7 @@ async function pingStreamStarted(userId) {
         const user = await db.getUserById(userId);
         if (!user || user.is_banned || user.is_test) return false;
         const base = String(config.baseUrl || 'https://openvibe.live').replace(/\/$/, '');
-        return client.pingSoon([`${base}/${user.username}`]) > 0;
+        return client.pingSoon([`${base}/@${encodeURIComponent(user.username)}`]) > 0;   // the channel page's own shape (channelPath, client-side)
     } catch (err) {
         console.warn('[IndexNow] notify failed:', err.message);
         return false;
