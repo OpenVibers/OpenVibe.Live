@@ -226,6 +226,10 @@ const server = http.createServer((req, res) => {
                 { start_sec: 9, end_sec: 10, label: 'Speech', confidence: 0.99 },
                 { start_sec: 12, end_sec: 13, label: 'Applause', confidence: 0.8 },
             ]);
+            const histUser = (await db.get("INSERT INTO users (username, password_hash) VALUES ('histowner', 'x') RETURNING id")).id;
+            const histStream = (await db.get('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [histUser])).id;
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, 30, 910, '{"part":1}', '2026-01-01 00:00:00')`);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (910)');
             const before910 = calls.length;
             await remote.analyze('vod', { id: 910, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 55, object_id: 'med_desc000000000000000001' });
@@ -234,12 +238,60 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(descCalls[0].object_id, 'med_desc000000000000000001');
             assert.strictEqual(descCalls[0].lang, 'en');
             assert.strictEqual(descCalls[0].duration, 30);
-            assert.deepStrictEqual(descCalls[0].events.map((e) => e.label), ['Speech', 'Laughter', 'Applause'], 'events sorted by confidence');
-            assert.deepStrictEqual([descCalls[0].events[1].start_sec, descCalls[0].events[1].end_sec], [5, 7], 'event times ride along');
+            assert.deepStrictEqual(descCalls[0].events.map((e) => e.label), ['Laughter', 'Speech', 'Applause'], 'events publish in time order');
+            assert.deepStrictEqual([descCalls[0].events[0].start_sec, descCalls[0].events[0].end_sec], [5, 7], 'event times ride along');
             await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (911)');
             const before911 = calls.length;
             await remote.analyze('clip', { id: 911, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 55, object_id: 'med_desc000000000000000002' });
             assert.strictEqual(calls.slice(before911).filter((c) => c && Array.isArray(c.events)).length, 0, 'clips skip descriptions v1');
+            db.getTimeline = realGetTimeline;
+
+            // Unverified mapping (Review 8): no recording, no history part — publish
+            // NOTHING (never raw stream times); the persisted retry owns it from here.
+            db.getTimeline = async () => ([{ start_sec: 5, end_sec: 7, label: 'Laughter', confidence: 0.95 }]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (930)');
+            const before930 = calls.length;
+            await remote.analyze('vod', { id: 930, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 99, object_id: 'med_desc000000000000000003' });
+            assert.strictEqual(calls.slice(before930).filter((c) => c && Array.isArray(c.events)).length, 0, 'no descriptions published without a verified mapping');
+            const st930 = await db.getVodAiState(930);
+            assert.ok(Number(st930.caption_publish_attempts) >= 1, 'the unverified mapping rides the bounded retry');
+
+            // Later part (Review 8): history part at stream 100s maps 150→50; the event
+            // outside the part (250, higher confidence) is dropped BEFORE any cap.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 100, 200, 920, '{"part":2}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 250, end_sec: 260, label: 'Applause', confidence: 0.99 },
+                { start_sec: 150, end_sec: 160, label: 'Laughter', confidence: 0.5 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (920)');
+            const before920 = calls.length;
+            await remote.analyze('vod', { id: 920, status: 'ready', user_id: 7, duration_seconds: 100, stream_id: 55, object_id: 'med_desc000000000000000004' });
+            const desc920 = calls.slice(before920).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc920.length, 1, 'the later part publishes its in-window event');
+            assert.deepStrictEqual(desc920[0].events.map((e) => [e.start_sec, e.label]), [[50, 'Laughter']], 'mapped by part offset; outside event dropped');
+
+            // Joined recording with a gap (Review 8): part1 event keeps its time, the gap
+            // event drops, the part2 event lands at joined time (100 + elapsed in part 2).
+            const recordings = require('../server/streaming/recordings');
+            const realPresent = recordings.presentParts;
+            recordings.presentParts = async () => ([
+                { vod_id: 919, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 50, end_sec: 55, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 115, end_sec: 118, label: 'Applause', confidence: 0.95 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (919)');
+            const before919 = calls.length;
+            await remote.analyze('vod', { id: 919, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000005',
+                recording: { vod_id: 919, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 919 }, { vod_id: 921 }] } });
+            const desc919 = calls.slice(before919).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc919.length, 1, 'the joined recording publishes');
+            assert.deepStrictEqual(desc919[0].events.map((e) => e.start_sec), [50, 120], 'gap dropped, part 2 at joined time');
+            recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
         }
 

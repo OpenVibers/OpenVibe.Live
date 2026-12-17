@@ -25,4 +25,17 @@ async function inVodTime(vod, rows, key, { round = true } = {}) {
         .map((r) => ({ ...r, [key]: fix(Number(r[key]) - part.at), ...(r.end != null ? { end: fix(Number(r.end) - part.at) } : {}) }));
 }
 
-module.exports = { inVodTime };
+/**
+ * Is a verified stream→VOD clock mapping available for this vod (Review 8)? Either the joined
+ * recording branch (first part, parts present) or a recorded stream-history part. Without one,
+ * inVodTime would hand rows back in raw stream time — callers that PUBLISH mapped times (M34
+ * descriptions) must retry later instead of publishing unverified times.
+ */
+async function mappingVerified(vod) {
+    if (!vod || vod.id == null) return false;
+    if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) return true;
+    const part = await require('../streaming/stream-history').partForVod(vod.id);
+    return Boolean(part);
+}
+
+module.exports = { inVodTime, mappingVerified };

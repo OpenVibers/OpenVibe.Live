@@ -5,7 +5,7 @@
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
-const { inVodTime } = require('../media-proxy/vod-time');
+const { inVodTime, mappingVerified } = require('../media-proxy/vod-time');
 
 const inFlight = new Set();
 let failures = 0;
@@ -97,13 +97,23 @@ async function publishDescriptions(kind, item, lang) {
     try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000 }) || []; } catch { return 'skip'; }
     const shaped = events
         .filter((e) => e && Number.isFinite(Number(e.start_sec)) && String(e.label || '').trim())
-        .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
-        .slice(0, MAX_DESCRIPTION_EVENTS)
         .map((e) => ({ start: Number(e.start_sec), end: Number(e.end_sec ?? e.start_sec), label: String(e.label), confidence: Number(e.confidence) || 0 }));
     if (!shaped.length) return 'skip';
-    let mapped = shaped;
-    try { mapped = await inVodTime(item, shaped, 'start', { round: false }); } catch { mapped = shaped; }
-    const evts = mapped.map((e) => ({ start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence }));
+    // Never publish raw stream times (Review 8): without a verified mapping this is a
+    // retry — the bounded sweep re-attempts once history/recording metadata lands.
+    let verified = false;
+    try { verified = await mappingVerified(item); } catch { verified = false; }
+    if (!verified) return 'retry';
+    let mapped;
+    try { mapped = await inVodTime(item, shaped, 'start', { round: false }); } catch { return 'retry'; }
+    // Cap AFTER the recording filter: inVodTime already dropped gap/outside cues, so the
+    // confidence cap spends only on events that will actually publish.
+    const evts = mapped
+        .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
+        .slice(0, MAX_DESCRIPTION_EVENTS)
+        .sort((a, b) => Number(a.start) - Number(b.start))
+        .map((e) => ({ start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence }));
+    if (!evts.length) return 'skip';
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return 'retry';
     const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
@@ -160,8 +170,10 @@ async function publishDueRetries(kind) {
         let dueItem = { id: row.id };
         if (kind === 'vod') {
             try {
+                // The FULL Media view: joined-recording metadata (recording.parts) must
+                // survive the retry (Review 8) — a truncated item maps later parts wrong.
                 const v = await media.getVod(row.id);
-                if (v) dueItem = { id: row.id, stream_id: v.stream_id, duration_seconds: v.duration_seconds ?? v.duration };
+                if (v) dueItem = { ...v, id: row.id };
             } catch { /* descriptions simply skip this round */ }
         }
         const outcome = await publishTracks(kind, dueItem, segments, row.caption_publish_lang);
