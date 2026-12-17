@@ -3,6 +3,8 @@
 // source from studio settings, baseline/changes, absorbing orientation into a device switch, and the
 // one-card-a-minute-per-kind limit.
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const EV = require('../public/js/broadcast-events');
 
 // deviceClass
@@ -30,30 +32,34 @@ assert.strictEqual(EV.sourceOf({ method: 'browser', browser_mode: 'screen' }), '
 let clock = Date.parse('2026-12-17T10:00:00.000Z');
 const d = EV.create({ now: () => clock });
 d.init({ device: 'desktop', orientation: 'landscape', source: 'camera' });
-assert.strictEqual(d.observe({ device: 'desktop', orientation: 'landscape', source: 'camera' }), null, 'same state is quiet');
+assert.deepStrictEqual(d.observe({ device: 'desktop', orientation: 'landscape', source: 'camera' }), [], 'same state is quiet');
 
 clock += 5000;
-let ev = d.observe({ device: 'phone', orientation: 'portrait', source: 'camera' });
+let evs = d.observe({ device: 'phone', orientation: 'portrait', source: 'camera' });
+assert.strictEqual(evs.length, 1);
+let ev = evs[0];
 assert.deepStrictEqual({ kind: ev.kind, from_device: ev.from_device, device: ev.device, orientation: ev.orientation },
     { kind: 'device', from_device: 'desktop', device: 'phone', orientation: 'portrait' }, 'device switch carries orientation, no separate orientation card');
-assert.strictEqual(d.observe({ device: 'phone', orientation: 'portrait' }), null, 'absorbed orientation is not re-emitted');
-assert.strictEqual(d.observe({ device: 'phone', orientation: 'portrait', source: 'camera' }), null);
+assert.deepStrictEqual(d.observe({ device: 'phone', orientation: 'portrait' }), [], 'absorbed orientation is not re-emitted');
+assert.deepStrictEqual(d.observe({ device: 'phone', orientation: 'portrait', source: 'camera' }), []);
 
 clock += 5000;
-ev = d.observe({ device: 'phone', orientation: 'landscape' });
-assert.deepStrictEqual([ev.kind, ev.orientation], ['orientation', 'landscape']);
+evs = d.observe({ device: 'phone', orientation: 'landscape' });
+assert.strictEqual(evs.length, 1);
+assert.deepStrictEqual([evs[0].kind, evs[0].orientation], ['orientation', 'landscape']);
 
 clock += 5000;
-ev = d.observe({ device: 'phone', orientation: 'landscape', source: 'screen' });
-assert.deepStrictEqual([ev.kind, ev.from_source, ev.to_source], ['source', 'camera', 'screen']);
+evs = d.observe({ device: 'phone', orientation: 'landscape', source: 'screen' });
+assert.strictEqual(evs.length, 1);
+assert.deepStrictEqual([evs[0].kind, evs[0].from_source, evs[0].to_source], ['source', 'camera', 'screen']);
 
 clock += 5000;
-ev = d.observe({ device: 'phone', orientation: 'landscape', source: 'camera' });
-assert.strictEqual(ev, null, 'same kind again within a minute is rate-limited');
+assert.deepStrictEqual(d.observe({ device: 'phone', orientation: 'landscape', source: 'camera' }), [], 'same kind again within a minute is rate-limited');
 
 clock += 60000;
-ev = d.observe({ device: 'phone', orientation: 'landscape', source: 'audio' });
-assert.deepStrictEqual([ev.kind, ev.from_source, ev.to_source], ['source', 'camera', 'audio'], 'switch state still updates while limited');
+evs = d.observe({ device: 'phone', orientation: 'landscape', source: 'audio' });
+assert.strictEqual(evs.length, 1);
+assert.deepStrictEqual([evs[0].kind, evs[0].from_source, evs[0].to_source], ['source', 'camera', 'audio'], 'switch state still updates while limited');
 
 clock += 5000;
 ev = d.reconnect(25600);
@@ -64,13 +70,71 @@ clock += 60000;
 ev = d.reconnect(500);
 assert.deepStrictEqual([ev.kind, ev.gap_s], ['reconnect', 1], 'gaps round to at least 1 s');
 
+// An orientation change and a source switch in the same observation emit both events (never just one).
+const d3 = EV.create({ now: () => clock });
+d3.init({ device: 'phone', orientation: 'portrait', source: 'camera' });
+clock += 5000;
+const both = d3.observe({ device: 'phone', orientation: 'landscape', source: 'screen' });
+assert.deepStrictEqual(both.map((e) => e.kind), ['orientation', 'source']);
+assert.deepStrictEqual([both[0].orientation, both[1].from_source, both[1].to_source], ['landscape', 'camera', 'screen']);
+
 // Back on desktop
 const d2 = EV.create({ now: () => clock });
 d2.init({ device: 'phone', orientation: 'portrait', source: 'camera' });
-ev = d2.observe({ device: 'desktop', orientation: 'landscape' });
+ev = d2.observe({ device: 'desktop', orientation: 'landscape' })[0];
 assert.deepStrictEqual([ev.kind, ev.from_device, ev.device], ['device', 'phone', 'desktop']);
 d2.reset();
 assert.strictEqual(d2.snapshot(), null);
+
+// Two independent studio sessions sharing the logical broadcast's remembered device: the second
+// session (phone) starts from desktop rather than treating itself as the baseline, so the switch emits.
+const src = fs.readFileSync(path.join(__dirname, '..', 'public/js/broadcast.js'), 'utf8');
+const fn = (name) => {
+    const start = src.search(new RegExp(`(async )?function ${name}\\(`));
+    assert.ok(start >= 0, `broadcast.js has ${name}`);
+    let i = src.indexOf('{', src.indexOf(')', start)), depth = 0;
+    for (; i < src.length; i++) { if (src[i] === '{') depth++; else if (src[i] === '}' && --depth === 0) break; }
+    return src.slice(start, i + 1);
+};
+function studio(store, { ua, width, height }) {
+    const calls = [];
+    const env = {
+        window: { OVBroadcastEvents: EV, innerWidth: width, innerHeight: height },
+        document: { getElementById: () => null },
+        navigator: { userAgent: ua },
+        screen: {},
+        localStorage: {
+            getItem: (k) => (store.has(k) ? store.get(k) : null),
+            setItem: (k, v) => store.set(k, String(v)),
+        },
+        broadcastState: { settings: {} },
+        WebSocket: {},
+        fetch: (url, opts) => { calls.push({ url, body: JSON.parse(opts.body) }); return Promise.resolve({ ok: true }); },
+    };
+    const ss = { streamData: { id: 42, managed_stream_id: null, protocol: 'webrtc' }, signalingWs: {}, localStream: null };
+    const code = ['_bcLogicalKey', '_bcRememberedDevice', '_bcRememberDevice', '_bcCurrentOrientation', '_bcCurrentSource', '_bcPostBroadcastEvent', '_bcObserveEvents']
+        .map(fn).join('\n') + '\nreturn _bcObserveEvents;';
+    const observe = new Function(...Object.keys(env), code)(...Object.values(env));
+    return { ss, observe, calls };
+}
+const store = new Map();
+const desktop = studio(store, { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130', width: 1280, height: 720 });
+desktop.observe(desktop.ss);
+assert.strictEqual(desktop.calls.length, 0, 'the first studio session sets the baseline and emits nothing');
+const phone = studio(store, { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 });
+phone.observe(phone.ss);
+assert.strictEqual(phone.calls.length, 1, 'the fresh phone session emits the desktop → phone switch');
+assert.strictEqual(phone.calls[0].url, '/api/streams/42/broadcast-event');
+assert.deepStrictEqual({ kind: phone.calls[0].body.kind, from: phone.calls[0].body.from_device, to: phone.calls[0].body.device, orientation: phone.calls[0].body.orientation },
+    { kind: 'device', from: 'desktop', to: 'phone', orientation: 'portrait' });
+assert.ok(!('name' in phone.calls[0].body), 'the browser never supplies the card attribution');
+const phoneAgain = studio(store, { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 });
+phoneAgain.observe(phoneAgain.ss);
+assert.strictEqual(phoneAgain.calls.length, 0, 'a later phone session starts from the remembered phone');
+const desktopAgain = studio(store, { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130', width: 1280, height: 720 });
+desktopAgain.observe(desktopAgain.ss);
+assert.strictEqual(desktopAgain.calls[0].body.from_device, 'phone');
+assert.strictEqual(desktopAgain.calls[0].body.device, 'desktop');
 
 // Server module shares the vocabulary and rate limit
 const srv = require('../server/streaming/broadcast-events');
@@ -90,4 +154,8 @@ assert.strictEqual(srv.allow(7, 'device', t0 + 1000), true, 'a different kind ha
 assert.strictEqual(srv.allow(8, 'source', t0 + 1000), true, 'another stream has its own bucket');
 srv._reset();
 
-console.log('broadcast-events: device/orientation/source/reconnect detection, grouping-free rate limit and server validation');
+// Server attribution comes from the verified stream owner, not the browser body.
+const routes = fs.readFileSync(path.join(__dirname, '..', 'server/streaming/routes.js'), 'utf8');
+assert.ok(/Attribution is the verified stream owner/.test(routes) && /event\.name = String\(ownerName\)/.test(routes), 'broadcast-event attribution uses the stream owner');
+
+console.log('broadcast-events: device/orientation/source/reconnect detection, both events in one observe, handoff across studio sessions, rate limit and server validation');

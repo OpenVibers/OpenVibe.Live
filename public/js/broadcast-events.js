@@ -68,30 +68,31 @@
             if (at != null) state.at = at;
             return state;
         }
-        /** Observe the current device/orientation/source; returns one event or null. */
+        /** Observe the current device/orientation/source; returns all events emitted (never drops a source
+         *  switch that happens in the same observation as an orientation change). */
         function observe(info) {
             const next = norm(info || {});
-            if (!state) { state = next; return null; }
+            if (!state) { state = next; return []; }
             const cur = state;
-            let event = null;
+            const events = [];
+            const push = (ev) => { if (ev) events.push(ev); };
             if (next.device && cur.device && next.device !== cur.device) {
                 // A device switch absorbs the orientation that came with it (phone · portrait).
-                event = emit('device', { from_device: cur.device, device: next.device, ...(next.orientation ? { orientation: next.orientation } : {}) });
+                push(emit('device', { from_device: cur.device, device: next.device, ...(next.orientation ? { orientation: next.orientation } : {}) }));
                 cur.device = next.device;
                 if (next.orientation) cur.orientation = next.orientation;
             } else if (next.orientation && cur.orientation && next.orientation !== cur.orientation) {
-                event = emit('orientation', { orientation: next.orientation });
+                push(emit('orientation', { orientation: next.orientation }));
                 cur.orientation = next.orientation;
             }
             if (next.device && !cur.device) cur.device = next.device;
             if (next.orientation && !cur.orientation) cur.orientation = next.orientation;
             if (next.source && cur.source && next.source !== cur.source) {
-                const src = emit('source', { from_source: cur.source, to_source: next.source });
+                push(emit('source', { from_source: cur.source, to_source: next.source }));
                 cur.source = next.source;
-                if (!event) event = src;
             }
             if (next.source && !cur.source) cur.source = next.source;
-            return event;
+            return events;
         }
         /** A reconnect after a drop: gapMs is how long the stream was disconnected. */
         function reconnect(gapMs) {
