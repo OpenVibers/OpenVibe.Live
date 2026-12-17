@@ -28,8 +28,16 @@ async function mayRead(streamId, ownerUserId, reader) {
     return { ok: sharing.maySee(eff, { ownerUserId, viewer: reader }), eff };
 }
 
-router.get('/channel/:username', optionalAuth, async (req, res) => {
-    const user = await db.get('SELECT * FROM users WHERE lower(username) = lower(?)', [String(req.params.username || '')]);
+router.get('/channel/by-subject/:subject_id', optionalAuth, channelRecap);
+router.get('/channel/:username', optionalAuth, channelRecap);
+async function channelRecap(req, res) {
+    const handles = require('../auth/usernames');
+    const subject = req.params.subject_id;
+    const strict = Boolean(subject) || process.env.LIVE_NETWORK_HANDLES === '1';
+    if (strict) res.set('Cache-Control', 'private, no-store');
+    const user = subject ? await handles.bySubject(subject)
+        : strict ? await handles.activeUser(req.params.username)
+        : await db.get('SELECT id, username FROM users WHERE lower(username) = lower(?)', [String(req.params.username || '')]);
     if (!user) return res.status(404).json({ error: 'Channel not found' });
     const reader = await readerOf(req);
     const all = await recap.listRecaps(user.id, Math.min(12, parseInt(req.query.limit || '6', 10) || 6));
@@ -39,9 +47,11 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         const eff = await visibility.effective(r.stream_id);
         if (eff.audience === 'public' || (reader.userId != null && reader.userId === Number(user.id))) shown.push(r);
     }
-    res.set('Cache-Control', reader.userId ? 'private, no-store' : 'public, max-age=60');
-    res.json({ recaps: shown });
-});
+    const verified = await require('../auth/identity-sync').subjectOf(user.id);
+    if (subject && verified !== subject) return res.status(404).json({ error: 'Channel not found' });
+    res.set('Cache-Control', strict || reader.userId ? 'private, no-store' : 'public, max-age=60');
+    res.json({ recaps: shown, ...(verified ? { subject_id: verified, username: user.username } : {}) });
+}
 
 router.get('/:streamId', optionalAuth, async (req, res) => {
     try {

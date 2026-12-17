@@ -76,7 +76,7 @@ const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H
     sent.length = 0;
     const sub = settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, metadata: { renewal: false, period_end: '2026-11-16T12:00:00Z' } });
     await post(sub);
-    assert.deepStrictEqual(sent.map((n) => [n.user_id, n.title, n.message, n.url]), [[2, 'Subscribed! ⭐', 'Your subscription to Bob is active until 2026-11-16.', '/@bob']]);
+    assert.deepStrictEqual(sent.map((n) => [n.user_id, n.title, n.message, n.url]), [[2, 'Subscribed! ⭐', 'Your subscription to Bob is active until 2026-11-16.', `/u/${SID.bob}`]]);
     assert.deepStrictEqual(subAlerts, [[3, { subscriberName: 'Ann', externalId: `billing:${sub.payload.transaction_id}`, isResub: false }]]);
     await post(settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, metadata: { renewal: true } }));
     assert.strictEqual(sent.length, 1, 'a renewal is not announced to the subscriber');
@@ -105,9 +105,9 @@ const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H
     await post(entitlement('renewal_failed', { grace_until: '2026-10-20T00:00:00Z' }));
     await post(entitlement('granted', { active: true }));
     assert.deepStrictEqual(sent.map((n) => [n.user_id, n.title, n.message, n.url]), [
-        [2, 'Subscription update', 'Bob: Your subscription could not auto-renew: not enough Vibes. Top up and resubscribe!', '/@bob'],
-        [2, 'Subscription update', 'Bob: Your channel subscription has ended. Resubscribe any time!', '/@bob'],
-        [2, 'Subscription update', 'Bob: A renewal payment failed; it is tried again until 2026-10-20. Your subscription is paused until it goes through.', '/@bob'],
+        [2, 'Subscription update', 'Bob: Your subscription could not auto-renew: not enough Vibes. Top up and resubscribe!', `/u/${SID.bob}`],
+        [2, 'Subscription update', 'Bob: Your channel subscription has ended. Resubscribe any time!', `/u/${SID.bob}`],
+        [2, 'Subscription update', 'Bob: A renewal payment failed; it is tried again until 2026-10-20. Your subscription is paused until it goes through.', `/u/${SID.bob}`],
     ], 'someone who cancelled is not told it ended, and a granted period needs no notice');
 
     server.close();

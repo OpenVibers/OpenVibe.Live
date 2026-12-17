@@ -87,8 +87,7 @@ async function loadSettingsProfile() {
         document.getElementById('settings-banner-name').textContent = u.display_name || u.username;
 
         const _sv = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-        _sv('set-username', u.username || '');
-        _sv('set-display-name', u.display_name || '');
+        _sv('set-username', u.display_name || u.username || '');
         _sv('set-bio', u.bio || '');
         _sv('set-profile-color', u.profile_color || '#8b5cf6'); // removed from UI; harmless if absent
     } catch (e) {
@@ -174,15 +173,7 @@ async function uploadSettingsAvatar(input) {
 }
 
 async function saveSettingsProfile() {
-    const uname = (document.getElementById('set-username').value || '').trim();
-    const dname = document.getElementById('set-display-name').value.trim();
-    // Display name may only re-case the username (matches the server rule).
-    if (uname && dname && dname.toLowerCase() !== uname.toLowerCase()) {
-        toast(`Display name can only change the capitalization of "${uname}"`, 'error');
-        return;
-    }
     const data = {
-        display_name: dname,
         bio: document.getElementById('set-bio').value.trim(),
     };
     // Profile color is managed centrally at openvibe.network now (its SSO sync overrides any

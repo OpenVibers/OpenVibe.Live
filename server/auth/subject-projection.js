@@ -48,9 +48,13 @@ const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** The local account linked to this Network person, or null. */
 async function localUser(subject, networkUserId) {
     const d = db.getDb();
-    const row = await d.prepare("SELECT user_id FROM linked_accounts WHERE service = 'network' AND (subject_id = ? OR service_user_id = ?) ORDER BY subject_id = ? DESC LIMIT 1")
-        .get(subject, String(networkUserId), subject);
-    return row ? await db.getUserById(row.user_id) : null;
+    const rows = await d.prepare(`SELECT user_id, subject_id, service_user_id FROM linked_accounts
+        WHERE service = 'network' AND (subject_id = ? OR service_user_id = ?) LIMIT 2`).all(subject, String(networkUserId));
+    if (!rows.length) return null;
+    const row = rows[0];
+    if (rows.length !== 1 || (row.subject_id && row.subject_id !== subject)
+        || (networkUserId != null && row.service_user_id !== String(networkUserId))) throw new Error('Ambiguous Network linkage');
+    return db.getUserById(row.user_id);
 }
 
 /**
@@ -62,31 +66,35 @@ async function apply(p, { notify = () => {} } = {}) {
     if (!SUBJECT_RE.test(String(subject || '')) || !Number.isInteger(p.revision) || p.revision < 1 || typeof p.username !== 'string' || !p.username
         || !ROLES.includes(p.role) || typeof p.banned !== 'boolean') return 'ignored:payload';
     const d = db.getDb();
-    return await d.tx(async () => {
-        const cur = await d.prepare('SELECT revision FROM subject_projection WHERE subject_id = ?').get(subject);
-        if (cur && cur.revision >= p.revision) return 'stale';
+    const handles = require('./usernames');
+    if (!handles.NAME_RE.test(p.username)) return 'ignored:payload';
+    const username = p.username.toLowerCase();
+    return await d.tx(async (tx) => {
         const str = (v, max) => (typeof v === 'string' && v ? v.slice(0, max) : null);
-        await d.prepare(`INSERT INTO subject_projection (subject_id, network_user_id, revision, username, display_name, avatar_url, profile_color, role, banned, updated_at)
+        const accepted = await d.prepare(`INSERT INTO subject_projection (subject_id, network_user_id, revision, username, display_name, avatar_url, profile_color, role, banned, updated_at)
                    VALUES (@subject, @nid, @rev, @username, @display_name, @avatar_url, @profile_color, @role, @banned, ov_now())
                    ON CONFLICT(subject_id) DO UPDATE SET network_user_id = excluded.network_user_id, revision = excluded.revision, username = excluded.username,
                      display_name = excluded.display_name, avatar_url = excluded.avatar_url, profile_color = excluded.profile_color, role = excluded.role,
-                     banned = excluded.banned, updated_at = excluded.updated_at`)
-            .run({ subject, nid: Number.isInteger(p.network_user_id) ? p.network_user_id : null, rev: p.revision, username: p.username.slice(0, 64),
-                display_name: str(p.display_name, 120), avatar_url: str(p.avatar_url, 500), profile_color: str(p.profile_color, 32), role: p.role, banned: p.banned ? 1 : 0 });
+                     banned = excluded.banned, updated_at = excluded.updated_at
+                   WHERE subject_projection.revision < excluded.revision RETURNING subject_id`)
+            .get({ subject, nid: Number.isInteger(p.network_user_id) ? p.network_user_id : null, rev: p.revision, username,
+                display_name: handles.display(username, p.display_name), avatar_url: str(p.avatar_url, 500), profile_color: str(p.profile_color, 32), role: p.role, banned: p.banned ? 1 : 0 });
+        if (!accepted) return 'stale';
         const user = await localUser(subject, p.network_user_id);
         if (!user) return 'updated';
         const role = await nextRole(user, p);
-        // Live's display name only re-cases the username (server/auth/routes.js): Network's is taken when it does.
-        const dn = str(p.display_name, 120);
-        const displayName = dn && dn.toLowerCase() === p.username.toLowerCase() ? dn : user.display_name;
-        const next = { role, avatar_url: str(p.avatar_url, 500) || user.avatar_url, profile_color: str(p.profile_color, 32) || user.profile_color, display_name: displayName };
+        const next = { role, avatar_url: str(p.avatar_url, 500) || user.avatar_url, profile_color: str(p.profile_color, 32) || user.profile_color };
         const changed = Object.keys(next).filter((k) => next[k] !== user[k]);
         if (changed.length) await d.prepare(`UPDATE users SET ${changed.map((k) => `${k} = @${k}`).join(', ')} WHERE id = @id`).run({ ...Object.fromEntries(changed.map((k) => [k, next[k]])), id: user.id });
-        let renamed = false;
-        if (p.username.toLowerCase() !== String(user.username || '').toLowerCase()) {
-            try { renamed = !!await require('./usernames').syncUsername(user.id, p.username); } catch { /* the name is taken here: keep the old one */ }
+        const preferred = handles.display(username, p.display_name);
+        const shown = preferred === username && p.display_name !== username
+            ? handles.display(username, user.display_name) : preferred;
+        const nameChanged = await handles.syncUsername(user.id, username, shown);
+        if (!nameChanged && user.username.toLowerCase() !== username) {
+            // Roll back the revision as well: a delayed release of the local name can be retried.
+            throw new Error('Network username projection conflict');
         }
-        if (changed.length || renamed) notify(user.id);
+        if (changed.length || nameChanged) tx.afterCommit(() => notify(user.id));
         return 'updated';
     });
 }

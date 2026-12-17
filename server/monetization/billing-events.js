@@ -38,9 +38,9 @@ const subjectId = (s) => (s && typeof s === 'object' ? s.id : s);
 /** A Network subject → the Live user it signed in as (null when it never did). */
 async function liveUser(subject) {
     const id = subjectId(subject);
-    if (!SUBJECT_RE.test(String(id || ''))) return null;
-    const row = await db.get("SELECT user_id FROM linked_accounts WHERE service = 'network' AND subject_id = ? ORDER BY id DESC LIMIT 1", [id]);
-    return row ? await db.getUserById(row.user_id) : null;
+    if (typeof id !== 'string' || !SUBJECT_RE.test(id)) return null;
+    const row = await require('../auth/usernames').bySubject(id);
+    return row ? await db.getUserById(row.id) : null;
 }
 
 const nameOf = (u) => (u ? u.display_name || u.username : null);
@@ -71,7 +71,7 @@ async function plan(ev) {
             const until = day(meta.period_end);
             return async () => {
                 if (!meta.renewal) {
-                    notify(subscriber, 'Subscribed! ⭐', `Your subscription to ${nameOf(streamer)} is active${until ? ` until ${until}` : ''}.`, `/@${encodeURIComponent(streamer.username)}`);
+                    notify(subscriber, 'Subscribed! ⭐', `Your subscription to ${nameOf(streamer)} is active${until ? ` until ${until}` : ''}.`, `/u/${encodeURIComponent(subjectId(p.to_subject))}`);
                 }
                 if (p.provider === 'powerchat') {
                     await require('../integrations/powerchat-platform').forwardSubscription(streamer.id, {
@@ -117,7 +117,7 @@ async function plan(ev) {
         const [subscriber, streamer] = [await liveUser(p.subject), await liveUser(p.streamer)];
         if (!subscriber) return null;
         return async () => notify(subscriber, 'Subscription update', `${streamer ? nameOf(streamer) + ': ' : ''}${message}`,
-            streamer ? `/@${encodeURIComponent(streamer.username)}` : '/');
+            streamer ? `/u/${encodeURIComponent(subjectId(p.streamer))}` : '/');
     }
     return null;
 }

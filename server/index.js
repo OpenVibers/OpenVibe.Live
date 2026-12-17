@@ -699,6 +699,7 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
 // 30 s cache; it reads only the rows GET /api/streams already serves anonymously.
@@ -1420,22 +1421,7 @@ async function start() {
         console.warn('[Themes] Seed error:', err.message);
     }
 
-    // 2. Create admin from .env config if none exists (first-time setup only)
-    const adminExists = await db.get("SELECT id FROM users WHERE role = 'admin' LIMIT 1");
-    if (!adminExists) {
-        const { v4: uuidv4 } = require('uuid');
-        const adminUser = config.adminUsername || 'admin';
-        await db.createUser({
-            username: adminUser,
-            // Live keeps no passwords (sign-in is the OpenVibe account's): this account signs in through SSO once
-            // an openvibe.network account with its username exists; ADMIN_PASSWORD is not used.
-            display_name: adminUser,
-            stream_key: uuidv4().replace(/-/g, ''),
-        });
-        await db.run("UPDATE users SET role = 'admin' WHERE username = ?", [adminUser]);
-        console.log(`[Server] Admin user "${adminUser}" created from ADMIN_USERNAME; sign in with the openvibe.network account of that name`);
-    }
-
+    // Owner bootstrap is subject-only (db.bootRecovery); never create an admin from a handle.
     // 3. Initialize chat server
     await chatDelivery.init();
 
