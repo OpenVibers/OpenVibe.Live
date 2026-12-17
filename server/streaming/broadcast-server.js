@@ -39,9 +39,14 @@ const viewerHealth = require('./viewer-health');
 
 const WS_HEARTBEAT_MS = 30000;
 const MAX_SEND_BACKPRESSURE = 512 * 1024;
-// A keyframe ask from a viewer costs every viewer of that stream a large I-frame: one per
-// consumer every 2 s (the viewer's own recovery ladder asks at that pace too).
-const VIEWER_KEYFRAME_ASK_MS = 2000;
+// A keyframe ask from a viewer costs every viewer of that stream a large I-frame, so asks are limited per consumer.
+// The window is a little shorter than the 2 s pace the viewer's own recovery ladder asks at: with both at exactly 2 s an
+// ask that lands a few milliseconds early was thrown away, and a thrown-away ask costs a frozen viewer another 2 s (7 of
+// 61 asks in the 48 h to 2026-12-17). The encoder is still protected: webrtc-sfu.js lets one request per producer
+// through every 2 s, however many consumers ask.
+const VIEWER_KEYFRAME_ASK_MS = 1500;
+// How long a reading of what a room's producers have received stays usable for "is the source sending?" (see _sourceState).
+const SOURCE_STATE_FRESH_MS = 5000;
 
 /**
  * The agent stream a live session belongs to, or null. A normal slot has no agent row, so the join just finds nothing.
@@ -176,6 +181,16 @@ class BroadcastServer extends EventEmitter {
 
         console.log('[Broadcast] WebSocket broadcast server initialized');
 
+        this._bindSfuEvents();
+
+        return this.wss;
+    }
+
+    /** The SFU's events, bound once (init binds them; a test binds them by hand). */
+    _bindSfuEvents() {
+        if (this._sfuEventsBound) return;
+        this._sfuEventsBound = true;
+
         // When a WHIP producer is added to the SFU, notify any pending viewers
         webrtcSFU.on('producer-added', ({ roomId, kind }) => {
             const match = roomId.match(/^stream-(\d+)$/);
@@ -216,7 +231,23 @@ class BroadcastServer extends EventEmitter {
             }
         });
 
-        return this.wss;
+        // A viewer's consumer is closed when its producer goes (the broadcaster reconnected, stopped, or switched camera).
+        // The viewer is then consuming nothing of that kind: its picture is frozen, its keyframe asks have nothing to ask,
+        // and nothing it does can fix it. Tell it at once — watch the current producer, or the source is gone (streams 3400
+        // and 3407, 2026-12-17: 20-24 s frozen while the ladder asked three times, restarted a transport, rebuilt a session).
+        webrtcSFU.on('consumer-closed', ({ roomId, consumerId, peerId, kind }) => {
+            const match = roomId.match(/^stream-(\d+)$/);
+            if (!match) return;
+            const streamId = parseInt(match[1]);
+            for (const [viewerWs, client] of this.clients) {
+                if (client.role !== 'viewer' || client.streamId !== streamId || client.peerId !== peerId) continue;
+                if (!client._sfuViewerTransportId || !(client._sfuViewerConsumerIds || []).includes(consumerId)) continue;
+                // A moment later, not at once: a camera switch closes the old producer a few milliseconds before the new one
+                // is produced, and the player's own "track ended" re-watch may already have reached the new one.
+                this._resolveViewerSource(viewerWs, client, kind, 250);
+            }
+        });
+
     }
 
     handleUpgrade(req, socket, head) {
@@ -621,7 +652,11 @@ class BroadcastServer extends EventEmitter {
                 if (client.role === 'viewer') this._handleSfuViewerTelemetry(ws, client, msg);
                 break;
             case 'sfu-viewer-keyframe':
-                if (client.role === 'viewer') this._handleSfuViewerKeyframe(ws, client);
+                if (client.role === 'viewer') {
+                    this._handleSfuViewerKeyframe(ws, client).catch(err => {
+                        console.warn(`[Broadcast] Keyframe ask failed for ${client.peerId}:`, err && err.message);
+                    });
+                }
                 break;
             case 'sfu-viewer-restart':
                 if (client.role === 'viewer') this._handleSfuViewerRestart(ws, client);
@@ -1008,8 +1043,9 @@ class BroadcastServer extends EventEmitter {
 
     /**
      * Is this viewer consuming something other than the stream's current producers (findProducerByKind: the newest
-     * transport whose ICE is up)? True when a consumer's producer is not the current one of its kind, or a kind the
-     * stream now has (audio arriving later) is missing.
+     * transport whose ICE is up)? True when a consumer's producer is not the current one of its kind, a kind the
+     * stream now has (audio arriving later) is missing, or every consumer it had has been closed and the stream has a
+     * producer to give it.
      */
     _viewerOnStaleProducers(client) {
         const room = client._sfuViewerRoomId && webrtcSFU.rooms?.get(client._sfuViewerRoomId);
@@ -1019,7 +1055,13 @@ class BroadcastServer extends EventEmitter {
             const c = room.consumers.get(cid)?.consumer;
             if (c && !c.closed) consumed.set(c.kind, c.producerId);
         }
-        if (!consumed.size) return false;
+        if (!consumed.size) {
+            // Nothing live. Either the viewer has a transport and is still setting its consumers up (nothing to do), or
+            // every consumer it had was closed when their producer went: a viewer left on a dead producer, which is exactly
+            // the one that must watch again. Until 2026-12-17 this read as "not stale", so it was never moved (stream 3407).
+            if (!client._sfuViewerHadConsumers) return false;
+            return ['video', 'audio'].some((kind) => !!webrtcSFU.findProducerByKind(client._sfuViewerRoomId, kind));
+        }
         for (const kind of ['video', 'audio']) {
             const cur = webrtcSFU.findProducerByKind(client._sfuViewerRoomId, kind);
             if (cur && consumed.get(kind) !== cur.id) return true;
@@ -1189,6 +1231,7 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerTransportId = transport.id;
         client._sfuViewerRoomId = roomId;
         client._sfuViewerConsumerIds = [];
+        client._sfuViewerHadConsumers = false;   // still setting up: a sweep that finds no consumer must leave it alone
 
         const iceServers = this._getIceServers();
         console.log(`[Broadcast] SFU viewer transport ${transport.id} created for ${client.peerId} with ${iceServers.length} ICE server(s)`);
@@ -1218,6 +1261,8 @@ class BroadcastServer extends EventEmitter {
         );
         if (!client._sfuViewerConsumerIds) client._sfuViewerConsumerIds = [];
         client._sfuViewerConsumerIds.push(result.id);
+        // From here on, consumers that all vanish are a viewer left on a dead producer, not one still setting up.
+        client._sfuViewerHadConsumers = true;
         // The curtain stays up for a viewer who arrives while it is up: their new consumer starts paused.
         try { require('./curtains').applyToConsumer(client.streamId, result.id); } catch { /* not an agent stream */ }
 
@@ -1258,21 +1303,34 @@ class BroadcastServer extends EventEmitter {
             decoder: seen.decoder,
             reason: seen.reason,
             detail: seen.detail,
+            hold: seen.hold,
         });
-        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} | ${seen.detail} | ${total} freeze(s) on this stream`);
+        // hold= says why the player's ladder was waiting rather than recovering: the source's picture was paused, black or
+        // gone (a freeze the viewer cannot fix), or it was held for a source that sends nothing.
+        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} hold=${seen.hold || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
     }
 
     /**
      * A viewer asks for a keyframe (the first step of its recovery ladder).
      *
      * The ask goes to the broadcaster's encoder as a PLI. Every PLI forces a large I-frame, so it
-     * is expensive for every viewer of that stream: one ask per consumer every 2 s, and only for
+     * is expensive for every viewer of that stream: one ask per consumer every 1.5 s, and only for
      * this viewer's own video consumer.
+     *
+     * The answer also says what the source is doing, so a viewer frozen for a reason no keyframe can fix stops climbing
+     * its ladder: `source: 'silent'` (the producers are sending nothing: a paused camera, a stalled phone, a still screen
+     * share), `'moved'`/`'gone'` (this viewer's consumer was closed; it is told to watch the current producer, or that
+     * there is none), `'sending'` (the source sends; the fault is this viewer's) or `'unknown'` (no fresh reading yet).
      */
-    _handleSfuViewerKeyframe(ws, client) {
+    async _handleSfuViewerKeyframe(ws, client) {
         const roomId = client._sfuViewerRoomId || `stream-${client.streamId}`;
         const room = webrtcSFU.rooms?.get(roomId);
-        if (!room) { this.safeSend(ws, { type: 'sfu-keyframe-requested', asked: 0, throttled: 0 }); return; }
+        if (!room) {
+            const source = this._resolveViewerSource(ws, client, 'video') || 'unknown';
+            console.log(`[Broadcast] Viewer ${client.peerId} asked for a keyframe on stream ${client.streamId} — asked=0 throttled=0 source=${source}`);
+            this.safeSend(ws, { type: 'sfu-keyframe-requested', asked: 0, throttled: 0, source });
+            return;
+        }
         const now = Date.now();
         if (!client._lastKeyframeAskAt) client._lastKeyframeAskAt = new Map();
         let asked = 0;
@@ -1288,8 +1346,82 @@ class BroadcastServer extends EventEmitter {
                 console.warn(`[Broadcast] Keyframe ask failed for consumer ${cid} (${client.peerId}): ${err.message}`);
             });
         }
-        console.log(`[Broadcast] Viewer ${client.peerId} asked for a keyframe on stream ${client.streamId} — asked=${asked} throttled=${throttled}`);
-        this.safeSend(ws, { type: 'sfu-keyframe-requested', asked, throttled });
+        let source;
+        if (asked === 0 && throttled === 0) {
+            // Nothing to ask: this viewer's video consumer is closed (its producer went) or it never had one. A PLI cannot
+            // help, so say what is true: the viewer stops asking and gets the current producer, or waits for one.
+            source = this._resolveViewerSource(ws, client, 'video') || 'unknown';
+        } else {
+            source = await this._sourceState(roomId);
+        }
+        console.log(`[Broadcast] Viewer ${client.peerId} asked for a keyframe on stream ${client.streamId} — asked=${asked} throttled=${throttled} source=${source}`);
+        this.safeSend(ws, { type: 'sfu-keyframe-requested', asked, throttled, source });
+    }
+
+    /**
+     * A viewer's consumer of one kind is gone (its producer went: the broadcaster reconnected, stopped, or switched
+     * camera). If the stream has a current producer of that kind the viewer is told to watch again — it then gets the
+     * current one — and if it has none it is told the source is gone. One answer per viewer per second: a transport closing
+     * takes a viewer's video and audio consumers at once.
+     * @param {number} [deferMs] wait this long first (a replacement producer may be about to appear)
+     * @returns {'moved'|'gone'|null} what was sent, or null when nothing was (already watching the current one, debounced)
+     */
+    _resolveViewerSource(ws, client, kind = 'video', deferMs = 0) {
+        if (deferMs > 0) {
+            setTimeout(() => {
+                if (this.clients.get(ws) === client) this._resolveViewerSource(ws, client, kind, 0);
+            }, deferMs).unref?.();
+            return null;
+        }
+        const roomId = client._sfuViewerRoomId || `stream-${client.streamId}`;
+        const room = webrtcSFU.rooms?.get(roomId);
+        const current = webrtcSFU.findProducerByKind(roomId, kind);
+        // Already watching the current producer (the viewer's own re-watch got there first)? Then there is nothing to do.
+        const live = (client._sfuViewerConsumerIds || []).some((cid) => {
+            const c = room?.consumers.get(cid)?.consumer;
+            return !!c && !c.closed && c.kind === kind && (!current || c.producerId === current.id);
+        });
+        if (live) return null;
+        // The sound went while the picture goes on: nothing to say (a "source unavailable" over a moving picture would be
+        // a lie). The sweep when a producer is added moves the viewer to the new sound.
+        if (!current && kind !== 'video') return null;
+        const now = Date.now();
+        if (client._lastSourceResolvedAt && now - client._lastSourceResolvedAt < 1000) return null;
+        client._lastSourceResolvedAt = now;
+        if (current) {
+            console.log(`[Broadcast] Viewer ${client.peerId} lost its ${kind} on stream ${client.streamId} — asked to watch the current producer`);
+            this.safeSend(ws, { type: 'sfu-source-moved' });
+            return 'moved';
+        }
+        console.log(`[Broadcast] Viewer ${client.peerId} lost its ${kind} on stream ${client.streamId} and the stream has no other — source unavailable`);
+        this.safeSend(ws, { type: 'sfu-source-unavailable', reason: 'producer_removed' });
+        return 'gone';
+    }
+
+    /**
+     * Is a room's source sending anything at all? Two readings of the bytes its producers have received, at least a second
+     * apart: rising is 'sending', level is 'silent' (a paused camera, a phone that stopped, a still screen share). A frozen
+     * viewer's ladder asks every 2 s, so one reading a second per room is plenty; the first ask after a quiet spell has only
+     * a stale reading to compare with and is answered 'unknown' (the next ask, 2 s later, gets a real answer).
+     */
+    async _sourceState(roomId) {
+        const now = Date.now();
+        if (!this._sourceReadings) this._sourceReadings = new Map();
+        const last = this._sourceReadings.get(roomId);
+        if (last && now - last.at < 1000) return last.state;
+        let bytes = 0;
+        try { bytes = await webrtcSFU.producerBytes(roomId); } catch { return 'unknown'; }
+        const state = last && now - last.at <= SOURCE_STATE_FRESH_MS
+            ? (bytes > last.bytes ? 'sending' : 'silent')
+            : 'unknown';
+        this._sourceReadings.set(roomId, { at: now, bytes, state });
+        // Rooms come and go; the readings of one that is long gone are dropped when the map grows.
+        if (this._sourceReadings.size > 64) {
+            for (const [key, reading] of this._sourceReadings) {
+                if (now - reading.at > 10 * 60 * 1000) this._sourceReadings.delete(key);
+            }
+        }
+        return state;
     }
 
     /**
@@ -1336,6 +1468,7 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerTransportId = null;
         client._sfuViewerRoomId = null;
         client._sfuViewerConsumerIds = null;
+        client._sfuViewerHadConsumers = false;
     }
 
     /**

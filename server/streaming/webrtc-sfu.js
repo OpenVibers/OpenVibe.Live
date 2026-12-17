@@ -261,6 +261,10 @@ class WebRTCSFU extends EventEmitter {
             console.log(`[WebRTC] Consumer ${consumer.id} (${consumer.kind}) producer closed — closing consumer`);
             try { consumer.close(); } catch {}
             room.consumers.delete(consumer.id);
+            // The viewer is now consuming nothing of this kind: its picture is frozen and a keyframe ask has nothing to
+            // ask (asked=0). The broadcast server moves it to the current producer, or says the source is gone, at once
+            // (streams 3400 and 3407, 2026-12-17: 20-24 s frozen waiting for a ladder that could not help).
+            this.emit('consumer-closed', { roomId, consumerId: consumer.id, peerId, kind: consumer.kind, reason: 'producerclose' });
         });
 
         // Log the producer state and consumer startup state
