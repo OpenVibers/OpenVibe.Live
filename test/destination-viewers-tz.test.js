@@ -36,5 +36,9 @@ assert.strictEqual(dv._atMs('2026-02-30T10:00:00Z'), null, 'nor with a zone');
 assert.strictEqual(dv._atMs('2026-04-31 10:00:00'), null, 'Apr 31 does not become May 1');
 assert.strictEqual(dv._atMs('2026-12-17 24:00:00'), null, 'hour 24 is not next-day midnight');
 assert.ok(Number.isFinite(dv._atMs('2028-02-29 10:00:00')), 'a real leap day still parses');
+assert.strictEqual(dv._atMs('2026-02-30'), null, 'the date-only form is calendar-checked too');
+assert.strictEqual(dv._atMs('2026-02-29'), null, '2026 is not a leap year (date-only)');
+assert.ok(Number.isFinite(dv._atMs('2028-02-29')), 'a real leap day parses date-only');
+assert.strictEqual(dv._atMs('2028-02-29'), dv._atMs('2028-02-29T00:00:00Z'), 'date-only reads as UTC midnight');
 
 console.log('destination-viewers tz: zone-less times parse as UTC under TZ=America/Los_Angeles, impossible dates rejected');
