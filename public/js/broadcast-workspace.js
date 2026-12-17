@@ -1122,6 +1122,69 @@ function _glAutoTitlePaint() {
     _glAutoLivePaint();
 }
 
+// ── The robot this stream shows (12-12, Maticus: "the robot or game per stream is important. as is i can't run two
+// robots"): the channel's (the default), one of the streamer's robots on OpenVibe.Bot, or none. Saved the moment it is
+// picked (PUT /api/streams/managed/:id { bot }), apart from the slot's other settings.
+function _glBotChoice(ms) {
+    let a = ms && ms.bot_attach;
+    if (typeof a === 'string') { try { a = JSON.parse(a); } catch { a = null; } }
+    if (!a || typeof a !== 'object' || !Object.prototype.hasOwnProperty.call(a, 'robot_id')) return 'channel';
+    return a.robot_id || 'none';
+}
+function _glBotSumText(ms, robots) {
+    const c = _glBotChoice(ms);
+    if (c === 'channel') return 'Same as your channel';
+    if (c === 'none') return 'None';
+    const r = (robots || []).find((x) => x.id === c);
+    return (r && r.name) || 'Its own robot';
+}
+async function _glBotPicks(ms) {
+    const fold = document.getElementById('gl-bot-fold');
+    const box = document.getElementById('gl-bot-picks');
+    if (!fold || !box || !ms) return;
+    let data;
+    try { data = await api('/streams/my-robots'); } catch { fold.hidden = true; return; }   // robots off on this site: no section
+    if (_wsState.selectedMs && _wsState.selectedMs.id !== ms.id) return;                    // another slot was picked meanwhile
+    const robots = Array.isArray(data.robots) ? data.robots : [];
+    if (!robots.length && !data.channel_robot_id) { fold.hidden = true; return; }           // no robots: nothing to choose
+    fold.hidden = false;
+    const nameOf = (id) => { const r = robots.find((x) => x.id === id); return (r && r.name) || 'Your robot'; };
+    const sum = document.getElementById('gl-bot-sum');
+    const paint = () => {
+        const now = _glBotChoice(ms);
+        const seg = document.createElement('div');
+        seg.className = 'ovk-seg gl-seg gl-bot-seg';
+        seg.setAttribute('role', 'radiogroup');
+        seg.setAttribute('aria-label', 'Robot on this stream');
+        const opts = [['channel', data.channel_robot_id ? `Channel's (${nameOf(data.channel_robot_id)})` : 'Channel\'s (none)'],
+            ...robots.map((r) => [r.id, r.name || 'Your robot']), ['none', 'None']];
+        for (const [value, label] of opts) {
+            const l = document.createElement('label');
+            const i = document.createElement('input');
+            i.type = 'radio'; i.name = 'gl-bot'; i.value = value; i.checked = now === value;
+            i.addEventListener('change', async () => {
+                if (!i.checked) return;
+                seg.setAttribute('aria-busy', 'true');
+                try {
+                    const r = await api(`/streams/managed/${ms.id}`, { method: 'PUT', body: { bot: value } });
+                    ms.bot_attach = r && r.managed_stream ? r.managed_stream.bot_attach : (value === 'channel' ? null : { robot_id: value === 'none' ? null : value });
+                    if (_wsState.selectedMs && _wsState.selectedMs.id === ms.id) _wsState.selectedMs.bot_attach = ms.bot_attach;
+                    toast(value === 'channel' ? 'This stream shows your channel\'s robot' : value === 'none' ? 'This stream shows no robot' : `This stream shows ${nameOf(value)}`, 'success');
+                } catch (e) { toast((e && e.message) || 'Could not change the robot', 'error'); }
+                paint();
+            });
+            const t = document.createElement('span');
+            t.textContent = label;
+            t.title = label;
+            l.append(i, t);
+            seg.append(l);
+        }
+        box.replaceChildren(seg);
+        if (sum) sum.textContent = _glBotSumText(ms, robots);
+    };
+    paint();
+}
+
 /** The title the slot shows now: the newest kept title (AI or the creator's edit), else the title field. */
 function _glAutoCurrentTitle() {
     const hist = _glAuto && Array.isArray(_glAuto.history) ? _glAuto.history : [];
@@ -1287,15 +1350,26 @@ async function _glAutoTitleToggle(btn) {
     }
     if (!_glAuto.enabled) { _glAutoTitleOpenSheet({ enabledOnSave: true }); return; }
     if (btn) btn.setAttribute('aria-busy', 'true');
+    // Capture the slot and the selection generation before the PUT: a delayed reply after the user
+    // picked another slot must never merge into (or paint over) that other slot's controls.
+    const owner = _glAuto;
+    const slotId = _glAuto.msId;
+    const seq = _glAutoLoadSeq;
     try {
-        const r = await _glAutoApi(`/streams/managed/${_glAuto.msId}/auto-title`, {
+        const r = await _glAutoApi(`/streams/managed/${slotId}/auto-title`, {
             method: 'PUT',
-            body: { enabled: false, mode: _glAuto.mode, seed_title: _glAuto.seed_title || '', keyword: _glAuto.keyword || '', instructions: _glAuto.instructions || '' },
+            body: { enabled: false, mode: owner.mode, seed_title: owner.seed_title || '', keyword: owner.keyword || '', instructions: owner.instructions || '' },
         });
+        if (seq !== _glAutoLoadSeq || _glAuto !== owner || _glAuto.msId !== slotId
+            || !_wsState.selectedMs || _wsState.selectedMs.id !== slotId) return;
         _glAutoMerge(r);
         _glAutoTitlePaint();
         toast('Auto title is off: write your own title.', 'info');
-    } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
+    } catch (err) {
+        if (seq === _glAutoLoadSeq && _glAuto === owner && _wsState.selectedMs && _wsState.selectedMs.id === slotId) {
+            toast((err && err.message) || 'Could not change Auto title', 'error');
+        }
+    }
     finally { if (btn) btn.removeAttribute('aria-busy'); }
 }
 

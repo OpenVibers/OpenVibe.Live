@@ -29,7 +29,7 @@ const html = `<!doctype html><html lang="en" data-theme="vibe"><head><meta chars
 <div class="bc-workspace"><div class="bc-ws-main"><div class="bc-ws-empty" id="bc-ws-empty"></div><div class="bc-ws-panel" id="bc-ws-panel" style="display:none"></div></div></div></div></div>
 <script>
 window.__toasts = [];
-window.__apiState = { calls: [], v2: !/(?:^|[?&])legacy(?:=1)?(?:&|$)/.test(location.search), hold7: null, auto: {
+window.__apiState = { calls: [], v2: !/(?:^|[?&])legacy(?:=1)?(?:&|$)/.test(location.search), hold7: null, holdPut7: null, auto: {
   enabled: false, mode: 'auto', seed_title: '', keyword: '', instructions: '', next_check_at: null, last_signal: null, history: []
 }, title: 'Sunday robot repair' };
 const MS = {
@@ -61,6 +61,7 @@ window.__apiData = async (p, opts = {}) => {
     return JSON.parse(JSON.stringify(window.__apiState.auto));
   }
   if (p === '/streams/managed/7/auto-title' && method === 'PUT') {
+    if (window.__apiState.holdPut7) await window.__apiState.holdPut7;
     const b = body || {};
     const a = window.__apiState.auto;
     if (typeof b.enabled === 'boolean') a.enabled = b.enabled;
@@ -276,6 +277,26 @@ const server = http.createServer((req, res) => {
             return { msId: _glAuto && _glAuto.msId, mode: _glAuto && _glAuto.mode };
         })()`);
         assert.deepStrictEqual(race, { msId: 8, mode: 'lock' }, 'a late slot 7 response is discarded for slot 8');
+        // A delayed toggle-off PUT for slot 7 resolving after slot 8 was selected must not turn slot 8 off.
+        const putRace = await p3.evaluate(`(async () => {
+            let release; const gate = new Promise((resolve) => { release = resolve; });
+            window.__apiState.holdPut7 = gate;
+            _wsState.selectedMs = { ...window.MS, id: 7 };
+            _glAuto = { msId: 7, v2: true, enabled: true, mode: 'auto', seed_title: '', keyword: '', instructions: '', history: [] };
+            _glAutoTitlePaint();
+            const btn = document.getElementById('gl-auto-title');
+            btn.removeAttribute('aria-busy');
+            const pending = _glAutoTitleToggle(btn);
+            _wsState.selectedMs = { ...window.MS, id: 8 };
+            _glAuto = { msId: 8, v2: true, enabled: true, mode: 'lock', seed_title: 'eight', keyword: '', instructions: '', history: [] };
+            _glAutoLoadSeq++;
+            _glAutoTitlePaint();
+            window.__apiState.holdPut7 = null;
+            release();
+            await pending;
+            return { msId: _glAuto && _glAuto.msId, enabled: _glAuto && _glAuto.enabled, mode: _glAuto && _glAuto.mode, state: document.getElementById('gl-auto-state').textContent };
+        })()`);
+        assert.deepStrictEqual(putRace, { msId: 8, enabled: true, mode: 'lock', state: 'locked' }, 'a late slot 7 toggle-off reply is discarded for slot 8');
         await p3.close(); await ctx3.dispose();
 
         console.log('auto-title-v2-chrome: sheet opens (no card shift), suggested/keyword chips with why, pick+lock saves seed/mode, live history reason + Undo, v2 marker required, late slot discarded at 1280/390');
