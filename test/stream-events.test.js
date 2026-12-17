@@ -43,6 +43,8 @@ const stub = http.createServer((req, res) => {
     const d = db.getDb();
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (501, 'streamer', 'Streamer', 'x')").run();
     await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (501, 'network', '77', 'usr_01J0000000000000000000000Z')").run();
+    await d.prepare("INSERT INTO channels (user_id, title) VALUES (501, 'Streamer')").run();
+    const slotId = Number((await db.run("INSERT INTO managed_streams (user_id, title, kind, stream_key) VALUES (501, 'Main', 'normal', 'slot-main') RETURNING id")).lastInsertRowid);
 
     const streamEvents = require('../server/events/stream-events');
 
@@ -56,7 +58,7 @@ const stub = http.createServer((req, res) => {
     assert.ok(outbox);
 
     // Started: queued in the same transaction and published.
-    const started = await db.createStream({ user_id: 501, title: 'Hello', category: 'irl', protocol: 'webrtc', is_nsfw: 0 });
+    const started = await db.createStream({ user_id: 501, managed_stream_id: slotId, title: 'Hello', category: 'irl', protocol: 'webrtc', is_nsfw: 0 });
     const id = Number(started.lastInsertRowid);
     await outbox.flush();
     assert.strictEqual(published.length, 1);
@@ -88,11 +90,16 @@ const stub = http.createServer((req, res) => {
     assert.deepStrictEqual(Object.keys(st).sort(), ['avg_viewers', 'messages', 'peak_viewers', 'unique_chatters', 'watch_minutes'], 'no people in it');
     assert.strictEqual(published[1].payload.dataset_eligible, true, 'producer verifies public dataset eligibility');
 
-    // Dataset eligibility is Live's own verified fact: NSFW, test accounts, missing stable subjects, 18+ labels and
-    // private agent streams are false. The ended event always carries the boolean.
-    assert.strictEqual(streamEvents.datasetEligible({ content_labels: { labels: ['18+'] } }, 'usr_01J0000000000000000000000Z'), false, '18+ label is not dataset eligible');
-    assert.strictEqual(streamEvents.datasetEligible({ managed_kind: 'agent', agent_visibility: 'private' }, 'usr_01J0000000000000000000000Z'), false, 'private agent stream is not dataset eligible');
-    assert.strictEqual(streamEvents.datasetEligible({ managed_kind: 'agent', agent_visibility: 'public' }, 'usr_01J0000000000000000000000Z'), true, 'public agent stream is eligible');
+    // Dataset eligibility is Live's own verified fact: unknown/missing slot or labels are never affirmative.
+    const subj = 'usr_01J0000000000000000000000Z';
+    const goodFacts = { managed_kind: 'normal', is_nsfw: 0, channel_force_nsfw: 0, channel_nsfw: 0, is_banned: 0, is_test: 0, deleted_at: null, content_labels: { labels: [], suggested: [] } };
+    assert.strictEqual(streamEvents.datasetEligible(goodFacts, subj), true, 'complete normal facts are eligible');
+    assert.strictEqual(streamEvents.datasetEligible({ ...goodFacts, managed_kind: null }, subj), false, 'missing managed-slot record is unknown and not affirmative');
+    assert.strictEqual(streamEvents.datasetEligible({ ...goodFacts, content_labels: { labels: '18+' } }, subj), false, 'malformed labels are not affirmative');
+    assert.strictEqual(streamEvents.datasetEligible({ ...goodFacts, content_labels: '{bad json' }, subj), false, 'unparseable labels are not affirmative');
+    assert.strictEqual(streamEvents.datasetEligible({ ...goodFacts, content_labels: { labels: ['18+'] } }, subj), false, '18+ label is not dataset eligible');
+    assert.strictEqual(streamEvents.datasetEligible({ ...goodFacts, managed_kind: 'agent', agent_visibility: 'private' }, subj), false, 'private agent stream is not dataset eligible');
+    assert.strictEqual(streamEvents.datasetEligible({ ...goodFacts, managed_kind: 'agent', agent_visibility: 'public' }, subj), true, 'public agent stream is eligible');
     const nsfw = await db.createStream({ user_id: 501, title: 'nsfw', is_nsfw: 1 });
     await db.endStream(Number(nsfw.lastInsertRowid));
     await outbox.flush();
@@ -132,12 +139,38 @@ const stub = http.createServer((req, res) => {
     await db.endStream(stayedPublic.streamId);
     await outbox.flush();
     assert.strictEqual(endedFor(stayedPublic.streamId).payload.dataset_eligible, true, 'agent session public the whole session is eligible');
-    const unknown = await db.createStream({ user_id: 501, title: 'unknown start snapshot', protocol: 'webrtc' });
+    const unknown = await db.createStream({ user_id: 501, managed_stream_id: slotId, title: 'unknown start snapshot', protocol: 'webrtc' });
     const unknownId = Number(unknown.lastInsertRowid);
     await d.prepare('DELETE FROM stream_dataset_eligibility WHERE stream_id = ?').run(unknownId);
     await db.endStream(unknownId);
     await outbox.flush();
     assert.strictEqual(endedFor(unknownId).payload.dataset_eligible, false, 'unknown session snapshot is not affirmative');
+
+    // A disqualifying change during the session carries through End even if it is cleared before End.
+    const labelInterval = await db.createStream({ user_id: 501, managed_stream_id: slotId, title: '18+ interval', protocol: 'webrtc' });
+    const labelIntervalId = Number(labelInterval.lastInsertRowid);
+    await db.setLiveStreamsContentLabels(slotId, ['18+']);
+    await db.setLiveStreamsContentLabels(slotId, []);
+    await db.endStream(labelIntervalId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(labelIntervalId).payload.dataset_eligible, false, 'mid-session 18+ clearing before End still disqualifies the session');
+    const malformedRow = await db.createStream({ user_id: 501, managed_stream_id: slotId, title: 'malformed labels', protocol: 'webrtc' });
+    const malformedId = Number(malformedRow.lastInsertRowid);
+    await db.run(`UPDATE streams SET content_labels = '{"labels":"18+"}'::jsonb WHERE id = ?`, [malformedId]);
+    await db.endStream(malformedId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(malformedId).payload.dataset_eligible, false, 'malformed labels during the session disqualify it');
+    const bannedInterval = await db.createStream({ user_id: 501, managed_stream_id: slotId, title: 'ban interval', protocol: 'webrtc' });
+    const bannedId = Number(bannedInterval.lastInsertRowid);
+    await db.run('UPDATE users SET is_banned = 1 WHERE id = 501');
+    await db.run('UPDATE users SET is_banned = 0 WHERE id = 501');
+    await db.endStream(bannedId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(bannedId).payload.dataset_eligible, false, 'mid-session ban clearing before End still disqualifies the session');
+    const noSlot = await db.createStream({ user_id: 501, title: 'no slot', protocol: 'webrtc' });
+    await db.endStream(Number(noSlot.lastInsertRowid));
+    await outbox.flush();
+    assert.strictEqual(published.at(-1).payload.dataset_eligible, false, 'a stream without a managed-slot record is not dataset eligible');
 
     // A rolled-back go-live leaves no event.
     await assert.rejects(d.tx(async () => { await db.createStream({ user_id: 501, title: 'rolled back' }); throw new Error('abort'); }), /abort/);
