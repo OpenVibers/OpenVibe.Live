@@ -17,11 +17,16 @@ const { placeUrl } = require('../streaming/viewer-places');
 const CACHE_MS = 60_000;
 const cache = new Map();   // cache key (stream:<id>, or slot:<id> without one) -> { until, destinations }
 
-/** Epoch ms for a sample/stream timestamp (ISO string or ms number), or null when unreadable. */
+/** Epoch ms for a sample/stream timestamp (ISO string or ms number), or null when unreadable. A
+ * zone-less `YYYY-MM-DD HH:MM:SS` (as Postgres hands back started_at) is read as UTC, never local time:
+ * the broadcast gate must not shift by hours on a server or test machine outside UTC (12-17, M12b). */
+const ZONELESS_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
 function atMs(v) {
     if (v == null || v === '') return null;
     if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-    const t = Date.parse(String(v));
+    const s = String(v);
+    const zoneless = ZONELESS_RE.exec(s);
+    const t = Date.parse(zoneless ? `${zoneless[1]}T${zoneless[2]}Z` : s);
     return Number.isFinite(t) ? t : null;
 }
 
