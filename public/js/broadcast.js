@@ -4552,6 +4552,20 @@ function connectSignaling(streamId) {
         // Only reconnect if this was NOT an intentional close and the stream is still active
         if (ss.signalingIntentionalClose) return;
 
+        // 4005: the server ended this stream (the studio was gone longer than the server waited). Sending on would reach
+        // nobody (stream 3407, 04:27: "No picture", 0 viewers, the timer still running), so stop and say so plainly.
+        if (ev.code === 4005) {
+            console.log(`[Broadcast] Stream ${streamId} has ended on the server — stopping`);
+            if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('disconnected');
+            toast('Your stream ended while the studio was away. Tap Go live to start again.', 'warning');
+            cleanupStream(streamId);
+            if (!isStreaming()) {
+                hideBroadcastTabs(); clearGlobalDisplayTimers();
+                setNavLiveIndicator(false); showStreamManager(); loadExistingStreams();
+            }
+            return;
+        }
+
         // If server reconnect is disabled, clean up the stream on signaling disconnect
         if (broadcastState.settings.serverReconnect === false) {
             if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('disconnected');
@@ -4623,6 +4637,38 @@ const SFU_DISCONNECTED_MS = 12000;
  * its socket and sent no picture until the streamer reloaded. The server also asks again (broadcast-server
  * _scheduleSfuReproduce); the two cannot double up, as a request while producing is answered "already-producing".
  */
+/**
+ * What the phone is really sending, for the server's log (the owner, 12-17: "frozen frames when you first start
+ * streaming and it's kind of laggy"; the studio read 3 fps). Every 15 s the video producer's outbound stats are read;
+ * a weak reading (under 15 fps, or limited by CPU or bandwidth) is reported at most once a minute, and the first
+ * reading 30 s in always, so a stream's start can be judged.
+ */
+const BC_SEND_STATS_MS = 15000;
+async function _bcSendStats(streamId) {
+    const state = _sfuProduceStates.get(streamId);
+    const ss = getStreamState(streamId);
+    if (!state || !state.active || !state.videoProducer || state.videoProducer.closed || !ss) return;
+    const stats = await state.videoProducer.getStats();
+    let fps = null, limit = null, bytes = 0, rtt = null, w = 0, h = 0;
+    stats.forEach((s) => {
+        if (s.type === 'outbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
+            if (s.framesPerSecond != null) fps = Math.max(fps || 0, Math.round(s.framesPerSecond));
+            if (s.qualityLimitationReason && s.qualityLimitationReason !== 'none') limit = s.qualityLimitationReason;
+            bytes += Number(s.bytesSent) || 0;
+            w = Math.max(w, s.frameWidth || 0); h = Math.max(h, s.frameHeight || 0);
+        }
+        if (s.type === 'remote-inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video') && s.roundTripTime != null) rtt = Math.round(s.roundTripTime * 1000);
+    });
+    const now = Date.now();
+    const prev = ss._sendStatsPrev;
+    ss._sendStatsPrev = { bytes, at: now };
+    const kbps = prev && now > prev.at ? Math.round(((bytes - prev.bytes) * 8) / (now - prev.at)) : null;
+    const reading = { fps, limit, kbps, rtt_ms: rtt, w, h };
+    const weak = (fps != null && fps < 15) || !!limit;
+    if (!ss._sendStatsFirst && prev) { ss._sendStatsFirst = now; _bcCamDiag(ss, 'send-first', reading); return; }
+    if (weak && now - (ss._sendWeakAt || 0) >= 60000) { ss._sendWeakAt = now; _bcCamDiag(ss, 'send-weak', reading); }
+}
+
 function _sfuProduceLost(streamId, why) {
     console.warn(`[SFU Produce] Transport lost for stream ${streamId} (${why}): producing again on a new one`);
     _cleanupSfuProduce(streamId);
@@ -4787,6 +4833,12 @@ async function _handleSfuProduceRequest(streamId) {
             // _cleanupSfuProduce itself) must not tear down the producers that replaced it.
             const current = () => { const s = _sfuProduceStates.get(streamId); return !!s && s.active && s.transport === transport; };
             if (state.disconnectTimer) { clearTimeout(state.disconnectTimer); state.disconnectTimer = null; }
+            // The server's log gets the send connection's changes (a flip at 04:14 on 12-17 lost it with nothing logged).
+            if (connState !== 'new' && connState !== 'connecting' && (connState !== 'connected' || state.wasLost)) {
+                _bcCamDiag(getStreamState(streamId), 'sfu-' + connState, { after_ms: state.lostAt ? Date.now() - state.lostAt : null });
+            }
+            if (connState === 'disconnected' || connState === 'failed') { state.wasLost = true; if (!state.lostAt) state.lostAt = Date.now(); }
+            if (connState === 'connected') { state.lostAt = 0; }
             if (connState === 'connected') {
                 console.log('[SFU Produce] Transport connected — RTP data flowing to SFU');
                 _goLiveMarkOnce('transport', streamId);
@@ -4882,6 +4934,8 @@ async function _handleSfuProduceRequest(streamId) {
 
         const tracks = liveStream() ? `tracks=v${liveStream().getVideoTracks().length}a${liveStream().getAudioTracks().length}` : 'tracks=none';
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'ok', detail: `video=${!!state.videoProducer} audio=${!!state.audioProducer} ${tracks}` });
+        if (state.statsTimer) clearInterval(state.statsTimer);
+        state.statsTimer = setInterval(() => { _bcSendStats(streamId).catch(() => {}); }, BC_SEND_STATS_MS);
         if (!state.videoProducer) {
             // The streamer must know: their preview may still show the camera while viewers see none.
             toast('Viewers are not getting your camera yet. It will start as soon as the camera does; if it does not, switch the camera off and on.', 'warning');
@@ -4899,6 +4953,7 @@ function _cleanupSfuProduce(streamId) {
 
     state.active = false;
     if (state.disconnectTimer) { clearTimeout(state.disconnectTimer); state.disconnectTimer = null; }
+    if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
     if (state.videoProducer) { try { state.videoProducer.close(); } catch {} }
     if (state.audioProducer) { try { state.audioProducer.close(); } catch {} }
     if (state.transport) { try { state.transport.close(); } catch {} }
@@ -5804,10 +5859,18 @@ function _bcAwayReport(awayMs, camera) {
     const s = Math.max(1, Math.round(awayMs / 1000));
     toast(`You were in another app for ${s} s. A phone's browser stops the camera there, so your viewers saw "Camera paused" (they still heard you). Stay on this tab to stay on camera.`, 'info');
 }
+/** Tell the server the studio went to the background (true) or came back (false): a drop while away is waited for
+    30 minutes, not 5 (broadcast-server AWAY_GRACE_MS; stream 3407 ended while the owner was in another app). */
+function _bcSayAway(away) {
+    for (const [, ss] of broadcastState.streams) {
+        if (ss && ss.signalingWs && ss.signalingWs.readyState === WebSocket.OPEN) sendBroadcastSignal(ss, { type: 'away', away });
+    }
+}
 document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { _bcHiddenAt = Date.now(); return; }
+    if (document.hidden) { _bcHiddenAt = Date.now(); _bcSayAway(true); return; }
     const away = _bcHiddenAt ? Date.now() - _bcHiddenAt : 0;
     _bcHiddenAt = 0;
+    _bcSayAway(false);
     // 12-11 (the owner: "when I went back to the tab after switching apps, I can't hear tts from chat anymore"): Chrome
     // on Android can leave its speech engine stuck after the tab was hidden, an utterance "speaking" that never plays,
     // so every later message was cut silently. Back in the tab, the engine starts over and the queue goes on.
