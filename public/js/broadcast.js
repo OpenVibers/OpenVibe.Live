@@ -5251,6 +5251,7 @@ async function handleSignalingMessage(streamId, msg) {
             _updateTotalViewerCount();
             break;
         case 'welcome':
+            window.__bcCaptionsEnabled = msg.captions === true;
             console.log(`[Broadcast] Stream ${streamId} welcome:`, msg);
             // Store server-provided ICE servers (includes TURN if configured)
             if (msg.iceServers && Array.isArray(msg.iceServers)) {

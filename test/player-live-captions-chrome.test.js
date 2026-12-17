@@ -1,0 +1,91 @@
+'use strict';
+/* Live captions in the real Shared renderer (M30 step 4, Review 4 proof): the shipped
+ * _pushLiveCaption from stream-player.js drives the REAL ov-captions.js (no fake): the first
+ * cue attaches it live to #video-container, the rolling card shows the words, and the CC
+ * button is there even before... it appears with the attach. Skips where no ov-captions.js
+ * is available (env OV_CAPTIONS_PATH, else the pin — from Shared 4.464.0).
+ *
+ *   node test/player-live-captions-chrome.test.js
+ *   OV_CAPTIONS_PATH=/path/to/ov-captions.js node test/player-live-captions-chrome.test.js
+ */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const h = require('openvibe-shared/browser-harness');
+
+if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
+    console.log('player-live-captions-chrome: skipped (no Chrome)');
+    process.exit(0);
+}
+function findCaptionsJs() {
+    if (process.env.OV_CAPTIONS_PATH && fs.existsSync(process.env.OV_CAPTIONS_PATH)) return process.env.OV_CAPTIONS_PATH;
+    try {
+        const p = require.resolve('openvibe-shared/ov-captions.js');
+        if (fs.existsSync(p)) return p;
+    } catch { /* not in the pin yet */ }
+    return null;
+}
+const captionsJs = findCaptionsJs();
+if (!captionsJs) {
+    console.log('player-live-captions-chrome: skipped (no ov-captions.js in the pin yet; set OV_CAPTIONS_PATH)');
+    process.exit(0);
+}
+const root = path.join(__dirname, '..');
+const src = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
+function extract(name) {
+    const m = new RegExp(`(?:async )?function ${name}\\(`).exec(src);
+    assert.ok(m, `${name}() must exist`);
+    let i = m.index + m[0].length;
+    for (let parens = 1; parens; i++) { if (src[i] === '(') parens++; else if (src[i] === ')') parens--; }
+    i = src.indexOf('{', i);
+    for (let depth = 0; i < src.length; i++) {
+        if (src[i] === '{') depth++; else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(m.index, i + 1); }
+    }
+    throw new Error(`unbalanced ${name}`);
+}
+const page = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:#0b0e14}
+#video-container{position:fixed;inset:0}
+#video-element{position:absolute;inset:0;width:100%;height:100%;background:#000}
+</style></head><body>
+<div id="video-container"><div id="video-element"></div></div>
+<script src="/ov-captions.js"></script>
+<script>
+var player = {};
+${extract('_pushLiveCaption')}
+window.__ready = true;
+</script></body></html>`;
+
+const server = http.createServer((req, res) => {
+    const p = req.url.split('?')[0];
+    if (p === '/ov-captions.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(captionsJs)); }
+    res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
+});
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ovcap-')) });
+    try {
+        const p = await h.openPage(browser, await browser.newContext(), { width: 900, height: 600 });
+        await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
+        const until = async (expr) => { const end = Date.now() + 8000; while (Date.now() < end) { if (await p.evaluate(expr)) return true; await wait(60); } return false; };
+        assert.ok(await until(`!!window.__ready`), 'the player caption layer mounts');
+        await p.evaluate(`_pushLiveCaption({ text: 'delivered to the viewer', t0_ms: 0, t1_ms: 3000 })`);
+        await wait(350);
+        const shown = await p.evaluate(`(() => ({
+            card: (document.querySelector('.ovc-card') || {}).textContent || '',
+            cc: !!document.querySelector('.ovc-cc'),
+            attached: !!(player && player._ovCaptions),
+        }))()`);
+        assert.strictEqual(shown.card.trim(), 'delivered to the viewer', `the real renderer shows the cue (${JSON.stringify(shown)})`);
+        assert.ok(shown.cc, 'the CC button is rendered by the real module');
+        assert.ok(shown.attached, 'the player holds the attached caption control');
+        console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button');
+    } finally {
+        await browser.close();
+        server.close();
+    }
+})().catch((e) => { console.error(e); process.exit(1); });

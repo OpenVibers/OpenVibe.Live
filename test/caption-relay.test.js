@@ -7,6 +7,8 @@ const assert = require('assert');
 const { EventEmitter } = require('events');
 const WebSocket = require('ws');
 const server = require('../server/streaming/broadcast-server');
+const config = require('../server/config');
+config.captions.enabled = true;   // the handlers are gated (Review 4); this suite proves the enabled path
 
 function fakeSocket() {
     const ws = new EventEmitter();
@@ -64,10 +66,20 @@ function fakeSocket() {
         server.handleMessage(studio, { type: 'caption-segment', seq: 900001, t0_ms: 0, pcm16: seg });
         server.handleMessage(viewerA, { type: 'caption-segment', seq: 1, t0_ms: 0, pcm16: seg });
         assert.ok(true, 'segment messages handled without throwing');
+
+        // Flag off (the default): neither handler relays or accepts — silence both ways.
+        config.captions.enabled = false;
+        const before = viewerB.sent.filter((m) => m.type === 'caption-cue').length;
+        server.handleMessage(studio, { type: 'caption-cue-out', cue: { text: 'must not travel', t0_ms: 0, t1_ms: 1 } });
+        assert.strictEqual(viewerB.sent.filter((m) => m.type === 'caption-cue').length, before, 'with the flag off, a studio cue is not relayed');
+        config.captions.enabled = true;
+        await new Promise((r) => setTimeout(r, 1100));   // let the flood's rate window lapse
+        server.handleMessage(studio, { type: 'caption-cue-out', cue: { text: 'travels again', t0_ms: 0, t1_ms: 1 } });
+        assert.strictEqual(viewerB.sent.filter((m) => m.type === 'caption-cue').length, before + 1, 're-enabled: relaying resumes');
     } finally {
         for (const ws of [studio, studio2, viewerA, viewerB]) server.clients.delete(ws);
         server.rooms.delete(STREAM);
     }
-    console.log('caption-relay: studio cue to viewers, injection refused (viewer + non-owner), empty refused, flood limited, segments accepted');
+    console.log('caption-relay: studio cue to viewers, injection refused (viewer + non-owner), empty refused, flood limited, segments accepted, flag-off silence');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

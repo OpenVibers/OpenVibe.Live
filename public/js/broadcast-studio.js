@@ -579,6 +579,16 @@
     // shows is the opt-in for that engine — it never starts by itself. ──
     const CAPTIONS_KEY = 'ov_bc_captions';
     function captionsApi() { return window.OpenVibeLiveCaptions || null; }
+    // ONE options builder for the picker and for start (Review 4): the server engine tests
+    // available only WITH a transport, so testing it without one disabled the fallback in
+    // the real UI. The transport rides the signaling socket (broadcast.js) and is built the
+    // same way here as at start; an explicit OV_LIVE_CAPTIONS_CONFIG.transport still wins.
+    function captionsOptions() {
+        const cfg = window.OV_LIVE_CAPTIONS_CONFIG || {};
+        const transport = cfg.transport || (typeof window.OVLiveCaptionsTransport === 'function' ? window.OVLiveCaptionsTransport(activeId()) : null);
+        return { ...cfg, transport };
+    }
+    function captionsEnabled() { return window.__bcCaptionsEnabled === true; }
     function captionsPanel() {
         const sel = el('select', { id: 'bcs-cap-engine', class: 'bcs-cap-sel', 'aria-label': 'Captions engine' });
         sel.addEventListener('change', () => refreshCaptionsPanel(true));
@@ -599,7 +609,7 @@
         const current = keepChoice ? sel.value : '';
         let saved = '';
         try { saved = (JSON.parse(localStorage.getItem(CAPTIONS_KEY) || '{}') || {}).engine || ''; } catch { saved = ''; }
-        const list = api.engineList(api.detectCapabilities(), window.OV_LIVE_CAPTIONS_CONFIG || {});
+        const list = api.engineList(api.detectCapabilities(), captionsOptions());
         sel.replaceChildren(...list.map((e) => {
             const o = document.createElement('option');
             o.value = e.id;
@@ -643,7 +653,8 @@
         const note = $('bcs-cap-note');
         const btn = $('bcs-cap-toggle');
         if (!api) { if (note) note.textContent = 'Captions are not available on this page.'; return; }
-        const cfg = window.OV_LIVE_CAPTIONS_CONFIG || {};
+        if (!captionsEnabled()) { if (note) note.textContent = 'Captions are not enabled on this server.'; return; }
+        const cfg = captionsOptions();
         const engineId = ($('bcs-cap-engine') || {}).value || '';
         const entry = api.engineList(api.detectCapabilities(), cfg).find((e) => e.id === engineId);
         if (!entry || !entry.available) {
@@ -662,7 +673,7 @@
             const session = api.createSession({
                 stream, engineId, lang: (navigator.language || 'en'),
                 optIn: entry.id === 'webspeech',   // the note is on screen; pressing the button is the go-ahead
-                transport: entry.id === 'server' && typeof window.OVLiveCaptionsTransport === 'function' ? window.OVLiveCaptionsTransport(activeId()) : null,
+                transport: cfg.transport,
                 modelUrl: cfg.modelUrl, loadModel: cfg.loadModel,
                 onCue: (cue) => {
                     const pv = $('bcs-cap-preview');
@@ -846,7 +857,8 @@
         set('cam', { on: st.camOff, ico: st.camOff ? 'fa-video-slash' : 'fa-video', label: st.camOff ? 'Camera on' : 'Camera' });
         set('light', { hidden: !torchCapable(), on: st.torch, label: st.torch ? 'Light off' : 'Light' });
         set('chat', { on: !st.chatHidden, ico: st.chatHidden ? 'fa-comment-slash' : 'fa-comment', label: st.chatHidden ? 'Show chat' : 'Chat' });
-        set('captions', { on: !!st.captionsSession, label: st.captionsSession ? 'Captions on' : 'Captions' });
+        set('captions', { on: !!st.captionsSession, hidden: !captionsEnabled(), label: st.captionsSession ? 'Captions on' : 'Captions' });
+        if (st.captionsSession && !captionsEnabled()) stopCaptions('Captions stopped: they are not enabled on this server.');
         if (st.captionsSession && !localStream()) stopCaptions('Captions stopped: the microphone stream ended.');
 
         const flags = [];

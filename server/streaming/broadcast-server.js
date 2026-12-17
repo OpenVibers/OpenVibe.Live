@@ -422,6 +422,7 @@ class BroadcastServer extends EventEmitter {
             role,
             streamId,
             viewerCount: room.viewers.size,
+            captions: !!(config.captions && config.captions.enabled),
             iceServers: this._getIceServers(),
         });
 
@@ -546,7 +547,7 @@ class BroadcastServer extends EventEmitter {
                 // M30 step 3: PCM16 from the studio (the authenticated broadcaster socket only;
                 // the stream key is the socket's own streamId, never a payload claim). Cues come
                 // back on this socket; step 4 relays them to viewers.
-                if (client.role === 'broadcaster' && room.broadcaster === ws && typeof msg.pcm16 === 'string' && msg.pcm16.length <= 200000) {
+                if (config.captions && config.captions.enabled && client.role === 'broadcaster' && room.broadcaster === ws && typeof msg.pcm16 === 'string' && msg.pcm16.length <= 200000) {
                     let pcm = null;
                     try { pcm = Buffer.from(msg.pcm16, 'base64'); } catch { pcm = null; }
                     if (pcm && pcm.length) {
@@ -560,7 +561,7 @@ class BroadcastServer extends EventEmitter {
                 // M30 step 4: a browser-engine cue from the studio, relayed to viewers.
                 // Broadcaster socket only, sanitized and rate-limited; the studio previews
                 // its own words locally either way.
-                if (client.role === 'broadcaster' && room.broadcaster === ws) {
+                if (config.captions && config.captions.enabled && client.role === 'broadcaster' && room.broadcaster === ws) {
                     const cue = sanitizeCue(msg.cue || msg);
                     if (cue && captionCueRate(String(client.streamId))) this._relayCaption(client.streamId, cue);
                 }
