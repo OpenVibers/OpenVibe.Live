@@ -2,8 +2,9 @@
 /* Live captions in the real Shared renderer (M30 step 4, Review 4 proof): the shipped
  * _pushLiveCaption from stream-player.js drives the REAL ov-captions.js (no fake): the first
  * cue attaches it live to #video-container, the rolling card shows the words, and the CC
- * button is there even before... it appears with the attach. Skips where no ov-captions.js
- * is available (env OV_CAPTIONS_PATH, else the pin — from Shared 4.464.0).
+ * button is there even before... it appears with the attach. The pinned renderer and prefs
+ * are REQUIRED (Review 6: a missing file fails the test, never a silent skip — the pin,
+ * Shared 4.464.0, serves both; OV_CAPTIONS_PATH still overrides for local work).
  *
  *   node test/player-live-captions-chrome.test.js
  *   OV_CAPTIONS_PATH=/path/to/ov-captions.js node test/player-live-captions-chrome.test.js
@@ -32,10 +33,8 @@ function findCaptionsJs() {
 let prefsJs = null;
 try { const p = require.resolve('openvibe-shared/player-prefs'); if (fs.existsSync(p)) prefsJs = p; } catch { /* pre-prefs pin */ }
 const captionsJs = findCaptionsJs();
-if (!captionsJs) {
-    console.log('player-live-captions-chrome: skipped (no ov-captions.js in the pin yet; set OV_CAPTIONS_PATH)');
-    process.exit(0);
-}
+assert.ok(captionsJs, 'the pinned openvibe-shared must serve ov-captions.js (pin v4.464.0+; or set OV_CAPTIONS_PATH)');
+assert.ok(prefsJs, 'the pinned openvibe-shared must serve player-prefs.js (the off/on proof needs the real prefs renderer)');
 const root = path.join(__dirname, '..');
 const src = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
 function extract(name) {
@@ -90,23 +89,23 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.ok(shown.cc, 'the CC button is rendered by the real module');
         assert.ok(shown.attached, 'the player holds the attached caption control');
 
-        // The REAL prefs renderer gates it (Review 5): captions off hides, on shows again.
-        if (prefsJs) {
-            const vis = () => p.evaluate(`(() => {
-                const cards = [...document.querySelectorAll('.ovc-card')];
-                return cards.some((c) => {
-                    const st = getComputedStyle(c);
-                    return st.display !== 'none' && st.visibility !== 'hidden' && c.offsetParent !== null;
-                });
-            })()`);
-            assert.strictEqual(await vis(), true, 'visible with the default-on pref');
-            await p.evaluate(`window.OVPlayerPrefs.set('captions', false)`);
-            await wait(350);
-            assert.strictEqual(await vis(), false, 'hidden with captions off in the real prefs');
-            await p.evaluate(`window.OVPlayerPrefs.set('captions', true)`);
-            await wait(350);
-            assert.strictEqual(await vis(), true, 'shown again with captions back on');
-        }
+        // The REAL prefs renderer gates it (Review 5/6): captions off hides, on shows again —
+        // unconditionally: the success line below prints only if every assertion here ran.
+        assert.strictEqual(await p.evaluate(`!!(window.OVPlayerPrefs && typeof window.OVPlayerPrefs.set === 'function')`), true, 'the real OVPlayerPrefs loaded from the pin');
+        const vis = () => p.evaluate(`(() => {
+            const cards = [...document.querySelectorAll('.ovc-card')];
+            return cards.some((c) => {
+                const st = getComputedStyle(c);
+                return st.display !== 'none' && st.visibility !== 'hidden' && c.offsetParent !== null;
+            });
+        })()`);
+        assert.strictEqual(await vis(), true, 'visible with the default-on pref');
+        await p.evaluate(`window.OVPlayerPrefs.set('captions', false)`);
+        await wait(350);
+        assert.strictEqual(await vis(), false, 'hidden with captions off in the real prefs');
+        await p.evaluate(`window.OVPlayerPrefs.set('captions', true)`);
+        await wait(350);
+        assert.strictEqual(await vis(), true, 'shown again with captions back on');
         console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button, real prefs off hides / on shows');
     } finally {
         await browser.close();

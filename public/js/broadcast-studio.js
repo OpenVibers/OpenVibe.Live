@@ -646,6 +646,14 @@
         if (note) { const n = $('bcs-cap-note'); if (n) n.textContent = note; }
         refresh();
     }
+    /** Is this captions session still the visible slot's live one (Review 6)? Delayed cues,
+     *  stats and errors from a session whose slot was switched away from — or which a newer
+     *  session replaced — must not paint over the current slot's preview. The SEND path is
+     *  deliberately not gated by this: cues always travel to the stream their session
+     *  started on, whichever slot is visible when they land. */
+    function captionSessionCurrent(session, sessionStreamId) {
+        return Boolean(session) && st.captionsSession === session && activeId() === sessionStreamId;
+    }
     async function toggleCaptions() {
         if (st.captionsSession) { stopCaptions(); return; }
         if (st.captionsBusy) return;
@@ -668,6 +676,7 @@
             return;
         }
         const sessionStreamId = activeId();   // bound for the session's life (Review 5)
+        const bound = {};                      // the session object, once createSession returns it
         st.captionsBusy = true;
         if (btn) btn.textContent = 'Starting…';
         try {
@@ -678,7 +687,7 @@
                 modelUrl: cfg.modelUrl, loadModel: cfg.loadModel,
                 onCue: (cue) => {
                     const pv = $('bcs-cap-preview');
-                    if (pv && cue && cue.text) pv.textContent = cue.text;
+                    if (pv && cue && cue.text && captionSessionCurrent(bound.session, sessionStreamId)) pv.textContent = cue.text;
                     // Travel with the stream (step 4): browser-engine words go out now; server
                     // cues are already relayed by the server that recognised them. Always to the
                     // stream this session STARTED on (Review 5), never to whatever slot is
@@ -687,18 +696,27 @@
                         window.OVLiveCaptionsSendCue(sessionStreamId, cue);
                     }
                     const stats = $('bcs-cap-stats');
-                    if (stats) stats.textContent = captionStatsText();
+                    if (stats && captionSessionCurrent(bound.session, sessionStreamId)) stats.textContent = captionStatsText();
                 },
-                onError: (e) => { const n = $('bcs-cap-note'); if (n) n.textContent = `Captions: ${(e && e.message) || e}`; },
+                onError: (e) => {
+                    if (!captionSessionCurrent(bound.session, sessionStreamId)) return;
+                    const n = $('bcs-cap-note');
+                    if (n) n.textContent = `Captions: ${(e && e.message) || e}`;
+                },
             });
+            bound.session = session;
             await session.start();
             st.captionsSession = session;
             try { localStorage.setItem(CAPTIONS_KEY, JSON.stringify({ engine: session.engineId })); } catch { /* a private window keeps nothing */ }
-            if (btn) btn.textContent = 'Turn captions off';
-            refresh();
+            if (captionSessionCurrent(session, sessionStreamId)) {
+                if (btn) btn.textContent = 'Turn captions off';
+                refresh();
+            }
         } catch (e) {
-            if (note) note.textContent = (e && e.message) || 'Captions could not start.';
-            if (btn) btn.textContent = 'Turn captions on';
+            if (activeId() === sessionStreamId) {
+                if (note) note.textContent = (e && e.message) || 'Captions could not start.';
+                if (btn) btn.textContent = 'Turn captions on';
+            }
         } finally {
             st.captionsBusy = false;
         }
