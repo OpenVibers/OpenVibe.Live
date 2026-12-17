@@ -762,12 +762,14 @@ class BroadcastServer extends EventEmitter {
         if (!client) return;
 
         if (client._sfuViewerCountTimer) { clearTimeout(client._sfuViewerCountTimer); client._sfuViewerCountTimer = null; }
+        // From here its transport and consumers closing are part of leaving: the count is told once, below, not once each.
+        client._sfuViewerLeaving = true;
         // A socket that was sent sfu-viewer-ready and never got a picture: one line, so the next pass can see how far it
         // got (77 of 482 viewer set-ups in the week to 12-17 left 7 to 12 s after the ready, in groups of four, without
         // ever connecting a transport or consuming).
         if (client.role === 'viewer' && client._sfuViewerReadyAt && !client._sfuViewerEverConsumed) {
             const age = ((Date.now() - client._sfuViewerReadyAt) / 1000).toFixed(1);
-            console.log(`[Broadcast] Viewer left without a picture: stream ${client.streamId} (${client.peerId}) — ready sent ${age} s ago, transport ${client._sfuViewerCreatedAt ? 'created' : 'not created'}, ${client._sfuViewerConnectedAt ? 'connected' : 'never connected'}, nothing consumed`);
+            console.log(`[Broadcast] Viewer left without a picture: stream ${client.streamId} (${client.peerId}) — ready sent ${age} s ago, transport ${client._sfuViewerCreatedAt ? 'created' : 'not created'}, ${client._sfuViewerConnectedAt ? 'connected' : client._sfuViewerAckedAt ? 'connect accepted, never finished' : 'never connected'}, nothing consumed`);
         }
 
         const room = this.rooms.get(client.streamId);
@@ -888,38 +890,102 @@ class BroadcastServer extends EventEmitter {
     }
 
     /**
-     * How many of a room's viewer sockets are watching. A socket that was sent sfu-viewer-ready is watching once its SFU
-     * transport is connected; one that never went through SFU setup is counted as before (a stream whose picture does
-     * not come through the SFU has no transport to look at, and a socket that has not asked to watch yet is not known
-     * either way). Counting every open socket made four sockets that never connected a transport look like four
-     * viewers for the 7 to 12 s they stayed (77 of 482 viewer set-ups in the week to 2026-12-17).
+     * How many of a room's viewer sockets are watching. A socket that was sent sfu-viewer-ready is watching while its
+     * SFU transport is really up and carries an open consumer; one that never went through SFU setup is counted as
+     * before (a stream whose picture does not come through the SFU has no transport to look at, and a socket that has
+     * not asked to watch yet is not known either way). Counting every open socket made four sockets that never
+     * connected a transport look like four viewers for the 7 to 12 s they stayed (77 of 482 viewer set-ups in the week
+     * to 2026-12-17).
      */
     _watchingViewers(room) {
         let n = 0;
         for (const [, viewerWs] of room.viewers) {
             const client = this.clients.get(viewerWs);
             if (!client || !client._sfuViewerReadyAt) { n++; continue; }
-            if (this._sfuViewerTransportConnected(client)) n++;
+            if (this._sfuViewerWatching(client)) n++;
         }
         return n;
     }
 
-    /** Is this viewer's SFU transport up (the server's own record of it, not the socket's)? */
-    _sfuViewerTransportConnected(client) {
-        if (!client._sfuViewerTransportId || !client._sfuViewerRoomId) return false;
-        const transport = webrtcSFU.rooms?.get(client._sfuViewerRoomId)?.transports?.get(`${client.peerId}-${client._sfuViewerTransportId}`);
-        return !!transport && !transport.closed && transport.dtlsState === 'connected';
+    /**
+     * Is this viewer watching the picture? The server's own record: its SFU transport is not closed, its DTLS is
+     * connected and its ICE is connected or completed, and an open consumer sits on that transport. Answering the
+     * viewer's transport.connect() proves none of that (the handshake goes on after the answer), and a connected
+     * transport whose consume failed carries no picture.
+     */
+    _sfuViewerWatching(client) {
+        const transport = this._sfuViewerTransport(client);
+        if (!transport || transport.closed || transport.dtlsState !== 'connected') return false;
+        if (transport.iceState !== 'connected' && transport.iceState !== 'completed') return false;
+        const room = webrtcSFU.rooms?.get(client._sfuViewerRoomId);
+        for (const [, entry] of room?.consumers || []) {
+            const consumer = entry?.consumer;
+            if (consumer && !consumer.closed && entry.peerId === client.peerId && entry.transportId === client._sfuViewerTransportId) return true;
+        }
+        return false;
+    }
+
+    /** This viewer's SFU transport, as the SFU room holds it (null when it has none). */
+    _sfuViewerTransport(client) {
+        if (!client._sfuViewerTransportId || !client._sfuViewerRoomId) return null;
+        return webrtcSFU.rooms?.get(client._sfuViewerRoomId)?.transports?.get(`${client.peerId}-${client._sfuViewerTransportId}`) || null;
+    }
+
+    /**
+     * Something a viewer's watching depends on changed: its transport's DTLS or ICE state, the transport closing, a
+     * consumer made or closed. While it is watching, the count is told at once. While its set-up grace is still
+     * running, nothing is told: the number it was last told holds, so a real viewer joining does not make it dip, and
+     * the grace tells the truth when it ends. After that, every change is told.
+     */
+    _viewerCountChanged(ws, client) {
+        if (this.clients.get(ws) !== client || client._sfuViewerLeaving) return;   // it is leaving: its disconnect tells the count, once
+        if (this._sfuViewerWatching(client)) {
+            if (client._sfuViewerCountTimer) { clearTimeout(client._sfuViewerCountTimer); client._sfuViewerCountTimer = null; }
+            this.broadcastViewerCount(client.streamId);
+            return;
+        }
+        if (client._sfuViewerCountTimer) return;                        // still inside its set-up grace
+        this.broadcastViewerCount(client.streamId);
+    }
+
+    /** Follow what a viewer's transport really does: for the count, and for the line a set-up that never got a picture leaves. */
+    _followViewerTransport(ws, client, transport) {
+        const onState = () => {
+            if (transport.dtlsState === 'connected' && !client._sfuViewerConnectedAt) {
+                client._sfuViewerConnectedAt = Date.now();
+                const took = client._sfuViewerAckedAt ? `, ${Date.now() - client._sfuViewerAckedAt} ms after the connect was accepted` : '';
+                console.log(`[Broadcast] SFU viewer ${client.peerId} transport up for stream ${client.streamId} (ICE ${transport.iceState}, DTLS connected${took})`);
+            }
+            this._viewerCountChanged(ws, client);
+        };
+        transport.on('dtlsstatechange', onState);
+        transport.on('icestatechange', onState);
+        const onClose = () => {
+            if (transport.off) { transport.off('dtlsstatechange', onState); transport.off('icestatechange', onState); }
+            this._viewerCountChanged(ws, client);
+        };
+        // mediasoup's transport says it is gone on its observer; a plain emitter says 'transportclose'.
+        if (transport.observer?.once) transport.observer.once('close', onClose);
+        else if (transport.once) transport.once('transportclose', onClose);
+    }
+
+    /** Follow a consumer of a viewer's to its end, whichever way it ends (closed here, its transport closed, its producer closed). */
+    _followViewerConsumer(ws, client, consumer) {
+        const changed = () => this._viewerCountChanged(ws, client);
+        if (consumer.observer?.once) { consumer.observer.once('close', changed); return; }
+        for (const event of ['close', 'transportclose', 'producerclose']) if (consumer.once) consumer.once(event, changed);
     }
 
     /**
      * A viewer just sent sfu-viewer-ready is still counted, so a real viewer joining does not make the number dip while
-     * its transport connects. If it has not connected a moment later, the count is told again without it.
+     * its transport connects. Its transport's connect answer is not the end of that, so the count is not told then; if
+     * it is still not watching a moment later, the count is told without it.
      */
     _scheduleViewerCountAfterSetup(ws, client) {
         if (client._sfuViewerCountTimer) clearTimeout(client._sfuViewerCountTimer);
         const timer = setTimeout(() => {
             client._sfuViewerCountTimer = null;
-            if (this.clients.get(ws) !== client) return;                  // it left (a connect clears the timer)
+            if (this.clients.get(ws) !== client) return;                  // it left (watching clears the timer)
             this.broadcastViewerCount(client.streamId);
         }, VIEWER_SETUP_GRACE_MS);
         if (timer.unref) timer.unref();
@@ -1277,7 +1343,7 @@ class BroadcastServer extends EventEmitter {
             rtpCapabilities: caps,
             producers: chosen.map(p => ({ id: p.id, kind: p.kind })),
         });
-        // From here the socket is an SFU viewer: it counts once its transport is connected.
+        // From here the socket is an SFU viewer: it counts once its transport is really up and carries an open consumer.
         client._sfuViewerReadyAt = Date.now();
         this._scheduleViewerCountAfterSetup(ws, client);
 
@@ -1298,6 +1364,9 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerConsumerIds = [];
         client._sfuViewerHadConsumers = false;   // still setting up: a sweep that finds no consumer must leave it alone
         client._sfuViewerCreatedAt = Date.now();
+        // Follow the real transport: the count follows what it really does, not what the viewer's connect answered.
+        const sfuTransport = this._sfuViewerTransport(client);
+        if (sfuTransport) this._followViewerTransport(ws, client, sfuTransport);
 
         const iceServers = this._getIceServers();
         console.log(`[Broadcast] SFU viewer transport ${transport.id} created for ${client.peerId} with ${iceServers.length} ICE server(s)`);
@@ -1317,11 +1386,10 @@ class BroadcastServer extends EventEmitter {
             roomId, client.peerId, msg.transportId, msg.dtlsParameters
         );
         this.safeSend(ws, { type: 'sfu-viewer-transport-connected', transportId: msg.transportId });
-        console.log(`[Broadcast] SFU viewer ${client.peerId} transport connected for stream ${client.streamId}`);
-        // It is watching now: say so at once, and do not say again a moment later that it never connected.
-        client._sfuViewerConnectedAt = Date.now();
-        if (client._sfuViewerCountTimer) { clearTimeout(client._sfuViewerCountTimer); client._sfuViewerCountTimer = null; }
-        this.broadcastViewerCount(client.streamId);
+        // This answer only says the SFU took the DTLS parameters: ICE and DTLS are still to finish, so nothing about
+        // the count changes here. The transport's own state changes tell the count (see _followViewerTransport).
+        client._sfuViewerAckedAt = Date.now();
+        console.log(`[Broadcast] SFU viewer ${client.peerId} connect accepted for stream ${client.streamId} — handshake pending`);
     }
 
     async _handleSfuViewerConsume(ws, client, msg) {
@@ -1334,6 +1402,10 @@ class BroadcastServer extends EventEmitter {
         // From here on, consumers that all vanish are a viewer left on a dead producer, not one still setting up.
         client._sfuViewerHadConsumers = true;
         client._sfuViewerEverConsumed = true;
+        // A consumer made or closed changes whether this viewer is watching: follow it, and tell the count.
+        const consumer = webrtcSFU.rooms?.get(roomId)?.consumers?.get(result.id)?.consumer;
+        if (consumer) this._followViewerConsumer(ws, client, consumer);
+        this._viewerCountChanged(ws, client);
         // The curtain stays up for a viewer who arrives while it is up: their new consumer starts paused.
         try { require('./curtains').applyToConsumer(client.streamId, result.id); } catch { /* not an agent stream */ }
 
