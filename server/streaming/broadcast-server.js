@@ -437,6 +437,10 @@ class BroadcastServer extends EventEmitter {
         if (!room) return;
 
         switch (msg.type) {
+            case 'ping':
+                // A page checks its socket after a network change (a half-open one still looks open to it).
+                this.safeSend(ws, { type: 'pong', t: msg.t });
+                break;
             case 'watch':
                 // Viewer requests to watch
                 if (client.role === 'viewer') {
@@ -855,6 +859,7 @@ class BroadcastServer extends EventEmitter {
                 roomId, `sfu-${client.peerId}`, msg.transportId, msg.kind, msg.rtpParameters
             );
             this.safeSend(ws, { type: 'sfu-produced', id: result.id, kind: msg.kind });
+            client._sfuReproduceTries = 0;   // producing again: the next loss starts its backoff from 3 s
             // Record from the first picture or sound (recorder.startOnProduce), not from the next 45 s reconcile.
             require('./recorder').startOnProduce(client.streamId).catch(() => {});
 
@@ -885,6 +890,51 @@ class BroadcastServer extends EventEmitter {
         }
         for (const id of toRemove) room.producers.delete(id);
         if (toRemove.length) console.log(`[Broadcast] SFU: Closed ${toRemove.length} producer(s) for ${peerId}`);
+        this._scheduleSfuReproduce(ws, client);
+    }
+
+    /**
+     * A broadcaster that stopped producing but is still connected is asked to produce again. The page stops when its
+     * send transport fails (a phone moving from mobile data to Wi-Fi) and, before 12-16, only produced again after a
+     * whole signaling reconnect: stream 3407 (2026-12-17 03:57) kept its socket, never produced again, and its viewers
+     * saw "source unavailable" until the streamer reloaded. The page ignores a request while it is producing, so a
+     * stop that is part of its own restart costs one "already-producing" reply. Backoff 3 s, 6 s, … 30 s; a produce
+     * resets it.
+     */
+    _scheduleSfuReproduce(ws, client) {
+        const tries = client._sfuReproduceTries = (client._sfuReproduceTries || 0) + 1;
+        const delay = Math.min(3000 * 2 ** (tries - 1), 30000);
+        if (client._sfuReproduceTimer) clearTimeout(client._sfuReproduceTimer);
+        client._sfuReproduceTimer = setTimeout(() => {
+            client._sfuReproduceTimer = null;
+            const room = this.rooms.get(client.streamId);
+            if (!room || room.broadcaster !== ws || ws.readyState !== WebSocket.OPEN) return;
+            if (this._broadcasterProducing(client)) return;
+            console.log(`[Broadcast] stream ${client.streamId}: the broadcaster stopped producing and is still connected — asking it to produce again (try ${tries})`);
+            this.safeSend(ws, { type: 'sfu-produce-request' });
+        }, delay);
+        if (client._sfuReproduceTimer.unref) client._sfuReproduceTimer.unref();
+    }
+
+    /** Does this broadcaster have a producer whose transport is up (ICE connected or completed, DTLS connected)? */
+    _broadcasterProducing(client) {
+        const peerId = `sfu-${client.peerId}`;
+        return webrtcSFU.getProducers(`stream-${client.streamId}`).some((p) => p.peerId === peerId
+            && p.dtlsState === 'connected' && (p.iceState === 'connected' || p.iceState === 'completed'));
+    }
+
+    /**
+     * Viewers found only dead producers: if the stream's browser broadcaster is connected and has none that work, ask it
+     * to produce again (once a backoff step, not on every viewer's retry). Covers a page whose "stop producing" never
+     * arrived, as well as producers left from a socket that was replaced (stream 3407 kept two from 03:47 all evening).
+     */
+    _askStaleBroadcaster(streamId) {
+        const room = this.rooms.get(streamId);
+        const bws = room && room.broadcaster;
+        const b = bws && this.clients.get(bws);
+        if (!b || b.role !== 'broadcaster' || bws.readyState !== WebSocket.OPEN || b._sfuReproduceTimer) return;
+        if (this._broadcasterProducing(b)) return;
+        this._scheduleSfuReproduce(bws, b);
     }
 
     // ── SFU Viewer Path (mediasoup-client signaling) ──────────
@@ -1033,6 +1083,7 @@ class BroadcastServer extends EventEmitter {
                 // True stale: ICE never connected or has definitively failed.
                 console.log(`[Broadcast] All ${allProducers.length} producer(s) are stale for stream ${client.streamId} — sending source-unavailable to ${client.peerId}`);
                 this.safeSend(ws, { type: 'sfu-source-unavailable', reason: 'ingest_stale' });
+                this._askStaleBroadcaster(client.streamId);
                 return true; // handled — source-unavailable already sent
             }
             console.log(`[Broadcast] No live SFU producers for stream ${client.streamId} (${allProducers.length} total, all dead/disconnected) — viewer will be queued`);
