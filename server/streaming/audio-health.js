@@ -12,6 +12,11 @@
  *   - GET /api/streams/:id/health and the player's Stream stats say "No sound from the streamer".
  * State lives in this process and is forgotten an hour after a stream's last segment; nothing runs on a timer.
  *
+ * The alert is a KEYED notification (M28): `stream-no-sound:<channel>` is one row on Network, resolved when
+ * real sound returns or the stream ends — a flapping setup updates the same alert instead of raining rows
+ * (the ~20-row "no sound" spam of 12-16/17). The anti-spam state machine below still decides WHEN an upsert
+ * is issued; Network decides what a repeat sighting does (count, no re-push).
+ *
  * Quiet on purpose is not a fault (the owner, 12-17: "my stream is just quiet, my mic is muted … but it spams hella"):
  *   - the studio's heartbeat says when the streamer switched their own mic off (setMic): then nothing is sent;
  *   - one blip of sound no longer re-arms the alert: sound has to last REARM_MS first;
@@ -39,6 +44,15 @@ function markSent(userId, at) {
     for (const [k, v] of Object.entries(sent)) if (at - Number(v) > USER_COOLDOWN_MS * 4) delete sent[k];
     try { fs.writeFileSync(sentFile() + '.new', JSON.stringify(sent)); fs.renameSync(sentFile() + '.new', sentFile()); } catch { /* best effort */ }
 }
+
+/** The keyed row this alert lives in: one per channel (Network's key pattern is lowercase slug-ish). */
+function keyOf(stream, s) {
+    const who = String((stream && (stream.username || stream.user_id)) || (s && (s.username || s.user_id)) || 'channel')
+        .toLowerCase().replace(/[^a-z0-9:._-]+/g, '-').replace(/^-+|-+$/g, '') || 'channel';
+    return `stream-no-sound:${who}`.slice(0, 128);
+}
+function defaultUpsert(payload) { require('../utils/notify').upsertNotification(payload); }
+function defaultResolve(payload) { require('../utils/notify').resolveNotification(payload); }
 
 /** The studio's own mic switch (its heartbeat): 'off' when the streamer turned their mic off on purpose. */
 function setMic(streamId, mic, userId) {
@@ -76,18 +90,25 @@ function peakDbOfWav(file) {
     return peak === 0 ? -96 : Math.round(20 * Math.log10(peak / 32768) * 10) / 10;
 }
 
-function forgetOld(now) {
-    for (const [id, s] of state) if (now - s.at > FORGET_MS) state.delete(id);
+function forgetOld(now, resolveFn) {
+    for (const [id, s] of state) {
+        if (now - s.at <= FORGET_MS) continue;
+        if (s.told && resolveFn) { try { resolveFn({ user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(now + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } }
+        state.delete(id);
+    }
 }
 
 /**
  * One measured segment of a live stream. `at` is when the segment's audio ended (the job runs behind live).
  * Returns the stream's state after it; tells the streamer once when it has been silent for a minute.
  */
-function note(stream, peakDb, at = Date.now(), { notify = null } = {}) {
+function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, resolve = null } = {}) {
     if (!stream || stream.id == null || peakDb == null) return null;
-    forgetOld(at);
-    const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, user_id: stream.user_id };
+    const upsertFn = upsert || notify || defaultUpsert;
+    const resolveFn = resolve || defaultResolve;
+    forgetOld(at, resolveFn);
+    const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, told: false, user_id: stream.user_id, username: stream.username || null };
+    if (stream.username) s.username = stream.username;
     s.peakDb = peakDb; s.at = at;
     if (peakDb <= SILENT_DB) {
         if (s.silentSince == null) s.silentSince = at;
@@ -95,7 +116,14 @@ function note(stream, peakDb, at = Date.now(), { notify = null } = {}) {
     } else {
         s.silentSince = null; s.lastSoundAt = at;
         if (s.soundSince == null) s.soundSince = at;
-        if (at - s.soundSince >= REARM_MS) s.alerted = false;   // real sound for a minute, not a blip
+        if (at - s.soundSince >= REARM_MS) {
+            const wasTold = s.alerted && s.told;
+            s.alerted = false;   // real sound for a minute, not a blip
+            if (wasTold) {
+                s.told = false;
+                try { resolveFn({ user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() }); } catch { /* */ }
+            }
+        }
     }
     state.set(stream.id, s);
     if (s.silentSince != null && !s.alerted && at - s.silentSince >= ALERT_AFTER_MS) {
@@ -110,10 +138,12 @@ function note(stream, peakDb, at = Date.now(), { notify = null } = {}) {
         }
         markSent(stream.user_id, at);
         console.log(`[AudioHealth] stream ${stream.id}: no sound for ${Math.round((at - s.silentSince) / 1000)} s (peak ${peakDb} dBFS), the streamer is told`);
-        const push = notify || ((p) => require('../utils/notify').pushNotification(p));
+        s.told = true;
         try {
-            push({
-                user_id: stream.user_id, type: 'STREAM_SUMMARY', category: 'stream', title: 'Your stream has no sound',
+            upsertFn({
+                user_id: stream.user_id, key: keyOf(stream, s), type: 'STREAM_SUMMARY', category: 'stream', severity: 'warning',
+                actions: [{ label: 'Open your studio', url: 'https://openvibe.live/broadcast' }],
+                title: 'Your stream has no sound',
                 message: /^(webrtc|whip)$/.test(String(stream.protocol || ''))
                     ? 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: check the mic button in your studio and that your browser may use the microphone.'
                     : 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: in OBS, check that a microphone or desktop audio source is on and its meter moves (Settings → Audio, and the Audio Mixer).',
@@ -122,6 +152,19 @@ function note(stream, peakDb, at = Date.now(), { notify = null } = {}) {
         } catch { /* a notification never stops the timeline */ }
     }
     return s;
+}
+
+/**
+ * The stream ended (the timeline job's spool cleanup): settle its no-sound alert and forget the state.
+ * A later stream's silence re-activates the same keyed row on Network; resolving never depends on the
+ * 6 h issuance cooldown, which only gates how often a fresh sighting is upserted.
+ */
+function streamEnded(streamId, { resolve = null } = {}) {
+    const s = state.get(Number(streamId)) || state.get(streamId);
+    if (!s) return false;
+    if (s.told) { try { (resolve || defaultResolve)({ user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } }
+    state.delete(Number(streamId)); state.delete(streamId);
+    return true;
 }
 
 /** Measure a spooled segment and note it (the timeline job calls this before transcribing). */
@@ -141,4 +184,4 @@ function stateOf(streamId, now = Date.now()) {
     return out;
 }
 
-module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; } };
+module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; } };

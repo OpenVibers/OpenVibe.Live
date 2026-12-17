@@ -28,9 +28,11 @@ function wav(samples) {
 const silent = wav(new Array(1600).fill(0));
 const loud = wav(Array.from({ length: 1600 }, (_, i) => Math.round(Math.sin(i / 5) * 16000)));
 const hiss = wav(Array.from({ length: 1600 }, (_, i) => (i % 2 ? 3 : -3)));
+const resolved = [];
+const resolveLog = (payload) => resolved.push(payload);
 const segments = (from, to, file, t0, stream, notify) => {
     let i = from;
-    while (i <= to) { health.noteSegment(stream, { path: file, endedAtMs: t0 + i * 10000 }, { notify }); i++; }
+    while (i <= to) { health.noteSegment(stream, { path: file, endedAtMs: t0 + i * 10000 }, { notify, resolve: resolveLog }); i++; }
 };
 try {
     assert.strictEqual(health.peakDbOfWav(silent), -96, 'digital silence');
@@ -48,19 +50,29 @@ try {
     assert.strictEqual(told.length, 1, 'after a minute, once');
     assert.strictEqual(told[0].user_id, 424);
     assert.ok(/no sound/i.test(told[0].title) && /OBS/.test(told[0].message) && /on purpose/.test(told[0].message));
+    // M28: the alert is keyed per channel (one row on Network, updated in place), with a studio action.
+    assert.strictEqual(told[0].key, 'stream-no-sound:424', 'the no-sound alert carries its per-channel key');
+    assert.strictEqual(told[0].severity, 'warning');
+    assert.deepStrictEqual(told[0].actions, [{ label: 'Open your studio', url: 'https://openvibe.live/broadcast' }]);
     segments(7, 12, silent, t0, stream, notify);
     assert.strictEqual(told.length, 1, 'never twice for the same silence');
     let st = health.stateOf(3291, t0 + 120000);
     assert.deepStrictEqual([st.state, st.silent_for_s], ['silent', 120]);
     // One blip of sound (12-17: a quiet room, a muted mic) does not re-arm it.
-    health.noteSegment(stream, { path: loud, endedAtMs: t0 + 130000 }, { notify });
+    health.noteSegment(stream, { path: loud, endedAtMs: t0 + 130000 }, { notify, resolve: resolveLog });
     st = health.stateOf(3291);
     assert.strictEqual(st.state, 'sound');
     assert.ok(st.last_sound_at);
     segments(14, 20, silent, t0, stream, notify);
     assert.strictEqual(told.length, 1, 'a blip of sound then silence again: not told again');
-    // Real sound for a minute re-arms it, but the same streamer is told at most once in USER_COOLDOWN_MS.
+    assert.strictEqual(resolved.length, 0, 'a blip of sound does not resolve the alert');
+    // Real sound for a minute re-arms it (and resolves the keyed alert), but the same streamer is told
+    // at most once in USER_COOLDOWN_MS.
     segments(21, 28, loud, t0, stream, notify);
+    assert.strictEqual(resolved.length, 1, 'real sound back resolves the keyed alert once');
+    assert.strictEqual(resolved[0].key, 'stream-no-sound:424');
+    assert.strictEqual(resolved[0].user_id, 424);
+    assert.ok(/T.*Z$/.test(resolved[0].expires_at || ''), 'the resolved row fades out on an expiry');
     segments(29, 36, silent, t0, stream, notify);
     assert.strictEqual(told.length, 1, 'within the cooldown: not told again');
     // A restart (and a new stream part) remembers who was told.
@@ -79,6 +91,19 @@ try {
     segments(0, 7, silent, t0, { id: 4002, user_id: 501, protocol: 'webrtc' }, notify);
     assert.strictEqual(told.length, 3);
     assert.ok(/studio/.test(told[2].message) && !/OBS/.test(told[2].message), 'browser advice');
+    // The key follows the channel username when the row carries one.
+    assert.strictEqual(health.keyOf({ username: 'AlaBen' }, null), 'stream-no-sound:alaben');
+    assert.strictEqual(health.keyOf({ user_id: 77 }, null), 'stream-no-sound:77');
+    // Stream end settles a told alert and forgets the state; an untold stream resolves nothing.
+    health._reset();
+    segments(0, 7, silent, t0, { id: 7001, user_id: 900, username: 'endedchan', protocol: 'webrtc' }, notify);
+    const beforeEnd = resolved.length;
+    assert.strictEqual(health.streamEnded(7001, { resolve: resolveLog }), true);
+    assert.strictEqual(resolved.length, beforeEnd + 1, 'stream end resolves the keyed alert');
+    assert.strictEqual(resolved[resolved.length - 1].key, 'stream-no-sound:endedchan');
+    assert.deepStrictEqual(health.stateOf(7001), { state: 'unknown' }, 'the ended stream state is forgotten');
+    assert.strictEqual(health.streamEnded(7001, { resolve: resolveLog }), false, 'ending twice resolves nothing more');
+    assert.strictEqual(resolved.length, beforeEnd + 1);
     assert.deepStrictEqual(health.stateOf(9999), { state: 'unknown' });
 } finally {
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
@@ -89,6 +114,8 @@ try {
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 assert.ok(/router\.get\('\/:id\/health'/.test(read('server/streaming/routes.js')));
 assert.ok(/audio-health'\)\.noteSegment\(stream, seg\)/.test(read('server/ai/timeline-job.js')));
+assert.ok(/audio-health'\)\.streamEnded\(id\)/.test(read('server/ai/timeline-job.js')), 'the timeline job settles the alert when a stream ends');
+assert.ok(/upsertNotification/.test(read('server/streaming/audio-health.js')) && /resolveNotification/.test(read('server/streaming/audio-health.js')), 'audio-health sends through the keyed notify helpers');
 assert.ok(/data-ch-action="stats"/.test(read('public/fragments/channel.html')), 'Stream stats in the ⋯ menu (the gauge steps aside on a phone)');
 assert.ok(/\/health`/.test(read('public/js/stream-player.js')));
 console.log('audio health: silence measured, the streamer told once, the state shown');

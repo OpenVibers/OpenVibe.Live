@@ -191,6 +191,8 @@ async function tick() {
             if (!leftovers.length) {
                 audio.purgeSpool(id);
                 _known.delete(id);
+                // The stream is over: settle its keyed no-sound alert (M28) and forget its health state.
+                try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
                 continue;
             }
             // Drain the tail a few segments per tick, same as for a live stream.
