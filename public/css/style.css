@@ -10009,3 +10009,6 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
   .ch-tabs.dash-tabs > .ch-tab { box-sizing: border-box; height: 100%; justify-content: flex-start; padding-top: 8px; }
   .ch-tabs.dash-tabs > .ch-tab i { line-height: 1; }
 }
+
+/* Task 121 (12-16): modal close targets are 44 px on touch (#2325). */
+@media (pointer: coarse) { .modal-close { display: grid; place-items: center; width: 44px; height: 44px; top: 4px; right: 8px; padding: 0; } }
