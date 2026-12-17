@@ -272,18 +272,7 @@ function resolveWhipUrlBase(config, req) {
  * (Twitch, Kick, YouTube, custom RTMP) and the player sockets for OpenVibe's own. The channel page and the viewer count
  * overlay (/obs/viewers, 12-16) read the same numbers.
  */
-async function liveCounts(ls) {
-    const slotId = ls.managed_stream_id || null;
-    const rsVc = robotStreamerService.getRsViewerCount(ls.user_id, slotId);
-    const hasBridge = robotStreamerService.chatBridges.has(ls.id);
-    let hasPublish = robotStreamerService._activePublish?.has(ls.id);
-    try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
-    const rsActive = !!(hasBridge || hasPublish);
-    const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId);
-    let sockets = 0;
-    try { sockets = require('./broadcast-server').getViewerCount(ls.id) || 0; } catch { /* no signaling */ }
-    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, sockets };
-}
+async function liveCounts(ls) { return await require('./viewer-totals').liveCounts(ls); }
 
 router.get('/channel/:username', optionalAuth, async (req, res) => {
     try {
@@ -1330,10 +1319,9 @@ router.get('/', optionalAuth, async (req, res) => {
         const enriched = await Promise.all(streams.map(async (s) => {
             const channel = channelMap[s.user_id] || null;
             // Per-slot external viewer counts (Kick/Twitch/YouTube + RS) for THIS stream slot
-            const slotId = s.managed_stream_id || null;
-            const ext = await restreamManager.getExternalViewerCountsForUser(s.user_id, slotId);
-            const rsVc = robotStreamerService.getRsViewerCount(s.user_id, slotId);
-            const externalTotal = ext.total + rsVc;
+            // One count everywhere (viewer-totals.js): OpenVibe's own is the larger of the stored count and the open
+            // players, and RobotStreamer counts while its restream is on, as on the channel page and in the studio.
+            const counts = await require('./viewer-totals').forStream(s);
             // getLiveStreams() selects s.* plus ms.stream_key, and this endpoint is public
             // (optionalAuth, no user required). Every sibling handler redacts the ingest keys
             // before responding; this one did not, so an anonymous GET returned the live ingest
@@ -1344,8 +1332,9 @@ router.get('/', optionalAuth, async (req, res) => {
             return publicStream({
                 ...s,
                 channel: channel || null,
-                external_viewer_count: externalTotal,
-                total_viewer_count: (s.viewer_count || 0) + externalTotal,
+                viewer_count: counts.native,
+                external_viewer_count: counts.external,
+                total_viewer_count: counts.total,
                 ...(stageLive ? { stage_live: stageLive } : {}),
             });
         }));
