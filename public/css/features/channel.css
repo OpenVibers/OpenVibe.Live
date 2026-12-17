@@ -581,6 +581,17 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 }
 .dvr-rewound .dvr-progress-fill { background: var(--accent); }
 .dvr-rewound .dvr-progress-fill::after { background: var(--accent); }
+/* Hover/scrub frame preview over the DVR bar (M24): the same card ov-timeline shows. */
+#page-channel .dvr-progress-wrap { position: relative; }
+.dvr-preview { position: absolute; left: 0; bottom: calc(100% + 8px); width: 168px; margin-left: -84px; border-radius: 12px; overflow: hidden; background: var(--bg-card, #131c2e); border: 1px solid color-mix(in srgb, var(--border, #26344d) 80%, transparent); box-shadow: 0 18px 50px rgba(0,0,0,.4); pointer-events: none; z-index: 4; }
+.dvr-preview[hidden] { display: none; }
+.dvr-preview-thumb { height: 94px; background-color: #0a0f1c; background-repeat: no-repeat; }
+.dvr-preview-thumb.is-empty { display: grid; place-items: center; background: color-mix(in srgb, var(--text-primary, #e6edf7) 8%, transparent); color: var(--text-muted, #7386a3); }
+.dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
+.dvr-preview-thumb:not(.is-empty) svg { display: none; }
+.dvr-preview-t { padding: 6px 10px 8px; font-size: 12.5px; line-height: 1.35; }
+.dvr-preview-t b { display: block; font-size: 13px; font-variant-numeric: tabular-nums; }
+.dvr-preview-t span { color: var(--text-muted, #7386a3); }
 .fullscreen-chat-header {
     display: flex;
     align-items: center;

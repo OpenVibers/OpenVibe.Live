@@ -344,6 +344,9 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
             // no copy of the recording per pass. Public and unlisted only: an HLS player sends no credentials.
             dvr_hls: recording && /\.mp4$/i.test(String(vod.file_path || '')) && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private'
                 ? media.vodDvrPlaylistUrl(vod.id) : null,
+            // Hover-preview frames index (M24): only when Media's row names the object (the endpoint lands with D15).
+            frames_url: recording && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(vod.object_id || '')) && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private'
+                ? media.vodTimelineUrl(vod.object_id) : null,
         });
     } catch (err) {
         mediaErr(res, err, 'Failed to get live info');
