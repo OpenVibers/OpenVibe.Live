@@ -1730,6 +1730,15 @@ function _renderHomePulse(p) {
             ['people watching live right now', busy ? `busiest: ${busy.display_name || busy.username}` : ''].filter(Boolean).join(' · '),
             busy ? '/@' + encodeURIComponent(busy.username) : '/', busy ? {} : { icon: 'live' });
     }
+    // 12-16 (the owner: returning viewers network-wide): people whose earliest first watch predates the window
+    // and who came back inside it — Media keeps actors thirty days, so the card says within 30 days.
+    const returning = p.returningViewers;
+    if (returning && Number(returning.count) > 0) {
+        add('RETURNING VIEWERS THIS WEEK', { name: 'Viewers' }, Number(returning.count),
+            ['people came back within 30 days',
+                Number(returning.fresh) > 0 ? `${plural(Number(returning.fresh), 'person was', 'people were')} new` : '',
+                versus(returning.count, returning.before)].filter(Boolean).join(' · '), '/', { icon: 'history' });
+    }
     if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });
     section.style.display = cards.length ? '' : 'none';

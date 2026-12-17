@@ -542,6 +542,17 @@ async function buildPulse() {
             pulse.watchingNow = { count: Number(liveNow.count), busiest };
         }
     }
+    // Returning viewers this week (12-16, the owner: returning viewers network-wide): Media's network people
+    // split over the last seven days beside the seven before. Under Media's privacy floor or unanswered there
+    // is no split to show, so no card, never a made-up number.
+    pulse.returningViewers = null;
+    if (!require('../drill').enabled) {
+        const [peopleWeek, peopleBefore] = await Promise.all([
+            media.viewNetworkPeople({ days: 7, offsetDays: 0 }).catch(() => null),
+            media.viewNetworkPeople({ days: 7, offsetDays: 7 }).catch(() => null),
+        ]);
+        if (peopleWeek && peopleBefore) pulse.returningViewers = { count: peopleWeek.returning, before: peopleBefore.returning, fresh: peopleWeek.new };
+    }
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
