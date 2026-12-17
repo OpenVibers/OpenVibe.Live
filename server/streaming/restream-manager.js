@@ -1395,7 +1395,15 @@ class RestreamManager extends EventEmitter {
         if (!destUrl) return;
 
         // One output per destination: the run this one replaces has to be gone before the next one connects, and a
-        // stop can have landed while the database answered or while that run was ending.
+        // stop can have landed while the database answered or while that run was ending. A crash path may still hold
+        // the old process in session.process; stop it and wait there too rather than racing a second FFmpeg.
+        if (session.process) {
+            const old = session.process;
+            try { old.stdin?.end(); } catch {}
+            try { old.kill('SIGTERM'); } catch {}
+            await this._waitForExit(old);
+            if (session.process === old) session.process = null;
+        }
         await this._waitForExit(session.replaced);
         session.replaced = null;
         if (!this._isCurrent(session)) return;
