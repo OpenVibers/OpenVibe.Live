@@ -59,6 +59,12 @@ async function envelopeFor(kind, streamId) {
         WHERE s.id = ?`).get(streamId);
     if (!s) return null;
     const subjectId = await identity.subjectOf(s.user_id);
+    const eligibleNow = datasetEligible(s, subjectId);
+    if (kind === 'started') {
+        // Snapshot the producer-verified public facts at the start: an absent row later is unknown and not eligible.
+        await db.getDb().prepare(`INSERT INTO stream_dataset_eligibility (stream_id, eligible_at_start, public_whole_session)
+            VALUES (?, ?, ?) ON CONFLICT(stream_id) DO NOTHING`).run(s.id, eligibleNow, eligibleNow);
+    }
     const channel = { username: s.username, display_name: s.display_name || s.username, url: `https://openvibe.live/@${encodeURIComponent(s.username)}` };
     if (subjectId) channel.subject = { type: 'user', id: subjectId };
     const payload = {
@@ -73,8 +79,9 @@ async function envelopeFor(kind, streamId) {
     if (kind === 'ended') {
         payload.ended_at = toIso(s.ended_at);
         payload.duration_seconds = s.duration_seconds == null ? null : Number(s.duration_seconds);
-        // Producer-verified public-dataset eligibility: Live's own facts, never inferred by a consumer.
-        payload.dataset_eligible = datasetEligible(s, subjectId);
+        // Producer-verified public-dataset eligibility: Live's own facts for the WHOLE session, never inferred by a consumer.
+        const session = await db.getDb().prepare('SELECT public_whole_session FROM stream_dataset_eligibility WHERE stream_id = ?').get(s.id);
+        payload.dataset_eligible = Boolean(session && session.public_whole_session === true && eligibleNow);
         // Contracts 0.68.0 (WS-E task 6): the stream's totals for creator analytics on Network. Counts only,
         // computed here in the transaction that ends the row (stream_analytics is refreshed as a side effect).
         try {

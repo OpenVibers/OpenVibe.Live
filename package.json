@@ -44,7 +44,7 @@
     "multer": "^1.4.5-lts.1",
     "node-media-server": "^2.7.1",
     "onnxruntime-node": "^1.20.0",
-    "openvibe-contracts": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.contracts/archive/35fd5929381e6f4c59ac6427e420e598961f90da.tar.gz",
+    "openvibe-contracts": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.contracts/archive/d7af0d0b829d31810cb423662c905739bc946621.tar.gz",
     "openvibe-sdk": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.sdk/archive/v0.217.0.tar.gz",
     "openvibe-shared": "https://git.openvibe.codes/api/v1/repos/openvibers/openvibe.shared/archive/v4.465.0.tar.gz",
 

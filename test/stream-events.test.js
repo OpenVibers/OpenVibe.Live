@@ -109,6 +109,36 @@ const stub = http.createServer((req, res) => {
     await outbox.flush();
     assert.strictEqual(published.at(-1).payload.dataset_eligible, false, 'missing stable subject is not dataset eligible');
 
+    // Agent sessions must be public for the WHOLE session: flipping visibility before End cannot make it eligible.
+    const agentService = require('../server/agent-streams/service');
+    const endedFor = (streamId) => published.filter((e) => e.event_type === 'live.stream.ended' && e.subject && e.subject.id === String(streamId)).at(-1);
+    const mkAgentSession = async (visibility, idSuffix) => {
+        const msId = Number((await db.run("INSERT INTO managed_streams (user_id, title, kind, public_id) VALUES (501, 'Agent stream', 'agent', ?) RETURNING id", [`ags_01J000000000000000000000${idSuffix}`])).lastInsertRowid);
+        await db.run("INSERT INTO agent_streams (managed_stream_id, task, visibility, mode, state, allow_sites, started_at) VALUES (?, '{}'::jsonb, ?, 'watch', 'live', '[]'::jsonb, now())", [msId, visibility]);
+        const made = await db.createStream({ user_id: 501, managed_stream_id: msId, title: `Agent ${idSuffix}`, protocol: 'webrtc', is_nsfw: 0 });
+        return { msId, streamId: Number(made.lastInsertRowid), row: await agentService.getByManagedStreamId(msId) };
+    };
+    const flipPrivate = await mkAgentSession('public', 'A');
+    await agentService.setVisibility(flipPrivate.row, 'private');
+    await db.endStream(flipPrivate.streamId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(flipPrivate.streamId).payload.dataset_eligible, false, 'public→private before End is not dataset eligible');
+    const flipPublic = await mkAgentSession('private', 'B');
+    await agentService.setVisibility(flipPublic.row, 'public');
+    await db.endStream(flipPublic.streamId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(flipPublic.streamId).payload.dataset_eligible, false, 'private→public before End is not dataset eligible (not public whole session)');
+    const stayedPublic = await mkAgentSession('public', 'C');
+    await db.endStream(stayedPublic.streamId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(stayedPublic.streamId).payload.dataset_eligible, true, 'agent session public the whole session is eligible');
+    const unknown = await db.createStream({ user_id: 501, title: 'unknown start snapshot', protocol: 'webrtc' });
+    const unknownId = Number(unknown.lastInsertRowid);
+    await d.prepare('DELETE FROM stream_dataset_eligibility WHERE stream_id = ?').run(unknownId);
+    await db.endStream(unknownId);
+    await outbox.flush();
+    assert.strictEqual(endedFor(unknownId).payload.dataset_eligible, false, 'unknown session snapshot is not affirmative');
+
     // A rolled-back go-live leaves no event.
     await assert.rejects(d.tx(async () => { await db.createStream({ user_id: 501, title: 'rolled back' }); throw new Error('abort'); }), /abort/);
     assert.strictEqual(await outbox.pending(), 0);
