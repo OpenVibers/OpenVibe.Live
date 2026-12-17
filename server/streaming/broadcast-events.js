@@ -6,6 +6,13 @@
  */
 const KINDS = new Set(['device', 'orientation', 'source', 'reconnect']);
 const DEVICES = new Set(['desktop', 'phone', 'tablet']);
+/** The logical broadcast id used to carry the last device across studio sessions and parts. */
+function broadcastKey(stream) {
+    if (!stream) return null;
+    return stream.managed_stream_id != null && Number(stream.managed_stream_id) > 0
+        ? `m:${Number(stream.managed_stream_id)}`
+        : `s:${Number(stream.id)}`;
+}
 const ORIENTATIONS = new Set(['portrait', 'landscape']);
 const SOURCES = new Set(['camera', 'screen', 'audio', 'app']);
 const FIELDS = ['kind', 'name', 'device', 'from_device', 'to_device', 'orientation', 'from_source', 'to_source', 'gap_s', 'timestamp'];
@@ -79,4 +86,4 @@ function allow(streamId, kind, now = Date.now()) {
 }
 function _reset() { last.clear(); }
 
-module.exports = { KINDS, DEVICES, ORIENTATIONS, SOURCES, FIELDS, LIMIT_MS, normalize, allow, _reset };
+module.exports = { KINDS, DEVICES, ORIENTATIONS, SOURCES, FIELDS, LIMIT_MS, broadcastKey, normalize, allow, _reset };

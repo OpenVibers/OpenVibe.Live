@@ -2913,26 +2913,27 @@ function _bcCurrentSource(ss) {
         browser_mode: ms.browser_mode || (typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.browserMode),
     });
 }
-/* The last device is remembered against the logical broadcast (the stream slot when there is
-   one, else the live stream): a fresh studio session on the same broadcast must not treat its own
-   device as the baseline, or moving desktop → phone never emits a switch card. */
-function _bcLogicalKey(ss) {
-    const d = ss && ss.streamData;
-    if (!d) return null;
-    return d.managed_stream_id != null ? `m:${d.managed_stream_id}` : `s:${d.id}`;
-}
+/* The last device is persisted server-side against the logical broadcast (the stream slot when there
+   is one, else the live stream): a fresh studio on another device reads it from streamData.broadcast_device
+   and emits the switch, never relying on the other device's browser storage. */
 function _bcRememberedDevice(ss) {
-    const key = _bcLogicalKey(ss);
-    if (!key) return null;
-    try {
-        const v = localStorage.getItem(`ov-broadcast-device:${key}`);
-        return v && ['desktop', 'phone', 'tablet'].includes(v) ? v : null;
-    } catch { return null; }
+    const d = ss && ss.streamData;
+    const v = d && d.broadcast_device;
+    return v && ['desktop', 'phone', 'tablet'].includes(v) ? v : null;
 }
 function _bcRememberDevice(ss, device) {
-    const key = _bcLogicalKey(ss);
-    if (!key || !device) return;
-    try { localStorage.setItem(`ov-broadcast-device:${key}`, device); } catch { /* optional */ }
+    const d = ss && ss.streamData;
+    if (!d || !device || ss._bcSavedDevice === device) return;
+    ss._bcSavedDevice = device;
+    d.broadcast_device = device;
+    try {
+        fetch(`/api/streams/${d.id}/broadcast-device`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({ device }),
+            keepalive: true,
+        }).catch(() => {});
+    } catch { /* a device never stops the stream */ }
 }
 function _bcPostBroadcastEvent(ss, event) {
     if (!ss || !ss.streamData || !event) return;

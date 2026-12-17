@@ -1471,6 +1471,19 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
     );
 }
 
+/** The last device class recorded for a logical broadcast (Task AA): key is managed slot or stream id. */
+async function getBroadcastDevice(broadcastKey) {
+    if (!broadcastKey) return null;
+    const row = await get('SELECT device FROM broadcast_device_state WHERE broadcast_key = ?', [String(broadcastKey)]);
+    return row && ['desktop', 'phone', 'tablet'].includes(row.device) ? row.device : null;
+}
+async function setBroadcastDevice(broadcastKey, device) {
+    if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
+    await run(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at) VALUES (?, ?, ov_now())
+        ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()`, [String(broadcastKey), device]);
+    return true;
+}
+
 async function countManagedStreamsByUser(userId) {
     // Agent streams (kind 'agent') are cards of their own and never take one of the person's normal slots.
     return (await get("SELECT COUNT(*) AS count FROM managed_streams WHERE user_id = ? AND kind = 'normal'", [userId]))?.count || 0;
@@ -4007,6 +4020,7 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
+    getBroadcastDevice, setBroadcastDevice,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
