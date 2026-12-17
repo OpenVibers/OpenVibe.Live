@@ -10,6 +10,11 @@
  * - A browser recording closes its segment before the switch and starts the next after it: MediaRecorder stops when
  *   its stream's tracks change.
  *
+ * - (12-17, stream 3407) A flip opens the new camera before the old one stops (stop-and-retry where the phone
+ *   refuses a second camera), swaps only once the new track delivers frames, queues a switch asked for
+ *   mid-switch (latest wins), asks the server for a keyframe after replaceTrack (blipping the encoder when the
+ *   size changed), re-produces a dead producer in place, and resets the frame watchdog for the new track.
+ *
  *   node test/broadcast-camera-flip.test.js
  */
 'use strict';
@@ -119,7 +124,7 @@ function fakeStream(tracks) {
             liftWatchdog(ctx);
             ctx.startTrackKeepalive(7);
             const run = async (seconds, each) => { for (let i = 0; i < seconds; i++) { now += 1000; if (each) each(); tick(); await new Promise((r) => setImmediate(r)); } };
-            return { run, recoveries, grabs: () => grabs };
+            return { run, recoveries, grabs: () => grabs, stream: ss.localStream };
         };
 
         // Frames flowing: no copies, no recovery.
@@ -145,6 +150,19 @@ function fakeStream(tracks) {
         await w.run(30);
         assert.strictEqual(w.grabs(), 6, 'a frame every 5 s, not every second');
         assert.deepStrictEqual(w.recoveries, []);
+
+        // A flip to a camera whose counter stands where the old one's stopped: the new track must not be judged
+        // by the old one's last count (the swap resets it), nor recover on the strength of frames before it.
+        const camA = fakeTrack('video');
+        camA.stats = { totalFrames: 900 };
+        w = setup(camA);
+        await w.run(3, () => { camA.stats.totalFrames += 30; });   // camA stops at 990
+        const camB = fakeTrack('video');
+        camB.stats = { totalFrames: 990 };
+        w.stream.removeTrack(camA);
+        w.stream.addTrack(camB);
+        await w.run(15);
+        assert.deepStrictEqual(w.recoveries, [], 'a flipped-to camera is not judged by the old camera’s last count');
         console.log('  ✓ on a phone the watchdog counts frames (or copies one every 5 s), and a camera turned off is left alone');
     }
 
@@ -158,7 +176,8 @@ function fakeStream(tracks) {
         front.stop = () => { order.push('old track stopped'); origStop(); };
         const ctx = {
             console: { log() {}, warn() {}, error() {} },
-            setTimeout: () => 0, clearTimeout: () => {},
+            setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+            _trackFrameCount: () => null,
             broadcastState: { activeStreamId: 7, settings: { screenShare: false } },
             getActiveStreamState: () => ss,
             toast: () => {},
@@ -175,13 +194,13 @@ function fakeStream(tracks) {
             _bcCamDiag: () => {}, _stopBroadcastLight: () => order.push('light watch stopped'),
         };
         vm.createContext(ctx);
-        vm.runInContext(extract(bc, '_switchActiveCamera'), ctx);
+        vm.runInContext([extract(bc, '_bcWaitTrackFrames'), extract(bc, '_switchActiveCamera'), extract(bc, '_switchActiveCameraNow')].join('\n'), ctx);
         await ctx._switchActiveCamera('back');
 
         const v = asked[0].video;
         assert.deepStrictEqual([v.width.ideal, v.height.ideal], [1280, 720], 'landscape terms, whatever way the phone is held');
         assert.strictEqual(v.deviceId.exact, 'back');
-        assert.deepStrictEqual(order, ['segment closed (7, finalize false)', 'light watch stopped', 'old track stopped', 'new camera opened', 'next segment (7)']);
+        assert.deepStrictEqual(order, ['segment closed (7, finalize false)', 'new camera opened', 'light watch stopped', 'old track stopped', 'next segment (7)'], 'the new camera opens before the old one stops: viewers keep the last frame through the flip');
         assert.strictEqual(ss.localStream.getVideoTracks()[0].getSettings().deviceId, 'back');
         console.log('  ✓ the switch asks the next camera for 1280×720 and closes and reopens the browser recording around it');
 
@@ -190,8 +209,70 @@ function fakeStream(tracks) {
         ss.vodRecorder = null;
         ctx._enumerateBroadcastVideoInputs = async () => [{ deviceId: 'back', label: 'camera2 0, facing back' }, { deviceId: 'front', label: 'camera2 1, facing front' }];
         ctx._getUserMediaWithTimeout = async (c) => { asked.push(c); order.push('new camera opened'); return fakeStream([fakeTrack('video', { deviceId: 'front' })]); };
+        const current = ss.localStream.getVideoTracks()[0];
+        const currentStop = current.stop.bind(current);
+        current.stop = () => { order.push('old track stopped'); currentStop(); };
         await ctx._switchActiveCamera('front');
-        assert.deepStrictEqual(order, ['light watch stopped', 'new camera opened']);
+        assert.deepStrictEqual(order, ['new camera opened', 'light watch stopped', 'old track stopped']);
     }
+    // ── The switch's queue, keyframe ask and watchdog reset (12-17) ──
+    {
+        const sync = extract(bc, '_syncSfuProducerTracks');
+        assert.ok(sync.includes("type: 'sfu-track-replaced'"), 'a replaced video track asks the server for a keyframe');
+        assert.ok(sync.includes('_bcSwitchKeyframeBlip'), 'a size-changing switch blips the encoder');
+        assert.ok(sync.includes('Video producer recreated after replaceTrack failure'), 'a dead producer is produced again in place');
+        const wrapper = extract(bc, '_switchActiveCamera');
+        assert.ok(wrapper.includes('_cameraSwitchPending'), 'a switch asked for mid-switch is queued, latest wins');
+        const nowFn = extract(bc, '_switchActiveCameraNow');
+        assert.ok(nowFn.indexOf('tryOpen(3000)') < nowFn.indexOf('videoTrack.stop()'), 'the new camera is tried before the old one stops');
+        assert.ok(nowFn.indexOf('_bcWaitTrackFrames(newTrack)') < nowFn.indexOf('ss.localStream.addTrack(newTrack)'), 'the swap waits for the new camera’s first frames');
+        assert.strictEqual((nowFn.match(/_watchdogResetRequested = true/g) || []).length, 2, 'both swap paths reset the frame watchdog');
+        const devices = read('public/js/broadcast-devices.js');
+        assert.ok(!devices.includes('!_switchingCamera'), 'the device pick no longer drops a switch asked for mid-switch');
+        console.log('  ✓ switches queue latest-wins, ask for a keyframe, blip on a size change, and reset the watchdog');
+    }
+
+    // ── The server answers sfu-track-replaced with a keyframe ask (12-17) ──
+    {
+        const sfu = require('../server/streaming/webrtc-sfu');
+        const server = require('../server/streaming/broadcast-server');
+        const timers = [];
+        const realSetTimeout = global.setTimeout;
+        global.setTimeout = (fn, ms) => { const t = { fn, ms, cleared: false, unref() {} }; timers.push(t); return t; };
+        global.clearTimeout = (t) => { if (t) t.cleared = true; };
+        try {
+            const asked = [];
+            const consumer = (id, producerId, kind = 'video', closed = false) => ({ id, kind, closed, producerId, requestKeyFrame: async () => { asked.push(id); } });
+            if (!sfu.rooms) sfu.rooms = new Map();
+            sfu.rooms.set('stream-3407', {
+                producers: new Map([
+                    ['vp', { producer: { id: 'vp', kind: 'video', closed: false }, peerId: 'sfu-peer-6', transportId: 't6' }],
+                    ['ap', { producer: { id: 'ap', kind: 'audio', closed: false }, peerId: 'sfu-peer-6', transportId: 't6' }],
+                    ['vo', { producer: { id: 'vo', kind: 'video', closed: false }, peerId: 'sfu-peer-9', transportId: 't9' }],
+                ]),
+                consumers: new Map([
+                    ['c1', { consumer: consumer('c1', 'vp'), peerId: 'v1', transportId: 'tv1' }],
+                    ['c2', { consumer: consumer('c2', 'vp', 'video', true), peerId: 'v2', transportId: 'tv2' }],
+                    ['c3', { consumer: consumer('c3', 'ap', 'audio'), peerId: 'v3', transportId: 'tv3' }],
+                    ['c4', { consumer: consumer('c4', 'vo'), peerId: 'v4', transportId: 'tv4' }],
+                ]),
+                transports: new Map(),
+            });
+            const client = { role: 'broadcaster', streamId: 3407, peerId: 'peer-6' };
+            server._handleSfuTrackReplaced(client, { kind: 'video' });
+            assert.deepStrictEqual(asked, ['c1'], 'every live viewer of the replaced producer is asked for a keyframe — and nobody else');
+            const t = timers.filter((x) => !x.cleared).pop();
+            assert.ok(t && t.ms === 2500, 'a second ask waits out the 2 s PLI throttle');
+            t.cleared = true; t.fn();
+            assert.deepStrictEqual(asked, ['c1', 'c1'], 'the second ask lands past the throttle');
+            server._handleSfuTrackReplaced(client, { kind: 'audio' });
+            server._handleSfuTrackReplaced({ role: 'broadcaster', streamId: 9999, peerId: 'ghost' }, { kind: 'video' });
+            assert.deepStrictEqual(asked, ['c1', 'c1'], 'audio and unknown rooms ask nothing');
+            console.log('  ✓ sfu-track-replaced asks only that producer’s live video consumers, twice');
+        } finally {
+            global.setTimeout = realSetTimeout;
+        }
+    }
+
     console.log('broadcast camera flip: all checks passed');
 })().catch((err) => { console.error(err); process.exit(1); });
