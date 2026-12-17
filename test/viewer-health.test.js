@@ -929,12 +929,12 @@ function hiddenRig({ framesMove }) {
         for (let i = 0; i < 2; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
         assert.equal(r.catchUps, 0, 'two samples are not yet a pattern');
         await r.step(1000, { frames: 30, behindMs: 4000 });
-        assert.equal(r.catchUps, 1, 'three samples in a row: a fresh transport brings it to the live edge');
+        assert.equal(r.catchUps, 0, 'three samples in a row are still telemetry, not a live-edge trigger');
         assert.equal(r.restarts, 0, '…and it is not counted as a failed recovery');
         for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
-        assert.equal(r.catchUps, 1, 'not again inside two minutes');
+        assert.equal(r.catchUps, 0, 'and still no catch-up from jitter');
         for (let i = 0; i < 115; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
-        assert.equal(r.catchUps, 2, 'after two minutes it may do it again');
+        assert.equal(r.catchUps, 0, 'no amount of jitter telemetry restarts the transport');
         assert.equal(r.asks() + r.restarts + r.rebuilds, 0, 'a moving picture never climbs the ladder');
     });
     await checkAsync('K2 a session that kept needing restarts gets more time before the next one (stream 3393: four in a minute)', async () => {
@@ -974,23 +974,20 @@ function hiddenRig({ framesMove }) {
         for (let i = 0; i < 3; i++) await r.step(1000, { frames: 30, behindMs: 3000 });
         const average = VH.bufferMs({ jitterBufferDelay: r.jitter.delay, jitterBufferEmittedCount: r.jitter.count });
         assert.ok(average < 100, `the session average is still ${Math.round(average)} ms`);
-        assert.equal(r.catchUps, 1, 'the last three samples were 3 s behind: a fresh transport');
+        assert.equal(r.catchUps, 0, 'jitter-buffer residence is telemetry, not a live-edge trigger');
         assert.equal(r.mon.delayMs, 3000, 'and the monitor says what it measured');
         for (let i = 0; i < 2; i++) await r.step(1000, { frames: 30, behindMs: 3000 });   // the telemetry goes out every 5 s
-        assert.equal(r.catchUps, 1, 'the cooldown holds');
+        assert.equal(r.catchUps, 0, 'no transport restart from jitter telemetry');
         assert.equal(r.telemetry().data.delayMs, 3000, 'and the measurement goes to the server');
     });
-    await checkAsync('K5 a catch-up restarts the transport, and the fresh one does not begin with a new cooldown', async () => {
+    await checkAsync('K5 jitter telemetry never restarts the transport, even across a fresh one', async () => {
         const r = sourceRig();
         r.mon.connected();
         for (let i = 0; i < 5; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
-        assert.equal(r.catchUps, 1);
-        // The server hands the player a fresh transport: the same monitor is pointed at it, its sums start from zero.
+        assert.equal(r.catchUps, 0, 'buffer residence does not trigger a catch-up');
         assert.equal(r.freshTransport({ startStage: 0 }), true);
         for (let i = 0; i < 60; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
-        assert.equal(r.catchUps, 1, 'still far behind a minute later: no second fresh transport inside two minutes');
-        for (let i = 0; i < 60; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
-        assert.equal(r.catchUps, 2, 'two minutes after the first one it may do it again');
+        assert.equal(r.catchUps, 0, 'still no catch-up from telemetry');
     });
     await checkAsync('K6 a fresh transport starts its ladder where a new monitor\'s would, and the steps are kept', async () => {
         const r = sourceRig();
@@ -1016,11 +1013,11 @@ function hiddenRig({ framesMove }) {
         await r.step(1000);
         assert.equal(r.rebuilds, 3);
     });
-    await checkAsync('K7 a fresh transport after a catch-up starts the ladder from its first step', async () => {
+    await checkAsync('K7 a fresh transport after jitter telemetry starts the ladder from its first step', async () => {
         const r = sourceRig();
         r.mon.connected();
         for (let i = 0; i < 5; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
-        assert.equal(r.catchUps, 1);
+        assert.equal(r.catchUps, 0);
         r.freshTransport({ startStage: 0 });
         for (let i = 0; i < 7; i++) await r.step(1000);
         assert.equal(r.asks(), 3, 'a picture that does not arrive on the fresh transport is asked for a keyframe first');

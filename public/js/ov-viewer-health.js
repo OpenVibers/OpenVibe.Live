@@ -646,14 +646,10 @@
                 lastDelayMs = behind;
                 if (framesMoved && behind !== null && behind > ladder.thresholds.behindLiveMs) behindSamples++;
                 else behindSamples = 0;
-                if (behindSamples >= ladder.thresholds.behindLiveSamples && now() - lastCatchUpAt >= ladder.thresholds.catchUpEveryMs) {
-                    behindSamples = 0;
-                    lastCatchUpAt = now();
-                    note(`far behind live (the last frames waited about ${Math.round(behind)} ms in the jitter buffer): a fresh transport brings it back to the live edge`);
-                    if (opts.onStage) opts.onStage('catch-up', { action: 'catch-up', delayMs: behind });
-                    if (opts.catchUp) opts.catchUp();
-                    else if (opts.restartTransport) opts.restartTransport();
-                }
+                // Jitter-buffer residence is not a live-edge clock: it measures how long frames waited here, not how far
+                // the picture is behind the source. It stays telemetry (delayMs/onStage); only a real live-edge measure
+                // may restart the transport.
+                if (behind > 0 && opts.onStage) opts.onStage('buffer-delay', { action: 'telemetry', delayMs: behind });
                 const step = ladder.tick();
                 if (step.action === 'none' && !held) checkPicture();
                 if (step.action === 'keyframe') {
