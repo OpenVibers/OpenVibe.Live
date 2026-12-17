@@ -1519,8 +1519,10 @@ const _HOME_STATS_TTL = 30 * 1000; // 30s memo for the windowed COUNTs
 
 // ── Viewer trend sampling (home hero sparkline) ──────────────
 // One row every ~5 minutes: total native viewers + live stream count.
-async function recordViewerSample() {
+async function recordViewerSample(viewers = null) {
     const r = await get(`SELECT COALESCE(SUM(viewer_count)::float8,0) AS v, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, n: 0 };
+    // The caller's count of everyone watching, every place counted (viewer-totals.js), when it has one.
+    if (Number.isFinite(viewers)) r.v = Math.max(0, viewers);
     await run('INSERT INTO viewer_samples (viewers, live_streams) VALUES (?, ?)', [r.v || 0, r.n || 0]);
     // A year of five-minute samples is ~105k small rows; it is what the "over time" charts for the
     // two live readings are drawn from.

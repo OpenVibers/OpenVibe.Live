@@ -231,6 +231,8 @@ async function heroStats(timing) {
     const mark = (k, a) => { if (timing) timing[k] = Date.now() - a; };
     let a = Date.now();
     const stats = { ...await db.getHomeStats() };
+    // Everyone watching, every place counted: the same number as the studio and the live cards (viewer-totals.js).
+    try { stats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
     mark('db', a);
     // Media stats and the network coin ledger are independent upstream calls; they used to be awaited
     // one after the other, so a cold cache paid for both in sequence.
@@ -281,6 +283,7 @@ router.get('/featured', async (req, res) => {
         require('../media-proxy/live-preview').attach(live);
         require('../streaming/live-thumb-cadence').markListed(live.map((x) => x.id));
         if (!live.length) return res.json({ stream: null, count: 0 });
+        await require('../streaming/viewer-totals').attach(live);   // the same count as the studio and Live Now
         let idx = Math.floor(Date.now() / FEATURED_ROTATE_MS) % live.length;
         const not = parseInt(req.query.not, 10);
         if (not && live.length > 1) {
@@ -321,7 +324,8 @@ router.get('/stats-live', async (req, res) => {
     try {
         res.set('Cache-Control', 'public, max-age=5');
         if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json(_liveStats.data);
-        const s = await db.getHomeStats();
+        const s = { ...await db.getHomeStats() };
+        try { s.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
         const data = {
             liveNow: s.liveNow, viewersNow: s.viewersNow, weeklyActive: s.weeklyActive,
             users: s.users, weeklyVisitors: s.weeklyVisitors, anons: s.anons, chatMessages: s.chatMessages,
@@ -475,6 +479,17 @@ router.get('/pulse', async (req, res) => {
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
+    if (channels.length) {
+        // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
+        try {
+            const totals = await require('../streaming/viewer-totals').totalsById();
+            for (const c of channels) {
+                const t = totals.get(Number(c.stream_id));
+                c.total_viewer_count = t != null ? t : Number(c.viewer_count) || 0;
+            }
+            channels.sort((x, y) => y.total_viewer_count - x.total_viewer_count);
+        } catch { /* the stored counts */ }
+    }
     pulse.liveNow = channels[0] || null;
     pulse.busiestChat = null;
     if (channels.length) {
@@ -738,6 +753,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
         const media = require('../media-client');
         const strip = (s) => { if (!s) return s; const { stream_key, managed_stream_key, ...rest } = s; return rest; };
         const live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter(s => s.user_id !== exclude).slice(0, 6).map(strip);
+        await require('../streaming/viewer-totals').attach(live);
         let clips = [];
         try {
             const co = await media.listClips({ order: 'views', limit: 40 });
@@ -805,8 +821,14 @@ router.post('/star/rotate', requireAuth, async (req, res) => {
 let _samplerTimer = null;
 async function startViewerSampler() {
     if (_samplerTimer) return;
-    try { await db.recordViewerSample(); } catch { /* */ }
-    _samplerTimer = setInterval(async () => { try { await db.recordViewerSample(); } catch { /* */ } }, 5 * 60 * 1000);
+    // The samples are the baseline "Watching" is compared with, so they count the same way (viewer-totals.js).
+    const sample = async () => {
+        let viewers = null;
+        try { viewers = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ }
+        try { await db.recordViewerSample(viewers); } catch { /* */ }
+    };
+    await sample();
+    _samplerTimer = setInterval(sample, 5 * 60 * 1000);
     if (_samplerTimer.unref) _samplerTimer.unref();
     console.log('[Home] viewer sampler started (5m)');
 }

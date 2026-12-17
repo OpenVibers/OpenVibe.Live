@@ -660,6 +660,7 @@ async function _homeMeta() {
     // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
     let homeStats = null;
     try { homeStats = { ...await db.getHomeStats() }; } catch { homeStats = null; }
+    if (homeStats) { try { homeStats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ } }
     const track = { partial: false };
     const settle = async (promise) => { const r = await _within(promise, LIST_WAIT_MS); if (r === _TIMED_OUT) { track.partial = true; return null; } return r; };
     let [vods, clips, pastes, stats] = await Promise.all([
