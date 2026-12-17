@@ -27,15 +27,25 @@ const path = require('path');
     const vt = require('../server/streaming/viewer-totals');
     const a = { id: 3407, user_id: 1, managed_stream_id: 11, viewer_count: 6 };
     const b = { id: 9, user_id: 2, managed_stream_id: 12, viewer_count: 3 };
-    assert.deepStrictEqual(await vt.forStream(a), { native: 7, external: 6, total: 13 },
+    assert.deepStrictEqual(await vt.forStream(a), { native: 7, external: 6, total: 13, complete: true },
         'OpenVibe: the larger of 6 stored and 7 players; Twitch 3 + Kick 1 + RobotStreamer 2');
-    assert.deepStrictEqual(await vt.forStream(b), { native: 3, external: 0, total: 3 },
+    assert.deepStrictEqual(await vt.forStream(b), { native: 3, external: 0, total: 3, complete: true },
         'RobotStreamer adds nothing while its restream is off');
     assert.strictEqual(await vt.liveTotal([a, b]), 16, 'everyone watching, every place counted');
     const rows = [{ ...a }, { ...b }];
     await vt.attach(rows);
     assert.deepStrictEqual(rows.map((r) => [r.viewer_count, r.total_viewer_count]), [[7, 13], [3, 3]]);
-    assert.deepStrictEqual(await vt.forStream(null), { native: 0, external: 0, total: 0 });
+    assert.deepStrictEqual(await vt.forStream(null), { native: 0, external: 0, total: 0, complete: true });
+    // Upstream missing a platform count: keep the known subtotal, but mark it incomplete so it is not called all platforms.
+    const originalExternal = restream.getExternalViewerCountsForUser;
+    restream.getExternalViewerCountsForUser = async () => ({ total: 4, breakdown: [{ platform: 'youtube', count: null }], complete: false });
+    delete require.cache[require.resolve('../server/streaming/viewer-totals')];
+    const vtIncomplete = require('../server/streaming/viewer-totals');
+    const partial = await vtIncomplete.forStream(a);
+    assert.deepStrictEqual(partial, { native: 7, external: 6, total: 13, complete: false }, 'known subtotal kept, completeness is separate');
+    assert.strictEqual(await vtIncomplete.liveTotal([a]), 13, 'homepage sum keeps known viewers when a count is missing');
+    restream.getExternalViewerCountsForUser = originalExternal;
+    delete require.cache[require.resolve('../server/streaming/viewer-totals')];
 
     // The five-minute sample stores the caller's count, so "Watching" is compared with a like baseline.
     const db = require('../server/db/database');
@@ -55,7 +65,7 @@ const path = require('path');
     assert.strictEqual((home.match(/viewersNow = await require\('\.\.\/streaming\/viewer-totals'\)\.liveTotal\(\)/g) || []).length, 2,
         'the hero strip and stats-live');
     assert.ok(/db\.recordViewerSample\(viewers\)/.test(home), 'the samples');
-    assert.ok(/totalsById\(\)/.test(home) && /pulse\.liveNow = channels\[0\]/.test(home), "Happening Now's Live now");
+    assert.ok(/totalsInfoById\(\)/.test(home) && /pulse\.liveNow = channels\[0\]/.test(home), "Happening Now's Live now");
     assert.strictEqual((home.match(/require\('\.\.\/streaming\/viewer-totals'\)\.attach\(live\)/g) || []).length, 2,
         'the featured card and the side rail');
     assert.ok(/homeStats\.viewersNow = await require\('\.\.\/streaming\/viewer-totals'\)\.liveTotal\(\)/.test(read('server/seo/pages.js')),

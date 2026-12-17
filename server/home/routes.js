@@ -482,12 +482,13 @@ async function buildPulse() {
     if (channels.length) {
         // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
         try {
-            const totals = await require('../streaming/viewer-totals').totalsById();
+            const totals = await require('../streaming/viewer-totals').totalsInfoById();
             for (const c of channels) {
                 const t = totals.get(Number(c.stream_id));
-                c.total_viewer_count = t != null ? t : null;
+                c.total_viewer_count = t && t.total != null ? t.total : Number(c.viewer_count) || 0;
+                c.viewer_count_complete = !!(t && t.complete);
             }
-            channels.sort((x, y) => (y.total_viewer_count != null ? y.total_viewer_count : Number(y.viewer_count) || 0) - (x.total_viewer_count != null ? x.total_viewer_count : Number(x.viewer_count) || 0));
+            channels.sort((x, y) => Number(y.total_viewer_count || 0) - Number(x.total_viewer_count || 0));
         } catch { /* the stored counts */ }
     }
     pulse.liveNow = channels[0] || null;
