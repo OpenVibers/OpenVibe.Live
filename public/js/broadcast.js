@@ -2201,6 +2201,9 @@ function updateBroadcastSetting(key, value) {
     broadcastState.settings[key] = value; saveBroadcastSettings();
     // Size, frame rate and bitrate apply to a live broadcast at once (no restart).
     if (['broadcastRes', 'broadcastFps', 'broadcastBps'].includes(key) && broadcastState.activeStreamId) applyBroadcastQuality().catch(() => {});
+    if (['screenShare', 'micOnly'].includes(key)) {
+        for (const [, ss] of broadcastState.streams) { try { _bcObserveEvents(ss); } catch { /* optional */ } }
+    }
 }
 
 /**
@@ -2435,6 +2438,8 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
     const ws = ss.signalingWs;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try { ws.send(JSON.stringify({ type: 'shape', width: Number(m[1]), height: Number(m[2]), why: how.why || null, kbps: how.kbps || null })); ss._reportedShape = resolution; } catch { /* next tick */ }
+    // A new shape can be an orientation change: the timeline card follows the same moment.
+    try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
 }
 
 /**
@@ -2871,6 +2876,68 @@ function clearGlobalDisplayTimers() {
     _stopViewerPlacesPoll();
 }
 
+/* ── Broadcast timeline events (Task AA) ────────────────────────
+   Device class, orientation, source switch and reconnect-after-drop are detected at the studio
+   (public/js/broadcast-events.js) and posted to /api/streams/:id/broadcast-event, which forwards
+   them to OpenVibe.Chat's timeline (chat_timeline_events, scope 'stream'). One card a minute per
+   kind is enforced in the detector and again on the server. */
+function _bcEventName() {
+    const u = typeof currentUser !== 'undefined' && currentUser ? currentUser : null;
+    const raw = (u && (u.display_name || u.username)) || '';
+    return String(raw).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
+}
+function _bcCurrentOrientation(ss) {
+    const E = window.OVBroadcastEvents;
+    if (!E) return null;
+    const v = document.getElementById('bc-video-preview');
+    if (v && v.videoWidth && v.videoHeight) return E.orientationOf(v.videoWidth, v.videoHeight);
+    const track = ss && ss.localStream && ss.localStream.getVideoTracks()[0];
+    const set = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+    if (set && set.width && set.height) return E.orientationOf(set.width, set.height);
+    if (screen.orientation && /^(portrait|landscape)/.test(screen.orientation.type || '')) return screen.orientation.type.split('-')[0];
+    if (window.innerWidth && window.innerHeight) return E.orientationOf(window.innerWidth, window.innerHeight);
+    return null;
+}
+function _bcCurrentSource(ss) {
+    const E = window.OVBroadcastEvents;
+    if (!E) return null;
+    const ms = (ss && ss.streamData) || {};
+    return E.sourceOf({
+        method: ms.streaming_method || ms.protocol || (typeof broadcastState !== 'undefined' ? broadcastState.selectedMethod : null) || 'browser',
+        screenShare: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.screenShare),
+        micOnly: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.micOnly),
+        browser_mode: ms.browser_mode || (typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.browserMode),
+    });
+}
+function _bcPostBroadcastEvent(ss, event) {
+    if (!ss || !ss.streamData || !event) return;
+    const sid = ss.streamData.id;
+    const body = Object.assign({}, event);
+    const name = _bcEventName();
+    if (name) body.name = name;
+    try {
+        fetch(`/api/streams/${sid}/broadcast-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(body),
+            keepalive: true,
+        }).catch(() => {});
+    } catch { /* a card never stops the stream */ }
+}
+function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
+    const E = window.OVBroadcastEvents;
+    if (!E || !ss || !ss.streamData || typeof WebSocket === 'undefined' || !ss.signalingWs) return;
+    if (!ss._bcEvents) ss._bcEvents = E.create({ limitMs: 60000 });
+    const obs = { device: E.deviceClass(navigator), orientation: _bcCurrentOrientation(ss), source: _bcCurrentSource(ss) };
+    if (!ss._bcEvents.snapshot()) { ss._bcEvents.init(obs); return; }
+    if (reconnectGapMs != null && reconnectGapMs >= 1000) {
+        const rec = ss._bcEvents.reconnect(reconnectGapMs);
+        if (rec) _bcPostBroadcastEvent(ss, rec);
+    }
+    const ev = ss._bcEvents.observe(obs);
+    if (ev) _bcPostBroadcastEvent(ss, ev);
+}
+
 /* ── Per-Stream Heartbeat ────────────────────────────────────── */
 
 function startHeartbeat(streamId) {
@@ -2922,6 +2989,7 @@ function startHeartbeat(streamId) {
         }
         // Only capture thumbnail if this is the active stream (has the preview element)
         if (broadcastState.activeStreamId === streamId) captureLiveThumbnail(streamId);
+        try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
     }, 30000);
 }
 
@@ -4529,6 +4597,9 @@ function connectSignaling(streamId) {
         console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
         _goLiveMarkOnce('signal', streamId);
         ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
+        const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
+        if (_bcGap != null) ss._bcDropAt = null;
+        try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
         // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
         // so any old producers are invalid and would cause "already-producing" false positives.
         if (_sfuProduceStates.has(streamId)) {
@@ -4585,6 +4656,7 @@ function connectSignaling(streamId) {
         }
 
         if (broadcastState.streams.has(streamId) && ss.streamData) {
+            if (!ss._bcDropAt) ss._bcDropAt = Date.now();
             const delay = ss.signalingReconnectDelay;
             // At most 15 s between tries: the server keeps the stream live for five minutes.
             ss.signalingReconnectDelay = Math.min(ss.signalingReconnectDelay * 1.5, 15000);
@@ -6087,6 +6159,7 @@ async function toggleScreenShare() {
             startVodRecording(streamId);
             _replaceAllViewerTracks(streamId);
             ss._suppressRecovery = false;
+            try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
             toast(broadcastState.settings.screenShare ? 'Screen share on' : 'Camera on', 'success');
         } catch (err) {
             ss._suppressRecovery = false;

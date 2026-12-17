@@ -36,6 +36,7 @@ const recorder = require('./recorder');
 const utcTimeline = require('../media-proxy/utc-timeline');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
+const broadcastEvents = require('./broadcast-events');
 
 /** A live WebRTC stream's playback: Live's own room, or the OpenRestream session it mirrors (its viewer signaling). */
 async function webrtcEndpoint(streamId) {
@@ -2816,6 +2817,36 @@ router.post('/diag-log', optionalAuth, (req, res) => {
     res.json({ ok: true });
     const streamerNetwork = require('./streamer-network');
     streamerNetwork.networkOf(streamerNetwork.addressOf(req)).then((n) => console.warn(line(streamerNetwork.describe(n))), () => console.warn(line('')));
+});
+
+// Broadcast timeline events (Task AA): the broadcaster's studio reports device/orientation/source/
+// reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
+// scope 'stream') and rate-limited to one card a minute per kind per stream.
+router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
+        const event = broadcastEvents.normalize(req.body || {});
+        if (!event) return res.status(400).json({ error: 'Invalid broadcast event' });
+        if (!event.name) {
+            const owner = await db.getUserById(stream.user_id).catch(() => null);
+            const n = owner && (owner.display_name || owner.username);
+            if (n) event.name = String(n).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
+        }
+        if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
+        const at = Date.parse(event.timestamp) || Date.now();
+        const sent = await require('../chat/chat-client').event({
+            key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
+            target: { kind: 'stream', id: stream.id },
+            frame: { type: 'stream-event', ...event },
+        });
+        res.json({ ok: true, sent: !!sent });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not record broadcast event' });
+    }
 });
 
 router.post('/:id/heartbeat', requireAuth, async (req, res) => {
