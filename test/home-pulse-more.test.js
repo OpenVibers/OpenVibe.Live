@@ -3,7 +3,9 @@
 // test database: the last day's streams (count, channels, hours), the stream that ended last, the day's follows and the
 // week's first-time streamers, leaving out test and banned accounts; and on the page, a card for each, network-wide ones
 // wearing a glyph instead of a letter. 12-16 (the owner: "maybe add new user stats … and more cool metrics"): the week's new
-// people, hours watched, busiest hour, longest stream, most days live and the rising channel.
+// people, hours watched, busiest hour, longest stream, most days live and the rising channel. 12-16 again (the
+// owner: "more cool metrics to this"): first-time chatters from Chat's first-chats count (shaped in buildPulse
+// as firstChattersWeek and read through chat-reads, tested in chat-context.test.js; drawn here).
 //   node --import ./test/helpers/pg-preload.mjs test/home-pulse-more.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -87,7 +89,7 @@ const H = 3600_000, D = 24 * H;
         newChannels: { count: 1, newest: { username: 'benpulse', display_name: 'Benpulse' } },
         chatDay: { messages: 1234, chatters: 17 }, newestFollow: { streamer_username: 'annpulse' },
         newPeople: p.newPeople, watchedWeek: p.watchedWeek, busiestHour: p.busiestHour, longestStream: p.longestStream,
-        mostDaysLive: p.mostDaysLive, risingChannel: p.risingChannel,
+        mostDaysLive: p.mostDaysLive, risingChannel: p.risingChannel, firstChattersWeek: { count: 4, before: 2 },
     });
     const cards = [...document.querySelectorAll('.pulse-fact-card')];
     const text = (k) => { const c = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k); return c ? c.textContent.replace(/\s+/g, ' ') : ''; };
@@ -102,9 +104,10 @@ const H = 3600_000, D = 24 * H;
     assert.match(text('LONGEST STREAM THIS WEEK'), /Annpulse.*1 h 4 m.*“A stream”/);
     assert.match(text('MOST DAYS LIVE'), /Annpulse.*2 of 7.*days live in the last seven/);
     assert.match(text('RISING THIS WEEK'), /Benpulse.*3.*new followers this week/);
+    assert.match(text('FIRST-TIME CHATTERS THIS WEEK'), /Chat.*4.*people chatted for the first time · up 100% on last week/);
     const follows = cards.find((x) => /NEW FOLLOWS/.test(x.textContent));
     assert.equal(follows.getAttribute('href'), '/@annpulse', 'follows open the newest followed channel');
-    for (const k of ['STREAMS TODAY', 'CHAT TODAY', 'NEW FOLLOWS TODAY', 'WATCHED THIS WEEK', 'BUSIEST HOUR']) {
+    for (const k of ['STREAMS TODAY', 'CHAT TODAY', 'NEW FOLLOWS TODAY', 'WATCHED THIS WEEK', 'BUSIEST HOUR', 'FIRST-TIME CHATTERS THIS WEEK']) {
         const face = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k).querySelector('.pulse-fact-face');
         assert.ok(face.classList.contains('is-glyph') && face.querySelector('i[data-ov-icon]'), `${k}: a glyph`);
         assert.equal(face.textContent.trim(), '', `${k}: no letter`);

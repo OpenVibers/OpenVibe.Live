@@ -491,6 +491,15 @@ async function buildPulse() {
     // The last day's chat across the site (Chat's own numbers; outside chat mode they are zero and there is no card).
     const day = await require('../chat/chat-reads').windowStats({ since: Date.now() - 24 * 3600_000 }).catch(() => null);
     pulse.chatDay = day && Number(day.messages) > 0 ? { messages: Number(day.messages), chatters: Number(day.chatters) || 0 } : null;
+    // First-time chatters this week (12-16, the owner: "more cool metrics to this"): Chat's first-chats count over
+    // the last seven days beside the seven before. Chat not answering (or the read not deployed yet) is no card,
+    // never a zero.
+    const chattersNow = Date.now();
+    const [firstsWeek, firstsBefore] = await Promise.all([
+        require('../chat/chat-reads').firstChats({ since: chattersNow - 7 * 86400000, until: chattersNow }).catch(() => null),
+        require('../chat/chat-reads').firstChats({ since: chattersNow - 14 * 86400000, until: chattersNow - 7 * 86400000 }).catch(() => null),
+    ]);
+    pulse.firstChattersWeek = firstsWeek && firstsBefore ? { count: Number(firstsWeek.firsts) || 0, before: Number(firstsBefore.firsts) || 0 } : null;
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();

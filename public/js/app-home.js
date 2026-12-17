@@ -1699,6 +1699,12 @@ function _renderHomePulse(p) {
     if (rising && rising.username && Number(rising.follows) > 0) {
         add('RISING THIS WEEK', rising, Number(rising.follows), `new ${Number(rising.follows) === 1 ? 'follower' : 'followers'} this week`, '/@' + encodeURIComponent(rising.username));
     }
+    // 12-16 (the owner: "more cool metrics to this"): first-time chatters, Chat's own count, beside the week before.
+    const firsts = p.firstChattersWeek;
+    if (firsts && Number(firsts.count) > 0) {
+        add('FIRST-TIME CHATTERS THIS WEEK', { name: 'Chat' }, Number(firsts.count),
+            [`${Number(firsts.count) === 1 ? 'person' : 'people'} chatted for the first time`, versus(firsts.count, firsts.before)].filter(Boolean).join(' · '), '/chat', { icon: 'chat' });
+    }
     if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });
     section.style.display = cards.length ? '' : 'none';

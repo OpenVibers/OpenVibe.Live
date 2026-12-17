@@ -53,12 +53,12 @@ const network = http.createServer((req, res) => {
 // Chat's internal read API (roadmap T3 J4b): Live reads stats, queues, history and sounds through
 // these. The stub answers from Live's own tables (emulating Chat's copy) so the seeds apply, and
 // `readState.down` fails every read the way a Chat outage does.
-const readState = { down: false, soundAssetDown: false, relayOnly: [], msgById: 0, firstChatCalls: 0, dmBlocked: false, blockStateDown: false };
+const readState = { down: false, soundAssetDown: false, relayOnly: [], msgById: 0, firstChatCalls: 0, firstChatsCalls: 0, dmBlocked: false, blockStateDown: false };
 async function readReply(req, res, raw) {
     const url = String(req.url);
     const path = url.split('?')[0];
     const q = new URLSearchParams(url.split('?')[1] || '');
-    const isRead = path === '/internal/chat/stats' || path === '/internal/chat/messages' || path === '/internal/chat/first-chat'
+    const isRead = path === '/internal/chat/stats' || path === '/internal/chat/messages' || path === '/internal/chat/first-chat' || path === '/internal/chat/first-chats'
         || path.startsWith('/internal/chat/moderation/') || path === '/internal/chat/sounds'
         || path === '/internal/chat/sounds/by-command' || path === '/internal/chat/sounds/asset'
         || path === '/internal/chat/dm/block-state';
@@ -102,6 +102,16 @@ async function readReply(req, res, raw) {
     if (path === '/internal/chat/dm/block-state') {
         if (readState.blockStateDown) { res.statusCode = 503; res.end(JSON.stringify({ ok: false, error: 'Chat read unavailable' })); return true; }
         return ok({ blocked: !!readState.dmBlocked });
+    }
+    if (path === '/internal/chat/first-chats') {
+        // Mirrors Chat's read: firsts are people whose earliest first chat across all channels is in the window.
+        readState.firstChatsCalls++;
+        const sqlTime = (t) => new Date(Number(t)).toISOString().slice(0, 19).replace('T', ' ');
+        const r = await d2.get(
+            `SELECT (SELECT COUNT(*) FROM (SELECT chatter_key FROM stream_first_chats GROUP BY chatter_key HAVING MIN(first_chat_at) >= ? AND MIN(first_chat_at) < ?) people) AS firsts,
+                    (SELECT COUNT(*) FROM stream_first_chats WHERE first_chat_at >= ? AND first_chat_at < ?) AS channel_firsts`,
+            [sqlTime(q.get('since')), sqlTime(q.get('until')), sqlTime(q.get('since')), sqlTime(q.get('until'))]);
+        return ok({ firsts: Number(r.firsts), channel_firsts: Number(r.channel_firsts) });
     }
     if (path === '/internal/chat/first-chat') {
         readState.firstChatCalls++;
@@ -911,6 +921,27 @@ const waitFor = async (pred, what, ms = 3000) => {
             assert.strictEqual(chatReads.firstChatPeek(streamer, `user:${viewer}`), false, 'a cold + down peek answers not-first (Live keeps no first-chat table)');
             readState.down = false;
             chatReads._reset();
+
+            // ── First-chats count (12-16): earliest-ever firsts through the cached read; Chat down answers
+            // null, never a zero dressed as a count. A regular finding a new channel is not a first-timer. ──
+            await d2.run('DELETE FROM stream_first_chats');
+            chatReads._reset();
+            const T0 = Date.now() - 3 * 86400000;
+            const stamp = (t) => new Date(t).toISOString().slice(0, 19).replace('T', ' ');
+            const firstAt = (key, channel, t) => d2.run('INSERT INTO stream_first_chats (chatter_key, channel_user_id, first_chat_at) VALUES (?, ?, ?)', [key, channel, stamp(t)]);
+            await firstAt(`user:${viewer}`, streamer, T0);
+            await firstAt(`user:${viewer}`, mod, T0 + 3600000);
+            await firstAt('anon:abc', streamer, T0 + 7200000);
+            await firstAt('anon:regular', streamer, T0 - 9 * 86400000);
+            await firstAt('anon:regular', mod, T0 + 3 * 3600000);
+            assert.deepStrictEqual(await chatReads.firstChats({ since: T0 - 3600000, until: T0 + 86400000 }), { firsts: 2 },
+                'the viewer (once, two channels) and the anonymous guest; the regular finding a new channel is not a first');
+            readState.down = true;
+            chatReads._reset();
+            assert.strictEqual(await chatReads.firstChats({ since: T0 - 3600000, until: T0 + 86400000 }), null, 'Chat down answers null, never a zero dressed as a count');
+            readState.down = false;
+            chatReads._reset();
+            await d2.run('DELETE FROM stream_first_chats');
 
             // The AI context passes `user:<user_id>`, never the username: a row keyed by the numeric id
             // suppresses the welcome flag, where the old `user:<username>` key would have missed it.
