@@ -11,6 +11,11 @@ const http = require('http');
     const seen = [];
     const media = http.createServer((req, res) => {
         calls += 1;
+        if (new URL(req.url, 'http://x').pathname === '/api/v1/views/aggregate') {
+            if (status !== 200) { res.statusCode = status; return res.end('down'); }
+            res.setHeader('content-type', 'application/json');
+            return res.end(JSON.stringify({ totals: { live_now: 7 }, live_busiest: { service: 'live', kind: 'stream', item_id: '7', live_now: 3 } }));
+        }
         const refs = JSON.parse(new URL(req.url, 'http://x').searchParams.get('refs'));
         seen.push(...refs);
         if (status !== 200) { res.statusCode = status; return res.end('down'); }
@@ -39,6 +44,11 @@ const http = require('http');
     status = 503;
     out = await mediaClient.viewCounts([{ service: 'media', kind: 'clip', id: '3' }]);
     assert.deepStrictEqual(out, {}, 'a Media outage is an absent count');
+
+    assert.strictEqual(await mediaClient.viewLiveNow(), null, 'watching now: a Media outage is no count, never a zero');
+    status = 200;
+    assert.deepStrictEqual(await mediaClient.viewLiveNow(),
+        { count: 7, busiest: { service: 'live', kind: 'stream', item_id: '7', live_now: 3 } }, 'watching now: the public site total and its busiest item');
 
     await new Promise((r) => media.close(r));
     console.log('views-counts: ok');

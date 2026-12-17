@@ -2310,8 +2310,12 @@ function _wsStartLiveStatsTimer(liveSessionId, liveSessionData) {
             statUptimeEl.textContent = _wsFormatUptime(liveSessionData.startedAt);
         }
         if (statViewersEl && liveSessionData?.streamData) {
-            const viewers = liveSessionData.streamData.viewer_count || 0;
-            statViewersEl.textContent = String(viewers);
+            const sd = liveSessionData.streamData;
+            statViewersEl.textContent = String(Number(sd.total_viewer_count ?? sd.viewer_count) || 0);
+            const places = Array.isArray(sd.viewer_places?.places) ? sd.viewer_places.places : null;
+            if (places && places.length > 1)
+                statViewersEl.title = places.map((p) => `${p.name} ${p.count == null ? 'live' : p.count}`).join(' · ');
+            else statViewersEl.removeAttribute('title');
         }
         if (statBitrateEl) {
             // Try to read bitrate from broadcastState stats
