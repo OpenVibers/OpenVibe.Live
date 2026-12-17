@@ -115,11 +115,29 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
 
 /**
  * POST one of AI's direct audio routes (M33: registering the source captions track).
- * Fire-and-log like run(): parsed body on success, null on any refusal (already warned).
+ * Status-aware fire-and-log: { status, body } — status 0 when no request reached AI.
+ * Callers classify transient vs permanent from the status (retry policy lives with them).
  */
-async function postAudioRoute(path, body) {
-    if (!enabled()) return null;
-    return await _fetchJson('POST', path, body, 30000);
+async function postAudioRoute(path, body, timeoutMs = 30000) {
+    if (!enabled()) return { status: 0, body: null };
+    const onceAudio = async (retried = false) => {
+        let headers;
+        try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return { status: 0, body: null }; }
+        let res;
+        try {
+            res = await fetch(`${baseUrl()}${path}`, {
+                method: 'POST',
+                headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(timeoutMs),
+            });
+        } catch (e) { warn(`${path} failed: ${e.message}`); return { status: 0, body: null }; }
+        if (res.status === 401 && !retried) { principal.invalidate(AUDIENCE); return await onceAudio(true); }
+        const json = await res.json().catch(() => null);
+        if (!res.ok) warn(`${path} returned ${res.status} ${(json && json.code) || ''}${json && json.detail ? `: ${String(json.detail).slice(0, 160)}` : ''}`);
+        return { status: res.status, body: json };
+    };
+    return await onceAudio();
 }
 
 /** A usable (real, finished) output or null. */

@@ -723,6 +723,37 @@ async function getMediaNeedingAiAnalysis(kind, limit = 6) {
 }
 // status setter. On a 'retry', pass retryDelayMin to schedule the next eligible attempt
 // (exponential backoff); any other status clears the schedule.
+// Source-captions registration bookkeeping (M33 Review 7): attempts/next_at drive the
+// backfill sweep's registration-only retries after a transient AI failure.
+async function bumpVodCaptionPublish(id, delayMin, lang) {
+    await _ensureVodAiState(id);
+    const nextExpr = `datetime('now','+${Math.round(delayMin)} minutes')`;
+    await run(`UPDATE vod_ai_state SET caption_publish_attempts = COALESCE(caption_publish_attempts,0)+1, caption_publish_next_at = ${nextExpr}, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE vod_id = ?`, [lang || null, id]);
+    const r = await get('SELECT caption_publish_attempts AS a FROM vod_ai_state WHERE vod_id = ?', [id]);
+    return r ? (r.a || 0) : 0;
+}
+async function bumpClipCaptionPublish(id, delayMin, lang) {
+    await _ensureClipAiState(id);
+    const nextExpr = `datetime('now','+${Math.round(delayMin)} minutes')`;
+    await run(`UPDATE clip_ai_state SET caption_publish_attempts = COALESCE(caption_publish_attempts,0)+1, caption_publish_next_at = ${nextExpr}, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE clip_id = ?`, [lang || null, id]);
+    const r = await get('SELECT caption_publish_attempts AS a FROM clip_ai_state WHERE clip_id = ?', [id]);
+    return r ? (r.a || 0) : 0;
+}
+async function clearVodCaptionPublish(id, lang) {
+    await _ensureVodAiState(id);
+    return await run('UPDATE vod_ai_state SET caption_publish_attempts = 0, caption_publish_next_at = NULL, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE vod_id = ?', [lang || null, id]);
+}
+async function clearClipCaptionPublish(id, lang) {
+    await _ensureClipAiState(id);
+    return await run('UPDATE clip_ai_state SET caption_publish_attempts = 0, caption_publish_next_at = NULL, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE clip_id = ?', [lang || null, id]);
+}
+async function getMediaCaptionPublishDue(kind, limit = 2) {
+    const clip = kind === 'clip';
+    const table = clip ? 'clip_ai_state' : 'vod_ai_state';
+    const id = clip ? 'clip_id' : 'vod_id';
+    return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang FROM ${table}
+        WHERE caption_publish_next_at IS NOT NULL AND caption_publish_next_at <= ov_now() ORDER BY caption_publish_next_at ASC LIMIT ?`, [limit]);
+}
 async function setVodTranscriptStatus(id, status, error = null, retryDelayMin = 0) {
     await _ensureVodAiState(id);
     const nextExpr = (status === 'retry' && retryDelayMin > 0) ? `datetime('now','+${Math.round(retryDelayMin)} minutes')` : 'NULL';
@@ -4020,6 +4051,7 @@ module.exports = {
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
+    bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
     cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
     addTimelineEvents, getTimeline, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,

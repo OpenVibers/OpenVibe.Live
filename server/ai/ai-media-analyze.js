@@ -27,35 +27,95 @@ async function source(kind, item) {
 }
 
 const MAX_SOURCE_TRACK_CHARS = 200000;   // AI's /v1/audio/translate total cap
+const MAX_CAPTION_PUBLISH_ATTEMPTS = 5;
+
+/**
+ * The authoritative Media object id for a vod/clip (M33 Review 7): Media's vod/clip views
+ * deliberately carry no object_id, so resolve it through the objects API by legacy ref
+ * (legacy:<app>:<kind>:<id> — the same refs Live builds elsewhere). An item that already
+ * carries object_id (local rows) needs no lookup.
+ */
+async function resolveObjectId(kind, item) {
+    if (item && typeof item.object_id === 'string' && item.object_id) return item.object_id;
+    if (!item || item.id == null) return null;
+    try {
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:${kind}:${item.id}`);
+        const id = obj && (obj.id || obj.object_id);
+        return typeof id === 'string' && id.startsWith('med_') ? id : null;
+    } catch { return null; }
+}
 
 /**
  * Publish the just-stored transcript as the object's source captions track in OpenVibe.AI
  * (M33): Media serves it (and, later, translations of it) from AI's track store, so the
- * watch page can advertise real caption languages. Best-effort by design: the transcript
- * already landed in Live's own state, so a store refusal (AI resting/down, an epic stream
- * over the registration cap, authority) warns once and never makes the analysis retry over
- * it. The owning-app service authority for this write is AI #917's sourceTrack rule.
+ * watch page can advertise real caption languages. Returns 'done' | 'retry' | 'skip':
+ * transient failures (unreachable, 429, 5xx, an unresolvable id) are worth the persisted
+ * bounded retry in recordCaptionPublish; permanent ones (bad language, over-cap, 4xx
+ * refusal) are not. The transcript already landed in Live's own state either way, so no
+ * outcome may fail the analysis. The owning-app service authority for this write is
+ * AI #917's pipelineTrack rule.
  */
 async function publishSourceCaptions(kind, item, segments, language) {
-    const objectId = item && item.object_id;
+    if (!aiService.enabled()) return 'skip';
     const lang = String(language || '').trim();
-    if (!objectId || lang.toLowerCase() === 'auto' || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang)) return false;
+    if (lang.toLowerCase() === 'auto' || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang)) return 'skip';
     const segs = (segments || [])
         .filter((x) => x && Number.isFinite(Number(x.start)) && Number.isFinite(Number(x.end)) && Number(x.end) > Number(x.start) && String(x.text || '').trim())
         .map((x) => ({ from: Number(x.start), to: Number(x.end), text: String(x.text) }));
-    if (!segs.length) return false;
+    if (!segs.length) return 'skip';
     const total = segs.reduce((n, x) => n + x.text.length, 0);
     if (total > MAX_SOURCE_TRACK_CHARS) {
-        console.warn(`[AI media] ${kind} ${item.id}: source captions track skipped (${total} chars over AI's registration cap)`);
-        return false;
+        console.warn(`[AI media] ${kind} ${item && item.id}: source captions track skipped (${total} chars over AI's registration cap)`);
+        return 'skip';
     }
+    const objectId = await resolveObjectId(kind, item);
+    if (!objectId) return item && item.id != null ? 'retry' : 'skip';
+    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs }).catch(() => ({ status: 0 }));
+    const status = (r && r.status) || 0;
+    if (status === 200 || status === 201 || status === 202) return 'done';
+    if (status === 0 || status === 429 || status >= 500) return 'retry';
+    console.warn(`[AI media] ${kind} ${item.id}: source captions registration refused (${status}); not retrying`);
+    return 'skip';
+}
+
+/** Persist the registration outcome (Review 7): transient failures schedule a bounded,
+ *  backed-off retry the backfill sweep re-attempts WITHOUT rerunning transcription;
+ *  success/permanent outcomes clear it. Bookkeeping never throws into the analysis. */
+async function recordCaptionPublish(kind, id, outcome, lang) {
     try {
-        const out = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs });
-        return Boolean(out);
-    } catch (e) {
-        console.warn(`[AI media] ${kind} ${item.id}: source captions registration failed: ${e.message}`);
-        return false;
+        if (outcome === 'retry') {
+            const bump = kind === 'vod' ? db.bumpVodCaptionPublish : db.bumpClipCaptionPublish;
+            const attempts = await bump(id, 15, lang);
+            if (attempts >= MAX_CAPTION_PUBLISH_ATTEMPTS) {
+                const clear = kind === 'vod' ? db.clearVodCaptionPublish : db.clearClipCaptionPublish;
+                await clear(id, lang);
+                console.warn(`[AI media] ${kind} ${id}: source captions registration gave up after ${attempts} attempts`);
+            }
+            return;
+        }
+        const clear = kind === 'vod' ? db.clearVodCaptionPublish : db.clearClipCaptionPublish;
+        await clear(id, lang);
+    } catch { /* bookkeeping must never fail the analysis */ }
+}
+
+/** The sweep's registration-only retries: due publishes re-attempted from the stored
+ *  transcript (bounded 2 per tick), never a re-transcription. */
+async function publishDueRetries(kind) {
+    if (!aiService.enabled()) return 0;
+    const rows = await db.getMediaCaptionPublishDue(kind, 2).catch(() => []);
+    let tried = 0;
+    for (const row of rows || []) {
+        let segments = [];
+        try { segments = JSON.parse(row.ai_transcript_json || '[]'); } catch { segments = []; }
+        if (!Array.isArray(segments) || !segments.length) {
+            await recordCaptionPublish(kind, row.id, 'skip', row.caption_publish_lang);
+            continue;
+        }
+        const outcome = await publishSourceCaptions(kind, { id: row.id }, segments, row.caption_publish_lang);
+        await recordCaptionPublish(kind, row.id, outcome, row.caption_publish_lang);
+        tried++;
     }
+    return tried;
 }
 
 async function analyze(kind, item) {
@@ -116,7 +176,8 @@ async function analyze(kind, item) {
             if (hasSpeech || !state || !state.ai_transcript_json) {
                 if (kind === 'vod') await db.setVodTranscript(item.id, out.transcript.text || ' ', segments);
                 else await db.setClipTranscript(item.id, out.transcript.text || ' ', segments);
-                await publishSourceCaptions(kind, item, segments, out.transcript.language);
+                const publishOutcome = await publishSourceCaptions(kind, item, segments, out.transcript.language);
+                await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
             }
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {
@@ -143,4 +204,4 @@ async function analyze(kind, item) {
     }
 }
 
-module.exports = { enabled, analyze, publishSourceCaptions, registerMetrics, stats: () => ({ failures }) };
+module.exports = { enabled, analyze, publishSourceCaptions, recordCaptionPublish, publishDueRetries, resolveObjectId, registerMetrics, stats: () => ({ failures }) };

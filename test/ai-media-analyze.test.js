@@ -67,6 +67,8 @@ const server = http.createServer((req, res) => {
     media.signedMediaUrl = async (kind, id) => ({ url: `https://openvibe.media/${kind}/${id}?signature=test` });
     media.getVod = async id => ({ id, status: 'ready', user_id: 7, duration_seconds: 30 });
     media.getClip = async id => ({ id, status: 'ready', user_id: 7, duration_seconds: 30 });
+    const objectRefs = [];
+    media.getObjectV2 = async (ref) => { objectRefs.push(ref); return { id: 'med_resolved000000000000808' }; };
     let localCalls = 0;
     local.transcriptionEnabled = async () => { localCalls++; return true; };
     local.generateVodTranscript = async () => { localCalls++; throw new Error('local VOD transcription started'); };
@@ -79,11 +81,14 @@ const server = http.createServer((req, res) => {
         await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (801)');
         await db.run('INSERT INTO clip_ai_state (clip_id, clip_notified) VALUES (901, 1)');
         await backfill.tick();
-        assert.deepStrictEqual(calls.map(c => c.workflow), ['media.analyze', 'media.analyze']);
-        assert.deepStrictEqual(calls.map(c => c.input.media_url), [
+        assert.deepStrictEqual(calls.map(c => c.workflow).filter(Boolean), ['media.analyze', 'media.analyze']);
+        const backfillPubs = calls.filter(c => c && Array.isArray(c.segments));
+        assert.strictEqual(backfillPubs.length, 2, 'both backfilled items publish their source track (Review 7 resolution)');
+        assert.ok(backfillPubs.every(c => c.object_id === 'med_resolved000000000000808'), 'resolved authoritatively, though Media items carry no object_id');
+        assert.deepStrictEqual(calls.filter(c => c.workflow === 'media.analyze').map(c => c.input.media_url), [
             'https://openvibe.media/vod/801?signature=test', 'https://openvibe.media/clip/901?signature=test',
         ]);
-        assert.ok(calls.every(c => c.input.allow_paid === false && c.input.language === 'en'));
+        assert.ok(calls.filter(c => c.workflow === 'media.analyze').every(c => c.input.allow_paid === false && c.input.language === 'en'));
         const vod = await db.getVodAiState(801);
         const clip = await db.getClipAiState(901);
         assert.strictEqual(clip.clip_notified, 1, 'unmapped clip state survives analysis');
@@ -120,7 +125,7 @@ const server = http.createServer((req, res) => {
         const kept = await db.getVodAiState(803);
         assert.strictEqual(kept.ai_overview, 'A model overview', 'never replaced by AI\'s');
         assert.ok(kept.ai_transcript_json && JSON.parse(kept.ai_transcript_json).length === 2, 'the transcript landed');
-        assert.strictEqual(calls[calls.length - 1].idempotency_key, 'live.media.analyze:vod:803:0', 'one AI run per attempt');
+        assert.strictEqual(calls.filter(c => c.workflow === 'media.analyze').pop().idempotency_key, 'live.media.analyze:vod:803:0', 'one AI run per attempt');
 
         // A run still going when the poll budget ends is re-joined later by the same key, not counted as a failure.
         stillRunning = true;
@@ -135,7 +140,8 @@ const server = http.createServer((req, res) => {
         assert.strictEqual(remote.stats().failures, failuresBefore, 'not a failure');
         stillRunning = false;
         await remote.analyze('vod', vod804);
-        assert.strictEqual(calls[calls.length - 1].idempotency_key, calls[calls.length - 2].idempotency_key, 'the same key re-joins the run');
+        const runKeys804 = calls.filter(c => c.workflow === 'media.analyze').map(c => c.idempotency_key);
+        assert.strictEqual(runKeys804[runKeys804.length - 1], runKeys804[runKeys804.length - 2], 'the same key re-joins the run');
         assert.strictEqual((await db.getVodAiState(804)).transcript_status, 'done');
         delete process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS;
 
@@ -163,10 +169,52 @@ const server = http.createServer((req, res) => {
             assert.ok(JSON.parse(state806.ai_transcript_json).length === 2, 'the transcript itself still landed locally');
 
             const callsBeforeUnits = calls.length;
-            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807 }, [{ start: 0, end: 1, text: 'x' }], 'en'), false, 'no object id, no registration');
-            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807, object_id: 'med_x' }, [{ start: 0, end: 1, text: 'x' }], 'auto'), false, 'an unnameable language registers nothing');
-            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807, object_id: 'med_x' }, [{ start: 0, end: 1, text: 'x'.repeat(200001) }], 'en'), false, 'an over-cap transcript is skipped, not sent to fail');
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807 }, [{ start: 0, end: 1, text: 'x' }], 'auto'), 'skip', 'an unnameable language registers nothing');
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807, object_id: 'med_x' }, [{ start: 0, end: 1, text: 'x'.repeat(200001) }], 'en'), 'skip', 'an over-cap transcript is skipped, not sent to fail');
             assert.strictEqual(calls.length, callsBeforeUnits, 'the skipped registrations made no AI call');
+
+            // Real Media shape (Review 7): the item carries NO object_id (Media's vod view
+            // never sends one); the publisher resolves it authoritatively by legacy ref.
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (808)');
+            objectRefs.length = 0;
+            const before808 = calls.length;
+            await remote.analyze('vod', { id: 808, status: 'ready', user_id: 7, duration_seconds: 30 });
+            assert.deepStrictEqual(objectRefs, ['legacy:live:vod:808'], 'the object id resolves by legacy ref through Media');
+            const pub808 = calls.slice(before808).filter((c) => c && c.object_id === 'med_resolved000000000000808');
+            assert.strictEqual(pub808.length, 1, 'the resolved id is what registers');
+            assert.strictEqual((await db.getVodAiState(808)).transcript_status, 'done');
+
+            // Outcome classification (transient vs permanent) drives the persisted retry.
+            const aiService = require('../server/ai/ai-service');
+            const realPost = aiService.postAudioRoute;
+            const unitSegs = [{ start: 0, end: 1, text: 'x' }];
+            const unitItem = { id: 900, object_id: 'med_unit000000000000000009' };
+            aiService.postAudioRoute = async () => ({ status: 200, body: {} });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'done');
+            aiService.postAudioRoute = async () => ({ status: 503, body: {} });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'retry', 'a 503 is transient');
+            aiService.postAudioRoute = async () => ({ status: 0, body: null });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'retry', 'unreachable is transient');
+            aiService.postAudioRoute = async () => ({ status: 403, body: {} });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'skip', 'a 403 is permanent');
+            aiService.postAudioRoute = realPost;
+
+            // Persisted retry (806 refused earlier): attempts+next_at recorded, then the
+            // due sweep re-registers from the stored transcript — no re-transcription.
+            const st806 = await db.getVodAiState(806);
+            assert.strictEqual(Number(st806.caption_publish_attempts) || 0, 1, 'the refused registration persisted one attempt');
+            assert.ok(st806.caption_publish_next_at, 'a retry is scheduled');
+            assert.strictEqual(st806.caption_publish_lang, 'en');
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 806");
+            objectRefs.length = 0;
+            const beforeDue = calls.length;
+            assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the due retry runs once');
+            const duePub = calls.slice(beforeDue).filter((c) => c && Array.isArray(c.segments));
+            assert.strictEqual(duePub.length, 1, 'the retry re-registers the stored segments');
+            assert.strictEqual(duePub[0].object_id, 'med_resolved000000000000808', 'the retry resolves the object authoritatively');
+            const cleared806 = await db.getVodAiState(806);
+            assert.strictEqual(Number(cleared806.caption_publish_attempts) || 0, 0, 'success clears the retry');
+            assert.strictEqual(cleared806.caption_publish_next_at, null);
         }
 
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");

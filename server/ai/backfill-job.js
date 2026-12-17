@@ -69,6 +69,7 @@ async function tick() {
                         break;
                     }
                 } catch (e) { console.warn(`[AI backfill] ${kind} media.analyze:`, e.message); }
+                try { await remote.publishDueRetries(kind); } catch (e) { console.warn(`[AI backfill] ${kind} caption publish retry:`, e.message); }
             }
         }
         if (!remote.enabled()) {
