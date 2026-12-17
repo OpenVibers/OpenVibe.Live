@@ -699,9 +699,9 @@ async function _homeMeta() {
     // Rich JSON-LD: WebSite + one ItemList per section of the snapshot, named by that section's visible
     // heading (structured data names what a visitor sees; the browser check compares them).
     const itemList = (name, items) => seo.jsonLd.itemList(name, items.slice(0, 10).map((it) => ({ url: abs(it.url), name: clean(it.name, 110) })));
-    const mediaItems = [...liveItems, ...vodItems, ...clipItems].filter((it) => it && it.url);
-    const mediaName = 'OpenVibe.Live: streams, recent VODs and clips';
-    const lists = mediaItems.length ? [itemList(mediaName, mediaItems)] : [];
+    const mediaSections = [['Live now', liveItems], ['Recent VODs', vodItems], ['Recent clips', clipItems]];
+    const shownMedia = mediaSections.find(([, items]) => items.some((it) => it && it.url));
+    const lists = shownMedia ? [itemList(shownMedia[0], shownMedia[1])] : [];
     const jsonLd = [
         seo.jsonLd.website({ name: SITE_NAME, url: baseUrl(), description: clean(description, 300) }),
         {
