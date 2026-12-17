@@ -323,6 +323,8 @@ async function api(path, opts = {}) {
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw { status: res.status, message: data.error || 'Request failed', data };
+    // Opt-in: a caller that must read a capability response header gets the headers and status with the data.
+    if (opts.withMeta) return { data, headers: res.headers, status: res.status };
     return data;
 }
 
