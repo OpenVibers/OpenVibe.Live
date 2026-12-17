@@ -45,12 +45,18 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
             return { live: true, destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }] };
         },
     };
-    assert.deepStrictEqual(await dv.destinationsForSlot(77, { injected: fakeClient }), [{ platform: 'twitch', viewers: 3, at: 'x' }]);
+    assert.deepStrictEqual(await dv.destinationsForSlot(77, { injected: fakeClient }), { destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }], complete: true });
     await dv.destinationsForSlot(77, { injected: fakeClient });
     assert.strictEqual(calls, 1, 'the second read within the minute is cached');
     down = true;
+    // After the cache expires, an outage keeps the last known sample but marks it incomplete.
+    const realNow = Date.now;
+    Date.now = () => realNow() + dv.CACHE_MS + 1;
+    assert.deepStrictEqual(await dv.destinationsForSlot(77, { injected: fakeClient }),
+        { destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }], complete: false }, 'an outage keeps the known sample but marks it incomplete');
+    Date.now = realNow;
     dv._reset();
-    assert.deepStrictEqual(await dv.destinationsForSlot(78, { injected: fakeClient }), [], 'down with nothing cached answers no destinations, never counts');
+    assert.deepStrictEqual(await dv.destinationsForSlot(78, { injected: fakeClient }), { destinations: [], complete: false }, 'down with nothing cached answers no destinations, never counts, and is incomplete');
 
     // ── Inside the one count (#1439): forStream includes the OpenRestream platforms, each once ──
     const dvPath = require.resolve('../server/openre/destination-viewers');
@@ -65,9 +71,11 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
     const counted = await viewerTotals.forStream({ id: 9400, user_id: 940, managed_stream_id: 77, viewer_count: 5 });
     assert.strictEqual(counted.native, 5);
     assert.strictEqual(counted.external, 42, 'the OpenRestream twitch count joins the one count; kick null adds nothing');
-    assert.strictEqual(counted.total, 47);
+    assert.strictEqual(counted.total, 47, 'known subtotal includes the twitch count even when kick is unknown');
+    assert.strictEqual(counted.complete, false, 'a live destination with no count makes the total incomplete');
     const cc = await viewerTotals.liveCounts({ id: 9400, user_id: 940, managed_stream_id: 77, viewer_count: 5 });
     assert.deepStrictEqual(cc.ext.breakdown.map((b) => [b.platform, b.count]), [['twitch', 42], ['kick', null]], 'the breakdown carries each platform once');
+    assert.strictEqual(cc.externalComplete, false);
     require.cache[dvPath].exports = dvReal;
     delete require.cache[require.resolve('../server/streaming/viewer-totals')];
 
@@ -100,9 +108,10 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
             },
         };
         const first = await dv.destinationsForSlot(88, { streamId: 9400, startedAt: at(0), injected: seq });
-        assert.deepStrictEqual(first.map((d) => d.viewers), [42], 'the first broadcast reads its 42');
+        assert.deepStrictEqual(first.destinations.map((d) => d.viewers), [42], 'the first broadcast reads its 42');
+        assert.strictEqual(first.complete, true);
         const second = await dv.destinationsForSlot(88, { streamId: 9401, startedAt: at(80_000), injected: seq });
-        assert.deepStrictEqual(second.map((d) => d.viewers), [2], 'a restart in the same slot within the minute fetches fresh, never the cached 42');
+        assert.deepStrictEqual(second.destinations.map((d) => d.viewers), [2], 'a restart in the same slot within the minute fetches fresh, never the cached 42');
         assert.strictEqual(n, 2, 'the restart made its own read');
         // Even if a stale 42 sample is handed to the new broadcast, its peak is never written.
         await dv.notePeaks(9401, [{ platform: 'youtube', viewers: 42, at: at(50_000) }], at(80_000));
@@ -111,15 +120,20 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
         await dv.notePeaks(9401, [{ platform: 'youtube', viewers: 2, at: at(95_000) }], at(80_000));
         assert.deepStrictEqual((await db.getDestinationPeaks([9401]))[9401], { youtube: 2 }, 'a sample inside this broadcast writes its peak');
         // And a sample that predates the broadcast is not even shown for it.
-        const stale = await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000),
-            injected: { enabled: () => true, destinationViewers: async () => ({ live: true, destinations: [{ platform: 'youtube', viewers: 42, at: at(50_000) }] }) } });
-        assert.deepStrictEqual(stale, [], 'a carried-over sample from before the broadcast is dropped');
+        const staleClient = { enabled: () => true, destinationViewers: async () => ({ live: true, destinations: [{ platform: 'youtube', viewers: 42, at: at(50_000) }] }) };
+        const stale = await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000), injected: staleClient });
+        assert.deepStrictEqual(stale, { destinations: [], complete: false }, 'a carried-over sample from before the broadcast is dropped and incomplete');
+        assert.deepStrictEqual(await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000), injected: staleClient }),
+            { destinations: [], complete: false }, 'the cached empty stale result keeps complete false');
         // Outage within the minute: the new broadcast gets nothing — never the previous broadcast's cached count.
         outage = true;
-        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9403, startedAt: at(100_000), injected: seq }), [],
+        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9403, startedAt: at(100_000), injected: seq }), { destinations: [], complete: false },
             'upstream down for the new broadcast answers none, not the old broadcast\'s cache');
-        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9401, startedAt: at(80_000), injected: seq }), second,
-            'the same broadcast down still answers its own last good sample');
+        const realNow2 = Date.now;
+        Date.now = () => realNow2() + dv.CACHE_MS + 1;
+        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9401, startedAt: at(80_000), injected: seq }), { ...second, complete: false },
+            'the same broadcast down still answers its own last good sample, marked incomplete');
+        Date.now = realNow2;
     }
 
     console.log('destination viewers (Live): the merge, the cache and the peaks');

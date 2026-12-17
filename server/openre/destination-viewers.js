@@ -54,10 +54,14 @@ function placesFromDestinations(destinations, existingPlatforms = []) {
     return out;
 }
 
+function countsComplete(destinations) {
+    return (destinations || []).every((d) => d && d.viewers != null && Number.isFinite(Number(d.viewers)));
+}
+
 async function destinationsForSlot(managedStreamId, { streamId = null, startedAt = null, injected = null } = {}) {
-    if (!managedStreamId) return [];
+    if (!managedStreamId) return { destinations: [], complete: true };
     const client = injected || require('./openre-client');
-    if (!injected && typeof client.enabled === 'function' && !client.enabled()) return [];
+    if (!injected && typeof client.enabled === 'function' && !client.enabled()) return { destinations: [], complete: true };
     // Keyed by the broadcast (stream id), not the slot: restarting a slot within the minute must fetch
     // fresh, never serve the previous broadcast's cached destinations under the new stream (12-17).
     const key = streamId != null ? `stream:${streamId}` : `slot:${managedStreamId}`;
@@ -67,14 +71,16 @@ async function destinationsForSlot(managedStreamId, { streamId = null, startedAt
     const belongs = (list) => (from == null ? list : list.filter((d) => { const a = atMs(d && d.at); return a == null || a >= from; }));
     const t = Date.now();
     const hit = cache.get(key);
-    if (hit && hit.until > t) return hit.destinations;
+    if (hit && hit.until > t) return { destinations: hit.destinations, complete: hit.complete };
     try {
         const r = await client.destinationViewers(managedStreamId);
-        const destinations = belongs(r && Array.isArray(r.destinations) ? r.destinations : []);
-        cache.set(key, { until: t + CACHE_MS, destinations });
-        return destinations;
+        if (!r || !Array.isArray(r.destinations)) return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
+        const destinations = belongs(r.destinations);
+        const complete = countsComplete(destinations) && destinations.length === r.destinations.length;
+        cache.set(key, { until: t + CACHE_MS, destinations, complete });
+        return { destinations, complete };
     } catch {
-        return hit ? hit.destinations : [];
+        return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
     }
 }
 
