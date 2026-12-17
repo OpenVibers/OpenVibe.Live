@@ -22,11 +22,15 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
 function findCaptionsJs() {
     if (process.env.OV_CAPTIONS_PATH && fs.existsSync(process.env.OV_CAPTIONS_PATH)) return process.env.OV_CAPTIONS_PATH;
     try {
-        const p = require.resolve('openvibe-shared/ov-captions.js');
+        const p = require.resolve('openvibe-shared/ov-captions');
         if (fs.existsSync(p)) return p;
     } catch { /* not in the pin yet */ }
+    const direct = path.join(__dirname, '..', 'node_modules', 'openvibe-shared', 'ov-captions.js');
+    if (fs.existsSync(direct)) return direct;
     return null;
 }
+let prefsJs = null;
+try { const p = require.resolve('openvibe-shared/player-prefs'); if (fs.existsSync(p)) prefsJs = p; } catch { /* pre-prefs pin */ }
 const captionsJs = findCaptionsJs();
 if (!captionsJs) {
     console.log('player-live-captions-chrome: skipped (no ov-captions.js in the pin yet; set OV_CAPTIONS_PATH)');
@@ -51,6 +55,7 @@ html,body{margin:0;height:100%;background:#0b0e14}
 #video-element{position:absolute;inset:0;width:100%;height:100%;background:#000}
 </style></head><body>
 <div id="video-container"><div id="video-element"></div></div>
+<script src="/player-prefs.js"></script>
 <script src="/ov-captions.js"></script>
 <script>
 var player = {};
@@ -61,6 +66,7 @@ window.__ready = true;
 const server = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
     if (p === '/ov-captions.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(captionsJs)); }
+    if (p === '/player-prefs.js' && prefsJs) { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(prefsJs)); }
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
 });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -83,7 +89,25 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.strictEqual(shown.card.trim(), 'delivered to the viewer', `the real renderer shows the cue (${JSON.stringify(shown)})`);
         assert.ok(shown.cc, 'the CC button is rendered by the real module');
         assert.ok(shown.attached, 'the player holds the attached caption control');
-        console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button');
+
+        // The REAL prefs renderer gates it (Review 5): captions off hides, on shows again.
+        if (prefsJs) {
+            const vis = () => p.evaluate(`(() => {
+                const cards = [...document.querySelectorAll('.ovc-card')];
+                return cards.some((c) => {
+                    const st = getComputedStyle(c);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && c.offsetParent !== null;
+                });
+            })()`);
+            assert.strictEqual(await vis(), true, 'visible with the default-on pref');
+            await p.evaluate(`window.OVPlayerPrefs.set('captions', false)`);
+            await wait(350);
+            assert.strictEqual(await vis(), false, 'hidden with captions off in the real prefs');
+            await p.evaluate(`window.OVPlayerPrefs.set('captions', true)`);
+            await wait(350);
+            assert.strictEqual(await vis(), true, 'shown again with captions back on');
+        }
+        console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button, real prefs off hides / on shows');
     } finally {
         await browser.close();
         server.close();

@@ -314,9 +314,16 @@ async function maybeStartRsRestream(streamId) {
 
 // M30 step 3: caption transport over the signaling socket for the studio's server engine.
 // Segments ride as base64 PCM16 (320 ms ≈ 10 KB → ~13 KB on the wire); cues ride back and are
-// fanned out to the studio's caption session. The sequence counter never resets within a page
-// load and the server forgets it on disconnect, so a reconnect cannot replay stale segments.
-const _captionCueListeners = new Set();
+// fanned out ONLY to the caption session bound to that cue's stream (Review 5: listeners are
+// per-stream, never one global set — with two slots live, slot A's words must not preview or
+// forward as slot B's). The sequence counter never resets within a page load and the server
+// forgets it on disconnect, so a reconnect cannot replay stale segments.
+const _captionCueListeners = new Map();   // streamId → Set<cb>
+function _dispatchCaptionCue(streamId, msg) {
+    const set = _captionCueListeners.get(streamId);
+    if (!set) return;
+    for (const cb of [...set]) { try { cb(msg); } catch { /* a listener is gone */ } }
+}
 let _captionSeq = Math.floor(Math.random() * 1000000);
 function _pcm16ToBase64(pcm16) {
     const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
@@ -343,8 +350,10 @@ window.OVLiveCaptionsTransport = function (streamId) {
             } catch { return false; }
         },
         onCue(cb) {
-            _captionCueListeners.add(cb);
-            return () => { _captionCueListeners.delete(cb); };
+            let set = _captionCueListeners.get(streamId);
+            if (!set) { set = new Set(); _captionCueListeners.set(streamId, set); }
+            set.add(cb);
+            return () => { set.delete(cb); if (!set.size) _captionCueListeners.delete(streamId); };
         },
     };
 };
@@ -5326,7 +5335,7 @@ async function handleSignalingMessage(streamId, msg) {
     if (!ss) return;
     switch (msg.type) {
         case 'caption-cue':
-            for (const cb of [..._captionCueListeners]) { try { cb(msg); } catch { /* a listener is gone */ } }
+            _dispatchCaptionCue(streamId, msg);
             break;
         case 'ingest-health':
             _applyIngestHealth(streamId, ss, msg);

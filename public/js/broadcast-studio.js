@@ -667,6 +667,7 @@
             if (note) note.textContent = 'No microphone track in this stream. Add a mic above, or use browser built-in voices.';
             return;
         }
+        const sessionStreamId = activeId();   // bound for the session's life (Review 5)
         st.captionsBusy = true;
         if (btn) btn.textContent = 'Starting…';
         try {
@@ -679,9 +680,11 @@
                     const pv = $('bcs-cap-preview');
                     if (pv && cue && cue.text) pv.textContent = cue.text;
                     // Travel with the stream (step 4): browser-engine words go out now; server
-                    // cues are already relayed by the server that recognised them.
+                    // cues are already relayed by the server that recognised them. Always to the
+                    // stream this session STARTED on (Review 5), never to whatever slot is
+                    // current when the cue lands.
                     if (cue && cue.final && cue.engine !== 'server' && typeof window.OVLiveCaptionsSendCue === 'function') {
-                        window.OVLiveCaptionsSendCue(activeId(), cue);
+                        window.OVLiveCaptionsSendCue(sessionStreamId, cue);
                     }
                     const stats = $('bcs-cap-stats');
                     if (stats) stats.textContent = captionStatsText();
