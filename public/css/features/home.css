@@ -1940,3 +1940,6 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 
 /* A name's @handle beside it when the two differ (12-13): quiet, after the name. */
 .star-handle { font-weight: 500; font-size: .62em; color: var(--text-muted, #8a96aa); letter-spacing: 0; }
+
+/* Task 75 (12-16): the nine timeline stat tiles are keyboard stops; show the accent ring on the focused one (#2080). */
+.hero-stat--clickable:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; }
