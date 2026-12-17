@@ -26,6 +26,7 @@
 const db = require('../db/database');
 const ai = require('./ai-analysis');
 const audio = require('./stream-audio');
+const titleSources = require('../streaming/auto-title-sources');
 
 // Poll fast: with 10s segments a 10s poll interval would add as much lag again as the
 // segment itself. The tick is cheap when there is nothing to do (a readdir).
@@ -129,7 +130,16 @@ async function _processSegment(stream, seg) {
     if (!vodId) { try { vodId = await db.getTimelineVodId(stream.id); } catch { /* */ } }
     if (vodId) for (const e of events) e.vod_id = vodId;
 
-    if (events.length) await db.addTimelineEvents(events);
+    if (events.length) {
+        // Only this live writer has the capture run's real observation time. Recovered/ended
+        // spool tails and unanchored segments are not fresh auto-title evidence.
+        if (titleSources.enabled() && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && Number.isSafeInteger(seg.endedAtMs) &&
+            seg.endedAtMs > 0 && events.some((e) => e.kind === 'sound')) {
+            await db.addTimelineEvents(events, { onCommitted: (rows) => titleSources.sounds({
+                streamId: stream.id, observedAtMs: seg.endedAtMs, rows,
+            }) });
+        } else await db.addTimelineEvents(events);
+    }
     audio.discardSegment(stream.id, seg.name);
     // Vibe on stream: the streamer's call word in these phrases wakes Vibe (clip the moment, or answer in chat). Off
     // unless the streamer turned it on; never holds up the timeline.

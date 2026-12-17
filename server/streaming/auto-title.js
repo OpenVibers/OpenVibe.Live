@@ -141,16 +141,22 @@ function promptFor({ slot, stream, styles, instructions, now, start }) {
 }
 
 /** One title from the AI, cleaned and checked, or null. deps: { llm, wordFilter } for tests. */
+function completeTitle({ userId, system, user, json, temperature, idempotencyKey }, llm = require('../ai/llm')) {
+    // Keep one route, model alias, role, owner, budget and refusal path for v1 and v2.
+    return llm.complete({ role: 'chat', kind: 'golive_auto_title', source: 'auto-title', ownerUserId: userId,
+        system, user, json, temperature, maxTokens: 120, timeoutMs: 20000,
+        ...(idempotencyKey ? { idempotencyKey } : {}) });
+}
+
 async function titleFor({ slot, stream, userId, instructions, start }, deps = {}) {
-    const llm = deps.llm || require('../ai/llm');
     const styles = deps.styles || await styleTitles(slot, userId);
     const now = start ? null : (deps.now || await nowOn(stream));
     if (!start && !now.any) return null;   // nothing to go on: the title stays
-    const r = await llm.complete({
-        role: 'chat', system: start ? START : SYSTEM, user: promptFor({ slot, stream, styles, instructions, now, start }),
+    const r = await completeTitle({
+        userId, system: start ? START : SYSTEM, user: promptFor({ slot, stream, styles, instructions, now, start }),
         json: { name: 'title', strict: true, schema: { type: 'object', additionalProperties: false, required: ['title'], properties: { title: { type: 'string' } } } },
-        maxTokens: 120, temperature: start ? 0.7 : 0.5, kind: 'golive_auto_title', source: 'auto-title', ownerUserId: userId, timeoutMs: 20000,
-    }).catch(() => null);
+        temperature: start ? 0.7 : 0.5,
+    }, deps.llm).catch(() => null);
     if (!r) return null;
     let raw = r.json && typeof r.json.title === 'string' ? r.json.title : null;
     if (!raw) { try { raw = JSON.parse(r.text).title; } catch { raw = String(r.text || '').split('\n')[0]; } }
@@ -180,6 +186,7 @@ async function runFor(stream, deps = {}) {
     const d = db();
     const slot = await d.getManagedStreamById(stream.managed_stream_id);
     if (!slot) return 'no-slot';
+    if (require('./auto-title-v2-rollout').allows(slot.user_id)) return 'v2-owner';
     const s = await settingsOf(slot.id);
     if (!s.enabled) return 'off';
     const nowMs = Date.now();
@@ -193,6 +200,7 @@ async function runFor(stream, deps = {}) {
     await d.run('UPDATE stream_auto_title SET last_run_at = ov_now() WHERE managed_stream_id = ?', [slot.id]);
     const start = !startDone;
     const title = await titleFor({ slot, stream, userId: slot.user_id, instructions: s.instructions, start }, deps);
+    if (require('./auto-title-v2-rollout').allows(slot.user_id)) return 'v2-owner';
     if (!title) return 'no-title';
     if (!start && similar(title, stream.title)) return 'same';
     await apply({ stream, slot, title, source: start ? 'start' : 'auto' });
@@ -217,11 +225,16 @@ async function tick(deps = {}) {
 
 function init() {
     if (process.env.LIVE_AUTO_TITLE === 'off') return false;
+    const rollout = require('./auto-title-v2-rollout');
+    if (rollout.enabled()) {
+        const startedV2 = require('./auto-title-v2').init();
+        if (!rollout.pilot()) return startedV2;
+    }
     require('../utils/jobs').every('auto-title', 60 * 1000, () => tick(), { initialDelayMs: 45 * 1000, jitterMs: 10 * 1000 });
     return true;
 }
 
-function mount(router, { requireAuth, staffMayModerate = null }) {
+function mount(router, { requireAuth, staffMayModerate = null, legacyManaged = true }) {
     const own = async (req, res) => {
         const id = parseInt(req.params.id, 10);
         const ms = Number.isFinite(id) ? await db().getManagedStreamById(id) : null;
@@ -229,7 +242,7 @@ function mount(router, { requireAuth, staffMayModerate = null }) {
         if (ms.user_id !== req.user.id && !(staffMayModerate && await staffMayModerate(req.user, ms.user_id))) { res.status(403).json({ error: 'Not your managed stream' }); return null; }
         return ms;
     };
-    router.get('/managed/:id/auto-title', requireAuth, async (req, res) => {
+    if (legacyManaged) router.get('/managed/:id/auto-title', requireAuth, async (req, res) => {
         try {
             const ms = await own(req, res);
             if (!ms) return;
@@ -237,7 +250,7 @@ function mount(router, { requireAuth, staffMayModerate = null }) {
             res.set('Cache-Control', 'no-store').json({ enabled: s.enabled, instructions: s.instructions, every_minutes: s.every_minutes, history: await historyOf({ msId: ms.id, limit: 20 }) });
         } catch (err) { console.error('[AutoTitle]', err.message); res.status(500).json({ error: 'Auto title is unavailable right now' }); }
     });
-    router.put('/managed/:id/auto-title', requireAuth, async (req, res) => {
+    if (legacyManaged) router.put('/managed/:id/auto-title', requireAuth, async (req, res) => {
         try {
             const ms = await own(req, res);
             if (!ms) return;
@@ -256,4 +269,4 @@ function mount(router, { requireAuth, staffMayModerate = null }) {
     });
 }
 
-module.exports = { init, mount, tick, runFor, titleFor, record, historyOf, settingsOf, saveSettings, similar, promptFor, styleTitles, nowOn, SYSTEM, START };
+module.exports = { init, mount, tick, runFor, titleFor, completeTitle, record, historyOf, settingsOf, saveSettings, similar, promptFor, styleTitles, nowOn, SYSTEM, START };

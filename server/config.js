@@ -188,6 +188,10 @@ function buildConfig(registryValues) {
         cam: {
             url: process.env.CAM_URL || 'https://openvibe.cam',
         },
+        // IndexNow (openvibe-shared/indexnow): when INDEXNOW_KEY is set (32 hex chars, one per site),
+        // a stream going live pings the channel page and the key file is served at /<key>.txt.
+        // Unset: IndexNow is off — no key file, nothing sent.
+        indexnow: { key: String(process.env.INDEXNOW_KEY || '').trim() },
         turn: {
             url: turnUrl,
             username: process.env.TURN_USERNAME || '',
@@ -226,8 +230,6 @@ function buildConfig(registryValues) {
                 },
             ],
         },
-        adminUsername: process.env.ADMIN_USERNAME || 'admin',
-        adminPassword: process.env.ADMIN_PASSWORD || 'changeme123',
         // Home-page "Star of OpenVibe" spotlight (username). The site setting `star_streamer`
         // (admin settings API) overrides this env default.
         starStreamer: process.env.STAR_STREAMER || '',

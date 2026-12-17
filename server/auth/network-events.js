@@ -55,13 +55,13 @@ async function handler(req, res) {
     if (!delivery) { stats.refused++; return res.status(401).json({ error: 'bad signature' }); }
     stats.received++;
     const count = (out) => { if (out === 'revoked') stats.revoked++; else if (out === 'unchanged' || out === 'stale') stats.unchanged++; else if (out === 'updated' || out === 'followed' || out === 'unfollowed' || out === 'relinked' || out === 'exported' || out === 'erased' || out === 'confirmed') stats.profiles++; else stats.ignored++; };
-    const out = await apply(delivery.event);
-    if (out && typeof out.then === 'function') {
-        // Account export or deletion: answer after it applied, so a failure is redelivered.
-        return out.then((o) => { count(o); res.status(204).end(); }, (e) => { console.error(`[NetworkEvents] ${delivery.event.event_type} failed:`, e.message); res.status(500).json({ error: 'not applied' }); });
+    try {
+        count(await apply(delivery.event));
+        return res.status(204).end();
+    } catch (err) {
+        console.warn('[NetworkEvents] event not applied:', err.message);
+        return res.status(503).json({ error: 'not applied' });
     }
-    count(out);
-    res.status(204).end();
 }
 
 module.exports = { handler, apply, stats, secret };

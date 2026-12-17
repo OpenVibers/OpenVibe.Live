@@ -148,6 +148,20 @@ const whipHandler = require('./streaming/whip-handler');
 const app = express();
 // Times leave with their zone (openvibe.design rule 148): the SQLite-era text columns are UTC.
 app.use(require('./iso-times').isoJsonTimes);
+// IndexNow (openvibe-shared/indexnow): created once at boot from INDEXNOW_KEY. Unset → off (no key
+// file, nothing sent); a malformed key disables it instead of failing the boot. The notifier pings
+// the channel page when a stream goes live (server/indexnow-notify.js, db.createStream).
+{
+    let indexnow;
+    try {
+        indexnow = require('openvibe-shared/indexnow').createIndexNow({ host: config.baseUrl, key: config.indexnow.key });
+    } catch (err) {
+        console.warn('[IndexNow] disabled:', err.message);
+        indexnow = require('openvibe-shared/indexnow').createIndexNow({ host: config.baseUrl, key: '' });
+    }
+    require('./indexnow-notify').use(indexnow);
+    if (indexnow.enabled) app.use(indexnow.keyFile);
+}
 // GET /openapi.json (SEO-3): this service's public API as OpenAPI 3.1, generated from the contracts
 // (openvibe-contracts); the operations they mark internal-only are left out.
 app.get('/openapi.json', (_req, res) => {
@@ -694,6 +708,7 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
 // 30 s cache; it reads only the rows GET /api/streams already serves anonymously.
@@ -1415,22 +1430,7 @@ async function start() {
         console.warn('[Themes] Seed error:', err.message);
     }
 
-    // 2. Create admin from .env config if none exists (first-time setup only)
-    const adminExists = await db.get("SELECT id FROM users WHERE role = 'admin' LIMIT 1");
-    if (!adminExists) {
-        const { v4: uuidv4 } = require('uuid');
-        const adminUser = config.adminUsername || 'admin';
-        await db.createUser({
-            username: adminUser,
-            // Live keeps no passwords (sign-in is the OpenVibe account's): this account signs in through SSO once
-            // an openvibe.network account with its username exists; ADMIN_PASSWORD is not used.
-            display_name: adminUser,
-            stream_key: uuidv4().replace(/-/g, ''),
-        });
-        await db.run("UPDATE users SET role = 'admin' WHERE username = ?", [adminUser]);
-        console.log(`[Server] Admin user "${adminUser}" created from ADMIN_USERNAME; sign in with the openvibe.network account of that name`);
-    }
-
+    // Owner bootstrap is subject-only (db.bootRecovery); never create an admin from a handle.
     // 3. Initialize chat server
     await chatDelivery.init();
 

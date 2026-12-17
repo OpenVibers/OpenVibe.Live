@@ -19,7 +19,7 @@
  *   /settings /admin /themes                            exact path (the client redirects them)
  *   /dashboard/… /broadcast/… /chat/… /rundown/…        any depth: these pages route sub-paths themselves (/arena/… redirects)
  *   /@user  /@user/<slot>                               a user that exists; a renamed one's old name
- *                                                       answers 301 → /@current (never a bare /name)
+ *                                                       answers 302 → /@current (never a bare /name)
  *   /vod/:id  /clip/:id                                 a numeric id 301s to OpenVibe.Video before this runs
  *                                                       (server/web/video-handover.js); anything else is
  *                                                       answered here (a 404)
@@ -217,17 +217,13 @@ function spaFallback(sendShell) {
         let status = await statusFor(req);
         if (res.headersSent) return;
         if (status === NOT_FOUND) {
-            // A renamed channel (Network username history): /@old → 301 /@current, and a new name Live
-            // has not seen yet is picked up now. Only /@ paths: a bare /name is never a channel URL.
-            const m = /^\/@+([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
-            if (m) {
-                const target = await require('../auth/usernames').resolveUnknownChannel(m[1]).catch(() => null);
+            // Aliases are temporary and privacy-sensitive; never consult local audit history.
+            const m = /^\/@([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
+            if (m && !req.liveIdentity && !req.liveLocalProfile) {
+                const handles = require('../auth/usernames');
+                const target = await handles.channelTarget(m[1]).catch(() => null);
                 if (res.headersSent) return;
-                if (target && target.toLowerCase() !== m[1].toLowerCase()) {
-                    const q = req.originalUrl.indexOf('?');
-                    return res.redirect(301, `/@${target}${m[2] || ''}${q >= 0 ? req.originalUrl.slice(q) : ''}`);
-                }
-                if (target) status = OK;
+                if (target && target.username !== m[1]) return handles.redirect(req, res, target.username, m[2]);
             }
         }
         try {

@@ -267,4 +267,5 @@ function isoTime(v) {
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-module.exports = { register, sitemapHandler, buildSitemap, robotsTxt, llmsTxt, llmsFullTxt, setReleasedAt };
+function invalidateChannels() { _sitemap = null; _sitemapAt = 0; }
+module.exports = { invalidateChannels, register, sitemapHandler, buildSitemap, robotsTxt, llmsTxt, llmsFullTxt, setReleasedAt };

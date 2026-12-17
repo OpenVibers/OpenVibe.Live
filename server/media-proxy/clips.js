@@ -57,22 +57,24 @@ async function withUserFields(clip) {
         }
     }
     if (clip.user_id != null) {
-        const u = await db.getUserById(clip.user_id);
+        const u = await db.getChannelIdentity(clip.user_id);
         if (u) {
-            clip.username = clip.username || u.username;
-            clip.display_name = clip.display_name || u.display_name;
+            clip.creator_subject_id = u.subject_id;
+            clip.username = u.username;
+            clip.display_name = u.display_name || u.username;
             clip.avatar_url = clip.avatar_url || u.avatar_url;
             clip.profile_color = clip.profile_color || u.profile_color;
         }
     }
     if (clip.channel_user_id != null) {
-        const s = await db.getUserById(clip.channel_user_id);
+        const s = await db.getChannelIdentity(clip.channel_user_id);
         if (s) {
+            clip.channel_subject_id = s.subject_id;
             clip.source_streamer_id = clip.channel_user_id;
             clip.source_streamer_username = s.username;
             clip.source_streamer_display_name = s.display_name;
-            clip.streamer_username = clip.streamer_username || s.username;
-            clip.streamer_display_name = clip.streamer_display_name || s.display_name;
+            clip.streamer_username = s.username;
+            clip.streamer_display_name = s.display_name || s.username;
             clip.streamer_avatar_url = clip.streamer_avatar_url || s.avatar_url;
         }
     }

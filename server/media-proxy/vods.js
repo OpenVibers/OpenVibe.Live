@@ -138,10 +138,11 @@ function isGhostVod(v) {
 async function withUserFields(row) {
     if (!row) return row;
     if (row.user_id != null) {
-        const u = await db.getUserById(row.user_id);
+        const u = await db.getChannelIdentity(row.user_id);
         if (u) {
-            row.username = row.username || u.username;
-            row.display_name = row.display_name || u.display_name;
+            row.creator_subject_id = u.subject_id;
+            row.username = u.username;
+            row.display_name = u.display_name || u.username;
             row.avatar_url = row.avatar_url || u.avatar_url;
             row.profile_color = row.profile_color || u.profile_color;
         }

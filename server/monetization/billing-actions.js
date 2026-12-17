@@ -266,9 +266,11 @@ async function history(liveUserId, limit = 50, trace = null) {
         const to = people.get(t.to_subject);
         // The public words for this row (billing.money-reason@1), made here rather than in the browser.
         const key = t.type === 'donation' ? (t.from_subject === sid ? 'donation' : 'donation:received') : (LIVE_REASON[t.type] || t.type);
-        const other = t.type === 'donation' ? (t.from_subject === sid ? to : from) : null;
-        const name = other && other.username ? `@${other.username}` : null;
-        const d = money.describe(key, { site: 'live', subject: name ? { name, url: `https://openvibe.live/@${encodeURIComponent(other.username)}` } : null });
+        const counterparty = t.from_subject === sid ? t.to_subject : t.to_subject === sid ? t.from_subject : null;
+        const other = t.type === 'donation' && typeof counterparty === 'string' && billing.SUBJECT_RE.test(counterparty)
+            ? people.get(counterparty) : null;
+        const name = other && other.subject_id === counterparty && other.username ? `@${other.username}` : null;
+        const d = money.describe(key, { site: 'live', subject: name ? { name, url: `https://openvibe.live/u/${encodeURIComponent(counterparty)}` } : null });
         return {
             id: t.id, type: LIVE_TYPE[t.type] || t.type, status: t.status, amount, created_at: t.created_at,
             message: m.message || null,
@@ -412,8 +414,8 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
     if (provider === 'stripe') {
         const body = {
             provider, kind: 'subscription', subject: ref(subscriber), streamer: ref(to), auto_renew: true,
-            success_url: `${base()}/@${streamer.username}?sub=success`,
-            cancel_url: `${base()}/@${streamer.username}?sub=cancel`, on_behalf_of: ref(subscriber),
+            success_url: `${base()}/u/${encodeURIComponent(to)}?sub=success`,
+            cancel_url: `${base()}/u/${encodeURIComponent(to)}?sub=cancel`, on_behalf_of: ref(subscriber),
         };
         const { out } = await perform({ action: 'subscribe_intent', path: '/intents', body, key: actionKey('subscribe_intent', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         if (!out.checkout_url) return { status: 502, body: { error: 'Payment provider error. Try again.' } };

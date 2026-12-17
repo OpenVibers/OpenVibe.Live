@@ -1721,6 +1721,24 @@ function _renderHomePulse(p) {
                 versus(peaks.count, peaks.before)].filter(Boolean).join(' · '),
             best ? '/@' + encodeURIComponent(best.username) : '/', best ? {} : { icon: 'live' });
     }
+    // 12-16 (the owner: people watching now across all sites): Media's live total over the last 90 seconds of
+    // heartbeats, naming the busiest channel when it is one of ours already on the pulse.
+    const watching = p.watchingNow;
+    if (watching && Number(watching.count) > 0) {
+        const busy = watching.busiest && watching.busiest.username ? watching.busiest : null;
+        add('WATCHING NOW', busy || { name: 'Live' }, Number(watching.count),
+            ['people watching live right now', busy ? `busiest: ${busy.display_name || busy.username}` : ''].filter(Boolean).join(' · '),
+            busy ? '/@' + encodeURIComponent(busy.username) : '/', busy ? {} : { icon: 'live' });
+    }
+    // 12-16 (the owner: returning viewers network-wide): people whose earliest first watch predates the window
+    // and who came back inside it — Media keeps actors thirty days, so the card says within 30 days.
+    const returning = p.returningViewers;
+    if (returning && Number(returning.count) > 0) {
+        add('RETURNING VIEWERS THIS WEEK', { name: 'Viewers' }, Number(returning.count),
+            ['people came back within 30 days',
+                Number(returning.fresh) > 0 ? `${plural(Number(returning.fresh), 'person was', 'people were')} new` : '',
+                versus(returning.count, returning.before)].filter(Boolean).join(' · '), '/', { icon: 'history' });
+    }
     if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });
     section.style.display = cards.length ? '' : 'none';
@@ -2204,7 +2222,7 @@ async function loadHomeClips(opts) {
                         <div class="stream-card-title">${esc(c.title || 'Untitled Clip')}</div>
                         <div class="stream-card-streamer">
                             ${_avatarSpan(c.avatar_url, c.username, c.profile_color)}
-                            <span${_ovNameAttr(c)}>${esc(c.username || 'Anonymous')}</span>
+                            <span${_ovNameAttr(c)}>${esc(c.display_name || c.username || 'Anonymous')}</span>
                             <span class="muted" style="margin-left:auto;font-size:0.75rem">${timeAgo(c.created_at)}</span>
                         </div>
                         ${_cardAiHTML(c.ai_overview_short, c.ai_overview)}
@@ -2244,7 +2262,7 @@ async function loadHomePastes(opts) {
                     <div class="home-paste-info">
                         <div class="home-paste-title">${esc(p.title || 'Untitled')}</div>
                         <div class="home-paste-meta">
-                            ${p.username ? `<span${_ovNameAttr(p)}>${esc(p.username)}</span>` : 'Anonymous'}
+                            ${p.username || p.display_name ? `<span${_ovNameAttr(p)}>${esc(p.display_name || p.username)}</span>` : 'Anonymous'}
                             ${p.language && p.language !== 'plaintext' ? ` · <span class="home-paste-lang">${esc(p.language)}</span>` : ''}
                             · ${timeAgo(p.created_at)}
                         </div>
@@ -2439,7 +2457,7 @@ function streamCardHTML(s, isLive) {
                 ${ovLabelChips(s)}
                 <div class="stream-card-streamer">
                     ${_avatarSpan(s.avatar_url, s.username, s.profile_color)}
-                    ${s.username ? `@<span${_ovNameAttr(s)}>${esc(s.username)}</span>` : 'Anonymous'}
+                    ${s.username || s.display_name ? `@<span${_ovNameAttr(s)}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
                     ${endedAgo}
                 </div>
                 ${(isLive && s.description) ? `<div class="stream-card-desc" title="Click to expand" onclick="event.preventDefault();event.stopPropagation();this.classList.toggle('expanded')">${esc(s.description)}</div>` : ''}

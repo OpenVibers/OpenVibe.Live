@@ -41,20 +41,6 @@ function stripHtml(str) {
     return str.replace(/<[^>]*>/g, '');
 }
 
-/**
- * Sanitize display names — strip HTML, control chars, and characters that could
- * cause injection issues in HTML attributes / JS string contexts / URLs.
- */
-function sanitizeDisplayName(raw) {
-    if (!raw) return raw;
-    let s = stripHtml(raw);
-    // Remove characters dangerous in HTML/JS/URL contexts
-    s = s.replace(/[\\`'"<>(){};:/\[\]]/g, '');
-    // Collapse whitespace and trim
-    s = s.replace(/\s+/g, ' ').trim();
-    return s;
-}
-
 function isAllowedAvatarUrl(value) {
     if (!value) return true;
     if (value.startsWith('/data/avatars/')) return true;
@@ -108,7 +94,11 @@ router.get('/me', requireAuth, async (req, res) => {
 // ── Update Profile ───────────────────────────────────────────
 router.put('/profile', requireAuth, async (req, res) => {
     try {
-        let display_name = cleanOptionalString(req.body.display_name);
+        // N-1 sends its unchanged capitalization with bio edits; never give it a local write.
+        if (req.body.username !== undefined || (req.body.display_name !== undefined
+            && req.body.display_name !== (req.user.display_name || req.user.username))) {
+            return res.status(409).json({ code: 'identity.network_required', error: 'Change your username or capitalization on OpenVibe.Network.' });
+        }
         let bio = cleanOptionalString(req.body.bio);
         const avatar_url = cleanOptionalString(req.body.avatar_url);
         const profile_color = cleanOptionalString(req.body.profile_color);
@@ -116,25 +106,13 @@ router.put('/profile', requireAuth, async (req, res) => {
         const params = [];
 
         // Strip HTML tags from free-text fields
-        if (display_name !== undefined) display_name = sanitizeDisplayName(display_name);
         if (bio !== undefined) bio = stripHtml(bio);
-
-        if (display_name !== undefined && (display_name.length < 1 || display_name.length > 60)) {
-            return res.status(400).json({ error: 'Display name must be 1-60 characters' });
-        }
-        // Display name may only re-case the actual username (e.g. "goosely" → "Goosely"),
-        // not be an arbitrary different name.
-        if (display_name !== undefined && req.user.username
-            && display_name.toLowerCase() !== String(req.user.username).toLowerCase()) {
-            return res.status(400).json({ error: `Display name can only change the capitalization of your username (${req.user.username}).` });
-        }
         if (bio !== undefined && bio.length > 500) {
             return res.status(400).json({ error: 'Bio must be 500 characters or fewer' });
         }
         if (profile_color !== undefined && profile_color !== '' && !/^#[0-9a-fA-F]{6}$/.test(profile_color)) {
             return res.status(400).json({ error: 'Profile color must be a 6-digit hex color' });
         }
-        if (display_name !== undefined) { updates.push('display_name = ?'); params.push(display_name); }
         if (bio !== undefined) { updates.push('bio = ?'); params.push(bio); }
         // avatar_url is intentionally NOT settable here — avatars change only via the
         // /api/auth/avatar image upload (from /settings), which validates the file.
@@ -410,56 +388,9 @@ async function establishNetworkSession(req, res, tokenData) {
         throw Object.assign(new Error('No user data in token response'), { status: 400 });
     }
 
-    // Find or create local user linked to this openvibe.network account
-    const openvibeToolsId = String(ssoUser.id);
-
-    // Check linked_accounts first
-    let localUser = null;
-    const linked = await db.getDb().prepare(
-        "SELECT user_id FROM linked_accounts WHERE service = 'network' AND service_user_id = ?"
-    ).get(openvibeToolsId);
-
-    if (linked) {
-        localUser = await db.getUserById(linked.user_id);
-    }
-
-    // Try matching by username
-    if (!localUser) {
-        localUser = await db.getUserByUsername(ssoUser.username);
-        if (localUser) {
-            // Auto-link
-            await db.getDb().prepare(
-                "INSERT INTO linked_accounts (user_id, service, service_user_id, service_username) VALUES (?, 'network', ?, ?) ON CONFLICT DO NOTHING"
-            ).run(localUser.id, openvibeToolsId, ssoUser.username);
-        }
-    }
-
-    // Create new local user if none found
-    if (!localUser) {
-        const stream_key = uuidv4().replace(/-/g, '');
-        const result = await db.createUser({
-            username: ssoUser.username,
-            display_name: ssoUser.display_name || ssoUser.username,
-            stream_key,
-        });
-        localUser = await db.getUserById(result.lastInsertRowid);
-
-        // Sync optional fields from openvibe.network
-        if (ssoUser.avatar_url) await db.updateUserAvatar(localUser.id, ssoUser.avatar_url);
-        if (ssoUser.bio) await db.getDb().prepare('UPDATE users SET bio = ? WHERE id = ?').run(ssoUser.bio, localUser.id);
-        if (ssoUser.role && ['user', 'streamer', 'global_mod', 'admin'].includes(ssoUser.role)) {
-            await db.getDb().prepare('UPDATE users SET role = ? WHERE id = ?').run(ssoUser.role, localUser.id);
-        }
-        if (ssoUser.profile_color) await db.getDb().prepare('UPDATE users SET profile_color = ? WHERE id = ?').run(ssoUser.profile_color, localUser.id);
-
-        // Link to openvibe.network
-        await db.getDb().prepare(
-            "INSERT INTO linked_accounts (user_id, service, service_user_id, service_username) VALUES (?, 'network', ?, ?) ON CONFLICT DO NOTHING"
-        ).run(localUser.id, openvibeToolsId, ssoUser.username);
-
-        localUser = await db.getUserById(localUser.id); // re-fetch
-        console.log(`[Auth/SSO] New local account created for openvibe.network user ${ssoUser.username} (openvibe-tools id:${openvibeToolsId}, local id:${localUser.id})`);
-    }
+    if (!tokenData.access_token) throw Object.assign(new Error('No access token in response'), { status: 500 });
+    const localUser = await require('./auth').resolveNetworkUser({ ...ssoUser, sub: ssoUser.id });
+    if (!localUser) throw Object.assign(new Error('Unable to confirm the linked account. Contact support.'), { status: 409 });
 
     // Register this account under the user's openvibe.network Linked Services.
     try { require('../utils/notify').reportLinkedAccount(localUser); } catch { /* */ }
@@ -467,10 +398,6 @@ async function establishNetworkSession(req, res, tokenData) {
     // Use the openvibe.network token directly (no more local tokens)
     const openvibeToolsToken = tokenData.access_token;
     const openvibeRefreshToken = tokenData.refresh_token;
-    if (!openvibeToolsToken) {
-        throw Object.assign(new Error('No access token in response'), { status: 500 });
-    }
-
     const isSecure = (process.env.BASE_URL || '').startsWith('https');
 
     // The session cookie, readable by JS for API calls and by the shared navbar/notification libs. (Live's old

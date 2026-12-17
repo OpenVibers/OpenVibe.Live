@@ -6,8 +6,10 @@
 // people, hours watched, busiest hour, longest stream, most days live and the rising channel. 12-16 again (the
 // owner: "more cool metrics to this", the plan's five remaining Happening Now stats): clips made (Media's series,
 // shaped in buildPulse and carried on the pulse as clipsWeek, drawn here), streams that beat their channel's
-// previous best, each beside the week before, and first-time chatters from Chat's first-chats count (shaped in
-// buildPulse as firstChattersWeek and read through chat-reads, tested in chat-context.test.js; drawn here).
+// previous best, each beside the week before; first-time chatters from Chat's first-chats count (shaped in
+// buildPulse as firstChattersWeek and read through chat-reads, tested in chat-context.test.js; drawn here);
+// watching now (Media's liveNow total, shaped in buildPulse as watchingNow, drawn here); and returning viewers
+// network-wide (Media's network people, shaped in buildPulse as returningViewers, drawn here).
 //   node --import ./test/helpers/pg-preload.mjs test/home-pulse-more.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -98,6 +100,8 @@ const H = 3600_000, D = 24 * H;
         chatDay: { messages: 1234, chatters: 17 }, newestFollow: { streamer_username: 'annpulse' },
         newPeople: p.newPeople, watchedWeek: p.watchedWeek, busiestHour: p.busiestHour, longestStream: p.longestStream,
         mostDaysLive: p.mostDaysLive, risingChannel: p.risingChannel, newPeaks: p.newPeaks, clipsWeek: { count: 5, before: 2 }, firstChattersWeek: { count: 4, before: 2 },
+        watchingNow: { count: 7, busiest: { username: 'annpulse', display_name: 'Annpulse' } },
+        returningViewers: { count: 5, before: 4, fresh: 7 },
     });
     const cards = [...document.querySelectorAll('.pulse-fact-card')];
     const text = (k) => { const c = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k); return c ? c.textContent.replace(/\s+/g, ' ') : ''; };
@@ -115,9 +119,11 @@ const H = 3600_000, D = 24 * H;
     assert.match(text('FIRST-TIME CHATTERS THIS WEEK'), /Chat.*4.*people chatted for the first time · up 100% on last week/);
     assert.match(text('CLIPS MADE THIS WEEK'), /Clips.*5.*clips made · up 150% on last week/);
     assert.match(text('NEW PEAKS THIS WEEK'), /Annpulse.*2.*streams beat their channel's best · biggest yet: 9 viewers · up 100% on last week/);
+    assert.match(text('WATCHING NOW'), /Annpulse.*7.*people watching live right now · busiest: Annpulse/);
+    assert.match(text('RETURNING VIEWERS THIS WEEK'), /Viewers.*5.*people came back within 30 days · 7 people were new · up 25% on last week/);
     const follows = cards.find((x) => /NEW FOLLOWS/.test(x.textContent));
     assert.equal(follows.getAttribute('href'), '/@annpulse', 'follows open the newest followed channel');
-    for (const k of ['STREAMS TODAY', 'CHAT TODAY', 'NEW FOLLOWS TODAY', 'WATCHED THIS WEEK', 'BUSIEST HOUR', 'FIRST-TIME CHATTERS THIS WEEK', 'CLIPS MADE THIS WEEK']) {
+    for (const k of ['STREAMS TODAY', 'CHAT TODAY', 'NEW FOLLOWS TODAY', 'WATCHED THIS WEEK', 'BUSIEST HOUR', 'FIRST-TIME CHATTERS THIS WEEK', 'CLIPS MADE THIS WEEK', 'RETURNING VIEWERS THIS WEEK']) {
         const face = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k).querySelector('.pulse-fact-face');
         assert.ok(face.classList.contains('is-glyph') && face.querySelector('i[data-ov-icon]'), `${k}: a glyph`);
         assert.equal(face.textContent.trim(), '', `${k}: no letter`);

@@ -104,10 +104,25 @@ router.get('/e/:streamId', optionalAuth, async (req, res) => {
     try { const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req) }); if (!e) return res.status(404).json({ error: 'No such episode' }); fresh(res); res.json(e); }
     catch (err) { fail(res, err, 'Failed to load the episode'); }
 });
-router.get('/s/:username', optionalAuth, async (req, res) => {
-    try { const s = await read.streamer(req.params.username, { viewer: await viewerOf(req) }); if (!s) return res.status(404).json({ error: 'No such streamer' }); fresh(res); res.json(s); }
-    catch (err) { fail(res, err, 'Failed to load the streamer'); }
-});
+router.get('/s/by-subject/:subject_id', optionalAuth, streamerPage);
+router.get('/s/:username', optionalAuth, streamerPage);
+async function streamerPage(req, res) {
+    try {
+        const handles = require('../auth/usernames');
+        const subject = req.params.subject_id;
+        const strict = Boolean(subject) || process.env.LIVE_NETWORK_HANDLES === '1';
+        if (strict) res.set('Cache-Control', 'private, no-store');
+        const user = subject ? await handles.bySubject(subject) : strict ? await handles.activeUser(req.params.username) : null;
+        if (strict && !user) return res.status(404).json({ error: 'No such streamer' });
+        const result = await read.streamer(req.params.username, { viewer: await viewerOf(req), userId: user?.id ?? null });
+        if (!result) return res.status(404).json({ error: 'No such streamer' });
+        const verified = user ? await require('../auth/identity-sync').subjectOf(user.id) : null;
+        if (subject && verified !== subject) return res.status(404).json({ error: 'No such streamer' });
+        if (verified) result.user.subject_id = verified;
+        if (!strict) fresh(res);
+        return res.json(result);
+    } catch (err) { return fail(res, err, 'Failed to load the streamer'); }
+}
 router.post('/react', optionalAuth, async (req, res) => {
     try { const b = req.body || {}; res.json(await read.react(String(b.type || ''), b.id, await voterKey(req), String(b.reaction || ''))); }
     catch (err) { fail(res, err, 'Failed to react'); }

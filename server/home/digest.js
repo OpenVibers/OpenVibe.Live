@@ -88,7 +88,13 @@ function whoWasOn(d) {
     const live = [];
     for (const u of d.liveNow || []) {
         const had = live.find((x) => x.username === u.username);
-        if (had) { had.streams += 1; had.viewer_count = Number(had.viewer_count || 0) + Number(u.viewer_count || 0); } else live.push({ ...u, live: true, streams: 1 });
+        if (had) {
+            had.streams += 1;
+            had.viewer_count = Number(had.viewer_count || 0) + Number(u.viewer_count || 0);
+            had.total_viewer_count = had.total_viewer_count != null && u.total_viewer_count != null
+                ? Number(had.total_viewer_count) + Number(u.total_viewer_count) : null;
+            had.viewer_count_complete = had.viewer_count_complete !== false && u.viewer_count_complete !== false;
+        } else live.push({ ...u, live: true, streams: 1, viewer_count_complete: u.viewer_count_complete !== false });
     }
     const takesOf = new Map();
     for (const t of d.topics || []) {
@@ -110,7 +116,7 @@ function whoWasOn(d) {
         const details = u.spoke
             ? 'On the Rundown'
             : u.live
-                ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.viewer_count || 0)} watching`
+                ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.total_viewer_count != null ? u.total_viewer_count : u.viewer_count || 0)} watching${u.total_viewer_count != null && u.viewer_count_complete !== false ? ' (all platforms)' : ''}`
                 : `Streamed ${Number(u.sessions) === 1 ? 'once' : `${Number(u.sessions)} times`} · ${mins >= 90 ? `${Math.round(mins / 6) / 10} h` : `${mins} min`} · peak ${Number(u.peak_viewers || 0)}`;
         // The two ways in are icons with their names on them, so the person's name and line keep the row's width.
         const who = name(u);
