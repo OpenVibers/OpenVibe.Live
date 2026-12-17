@@ -29,6 +29,8 @@ const MEDIA_URL = (process.env.MEDIA_URL || 'http://127.0.0.1:4100').replace(/\/
 const MEDIA_PUBLIC_URL = (process.env.MEDIA_PUBLIC_URL || 'https://openvibe.media').replace(/\/+$/, '');
 const MEDIA_APP_ID = process.env.MEDIA_APP_ID || 'live';
 const MEDIA_AUDIENCE = 'openvibe.media';
+const TIMELINE_MAX_JSON_BYTES = 256 * 1024;
+const UTC_TIMELINE_OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const API_BASE = `${MEDIA_URL}/api/v1/${MEDIA_APP_ID}`;
 const API_V2_BASE = `${MEDIA_URL}/api/v2/${MEDIA_APP_ID}`;   // media jobs (GET /jobs/:id)
@@ -85,6 +87,62 @@ function serviceTokens() {
 
 /** Drop the cached service-token client (tests flip the OAuth env): the next call rebuilds it. */
 function _reset() { tokens = null; sharedReads.clear(); botViewsSeen.clear(); }
+
+/** Resolve a Live broadcast's existing Media recording, then read that canonical object's timeline. */
+async function getUtcTimeline(id, { actingUser = null, timeoutMs = 1500 } = {}) {
+    if (MEDIA_APP_ID !== 'live' || !Number.isSafeInteger(id) || id <= 0 ||
+        (actingUser !== null && (!Number.isSafeInteger(actingUser) || actingUser <= 0))) {
+        throw new MediaApiError('Invalid Live timeline target', 404);
+    }
+    const controller = new AbortController();
+    let timer;
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            controller.abort();
+            reject(new MediaApiError('Media timeline timed out', 503));
+        }, timeoutMs);
+    });
+    const run = async () => {
+        const auth = await _authHeader({ actingUser });
+        if (controller.signal.aborted || !auth.Authorization) throw new MediaApiError('Media timeline unavailable', 503);
+        async function get(path) {
+            const res = await fetch(`${MEDIA_URL}${path}`, {
+                headers: { Accept: 'application/json', ...auth }, signal: controller.signal, redirect: 'error',
+            });
+            if (!res.ok) {
+                if (res.body) await res.body.cancel().catch(() => {});
+                throw new MediaApiError('Media timeline unavailable', res.status);
+            }
+            if (!/^application\/json(?:\s*;|$)/i.test(res.headers.get('content-type') || '') || !res.body ||
+                Number(res.headers.get('content-length')) > TIMELINE_MAX_JSON_BYTES) {
+                if (res.body) await res.body.cancel().catch(() => {});
+                throw new MediaApiError('Invalid Media timeline response', 503);
+            }
+            let bytes = 0;
+            const chunks = [];
+            for await (const chunk of res.body) {
+                bytes += chunk.byteLength;
+                if (bytes > TIMELINE_MAX_JSON_BYTES) throw new MediaApiError('Media timeline is too large', 503);
+                chunks.push(Buffer.from(chunk));
+            }
+            return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
+        }
+
+        // The legacy grouping endpoint already maps the Media tenant's own key to a
+        // recording object. Its DTO (parts/signed URLs) is never returned to the viewer.
+        const key = `stream:${id}`;
+        const recording = await get(`/api/v1/live/recordings/${encodeURIComponent(key)}`);
+        if (recording?.key !== key || typeof recording.id !== 'string' || !UTC_TIMELINE_OBJECT_ID.test(recording.id)) {
+            throw new MediaApiError('Invalid Media recording binding', 503);
+        }
+        const objectId = recording.id;
+        // Media authorizes this specific object and contributing recordings against the
+        // same viewer on every request; do not fall back to a stream-id or part-VOD lookup.
+        return { objectId, snapshot: await get(`/v1/timelines/${objectId}`) };
+    };
+    try { return await Promise.race([deadline, run()]); }
+    finally { clearTimeout(timer); }
+}
 
 function _qs(query) {
     if (!query) return '';
@@ -670,6 +728,7 @@ module.exports = {
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
     MediaApiError,
     request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,
+    getUtcTimeline, UTC_TIMELINE_OBJECT_ID,
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
