@@ -10002,3 +10002,10 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 
 /* A page that took the focus from "Skip to content" (app.js) draws no ring around the whole page. */
 .page.is-skip-target:focus { outline: none; }
+
+/* Task 102 (12-16): dashboard tiles share row height and top-align their icons at 320 (#913, #1443, #1448, #1648). */
+@media (max-width: 420px) {
+  .ch-tabs.dash-tabs { align-items: stretch; }
+  .ch-tabs.dash-tabs > .ch-tab { box-sizing: border-box; height: 100%; justify-content: flex-start; padding-top: 8px; }
+  .ch-tabs.dash-tabs > .ch-tab i { line-height: 1; }
+}

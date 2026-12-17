@@ -500,6 +500,16 @@ async function buildPulse() {
         require('../chat/chat-reads').firstChats({ since: chattersNow - 14 * 86400000, until: chattersNow - 7 * 86400000 }).catch(() => null),
     ]);
     pulse.firstChattersWeek = firstsWeek && firstsBefore ? { count: Number(firstsWeek.firsts) || 0, before: Number(firstsBefore.firsts) || 0 } : null;
+    // Clips made this week (12-16, the owner: "more cool metrics to this"): Media's daily clip series for this app,
+    // the last seven days beside the seven before it. Media not answering is no card, never a zero (frozen tables
+    // are never read; test/frozen-tables.test.js).
+    pulse.clipsWeek = null;
+    if (!require('../drill').enabled) {
+        try {
+            const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
+            if (series && Number.isFinite(Number(series.total))) pulse.clipsWeek = { count: Number(series.total), before: Number(series.prev_total) || 0 };
+        } catch { /* no card */ }
+    }
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
@@ -508,7 +518,7 @@ async function buildPulse() {
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
-        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel]);
+        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.newPeaks && pulse.newPeaks.best]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }

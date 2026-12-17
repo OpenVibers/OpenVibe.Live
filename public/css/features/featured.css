@@ -69,7 +69,7 @@
 }
 .hf-now::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 3px; background: #22d3ee; }
 /* "Right now · 23m ago" runs into the note's first line instead of taking a line of its own. */
-.hf-now-head { display: inline; margin-right: 6px; font-size: .75rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: #22d3ee; white-space: nowrap; }
+.hf-now-head { display: inline; margin-right: 6px; font-size: .75rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-primary, #e6edf7); white-space: nowrap; }
 .hf-now-head i { margin-right: 3px; }
 .hf-now-head span { margin-left: 4px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-muted); }
 .hf-now-head span:not(:empty)::before { content: '· '; }
