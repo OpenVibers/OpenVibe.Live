@@ -40,7 +40,7 @@
         keyframeIntervalMs: 2000,// the server takes one keyframe ask per consumer every 2 s
         restartAfterMs: 8000,    // eight seconds of asking = restart the transport anyway
         rebuildAfterMs: 8000,    // a restarted transport gets eight seconds before a full rebuild
-        silentMs: 20000,         // no video packets at all for this long = the transport may be dead: climb the ladder
+        silentMs: 20000,         // no initial frame or video packets for this long: probe startup
         telemetryMs: 5000,       // one telemetry message every five seconds
         pollMs: 1000,            // how often the decoder's numbers are read
         stuckMs: 4000,           // frames decode but none reaches the screen for this long, on screen = a stuck picture
@@ -95,9 +95,9 @@
         let connected = false;
         let held = false;
         let holdReason = '';
-        // Video packets since the last decoded frame, and when the last one came. A still picture with no packets is a
-        // quiet sender (a static screen share sends frames only when something changes), not a frozen decoder: the
-        // ladder climbs only when packets arrive and no frame decodes, or when nothing at all has arrived for silentMs.
+        // Once this transport has shown a picture, a quiet sender may stay quiet indefinitely.
+        // A first-frame timeout is not a post-start liveness test.
+        let hasFrame = false;
         let packetsSinceFrame = false;
         let lastPacketAt = now();
 
@@ -176,6 +176,7 @@
                 freezeCount = 0;
                 freezeMs = 0;
                 freezeStartedAt = null;
+                hasFrame = false;
                 packetsSinceFrame = false;
                 lastPacketAt = now();
             },
@@ -183,6 +184,7 @@
             markFrame(at) {
                 const t0 = typeof at === 'number' ? at : now();
                 lastFrameAt = t0;
+                hasFrame = true;
                 packetsSinceFrame = false;
                 if (stage !== 0) { stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0; }
                 closeFreeze(t0);
@@ -210,8 +212,9 @@
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor };
                 }
-                // Nothing arrived since the last frame and not for long: a quiet sender, not a freeze.
-                if (!packetsSinceFrame && t0 - lastPacketAt < th.silentMs) {
+                // No new decodable input is not a freeze after startup. Transport, track, and source events still
+                // handle real disconnects. An unanswered startup (even with no RTP) still gets the timed probe.
+                if (!packetsSinceFrame && (hasFrame || t0 - lastPacketAt < th.silentMs)) {
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor, reason: 'quiet' };
                 }
@@ -466,6 +469,7 @@
         let lastStats = null;
         let lastFramesDecoded = null;
         let lastPacketsReceived = null;
+        let lastFramesReceived = null;
         let lastSampleAt = 0;
         let stopped = false;
         let polling = false;
@@ -620,7 +624,12 @@
                 lastStats = sample;
                 const pr = num(sample.packetsReceived);
                 const packetsRose = pr !== null && lastPacketsReceived !== null && pr > lastPacketsReceived;
-                if (packetsRose) ladder.markPackets();
+                const fr = num(sample.framesReceived);
+                const framesReceivedRose = fr !== null && lastFramesReceived !== null && fr > lastFramesReceived;
+                // When available, complete encoded frames are evidence a decoder has work. Padding or RTX packets
+                // on a still screen are not. Without that counter, keep the RTP fallback for older browsers.
+                if (framesReceivedRose || (fr === null && packetsRose)) ladder.markPackets();
+                lastFramesReceived = fr;
                 if (pr !== null) lastPacketsReceived = pr;
                 // Held for a source that sends nothing: packets arriving again mean it is back.
                 if (packetsRose && held && holdReason === 'source-silent') hold(false);
@@ -632,7 +641,7 @@
                 const firstSample = lastFramesDecoded === null;
                 const framesMoved = fd !== null && !firstSample && fd !== lastFramesDecoded;
                 if (fd !== null) lastFramesDecoded = fd;
-                if (framesMoved) {
+                if (framesMoved || (firstSample && fd > 0 && ladder.stage === 0 && !held)) {
                     lastDecodedAt = now();
                     noteFrame();
                 } else if (firstSample && !ladder.connected) {
@@ -754,6 +763,7 @@
                 lastStats = null;
                 lastFramesDecoded = null;
                 lastPacketsReceived = null;
+                lastFramesReceived = null;
                 lastDelay = null;
                 lastDelayMs = null;
                 behindSamples = 0;

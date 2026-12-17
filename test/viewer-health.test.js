@@ -207,7 +207,7 @@ check('A7 a quiet sender is not a freeze: no packets and no frames for a while a
     assert.equal(ladder.stage, 0);
 });
 
-check('A8 twenty seconds with no video packets at all climbs the ladder (the transport may be dead)', () => {
+check('A8 twenty seconds with no initial frame or packets still probes startup', () => {
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t });
     ladder.setConnected(true);
@@ -878,8 +878,9 @@ function hiddenRig({ framesMove }) {
     await checkAsync('J2 the server says the source sends nothing: the ask is not repeated, and packets end the wait', async () => {
         const r = sourceRig();
         r.mon.connected();
-        await r.step(0, { frames: 30 });
-        // Nothing at all arrives: a quiet sender for 20 s, then the first keyframe ask.
+        r.frames = 0;
+        await r.step(0, { packets: 0 });
+        // Neither an initial frame nor packets arrive: probe startup after 20 s.
         for (let i = 0; i < 19; i++) await r.step(1000, { packets: 0 });
         assert.equal(r.asks(), 0, 'a quiet sender is not a freeze for the first 20 s');
         await r.step(1000, { packets: 0 });
@@ -894,6 +895,30 @@ function hiddenRig({ framesMove }) {
         assert.equal(r.mon.held, false);
         await r.step(1600, { packets: 50 });
         assert.equal(r.asks(), 2);
+    });
+    await checkAsync('D25 a low-FPS screen keeps its transport: 75 s of silence or padding between decoded frames', async () => {
+        const r = sourceRig();
+        r.frames = 1;
+        r.sample.framesReceived = 1;
+        r.mon.connected();
+        await r.step(0, { packets: 1 });
+        for (const padding of [0, 1, 0]) {
+            for (let i = 0; i < 75; i++) await r.step(1000, { packets: padding });
+            r.sample.framesReceived++;
+            await r.step(1000, { frames: 1, packets: 8 });
+        }
+        assert.deepEqual([r.asks(), r.restarts, r.rebuilds, r.mon.ladder.freezeCount], [0, 0, 0, 0]);
+    });
+    await checkAsync('D25 complete video frames without a decode still recover after startup', async () => {
+        const r = sourceRig();
+        r.sample.framesReceived = r.frames;
+        r.mon.connected();
+        await r.step(0);
+        for (let i = 0; i < 20; i++) {
+            r.sample.framesReceived++;
+            await r.step(1000);
+        }
+        assert.deepEqual([r.asks(), r.restarts, r.rebuilds], [3, 1, 1]);
     });
     await checkAsync('J3 a source that is gone is waited for, and any frame that decodes ends the wait', async () => {
         const r = sourceRig();
