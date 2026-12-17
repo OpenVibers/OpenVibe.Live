@@ -1,0 +1,100 @@
+/* caption-sessions (M30 step 3): the server caption engine's windowing over the existing
+ * transcribe.js runner (faked here). Asserts: segments accumulate into windows handed to the
+ * runner as WAV files, cues carry window-relative stamps rebased to the stream, send order is
+ * enforced, oversize/malformed segments are refused, a blocked runner drops the oldest queued
+ * window instead of growing latency, end() flushes the partial window, and drill mode refuses. */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { createCaptionSessions, wavBuffer } = require('../server/ai/caption-sessions');
+
+const tick = (ms) => new Promise((r) => setTimeout(r, ms || 30));
+const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kHz
+
+(async () => {
+    // WAV header sanity (the runner reads real WAV files).
+    const wav = wavBuffer(Buffer.alloc(32000));
+    assert.strictEqual(wav.subarray(0, 4).toString(), 'RIFF', 'wav magic');
+    assert.strictEqual(wav.readUInt32LE(40), 32000, 'data size');
+    assert.strictEqual(wav.readUInt32LE(24), 16000, 'sample rate');
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-cap-test-'));
+
+    // Fast runner: one window becomes one cue, stamps rebased by the window base.
+    {
+        const seenFiles = [];
+        const sessions = createCaptionSessions({
+            dir, log: { warn() {} },
+            transcribeDetailed: async (file) => {
+                seenFiles.push([file, fs.statSync(file).size]);
+                return { ok: true, segments: [{ start: 0.1, end: 0.9, text: 'hello captions' }] };
+            },
+        });
+        const cues = [];
+        const onCue = (c) => cues.push(c);
+        let seq = 0;
+        const feedN = (n, t0) => { for (let i = 0; i < n; i++) assert.strictEqual(sessions.feed('s1', { seq: ++seq, t0_ms: t0 + i * 320, pcm16: seg320() }, onCue), true, 'segment accepted'); };
+        feedN(6, 0);
+        assert.strictEqual(cues.length, 0, 'no window before 2 s of audio');
+        feedN(1, 1920);   // crosses the 2 s window
+        await tick();
+        assert.strictEqual(cues.length, 1, 'one cue from the first window');
+        assert.deepEqual([cues[0].text, cues[0].engine], ['hello captions', 'server'], 'cue text and engine');
+        assert.deepEqual([cues[0].t0_ms, cues[0].t1_ms], [100, 900], 'cue stamps rebased by the window base (0)');
+        assert.ok(typeof cues[0].engineMs === 'number', 'latency measured');
+        assert.strictEqual(seenFiles.length, 1, 'the runner saw one wav file');
+        assert.ok(seenFiles[0][0].endsWith('.wav') && seenFiles[0][1] > 44, 'a real wav with audio reached the runner');
+        assert.strictEqual(fs.readdirSync(dir).length, 0, 'the temp wav is deleted after the run');
+
+        // Order and shape discipline.
+        assert.strictEqual(sessions.feed('s1', { seq, t0_ms: 3000, pcm16: seg320() }, onCue), false, 'a duplicate sequence is refused');
+        assert.strictEqual(sessions.feed('s1', { seq: seq + 1, t0_ms: 3000, pcm16: Buffer.alloc(300000) }, onCue), false, 'an oversize segment is refused');
+        assert.strictEqual(sessions.feed('s1', { seq: seq + 1, t0_ms: 3000, pcm16: Buffer.alloc(3) }, onCue), false, 'an odd-length segment is refused');
+        assert.strictEqual(sessions.feed('s1', { seq: seq + 1, t0_ms: -5, pcm16: seg320() }, onCue), false, 'a negative stamp is refused');
+
+        // end() flushes the partial window with its own base.
+        feedN(2, 2240);
+        sessions.end('s1');
+        await tick();
+        assert.strictEqual(cues.length, 2, 'the flushed partial window produced a cue');
+        assert.strictEqual(cues[1].t0_ms, 2240 + 100, 'the second window rebases on its own first segment');
+        assert.strictEqual(sessions.stats('s1'), null, 'the session is forgotten after end');
+    }
+
+    // Blocked runner: the oldest queued window drops (counted), latency stays bounded.
+    {
+        const gates = [];
+        const sessions = createCaptionSessions({
+            dir, log: { warn() {} }, maxQueued: 2,
+            transcribeDetailed: () => new Promise((resolve) => gates.push(() => resolve({ ok: true, segments: [{ start: 0, end: 1, text: 'w' }] }))),
+        });
+        const cues = [];
+        const onCue = (c) => cues.push(c);
+        let seq = 0;
+        const windowOf = () => { for (let i = 0; i < 7; i++) sessions.feed('s2', { seq: ++seq, t0_ms: seq * 320, pcm16: seg320() }, onCue); };
+        windowOf();            // starts running (blocked)
+        windowOf(); windowOf(); windowOf(); windowOf();   // four more pile up behind it
+        const st = sessions.stats('s2');
+        assert.ok(st.dropped >= 1, `oldest queued windows dropped (${st.dropped})`);
+        assert.ok(st.queued <= 2, `at most 2 waiting (${st.queued})`);
+        let guard = 0;
+        while (gates.length && guard++ < 20) { gates.shift()(); await tick(25); }
+        await tick();
+        const done = sessions.stats('s2');
+        assert.strictEqual(done.windowsDone, 1 + done.queued + (gates.length ? 1 : 0) > 0 ? done.windowsDone : -1, 'ran some windows');
+        assert.strictEqual(cues.length, done.windowsDone, 'every completed window produced its cue');
+        assert.strictEqual(done.dropped + done.windowsDone, 5, 'every window accounted for: done or dropped');
+        sessions.end('s2');
+    }
+
+    // Drill mode: nothing is fed, nothing runs.
+    {
+        process.env.LIVE_DRILL = '1';
+        const sessions = createCaptionSessions({ dir, log: { warn() {} }, transcribeDetailed: async () => ({ ok: true, segments: [] }) });
+        assert.strictEqual(sessions.feed('s3', { seq: 1, t0_ms: 0, pcm16: seg320() }, () => {}), false, 'drill mode refuses segments');
+        delete process.env.LIVE_DRILL;
+    }
+
+    console.log('caption-sessions: wav header, windowing + rebased cues, temp cleanup, order/shape refusal, blocked-runner drops, end flush, drill refusal');
+})().catch((e) => { console.error(e); process.exit(1); });

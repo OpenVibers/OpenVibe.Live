@@ -312,6 +312,35 @@ async function maybeStartRsRestream(streamId) {
     }
 }
 
+// M30 step 3: caption transport over the signaling socket for the studio's server engine.
+// Segments ride as base64 PCM16 (320 ms ≈ 10 KB → ~13 KB on the wire); cues ride back and are
+// fanned out to the studio's caption session. The sequence counter never resets within a page
+// load and the server forgets it on disconnect, so a reconnect cannot replay stale segments.
+const _captionCueListeners = new Set();
+let _captionSeq = Math.floor(Math.random() * 1000000);
+function _pcm16ToBase64(pcm16) {
+    const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(bin);
+}
+window.OVLiveCaptionsTransport = function (streamId) {
+    return {
+        sendSegment(pcm16, t0_ms) {
+            const ss = getStreamState(streamId);
+            if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
+            try {
+                ss.signalingWs.send(JSON.stringify({ type: 'caption-segment', seq: ++_captionSeq, t0_ms: Math.round(t0_ms) || 0, pcm16: _pcm16ToBase64(pcm16) }));
+                return true;
+            } catch { return false; }
+        },
+        onCue(cb) {
+            _captionCueListeners.add(cb);
+            return () => { _captionCueListeners.delete(cb); };
+        },
+    };
+};
+
 function sendBroadcastSignal(ss, msg) {
     if (!ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
     if (ss.signalingWs.bufferedAmount > BROADCAST_SIGNALING_MAX_BUFFERED_AMOUNT) return false;
@@ -5202,6 +5231,9 @@ async function handleSignalingMessage(streamId, msg) {
     const ss = getStreamState(streamId);
     if (!ss) return;
     switch (msg.type) {
+        case 'caption-cue':
+            for (const cb of [..._captionCueListeners]) { try { cb(msg); } catch { /* a listener is gone */ } }
+            break;
         case 'ingest-health':
             _applyIngestHealth(streamId, ss, msg);
             break;

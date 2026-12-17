@@ -36,6 +36,8 @@ const SFU_CONNECTING_MS = 20000;
 const { turnEntries } = require('../net/turn');
 const whipHandler = require('./whip-handler');
 const viewerHealth = require('./viewer-health');
+// M30 step 3: the server caption engine's sessions (created lazily, nothing at load beyond this).
+const captionSessions = require('../ai/caption-sessions').createCaptionSessions();
 
 const WS_HEARTBEAT_MS = 30000;
 const MAX_SEND_BACKPRESSURE = 512 * 1024;
@@ -529,6 +531,20 @@ class BroadcastServer extends EventEmitter {
                 if (client.role === 'broadcaster') require('./stream-history').shape(client.streamId, msg.width, msg.height, { why: msg.why, kbps: msg.kbps });
                 break;
 
+            case 'caption-segment': {
+                // M30 step 3: PCM16 from the studio (the authenticated broadcaster socket only;
+                // the stream key is the socket's own streamId, never a payload claim). Cues come
+                // back on this socket; step 4 relays them to viewers.
+                if (client.role === 'broadcaster' && room.broadcaster === ws && typeof msg.pcm16 === 'string' && msg.pcm16.length <= 200000) {
+                    let pcm = null;
+                    try { pcm = Buffer.from(msg.pcm16, 'base64'); } catch { pcm = null; }
+                    if (pcm && pcm.length) {
+                        captionSessions.feed(String(client.streamId), { seq: msg.seq, t0_ms: msg.t0_ms, pcm16: pcm },
+                            (cue) => this.safeSend(ws, { type: 'caption-cue', ...cue }));
+                    }
+                }
+                break;
+            }
             case 'chat-tts':
                 // TTS message from chat to broadcaster
                 if (room.broadcaster && room.broadcaster.readyState === WebSocket.OPEN) {
@@ -720,6 +736,7 @@ class BroadcastServer extends EventEmitter {
                 room._sfuProduceRequestedAt = 0;
                 console.log(`[Broadcast] Broadcaster disconnected: stream ${client.streamId}`);
                 require('./stream-history').broadcasterLeft(client.streamId);
+                captionSessions.end(String(client.streamId));
 
                 // Start a grace timer — if the broadcaster doesn't come back, end the stream cleanly. A studio that said
                 // it went to the background gets AWAY_GRACE_MS, any other drop RESUME_GRACE_MS.

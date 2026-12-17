@@ -123,5 +123,37 @@ function makeCtx(extra) {
     const forced = api.createSession({ engineId: 'ondevice', caps: bareCaps, onCue: () => {} });
     await assert.rejects(() => forced.start(), /model/, 'forced-unavailable refuses with the reason');
 
+    // Server engine (M30 step 3): without a transport it is honestly unavailable; with one,
+    // captured segments are sent and cues come back stamped with the engine and its latency.
+    {
+        const noTransport = api.engineList({ audioContext: true }, {}).find((e) => e.id === 'server');
+        assert.strictEqual(noTransport.available, false, 'the server engine needs a transport');
+        assert.ok(/caption channel/.test(noTransport.reason), 'the reason names the missing channel');
+
+        const sent = [];
+        const listeners = new Set();
+        const transport = {
+            sendSegment(pcm16, t0_ms) { sent.push([pcm16.length, t0_ms]); return true; },
+            onCue(cb) { listeners.add(cb); return () => listeners.delete(cb); },
+        };
+        const srvCues = [];
+        const srv = api.createSession({
+            engineId: 'server', caps: { audioContext: true }, stream: { getAudioTracks: () => [{}] },
+            AudioContextCtor: FakeAC, transport, segmentMs: 100, onCue: (c) => srvCues.push(c),
+        });
+        assert.strictEqual(await srv.start(), 'server');
+        const proc2 = procs[procs.length - 1];
+        proc2.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(4096).fill(0.2) } });
+        proc2.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(4096).fill(0.2) } });
+        assert.ok(sent.length >= 5 && sent.every(([n]) => n === 1600), `segments reached the transport (${sent.length})`);
+        for (const cb of [...listeners]) cb({ text: 'from the server', t0_ms: 0, t1_ms: 900, engineMs: 42 });
+        assert.strictEqual(srvCues.length, 1, 'the server cue reached the session');
+        assert.deepEqual([srvCues[0].text, srvCues[0].engine, srvCues[0].engineMs], ['from the server', 'server', 42], 'cue shape with measured latency');
+        assert.strictEqual(srv.stats().lastLatencyMs, 42, 'stats carry the server latency');
+        srv.stop();
+        for (const cb of [...listeners]) cb({ text: 'late', t0_ms: 0, t1_ms: 1 });
+        assert.strictEqual(srvCues.length, 1, 'unsubscribed after stop');
+    }
+
     console.log('live-captions: pcm16, segmenter stamps, honest availability, choice rules, Web Speech opt-in gate + cues, on-device order + latency');
 })().catch((e) => { console.error(e); process.exit(1); });

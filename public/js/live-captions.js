@@ -192,6 +192,32 @@
         },
     });
 
+    // Our servers: PCM16 segments ride a transport the host page provides (in Live, the
+    // authenticated broadcast socket — see broadcast.js OVLiveCaptionsTransport) to Live's
+    // existing live transcription runner; cues come back on the same transport. The segment
+    // framing is /v1/audio/stream's, so an AI-service transport can slot in unchanged.
+    registerEngine('server', {
+        label: 'Our servers',
+        note: 'Your words are transcribed on OpenVibe servers and sent back as captions.',
+        available(caps, opts) {
+            if (!caps.audioContext) return { ok: false, reason: 'This browser cannot capture audio for server captions.' };
+            if (!opts || !opts.transport || typeof opts.transport.sendSegment !== 'function') return { ok: false, reason: 'No caption channel to our servers is available here.' };
+            return { ok: true };
+        },
+        start(opts) {
+            const transport = opts.transport;
+            let stopped = false;
+            opts.capture((pcm, t0_ms, t1_ms) => { if (!stopped) { try { transport.sendSegment(pcm, t0_ms, t1_ms); } catch { /* socket rebuilding */ } } });
+            const off = typeof transport.onCue === 'function' ? transport.onCue((cue) => {
+                if (stopped || !cue || !cue.text) return;
+                const out = { text: String(cue.text), final: true, engine: 'server', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 };
+                if (typeof cue.engineMs === 'number' && Number.isFinite(cue.engineMs)) out.engineMs = cue.engineMs;
+                opts.onCue(out);
+            }) : () => {};
+            return { stop() { stopped = true; try { off(); } catch { /* already off */ } }, stats() { return {}; } };
+        },
+    });
+
     // Browser built-in voices: real captions with no OpenVibe server in the path, but the
     // audio goes to the browser maker's service. Off by default; start() refuses without
     // an explicit opt-in for this session.
@@ -249,7 +275,7 @@
             async start() {
                 if (handle) return startedId;
                 const caps = o.caps || detectCapabilities();
-                const engineOpts = { modelUrl: o.modelUrl, loadModel: o.loadModel, optIn: o.optIn, lang: o.lang, SpeechRecognition: o.SpeechRecognition };
+                const engineOpts = { modelUrl: o.modelUrl, loadModel: o.loadModel, optIn: o.optIn, lang: o.lang, SpeechRecognition: o.SpeechRecognition, transport: o.transport };
                 let def = null;
                 let id = o.engineId || null;
                 if (id) {

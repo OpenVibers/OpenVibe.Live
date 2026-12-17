@@ -662,6 +662,7 @@
             const session = api.createSession({
                 stream, engineId, lang: (navigator.language || 'en'),
                 optIn: entry.id === 'webspeech',   // the note is on screen; pressing the button is the go-ahead
+                transport: entry.id === 'server' && typeof window.OVLiveCaptionsTransport === 'function' ? window.OVLiveCaptionsTransport(activeId()) : null,
                 modelUrl: cfg.modelUrl, loadModel: cfg.loadModel,
                 onCue: (cue) => {
                     const pv = $('bcs-cap-preview');
