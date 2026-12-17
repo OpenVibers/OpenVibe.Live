@@ -124,6 +124,8 @@ const CHAT_PREVIEW_RELAYS = {
     robotstreamer: { platform: 'rs', color: '#7dd3fc' },
 };
 const CHAT_PREVIEW_ROLE_COLORS = { owner: '#f39c12', admin: '#f39c12', streamer: '#e74c3c', global_mod: '#2ecc71', mod: '#2ecc71', moderator: '#2ecc71', subscriber: '#3498db' };
+const CHAT_PREVIEW_ADMIN_ROLES = new Set(['owner', 'admin']);
+const CHAT_PREVIEW_STAFF_MOD_ROLES = new Set(['global_mod']);
 const CHAT_PREVIEW_COLOR = /^(?:#[0-9a-f]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
 const previewColor = (v) => (typeof v === 'string' && CHAT_PREVIEW_COLOR.test(v.trim()) ? v.trim() : '');
 const previewMs = (v) => {
@@ -180,8 +182,8 @@ function publicChatPreviewMessage(row, opts = {}) {
     const name = previewText(rawName, 80) || 'Anon';
     const badges = [];
     const add = (b) => { if (b && !badges.includes(b)) badges.push(b); };
-    if (role === 'owner' || role === 'admin') add('admin');
-    else if (role === 'global_mod') add('global_mod');
+    if (CHAT_PREVIEW_ADMIN_ROLES.has(role)) add('admin');
+    else if (CHAT_PREVIEW_STAFF_MOD_ROLES.has(role)) add('global_mod');
     const uid = Number(row.user_id) || 0;
     if (role === 'streamer' || (opts.streamerId != null && uid && uid === Number(opts.streamerId))) add('streamer');
     const mods = opts.moderatorIds instanceof Set ? opts.moderatorIds : new Set(Array.isArray(opts.moderatorIds) ? opts.moderatorIds.map(Number) : []);
