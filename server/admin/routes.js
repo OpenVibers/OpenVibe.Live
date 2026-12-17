@@ -1026,8 +1026,15 @@ router.get('/storage/vods', async (req, res) => {
         const limit = Math.min(parseInt(req.query.limit || '100'), 500);
         const offset = parseInt(req.query.offset || '0');
         const out = await mediaClient.listVods({ limit, offset, include_private: 1, sort: req.query.sort, order: req.query.order });
-        const vods = (out?.vods || (Array.isArray(out) ? out : [])).map(v => ({
+        const rows = out?.vods || (Array.isArray(out) ? out : []);
+        // Media stores Live user IDs. Resolve them in one batch, never via a saved handle.
+        // Explicit null tells Network not to try an unverified label if this lookup fails.
+        const labels = require('../auth/request-labels');
+        const ownerId = v => v.app_id == null || v.app_id === mediaClient.MEDIA_APP_ID ? labels.labelUserId(v.user_id) : null;
+        const owners = await labels.verifiedNamesByUserId(rows.map(ownerId)).catch(() => new Map());
+        const vods = rows.map(v => ({
             ...v,
+            owner_display_name: owners.get(ownerId(v))?.display_name || null,
             diskSize: v.file_size || 0,
             fileExists: v.status !== 'failed',
             actualTier: v.storage_provider && v.storage_provider !== 'local' ? v.storage_provider : 'hot',

@@ -1,0 +1,97 @@
+/**
+ * Destination viewer counts through OpenRestream (12-16, the owner: viewers by destination).
+ *
+ * OpenRestream answers, per active destination of a live slot, {platform, viewers, at} (viewers null with a
+ * reason where the platform cannot answer). This module caches that answer 60 seconds per broadcast (the
+ * stream id, never the slot: a restarted slot must not inherit the old broadcast's counts, 12-17), turns it
+ * into viewer-places breakdown entries for platforms the legacy restream list does not already count (so a
+ * platform is never added twice, once per system), and keeps each numeric count as the stream's peak for
+ * that platform — but only from a sample taken inside this broadcast (at >= the stream's start), so a stale
+ * or carried-over sample can never become the new broadcast's peak. OpenRestream being off or down answers
+ * [] (or this broadcast's own last good sample) and the counts Live already has stand.
+ */
+'use strict';
+
+const { placeUrl } = require('../streaming/viewer-places');
+
+const CACHE_MS = 60_000;
+const cache = new Map();   // cache key (stream:<id>, or slot:<id> without one) -> { until, destinations }
+
+/** Epoch ms for a sample/stream timestamp (ISO string or ms number), or null when unreadable. */
+function atMs(v) {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    const t = Date.parse(String(v));
+    return Number.isFinite(t) ? t : null;
+}
+
+const NAMES = { twitch: 'Twitch', kick: 'Kick', youtube: 'YouTube' };
+
+function channelUrl(platform, ref) {
+    if (!ref) return null;
+    if (platform === 'twitch') return `https://twitch.tv/${encodeURIComponent(ref)}`;
+    if (platform === 'kick') return `https://kick.com/${encodeURIComponent(ref)}`;
+    if (platform === 'youtube') return placeUrl('youtube', `https://youtube.com/channel/${ref}`);
+    return null;
+}
+
+/** Breakdown entries for the OpenRestream destinations, skipping platforms already counted elsewhere. */
+function placesFromDestinations(destinations, existingPlatforms = []) {
+    const have = new Set((existingPlatforms || []).map((p) => String(p).toLowerCase()));
+    const out = [];
+    for (const d of destinations || []) {
+        const platform = String(d.platform || '').toLowerCase();
+        if (!['twitch', 'kick', 'youtube', 'custom'].includes(platform)) continue;
+        if (have.has(platform)) continue;
+        have.add(platform);
+        out.push({
+            platform,
+            name: NAMES[platform] || String(d.name || 'Restream').slice(0, 40),
+            count: d.viewers == null ? null : Math.max(0, Math.floor(Number(d.viewers)) || 0),
+            url: channelUrl(platform, d.channel_ref || null),
+        });
+    }
+    return out;
+}
+
+async function destinationsForSlot(managedStreamId, { streamId = null, startedAt = null, injected = null } = {}) {
+    if (!managedStreamId) return [];
+    const client = injected || require('./openre-client');
+    if (!injected && typeof client.enabled === 'function' && !client.enabled()) return [];
+    // Keyed by the broadcast (stream id), not the slot: restarting a slot within the minute must fetch
+    // fresh, never serve the previous broadcast's cached destinations under the new stream (12-17).
+    const key = streamId != null ? `stream:${streamId}` : `slot:${managedStreamId}`;
+    const from = atMs(startedAt);
+    // A sample from before this broadcast started is not this broadcast's audience (a carried-over or
+    // stale upstream answer), whatever cache it arrived in.
+    const belongs = (list) => (from == null ? list : list.filter((d) => { const a = atMs(d && d.at); return a == null || a >= from; }));
+    const t = Date.now();
+    const hit = cache.get(key);
+    if (hit && hit.until > t) return hit.destinations;
+    try {
+        const r = await client.destinationViewers(managedStreamId);
+        const destinations = belongs(r && Array.isArray(r.destinations) ? r.destinations : []);
+        cache.set(key, { until: t + CACHE_MS, destinations });
+        return destinations;
+    } catch {
+        return hit ? hit.destinations : [];
+    }
+}
+
+/** Keep each numeric platform count as the stream's peak there (the dashboard's per-destination peak). */
+async function notePeaks(streamId, destinations, startedAt = null) {
+    if (!streamId || !destinations || !destinations.length) return;
+    const from = atMs(startedAt);
+    const db = require('../db/database');
+    for (const d of destinations) {
+        if (d.viewers == null) continue;
+        // Only a sample from inside this broadcast may set its peak (12-17): a stale or carried-over
+        // count — even a big one — must never become the new broadcast's recorded peak.
+        if (from != null) { const a = atMs(d.at); if (a == null || a < from) continue; }
+        await db.recordDestinationPeak(streamId, String(d.platform || '').toLowerCase(), d.viewers).catch(() => {});
+    }
+}
+
+function _reset() { cache.clear(); }
+
+module.exports = { CACHE_MS, destinationsForSlot, placesFromDestinations, notePeaks, _reset, _atMs: atMs };

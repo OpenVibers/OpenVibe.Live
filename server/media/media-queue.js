@@ -1,4 +1,5 @@
 const db = require('../db/database');
+const { labelUserId, verifiedNamesByUserId } = require('../auth/request-labels');
 const downloader = require('./media-downloader');
 const https = require('https');
 const http = require('http');
@@ -65,6 +66,20 @@ function fetchYouTubeOEmbed(videoId) {
         req.on('error', () => resolve(null));
         req.on('timeout', () => { req.destroy(); resolve(null); });
     });
+}
+
+// The request stores the label it arrived with, which can now belong to someone else.
+// Resolve one batch via immutable Live IDs and unique Network subjects, never by name.
+// A guest, tip alias or unlinked account keeps its original text. Only decorate wire copies.
+async function attachRequesterNames(rows) {
+    const byId = await verifiedNamesByUserId(rows.map(row => row?.user_id));
+    for (const row of rows) {
+        const person = byId.get(labelUserId(row?.user_id));
+        if (!person) continue;
+        // Never publish a former name alongside the current label.
+        if (row.username?.toLowerCase() !== person.username.toLowerCase()) row.username = person.username;
+        row.display_name = person.display_name;
+    }
 }
 
 class MediaQueue {
@@ -659,12 +674,14 @@ class MediaQueue {
         // This state is public (GET /api/media/channel/:username) and broadcast to every viewer in
         // chat. Server file paths and raw yt-dlp errors are not viewer information; nothing renders them.
         const publicRow = (r) => { if (!r) return r; const { file_path, last_error, ...rest } = r; void file_path; return { ...rest, failed: !!last_error }; };
-        return {
+        const state = {
             settings: await this.getSettings(streamerId),
             now_playing: publicRow(await db.getActiveMediaRequestByStreamer(streamerId)),
             queue: (await db.getPendingMediaRequestsByStreamer(streamerId, 50) || []).map(publicRow),
             history: (await db.getRecentMediaRequestsByStreamer(streamerId, 20) || []).map(publicRow),
         };
+        await attachRequesterNames([state.now_playing, ...state.queue, ...state.history]);
+        return state;
     }
 
     /**
@@ -854,9 +871,11 @@ class MediaQueue {
 
     async broadcastNowPlaying(streamerId, request) {
         try {
+            const nowPlaying = request && { ...request };
+            await attachRequesterNames([nowPlaying]);
             await this.broadcast(streamerId, {
                 type: 'media_now_playing',
-                request,
+                request: nowPlaying,
                 timestamp: new Date().toISOString(),
             });
         } catch { /* optional */ }

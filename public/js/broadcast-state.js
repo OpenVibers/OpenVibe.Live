@@ -169,6 +169,7 @@ function startTrackKeepalive(streamId) {
             try { capture = new ImageCapture(nowTrack); } catch { capture = null; }
             lastSuccessfulFrame = Date.now();
             watchdogTriggered = false;
+            lastFrameCount = null;   // the new track's counter starts where it starts; never judged against the old one's
         }
 
         // A phone pauses the camera of a tab in the background: no frames there is expected, and a recovery started

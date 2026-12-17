@@ -4057,7 +4057,7 @@ function _mediaItemHTML(m, pos) {
     // A request that cannot play should say so where it sits, not look like a normal item.
     const problem = (m.download_status === 'failed' || m.status === 'failed')
         ? `<div class="ch-media-problem"><i class="fa-solid fa-triangle-exclamation"></i> ${esc(_mediaShortError(m.last_error))}</div>` : '';
-    return `<div class="ch-media-item">${pos ? `<span class="ch-media-pos">${pos}</span>` : ''}<div class="ch-media-thumb">${thumb}</div><div class="ch-media-meta"><div class="ch-media-title">${esc(m.title || m.input || 'Media')}</div><div class="ch-media-sub muted">${dur ? dur + ' · ' : ''}requested by ${esc(m.username || 'someone')} ${cost}</div>${problem}</div>${controls}</div>`;
+    return `<div class="ch-media-item">${pos ? `<span class="ch-media-pos">${pos}</span>` : ''}<div class="ch-media-thumb">${thumb}</div><div class="ch-media-meta"><div class="ch-media-title">${esc(m.title || m.input || 'Media')}</div><div class="ch-media-sub muted">${dur ? dur + ' · ' : ''}requested by ${esc(m.display_name || m.username || 'someone')} ${cost}</div>${problem}</div>${controls}</div>`;
 }
 // yt-dlp errors are paragraphs; the queue only has room for the part that matters.
 function _mediaShortError(err) {
