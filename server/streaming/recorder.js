@@ -20,6 +20,7 @@
 'use strict';
 const db = require('../db/database');
 const media = require('../media-client');
+const utcTimeline = require('../media-proxy/utc-timeline');
 
 const WEBRTC_PROTOCOLS = new Set(['webrtc', 'browser', 'screen', 'whip']);
 
@@ -223,6 +224,13 @@ class StreamRecorder {
     }
 
     async _createVod(streamId, stream, rec, opts) {
+        // A reconnect can reuse a previously selected VOD mode. Do not admit new
+        // timeline retention after policy was disabled or cannot be verified. The
+        // ordinary recorder still gets its existing visibility fallback.
+        const policy = utcTimeline.enabled() && rec.mode === 'vod' && !rec.clipsOnly &&
+            (rec.type === 'rtmp' || rec.type === 'rtp') &&
+            await utcTimeline.readPolicy(streamId).catch(() => null);
+        const requestTimeline = policy && Number(policy.user_id) === Number(stream.user_id);
         const { id } = await media.createVod({
             title: this._title(stream, opts),
             stream_id: streamId,
@@ -230,12 +238,15 @@ class StreamRecorder {
             managed_stream_id: stream.managed_stream_id || undefined,
             user_id: stream.user_id,
             clips_only: rec.clipsOnly || undefined,
-            visibility: await db.resolveStreamVodVisibility(stream),
+            visibility: requestTimeline ? policy.visibility : await db.resolveStreamVodVisibility(stream),
             meta: {
                 protocol: rec.protocol,
                 mode: rec.mode,
                 clips_only: rec.clipsOnly,
                 part: rec.part,
+                // Only admission intent. The Live stream id and this Media VOD establish lineage;
+                // a verified, sample-aligned Media epoch supplies time. Never send Live's start as an anchor.
+                ...(requestTimeline ? { timeline_v1_requested: true } : {}),
             },
         });
         rec.vodId = id;
