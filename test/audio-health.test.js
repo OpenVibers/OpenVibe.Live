@@ -34,7 +34,7 @@ const segments = (from, to, file, t0, stream, notify) => {
     let i = from;
     while (i <= to) { health.noteSegment(stream, { path: file, endedAtMs: t0 + i * 10000 }, { notify, resolve: resolveLog }); i++; }
 };
-try {
+(async () => { try {
     assert.strictEqual(health.peakDbOfWav(silent), -96, 'digital silence');
     assert.ok(health.peakDbOfWav(loud) > -7, 'a loud tone');
     assert.ok(health.peakDbOfWav(hiss) < health.SILENT_DB, 'a few bits of noise is still silence');
@@ -91,20 +91,34 @@ try {
     segments(0, 7, silent, t0, { id: 4002, user_id: 501, protocol: 'webrtc' }, notify);
     assert.strictEqual(told.length, 3);
     assert.ok(/studio/.test(told[2].message) && !/OBS/.test(told[2].message), 'browser advice');
-    // The key follows the channel username when the row carries one.
-    assert.strictEqual(health.keyOf({ username: 'AlaBen' }, null), 'stream-no-sound:alaben');
-    assert.strictEqual(health.keyOf({ user_id: 77 }, null), 'stream-no-sound:77');
+    // The key is the channel's immutable id, never the (renameable) username.
+    assert.strictEqual(health.keyOf({ user_id: 77, username: 'alaben' }, null), 'stream-no-sound:77');
+    assert.strictEqual(health.keyOf({ user_id: 77, username: 'renamed' }, null), health.keyOf({ user_id: 77, username: 'alaben' }, null), 'a rename cannot move the key');
     // Stream end settles a told alert and forgets the state; an untold stream resolves nothing.
     health._reset();
     segments(0, 7, silent, t0, { id: 7001, user_id: 900, username: 'endedchan', protocol: 'webrtc' }, notify);
     const beforeEnd = resolved.length;
     assert.strictEqual(health.streamEnded(7001, { resolve: resolveLog }), true);
     assert.strictEqual(resolved.length, beforeEnd + 1, 'stream end resolves the keyed alert');
-    assert.strictEqual(resolved[resolved.length - 1].key, 'stream-no-sound:endedchan');
+    assert.strictEqual(resolved[resolved.length - 1].key, 'stream-no-sound:900', 'stream end resolves the id-keyed row, whatever the channel is now called');
     assert.deepStrictEqual(health.stateOf(7001), { state: 'unknown' }, 'the ended stream state is forgotten');
     assert.strictEqual(health.streamEnded(7001, { resolve: resolveLog }), false, 'ending twice resolves nothing more');
     assert.strictEqual(resolved.length, beforeEnd + 1);
     assert.deepStrictEqual(health.stateOf(9999), { state: 'unknown' });
+    // Delayed upsert (M28 review): writes serialize per key, so the resolve issued after recovery
+    // waits for the slow upsert instead of racing it — no active warning survives the recovery.
+    health._reset();
+    const order = [];
+    const slowUpsert = () => new Promise((done) => setTimeout(() => { order.push('upsert'); done(); }, 60));
+    const recordingResolve = () => { order.push('resolve'); };
+    const dstream = { id: 8001, user_id: 321, protocol: 'rtmp' };
+    const dt0 = Date.parse('2026-12-11T16:00:00Z');
+    for (let i = 0; i <= 7; i++) health.noteSegment(dstream, { path: silent, endedAtMs: dt0 + i * 10000 }, { upsert: slowUpsert, resolve: recordingResolve });
+    for (let i = 8; i <= 15; i++) health.noteSegment(dstream, { path: loud, endedAtMs: dt0 + i * 10000 }, { upsert: slowUpsert, resolve: recordingResolve });
+    assert.deepStrictEqual(order, [], 'the resolve is queued behind the in-flight upsert');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepStrictEqual(order, ['upsert', 'resolve'], 'the upsert lands first, then its resolve');
+
 } finally {
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
@@ -119,3 +133,4 @@ assert.ok(/upsertNotification/.test(read('server/streaming/audio-health.js')) &&
 assert.ok(/data-ch-action="stats"/.test(read('public/fragments/channel.html')), 'Stream stats in the ⋯ menu (the gauge steps aside on a phone)');
 assert.ok(/\/health`/.test(read('public/js/stream-player.js')));
 console.log('audio health: silence measured, the streamer told once, the state shown');
+})().catch((e) => { console.error(e); process.exit(1); });

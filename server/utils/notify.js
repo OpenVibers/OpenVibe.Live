@@ -91,7 +91,7 @@ async function _upsertNotification(payload) {
         .then(r => { if (r && !r.ok) console.warn(`[Notify] Upsert failed: ${r.status}`); })
         .catch(err => console.warn('[Notify] Upsert error:', err.message));
 }
-function upsertNotification(payload) { _upsertNotification(payload).catch(err => console.warn('[Notify] Upsert error:', err.message)); }
+function upsertNotification(payload) { return _upsertNotification(payload).catch(err => console.warn('[Notify] Upsert error:', err.message)); }
 
 /** Settle one keyed row for a (LIVE) user: { user_id | network_user_id, key, expires_at? }. A row that
  *  was never created answers 404 on Network — that is fine here, not a failure. */
@@ -103,7 +103,7 @@ async function _resolveNotification(payload) {
         .then(r => { if (r && !r.ok && r.status !== 404) console.warn(`[Notify] Resolve failed: ${r.status}`); })
         .catch(err => console.warn('[Notify] Resolve error:', err.message));
 }
-function resolveNotification(payload) { _resolveNotification(payload).catch(err => console.warn('[Notify] Resolve error:', err.message)); }
+function resolveNotification(payload) { return _resolveNotification(payload).catch(err => console.warn('[Notify] Resolve error:', err.message)); }
 
 // Register this user as having a linked OpenVibe.Live account on openvibe.network so it
 // appears under their Linked Services. Fire-and-forget + deduped per process.

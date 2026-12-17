@@ -45,14 +45,45 @@ function markSent(userId, at) {
     try { fs.writeFileSync(sentFile() + '.new', JSON.stringify(sent)); fs.renameSync(sentFile() + '.new', sentFile()); } catch { /* best effort */ }
 }
 
-/** The keyed row this alert lives in: one per channel (Network's key pattern is lowercase slug-ish). */
+/**
+ * The keyed row this alert lives in: one per channel, keyed on the channel's immutable id (the Live
+ * user id) — never the username, which can be renamed out from under a pending resolve (M28 review).
+ */
 function keyOf(stream, s) {
-    const who = String((stream && (stream.username || stream.user_id)) || (s && (s.username || s.user_id)) || 'channel')
-        .toLowerCase().replace(/[^a-z0-9:._-]+/g, '-').replace(/^-+|-+$/g, '') || 'channel';
-    return `stream-no-sound:${who}`.slice(0, 128);
+    const id = (stream && stream.user_id) || (s && s.user_id);
+    return `stream-no-sound:${id != null ? String(id) : 'channel'}`.slice(0, 128);
 }
-function defaultUpsert(payload) { require('../utils/notify').upsertNotification(payload); }
-function defaultResolve(payload) { require('../utils/notify').resolveNotification(payload); }
+function defaultUpsert(payload) { return require('../utils/notify').upsertNotification(payload); }
+function defaultResolve(payload) { return require('../utils/notify').resolveNotification(payload); }
+
+/**
+ * Keyed writes serialize per key (M28 review): an upsert and the resolve that follows it are posted
+ * in the order they were issued, each waiting for the previous POST to settle — a slow upsert can no
+ * longer land after its resolve and leave an active warning standing after recovery.
+ */
+const _writeChains = new Map();
+function chained(key, fn, payload) {
+    const k = String(key || '');
+    const cur = _writeChains.get(k);
+    const settle = (entry) => { entry.done = true; if (_writeChains.get(k) === entry) _writeChains.delete(k); };
+    if (!cur || cur.done) {
+        // Idle key: send now, synchronously as before. A synchronous finisher leaves no chain behind.
+        let result;
+        try { result = fn(payload); } catch { result = undefined; }
+        if (result && typeof result.then === 'function') {
+            const entry = { done: false, promise: null };
+            entry.promise = result.then(() => settle(entry), () => settle(entry));
+            _writeChains.set(k, entry);
+            return entry.promise;
+        }
+        if (cur) _writeChains.delete(k);
+        return Promise.resolve(result);
+    }
+    const entry = { done: false, promise: null };
+    entry.promise = cur.promise.then(() => fn(payload)).then(() => settle(entry), () => settle(entry));
+    _writeChains.set(k, entry);
+    return entry.promise;
+}
 
 /** The studio's own mic switch (its heartbeat): 'off' when the streamer turned their mic off on purpose. */
 function setMic(streamId, mic, userId) {
@@ -104,9 +135,9 @@ function forgetOld(now, resolveFn) {
  */
 function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, resolve = null } = {}) {
     if (!stream || stream.id == null || peakDb == null) return null;
-    const upsertFn = upsert || notify || defaultUpsert;
-    const resolveFn = resolve || defaultResolve;
-    forgetOld(at, resolveFn);
+    const sendUpsert = (payload) => chained(payload && payload.key, upsert || notify || defaultUpsert, payload);
+    const sendResolve = (payload) => chained(payload && payload.key, resolve || defaultResolve, payload);
+    forgetOld(at, sendResolve);
     const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, told: false, user_id: stream.user_id, username: stream.username || null };
     if (stream.username) s.username = stream.username;
     s.peakDb = peakDb; s.at = at;
@@ -121,7 +152,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             s.alerted = false;   // real sound for a minute, not a blip
             if (wasTold) {
                 s.told = false;
-                try { resolveFn({ user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() }); } catch { /* */ }
+                try { sendResolve({ user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() }); } catch { /* */ }
             }
         }
     }
@@ -140,7 +171,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         console.log(`[AudioHealth] stream ${stream.id}: no sound for ${Math.round((at - s.silentSince) / 1000)} s (peak ${peakDb} dBFS), the streamer is told`);
         s.told = true;
         try {
-            upsertFn({
+            sendUpsert({
                 user_id: stream.user_id, key: keyOf(stream, s), type: 'STREAM_SUMMARY', category: 'stream', severity: 'warning',
                 actions: [{ label: 'Open your studio', url: 'https://openvibe.live/broadcast' }],
                 title: 'Your stream has no sound',
@@ -162,7 +193,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
 function streamEnded(streamId, { resolve = null } = {}) {
     const s = state.get(Number(streamId)) || state.get(streamId);
     if (!s) return false;
-    if (s.told) { try { (resolve || defaultResolve)({ user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } }
+    if (s.told) { try { chained(keyOf(null, s), resolve || defaultResolve, { user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } }
     state.delete(Number(streamId)); state.delete(streamId);
     return true;
 }
