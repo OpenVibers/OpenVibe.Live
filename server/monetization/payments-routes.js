@@ -77,7 +77,10 @@ router.post('/subscribe', requireAuth, money.guardWrite, async (req, res) => {
     const viaPowerchat = provider === 'powerchat' || provider === 'powerchat_site';
     if (!await pay.isEnabled() && !viaPowerchat && provider !== 'bucks') return res.status(403).json({ error: 'Payments are not enabled' });
     if (provider === 'stripe' && !(await pay.offered()).stripe) return res.status(403).json({ error: 'Card subscriptions are not available right now' });
-    const streamer = await db.getUserByUsername(String(req.body.streamer || ''));
+    if (process.env.LIVE_NETWORK_HANDLES === '1' && !req.body.subject_id) {
+        return res.status(409).json({ error: 'Reload this channel to confirm who you are subscribing to.' });
+    }
+    const streamer = await require('../auth/usernames').activeUser(req.body.streamer, req.body.subject_id);
     if (!streamer) return res.status(404).json({ error: 'Streamer not found' });
     if (streamer.id === req.user.id) return res.status(400).json({ error: 'You cannot subscribe to yourself' });
     try {
@@ -109,7 +112,8 @@ router.get('/channel/:username/elsewhere', async (req, res) => {
 // Am I subscribed to this channel? + subscriber count + what Billing charges for tier 1 (the creator's price on VIP,
 // else Billing's default; the site setting only while Billing does not answer).
 router.get('/channel/:username', optionalAuth, async (req, res) => {
-    const streamer = await db.getUserByUsername(req.params.username);
+    res.set('Cache-Control', 'private, no-store');
+    const streamer = await require('../auth/usernames').activeUser(req.params.username);
     if (!streamer) return res.status(404).json({ error: 'Not found' });
     let subscribed = false, subscriberCount = null, billingUnavailable = false, billingPriceCents = null;
     try { ({ subscribed, subscriberCount, priceCents: billingPriceCents } = await billingActions.channelState(streamer, req.user || null, req.headers)); }
@@ -120,6 +124,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
     const feePct = await pay._num('sub_site_route_fee_pct', 10);
     const siteFeeUsd = Math.round(priceUsd * 100 * feePct / 100) / 100;
     res.json({
+        subject_id: await require('../auth/identity-sync').subjectOf(streamer.id),
         subscribed, subscriberCount, priceUsd, ...(billingUnavailable ? { unavailable: true } : {}),
         powerchat: { ...powerchat, feePct, siteFeeUsd, siteTotalUsd: Math.round((priceUsd + siteFeeUsd) * 100) / 100 },
     });

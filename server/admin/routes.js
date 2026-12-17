@@ -190,32 +190,9 @@ router.put('/users/:id', async (req, res) => {
             }
             updates.push('max_managed_streams = ?'); params.push(parsed);
         }
-        if (username) {
-            // Validate username format (same rules as registration)
-            username = String(username).trim();
-            if (username.length < 3 || username.length > 24) {
-                return res.status(400).json({ error: 'Username must be 3-24 characters' });
-            }
-            if (!/^[a-zA-Z0-9_]+$/.test(username)) {
-                return res.status(400).json({ error: 'Username can only contain letters, numbers, and underscores' });
-            }
-            if (/^anon\d*$/i.test(username)) {
-                return res.status(400).json({ error: 'That username is reserved for anonymous users' });
-            }
-            // Check uniqueness (case-insensitive)
-            const existing = await db.getUserByUsername(username);
-            if (existing && String(existing.id) !== String(req.params.id)) {
-                return res.status(409).json({ error: 'Username already taken' });
-            }
-            updates.push('username = ?'); params.push(username);
-        }
-        if (display_name) {
-            // Sanitize display name — strip HTML + dangerous chars
-            display_name = display_name.replace(/<[^>]*>/g, '').replace(/[\\`'"<>(){};:/\[\]]/g, '').replace(/\s+/g, ' ').trim();
-            if (display_name.length < 1 || display_name.length > 60) {
-                return res.status(400).json({ error: 'Display name must be 1-60 characters' });
-            }
-            updates.push('display_name = ?'); params.push(display_name);
+        if ((username !== undefined && username !== target.username)
+            || (display_name !== undefined && display_name !== target.display_name)) {
+            return res.status(409).json({ code: 'identity.network_required', error: 'Manage usernames and capitalization on OpenVibe.Network.' });
         }
 
         if (updates.length > 0) {
@@ -766,7 +743,7 @@ router.post('/moderators', async (req, res) => {
         const { username } = req.body;
         if (!username) return res.status(400).json({ error: 'Username is required' });
 
-        const user = await db.getUserByUsername(username);
+        const user = await require('../auth/usernames').activeUser(username, req.body.subject_id);
         if (!user) return res.status(404).json({ error: 'User not found' });
         if (user.role === 'admin') return res.status(400).json({ error: 'Cannot change admin role' });
         if (user.role === 'global_mod') return res.status(400).json({ error: 'User is already a global moderator' });
@@ -828,7 +805,7 @@ router.post('/admins', permissions.requireOwner, async (req, res) => {
     try {
         const { username } = req.body;
         if (!username) return res.status(400).json({ error: 'Username is required' });
-        const user = await db.getUserByUsername(username);
+        const user = await require('../auth/usernames').activeUser(username, req.body.subject_id);
         if (!user) return res.status(404).json({ error: 'User not found' });
         if (user.role === 'admin') return res.status(400).json({ error: 'User is already an admin' });
         await db.run("UPDATE users SET role = 'admin' WHERE id = ?", [user.id]);
@@ -877,6 +854,7 @@ router.get('/verification-keys', async (req, res) => {
 // ── Generate Key ─────────────────────────────────────────────
 router.post('/verification-keys', async (req, res) => {
     try {
+        if (process.env.LIVE_NETWORK_HANDLES === '1') return res.status(410).json({ error: 'Manage protected usernames on OpenVibe.Network.' });
         const { target_username, note } = req.body;
         if (!target_username) {
             return res.status(400).json({ error: 'Target username is required' });

@@ -31,7 +31,7 @@ function configured() { return Boolean(CLIENT_SECRET); }
 /** Bearer headers for another service. Throws when no token can be had. */
 async function serviceHeaders(audience) {
     const c = clientFor(audience);
-    if (!c) throw new Error('OV_OAUTH_CLIENT_SECRET is not set');
+    if (!c) throw Object.assign(new Error('OV_OAUTH_CLIENT_SECRET is not set'), { code: 'LIVE_NETWORK_UNCONFIGURED' });
     return c.authHeaders();
 }
 function invalidate(audience) { const c = _clients.get(audience); if (c) c.invalidate(); }

@@ -4807,30 +4807,6 @@ function ctxViewAnonLogs(anonId) {
     openChatLogsModal(anonId, null, { anon: anonId });
 }
 
-async function ctxRenameUsername(username, userId) {
-    dismissContextMenu();
-    const newUsername = prompt(`Rename username for @${username}:`, username);
-    if (newUsername == null || !newUsername.trim()) return;
-    try {
-        await api(`/admin/users/${userId}`, { method: 'PUT', body: { username: newUsername.trim() } });
-        toast(`Username changed: @${username} to @${newUsername.trim()}`, 'success');
-    } catch (err) {
-        toast('Failed to rename username: ' + (err.message || 'unknown error'), 'error');
-    }
-}
-
-async function ctxRenameDisplayName(username, userId, currentDisplay) {
-    dismissContextMenu();
-    const newName = prompt(`Rename display name for @${username}:`, currentDisplay || username);
-    if (newName == null || !newName.trim()) return;
-    try {
-        await api(`/admin/users/${userId}`, { method: 'PUT', body: { display_name: newName.trim() } });
-        toast(`Display name changed: @${username} to ${newName.trim()}`, 'success');
-    } catch (err) {
-        toast('Failed to rename display name: ' + (err.message || 'unknown error'), 'error');
-    }
-}
-
 /**
  * Can the current user moderate the chat stream they're viewing?
  * Checks global mod capability OR stream ownership.

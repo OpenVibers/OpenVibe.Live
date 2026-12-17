@@ -180,7 +180,10 @@ async function check(name, fn) {
         const d = h.json.transactions.find((t) => t.type === 'donation');
         assert.strictEqual(d.from_user_id, 2); assert.strictEqual(d.to_username, 'bob');
         assert.strictEqual(d.label, 'for a tip to @bob', 'the reason is a sentence, not a type');
-        assert.strictEqual(d.subject.url, 'https://openvibe.live/@bob', 'and links to the creator');
+        assert.strictEqual(d.subject.url, `https://openvibe.live/u/${SID.bob}`, 'and links to the creator by subject');
+        const incoming = await call('GET', '/api/funds/history', 3);
+        const tip = incoming.json.transactions.find((t) => t.type === 'donation');
+        assert.strictEqual(tip.subject.url, `https://openvibe.live/u/${SID.ann}`, 'incoming links use the donor subject');
     });
 
     await check('cashout request → POST /cashouts (cashout.request); approving/denying is not Live\'s any more', async () => {
@@ -338,6 +341,14 @@ async function check(name, fn) {
         r = await call('POST', '/api/payments/bucks/checkout', 2, { provider: 'stripe', bucks: 500 });
         assert.strictEqual(r.status, 200, r.text);
         assert.match(r.json.url, /^https:\/\/checkout\.test\/pi_/);
+        r = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'stripe' });
+        assert.strictEqual(r.status, 200, r.text);
+        const sub = lastCall().body;
+        assert.strictEqual(sub.streamer.id, SID.bob);
+        for (const intent of ['success', 'cancel']) {
+            const url = new URL(sub[intent + '_url']);
+            assert.strictEqual(url.pathname + url.search, `/u/${SID.bob}?sub=${intent}`);
+        }
         r = await call('POST', '/api/payments/bucks/checkout', 2, { provider: 'crypto', bucks: 500 });
         assert.strictEqual(lastCall().body.provider, 'nowpayments');
         await db.setSetting('payments_enabled', 'false');

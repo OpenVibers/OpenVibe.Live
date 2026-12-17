@@ -85,6 +85,7 @@ function _feedPerson(p) {
     if (!p || typeof p !== 'object' || !p.username) return null;
     const out = {};
     for (const k of FEED_PERSON_FIELDS) out[k] = p[k] == null ? null : String(p[k]);
+    if (/^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(p.subject_id || '')) out.subject_id = p.subject_id;
     return out;
 }
 
@@ -100,6 +101,9 @@ function publicFeedItem(item) {
         else if (type === 'number') out[k] = Number.isFinite(Number(v)) ? Number(v) : 0;
         else if (type === 'boolean') out[k] = !!v;
         else out[k] = String(v);
+    }
+    for (const key of ['creator_subject_id', 'channel_subject_id']) {
+        if (typeof item[key] === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(item[key])) out[key] = item[key];
     }
     out.channel = _feedPerson(item.channel);
     if (item.by !== undefined) out.by = _feedPerson(item.by);

@@ -22,20 +22,22 @@ const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const BATCH = 500;
 const _known = new Map();   // live user id -> subject id already stored
 
-/** Store the token's subject id for this Live user (only writes when it changes). */
+/** Fill an empty subject link; never repoint an existing account. */
 async function noteSubject(liveUserId, networkUserId, subjectId) {
     if (!liveUserId || !SUBJECT_RE.test(String(subjectId || ''))) return;
     if (_known.get(liveUserId) === subjectId) return;
     try {
-        await db.getDb().prepare("UPDATE linked_accounts SET subject_id = ? WHERE service = 'network' AND user_id = ? AND service_user_id = ? AND (subject_id IS NULL OR subject_id != ?)")
+        const result = await db.getDb().prepare(`UPDATE linked_accounts SET subject_id = ?
+            WHERE service = 'network' AND user_id = ? AND service_user_id = ? AND subject_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM linked_accounts other WHERE other.service = 'network' AND other.subject_id = ?)`)
             .run(subjectId, liveUserId, String(networkUserId), subjectId);
-        _known.set(liveUserId, subjectId);
+        if (result.changes) _known.set(liveUserId, subjectId);
     } catch (err) { console.warn('[Identity] subject note failed:', err.message); }
 }
 
 /** Subject id for a Live user id, if Network has told us (via a token) yet. */
 async function subjectOf(liveUserId) {
-    const row = await db.getDb().prepare("SELECT subject_id FROM linked_accounts WHERE service = 'network' AND user_id = ?").get(liveUserId);
+    const row = await db.getDb().prepare("SELECT min(subject_id) AS subject_id FROM linked_accounts WHERE service = 'network' AND user_id = ? HAVING count(*) = 1").get(liveUserId);
     return row ? row.subject_id || null : null;
 }
 

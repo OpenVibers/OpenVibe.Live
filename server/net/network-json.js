@@ -17,16 +17,20 @@ function client() {
     const principal = require('./network-principal');
     const base = String(process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
     return {
-        async json({ path, method = 'GET', query, json }) {
-            const headers = await principal.headersFor(path);
+        async json({ path, method = 'GET', query, json, timeoutMs = 15_000, expectedStatus }) {
             const q = query ? `?${new URLSearchParams(query)}` : '';
-            const res = await fetch(`${base}${path}${q}`, {
+            const send = async () => fetch(`${base}${path}${q}`, {
                 method,
-                headers: { 'Content-Type': 'application/json', ...headers },
+                headers: { 'Content-Type': 'application/json', ...await principal.headersFor(path) },
                 ...(json === undefined ? {} : { body: JSON.stringify(json) }),
-                signal: AbortSignal.timeout(15_000),
+                signal: AbortSignal.timeout(timeoutMs), cache: 'no-store', redirect: 'error',
             });
-            if (!res.ok) {
+            let res = await send();
+            if (res.status === 401 && method === 'GET') {
+                principal.tokenRejected('401');
+                res = await send();
+            }
+            if (!res.ok || (expectedStatus != null && res.status !== expectedStatus)) {
                 const err = new Error(`Network ${path} answered ${res.status}`);
                 err.status = res.status;
                 throw err;
