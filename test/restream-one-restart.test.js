@@ -18,7 +18,7 @@ childProcess.spawn = () => {
     proc.stderr = new EventEmitter(); proc.stderr.destroy = () => {};
     proc.stdin = { end() {}, destroy() {} };
     proc.killed = false;
-    proc.kill = () => { if (!proc.killed) { proc.killed = true; setImmediate(() => proc.emit('close', null)); } return true; };
+    proc.kill = () => { if (!proc.killed) { proc.killed = true; setImmediate(() => { proc.emit('exit', null, null); proc.emit('close', null); }); } return true; };
     spawned.push(proc);
     return proc;
 };

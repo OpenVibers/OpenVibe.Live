@@ -680,6 +680,33 @@ class WebRTCSFU extends EventEmitter {
     }
 
     /**
+     * Bytes each open producer of one kind has received, oldest producer first (Map id → { kind, bytes, paused,
+     * iceState, dtlsState }). Two readings a moment apart tell which producer is really sending: a broadcaster that
+     * reconnects leaves its old producers open on a dead transport for a while, so "the newest one open" is then the
+     * wrong answer (stream 3400, 2026-12-16: a restream sat on a producer that sent nothing). A producer that closes
+     * while its stats are read is left out. Empty for a room that does not exist.
+     */
+    async producerBytesById(roomId, kind) {
+        const out = new Map();
+        const room = this.rooms.get(roomId);
+        if (!room) return out;
+        for (const [id, { producer, peerId, transportId }] of room.producers) {
+            if (!producer || producer.closed || producer.kind !== kind) continue;
+            let bytes = 0;
+            try { for (const st of await producer.getStats()) bytes += Number(st.byteCount) || 0; } catch { continue; }
+            const transport = room.transports.get(`${peerId}-${transportId}`);
+            out.set(id, {
+                kind: producer.kind,
+                bytes,
+                paused: !!producer.paused,
+                iceState: transport ? transport.iceState : 'no-transport',
+                dtlsState: transport ? transport.dtlsState : 'no-transport',
+            });
+        }
+        return out;
+    }
+
+    /**
      * What the SFU really receives from a room's broadcaster, per kind (plan L23 R2): whether a producer exists, the
      * bytes it has received so far (mediasoup Producer.getStats byteCount, summed over its streams; the caller turns
      * two readings into a bitrate) and its score (0-10, the lowest of its streams). The studio trusts this over the
