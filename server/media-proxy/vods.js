@@ -695,6 +695,14 @@ router.get('/:id', optionalAuth, async (req, res) => {
         } catch { /* */ }
 
         vod.comment_count = comments;
+        // Project the Media object id (M41): Media's legacy projection omits it, but caption/AI
+        // consumers downstream (OpenVibe.Video) need the authoritative med_ id under the same
+        // visibility gate this handler already applied. Fail-soft: absent when unresolvable.
+        try {
+            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vod.id}`, { timeoutMs: 2000 });
+            const oid = obj && (obj.id || obj.object_id);
+            if (typeof oid === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(oid)) vod.object_id = oid;
+        } catch { /* best-effort projection */ }
         // The one view store (Media, POST /api/v1/views): views and engaged viewers for this recording page.
         // Views (Task 14): public counts for everyone; the owner's own recording also gets real numbers under
         // views_real (counts.real never leaves the server).
