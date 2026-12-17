@@ -10,6 +10,7 @@
 const db = require('../db/database');
 const ai = require('./ai-analysis');
 const contentLabels = require('../labels');
+const titleSources = require('../streaming/auto-title-sources');
 
 let vision = null;
 try { vision = require('./stream-vision'); } catch { /* optional */ }
@@ -79,8 +80,10 @@ function _stableThumb(url) {
 async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } = {}) {
     let image = null;
     if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ } }
+    const frameObservedAt = image ? Date.now() : null;
     if (!image) {
-        // Fall back to the freshest thumbnail file on disk.
+        // Fall back to the freshest thumbnail file on disk. These bytes have no verified
+        // observation clock and must never trigger an auto-title decision.
         try {
             const thumbSvc = require('../media-proxy/live-thumbs');
             const st = thumbSvc.getStreamThumbnailState && await thumbSvc.getStreamThumbnailState(stream.id);
@@ -147,11 +150,16 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
     try {
-        await db.addStreamMemory({
+        const stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
             description: memDesc, tags: r.tags, thumbnail_url: await _persistMomentFrame(image, stream.id, offset) || _stableThumb(stream.thumbnail_url),
             transcript_json: heardSegments,
         });
+        if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
+            // No combined memory text: only the fresh vision observation is a frame source.
+            titleSources.frame(db.getDb(), { streamId: stream.id, rowId: stored.lastInsertRowid,
+                observedAtMs: frameObservedAt, tags: r.tags, description: r.description });
+        }
         // Labels from what this frame shows and what was said (2026-11-13: the AI infers them; they apply to this live
         // session at once). A label is a viewer's choice, never a takedown: it blurs or hides only for people who asked.
         try { await db.inferStreamContentLabels(stream.id, contentLabels.suggestFrom({ description: r.description, transcript: heardClean })); } catch (e) { console.warn('[AI-Labels] not stored:', e.message); }
