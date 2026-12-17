@@ -397,6 +397,14 @@ router.get('/:id', optionalAuth, async (req, res) => {
             }
         }
 
+        // Project the Media object id (M41, as the VOD detail): consumers downstream need the
+        // authoritative med_ id under the same visibility gate already applied above.
+        try {
+            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`);
+            const oid = obj && (obj.id || obj.object_id);
+            if (typeof oid === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(oid)) clip.object_id = oid;
+        } catch { /* best-effort projection */ }
+
         res.json({ clip });
     } catch {
         res.status(500).json({ error: 'Failed to get clip' });
