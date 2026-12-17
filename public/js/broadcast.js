@@ -2880,12 +2880,17 @@ function startHeartbeat(streamId) {
     const sid = ss.streamData.id;
     ss.heartbeatInterval = setInterval(async () => {
         try {
+            // The mic switch rides along (12-17): a stream that is quiet because its streamer muted their mic is not told
+            // it has no sound. 'none' when there is no audio track at all.
+            const tracks = (ss.localStream && ss.localStream.getAudioTracks) ? ss.localStream.getAudioTracks() : [];
+            const mic = !tracks.length ? 'none' : tracks.every((t) => !t.enabled) ? 'off' : 'on';
             const res = await fetch(`/api/streams/${sid}/heartbeat`, {
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${localStorage.getItem('token')}`,
                     'Content-Type': 'application/json',
                 },
+                body: JSON.stringify({ mic }),
             });
             if (!res.ok) {
                 // Server might be restarting — retry several times before giving up.

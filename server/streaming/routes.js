@@ -2808,6 +2808,10 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 router.post('/:id/heartbeat', requireAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
+        // The studio's mic switch (12-17): quiet on purpose is not "no sound".
+        if (stream && req.body && typeof req.body.mic === 'string' && Number(stream.user_id) === Number(req.user && req.user.id)) {
+            try { require('./audio-health').setMic(stream.id, req.body.mic, stream.user_id); } catch { /* never blocks the heartbeat */ }
+        }
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
         if (stream.user_id !== req.user.id) {
             return res.status(403).json({ error: 'Not your stream' });
