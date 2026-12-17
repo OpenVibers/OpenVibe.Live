@@ -23,18 +23,19 @@ async function liveCounts(ls) {
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId);
     // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
     // restream list does not already count join ext.breakdown (never the same platform twice, so no surface
-    // double-counts), and every numeric count is kept as this stream's peak there. Cached 60 s in
-    // destination-viewers; OpenRestream off or down adds none and the count without it stands.
+    // double-counts), and every numeric count from inside this broadcast is kept as this stream's peak there.
+    // Cached 60 s per broadcast in destination-viewers (stream id, started_at sample gate, 12-17);
+    // OpenRestream off or down adds none and the count without it stands.
     try {
         const destViewers = require('../openre/destination-viewers');
-        const destinations = await destViewers.destinationsForSlot(slotId);
+        const destinations = await destViewers.destinationsForSlot(slotId, { streamId: ls.id, startedAt: ls.started_at });
         if (destinations.length) {
             const extra = destViewers.placesFromDestinations(destinations, (ext.breakdown || []).map((b) => b.platform));
             if (extra.length) {
                 ext.breakdown = [...(ext.breakdown || []), ...extra];
                 ext.total = (Number(ext.total) || 0) + extra.reduce((n, p) => n + (p.count || 0), 0);
             }
-            await destViewers.notePeaks(ls.id, destinations);
+            await destViewers.notePeaks(ls.id, destinations, ls.started_at);
         }
     } catch { /* OpenRestream is optional */ }
     let sockets = 0;
