@@ -187,7 +187,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(b.slice(clipsAt, aiAt).includes('clipped by Bob'));
         assert.ok(b.slice(aiAt).includes('Chat lost it') && b.slice(aiAt).includes('AI clip'));
         const list = ldOf((await get('/@alice')).body).find((n) => n['@type'] === 'ItemList');
-        assert.strictEqual(list.itemListElement.length, 12);
+        assert.strictEqual(list.itemListElement.length, 14);
     });
 
     await check('channel rails contain twelve server-rendered links and ItemLists for each content type', async () => {
@@ -197,7 +197,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(rail('ch-clips-of-grid').includes('Bob clipped the saw'));
         assert.ok(rail('ch-pastes-grid').includes('Alice notes'), rail('ch-pastes-grid').slice(0, 320));
         assert.ok(html.includes('href="/@alice?section=pastes"'));
-        assert.ok(ldOf(html).filter((node) => node['@type'] === 'ItemList').length >= 3);
+        assert.strictEqual(ldOf(html).filter((node) => node['@type'] === 'ItemList').length, 1, 'one ItemList per page, not one per rail');
     });
 
     await check('full lists are server-rendered, paginated and self-canonical', async () => {

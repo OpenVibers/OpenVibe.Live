@@ -1299,6 +1299,7 @@ class RestreamManager extends EventEmitter {
         const dests = await db.getRestreamDestinationsForSlot(userId, managedStreamId || null) || [];
         const breakdown = [];
         let total = 0;
+        let complete = true;
         for (const d of dests) {
             if (!d.enabled) continue;
             const count = this.getCachedViewerCount(d.id);
@@ -1311,9 +1312,10 @@ class RestreamManager extends EventEmitter {
             } else if (platformLive === true || (platformLive == null && this._restreamLiveTo(d.id))) {
                 // Live on the platform, which gives no viewer count (YouTube without an API key, Kick without OAuth).
                 breakdown.push({ ...place, count: null });
+                complete = false;
             }
         }
-        return { total, breakdown };
+        return { total, breakdown, complete };
     }
 
     /** Whether a restream session to this destination is sending now. */
