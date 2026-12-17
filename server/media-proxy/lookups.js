@@ -125,16 +125,22 @@ async function publicVodsForStreams(streamIds, opts = {}) {
  * vod_preview_webm_url),
  * which getRecentStreams used to join from the local table. A public VOD or nothing: never the id
  * or thumbnail of a private or unlisted one.
+ *
+ * `vod_duration` is the whole recording: every part's length added up, not only the first part's. A stream recorded in
+ * parts (a reconnect, a camera switch, rolls the recording to a new part) showed its first part's length on the home's
+ * card: stream 3344 was 2:36 long, recorded as 0:58 + 0:07 + 0:24, and the card said 0:58 (12-17, the X8 audit). The
+ * first part is still the one that opens; once Media has joined the parts it plays all of them.
  */
 async function attachPublicVods(streams) {
     const list = Array.isArray(streams) ? streams : [];
-    const vods = await publicVodsForStreams(list.map((s) => s && s.id));
+    const parts = await module.exports.publicPartsForStreams(list.map((s) => s && s.id));
     for (const s of list) {
-        const v = vods.get(Number(s.id)) || null;
+        const all = parts.get(Number(s.id)) || [];
+        const v = all[0] || null;
         s.vod_id = v ? v.id : null;
         s.vod_is_public = v ? 1 : null;
         s.vod_thumbnail_url = v ? media.publicUrl(v.thumbnail_url) : null;
-        s.vod_duration = v ? (Number(v.duration_seconds ?? v.duration) || 0) : null;
+        s.vod_duration = v ? all.reduce((n, p) => n + (Number(p.duration_seconds ?? p.duration) || 0), 0) : null;
         // The recording's six-second preview (Media's preview.make, ask 355), for the card's moving preview.
         s.vod_preview_url = v && v.preview_url ? media.publicUrl(v.preview_url) : null;
         s.vod_preview_webm_url = v && v.preview_webm_url ? media.publicUrl(v.preview_webm_url) : null;

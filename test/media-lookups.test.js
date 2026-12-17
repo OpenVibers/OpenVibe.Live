@@ -164,6 +164,22 @@ async function check(name, fn) {
         assert.ok('vod_duration' in row);
     });
 
+    await check('the tile length is every part of the recording; the first part is still the one that opens', async () => {
+        // A stream recorded in two parts (a reconnect rolls the recording to a new part): the home's card must not show
+        // the first part's length alone (12-17, the X8 audit: 2:36 recorded as 0:58 + 0:07 + 0:24, shown as 0:58).
+        VODS.push({ id: 9, user_id: 3, stream_id: s1, managed_stream_id: msA, visibility: 'public', is_public: true, view_count: 0, created_at: day(3), thumbnail_url: 'https://media.test/t/9.jpg', duration_seconds: 20.5 });
+        try {
+            const [row] = await lookups.attachPublicVods([{ id: s1 }]);
+            assert.strictEqual(row.vod_id, 9, 'the first part is the one that opens');
+            assert.strictEqual(row.vod_duration, 80.5, '0:20 + 1:00, not the first part alone');
+            assert.ok(asked.some((q) => q.kind === 'vods' && q.stream_id === s1 && q.include_parts === 1), 'every part is asked for');
+            const [one] = await lookups.attachPublicVods([{ id: s2 }]);
+            assert.strictEqual(one.vod_duration, 0, 'a recording with no length stays at zero');
+            const [none] = await lookups.attachPublicVods([{ id: 987654 }]);
+            assert.deepStrictEqual([none.vod_id, none.vod_is_public, none.vod_duration], [null, null, null], 'no recording: nulls');
+        } finally { VODS.pop(); }
+    });
+
     await check('workspace history: each session gets its VOD (private included, owner only)', async () => {
         const r = await call('GET', `/api/streams/managed/${msA}/history`, 3);
         assert.strictEqual(r.status, 200);
