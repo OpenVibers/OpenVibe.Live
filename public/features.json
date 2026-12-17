@@ -339,6 +339,7 @@
         "/js/broadcast-devices.js",
         "/js/call.js",
         "/js/broadcast-workspace.js",
+        "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",
         "/shared/ov-float.js",
