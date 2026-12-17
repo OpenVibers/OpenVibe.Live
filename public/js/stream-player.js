@@ -710,6 +710,7 @@ let dvrState = {
     gaps: null,          // D17 snapshot gaps on the object (elapsed ms + reason, M27)
     markers: null,       // D17 snapshot markers on the object (elapsed ms + kind, M27)
     framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
+    framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
     earlier: [],         // finished parts before the recording one: [{ vodId, at, end, src, hls }] (at/end: stream seconds)
@@ -2958,6 +2959,7 @@ async function pollDVR(streamId) {
                     dvrState.gaps = null;
                     dvrState.markers = null;
                     dvrState.framesPreloaded = new Set();
+                    dvrState.framesRetry = null;
                     if (framesUrl) _loadDvrFrames();
                 }
             } catch {}
@@ -3124,7 +3126,9 @@ function _dvrFramesCell(elapsedMs, paused) {
     // The snapshot's own ranges when Media sent them (a restarted recording is parts with gaps
     // between: a moment in a gap must not resolve to a frame across it); the whole-object span
     // only as the fallback for an older snapshot.
-    const ranges = dvrState.ranges && dvrState.ranges.length ? dvrState.ranges
+    // Confirmed-empty ranges (the snapshot sent ranges: []) stay empty — the whole-object span is
+    // only the fallback for an UNKNOWN snapshot (null), never a licence to resolve across gaps.
+    const ranges = Array.isArray(dvrState.ranges) ? dvrState.ranges
         : dvrState.duration > 0 ? [{ from: 0, to: dvrState.duration * 1000 }] : undefined;
     if (paused && OT.frameUrlFor) {
         const u = OT.frameUrlFor(fr, elapsedMs, ranges);
@@ -3175,13 +3179,29 @@ function _ensureOvTimeline() {
     document.head.appendChild(sc);
 }
 
-async function _loadDvrFrames(retryPending = true) {
+const _DVR_FRAMES_BACKOFF = [2000, 5000, 15000, 30000, 60000];
+
+/**
+ * Retry the frames fetch for the ACTIVE object with bounded backoff (re-check): a failed or pending
+ * answer retries the same URL (2s…60s, then stops), always re-checking that this URL is still the
+ * active object's — switching recordings resets the tracker with the rest of the frames state.
+ */
+function _scheduleDvrFramesRetry(url) {
+    if (!dvrState.framesRetry || dvrState.framesRetry.url !== url) dvrState.framesRetry = { url, n: 0 };
+    const cur = dvrState.framesRetry;
+    if (cur.n >= _DVR_FRAMES_BACKOFF.length) return;
+    const delay = _DVR_FRAMES_BACKOFF[cur.n++];
+    setTimeout(() => { if (dvrState.framesUrl === url) _loadDvrFrames(); }, delay);
+}
+
+async function _loadDvrFrames() {
     const url = dvrState.framesUrl;
     if (!url) return;
     _ensureOvTimeline();
     try {
         const r = await fetch(url, { headers: { accept: 'application/json' } });
-        if (!r.ok || dvrState.framesUrl !== url) return;
+        if (dvrState.framesUrl !== url) return;
+        if (!r.ok) { _scheduleDvrFramesRetry(url); return; }
         const body = await r.json();
         if (dvrState.framesUrl !== url || !body) return;
         if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
@@ -3199,8 +3219,12 @@ async function _loadDvrFrames(retryPending = true) {
             dvrState.markers = body.markers.filter((m) => m && Number.isFinite(+m.at_ms))
                 .map((m) => ({ at_ms: +m.at_ms, ...(m.kind ? { kind: String(m.kind) } : {}), ...(m.label || m.title ? { label: String(m.label || m.title) } : {}) }));
         }
-        if (retryPending && dvrState.frames && dvrState.frames.status === 'pending') setTimeout(() => _loadDvrFrames(false), 30000);
-    } catch { /* no index yet: previews show the time */ }
+        if (dvrState.frames && dvrState.frames.status === 'pending') _scheduleDvrFramesRetry(url);
+        else if (dvrState.framesRetry && dvrState.framesRetry.url === url) dvrState.framesRetry = null;
+    } catch {
+        // Transient failure: bounded-backoff retry on the same active URL, never a dead end.
+        if (dvrState.framesUrl === url) _scheduleDvrFramesRetry(url);
+    }
 }
 
 const _DVR_GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
