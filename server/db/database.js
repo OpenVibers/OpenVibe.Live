@@ -894,19 +894,28 @@ async function countStreamMemoriesByUser(userId) {
  * Bulk-insert timeline rows.
  * @param {Array<{stream_id,user_id?,vod_id?,kind,start_sec,end_sec?,text?,label?,confidence?}>} rows
  */
-async function addTimelineEvents(rows) {
+async function addTimelineEvents(rows, { onCommitted = null } = {}) {
     if (!Array.isArray(rows) || !rows.length) return 0;
+    const notify = typeof onCommitted === 'function';
     const stmt = db.prepare(`INSERT INTO stream_timeline_events
         (stream_id, user_id, vod_id, kind, start_sec, end_sec, text, label, confidence, lang, text_en)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${notify ? ' RETURNING id' : ''}`);
     const tx = async (list) => await db.tx(async () => {
+        const soundReceipts = [];
         for (const r of list) {
             if (!r || !r.stream_id || !r.kind || r.start_sec == null) continue;
-            await stmt.run(r.stream_id, r.user_id || null, r.vod_id || null, r.kind,
+            const stored = await stmt.run(r.stream_id, r.user_id || null, r.vod_id || null, r.kind,
                 Number(r.start_sec) || 0, r.end_sec == null ? null : Number(r.end_sec),
                 r.text || null, r.label || null, r.confidence == null ? null : Number(r.confidence),
                 r.lang || null, r.text_en || null);
+            if (notify && stored.changes && r.kind === 'sound') {
+                // Only classifier metadata crosses the optional seam, never speech, text, user IDs or media URLs.
+                soundReceipts.push({ id: stored.lastInsertRowid, kind: r.kind, label: r.label, confidence: r.confidence });
+            }
         }
+        if (soundReceipts.length) db.afterCommit(() => {
+            Promise.resolve().then(() => onCommitted(soundReceipts)).catch(() => {});
+        });
     });
     try { await tx(rows); return rows.length; } catch { return 0; }
 }

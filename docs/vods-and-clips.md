@@ -88,6 +88,13 @@ the stream's history and plays an earlier part from its own VOD when you seek in
 Rewinding across a phone turn shows each stretch at its own shape: Media's DVR playlist starts a new period, with its
 own init segment, at each change of shape.
 
+Only what can really be played is offered. The recording part is measured by its own DVR playlist (what Media has
+indexed so far), never by the recorder's wall clock, and until that playlist has been read nothing past the recording's
+start can be landed in. An earlier part needs a URL the history gave this viewer and a known end — the history's own,
+or the length of its finished recording (`GET /api/vods/:id/live-info`) — and nothing is guessed: a part without either
+stays on the bar as a darker stretch with nothing to play, and a seek aimed there goes on to the start of the next part
+that can be played.
+
 ## A stream's history
 
 While a stream is live, Live keeps what happened to it, in stream time (seconds since it started), in

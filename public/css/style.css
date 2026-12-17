@@ -2187,6 +2187,25 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     height: 100%; background: rgba(255,255,255,0.15);
     border-radius: 2px; width: 0%;
 }
+/* What the recording does not have yet (its DVR playlist's end → the live edge): drawn apart, never landed in. */
+.dvr-progress-pending {
+    position: absolute; top: 0; bottom: 0; left: 100%; width: 0;
+    border-radius: 0 2px 2px 0;
+    background: repeating-linear-gradient(135deg, rgba(255,255,255,0.62) 0 3px, rgba(255,255,255,0.2) 3px 6px);
+    pointer-events: none;
+}
+.dvr-progress-pending[hidden] { display: none; }
+/* A part of the stream with nothing to play (no URL for this viewer, or no end that can be verified): drawn apart
+   from the fill, never landed in; a seek aimed there goes to the next part that can be played. */
+.dvr-progress-missing {
+    position: absolute; inset: 0;
+    pointer-events: none;
+}
+.dvr-progress-missing > div {
+    position: absolute; top: 0; bottom: 0;
+    background: rgba(0,0,0,0.5);
+}
+.dvr-progress-missing[hidden] { display: none; }
 /* DVR in non-live (rewound) mode: use accent color instead of red */
 
 .dvr-time-display {

@@ -140,6 +140,51 @@ const run = (over = {}) => ({ id: 'run_01JAB2C3D4E5F6G7H8J9K0MNPA', status: 'suc
     assert.strictEqual(r.provider, 'openvibe-ai');
     assert.strictEqual(svc.workflowFor('something_new'), 'live.complete', 'unknown kinds still have a workflow');
 
+    // A scheduled title admits exactly one provider run even when Live refreshes its service token or
+    // the same durable key is delivered again. The request carries attribution, never owner impersonation.
+    assert.ok(!Object.hasOwn(sent, 'idempotency_key'), 'existing unkeyed complete calls are unchanged');
+    const stableKey = 'live.title.fixture:slot-42:revision-7';
+    const opts = { role: 'chat', kind: 'golive_auto_title', ownerUserId: 42, user: 'fixture: night market',
+        idempotencyKey: stableKey, maxTokens: 96 };
+    const observedRuns = new Map();
+    let providerCalls = 0;
+    const keyedIngress = (body) => {
+        // Model the documented AI ingress replay rule without invoking an actual provider.
+        if (body.idempotency_key !== stableKey) return { status: 400, body: { code: 'fixture.missing_key' } };
+        const old = observedRuns.get(stableKey);
+        if (old) {
+            assert.deepStrictEqual(body, old.request);
+            return { status: 200, body: { run: old.run } };
+        }
+        providerCalls++;
+        const accepted = run({ output: { text: 'night market' } });
+        observedRuns.set(stableKey, { request: body, run: accepted });
+        return { status: 201, body: { run: accepted } };
+    };
+    calls.length = 0;
+    const tokensBeforeKeyed = tokenCalls;
+    script.next.push({ status: 401, body: { code: 'token.expired' } }, keyedIngress, keyedIngress);
+    const accepted = await svc.complete(opts);
+    assert.ok(accepted, 'owner title is admitted with its persisted key');
+    assert.strictEqual((await svc.complete(opts)).runId, accepted.runId);
+    assert.strictEqual(providerCalls, 1, 'the fixture accepts one logical model run');
+    assert.strictEqual(tokenCalls, tokensBeforeKeyed + 1);
+    assert.strictEqual(calls.length, 3, 'one auth retry and one repeated delivery use the same request');
+    assert.notStrictEqual(calls[0].jti, calls[1].jti);
+    assert.ok(calls.every((c) => c.tokenOk && c.method === 'POST'));
+    for (const call of calls) {
+        assert.strictEqual(call.body.idempotency_key, stableKey);
+        assert.deepStrictEqual(call.body, calls[0].body, 'rotation does not alter the body or owner');
+        assert.deepStrictEqual(call.body.attribution, { service: 'live', type: 'user', id: '42' });
+        assert.ok(!Object.hasOwn(call.body, 'on_behalf_of'));
+        assert.ok(!Object.hasOwn(call.body, 'credential'));
+        assert.strictEqual(call.body.input.max_tokens, 96);
+    }
+    const invalidKeys = [null, '', 'tooTiny', 'unscoped title request', 'x'.repeat(129)];
+    for (const idempotencyKey of invalidKeys) assert.strictEqual(await svc.complete({ ...opts, idempotencyKey }), null);
+    assert.strictEqual(calls.length, 3, 'invalid explicit keys cannot silently become unkeyed spend');
+    assert.strictEqual(tokenCalls, tokensBeforeKeyed + 1, 'invalid keys also do not touch OAuth');
+
     // 6. Images: OpenVibe.Media URLs are passed as URLs; anything else is downscaled here and sent inline.
     assert.deepStrictEqual(await svc.imageInput('https://openvibe.media/t/9', {}), { url: 'https://openvibe.media/t/9', max_width: 1024 });
     const inline = await svc.imageInput('/tmp/frame.jpg', { toVisionJpeg: async () => 'data:image/jpeg;base64,AAAA', maxWidth: 768 });
