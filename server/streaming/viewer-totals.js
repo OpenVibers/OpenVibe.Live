@@ -20,6 +20,7 @@ async function liveCounts(ls) {
     let hasPublish = robotStreamerService._activePublish?.has(ls.id);
     try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
     const rsActive = !!(hasBridge || hasPublish);
+    let externalComplete = true;
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId);
     // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
     // restream list does not already count join ext.breakdown (never the same platform twice, so no surface
@@ -37,20 +38,20 @@ async function liveCounts(ls) {
             }
             await destViewers.notePeaks(ls.id, destinations, ls.started_at);
         }
-    } catch { /* OpenRestream is optional */ }
+    } catch { externalComplete = false; /* OpenRestream data was unavailable */ }
     let sockets = 0;
     try { sockets = require('./broadcast-server').getViewerCount(ls.id) || 0; } catch { /* no signaling */ }
-    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, sockets };
+    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, sockets };
 }
 
 /** { native, external, total } for one live stream row (needs id, user_id, managed_stream_id, viewer_count). */
 async function forStream(ls) {
     if (!ls) return { native: 0, external: 0, total: 0 };
     let c;
-    try { c = await liveCounts(ls); } catch { c = { rsActive: false, rsVc: 0, ext: { total: 0 }, sockets: 0 }; }
+    try { c = await liveCounts(ls); } catch { c = { rsActive: false, rsVc: 0, ext: { total: 0 }, externalComplete: false, sockets: 0 }; }
     const native = Math.max(Number(ls.viewer_count) || 0, Number(c.sockets) || 0);
     const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
-    return { native, external, total: native + external };
+    return { native, external, total: c.externalComplete === false ? null : native + external };
 }
 
 /** Map of stream id → total for the given live streams (default: every live stream). */
