@@ -70,7 +70,6 @@ const paths = require('./paths');
 
 const express = require('express');
 const http = require('http');
-const cors = require('cors');
 const helmet = require('helmet');
 const cookieParser = require('cookie-parser');
 // A restore drill has one loopback client and answers reads only: no limiter (and so no limiter timers).
@@ -486,25 +485,17 @@ app.use('/api/rum', rum.router);
 // A refused origin is logged once an hour each: "null" (sandboxed frames, file:// pages, privacy redirects) arrived
 // ~400 times a day and said nothing new after the first.
 const _corsLogged = new Map();   // origin -> last logged at
-const allowlistedCors = cors({
-    origin(origin, callback) {
-        if (!origin) return callback(null, true);
-        if (isAllowedOrigin(origin)) return callback(null, true);
+app.use(require('./web/cors-allowlist').createAllowlistedCors({
+    isAllowedOrigin,
+    onRejected(origin) {
         const now = Date.now();
         if (!(now - (_corsLogged.get(origin) || 0) < 3600_000)) {
             if (_corsLogged.size > 500) _corsLogged.clear();
             _corsLogged.set(origin, now);
             console.warn(`[CORS] Rejected origin: "${origin}" | allowed: ${[...allowedOrigins].join(', ')} (+ *.openvibe.tools); repeats are not logged for an hour`);
         }
-        return callback(new Error('Origin not allowed by CORS'));
     },
-    credentials: true,
-});
-app.use((req, res, next) => {
-    if (req.path === '/whip' || req.path.startsWith('/whip/')) return next();
-    if (req.path === '/whep' || req.path.startsWith('/whep/')) return next();
-    return allowlistedCors(req, res, next);
-});
+}));
 app.use(express.json({ limit: '1mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: '256kb' }));
 app.use(cookieParser());
