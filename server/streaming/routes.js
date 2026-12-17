@@ -36,6 +36,7 @@ const recorder = require('./recorder');
 const utcTimeline = require('../media-proxy/utc-timeline');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
+const streamHealth = require('./stream-health');
 
 /** A live WebRTC stream's playback: Live's own room, or the OpenRestream session it mirrors (its viewer signaling). */
 async function webrtcEndpoint(streamId) {
@@ -2326,6 +2327,42 @@ router.get('/:id/health', optionalAuth, async (req, res) => {
     }
     res.set('Cache-Control', 'no-store');
     res.json({ id: stream.id, live: !!stream.is_live, ingest, tracks, audio: require('./audio-health').stateOf(stream.id) });
+});
+
+// Stream health in plain words (Task AC): the studio posts its own session facts (same device/
+// orientation/source/network/reconnect facts Task AA detects) and reads the summary after a
+// stream. Owner-only: nothing is tracked for anyone but the streamer in their own session.
+const HEALTH_EVENT_FIELDS = new Set(['kind', 'device', 'from_device', 'orientation', 'from_source', 'to_source', 'network', 'from_network', 'gap_s', 'timestamp']);
+router.post('/:id/health-event', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        const body = req.body || {};
+        if (Object.keys(body).some((k) => !HEALTH_EVENT_FIELDS.has(k))) return res.status(400).json({ error: 'Invalid health event' });
+        const event = streamHealth.normalizeEvent(body);
+        if (!event) return res.status(400).json({ error: 'Invalid health event' });
+        await require('./stream-history').healthEvent(stream.id, event);
+        res.json({ ok: true });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not record health event' });
+    }
+});
+
+router.get('/:id/health-summary', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        const history = require('./stream-history');
+        const [h, events] = await Promise.all([history.forStream(stream.id), history.healthForStream(stream.id)]);
+        res.set('Cache-Control', 'private, no-store');
+        res.json({ ok: true, live: !!stream.is_live, ...streamHealth.summarize(stream, { reconnects: h.reconnects, shapes: h.shapes, events }) });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not load stream health' });
+    }
 });
 
 router.get('/:id/history', optionalAuth, async (req, res) => {
