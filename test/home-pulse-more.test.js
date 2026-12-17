@@ -90,6 +90,7 @@ const H = 3600_000, D = 24 * H;
         chatDay: { messages: 1234, chatters: 17 }, newestFollow: { streamer_username: 'annpulse' },
         newPeople: p.newPeople, watchedWeek: p.watchedWeek, busiestHour: p.busiestHour, longestStream: p.longestStream,
         mostDaysLive: p.mostDaysLive, risingChannel: p.risingChannel, firstChattersWeek: { count: 4, before: 2 },
+        watchingNow: { count: 7, busiest: { username: 'annpulse', display_name: 'Annpulse' } },
     });
     const cards = [...document.querySelectorAll('.pulse-fact-card')];
     const text = (k) => { const c = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k); return c ? c.textContent.replace(/\s+/g, ' ') : ''; };
@@ -105,6 +106,7 @@ const H = 3600_000, D = 24 * H;
     assert.match(text('MOST DAYS LIVE'), /Annpulse.*2 of 7.*days live in the last seven/);
     assert.match(text('RISING THIS WEEK'), /Benpulse.*3.*new followers this week/);
     assert.match(text('FIRST-TIME CHATTERS THIS WEEK'), /Chat.*4.*people chatted for the first time · up 100% on last week/);
+    assert.match(text('WATCHING NOW'), /Annpulse.*7.*people watching live right now · busiest: Annpulse/);
     const follows = cards.find((x) => /NEW FOLLOWS/.test(x.textContent));
     assert.equal(follows.getAttribute('href'), '/@annpulse', 'follows open the newest followed channel');
     for (const k of ['STREAMS TODAY', 'CHAT TODAY', 'NEW FOLLOWS TODAY', 'WATCHED THIS WEEK', 'BUSIEST HOUR', 'FIRST-TIME CHATTERS THIS WEEK']) {
