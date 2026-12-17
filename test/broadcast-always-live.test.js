@@ -10,8 +10,10 @@ const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 
 const server = read('server/streaming/broadcast-server.js');
 assert.match(server, /const RESUME_GRACE_MS = Math\.max\(30000, Number\(process\.env\.BROADCAST_RESUME_GRACE_MS\) \|\| 5 \* 60 \* 1000\);/, 'five minutes, settable');
-assert.match(server, /room\._disconnectTimer = setTimeout\(async \(\) => \{[\s\S]{0,2500}\}, RESUME_GRACE_MS\);/, 'the stream ends only after the grace');
-assert.match(server, /safeSend\(viewerWs, \{ type: 'broadcaster-disconnected', graceMs: RESUME_GRACE_MS \}\)/, 'viewers are told how long');
+// 12-17: a studio that said it went to the background waits AWAY_GRACE_MS (30 min), any other drop RESUME_GRACE_MS.
+assert.match(server, /const graceMs = room\._awayAt \? AWAY_GRACE_MS : RESUME_GRACE_MS;/, 'the wait: away or a plain drop');
+assert.match(server, /room\._disconnectTimer = setTimeout\(async \(\) => \{[\s\S]{0,2500}\}, graceMs\);/, 'the stream ends only after the grace');
+assert.match(server, /safeSend\(viewerWs, \{ type: 'broadcaster-disconnected', graceMs, away: !!room\._awayAt \}\)/, 'viewers are told how long');
 assert.ok(!/\}, 60000\);\s*\n\s*\/\/ Notify all viewers/.test(server), 'no 60 s timer left');
 
 const player = read('public/js/stream-player.js');
