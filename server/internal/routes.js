@@ -45,7 +45,7 @@ router.post('/url-registry/refresh', guard('live.url_registry.refresh'), async (
 // own user row because every stream card, chat line and profile reads it locally.
 router.post('/user-avatar', guard('live.avatar.write'), async (req, res) => {
     try {
-        const { username, openvibenetwork_id, avatar_url } = req.body || {};
+        const { subject_id, openvibenetwork_id, avatar_url } = req.body || {};
         let url = null;
         if (avatar_url) {
             let u; try { u = new URL(String(avatar_url)); } catch { return res.status(400).json({ ok: false, error: 'bad url' }); }
@@ -57,7 +57,11 @@ router.post('/user-avatar', guard('live.avatar.write'), async (req, res) => {
             const linked = await db.getDb().prepare("SELECT user_id FROM linked_accounts WHERE service = 'network' AND service_user_id = ?").get(String(openvibenetwork_id));
             if (linked) user = await db.getUserById(linked.user_id);
         }
-        if (!user && username) user = await db.getUserByUsername(username);
+        if (subject_id != null) {
+            const target = await require('../auth/usernames').bySubject(subject_id);
+            if (!target || (openvibenetwork_id != null && user?.id !== target.id)) return res.status(404).json({ ok: false, error: 'user not found' });
+            if (!user) user = await db.getUserById(target.id);
+        }
         if (!user) return res.status(404).json({ ok: false, error: 'user not found' });
         if ((user.avatar_url || null) !== url) await db.updateUserAvatar(user.id, url, null);
         await notifyChat(user.id);

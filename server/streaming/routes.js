@@ -816,8 +816,11 @@ router.get('/channel/:username/viewers', async (req, res) => {
 
 router.get('/channel/:username/live', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=3');
-        const channel = await db.getChannelByUsername(req.params.username);
+        const enforce = process.env.LIVE_NETWORK_HANDLES === '1';
+        res.set('Cache-Control', enforce ? 'no-store' : 'public, max-age=3');
+        const person = enforce ? await require('../auth/usernames').activeUser(req.params.username) : null;
+        if (enforce && !person) return res.status(404).json({ error: 'Channel not found' });
+        const channel = person ? await db.getPublicChannelByUserId(person.id) : await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
 
         const liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];

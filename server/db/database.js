@@ -169,7 +169,7 @@ async function getUserById(id) {
 }
 
 async function getChannelIdentity(userId) {
-    return get(`SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color,
+    return get(`SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color, u.is_banned,
             (SELECT min(subject_id) FROM linked_accounts WHERE service = 'network' AND user_id = u.id
                 HAVING count(*) = 1) AS subject_id
         FROM users u WHERE u.id = ?`, [userId]);
@@ -223,7 +223,8 @@ async function getOrCreateAnonGameUser(anonId) {
 
 async function getLiveStreams() {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
                ms.browser_mode, ms.streaming_method,
@@ -255,7 +256,8 @@ async function getStreamTagUsage() {
 // OpenVibe.Media: media-proxy/lookups.js attachPublicVods.
 async function getRecentStreams(limit = 20) {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM streams s
         JOIN (
             SELECT user_id, MAX(ended_at) AS latest_ended_at
@@ -272,7 +274,8 @@ async function getRecentStreams(limit = 20) {
 
 async function getStreamById(id) {
     return await get(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol
         FROM streams s
@@ -311,7 +314,8 @@ function publicStream(row) {
 
 async function getLiveStreamsByUserId(userId) {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach
         FROM streams s

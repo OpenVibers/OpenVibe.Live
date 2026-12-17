@@ -87,12 +87,14 @@ async function thumbnailsFor(rows) {
 }
 
 function person(u) {
-    return u ? { id: Number(u.id), username: u.username, display_name: u.display_name || u.username, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null } : null;
+    return u ? { id: Number(u.id), subject_id: u.subject_id || null, username: u.username, display_name: u.display_name || u.username, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null } : null;
 }
 async function people(ids) {
     const list = [...new Set(ids.map(Number).filter(Boolean))];
     if (!list.length) return new Map();
-    const rows = await db.all('SELECT id, username, display_name, avatar_url, profile_color FROM users WHERE id = ANY(?)', [list]);
+    const rows = await db.all(`SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color,
+        (SELECT min(l.subject_id) FROM linked_accounts l WHERE l.service = 'network' AND l.user_id = u.id HAVING count(*) = 1) AS subject_id
+        FROM users u WHERE u.id = ANY(?)`, [list]);
     return new Map(rows.map((r) => [Number(r.id), person(r)]));
 }
 async function topicsById(ids) {

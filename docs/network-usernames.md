@@ -11,7 +11,7 @@ same-named account. Legacy collisions require manual identity verification.
 1. Before enabling registration/renames elsewhere, audit Live. Run read-only
    counts first, then review individual matches with authorized operators only:
 
-   ```sql
+```sql
    SELECT count(*) FROM (SELECT lower(username) FROM users GROUP BY 1 HAVING count(*) > 1) x;
    SELECT count(*) FROM users WHERE username !~ '^[A-Za-z0-9_]{3,24}$'
       OR (display_name IS NOT NULL AND (lower(display_name) <> lower(username)
@@ -23,7 +23,7 @@ same-named account. Legacy collisions require manual identity verification.
        GROUP BY 1 HAVING count(*) > 1) x;
    SELECT count(*) FROM users u WHERE NOT EXISTS
        (SELECT 1 FROM linked_accounts l WHERE l.service = 'network' AND l.user_id = u.id);
-   ```
+```
 
    Do not infer ownership from names, avatars, email, old keys or history. Resolve
    missing subjects with the existing verified provider-ID backfill only. Quarantine
@@ -35,13 +35,13 @@ same-named account. Legacy collisions require manual identity verification.
    one-to-one uniqueness in the production DB after operator approval. Run each
    outside a transaction, inspect invalid indexes if interrupted and retry safely:
 
-   ```sql
+```sql
    CREATE UNIQUE INDEX CONCURRENTLY live_network_subject_once
        ON linked_accounts(subject_id) WHERE service = 'network' AND subject_id IS NOT NULL;
    CREATE UNIQUE INDEX CONCURRENTLY live_network_user_once
        ON linked_accounts(user_id) WHERE service = 'network';
    CREATE UNIQUE INDEX CONCURRENTLY live_current_username_folded ON users(lower(username));
-   ```
+```
 
    No index or backfill in this runbook is executed by startup. The existing
    lower(username), linked user, subject and service indexes support these reads.
