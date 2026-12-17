@@ -45,22 +45,22 @@ same-named account. Legacy collisions require manual identity verification.
 
    No index or backfill in this runbook is executed by startup. The existing
    lower(username), linked user, subject and service indexes support these reads.
-3. **Network before Live, even with all rename flags off.** Deploy the
+3. **Before strict mode:** deploy the
    authenticated `/internal/identity/resolve` with both `subject_id` and
    `legacy_username` (including the `legacy_link: true` reuse decision),
    authoritative name lookup, subject batch resolution and signed
    `network.user.updated` events first. Grant Live `identity.subject.resolve`,
    configure `OV_OAUTH_CLIENT_SECRET` and verify both reads with disposable
-   accounts in staging. A previous Network version or missing credential
-   leaves bare profile links unavailable. Verify Events delivery and replay
+   accounts in staging. See the temporary Live-first behavior below.
+   Verify Events delivery and replay
    before enabling the flag. Replay authoritative **current** snapshots with ascending
    revisions for every linked account, including legacy invalid display names.
    Keep the old display data only in access-controlled backups subject to retention.
    Conflicts roll back the revision and make delivery retryable; investigate
    repeated 503s or unmatched links. A delayed JWT cannot rename a channel.
 4. Upgrade the web clients before `LIVE_NETWORK_HANDLES=1`. This switch gates
-   ordinary current-handle actions and stream subpaths, **not** saved profile
-   links. Aliases use one no-store 302, not history or permanent 301s.
+   ordinary current-handle actions and stream subpaths and also forces strict
+   profile handling. Aliases use one no-store 302, not history or permanent 301s.
    Suppression and expiry take effect on
    the next lookup. Purge prior edge redirect/HTML caches. Old client-side
    cached 301s cannot be revoked by an origin change. Subscriptions must echo
@@ -68,6 +68,32 @@ same-named account. Legacy collisions require manual identity verification.
    verification-key creation. Do not enable public handle recycling on a
    rollback; replay pending events before resuming. Once any name is recycled,
    do not roll back to a Live version without this profile guard.
+
+## Temporary Live-first upgrade (before any rename or reuse)
+
+Live may roll out first with no new settings while Network renames/reuse have
+never been enabled. This is the default when `LIVE_NETWORK_HANDLES` and
+`LIVE_LEGACY_PROFILE_STRICT` are both unset or `0`. Any other value for either
+switch, or a separately supplied `NETWORK_USERNAME_ENABLED` other than `0`,
+forces strict behavior. Live does not receive Network's switch automatically.
+
+Every bare `GET` or `HEAD /@name` still asks Network first. Only an unsupported
+selector (400 or a valid current projection without the legacy marker), service
+authentication unavailable (including 401/403), transport failures, timeouts or
+5xx may use the existing local channel or account page. This preserves the
+normal SEO, shell and hydration with no redirect, no cache and no inferred
+identity. Different-owner history can only veto; it cannot select a destination.
+Missing, ambiguous, banned or conflicting local records, a Network 404 or
+explicit negative, and malformed guarded responses cannot use this exception.
+It never applies to `/u/`, `ov_subject`, subpaths, actions or writes.
+
+**In the same GO that enables renames/reuse, strict mode goes first.** Verify
+the guarded Network resolver and grant. Set `LIVE_LEGACY_PROFILE_STRICT=1` on
+**every** Live instance and rollback configuration, restart and verify strict
+behavior (staging: no redirect on outage for bare or bound links, 404 for a
+reused name). Keep reuse off until the whole fleet is strict. Never unset or
+disable strict after first use, even when rolling the other switches back.
+Never roll back below this strict-capable Live version after reuse.
 
 ## Clients and validation
 
@@ -80,7 +106,7 @@ same-named account. Legacy collisions require manual identity verification.
   and verify the local provider/user mapping. A stale second hop is refused.
   SSR reads that user ID; early loading and hydration use the bound subject.
 - An old wallet's `/@name` and a fresh pasted bare `/@name` are indistinguishable.
-  Both require Network's affirmative legacy-link decision before SEO or SPA
+  Outside the pre-reuse exception both require Network's affirmative decision before SEO or SPA
   lookup. A held alias may redirect to its verified owner's pinned page.
   Reused, expired, suppressed, deleted or unprovable names are neutral (404);
   missing credentials, unsupported responses and outages are unavailable (503).
@@ -92,7 +118,8 @@ same-named account. Legacy collisions require manual identity verification.
   references. Never use historical names to decide edit rights.
 - Profile capitalization is edited at https://openvibe.my/profile#username.
   Live does not publish historical aliases or consume a rename allowance.
-- Check `npm test -- renamed-channels`, `npm test -- subject-projection`,
+- Check `npm test -- renamed-channels`, `npm test -- seo-ssr`, `npm test -- page-status`,
+  `npm test -- network-principal`, `npm test -- subject-projection`,
   `npm test -- identity-sync`, `npm test -- test-accounts`,
   `npm test -- n-1.test` and the billing/authorization/SEO suites. Test the
   production concurrency and cache behavior in staging before enabling. These

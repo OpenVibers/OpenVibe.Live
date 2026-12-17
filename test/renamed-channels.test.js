@@ -6,6 +6,8 @@ const http = require('http');
 
 process.env.NODE_ENV = 'test';
 process.env.LIVE_NETWORK_HANDLES = '1';
+delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+delete process.env.NETWORK_USERNAME_ENABLED;
 delete process.env.OV_OAUTH_CLIENT_SECRET;
 const quiet = console.log;
 console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
@@ -17,12 +19,13 @@ console.warn = () => {};
     const names = Object.create(null);
     const unsafe = new Set();
     const calls = [];
-    let offline = false, noMarker = false, missingToken = false, oldNetwork = false;
+    let offline = false, noMarker = false, missingToken = false, oldNetwork = false, stall = false;
     let rejectOnce = false, dropped = 0, subjectOverride = {};
     const net = http.createServer((req, res) => {
         const { pathname, searchParams: params } = new URL(req.url, 'http://localhost');
         calls.push(req.url);
         if (offline) return res.writeHead(503).end();
+        if (stall) return; // the real resolver deadline must abort this loopback request
         if (pathname === '/internal/identity/resolve') {
             if (rejectOnce || req.headers.authorization !== 'Bearer fixture') {
                 rejectOnce = false;
@@ -53,7 +56,7 @@ console.warn = () => {};
     const principal = require('../server/net/network-principal');
     principal.headersFor = async (path) => {
         assert.strictEqual(path, '/internal/identity/resolve');
-        if (missingToken) throw new Error('missing fixture credential');
+        if (missingToken) return principal.serviceHeaders('openvibe.network'); // no OAuth secret in this fixture
         return { Authorization: 'Bearer fixture' };
     };
     principal.tokenRejected = () => { dropped++; };
@@ -141,9 +144,29 @@ console.warn = () => {};
         assert.strictEqual(dropped, 1);
         oldNetwork = true;
         await failsClosed('/@ann_latest', 503);
+        delete process.env.LIVE_NETWORK_HANDLES;
+        assert.deepStrictEqual(await get('/@Ann_Latest/?ref=fixture'), { status: 200, location: null, cache: 'no-store' });
         oldNetwork = false;
+        offline = true;
+        assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
+        offline = false;
+        process.env.LIVE_NETWORK_HANDLES = '0';
+        missingToken = true;
+        assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
+        await failsClosed(currentA, 503);
+        missingToken = false;
+        stall = true;
+        assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
+        stall = false;
         noMarker = true;
+        assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
+        names.ann_latest.subject_id = otherSubject;
+        await failsClosed('/@ann_latest'); // even an old projection may not contradict the known subject
+        names.ann_latest.subject_id = annSubject;
+        await failsClosed('/@ann_old'); // no unverified alias redirect
+        process.env.LIVE_NETWORK_HANDLES = '1';
         await failsClosed('/@ann_latest', 503);
+        process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
         noMarker = false;
         missingToken = true;
         await failsClosed('/@ann_latest', 503);
@@ -191,6 +214,12 @@ console.warn = () => {};
             await verifyLanding('/@ann_latest', annSubject);
             offline = true;
             for (const path of ['/@ann_old', '/u/' + annSubject, currentA, currentB]) await failsClosed(path, 503);
+            if (flag === '0') {
+                delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+                await failsClosed('/@ann_old'); // local history can veto reuse, not rediscover a person
+                await failsClosed(currentB, 503);
+                process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
+            }
             offline = false;
         }
         assert.strictEqual((await usernames.activeUser('ann_old', otherSubject)).id, newUser.id, 'fresh current discovery still works');

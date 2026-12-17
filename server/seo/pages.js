@@ -1216,9 +1216,10 @@ async function middleware(req, res, next) {
     const key = combo ? `${p}?${combo}` : (section ? `${p}?section=${section}${page > 1 ? `&page=${page}` : ''}` : (page > 1 ? `${p}?page=${page}` : p));
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
+    const noStore = req.liveIdentity || req.liveLocalProfile;
     const send = (html, ttl) => {
         setRobotsHeader(res, html);
-        res.set('Cache-Control', req.liveIdentity ? 'no-store' : `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
+        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
         res.set('Link', seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
@@ -1229,7 +1230,7 @@ async function middleware(req, res, next) {
         // Check for a changed index.html before trusting the page cache: a cache hit would otherwise
         // skip the check and keep serving pages that point at the previous asset versions.
         _base();
-        const cached = req.liveIdentity ? null : _cacheGet(key);
+        const cached = noStore ? null : _cacheGet(key);
         if (cached) {
             if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, cached.ttl);
             _cache.delete(key);
@@ -1239,7 +1240,7 @@ async function middleware(req, res, next) {
         const html = render(meta, p);
         if (!html) return next();
         const ttl = meta.cacheTtlMs || CACHE_TTL_MS;
-        if (!req.liveIdentity) _cacheSet(key, html, ttl);
+        if (!noStore) _cacheSet(key, html, ttl);
         return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl);
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);

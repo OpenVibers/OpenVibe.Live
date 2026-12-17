@@ -219,7 +219,7 @@ function spaFallback(sendShell) {
         if (status === NOT_FOUND) {
             // Aliases are temporary and privacy-sensitive; never consult local audit history.
             const m = /^\/@([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
-            if (m && !req.liveIdentity) {
+            if (m && !req.liveIdentity && !req.liveLocalProfile) {
                 const handles = require('../auth/usernames');
                 const target = await handles.channelTarget(m[1]).catch(() => null);
                 if (res.headersSent) return;

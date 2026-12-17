@@ -105,10 +105,50 @@ async function activeUser(name, expectedSubject) {
     return user;
 }
 
+// Keep the existing page available during the initial rolling upgrade. Strict
+// must be pinned fleet-wide before reuse and retained through every rollback.
+// The local page is never an identity for other callers.
+const LOCAL_PAGE = Symbol('local profile before reuse');
+const NETWORK_FAILURES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENETUNREACH', 'EHOSTUNREACH',
+    'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function preReuseOnly() {
+    const off = value => value === undefined || value === '0';
+    return off(process.env.LIVE_LEGACY_PROFILE_STRICT)
+        && off(process.env.LIVE_NETWORK_HANDLES) && off(process.env.NETWORK_USERNAME_ENABLED);
+}
+
+function resolverUnavailable(err) {
+    // N-1 rejects this single selector with 400. OAuth and the service-grant
+    // middleware can return 400/401/403 before a person is looked up. A target
+    // denial is always 404 or an explicit negative, never an auth failure.
+    return [400, 401, 403, 408].includes(err.status) || (err.status >= 500 && err.status < 600)
+        || err.code === 'LIVE_NETWORK_UNCONFIGURED' || err.name === 'TimeoutError' || err.name === 'AbortError'
+        || (err instanceof TypeError && NETWORK_FAILURES.has(err.cause?.code));
+}
+
+async function localPage(key, hint) {
+    // History can veto a link, never select its destination. Reject ambiguous
+    // rows and known bans or stale projections even if the authority is down.
+    const rows = await db.all(`SELECT u.is_banned, l.subject_id, l.service_user_id,
+            p.banned, p.username AS projected, p.subject_id AS projected_id
+        FROM users u LEFT JOIN linked_accounts l ON l.user_id = u.id AND l.service = 'network'
+        LEFT JOIN subject_projection p ON p.subject_id = l.subject_id OR CAST(p.network_user_id AS text) = l.service_user_id
+        WHERE lower(u.username) = ? AND NOT EXISTS
+            (SELECT 1 FROM username_history h WHERE lower(h.old_username) = ? AND h.user_id IS DISTINCT FROM u.id)
+        LIMIT 2`, [key, key]);
+    const [row] = rows;
+    if (rows.length !== 1 || row.is_banned || row.banned || (row.projected && row.projected.toLowerCase() !== key)) return null;
+    if (row.subject_id && row.projected_id && row.subject_id !== row.projected_id) return null;
+    if (hint && (hint.renamed || (row.subject_id && row.subject_id !== hint.subject_id)
+        || (row.service_user_id && row.service_user_id !== String(hint.network_id)))) return null;
+    return LOCAL_PAGE;
+}
+
 // A pasted /@name could be an old wallet link. Only Network knows whether the
 // name still identifies one owner. A current-name lookup is NOT a substitute.
 // Never cache or coalesce this decision with the public discovery endpoint.
-async function profileTarget({ subject, name }) {
+async function profileTarget({ subject, name, allowLocal }) {
     if (subject != null && !SUBJECT_RE.test(subject)) return null;
     const key = name?.toLowerCase();
     const query = subject != null ? { subject_id: subject } : { legacy_username: key };
@@ -117,18 +157,24 @@ async function profileTarget({ subject, name }) {
         rec = await require('../net/network-json').client().json({ path: '/internal/identity/resolve', query, timeoutMs: 1500, expectedStatus: 200 });
     } catch (err) {
         if (err.status === 404) return null;
+        if (allowLocal && resolverUnavailable(err)) return localPage(key);
         throw err;
     }
-    if (rec?.deleted || rec?.banned) return null;
+    if (rec?.deleted || rec?.banned || rec?.disabled) return null;
     const bound = subject != null;
+    if (!bound && (rec?.suppressed || rec?.reused || rec?.expired || rec?.unsafe || rec?.legacy_link === false)) return null;
     const current = bound ? rec?.username : rec?.current;
     const networkId = bound ? rec?.network_user_id : rec?.network_id;
     const sid = bound ? rec?.subject?.id : rec?.subject_id;
     if (typeof current !== 'string' || !NAME_RE.test(current) || !Number.isSafeInteger(networkId) || networkId <= 0
         || typeof sid !== 'string' || !SUBJECT_RE.test(sid)
         || (bound ? rec.subject.type !== 'user' || sid !== subject
-            : rec.legacy_link !== true || rec.renamed !== (current.toLowerCase() !== key))) {
+            : rec.renamed !== (current.toLowerCase() !== key))) {
         throw new Error('Invalid Network profile resolution');
+    }
+    if (!bound && rec.legacy_link !== true) {
+        if (allowLocal && !Object.hasOwn(rec, 'legacy_link')) return localPage(key, rec);
+        throw new Error('Missing Network legacy decision');
     }
     const row = await bySubject(sid, networkId);
     if (!row) return null;
@@ -156,9 +202,14 @@ async function channelGuard(req, res, next) {
     const missing = () => res.status(404).type('text/plain').send('Channel not found');
     try {
         if (!durable && pins.length > 1) return missing();
+        const allowLocal = !durable && !pins.length && !subpath && preReuseOnly();
         const target = subpath ? await channelTarget(m[1])
-            : await profileTarget({ subject: durable ? durable[1] : pins[0], name: m?.[1] });
+            : await profileTarget({ subject: durable ? durable[1] : pins[0], name: m?.[1], allowLocal });
         if (!target) return missing();
+        if (target === LOCAL_PAGE) {
+            req.liveLocalProfile = true; // normal SEO and SPA path; never set liveIdentity
+            return next();
+        }
         if (durable || target.username !== m[1]) {
             if (subpath) return redirect(req, res, target.username, m[2]);
             // Pin the second hop, including aliases and payment-return queries.

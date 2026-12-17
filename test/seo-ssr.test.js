@@ -473,6 +473,102 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         } finally { today.get = orig; }
     });
 
+    await check('pre-reuse only: N-1 and outages keep the ordinary public channel, never a bound link or denied name', async () => {
+        const network = require('../server/net/network-json');
+        const sid = 'usr_01JZ00000000000000000000D1';
+        const compat = express();
+        compat.use(require('../server/auth/usernames').channelGuard);
+        compat.use((req, res, next) => {
+            if (req.liveIdentity) res.set('X-Test-Identity', 'yes');
+            next();
+        });
+        compat.use('/api/streams', require('../server/streaming/routes'));
+        compat.use(app); // exact SEO renderer and fallback shell exercised above
+        const srv = http.createServer(compat);
+        await new Promise(r => srv.listen(0, '127.0.0.1', r));
+        const url = 'http://127.0.0.1:' + srv.address().port;
+        let reply = 400;
+        network._setNetwork({ async json() {
+            if (typeof reply === 'number') throw Object.assign(new Error('resolver'), { status: reply });
+            if (reply instanceof Error) throw reply;
+            return reply;
+        } });
+        const request = async (path, status, method = 'GET') => {
+            const r = await fetch(url + path, { method, redirect: 'manual' });
+            assert.strictEqual(r.status, status, method + ' ' + path + ' got ' + r.status);
+            assert.strictEqual(r.headers.get('cache-control'), 'no-store');
+            assert.strictEqual(r.headers.get('location'), null);
+            assert.strictEqual(r.headers.get('x-test-identity'), null);
+            const body = await r.text();
+            if (method === 'HEAD') assert.strictEqual(body, '');
+            else if (status !== 200) assert.strictEqual(body, status === 404 ? 'Channel not found' : 'Channel temporarily unavailable');
+            return body;
+        };
+        try {
+            delete process.env.NETWORK_USERNAME_ENABLED;
+            delete process.env.LIVE_NETWORK_HANDLES;
+            delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+            for (reply of [400, 503]) {
+                assert.strictEqual(titleOf(await request('/@alice', 200)), 'Alice (@alice) — OpenVibe.Live');
+                await request('/@Alice/?sub=cancel', 200, 'HEAD');
+            }
+            for (const setting of ['1', '', 'unknown']) {
+                process.env.LIVE_LEGACY_PROFILE_STRICT = setting;
+                await request('/@alice?strict=0', 503);
+            }
+            delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+            for (const setting of ['1', '', 'unknown']) {
+                process.env.NETWORK_USERNAME_ENABLED = setting;
+                await request('/@alice', 503);
+            }
+            delete process.env.NETWORK_USERNAME_ENABLED;
+            for (const setting of ['1', 'off', '']) {
+                process.env.LIVE_NETWORK_HANDLES = setting;
+                await request('/@alice', 503);
+            }
+            process.env.LIVE_NETWORK_HANDLES = '0';
+            const baseline = await get('/@Alice/?sub=success');
+            const legacy = { current: 'alice', subject_id: sid, network_id: 57, renamed: false };
+            for (reply of [400, 401, 403, legacy, 503, Object.assign(new Error('timeout'), { name: 'TimeoutError' }),
+                new TypeError('fetch failed', { cause: Object.assign(new Error('offline'), { code: 'ECONNREFUSED' }) })]) {
+                const body = await request('/@Alice/?sub=success', 200);
+                assert.strictEqual(titleOf(body), titleOf(baseline.body));
+                assert.deepStrictEqual(canonicalsOf(body), ['https://openvibe.live/@alice']);
+                assert.ok(body.includes('id="ch-display-name-offline">Alice (@alice)</h1>'));
+                assert.ok(head(body).includes('__ovEarly') && !head(body).includes('<meta name="ov-channel-subject"'));
+                assert.ok(!body.includes('SECRET VOD'));
+                await request('/@alice', 200, 'HEAD');
+            }
+            reply = 400;
+            await request('/@alice', 200);
+            await request('//@@ALICE///', 200);
+            assert.strictEqual(titleOf(await request('/@finditfixit', 200)), 'finditfixit (@finditfixit) — OpenVibe.Live');
+            const hydrated = await fetch(url + '/api/streams/channel/Alice?pollOnly=1').then(r => r.json());
+            assert.strictEqual(hydrated.channel?.username, 'alice');
+            assert.strictEqual(hydrated.channel?.stream_key, undefined);
+            await db.run("INSERT INTO username_history (user_id, old_username, new_username) VALUES (3, 'Alice', 'away')");
+            await request('/@Alice', 200); // a return by the same person is not a reassignment
+            await request('/@not_here', 404);
+            await request('/@alice?ov_subject=', 404);
+            await request('/@alice?ov_subject=' + sid, 503);
+            await request('/u/' + sid, 503);
+            await db.run('UPDATE users SET is_banned = 1 WHERE id = 4');
+            await request('/@bob', 404);
+            for (reply of [404, { ...legacy, legacy_link: false }, { ...legacy, banned: true }, { ...legacy, suppressed: true }]) {
+                await request('/@alice', 404);
+                process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
+                await request('/@alice', 404);
+                delete process.env.LIVE_LEGACY_PROFILE_STRICT;
+            }
+            for (reply of [429, new SyntaxError('bad JSON'),
+                { ...legacy, legacy_link: 'true' },
+                { ...legacy, legacy_link: true, subject_id: 'invalid' }]) await request('/@alice', 503);
+        } finally {
+            network._setNetwork(null);
+            srv.close();
+        }
+    });
+
     server.close();
     quiet(failures ? `\n${failures} check(s) failed` : '\nseo ssr: all checks passed');
     process.exit(failures ? 1 : 0);
