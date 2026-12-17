@@ -385,9 +385,11 @@ async function episode(streamId, { viewer = null } = {}) {
 }
 
 /** A streamer's own page: their episodes, topics, lines and the crossovers (takes that name them). */
-async function streamer(username, { viewer = null } = {}) {
+async function streamer(username, { viewer = null, userId = null } = {}) {
     const v = who(viewer);
-    const u = await db.get('SELECT id, username, display_name, avatar_url, profile_color FROM users WHERE lower(username) = lower(?)', [String(username || '').replace(/^@/, '').slice(0, 64)]);
+    const columns = 'id, username, display_name, avatar_url, profile_color';
+    const u = userId !== null ? await db.get(`SELECT ${columns} FROM users WHERE id = ?`, [userId])
+        : await db.get(`SELECT ${columns} FROM users WHERE lower(username) = lower(?)`, [String(username || '').replace(/^@/, '').slice(0, 64)]);
     if (!u) return null;
     const out = !!await db.get('SELECT 1 FROM arena_opt_outs WHERE user_id = ?', [u.id]);
     const mine = v.userId != null && Number(v.userId) === Number(u.id);
