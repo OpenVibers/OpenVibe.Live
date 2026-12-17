@@ -119,7 +119,6 @@ function _setSelectValueIfPresent(select, value) {
     if (select.id === 'bc-create-audio' || select.id === 'bc-create-camera') _bcSyncPicks();
 }
 
-let _switchingCamera = false;
 function _syncCameraSelectionUI(cameraId, { persist = true } = {}) {
     const normalized = cameraId || 'default';
     // The camera chosen on each side is remembered too, so Flip and the Front / Back buttons go back to it.
@@ -146,11 +145,11 @@ function _syncCameraSelectionUI(cameraId, { persist = true } = {}) {
         try { localStorage.setItem('bc-last-camera', normalized); } catch {}
         // If currently streaming (non-screen-share), switch the live camera track
         const ss = getActiveStreamState();
-        if (ss && ss.localStream && !broadcastState.settings.screenShare && !_switchingCamera) {
-            _switchingCamera = true;
+        if (ss && ss.localStream && !broadcastState.settings.screenShare) {
+            // Queued inside _switchActiveCamera when a switch is already running (the latest pick wins).
             _switchActiveCamera(normalized).catch(err => {
                 console.warn('[Broadcast] Live camera switch failed:', err.message);
-            }).finally(() => { _switchingCamera = false; });
+            });
         }
     }
 }
