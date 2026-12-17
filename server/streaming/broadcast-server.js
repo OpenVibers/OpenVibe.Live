@@ -26,6 +26,11 @@ const config = require('../config');
 // two; 60 s ended those streams. During the grace the room, the chat and is_live stay, viewers see "Reconnecting…", and
 // the broadcaster's studio (or any device on the same account, through Resume) carries on the same stream.
 const RESUME_GRACE_MS = Math.max(30000, Number(process.env.BROADCAST_RESUME_GRACE_MS) || 5 * 60 * 1000);
+// A studio that said it went to the background ("away": the streamer switched apps, to answer a message or take a
+// screenshot) is waited for longer: a phone stops a hidden tab's camera and, after a while, its connection, and its
+// timers do not run until it is back. Stream 3407 (2026-12-17) ended at 04:25 while the owner was in another app for
+// 9 minutes; coming back found it over. The phone, not the streamer, decides when to come back, so 30 minutes.
+const AWAY_GRACE_MS = Math.max(RESUME_GRACE_MS, Number(process.env.BROADCAST_AWAY_GRACE_MS) || 30 * 60 * 1000);
 // A studio's send transport younger than this whose ICE is not up yet is connecting: its viewers wait for it.
 const SFU_CONNECTING_MS = 20000;
 const { turnEntries } = require('../net/turn');
@@ -273,6 +278,14 @@ class BroadcastServer extends EventEmitter {
                 ws.close(4003, 'Not your stream');
                 return;
             }
+            // An ended stream takes no broadcaster: its viewers are refused, so a studio that came back after the end
+            // sent its picture to nobody, showing "No picture" and 0 viewers (stream 3407, 04:27). The page hears 4005
+            // and says so, with Go live one tap away. A new stream is live from its creation (db.createStream).
+            if (!stream.is_live) {
+                console.warn(`[Broadcast] Broadcaster refused for stream ${streamId}: it has ended (${stream.end_reason || 'no reason'})`);
+                ws.close(4005, 'Stream ended');
+                return;
+            }
             // OpenRestream ingests this slot (or, for a slot-less stream, one of the owner's slots):
             // Live's SFU never takes a second publisher for it. See server/openre/authority.js.
             const openre = require('../openre/authority');
@@ -448,6 +461,13 @@ class BroadcastServer extends EventEmitter {
                 // A page checks its socket after a network change (a half-open one still looks open to it).
                 this.safeSend(ws, { type: 'pong', t: msg.t });
                 break;
+            case 'away':
+                // The studio went to the background (true) or came back (false): a drop while away waits AWAY_GRACE_MS.
+                if (client.role === 'broadcaster' && room.broadcaster === ws) {
+                    room._awayAt = msg.away ? Date.now() : 0;
+                    console.log(`[Broadcast] stream ${client.streamId}: the studio is ${msg.away ? 'in the background' : 'back'}`);
+                }
+                break;
             case 'watch':
                 // Viewer requests to watch
                 if (client.role === 'viewer') {
@@ -558,6 +578,15 @@ class BroadcastServer extends EventEmitter {
                     const status = msg.status || 'unknown';
                     const detail = msg.error || msg.detail || '';
                     console.log(`[SFU Signaling] stream ${client.streamId}: produce-status=${status}${detail ? ' — ' + detail : ''}`);
+                }
+                break;
+
+            // The broadcaster replaced its video track (a camera flip): its encoder may be sending frames no
+            // decoder can use until a keyframe arrives — ask every consumer of this producer for one (PLI).
+            case 'sfu-track-replaced':
+                if (client.role === 'broadcaster') {
+                    console.log(`[SFU Signaling] stream ${client.streamId}: track replaced (${msg.kind || 'video'}) — asking viewers for a keyframe`);
+                    this._handleSfuTrackReplaced(client, msg);
                 }
                 break;
 
@@ -692,7 +721,10 @@ class BroadcastServer extends EventEmitter {
                 console.log(`[Broadcast] Broadcaster disconnected: stream ${client.streamId}`);
                 require('./stream-history').broadcasterLeft(client.streamId);
 
-                // Start a grace timer (RESUME_GRACE_MS) — if the broadcaster doesn't come back, end the stream cleanly
+                // Start a grace timer — if the broadcaster doesn't come back, end the stream cleanly. A studio that said
+                // it went to the background gets AWAY_GRACE_MS, any other drop RESUME_GRACE_MS.
+                const graceMs = room._awayAt ? AWAY_GRACE_MS : RESUME_GRACE_MS;
+                if (room._awayAt) console.log(`[Broadcast] stream ${client.streamId}: the studio is in the background — waiting ${Math.round(graceMs / 60000)} min`);
                 if (room._disconnectTimer) clearTimeout(room._disconnectTimer);
                 room._disconnectTimer = setTimeout(async () => {
                     // Check if broadcaster reconnected
@@ -719,11 +751,11 @@ class BroadcastServer extends EventEmitter {
                             this.safeSend(vWs, { type: 'stream-ended' });
                         }
                     }
-                }, RESUME_GRACE_MS);
+                }, graceMs);
 
                 // Notify all viewers (they may get a reconnection): they wait as long as the server does.
                 for (const [peerId, viewerWs] of room.viewers) {
-                    this.safeSend(viewerWs, { type: 'broadcaster-disconnected', graceMs: RESUME_GRACE_MS });
+                    this.safeSend(viewerWs, { type: 'broadcaster-disconnected', graceMs, away: !!room._awayAt });
                 }
             } else {
                 room.viewers.delete(client.peerId);
@@ -878,6 +910,34 @@ class BroadcastServer extends EventEmitter {
             console.error('[Broadcast] SFU produce error:', err.message);
             this.safeSend(ws, { type: 'sfu-error', error: err.message });
         }
+    }
+
+    /**
+     * A camera flip replaced the broadcaster's video track (12-17, stream 3407: viewers froze for 34 s because
+     * the phone's encoder kept sending frames built on the old camera's picture and nobody asked for a keyframe).
+     * Ask every video consumer of this broadcaster's producer for one (mediasoup PLIs the producer), now and
+     * once more past the 2 s keyFrameRequestDelay throttle — a PLI just before the flip would otherwise swallow
+     * the first ask. Audio, other peers' producers and closed consumers are never asked.
+     */
+    _handleSfuTrackReplaced(client, msg) {
+        if (!msg || msg.kind === 'audio') return;
+        const room = webrtcSFU.rooms?.get(`stream-${client.streamId}`);
+        if (!room) return;
+        const peerId = `sfu-${client.peerId}`;
+        const producerIds = new Set();
+        for (const [id, entry] of room.producers) {
+            if (entry.peerId === peerId && entry.producer.kind === 'video' && !entry.producer.closed) producerIds.add(id);
+        }
+        if (!producerIds.size) return;
+        const ask = () => {
+            for (const { consumer } of room.consumers.values()) {
+                if (consumer.closed || consumer.kind !== 'video' || !producerIds.has(consumer.producerId)) continue;
+                consumer.requestKeyFrame().catch(() => {});
+            }
+        };
+        ask();
+        const t = setTimeout(ask, 2500);
+        if (t.unref) t.unref();
     }
 
     _handleSfuStopProduce(ws, client) {

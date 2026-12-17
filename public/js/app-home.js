@@ -1681,7 +1681,7 @@ function _renderHomePulse(p) {
         at.setUTCHours(Number(peakHour.hour_utc), 0, 0, 0);
         const local = at.toLocaleTimeString([], { hour: 'numeric' });
         add('BUSIEST HOUR', { name: 'This week' }, Number(peakHour.viewers),
-            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, '/', { icon: 'clock', big: local });
+            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, '/stats', { icon: 'clock', big: local });
     }
     const longest = p.longestStream;
     if (longest && longest.username && Number(longest.seconds) > 0) {
@@ -1720,6 +1720,15 @@ function _renderHomePulse(p) {
                 best ? `biggest yet: ${plural(Number(best.peak) || 0, 'viewer', 'viewers')}` : '',
                 versus(peaks.count, peaks.before)].filter(Boolean).join(' · '),
             best ? '/@' + encodeURIComponent(best.username) : '/', best ? {} : { icon: 'live' });
+    }
+    // 12-16 (the owner: people watching now across all sites): Media's live total over the last 90 seconds of
+    // heartbeats, naming the busiest channel when it is one of ours already on the pulse.
+    const watching = p.watchingNow;
+    if (watching && Number(watching.count) > 0) {
+        const busy = watching.busiest && watching.busiest.username ? watching.busiest : null;
+        add('WATCHING NOW', busy || { name: 'Live' }, Number(watching.count),
+            ['people watching live right now', busy ? `busiest: ${busy.display_name || busy.username}` : ''].filter(Boolean).join(' · '),
+            busy ? '/@' + encodeURIComponent(busy.username) : '/', busy ? {} : { icon: 'live' });
     }
     if (p.openCoinsToday > 0) add('OPENCOINS TODAY', { name: 'OpenCoins' }, p.openCoinsToday, 'earned across the network', 'https://openvibe.network/', { icon: 'coin' });
     if (p.dailyFinished > 0) add("TODAY'S QUEST", { name: 'OpenVibe.Quest' }, p.dailyFinished, 'people finished today', 'https://openvibe.quest/', { icon: 'target' });

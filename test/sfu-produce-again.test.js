@@ -125,7 +125,7 @@ const server = require('../server/streaming/broadcast-server');
         'a lost transport is cleaned up and produced again');
     assert.ok(/Math\.min\(1000 \* 2 \*\* r\.n, 15000\)/.test(lost), 'retries back off from 1 s to 15 s');
     assert.ok(/if \(!getStreamState\(streamId\)\)/.test(lost), 'no retry after the stream ended');
-    const handler = page.slice(page.indexOf("transport.on('connectionstatechange', (connState) => {"), page.indexOf("transport.on('connectionstatechange', (connState) => {") + 2600);
+    const handler = page.slice(page.indexOf("transport.on('connectionstatechange', (connState) => {"), page.indexOf("transport.on('connectionstatechange', (connState) => {") + 4200);
     assert.ok(/s\.transport === transport/.test(handler), "only the stream's current transport counts");
     assert.ok(/\(connState === 'failed' \|\| connState === 'closed'\) && current\(\)/.test(handler), 'a failed current transport is lost');
     assert.ok(/_sfuProduceLost\(streamId, connState\)/.test(handler) && !/_cleanupSfuProduce\(streamId\);\s*\}\s*\}\);/.test(handler),
