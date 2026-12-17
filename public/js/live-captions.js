@@ -1,0 +1,312 @@
+/* live-captions.js — M30 step 2: one caption-engine interface for the studio.
+ *
+ * Reused: the cue shape and PCM segment framing of /v1/audio/stream (the AI server endpoint
+ * and the SDK speech.stream() client, M30 step 1) and the studio's own getUserMedia stream.
+ * New: the in-browser capture pipeline (PCM16 segmenter) and the engine registry every
+ * engine plugs into. The server-stream engine registers itself here in step 3; until then
+ * this file talks to no server. Honesty rules from the brief (X7 addition): an engine that
+ * cannot run on this device says why instead of pretending, and Web Speech is off unless
+ * the streamer turns it on with its note on screen — it sends the audio to the browser
+ * maker's service. Nothing starts by itself.
+ *
+ * Cue shape (the wire shape everywhere): { text, final, engine, t0_ms, t1_ms, engineMs? }
+ * where t0_ms/t1_ms are ms from engine start (the transport stamps broadcast times in
+ * step 4) and engineMs, when an engine knows it, is how long recognition took — the
+ * latency measurement surface the brief asks for, per engine.
+ */
+(function (global) {
+    'use strict';
+
+    /* ── Pure audio helpers (unit-tested without a browser) ── */
+
+    function floatToPcm16(samples) {
+        const out = new Int16Array(samples.length);
+        for (let i = 0; i < samples.length; i++) {
+            const v = Math.max(-1, Math.min(1, samples[i]));
+            out[i] = Math.round(v < 0 ? v * 0x8000 : v * 0x7fff);
+        }
+        return out;
+    }
+
+    /** Buffers mono float samples and cuts PCM16 segments of segmentMs, each stamped with its span. */
+    function makeSegmenter(opts) {
+        const o = opts || {};
+        const sampleRate = o.sampleRate > 0 ? o.sampleRate : 16000;
+        const per = Math.max(160, Math.round(sampleRate * (o.segmentMs > 0 ? o.segmentMs : 320) / 1000));
+        let buf = new Float32Array(per * 4);
+        let len = 0;
+        let pos = 0;   // absolute samples already emitted
+        const cut = (n) => {
+            const seg = {
+                pcm: floatToPcm16(buf.subarray(0, n)),
+                t0_ms: Math.round(pos * 1000 / sampleRate),
+                t1_ms: Math.round((pos + n) * 1000 / sampleRate),
+            };
+            pos += n;
+            len = 0;
+            return seg;
+        };
+        return {
+            push(input) {
+                const out = [];
+                let off = 0;
+                while (off < input.length) {
+                    const take = Math.min(per - len, input.length - off);
+                    if (len + take > buf.length) {
+                        const bigger = new Float32Array(Math.max(per * 2, (len + take) * 2));
+                        bigger.set(buf.subarray(0, len));
+                        buf = bigger;
+                    }
+                    buf.set(input.subarray(off, off + take), len);
+                    len += take;
+                    off += take;
+                    if (len === per) out.push(cut(per));
+                }
+                return out;
+            },
+            flush() { return len ? cut(len) : null; },
+        };
+    }
+
+    /** What this browser can actually run. Pure over the given global so tests can fake it. */
+    function detectCapabilities(g) {
+        const w = g || global;
+        let wasm = false;
+        try { wasm = typeof w.WebAssembly !== 'undefined' && w.WebAssembly.validate(new ArrayBuffer(0)) === false; } catch { wasm = false; }
+        return {
+            webgpu: !!(w.navigator && w.navigator.gpu),
+            wasm,
+            speechRecognition: !!(w.SpeechRecognition || w.webkitSpeechRecognition),
+            audioContext: !!(w.AudioContext || w.webkitAudioContext),
+            mediaStream: !!(w.navigator && w.navigator.mediaDevices && typeof w.navigator.mediaDevices.getUserMedia === 'function'),
+        };
+    }
+
+    /** PCM16 segments out of a MediaStream (ScriptProcessorNode: deprecated but universal;
+     *  an AudioWorklet replaces it when the worklet module ships). Audio never reaches the
+     *  destination (zero gain) — capture only, no playback echo. Null when capture is impossible. */
+    function capturePcm16(stream, opts) {
+        const o = opts || {};
+        const AC = o.AudioContextCtor || global.AudioContext || global.webkitAudioContext;
+        if (!stream || !AC || typeof o.onSegment !== 'function') return null;
+        let ctx;
+        try { ctx = new AC({ sampleRate: 16000 }); } catch { try { ctx = new AC(); } catch { return null; } }
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const sink = ctx.createGain();
+        sink.gain.value = 0;
+        const seg = makeSegmenter({ sampleRate: ctx.sampleRate || 16000, segmentMs: o.segmentMs || 320 });
+        proc.onaudioprocess = (ev) => {
+            const ch = ev.inputBuffer.getChannelData(0);
+            for (const s of seg.push(ch)) o.onSegment(s.pcm, s.t0_ms, s.t1_ms);
+        };
+        src.connect(proc);
+        proc.connect(sink);
+        sink.connect(ctx.destination);
+        if (typeof ctx.resume === 'function') ctx.resume();
+        let stopped = false;
+        return {
+            sampleRate: ctx.sampleRate || 16000,
+            stop() {
+                if (stopped) return;
+                stopped = true;
+                try { proc.disconnect(); src.disconnect(); sink.disconnect(); } catch { /* already gone */ }
+                const rest = seg.flush();
+                if (rest) { try { o.onSegment(rest.pcm, rest.t0_ms, rest.t1_ms); } catch { /* listener gone */ } }
+                try { if (ctx.close) ctx.close(); } catch { /* already closed */ }
+            },
+        };
+    }
+
+    /* ── The engine registry ── */
+
+    const engines = new Map();
+    // Preference order when the streamer has not picked: on this device first (zero server
+    // cost, fastest), then our server engines (registered in step 3), browser voices last.
+    const ORDER = ['ondevice', 'server', 'webspeech'];
+
+    function registerEngine(id, def) {
+        if (!id || !def || typeof def.start !== 'function') throw new Error('caption engine needs an id and a start()');
+        engines.set(id, { id, needsAudio: def.needsAudio !== false, ...def });
+    }
+    function engineList(caps, opts) {
+        const c = caps || detectCapabilities();
+        const o = opts || {};
+        return [...engines.values()].map((e) => {
+            let a;
+            try { a = e.available(c, o) || {}; } catch { a = { ok: false, reason: 'This engine could not be checked.' }; }
+            return { id: e.id, label: e.label || e.id, note: e.note || '', available: !!a.ok, reason: a.ok ? '' : (a.reason || 'Not available here.') };
+        });
+    }
+    function engineById(id) { return engines.get(id) || null; }
+    function chooseEngine(req) {
+        const r = req || {};
+        const caps = r.caps || detectCapabilities();
+        const list = engineList(caps, r.opts || {});
+        const ok = new Set(list.filter((e) => e.available).map((e) => e.id));
+        if (r.pref && ok.has(r.pref)) return { id: r.pref, reason: '' };
+        if (r.pref) {
+            const named = list.find((e) => e.id === r.pref);
+            if (named) return { id: null, reason: named.reason, wanted: r.pref };
+        }
+        for (const id of ORDER) if (ok.has(id)) return { id, reason: '' };
+        return { id: null, reason: 'No caption engine can run here.' };
+    }
+
+    function optInError() {
+        const e = new Error('Browser built-in voices need your go-ahead first: they send the audio to your browser maker to recognise it.');
+        e.code = 'captions.opt-in-required';
+        return e;
+    }
+
+    // On-device model (WebGPU/WASM): the interface is ready; no model is bundled or
+    // configured on any site yet, so availability says so plainly rather than faking
+    // captions. When a site configures one (opts.modelUrl + opts.loadModel), segments
+    // flow through it in order and engineMs measures each recognition.
+    registerEngine('ondevice', {
+        label: 'On this device',
+        note: 'Your words are recognised on this device. Nothing leaves it.',
+        available(caps, opts) {
+            if (!caps.audioContext) return { ok: false, reason: 'This browser cannot capture audio for on-device captions.' };
+            if (!opts || !opts.modelUrl || typeof opts.loadModel !== 'function') return { ok: false, reason: 'No on-device speech model is bundled or configured on this site yet, so on-device captions cannot run here.' };
+            if (!caps.webgpu && !caps.wasm) return { ok: false, reason: 'This browser has neither WebGPU nor WebAssembly for an on-device model.' };
+            return { ok: true };
+        },
+        async start(opts) {
+            const model = await opts.loadModel(opts.modelUrl);
+            if (!model || typeof model.transcribe !== 'function') throw new Error('The on-device model did not load a transcriber.');
+            let stopped = false;
+            let chain = Promise.resolve();
+            let lastMs = null;
+            opts.capture((pcm, t0_ms, t1_ms) => {
+                const began = Date.now();
+                chain = chain.then(async () => {
+                    if (stopped) return;
+                    const r = await model.transcribe(pcm, { sampleRate: opts.sampleRate || 16000, lang: opts.lang || 'en', t0_ms });
+                    lastMs = Date.now() - began;
+                    const text = r && typeof r === 'object' ? String(r.text || '').trim() : String(r || '').trim();
+                    if (text) opts.onCue({ text, final: true, engine: 'ondevice', t0_ms, t1_ms, engineMs: lastMs });
+                }).catch((e) => { if (!stopped && opts.onError) opts.onError(e); });
+            });
+            return { stop() { stopped = true; }, stats() { return { lastLatencyMs: lastMs }; } };
+        },
+    });
+
+    // Browser built-in voices: real captions with no OpenVibe server in the path, but the
+    // audio goes to the browser maker's service. Off by default; start() refuses without
+    // an explicit opt-in for this session.
+    registerEngine('webspeech', {
+        label: 'Browser built-in voices',
+        note: 'Your browser sends the audio to its maker (Google, Apple or Microsoft) to recognise it. Off unless you turn it on here.',
+        needsAudio: false,
+        available(caps) {
+            return caps.speechRecognition
+                ? { ok: true }
+                : { ok: false, reason: 'This browser has no built-in voice recognition.' };
+        },
+        start(opts) {
+            if (opts.optIn !== true) throw optInError();
+            const SR = opts.SpeechRecognition || global.SpeechRecognition || global.webkitSpeechRecognition;
+            if (!SR) throw new Error('This browser has no built-in voice recognition.');
+            const rec = new SR();
+            rec.continuous = true;
+            rec.interimResults = true;
+            rec.lang = opts.lang || 'en-US';
+            const began = Date.now();
+            let stopped = false;
+            rec.onresult = (ev) => {
+                for (let i = ev.resultIndex; i < ev.results.length; i++) {
+                    const r = ev.results[i];
+                    const text = r && r[0] ? String(r[0].transcript || '').trim() : '';
+                    if (!text) continue;
+                    const now = Date.now() - began;
+                    opts.onCue({ text, final: !!r.isFinal, engine: 'webspeech', t0_ms: now, t1_ms: now });
+                }
+            };
+            rec.onerror = (ev) => { if (!stopped && opts.onError) opts.onError(new Error(`Browser voices stopped (${(ev && ev.error) || 'unknown error'})`)); };
+            rec.onend = () => { if (!stopped) { try { rec.start(); } catch { /* restarted already */ } } };
+            rec.start();
+            return { stop() { stopped = true; try { rec.stop(); } catch { /* already stopped */ } }, stats() { return {}; } };
+        },
+    });
+
+    /* ── A session: choose, start, count, stop ── */
+
+    function createSession(opts) {
+        const o = opts || {};
+        let handle = null;
+        let capture = null;
+        let startedId = null;
+        let cues = 0;
+        let lastLatencyMs = null;
+        const session = {
+            get engineId() { return startedId; },
+            get running() { return !!handle; },
+            stats() {
+                const extra = handle && typeof handle.stats === 'function' ? handle.stats() : {};
+                return { engineId: startedId, cues, lastLatencyMs: extra.lastLatencyMs != null ? extra.lastLatencyMs : lastLatencyMs };
+            },
+            async start() {
+                if (handle) return startedId;
+                const caps = o.caps || detectCapabilities();
+                const engineOpts = { modelUrl: o.modelUrl, loadModel: o.loadModel, optIn: o.optIn, lang: o.lang, SpeechRecognition: o.SpeechRecognition };
+                let def = null;
+                let id = o.engineId || null;
+                if (id) {
+                    def = engineById(id);
+                    if (!def) throw new Error(`Unknown caption engine: ${id}`);
+                    const a = def.available(caps, engineOpts);
+                    if (!a || !a.ok) throw new Error((a && a.reason) || 'That caption engine cannot run here.');
+                } else {
+                    const choice = chooseEngine({ pref: o.pref, caps, opts: engineOpts });
+                    if (!choice.id) throw new Error(choice.reason);
+                    id = choice.id;
+                    def = engineById(id);
+                }
+                const onCue = (cue) => {
+                    cues++;
+                    if (cue && typeof cue.engineMs === 'number' && Number.isFinite(cue.engineMs)) lastLatencyMs = cue.engineMs;
+                    if (typeof o.onCue === 'function') o.onCue(cue);
+                };
+                let segmentHandler = null;
+                const engineStartOpts = {
+                    ...engineOpts,
+                    sampleRate: o.sampleRate || 16000,
+                    onCue,
+                    onError: o.onError,
+                    capture(handler) { segmentHandler = handler; },
+                };
+                handle = await def.start(engineStartOpts);
+                startedId = id;
+                if (def.needsAudio && o.stream) {
+                    capture = capturePcm16(o.stream, {
+                        segmentMs: o.segmentMs,
+                        AudioContextCtor: o.AudioContextCtor,
+                        onSegment: (pcm, t0_ms, t1_ms) => { if (segmentHandler) segmentHandler(pcm, t0_ms, t1_ms); },
+                    });
+                    if (capture) engineStartOpts.sampleRate = capture.sampleRate;
+                }
+                return startedId;
+            },
+            stop() {
+                if (capture) { try { capture.stop(); } catch { /* already gone */ } capture = null; }
+                if (handle) { try { handle.stop(); } catch { /* already gone */ } handle = null; }
+                startedId = null;
+            },
+        };
+        return session;
+    }
+
+    global.OpenVibeLiveCaptions = {
+        floatToPcm16,
+        makeSegmenter,
+        detectCapabilities,
+        capturePcm16,
+        registerEngine,
+        engineList,
+        engineById,
+        chooseEngine,
+        createSession,
+        ORDER: ORDER.slice(),
+    };
+})(typeof window !== 'undefined' ? window : globalThis);
