@@ -97,14 +97,17 @@ const FOREIGN = ['null', 'https://example.com', 'https://openvibe.live.evil.exam
         assert.strictEqual((await call('POST', '/whep/abc', { Origin: 'https://example.com' })).status, 200);
         assert.strictEqual(rejected.length, 7, 'and are not logged as refused origins');
 
-        // server/index.js mounts the allow-list before the report route, which stays behind the API rate limit.
+        // server/index.js mounts the allow-list first, then the report route with its own 16 KiB parser and limiter,
+        // ahead of the global JSON parser and /api/ limiter.
         const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
         const mounted = index.indexOf("require('./web/cors-allowlist')");
         const route = index.indexOf("app.post('/api/csp-report'");
         const limiter = index.indexOf("app.use('/api/', apiLimiter)");
+        const globalJson = index.indexOf("app.use(express.json({ limit: '1mb'");
         assert.ok(mounted > 0, 'server/index.js mounts server/web/cors-allowlist.js');
         assert.ok(mounted < route, 'before the report route');
-        assert.ok(limiter > 0 && limiter < route, 'and the report route is behind the API rate limit');
+        assert.ok(index.indexOf('const cspReportLimiter') > 0 && index.indexOf('const cspReportLimiter') < route, 'the report route has its own limiter');
+        assert.ok(globalJson > route && limiter > route, 'and both the global parser and API limiter are behind it');
         assert.ok(!index.includes('allowlistedCors'), 'the inline allow-list is gone from server/index.js');
     } finally {
         server.close();

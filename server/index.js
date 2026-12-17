@@ -496,6 +496,27 @@ app.use(require('./web/cors-allowlist').createAllowlistedCors({
         }
     },
 }));
+// ── CSP violation reports (from the report-only policy on HTML documents) ──
+// Counted per directive + blocked origin and logged at most once a minute per key, so a noisy page
+// cannot fill the journal. Counts are visible in /api/admin/diagnostics.
+const _cspCounts = new Map();
+const cspReportLimiter = rateLimit({ windowMs: 60_000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many CSP reports' } });
+app.post('/api/csp-report', cspReportLimiter, express.json({ type: ['application/csp-report', 'application/reports+json', 'application/json'], limit: '16kb' }), (req, res) => {
+    try {
+        const r = (req.body && (req.body['csp-report'] || (Array.isArray(req.body) && req.body[0] && req.body[0].body))) || {};
+        const directive = String(r['violated-directive'] || r.effectiveDirective || 'unknown').split(' ')[0].slice(0, 40);
+        let blocked = String(r['blocked-uri'] || r.blockedURL || 'inline');
+        try { blocked = new URL(blocked).origin; } catch { blocked = blocked.slice(0, 40); }
+        const key = `${directive} ${blocked}`;
+        const e = _cspCounts.get(key) || { n: 0, loggedAt: 0 };
+        e.n++;
+        if (Date.now() - e.loggedAt > 60000) { e.loggedAt = Date.now(); console.warn(`[CSP report-only] ${key} (${e.n} so far)`); }
+        _cspCounts.set(key, e);
+        if (_cspCounts.size > 500) _cspCounts.delete(_cspCounts.keys().next().value);
+    } catch { /* malformed report */ }
+    res.status(204).end();
+});
+app.locals.cspCounts = _cspCounts;
 app.use(express.json({ limit: '1mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: '256kb' }));
 app.use(cookieParser());
@@ -1129,26 +1150,7 @@ app.post('/api/admin/broadcast', requireAuth, permissions.requireAdmin, async (r
     }
 });
 
-// ── CSP violation reports (from the report-only policy on HTML documents) ──
-// Counted per directive + blocked origin and logged at most once a minute per key, so a noisy page
-// cannot fill the journal. Counts are visible in /api/admin/diagnostics.
-const _cspCounts = new Map();
-app.post('/api/csp-report', express.json({ type: ['application/csp-report', 'application/reports+json', 'application/json'], limit: '16kb' }), (req, res) => {
-    try {
-        const r = (req.body && (req.body['csp-report'] || (Array.isArray(req.body) && req.body[0] && req.body[0].body))) || {};
-        const directive = String(r['violated-directive'] || r.effectiveDirective || 'unknown').split(' ')[0].slice(0, 40);
-        let blocked = String(r['blocked-uri'] || r.blockedURL || 'inline');
-        try { blocked = new URL(blocked).origin; } catch { blocked = blocked.slice(0, 40); }
-        const key = `${directive} ${blocked}`;
-        const e = _cspCounts.get(key) || { n: 0, loggedAt: 0 };
-        e.n++;
-        if (Date.now() - e.loggedAt > 60000) { e.loggedAt = Date.now(); console.warn(`[CSP report-only] ${key} (${e.n} so far)`); }
-        _cspCounts.set(key, e);
-        if (_cspCounts.size > 500) _cspCounts.delete(_cspCounts.keys().next().value);
-    } catch { /* malformed report */ }
-    res.status(204).end();
-});
-app.locals.cspCounts = _cspCounts;
+
 
 // ── Docs ─────────────────────────────────────────────────────
 // docs/*.md rendered as HTML at /docs/<name> (+ /docs/<name>.md) with GitHub-compatible
