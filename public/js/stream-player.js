@@ -821,6 +821,71 @@ function _hideCameraPausedNote() {
     document.getElementById('camera-paused-note')?.remove();
 }
 
+/* ── The source, not this viewer (12-16) ──
+   Two days of freeze reports showed most of them were the source's doing: the streamer's camera paused or black, the
+   producer under the viewer dead, the ingest stalled. Nothing the viewer does brings that picture back, so the health
+   monitor waits for the source instead of restarting transports and rebuilding the session (stream 3363: 27 s frozen
+   while the camera was paused, all of it spent on the ladder). The server says so in its own messages; these flags
+   remember it for as long as this viewer session lives (the server repeats both states to every new session). */
+function _setSourceFlag(flag, on) {
+    if (!player) return;
+    player[flag] = !!on;
+    _holdViewerForSource();
+}
+
+/** Why the picture stands still because of the source ('' when the source is fine). */
+function _sourceHoldReason() {
+    if (!player) return '';
+    if (player._sourceGone) return 'source-gone';
+    if (player._sourcePaused) return 'source-paused';
+    if (player._sourceBlack) return 'source-black';
+    return '';
+}
+
+/** Tell the health monitor to wait for the source, or to stop waiting. */
+function _holdViewerForSource() {
+    if (!player?._viewerHealth) return;
+    const why = _sourceHoldReason();
+    try { why ? player._viewerHealth.hold(true, why) : player._viewerHealth.hold(false); } catch { /* the monitor is optional */ }
+}
+
+/* Transport restarts this viewer needed lately (12-16, stream 3393: four in a minute, none brought a picture). The
+   health monitor gives a session that has needed them more asks and more time before the next one; they are kept here
+   so a rebuilt session (a new player object) still knows about them. */
+const _viewerRestartLog = { streamId: null, at: [] };
+function _recentViewerRestarts(streamId) {
+    if (_viewerRestartLog.streamId !== streamId) { _viewerRestartLog.streamId = streamId; _viewerRestartLog.at = []; }
+    const now = Date.now();
+    _viewerRestartLog.at = _viewerRestartLog.at.filter(at => now - at < 120000);
+    return _viewerRestartLog.at.length;
+}
+function _noteViewerRestart(streamId) {
+    _recentViewerRestarts(streamId);
+    _viewerRestartLog.at.push(Date.now());
+}
+
+/**
+ * The viewer-health monitor for a transport (12-17): one for as long as this viewer session lives. The first
+ * transport gets a new one; every fresh transport after it is pointed out to the monitor that is already watching, so
+ * a catch-up cannot forget its cooldown by restarting — a new monitor began with a fresh one, and a viewer that stayed
+ * far behind live was given a fresh transport again and again.
+ *
+ * `make()` returns the options for this transport (what createMonitor takes). Returns the monitor, or null when this
+ * transport is not the one to watch (or is already watched).
+ */
+function _monitorForTransport(transport, make) {
+    if (!window.OVViewerHealth || !player || player._sfuRecvTransport !== transport) return null;
+    if (player._viewerHealthFor === transport) return null;
+    player._viewerHealthFor = transport;
+    const options = make();
+    const current = player._viewerHealth;
+    if (current && !current.stopped && typeof current.retarget === 'function') { current.retarget(options); return current; }
+    const health = window.OVViewerHealth.createMonitor(options);
+    player._viewerHealth = health;
+    health.start();
+    return health;
+}
+
 /** A WebSocket that is closed when it is still connecting after 10 s, so its own close handler retries (ov-playback-life.js,
  *  12-10: a phone that changed networks behind another app left sockets connecting for minutes). */
 function _guardSocket(ws) {
@@ -1753,10 +1818,12 @@ async function initWebRTC(stream) {
                     case 'video-paused':
                         // The streamer's camera paused (a phone in another app) while the sound goes on (12-11).
                         if (msg.paused) _showCameraPausedNote(); else _hideCameraPausedNote();
+                        _setSourceFlag('_sourcePaused', msg.paused);
                         break;
                     case 'picture-dark':
                         // The streamer's camera shows only black (their studio's OVCapture.light, 12-12).
                         if (msg.black) _showCameraDarkNote(); else _hideCameraDarkNote();
+                        _setSourceFlag('_sourceBlack', msg.black);
                         break;
                     case 'viewer-count':
                         // The channel's count adds the restream platforms' viewers to it (app-channel.js).
@@ -1767,6 +1834,7 @@ async function initWebRTC(stream) {
                         // We will poll gently every 10 s; if the source comes back, the server
                         // sends sfu-viewer-ready (or broadcaster-ready) and we resume.
                         console.warn(`[Player] SFU source unavailable (reason: ${msg.reason || 'unknown'}) — waiting for recovery`);
+                        _setSourceFlag('_sourceGone', true);
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         if (_viewerRewatchTimer) { clearTimeout(_viewerRewatchTimer); _viewerRewatchTimer = null; }
                         _rewatchCount = 0; // source loss does not count as a retry failure
@@ -1809,6 +1877,7 @@ async function initWebRTC(stream) {
                         // The broadcaster reconnected and produces on a new transport; this viewer was still on the old
                         // producers (a frozen picture, no sound). Watching again gets the current ones, with no reload.
                         console.log('[Player] The stream moved to a new producer — watching it');
+                        _setSourceFlag('_sourceGone', false);
                         if (!player?.ws || player.ws.readyState !== WebSocket.OPEN || _viewerIntentionalClose) break;
                         player.watchSent = false;
                         sendPlayerSignal({ type: 'watch' });
@@ -1821,6 +1890,14 @@ async function initWebRTC(stream) {
                         console.log('[Player] SFU keyframe requested by server — clearing watch timeout, waiting for first frame');
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         _rewatchCount = 0;
+                        // The server also says what the source is doing. One that sends nothing or is gone is not something
+                        // a keyframe, a new transport or a new session can fix: the monitor waits for it instead.
+                        if (msg.source) {
+                            try { player?._viewerHealth?.sourceStatus(msg.source); } catch { /* the monitor is optional */ }
+                            if (msg.source === 'silent' || msg.source === 'gone') {
+                                console.warn(`[Player] The stream's source ${msg.source === 'silent' ? 'is not sending video' : 'is gone'} — waiting for it instead of reconnecting`);
+                            }
+                        }
                         break;
                 }
             } catch (err) {
@@ -1914,9 +1991,11 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
     if (player._playRetryTimer) { clearTimeout(player._playRetryTimer); player._playRetryTimer = null; }
     // Clear any post-play frozen-video checker from the previous SFU session
     if (player._sfuFrozenInterval) { clearInterval(player._sfuFrozenInterval); player._sfuFrozenInterval = null; }
-    // The viewer-health monitor (telemetry + the recovery ladder) of the previous session
-    if (player._viewerHealth) { try { player._viewerHealth.stop(); } catch { /* */ } player._viewerHealth = null; }
+    // The viewer-health monitor (telemetry + the recovery ladder) of the previous transport stays: one monitor watches
+    // for as long as this viewer session lives, and the fresh transport is pointed out to it below (12-17).
     player._viewerHealthFor = null;
+    // The server sends this only when the stream has a live producer to consume: a source that was gone is back.
+    player._sourceGone = false;
     // Cancel pending ICE/DTLS connect timeout for any prior SFU transport
     if (player._sfuTransportConnectTimeout) {
         clearTimeout(player._sfuTransportConnectTimeout);
@@ -2225,18 +2304,18 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // the 20 s first-frame timer). The monitor asks for a keyframe after 1.5 s without a
         // decoded frame, restarts the transport after three asks (or 8 s of asking), then
         // rebuilds the whole viewer session. Telemetry goes to the server every 5 s.
-        let health = null;
         const startViewerHealth = () => {
-            if (!window.OVViewerHealth || !player || player._sfuRecvTransport !== recvTransport) return;
-            if (player._viewerHealthFor === recvTransport) return;
-            player._viewerHealthFor = recvTransport;
-            health = OVViewerHealth.createMonitor({
+            const health = _monitorForTransport(recvTransport, () => ({
                 streamId: streamRef?.id,
                 codec: videoCodec,
                 // A transport that was restarted by the previous ladder starts at stage 2: the
                 // keyframe asks were already spent, so a picture that stays frozen rebuilds the
                 // session after the grace period instead of asking the same encoder again.
                 startStage: player._viewerRestarts ? 2 : 0,
+                // A session that needed a transport restart in the last two minutes gets more keyframe asks and more
+                // time before the next restart (a decoder that cannot decode this stream was restarted four times in a
+                // minute without a picture, stream 3393, 2026-12-16).
+                restarts: _recentViewerRestarts(streamRef?.id),
                 getReceiver: () => player?._sfuVideoReceiver || null,
                 send: (m) => sendPlayerSignal(m),
                 notice: () => document.getElementById('ov-mini-player') || document.getElementById('video-container') || document.body,
@@ -2271,19 +2350,34 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     if (stage === 1) console.warn('[Player] SFU video frozen — asking for a keyframe');
                     if (stage === 2) console.warn('[Player] SFU video still frozen — restarting the receive transport');
                     if (stage === 3) console.warn('[Player] SFU video still frozen — rebuilding the viewer session');
+                    if (stage === 'catch-up') console.warn('[Player] SFU far behind the live edge — a fresh transport brings it back');
                 },
                 // Step 2: a fresh receive transport. The server drops this viewer's old one and
                 // sends a new sfu-viewer-ready, so the media session is rebuilt without a reload.
+                // The monitor lives across the restart, so these act on whichever transport is current.
                 restartTransport: () => {
-                    if (!player || player._sfuRecvTransport !== recvTransport) return;
+                    const current = player?._sfuRecvTransport;
+                    if (!current) return;
                     player._viewerRestarts = (Number(player._viewerRestarts) || 0) + 1;
+                    _noteViewerRestart(streamRef?.id);
                     player._sfuRecvTransport = null;
-                    try { recvTransport.close(); } catch { /* */ }
+                    try { current.close(); } catch { /* */ }
+                    sendPlayerSignal({ type: 'sfu-viewer-restart' });
+                },
+                // Far behind the live edge while the picture moves: a fresh transport starts again at the live edge. It is
+                // not a freeze and not a failed recovery, so it is not counted as a restart.
+                catchUp: () => {
+                    const current = player?._sfuRecvTransport;
+                    if (!current) return;
+                    player._sfuRecvTransport = null;
+                    try { current.close(); } catch { /* */ }
                     sendPlayerSignal({ type: 'sfu-viewer-restart' });
                 },
                 // Step 3: the whole viewer session — a new signaling socket and a new SFU session.
                 rebuild: () => {
                     const stream = streamRef;
+                    // The monitor watches one session: it ends with this one (the next session gets its own).
+                    try { player?._viewerHealth?.stop(); } catch { /* */ }
                     try { if (player?.ws) player.ws.close(); } catch { /* */ }
                     try { if (player?._sfuRecvTransport) player._sfuRecvTransport.close(); } catch { /* */ }
                     player = null;
@@ -2291,9 +2385,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     _sfuViewerSetupInProgress = false;
                     if (stream) initWebRTC(stream);
                 },
-            });
-            player._viewerHealth = health;
-            health.start();
+            }));
+            if (!health) return;
             // The monitor's 1.5 s rule replaces the 20 s first-frame timer.
             if (player._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
             if (recvTransport.connectionState === 'connected') health.connected();
@@ -2311,7 +2404,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             if (typeof video.requestVideoFrameCallback !== 'function') return;
             const chain = ++_presentedChain;
             const _onFrame = () => {
-                if (chain !== _presentedChain || !player || player._viewerHealth !== health || !health) return;
+                const health = player?._viewerHealth;
+                if (chain !== _presentedChain || !player || !health) return;
                 if (health.markPresented) health.markPresented(); else health.markFrame();
                 if (player._sfuRecvTransport === recvTransport && video.srcObject) {
                     try { video.requestVideoFrameCallback(_onFrame); } catch { /* */ }
@@ -2320,6 +2414,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             try { video.requestVideoFrameCallback(_onFrame); } catch { /* not supported */ }
         }
         startViewerHealth();
+        // A source that is paused or black stays that way across a new transport: the new monitor waits for it too.
+        _holdViewerForSource();
 
         startClipRecordingIfNeeded(mediaStream, streamRef?.id);
 
