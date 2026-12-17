@@ -120,9 +120,11 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
         await dv.notePeaks(9401, [{ platform: 'youtube', viewers: 2, at: at(95_000) }], at(80_000));
         assert.deepStrictEqual((await db.getDestinationPeaks([9401]))[9401], { youtube: 2 }, 'a sample inside this broadcast writes its peak');
         // And a sample that predates the broadcast is not even shown for it.
-        const stale = await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000),
-            injected: { enabled: () => true, destinationViewers: async () => ({ live: true, destinations: [{ platform: 'youtube', viewers: 42, at: at(50_000) }] }) } });
-        assert.deepStrictEqual(stale.destinations, [], 'a carried-over sample from before the broadcast is dropped');
+        const staleClient = { enabled: () => true, destinationViewers: async () => ({ live: true, destinations: [{ platform: 'youtube', viewers: 42, at: at(50_000) }] }) };
+        const stale = await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000), injected: staleClient });
+        assert.deepStrictEqual(stale, { destinations: [], complete: false }, 'a carried-over sample from before the broadcast is dropped and incomplete');
+        assert.deepStrictEqual(await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000), injected: staleClient }),
+            { destinations: [], complete: false }, 'the cached empty stale result keeps complete false');
         // Outage within the minute: the new broadcast gets nothing — never the previous broadcast's cached count.
         outage = true;
         assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9403, startedAt: at(100_000), injected: seq }), { destinations: [], complete: false },
