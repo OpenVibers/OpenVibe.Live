@@ -1640,6 +1640,9 @@ async function initWebRTC(stream) {
             try {
                 const msg = JSON.parse(e.data);
                 switch (msg.type) {
+                    case 'caption-cue':
+                        _pushLiveCaption(msg);
+                        break;
                     case 'welcome':
                         player.myPeerId = msg.peerId;
                         // Store server-provided ICE servers (includes TURN if configured)
@@ -4324,7 +4327,27 @@ function getSavedPlayerAudioState() {
 }
 
 /* ── Cleanup ──────────────────────────────────────────────────── */
+// M30 step 4: live captions in the player through the shared OVCaptions renderer (M25),
+// gated by the player-prefs captions preference inside it. The Shared pin carries
+// ov-captions from 4.464.0; until a player has it, cues simply do not render — playback
+// is never gated on captions.
+function _pushLiveCaption(msg) {
+    const text = String((msg && msg.text) || '').trim();
+    if (!text || !player) return;
+    const OC = window.OVCaptions;
+    if (!OC || typeof OC.attach !== 'function') return;
+    if (!player._ovCaptions) {
+        const container = document.getElementById('video-container');
+        if (!container) return;
+        try { player._ovCaptions = OC.attach(container, { live: true }); } catch { player._ovCaptions = null; return; }
+        if (!player._ovCaptions) return;
+    }
+    const span = (+msg.t1_ms || 0) - (+msg.t0_ms || 0);
+    try { player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 }); } catch { /* captions never break playback */ }
+}
+
 function destroyPlayer() {
+    if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
     { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }
     _playerGen++; // invalidate any in-flight WebRTC reconnect/rewatch closures from the old session

@@ -37,7 +37,9 @@ const { turnEntries } = require('../net/turn');
 const whipHandler = require('./whip-handler');
 const viewerHealth = require('./viewer-health');
 // M30 step 3: the server caption engine's sessions (created lazily, nothing at load beyond this).
-const captionSessions = require('../ai/caption-sessions').createCaptionSessions();
+const { createCaptionSessions, sanitizeCue, makeCueRateLimiter } = require('../ai/caption-sessions');
+const captionSessions = createCaptionSessions();
+const captionCueRate = makeCueRateLimiter();
 
 const WS_HEARTBEAT_MS = 30000;
 const MAX_SEND_BACKPRESSURE = 512 * 1024;
@@ -451,6 +453,15 @@ class BroadcastServer extends EventEmitter {
         for (const data of early.splice(0)) onMessage(data);
     }
 
+    /** M30 step 4: one caption cue to every viewer socket of a stream. */
+    _relayCaption(streamId, cue) {
+        for (const [ws, info] of this.clients) {
+            if (info && info.streamId === streamId && info.role === 'viewer') {
+                this.safeSend(ws, { type: 'caption-cue', ...cue });
+            }
+        }
+    }
+
     handleMessage(ws, msg) {
         const client = this.clients.get(ws);
         if (!client) return;
@@ -540,8 +551,18 @@ class BroadcastServer extends EventEmitter {
                     try { pcm = Buffer.from(msg.pcm16, 'base64'); } catch { pcm = null; }
                     if (pcm && pcm.length) {
                         captionSessions.feed(String(client.streamId), { seq: msg.seq, t0_ms: msg.t0_ms, pcm16: pcm },
-                            (cue) => this.safeSend(ws, { type: 'caption-cue', ...cue }));
+                            (cue) => { this.safeSend(ws, { type: 'caption-cue', ...cue }); this._relayCaption(client.streamId, cue); });
                     }
+                }
+                break;
+            }
+            case 'caption-cue-out': {
+                // M30 step 4: a browser-engine cue from the studio, relayed to viewers.
+                // Broadcaster socket only, sanitized and rate-limited; the studio previews
+                // its own words locally either way.
+                if (client.role === 'broadcaster' && room.broadcaster === ws) {
+                    const cue = sanitizeCue(msg.cue || msg);
+                    if (cue && captionCueRate(String(client.streamId))) this._relayCaption(client.streamId, cue);
                 }
                 break;
             }
@@ -737,6 +758,7 @@ class BroadcastServer extends EventEmitter {
                 console.log(`[Broadcast] Broadcaster disconnected: stream ${client.streamId}`);
                 require('./stream-history').broadcasterLeft(client.streamId);
                 captionSessions.end(String(client.streamId));
+                captionCueRate.forget(String(client.streamId));
 
                 // Start a grace timer — if the broadcaster doesn't come back, end the stream cleanly. A studio that said
                 // it went to the background gets AWAY_GRACE_MS, any other drop RESUME_GRACE_MS.

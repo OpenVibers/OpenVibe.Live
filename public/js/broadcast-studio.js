@@ -667,6 +667,11 @@
                 onCue: (cue) => {
                     const pv = $('bcs-cap-preview');
                     if (pv && cue && cue.text) pv.textContent = cue.text;
+                    // Travel with the stream (step 4): browser-engine words go out now; server
+                    // cues are already relayed by the server that recognised them.
+                    if (cue && cue.final && cue.engine !== 'server' && typeof window.OVLiveCaptionsSendCue === 'function') {
+                        window.OVLiveCaptionsSendCue(activeId(), cue);
+                    }
                     const stats = $('bcs-cap-stats');
                     if (stats) stats.textContent = captionStatsText();
                 },

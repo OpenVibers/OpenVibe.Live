@@ -1,0 +1,73 @@
+/* caption-relay (M30 step 4): browser-engine cues from the studio's authenticated broadcaster
+ * socket are sanitized, rate-limited and relayed to the stream's viewers as caption-cue;
+ * viewer sockets and non-owning broadcaster sockets cannot inject captions. The runner-facing
+ * half (caption-segment windowing) is covered by caption-sessions.test.js. */
+'use strict';
+const assert = require('assert');
+const { EventEmitter } = require('events');
+const WebSocket = require('ws');
+const server = require('../server/streaming/broadcast-server');
+
+function fakeSocket() {
+    const ws = new EventEmitter();
+    ws.readyState = WebSocket.OPEN;
+    ws.bufferedAmount = 0;
+    ws.sent = [];
+    ws.send = (m) => { ws.sent.push(JSON.parse(m)); };
+    ws.close = () => { ws.readyState = WebSocket.CLOSED; ws.emit('close'); };
+    ws.ping = () => {};
+    return ws;
+}
+
+(async () => {
+    const STREAM = 424242;
+    const room = { streamId: STREAM, viewers: new Set(), broadcaster: null };
+    server.rooms.set(STREAM, room);
+    const studio = fakeSocket();
+    const studio2 = fakeSocket();
+    const viewerA = fakeSocket();
+    const viewerB = fakeSocket();
+    room.broadcaster = studio;
+    server.clients.set(studio, { user: { id: 7 }, streamId: STREAM, role: 'broadcaster', peerId: 'p-studio' });
+    server.clients.set(studio2, { user: { id: 7 }, streamId: STREAM, role: 'broadcaster', peerId: 'p-studio2' });
+    server.clients.set(viewerA, { user: null, streamId: STREAM, role: 'viewer', peerId: 'p-a' });
+    server.clients.set(viewerB, { user: null, streamId: STREAM, role: 'viewer', peerId: 'p-b' });
+    room.viewers.add(viewerA); room.viewers.add(viewerB);
+
+    try {
+        // The owning studio's cue reaches every viewer, sanitized, and not back to itself.
+        server.handleMessage(studio, { type: 'caption-cue-out', cue: { text: '  hello\n  everyone  ', engine: 'webspeech', t0_ms: 100, t1_ms: 2000 } });
+        for (const v of [viewerA, viewerB]) {
+            const cues = v.sent.filter((m) => m.type === 'caption-cue');
+            assert.strictEqual(cues.length, 1, 'viewer received the cue');
+            assert.deepEqual([cues[0].text, cues[0].engine, cues[0].t0_ms, cues[0].t1_ms], ['hello everyone', 'webspeech', 100, 2000], 'cue sanitized');
+        }
+        assert.strictEqual(studio.sent.filter((m) => m.type === 'caption-cue').length, 0, 'the studio does not get its own cue back');
+
+        // A viewer cannot inject captions; neither can a second broadcaster socket.
+        server.handleMessage(viewerA, { type: 'caption-cue-out', cue: { text: 'fake news', t0_ms: 0, t1_ms: 1 } });
+        server.handleMessage(studio2, { type: 'caption-cue-out', cue: { text: 'not the owner', t0_ms: 0, t1_ms: 1 } });
+        assert.strictEqual(viewerB.sent.filter((m) => m.type === 'caption-cue').length, 1, 'no injected cue was relayed');
+
+        // Empty/wrong-shaped cues relay nothing and throw nothing.
+        server.handleMessage(studio, { type: 'caption-cue-out', cue: { text: '   ', t0_ms: 0, t1_ms: 1 } });
+        server.handleMessage(studio, { type: 'caption-cue-out' });
+        assert.strictEqual(viewerB.sent.filter((m) => m.type === 'caption-cue').length, 1, 'empty cues relay nothing');
+
+        // Rate limit: a stuck engine flooding cues is cut at the relay.
+        for (let i = 0; i < 15; i++) server.handleMessage(studio, { type: 'caption-cue-out', cue: { text: `flood ${i}`, t0_ms: i * 1000, t1_ms: i * 1000 + 500 } });
+        const relayed = viewerB.sent.filter((m) => m.type === 'caption-cue').length;
+        assert.ok(relayed <= 11, `flood cut by the limiter (${relayed} relayed of 16 sent)`);
+
+        // The segment path accepts the owning studio's audio silently (windowing is unit-tested).
+        const seg = Buffer.alloc(10240, 3).toString('base64');
+        server.handleMessage(studio, { type: 'caption-segment', seq: 900001, t0_ms: 0, pcm16: seg });
+        server.handleMessage(viewerA, { type: 'caption-segment', seq: 1, t0_ms: 0, pcm16: seg });
+        assert.ok(true, 'segment messages handled without throwing');
+    } finally {
+        for (const ws of [studio, studio2, viewerA, viewerB]) server.clients.delete(ws);
+        server.rooms.delete(STREAM);
+    }
+    console.log('caption-relay: studio cue to viewers, injection refused (viewer + non-owner), empty refused, flood limited, segments accepted');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

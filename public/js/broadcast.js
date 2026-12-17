@@ -324,6 +324,14 @@ function _pcm16ToBase64(pcm16) {
     for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
     return btoa(bin);
 }
+window.OVLiveCaptionsSendCue = function (streamId, cue) {
+    const ss = getStreamState(streamId);
+    if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN || !cue || !cue.text) return false;
+    try {
+        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 } }));
+        return true;
+    } catch { return false; }
+};
 window.OVLiveCaptionsTransport = function (streamId) {
     return {
         sendSegment(pcm16, t0_ms) {

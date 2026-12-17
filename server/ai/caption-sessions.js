@@ -163,4 +163,37 @@ function createCaptionSessions(opts) {
     };
 }
 
-module.exports = { createCaptionSessions, wavBuffer, SAMPLE_RATE, MAX_SEGMENT_BYTES };
+/** A cue from the studio (browser engines) made safe to relay: bounded text and stamps,
+ *  a plain engine tag. Returns null for nothing worth showing. */
+function sanitizeCue(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const text = String(raw.text || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (!text) return null;
+    let t0 = Number(raw.t0_ms);
+    if (!Number.isFinite(t0) || t0 < 0 || t0 > MAX_T0_MS) t0 = 0;
+    let t1 = Number(raw.t1_ms);
+    if (!Number.isFinite(t1) || t1 <= t0) t1 = t0 + 4000;
+    if (t1 - t0 > 30000) t1 = t0 + 30000;
+    const engine = typeof raw.engine === 'string' && /^[a-z0-9_-]{1,32}$/i.test(raw.engine) ? raw.engine : 'browser';
+    return { text, final: true, engine, t0_ms: Math.round(t0), t1_ms: Math.round(t1) };
+}
+
+/** Fixed-window limiter for relayed cues (a stuck engine must not flood viewers). */
+function makeCueRateLimiter(opts) {
+    const o = opts || {};
+    const max = o.max > 0 ? o.max : 10;
+    const windowMs = o.windowMs > 0 ? o.windowMs : 1000;
+    const buckets = new Map();
+    const allow = (key, now) => {
+        const t = typeof now === 'number' ? now : Date.now();
+        let b = buckets.get(key);
+        if (!b || t - b.at >= windowMs) { b = { n: 0, at: t }; buckets.set(key, b); }
+        if (b.n >= max) return false;
+        b.n++;
+        return true;
+    };
+    allow.forget = (key) => { buckets.delete(key); };
+    return allow;
+}
+
+module.exports = { createCaptionSessions, wavBuffer, SAMPLE_RATE, MAX_SEGMENT_BYTES, sanitizeCue, makeCueRateLimiter };

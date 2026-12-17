@@ -7,7 +7,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createCaptionSessions, wavBuffer } = require('../server/ai/caption-sessions');
+const { createCaptionSessions, wavBuffer, sanitizeCue, makeCueRateLimiter } = require('../server/ai/caption-sessions');
 
 const tick = (ms) => new Promise((r) => setTimeout(r, ms || 30));
 const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kHz
@@ -95,6 +95,23 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
         assert.strictEqual(sessions.feed('s3', { seq: 1, t0_ms: 0, pcm16: seg320() }, () => {}), false, 'drill mode refuses segments');
         delete process.env.LIVE_DRILL;
     }
+
+    // sanitizeCue: relay hygiene for studio-sent cues (M30 step 4).
+    assert.deepEqual(sanitizeCue({ text: '  hello\n  there ', engine: 'webspeech', t0_ms: 100.4, t1_ms: 2000 }),
+        { text: 'hello there', final: true, engine: 'webspeech', t0_ms: 100, t1_ms: 2000 }, 'collapsed whitespace, rounded stamps');
+    assert.strictEqual(sanitizeCue({ text: 'x'.repeat(900) }).text.length, 500, 'text capped at 500');
+    assert.strictEqual(sanitizeCue({ text: '   ' }), null, 'blank is nothing');
+    assert.strictEqual(sanitizeCue(null), null, 'null is nothing');
+    assert.deepEqual(sanitizeCue({ text: 'hi', t0_ms: -1, t1_ms: -1, engine: 'evil<script>' }),
+        { text: 'hi', final: true, engine: 'browser', t0_ms: 0, t1_ms: 4000 }, 'bad stamps default, bad engine tag replaced');
+    assert.strictEqual(sanitizeCue({ text: 'hi', t0_ms: 0, t1_ms: 999999 }).t1_ms, 30000, 'span capped at 30 s');
+
+    // Rate limiter: fixed window, forget on disconnect.
+    const allow = makeCueRateLimiter({ max: 3, windowMs: 1000 });
+    assert.deepEqual([allow('k', 0), allow('k', 1), allow('k', 2), allow('k', 3)], [true, true, true, false], 'three then cut');
+    assert.strictEqual(allow('k', 1000), true, 'the window resets');
+    allow.forget('k');
+    assert.strictEqual(allow('k', 1001), true, 'forget clears the bucket');
 
     console.log('caption-sessions: wav header, windowing + rebased cues, temp cleanup, order/shape refusal, blocked-runner drops, end flush, drill refusal');
 })().catch((e) => { console.error(e); process.exit(1); });
