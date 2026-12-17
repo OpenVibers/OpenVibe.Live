@@ -61,7 +61,8 @@ const ctx = {
     switchToDVR: (t, part = null) => calls.push([Math.round(t * 10) / 10, part ? part.vodId : 'rec']),
 };
 vm.createContext(ctx);
-vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrNudge', '_dvrForward', '_dvrPartEnded', 'updateDVRUI'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrNudge', '_dvrForward', '_dvrPartEnded', '_dvrObjectElapsedMs', '_dvrGapAt', '_dvrGapPaint', 'updateDVRUI'].map(extract).join('\n'), ctx);
+vm.runInContext(src.slice(src.indexOf('const _DVR_GAP_WORDS'), src.indexOf('\n', src.indexOf('const _DVR_GAP_WORDS')) + 1), ctx);
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, a + ' is not ' + b);
 const set = (state) => vm.runInContext('var dvrState = ' + JSON.stringify({ partEnds: {}, ...state }) + ';', ctx);
