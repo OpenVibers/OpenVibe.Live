@@ -181,6 +181,13 @@ back), and each method plugs in an adapter.
   transport, then rebuilds the session; a picture stuck on the screen while frames still decode is attached again;
   a video the browser paused is played again. HLS and FLV start the feed again after 5 s without progress (2 s just
   after a return).
+- **A picture that stands still because of the source** is waited for, not recovered from (12-16): the streamer's
+  camera is paused or shows only black, the producer under the viewer is gone, or the source sends nothing. Nothing
+  the viewer does brings that picture back, so the watchdog stops climbing its ladder and says so in its telemetry
+  (`hold=source-paused|source-black|source-gone|source-silent`). The server tells it at once when a producer goes
+  under a viewer — watch the current one, or the source is unavailable — instead of leaving it to find out from a
+  keyframe ask that has nothing to ask. A session that keeps needing a fresh transport gets more time before the
+  next one, and a viewer far behind the live edge (over 1.5 s in the jitter buffer, three samples running) gets one.
 
 Every case above is exercised on a playback rig (a real channel page in Chrome, its stream pointed at a local live
 source): switching away for 25 s with and without sound, a 20 s network drop while away, and the page frozen and

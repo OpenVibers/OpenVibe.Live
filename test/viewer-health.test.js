@@ -12,8 +12,14 @@
  *   D. The debug report the viewer copies: the stream, the time, the browser, the codec, the
  *      decoder, the last sample and the steps — and nothing that identifies the viewer.
  *   E. The server: a freeze is one log line and one count, and the count reaches the metric.
- *   F. The server's rate limit on keyframe asks (one per consumer every 2 s).
+ *   F. The server's keyframe asks: one per consumer every 1.5 s, what it answers when there is nothing to ask,
+ *      how it reads the source, and what happens when a producer goes.
  *   G. The server's telemetry handler: one line per freeze, not one per sample.
+ *   H. Behind another app: the ladder waits.
+ *   I. A picture stuck on screen while frames decode.
+ *   J. The source, not the viewer (12-16): a paused camera, a dead producer or a source that sends nothing is waited
+ *      for, not recovered from.
+ *   K. Repeated restarts slow the ladder down; a viewer far behind live gets a fresh transport.
  *
  *   node test/viewer-health.test.js
  */
@@ -134,6 +140,58 @@ check('A6 a transport restarted by the ladder starts at the rebuild step', () =>
     assert.equal(ladder.stage, 0);
 });
 
+check('A10 a held source stops the ladder: nothing is asked, restarted or rebuilt, and the freeze is still counted', () => {
+    let t = 10000;
+    const ladder = VH.createLadder({ now: () => t });
+    ladder.setConnected(true);
+    t += 500;
+    ladder.markFrame();
+    ladder.setSourceHold(true, 'source-paused');
+    for (let i = 0; i < 40; i++) {
+        t += 1000;
+        ladder.markPackets();
+        const step = ladder.tick();
+        assert.equal(step.action, 'none');
+        assert.equal(step.reason, 'source-held');
+    }
+    assert.equal(ladder.stage, 0, 'the ladder never left its first step');
+    assert.equal(ladder.holdReason, 'source-paused');
+    assert.equal(ladder.freezeCount, 1, 'a picture that stands still while the source is paused is still one freeze');
+    assert.ok(ladder.freezeMs >= 39000, 'and its time keeps counting');
+    // The source is back: the usual grace for a first frame, then the ladder as before.
+    ladder.setSourceHold(false);
+    assert.equal(ladder.tick().action, 'none');
+    t += 1600;
+    ladder.markPackets();
+    assert.equal(ladder.tick().action, 'keyframe');
+});
+
+check('A11 a session that already needed restarts gets more asks and more time before the next one', () => {
+    const run = (restarts) => {
+        let t = 10000;
+        const ladder = VH.createLadder({ now: () => t, restarts });
+        ladder.setConnected(true);
+        const at = { asks: 0, restart: null, rebuild: null };
+        for (let i = 0; i < 400 && at.rebuild === null; i++) {
+            t += 500;
+            ladder.markPackets();
+            const step = ladder.tick();
+            if (step.action === 'keyframe') at.asks++;
+            if (step.action === 'restart-transport') at.restart = t - 10000;
+            if (step.action === 'rebuild') at.rebuild = t - 10000;
+        }
+        return at;
+    };
+    const first = run(0);
+    const second = run(1);
+    const third = run(2);
+    const capped = run(9);
+    assert.deepEqual([first.asks, second.asks, third.asks, capped.asks], [3, 6, 12, 12],
+        'twice the asks after one restart, four times after two, never more');
+    assert.ok(second.restart > first.restart && third.restart > second.restart, 'and more time before the next restart');
+    assert.ok(second.rebuild > first.rebuild && third.rebuild > second.rebuild, 'and before the rebuild');
+});
+
 // ── B: a frame that arrives ──────────────────────────────────────────────────────────────────────
 
 check('A7 a quiet sender is not a freeze: no packets and no frames for a while asks for nothing', () => {
@@ -225,6 +283,25 @@ check('C2 a browser that reports nothing still sends a usable message', () => {
     assert.equal(msg.data.framesDecoded, null);
     assert.equal(msg.data.freezeCount, 0);
     assert.equal(msg.data.codec, '');
+});
+
+check('C3 how far behind live: the jitter-buffer sum over the frames it was counted for', () => {
+    assert.equal(Math.round(VH.bufferMs({ jitterBufferDelay: 24.43, jitterBufferEmittedCount: 668 })), 37,
+        '24 s over 668 frames is 37 ms a frame, not 24 s late');
+    assert.equal(Math.round(VH.bufferMs({ jitterBufferDelay: 5542, jitterBufferEmittedCount: 13972 })), 397);
+    assert.equal(VH.bufferMs({ jitterBufferDelay: 24.43 }), null, 'the sum alone says nothing');
+    assert.equal(VH.bufferMs({ jitterBufferDelay: 5, jitterBufferEmittedCount: 0 }), null);
+    const stats = VH.readStats({
+        framesReceived: 700, framesDiscarded: 2, keyFramesDecoded: 5, jitterBufferEmittedCount: 668,
+        frameWidth: 1280, frameHeight: 720, path: 'udp/relay', rttMs: 85, somethingElse: 'ignored',
+    });
+    assert.equal(stats.path, 'udp/relay');
+    assert.equal(stats.rttMs, 85);
+    assert.equal(stats.keyFramesDecoded, 5);
+    assert.equal(stats.somethingElse, undefined);
+    const msg = VH.buildTelemetry({ streamId: 1, stats, hold: 'source-paused' });
+    assert.equal(msg.data.hold, 'source-paused');
+    assert.equal(msg.data.jitterBufferEmittedCount, 668);
 });
 
 // ── D: the report the viewer copies ─────────────────────────────────────────────────────────────
@@ -325,10 +402,14 @@ check('E5 a freeze is counted per stream and reaches the metric', () => {
     assert.equal(viewerHealth.streamFreezes(2833), 1);
     assert.equal(viewerHealth.streamFreezes(9999), 0);
     assert.equal(series.length, 1);
-    assert.equal(series[0].key, JSON.stringify({ codec: 'video/H264' }));
+    assert.equal(series[0].key, JSON.stringify({ codec: 'video/H264', hold: 'none' }), 'the metric says whether the source was the cause');
     assert.equal(series[0].count, 1);
     viewerHealth.noteFreeze({ streamId: 2833, peerId: 'peer-5', codec: 'video/H264' });
     assert.equal(viewerHealth.streamFreezes(2833), 2);
+    // A freeze while the source was paused is counted too, and says so.
+    viewerHealth.noteFreeze({ streamId: 2833, peerId: 'peer-6', codec: 'video/H264', hold: 'source-paused' });
+    assert.equal(viewerHealth.streamFreezes(2833), 3);
+    assert.equal(series[series.length - 1].key, JSON.stringify({ codec: 'video/H264', hold: 'source-paused' }));
     viewerHealth.reset();
     assert.equal(viewerHealth.streamFreezes(2833), 0);
 });
@@ -341,93 +422,261 @@ check('E6 a telemetry payload from the browser is cleaned up before it is counte
     assert.equal(s.freezeCount, null);
 });
 
-// ── F: the server's rate limit on keyframe asks ─────────────────────────────────────────────────
+check('E7 the server reads the same number, and a freeze says why the player was waiting', () => {
+    assert.equal(viewerHealth.bufferMs({ jitterBufferDelay: 24.43, jitterBufferEmittedCount: 668 }), 37);
+    assert.equal(viewerHealth.bufferMs({ jitterBufferDelay: 5542, jitterBufferEmittedCount: 13972 }), 397);
+    assert.equal(viewerHealth.bufferMs({ jitterBufferDelay: 24.43 }), null);
+    const tracker = new viewerHealth.ViewerTracker();
+    const seen = tracker.observe({
+        framesDecoded: 40, packetsReceived: 400, freezeCount: 1, hold: 'source-gone',
+        jitterBufferDelay: 2, jitterBufferEmittedCount: 100, path: 'udp/relay', rttMs: 85,
+    }, 6000);
+    assert.equal(seen.hold, 'source-gone');
+    assert.equal(seen.bufferMs, 20);
+    assert.ok(seen.detail.includes('bufferMs=20'));
+    assert.ok(seen.detail.includes('path=udp/relay'));
+    assert.ok(seen.detail.includes('rttMs=85'));
+});
+
+// ── F: the server's keyframe asks, and what it answers when there is nothing to ask ────────
+// (The handler answers after a moment, so these checks run in the async part below.)
 const broadcastServer = require('../server/streaming/broadcast-server');
 const webrtcSFU = require('../server/streaming/webrtc-sfu');
 const { WebSocket } = require('ws');
 
-check('F1 one keyframe ask per consumer every 2 s', () => {
-    const asked = [];
-    const room = {
-        consumers: new Map(),
-        transports: new Map(),
-        producers: new Map(),
-    };
-    room.consumers.set('c-video', {
-        consumer: { kind: 'video', closed: false, requestKeyFrame: async () => { asked.push('c-video'); } },
-    });
-    room.consumers.set('c-audio', {
-        consumer: { kind: 'audio', closed: false, requestKeyFrame: async () => { asked.push('c-audio'); } },
-    });
-    webrtcSFU.rooms.set('stream-4242', room);
-    const sent = [];
-    const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (raw) => sent.push(JSON.parse(raw)) };
-    const client = {
-        role: 'viewer', peerId: 'peer-test', streamId: 4242,
-        _sfuViewerRoomId: 'stream-4242', _sfuViewerConsumerIds: ['c-video', 'c-audio'],
-    };
-
-    broadcastServer._handleSfuViewerKeyframe(ws, client);
-    assert.deepEqual(asked, ['c-video'], 'only the video consumer is asked, and only once');
-
-    // Straight away: the 2 s rate limit holds.
-    broadcastServer._handleSfuViewerKeyframe(ws, client);
-    assert.deepEqual(asked, ['c-video'], 'a second ask inside the window is throttled');
-    assert.ok(sent.length === 2);
-    assert.equal(sent[1].throttled, 1, 'the viewer is told the ask was throttled');
-
-    // After the window: the ask goes through again.
-    const last = client._lastKeyframeAskAt.get('c-video');
-    client._lastKeyframeAskAt.set('c-video', last - 2000);
-    broadcastServer._handleSfuViewerKeyframe(ws, client);
-    assert.deepEqual(asked, ['c-video', 'c-video'], 'after 2 s the ask goes through');
-    webrtcSFU.rooms.delete('stream-4242');
-});
-
-// ── G: the server's telemetry handler ───────────────────────────────────────────────────────────
-check('G1 the server logs one line per freeze and counts it', () => {
-    viewerHealth.reset();
-    const logged = [];
-    const realLog = console.log;
-    console.log = (...args) => { logged.push(args.join(' ')); };
-    try {
+(async () => {
+    await checkAsync('F1 one keyframe ask per consumer every 1.5 s, and the answer says what the source is doing', async () => {
+        const asked = [];
+        const room = { consumers: new Map(), transports: new Map(), producers: new Map() };
+        room.consumers.set('c-video', {
+            consumer: { kind: 'video', closed: false, requestKeyFrame: async () => { asked.push('c-video'); } },
+        });
+        room.consumers.set('c-audio', {
+            consumer: { kind: 'audio', closed: false, requestKeyFrame: async () => { asked.push('c-audio'); } },
+        });
+        webrtcSFU.rooms.set('stream-4242', room);
         const sent = [];
         const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (raw) => sent.push(JSON.parse(raw)) };
-        const client = { role: 'viewer', peerId: 'peer-4', streamId: 2833 };
-        broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 40, packetsReceived: 400, codec: 'video/H264' } }, 1000);
-        // Three seconds later the frames stop but the packets keep coming.
-        broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 40, packetsReceived: 500, codec: 'video/H264' } }, 4000);
-        broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 40, packetsReceived: 600, codec: 'video/H264' } }, 7000);
+        const client = {
+            role: 'viewer', peerId: 'peer-test', streamId: 4242,
+            _sfuViewerRoomId: 'stream-4242', _sfuViewerConsumerIds: ['c-video', 'c-audio'],
+        };
 
-        const freezeLines = logged.filter((l) => l.includes('froze on stream 2833'));
-        assert.equal(freezeLines.length, 1, 'the freeze is logged once, not once per sample');
-        assert.ok(freezeLines[0].includes('peer-4'));
-        assert.ok(freezeLines[0].includes('video/H264'));
-        assert.equal(viewerHealth.streamFreezes(2833), 1);
-    } finally {
-        console.log = realLog;
+        await broadcastServer._handleSfuViewerKeyframe(ws, client);
+        assert.deepEqual(asked, ['c-video'], 'only the video consumer is asked, and only once');
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].asked, 1);
+        assert.equal(sent[0].source, 'unknown', 'nothing has been read from the source yet');
+
+        // Straight away: the rate limit holds.
+        await broadcastServer._handleSfuViewerKeyframe(ws, client);
+        assert.deepEqual(asked, ['c-video'], 'a second ask inside the window is throttled');
+        assert.equal(sent.length, 2);
+        assert.equal(sent[1].throttled, 1, 'the viewer is told the ask was throttled');
+
+        // Inside the window (1.3 s after the last ask) and after it (1.7 s).
+        const last = client._lastKeyframeAskAt.get('c-video');
+        client._lastKeyframeAskAt.set('c-video', last - 1300);
+        await broadcastServer._handleSfuViewerKeyframe(ws, client);
+        assert.deepEqual(asked, ['c-video'], '1.3 s after the last ask is still throttled');
+        client._lastKeyframeAskAt.set('c-video', last - 1700);
+        await broadcastServer._handleSfuViewerKeyframe(ws, client);
+        assert.deepEqual(asked, ['c-video', 'c-video'], '1.7 s after it the ask goes through');
+        webrtcSFU.rooms.delete('stream-4242');
+    });
+
+    await checkAsync('F2 a keyframe ask with nothing to ask says why: watch the current producer, or the source is gone', async () => {
+        const room = { consumers: new Map(), transports: new Map(), producers: new Map() };
+        // The viewer's video consumer was closed when its producer went; the stream has a new one.
+        room.consumers.set('c-video', { consumer: { kind: 'video', closed: true, producerId: 'p-old' } });
+        room.producers.set('p-new', { producer: { kind: 'video', closed: false }, peerId: 'bc', transportId: 't1' });
+        webrtcSFU.rooms.set('stream-4243', room);
+        const sent = [];
+        const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (raw) => sent.push(JSON.parse(raw)) };
+        const client = {
+            role: 'viewer', peerId: 'peer-test', streamId: 4243,
+            _sfuViewerRoomId: 'stream-4243', _sfuViewerConsumerIds: ['c-video'], _sfuViewerTransportId: 'vt1',
+        };
+        const of = (type) => sent.filter((m) => m.type === type);
+        await broadcastServer._handleSfuViewerKeyframe(ws, client);
+        assert.equal(of('sfu-keyframe-requested').length, 1);
+        assert.equal(of('sfu-keyframe-requested')[0].asked, 0);
+        assert.equal(of('sfu-keyframe-requested')[0].throttled, 0);
+        assert.equal(of('sfu-keyframe-requested')[0].source, 'moved', 'nothing to ask: the viewer is told to watch the current producer');
+        assert.equal(of('sfu-source-moved').length, 1);
+
+        // No producer at all: the source is gone. (One answer per viewer per second, so the debounce is cleared.)
+        room.producers.clear();
+        client._lastSourceResolvedAt = 0;
+        await broadcastServer._handleSfuViewerKeyframe(ws, client);
+        assert.equal(of('sfu-keyframe-requested')[1].source, 'gone');
+        assert.equal(of('sfu-source-unavailable').length, 1);
+        assert.equal(of('sfu-source-unavailable')[0].reason, 'producer_removed');
+        webrtcSFU.rooms.delete('stream-4243');
+    });
+
+    await checkAsync('F3 is the source sending? rising bytes say sending, level bytes say silent, a stale reading says unknown', async () => {
+        let bytes = 1000;
+        const room = { producers: new Map([['p', { producer: { kind: 'video', closed: false, getStats: async () => [{ byteCount: bytes }] } }]]) };
+        webrtcSFU.rooms.set('stream-4244', room);
+        const state = (id) => broadcastServer._sourceState(id);
+        broadcastServer._sourceReadings = new Map();
+        assert.equal(await state('stream-4244'), 'unknown', 'the first reading has nothing to compare with');
+        const first = broadcastServer._sourceReadings.get('stream-4244');
+        assert.equal(await state('stream-4244'), 'unknown', 'a second ask inside the same second is answered from the first reading');
+        assert.equal(broadcastServer._sourceReadings.get('stream-4244'), first, '…and takes no new one');
+        broadcastServer._sourceReadings.set('stream-4244', { at: Date.now() - 2000, bytes: 1000, state: 'unknown' });
+        bytes = 1500;
+        assert.equal(await state('stream-4244'), 'sending', 'the source has sent more since');
+        broadcastServer._sourceReadings.set('stream-4244', { at: Date.now() - 2000, bytes: 1500, state: 'sending' });
+        assert.equal(await state('stream-4244'), 'silent', 'nothing has arrived: a paused camera, a stalled phone, a still screen share');
+        broadcastServer._sourceReadings.set('stream-4244', { at: Date.now() - 6000, bytes: 1500, state: 'silent' });
+        assert.equal(await state('stream-4244'), 'unknown', 'a reading from six seconds ago says nothing about now');
+        webrtcSFU.rooms.delete('stream-4244');
+        broadcastServer._sourceReadings = new Map();
+    });
+
+    check('F4 a viewer whose consumers were all closed is on a dead producer — one still setting up is not', () => {
+        const room = { consumers: new Map(), transports: new Map(), producers: new Map() };
+        room.producers.set('p-new', { producer: { kind: 'video', closed: false }, peerId: 'bc', transportId: 't1' });
+        room.consumers.set('c-video', { consumer: { kind: 'video', closed: true, producerId: 'p-old' } });
+        webrtcSFU.rooms.set('stream-4245', room);
+        const client = { _sfuViewerRoomId: 'stream-4245', _sfuViewerConsumerIds: ['c-video'], _sfuViewerHadConsumers: true };
+        assert.equal(broadcastServer._viewerOnStaleProducers(client), true, 'every consumer it had is closed and the stream has a producer: it must watch again');
+        client._sfuViewerHadConsumers = false;
+        assert.equal(broadcastServer._viewerOnStaleProducers(client), false, 'still setting up: nothing to move');
+        client._sfuViewerHadConsumers = true;
+        room.producers.clear();
+        assert.equal(broadcastServer._viewerOnStaleProducers(client), false, 'no producer at all: there is nothing to watch');
+        room.producers.set('p-new', { producer: { kind: 'video', closed: false }, peerId: 'bc', transportId: 't1' });
+        room.consumers.set('c-video', { consumer: { kind: 'video', closed: false, producerId: 'p-new' } });
+        assert.equal(broadcastServer._viewerOnStaleProducers(client), false, 'on the current producer: left alone');
+        room.consumers.get('c-video').consumer.producerId = 'p-old';
+        assert.equal(broadcastServer._viewerOnStaleProducers(client), true, 'on an older one: moved');
+        webrtcSFU.rooms.delete('stream-4245');
+    });
+
+    check('F6 the sound going while the picture goes on says nothing; a new sound producer asks the viewer to watch again', () => {
+        const room = { consumers: new Map(), transports: new Map(), producers: new Map() };
+        room.producers.set('p-video', { producer: { kind: 'video', closed: false }, peerId: 'bc', transportId: 't1' });
+        room.consumers.set('c-audio', { consumer: { kind: 'audio', closed: true, producerId: 'a-old' } });
+        webrtcSFU.rooms.set('stream-4247', room);
+        const sent = [];
+        const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (raw) => sent.push(JSON.parse(raw)) };
+        const client = {
+            role: 'viewer', peerId: 'peer-test', streamId: 4247,
+            _sfuViewerRoomId: 'stream-4247', _sfuViewerConsumerIds: ['c-audio'], _sfuViewerTransportId: 'vt1',
+        };
+        assert.equal(broadcastServer._resolveViewerSource(ws, client, 'audio'), null);
+        assert.equal(sent.length, 0, 'no source-unavailable over a moving picture');
+        room.producers.set('p-audio', { producer: { kind: 'audio', closed: false }, peerId: 'bc', transportId: 't1' });
+        assert.equal(broadcastServer._resolveViewerSource(ws, client, 'audio'), 'moved');
+        assert.deepEqual(sent.map((m) => m.type), ['sfu-source-moved']);
+        webrtcSFU.rooms.delete('stream-4247');
+    });
+
+    await checkAsync('F5 when a producer goes, its viewers are told within a moment — without waiting for the ladder', async () => {
+        broadcastServer._bindSfuEvents();
+        const room = { consumers: new Map(), transports: new Map(), producers: new Map() };
+        room.producers.set('p-new', { producer: { kind: 'video', closed: false }, peerId: 'bc', transportId: 't1' });
+        room.consumers.set('c-video', { consumer: { kind: 'video', closed: true, producerId: 'p-old' } });
+        webrtcSFU.rooms.set('stream-4246', room);
+        const sent = [];
+        const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (raw) => sent.push(JSON.parse(raw)) };
+        const client = {
+            role: 'viewer', peerId: 'peer-7', streamId: 4246,
+            _sfuViewerRoomId: 'stream-4246', _sfuViewerConsumerIds: ['c-video'], _sfuViewerTransportId: 'vt1',
+        };
+        broadcastServer.clients.set(ws, client);
+        webrtcSFU.emit('consumer-closed', { roomId: 'stream-4246', consumerId: 'c-video', peerId: 'peer-7', kind: 'video' });
+        assert.equal(sent.length, 0, 'not at once: a replacement producer may be a few milliseconds behind');
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        assert.deepEqual(sent.map((m) => m.type), ['sfu-source-moved']);
+
+        // A viewer that was not consuming that consumer hears nothing.
+        const sentOther = [];
+        const wsOther = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (raw) => sentOther.push(JSON.parse(raw)) };
+        broadcastServer.clients.set(wsOther, {
+            role: 'viewer', peerId: 'peer-8', streamId: 4246,
+            _sfuViewerRoomId: 'stream-4246', _sfuViewerConsumerIds: [], _sfuViewerTransportId: 'vt2',
+        });
+        webrtcSFU.emit('consumer-closed', { roomId: 'stream-4246', consumerId: 'c-video', peerId: 'peer-8', kind: 'video' });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        assert.equal(sentOther.length, 0, 'another viewer is left alone');
+
+        broadcastServer.clients.delete(ws);
+        broadcastServer.clients.delete(wsOther);
+        webrtcSFU.rooms.delete('stream-4246');
+        for (const ev of ['producer-added', 'whip-ice-connected', 'producer-removed', 'consumer-closed']) webrtcSFU.removeAllListeners(ev);
+        broadcastServer._sfuEventsBound = false;
+    });
+
+    // ── G: the server's telemetry handler ───────────────────────────────────────────────────────────
+    check('G1 the server logs one line per freeze and counts it', () => {
         viewerHealth.reset();
-    }
-});
+        const logged = [];
+        const realLog = console.log;
+        console.log = (...args) => { logged.push(args.join(' ')); };
+        try {
+            const sent = [];
+            const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (raw) => sent.push(JSON.parse(raw)) };
+            const client = { role: 'viewer', peerId: 'peer-4', streamId: 2833 };
+            broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 40, packetsReceived: 400, codec: 'video/H264' } }, 1000);
+            // Three seconds later the frames stop but the packets keep coming.
+            broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 40, packetsReceived: 500, codec: 'video/H264' } }, 4000);
+            broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 40, packetsReceived: 600, codec: 'video/H264' } }, 7000);
 
-check('G2 a telemetry message that arrives too fast is ignored', () => {
-    viewerHealth.reset();
-    const logged = [];
-    const realLog = console.log;
-    console.log = (...args) => { logged.push(args.join(' ')); };
-    try {
-        const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: () => {} };
-        const client = { role: 'viewer', peerId: 'peer-5', streamId: 2834 };
-        broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 1, packetsReceived: 1, codec: 'video/VP8' } }, 1000);
-        broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 1, packetsReceived: 2, codec: 'video/VP8' } }, 1500);
-        const freezeLines = logged.filter((l) => l.includes('froze on stream 2834'));
-        assert.equal(freezeLines.length, 0, 'a flood of telemetry does not invent freezes');
-    } finally {
-        console.log = realLog;
+            const freezeLines = logged.filter((l) => l.includes('froze on stream 2833'));
+            assert.equal(freezeLines.length, 1, 'the freeze is logged once, not once per sample');
+            assert.ok(freezeLines[0].includes('peer-4'));
+            assert.ok(freezeLines[0].includes('video/H264'));
+            assert.ok(freezeLines[0].includes('hold=none'), 'a freeze the viewer can fix says so');
+            assert.equal(viewerHealth.streamFreezes(2833), 1);
+        } finally {
+            console.log = realLog;
+            viewerHealth.reset();
+        }
+    });
+
+    check('G2 a telemetry message that arrives too fast is ignored', () => {
         viewerHealth.reset();
-    }
-});
+        const logged = [];
+        const realLog = console.log;
+        console.log = (...args) => { logged.push(args.join(' ')); };
+        try {
+            const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: () => {} };
+            const client = { role: 'viewer', peerId: 'peer-5', streamId: 2834 };
+            broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 1, packetsReceived: 1, codec: 'video/VP8' } }, 1000);
+            broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 1, packetsReceived: 2, codec: 'video/VP8' } }, 1500);
+            const freezeLines = logged.filter((l) => l.includes('froze on stream 2834'));
+            assert.equal(freezeLines.length, 0, 'a flood of telemetry does not invent freezes');
+        } finally {
+            console.log = realLog;
+            viewerHealth.reset();
+        }
+    });
 
+    // ── H. Behind another app (12-10, the owner: "often never recovers … especially if you switch apps") ──
+    // A phone stops decoding a hidden page's video while packets keep arriving: the ladder must wait, not climb to a rebuild
+    // that cannot finish in the background.
+    async function checkAsync(name, fn) {
+        try { await fn(); console.log('  ✓', name); }
+        catch (e) { failures++; console.log('  ✗', name, '\n     ', e.message); }
+    }
+    function hiddenRig({ framesMove }) {
+        const rig = { t: 0, hidden: false, packets: 0, frames: 10, sent: [], restarts: 0, rebuilds: 0 };
+        rig.mon = VH.createMonitor({
+            now: () => rig.t,
+            isHidden: () => rig.hidden,
+            getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: rig.packets, framesDecoded: rig.frames }]]) }),
+            send: (m) => rig.sent.push(m),
+            restartTransport: () => { rig.restarts++; },
+            rebuild: () => { rig.rebuilds++; },
+        });
+        rig.step = async (ms) => { rig.t += ms; rig.packets += 50; if (framesMove && !rig.hidden) rig.frames += 30; await rig.mon.poll(); };
+        rig.asks = () => rig.sent.filter((m) => m && m.type === 'sfu-viewer-keyframe').length;
+        return rig;
+    }
 // ── H. Behind another app (12-10, the owner: "often never recovers … especially if you switch apps") ──
 // A phone stops decoding a hidden page's video while packets keep arriving: the ladder must wait, not climb to a rebuild
 // that cannot finish in the background.
@@ -449,7 +698,6 @@ function hiddenRig({ framesMove }) {
     rig.asks = () => rig.sent.filter((m) => m && m.type === 'sfu-viewer-keyframe').length;
     return rig;
 }
-(async () => {
     await checkAsync('H1 behind another app the ladder waits: 30 s of packets with no frames asks for nothing', async () => {
         const r = hiddenRig({ framesMove: false });
         r.mon.connected();
@@ -553,6 +801,135 @@ function hiddenRig({ framesMove }) {
         assert.equal(r.resumes, 1);
         assert.ok(r.mon.steps.some((x) => /paused the picture/.test(x)), 'noted for the report');
     });
+    // ── J. The source, not the viewer (12-16: most freezes in two days were the streamer's camera paused, a producer
+    // that died under the viewer, or a source that sent nothing — and the viewer spent the time restarting transports
+    // and rebuilding its session for nothing) ──
+    const sourceRig = (over = {}) => {
+        const r = { t: 0, packets: 0, frames: 10, sent: [], restarts: 0, rebuilds: 0, catchUps: 0, sample: {} };
+        r.mon = VH.createMonitor(Object.assign({
+            now: () => r.t,
+            isHidden: () => false,
+            getReceiver: () => ({ getStats: async () => new Map([['v', Object.assign({ type: 'inbound-rtp', kind: 'video', packetsReceived: r.packets, framesDecoded: r.frames }, r.sample)]]) }),
+            send: (m) => r.sent.push(m),
+            restartTransport: () => { r.restarts++; },
+            rebuild: () => { r.rebuilds++; },
+            catchUp: () => { r.catchUps++; },
+        }, over));
+        r.step = async (ms, { packets = 50, frames = 0 } = {}) => { r.t += ms; r.packets += packets; r.frames += frames; await r.mon.poll(); };
+        r.asks = () => r.sent.filter((m) => m && m.type === 'sfu-viewer-keyframe').length;
+        r.telemetry = () => r.sent.filter((m) => m && m.type === 'sfu-viewer-telemetry').pop();
+        return r;
+    };
+    await checkAsync('J1 the source is paused: a minute of a still picture asks for nothing and restarts nothing', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        await r.step(0, { frames: 30 });
+        await r.step(1000, { frames: 30 });
+        r.mon.hold(true, 'source-paused');
+        for (let i = 0; i < 60; i++) await r.step(1000);
+        assert.equal(r.asks(), 0, 'no keyframe asks');
+        assert.equal(r.restarts + r.rebuilds, 0, 'no restart and no rebuild (stream 3363 spent 27 s on both)');
+        assert.equal(r.mon.held, true);
+        assert.equal(r.mon.holdReason, 'source-paused');
+        assert.equal(r.mon.ladder.freezeCount, 1, 'a still picture is still counted, so the outage is visible');
+        assert.equal(r.telemetry().data.hold, 'source-paused', 'and the server is told why');
+        // The camera is back: frames decode, the wait is over.
+        await r.step(1000, { frames: 30 });
+        assert.equal(r.mon.held, false);
+        assert.equal(r.asks() + r.restarts + r.rebuilds, 0);
+    });
+    await checkAsync('J2 the server says the source sends nothing: the ask is not repeated, and packets end the wait', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        await r.step(0, { frames: 30 });
+        // Nothing at all arrives: a quiet sender for 20 s, then the first keyframe ask.
+        for (let i = 0; i < 19; i++) await r.step(1000, { packets: 0 });
+        assert.equal(r.asks(), 0, 'a quiet sender is not a freeze for the first 20 s');
+        await r.step(1000, { packets: 0 });
+        assert.equal(r.asks(), 1, '20 s with nothing at all: one keyframe ask');
+        r.mon.sourceStatus('silent');   // what the server answers
+        for (let i = 0; i < 60; i++) await r.step(1000, { packets: 0 });
+        assert.equal(r.asks(), 1, 'no further asks while the source sends nothing');
+        assert.equal(r.restarts + r.rebuilds, 0, 'no restart and no rebuild');
+        assert.equal(r.mon.holdReason, 'source-silent');
+        // Packets arrive again: the source is back, the wait is over, and the ladder has its usual grace.
+        await r.step(1000, { packets: 50 });
+        assert.equal(r.mon.held, false);
+        await r.step(1600, { packets: 50 });
+        assert.equal(r.asks(), 2);
+    });
+    await checkAsync('J3 a source that is gone is waited for, and any frame that decodes ends the wait', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        await r.step(0, { frames: 30 });
+        r.mon.sourceStatus('gone');
+        for (let i = 0; i < 30; i++) await r.step(1000);
+        assert.equal(r.asks() + r.restarts + r.rebuilds, 0);
+        assert.equal(r.mon.holdReason, 'source-gone');
+        await r.step(1000, { frames: 30 });
+        assert.equal(r.mon.held, false);
+        assert.ok(r.mon.steps.some((s) => /source is back/.test(s)), 'noted for the report');
+    });
+    await checkAsync('J4 the source is sending and the decoder is stuck: the ladder is unchanged — ask, restart, rebuild', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        await r.step(0, { frames: 30 });
+        for (let i = 0; i < 40; i++) {
+            await r.step(1000);
+            r.mon.sourceStatus('sending');   // what the server answers each ask
+        }
+        assert.equal(r.asks(), 3);
+        assert.equal(r.restarts, 1);
+        assert.equal(r.rebuilds, 1);
+        assert.equal(r.mon.held, false, 'a source that sends is never waited for');
+    });
+    // ── K. Repeated restarts, and a viewer far behind live ──
+    await checkAsync('K1 far behind live while the picture moves: one fresh transport, and not again for two minutes', async () => {
+        const r = sourceRig();
+        r.sample = { jitterBufferDelay: 30, jitterBufferEmittedCount: 100 };   // 300 ms a frame
+        r.mon.connected();
+        for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30 });
+        assert.equal(r.catchUps, 0, '300 ms behind is not far (the worst seen in two days was 455 ms)');
+        r.sample = { jitterBufferDelay: 400, jitterBufferEmittedCount: 100 };  // 4 s a frame
+        for (let i = 0; i < 2; i++) await r.step(1000, { frames: 30 });
+        assert.equal(r.catchUps, 0, 'two samples are not yet a pattern');
+        await r.step(1000, { frames: 30 });
+        assert.equal(r.catchUps, 1, 'three samples in a row: a fresh transport brings it to the live edge');
+        assert.equal(r.restarts, 0, '…and it is not counted as a failed recovery');
+        for (let i = 0; i < 10; i++) await r.step(1000, { frames: 30 });
+        assert.equal(r.catchUps, 1, 'not again inside two minutes');
+        for (let i = 0; i < 115; i++) await r.step(1000, { frames: 30 });
+        assert.equal(r.catchUps, 2, 'after two minutes it may do it again');
+        assert.equal(r.asks() + r.restarts + r.rebuilds, 0, 'a moving picture never climbs the ladder');
+    });
+    await checkAsync('K2 a session that kept needing restarts gets more time before the next one (stream 3393: four in a minute)', async () => {
+        const run = async (restarts) => {
+            const r = sourceRig({ restarts });
+            r.mon.connected();
+            let firstRestartAt = null;
+            for (let i = 0; i < 60 && firstRestartAt === null; i++) {
+                await r.step(1000);
+                if (r.restarts) firstRestartAt = r.t;
+            }
+            return { asks: r.asks(), firstRestartAt };
+        };
+        const first = await run(0);
+        const again = await run(2);
+        assert.equal(first.asks, 3);
+        assert.equal(again.asks, 12, 'four times the asks after two restarts');
+        assert.ok(again.firstRestartAt > first.firstRestartAt, 'and the restart comes later');
+    });
+    await checkAsync('K3 a restarted transport goes straight to the rebuild step: its first sample is not a frame', async () => {
+        const r = sourceRig({ startStage: 2 });
+        r.mon.connected();
+        for (let i = 0; i < 7; i++) await r.step(1000);
+        assert.equal(r.asks(), 0, 'the keyframe asks were spent on the old transport');
+        assert.equal(r.restarts, 0, 'no second restart');
+        assert.equal(r.rebuilds, 0, 'not before 8 s');
+        await r.step(1000);
+        assert.equal(r.rebuilds, 1, '8 s of a still picture on a restarted transport rebuilds the session');
+    });
+
     if (failures) {
         console.log(`\n${failures} check(s) failed`);
         process.exit(1);

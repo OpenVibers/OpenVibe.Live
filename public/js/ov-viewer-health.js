@@ -44,6 +44,13 @@
         telemetryMs: 5000,       // one telemetry message every five seconds
         pollMs: 1000,            // how often the decoder's numbers are read
         stuckMs: 4000,           // frames decode but none reaches the screen for this long, on screen = a stuck picture
+        // How far behind live a viewer may drift before it is brought back to the live edge: the average time a frame
+        // spends in the jitter buffer (jitterBufferDelay over jitterBufferEmittedCount), over this many samples in a row
+        // while the picture is moving. A fresh transport starts again at the live edge; the worst seen in the 48 h to
+        // 2026-12-17 was 455 ms (stream 3408), so this is a guard, not an everyday event.
+        behindLiveMs: 1500,
+        behindLiveSamples: 3,
+        catchUpEveryMs: 120000,  // …and never a catch-up more often than this
     };
 
     const STAGE_LABEL = {
@@ -59,11 +66,20 @@
      * The recovery ladder. Pure: it takes the time from opts.now() and returns the next step.
      *   markFrame()      a new decoded frame arrived (the picture moved)
      *   setConnected()   the transport is up (or down)
+     *   setSourceHold()  the source's picture is paused, black, gone or not sending: wait for it
      *   tick()           → { action: 'keyframe' | 'restart-transport' | 'rebuild' | 'wait' | 'none' }
      */
     function createLadder(opts = {}) {
         const now = opts.now || (() => Date.now());
         const th = Object.assign({}, T, opts.thresholds || {});
+        // A viewer who needed a restart a moment ago is given more keyframe asks, and more time, before the next one: a
+        // decoder that cannot decode this stream, or a source that keeps stalling, was restarted four times in a minute
+        // without a picture (stream 3393, 2026-12-16). The first restart is as quick as ever; opts.restarts is how many
+        // the session has already had.
+        const backoff = Math.pow(2, Math.max(0, Math.min(2, Number(opts.restarts) || 0)));
+        const keyframeLimit = th.keyframeLimit * backoff;
+        const restartAfterMs = th.restartAfterMs * backoff;
+        const rebuildAfterMs = th.rebuildAfterMs * backoff;
         // A fresh transport that follows a ladder restart starts at stage 2: the keyframe asks
         // were already spent on the previous transport, so a still-frozen picture rebuilds the
         // whole session after the stage-2 grace period instead of asking all over again.
@@ -74,8 +90,10 @@
         let keyframeAsks = 0;
         let freezeCount = 0;
         let freezeMs = 0;
-        let freezeStartedAt = 0;
+        let freezeStartedAt = null;   // when the picture stopped, or null while it moves (a clock may start at 0)
         let connected = false;
+        let held = false;
+        let holdReason = '';
         // Video packets since the last decoded frame, and when the last one came. A still picture with no packets is a
         // quiet sender (a static screen share sends frames only when something changes), not a frozen decoder: the
         // ladder climbs only when packets arrive and no frame decodes, or when nothing at all has arrived for silentMs.
@@ -83,9 +101,9 @@
         let lastPacketAt = now();
 
         const closeFreeze = (at) => {
-            if (!freezeStartedAt) return;
+            if (freezeStartedAt === null) return;
             freezeMs += Math.max(0, at - freezeStartedAt);
-            freezeStartedAt = 0;
+            freezeStartedAt = null;
         };
 
         return {
@@ -95,9 +113,28 @@
             get keyframeAsks() { return keyframeAsks; },
             get freezeCount() { return freezeCount; },
             /** Total time the picture stood still, including the freeze that is running now. */
-            get freezeMs() { return freezeMs + (freezeStartedAt ? Math.max(0, now() - freezeStartedAt) : 0); },
+            get freezeMs() { return freezeMs + (freezeStartedAt !== null ? Math.max(0, now() - freezeStartedAt) : 0); },
             get connected() { return connected; },
             get stalledFor() { return now() - lastFrameAt; },
+            get held() { return held; },
+            get holdReason() { return holdReason; },
+            get backoff() { return backoff; },
+            /**
+             * The source's picture is paused, black, gone or not sending: the viewer is not at fault, and nothing it does
+             * (keyframe asks, a new transport, a new session) can bring the picture back. The ladder waits until the source
+             * is back, then starts again from that moment. A picture that is still frozen while held is still a freeze, and
+             * is counted and tagged (so a source outage is not read as the viewer's own fault).
+             */
+            setSourceHold(on, reason) {
+                const next = !!on;
+                if (next === held) { if (next && reason) holdReason = String(reason); return; }
+                held = next;
+                holdReason = next ? String(reason || 'source') : '';
+                stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0;
+                // A picture that was already frozen stays one freeze, and its time keeps counting while held. On release the
+                // ladder starts again from now, so a picture that comes back gets the usual grace for its first frame.
+                if (!next) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; }
+            },
             /** The transport is up (or went down): a fresh transport has not delivered a frame yet. */
             setConnected(v) {
                 const next = !!v;
@@ -124,6 +161,15 @@
                 const t0 = now();
                 if (!connected) return { action: 'none', stage, reason: 'not-connected', stalledFor: 0 };
                 const stalledFor = t0 - lastFrameAt;
+                if (held) {
+                    // Waiting for the source. A picture that is still counts as a freeze (once), tagged with the reason.
+                    if (stalledFor >= th.freezeMs) {
+                        if (freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; }
+                    } else {
+                        closeFreeze(t0);
+                    }
+                    return { action: 'none', stage, stalledFor, held: true, reason: 'source-held' };
+                }
                 if (stalledFor < th.freezeMs) {
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor };
@@ -135,7 +181,7 @@
                 }
                 // A freeze lasts from the moment the picture stopped. The 2 s threshold is the
                 // server's rule for calling it a freeze; the duration is measured from the stop.
-                if (!freezeStartedAt) {
+                if (freezeStartedAt === null) {
                     freezeStartedAt = lastFrameAt;
                     freezeCount++;
                 }
@@ -144,7 +190,7 @@
                     return { action: 'keyframe', stage, stalledFor, keyframeAsks };
                 }
                 if (stage === 1) {
-                    if (keyframeAsks >= th.keyframeLimit || t0 - stageAt >= th.restartAfterMs) {
+                    if (keyframeAsks >= keyframeLimit || t0 - stageAt >= restartAfterMs) {
                         stage = 2; stageAt = t0;
                         return { action: 'restart-transport', stage, stalledFor, keyframeAsks };
                     }
@@ -155,7 +201,7 @@
                     return { action: 'wait', stage, stalledFor, keyframeAsks };
                 }
                 if (stage === 2) {
-                    if (t0 - stageAt >= th.rebuildAfterMs) {
+                    if (t0 - stageAt >= rebuildAfterMs) {
                         stage = 3; stageAt = t0;
                         return { action: 'rebuild', stage, stalledFor, keyframeAsks };
                     }
@@ -172,6 +218,19 @@
     const str = (v, max = 64) => (typeof v === 'string' || typeof v === 'number' ? String(v).slice(0, max) : '');
 
     /**
+     * The average time a frame spent in the jitter buffer, in ms: how far behind live this viewer is.
+     * `jitterBufferDelay` is the SUM over every frame (seconds), so it needs `jitterBufferEmittedCount` to mean anything
+     * (24 s over 668 frames is 37 ms a frame, not 24 s late). Null when the browser does not report the counts.
+     */
+    function bufferMs(sample) {
+        const s = sample || {};
+        const delay = num(s.jitterBufferDelay);
+        const count = num(s.jitterBufferEmittedCount);
+        if (delay === null || count === null || !(count > 0)) return null;
+        return (delay / count) * 1000;
+    }
+
+    /**
      * The numbers we send every 5 s, read from the browser's own RTCInboundRtpStreamStats.
      * Everything is optional: a browser that does not report a field simply leaves it out.
      */
@@ -180,20 +239,29 @@
         return {
             framesDecoded: num(s.framesDecoded),
             framesDropped: num(s.framesDropped),
+            framesReceived: num(s.framesReceived),
+            framesDiscarded: num(s.framesDiscarded),
+            keyFramesDecoded: num(s.keyFramesDecoded),
             framesPerSecond: num(s.framesPerSecond),
             packetsReceived: num(s.packetsReceived),
             packetsLost: num(s.packetsLost),
             jitter: num(s.jitter),
             jitterBufferDelay: num(s.jitterBufferDelay),
+            jitterBufferEmittedCount: num(s.jitterBufferEmittedCount),
+            frameWidth: num(s.frameWidth),
+            frameHeight: num(s.frameHeight),
             nackCount: num(s.nackCount),
             pliCount: num(s.pliCount),
             decoderImplementation: str(s.decoderImplementation, 48),
             codecId: str(s.codecId, 24),
+            // How this viewer's media reaches the server (udp/host, tcp/host, udp/relay = TURN) and the round trip.
+            path: str(s.path, 24),
+            rttMs: num(s.rttMs),
         };
     }
 
     /** A telemetry message, ready to be sent over the signaling websocket. */
-    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '' }) {
+    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '' }) {
         return {
             type: 'sfu-viewer-telemetry',
             streamId: str(streamId, 32),
@@ -203,6 +271,8 @@
                 decoder: str(decoder || stats.decoderImplementation, 48),
                 freezeCount: num(freezeCount) || 0,
                 freezeMs: num(freezeMs) || 0,
+                // Why the ladder is waiting for the source rather than recovering ('' when it is not).
+                hold: str(hold, 32),
                 at: Date.now(),
             },
         };
@@ -303,8 +373,9 @@
             `decoder=${decoder || t.decoder || t.decoderImplementation || 'unknown'}`,
             'last_sample:',
         ];
-        const fields = ['framesDecoded', 'framesDropped', 'framesPerSecond', 'packetsReceived', 'packetsLost',
-            'jitter', 'jitterBufferDelay', 'nackCount', 'pliCount', 'freezeCount', 'freezeMs'];
+        const fields = ['framesDecoded', 'framesDropped', 'framesReceived', 'framesDiscarded', 'keyFramesDecoded',
+            'framesPerSecond', 'packetsReceived', 'packetsLost', 'jitter', 'jitterBufferDelay', 'jitterBufferEmittedCount',
+            'frameWidth', 'frameHeight', 'path', 'rttMs', 'nackCount', 'pliCount', 'freezeCount', 'freezeMs', 'hold'];
         for (const f of fields) {
             if (t[f] !== undefined && t[f] !== null) lines.push(`  ${f}=${t[f]}`);
         }
@@ -328,7 +399,7 @@
      */
     function createMonitor(opts = {}) {
         const now = opts.now || (() => Date.now());
-        const ladder = createLadder({ now, thresholds: opts.thresholds, startStage: opts.startStage });
+        const ladder = createLadder({ now, thresholds: opts.thresholds, startStage: opts.startStage, restarts: opts.restarts });
         const steps = [];
         let timer = null;
         let lastStats = null;
@@ -337,6 +408,11 @@
         let lastSampleAt = 0;
         let stopped = false;
         let polling = false;
+        // Waiting for the source (its picture is paused, black, gone, or it sends nothing): the ladder does not climb.
+        let held = false;
+        let holdReason = '';
+        let behindSamples = 0;
+        let lastCatchUpAt = -Infinity;
         // Behind another app (12-10, the owner: "often never recovers … especially if you switch apps"): a phone stops
         // decoding a hidden page's video while the packets keep coming, which is this ladder's own picture of a frozen
         // decoder. It climbed to a rebuild while the page was hidden and throttled, the rebuild never finished, and the
@@ -360,9 +436,37 @@
             if (steps.length > 20) steps.splice(0, steps.length - 20);
         };
 
+        /**
+         * The source's picture is paused, black, gone or not sending: wait for it instead of recovering. Nothing the
+         * viewer does can bring that picture back, and climbing the ladder only cost it a transport restart and a session
+         * rebuild (stream 3363, 2026-12-15: 27 s frozen while the streamer's phone had its camera paused).
+         */
+        const hold = (on, reason) => {
+            const next = !!on;
+            const why = next ? String(reason || 'source') : '';
+            if (next === held && why === holdReason) return;
+            held = next;
+            holdReason = why;
+            ladder.setSourceHold(next, why);
+            if (next) {
+                hideFreezeNotice();   // the player says why the picture stands still; "Reconnecting…" would be a lie
+                note(`the source is not sending a picture (${why}): waiting for it instead of reconnecting`);
+            } else {
+                note('the source is back: watching for a moving picture again');
+            }
+        };
+
+        /** What the server said about the source when it answered a keyframe ask (sfu-keyframe-requested.source). */
+        const sourceStatus = (state) => {
+            if (state === 'silent') hold(true, 'source-silent');
+            else if (state === 'gone') hold(true, 'source-gone');
+            // 'sending' and 'unknown' leave the ladder alone; 'moved' comes with sfu-source-moved, which watches again.
+        };
+
         /** A new decoded frame: the picture moved. The first one also means the media flows. */
         const noteFrame = () => {
             if (!ladder.connected) ladder.setConnected(true);
+            if (held) hold(false);   // frames decode again: the source is back, whatever the server last said
             ladder.markFrame();
             hideFreezeNotice();
             if (opts.onFrame) { try { opts.onFrame(); } catch { /* the caller's bookkeeping never breaks playback */ } }
@@ -398,12 +502,22 @@
             try {
                 const stats = await receiver.getStats();
                 let inbound = null;
+                let pair = null;
+                const candidates = new Map();
                 if (stats && typeof stats.forEach === 'function') {
                     stats.forEach((r) => {
-                        if (r && r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inbound = r;
+                        if (!r) return;
+                        if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inbound = r;
+                        else if (r.type === 'local-candidate') candidates.set(r.id, r);
+                        else if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) pair = r;
                     });
                 }
-                return inbound || null;
+                if (!inbound) return null;
+                // How this viewer's media reaches the server: udp/host, tcp/host, udp/relay (TURN) … and the round trip.
+                const local = pair ? candidates.get(pair.localCandidateId) : null;
+                const path = local ? `${local.protocol || 'udp'}/${local.candidateType || 'unknown'}` : '';
+                const rttMs = pair && typeof pair.currentRoundTripTime === 'number' ? Math.round(pair.currentRoundTripTime * 1000) : null;
+                return { ...inbound, path, rttMs };
             } catch { return null; }
         };
 
@@ -435,16 +549,40 @@
                 if (!sample) return;
                 lastStats = sample;
                 const pr = num(sample.packetsReceived);
-                if (pr !== null && lastPacketsReceived !== null && pr > lastPacketsReceived) ladder.markPackets();
+                const packetsRose = pr !== null && lastPacketsReceived !== null && pr > lastPacketsReceived;
+                if (packetsRose) ladder.markPackets();
                 if (pr !== null) lastPacketsReceived = pr;
+                // Held for a source that sends nothing: packets arriving again mean it is back.
+                if (packetsRose && held && holdReason === 'source-silent') hold(false);
                 const fd = num(sample.framesDecoded);
-                if (fd !== null && fd !== lastFramesDecoded) {
-                    if (lastFramesDecoded !== null) lastDecodedAt = now();
-                    lastFramesDecoded = fd;
+                // The first sample is where the count starts, not a frame that arrived: a transport restarted by the ladder
+                // (startStage 2) must not be put back to the first step by it, and a wait for the source must not be lifted.
+                // Until 2026-12-17 it was counted as a frame, so a restarted transport asked three more times and restarted
+                // again (stream 3393: restarts one after another, never a rebuild).
+                const firstSample = lastFramesDecoded === null;
+                const framesMoved = fd !== null && !firstSample && fd !== lastFramesDecoded;
+                if (fd !== null) lastFramesDecoded = fd;
+                if (framesMoved) {
+                    lastDecodedAt = now();
                     noteFrame();
+                } else if (firstSample && !ladder.connected) {
+                    ladder.setConnected(true);   // stats are coming: the media path exists, so the grace starts now
+                }
+                // Far behind live while the picture moves (the average time a frame sits in the jitter buffer, over
+                // behindLiveSamples samples in a row): a fresh transport starts again at the live edge.
+                const behind = bufferMs(sample);
+                if (framesMoved && behind !== null && behind > ladder.thresholds.behindLiveMs) behindSamples++;
+                else behindSamples = 0;
+                if (behindSamples >= ladder.thresholds.behindLiveSamples && now() - lastCatchUpAt >= ladder.thresholds.catchUpEveryMs) {
+                    behindSamples = 0;
+                    lastCatchUpAt = now();
+                    note(`far behind live (about ${Math.round(behind)} ms in the jitter buffer): a fresh transport brings it back to the live edge`);
+                    if (opts.onStage) opts.onStage('catch-up', { action: 'catch-up', bufferMs: behind });
+                    if (opts.catchUp) opts.catchUp();
+                    else if (opts.restartTransport) opts.restartTransport();
                 }
                 const step = ladder.tick();
-                if (step.action === 'none') checkPicture();
+                if (step.action === 'none' && !held) checkPicture();
                 if (step.action === 'keyframe') {
                     note('asked for a keyframe');
                     if (opts.onStage) opts.onStage(1, step);
@@ -480,6 +618,7 @@
                 freezeMs: ladder.freezeMs,
                 codec: opts.codec,
                 decoder: lastStats ? lastStats.decoderImplementation : '',
+                hold: holdReason,
             });
             try { opts.send(t); } catch { /* the socket is gone; the ladder still runs */ }
         };
@@ -512,6 +651,12 @@
             ladder,
             get steps() { return steps.slice(); },
             get lastStats() { return lastStats; },
+            get held() { return held; },
+            get holdReason() { return holdReason; },
+            /** The source's picture is paused, black, gone or not sending: wait for it (true), or stop waiting (false). */
+            hold,
+            /** The server's answer to a keyframe ask about the source ('silent', 'gone', 'sending', 'unknown', 'moved'). */
+            sourceStatus,
             /** The transport is up: the ladder starts counting from now. */
             connected() { ladder.setConnected(true); },
             /** The transport is gone: no ladder steps until it is back. */
@@ -576,6 +721,7 @@
         createLadder,
         createMonitor,
         readStats,
+        bufferMs,
         buildTelemetry,
         buildDebugReport,
         showFreezeNotice,

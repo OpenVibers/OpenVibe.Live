@@ -7,7 +7,8 @@
  *                   http_requests_total{method,route,status_class}, http_request_duration_seconds,
  *                   http_requests_in_flight, process/event-loop metrics, release_info{service,release},
  *                   live_streams_live, live_ws_connections{server}, live_events_outbox{status},
- *                   live_viewer_freezes_total{codec} (a viewer's picture that stopped moving)
+ *                   live_viewer_freezes_total{codec,hold} (a viewer's picture that stopped moving; hold says
+ *                   whether the source was paused, black, gone or sending nothing at the time)
  *   GET /api/ready  200 while Live can serve (boot finished, the database answers); 503 otherwise.
  *                   Media, the WebRTC SFU and the Network signing key are optional: when one is
  *                   missing the answer stays 200 with status "degraded" and names it, because Live
