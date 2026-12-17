@@ -673,9 +673,12 @@ class RobotStreamerService {
                 if (trimmed.startsWith('!')) {
                     const parts = trimmed.split(/\s+/);
                     const scmd = parts[0].slice(1).toLowerCase();
-                    // Chat owns channel_sounds; ask its by-command read (a cached peek). Live's own
-                    // frozen table is never a fallback — null means no sound (or Chat unreachable).
-                    if (scmd && await chatReads.soundByCommandPeek(stream.user_id, scmd)) {
+                    // Chat owns channel_sounds; ask its by-command read and WAIT for it. The cached peek returned null
+                    // whenever the cache was cold, which for relayed chatters (who send a !sound now and then) was
+                    // nearly always: 12-16, 2GPSupreme's "!<sound>" from RobotStreamer showed as text while the same
+                    // command from an OpenVibe account played. Live's own frozen table is never a fallback — null means
+                    // no sound (or Chat unreachable).
+                    if (scmd && await chatReads.soundByCommand(stream.user_id, scmd)) {
                         // Chat plays the sound (it owns channel_sounds); Live sends the trigger.
                         await delivery.event({ kind: 'stream', id: stream.id }, {
                             type: 'channel-sound', streamId: stream.id, command: scmd, args: parts.slice(1).map((a) => a.slice(0, 120)).slice(0, 20),
