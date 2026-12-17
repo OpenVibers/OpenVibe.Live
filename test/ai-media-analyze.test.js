@@ -217,6 +217,32 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(cleared806.caption_publish_next_at, null);
         }
 
+        // Sound descriptions registration (M34): a streamed VOD's timeline sound events
+        // register as its descriptions track; clips register none (v1).
+        {
+            const realGetTimeline = db.getTimeline;
+            db.getTimeline = async () => ([
+                { start_sec: 5, end_sec: 7, label: 'Laughter', confidence: 0.95 },
+                { start_sec: 9, end_sec: 10, label: 'Speech', confidence: 0.99 },
+                { start_sec: 12, end_sec: 13, label: 'Applause', confidence: 0.8 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (910)');
+            const before910 = calls.length;
+            await remote.analyze('vod', { id: 910, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 55, object_id: 'med_desc000000000000000001' });
+            const descCalls = calls.slice(before910).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(descCalls.length, 1, 'one descriptions registration');
+            assert.strictEqual(descCalls[0].object_id, 'med_desc000000000000000001');
+            assert.strictEqual(descCalls[0].lang, 'en');
+            assert.strictEqual(descCalls[0].duration, 30);
+            assert.deepStrictEqual(descCalls[0].events.map((e) => e.label), ['Speech', 'Laughter', 'Applause'], 'events sorted by confidence');
+            assert.deepStrictEqual([descCalls[0].events[1].start_sec, descCalls[0].events[1].end_sec], [5, 7], 'event times ride along');
+            await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (911)');
+            const before911 = calls.length;
+            await remote.analyze('clip', { id: 911, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 55, object_id: 'med_desc000000000000000002' });
+            assert.strictEqual(calls.slice(before911).filter((c) => c && Array.isArray(c.events)).length, 0, 'clips skip descriptions v1');
+            db.getTimeline = realGetTimeline;
+        }
+
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");
         global.fetch = async () => { throw new Error('AI connection refused'); };
         await backfill.tick();
@@ -230,7 +256,7 @@ const server = http.createServer((req, res) => {
 
         delete process.env.LIVE_MEDIA_ANALYSIS;
         assert.strictEqual(remote.enabled(), false, 'default remains local');
-        console.log('AI media analyze: VOD, clip, retry, default mode, source captions registration passed');
+        console.log('AI media analyze: VOD, clip, retry, default mode, source captions + descriptions registration passed');
     } finally {
         global.fetch = originalFetch;
         if (listening) server.close();

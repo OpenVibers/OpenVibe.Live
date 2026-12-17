@@ -5,6 +5,7 @@
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
+const { inVodTime } = require('../media-proxy/vod-time');
 
 const inFlight = new Set();
 let failures = 0;
@@ -81,6 +82,51 @@ async function publishSourceCaptions(kind, item, segments, language) {
 /** Persist the registration outcome (Review 7): transient failures schedule a bounded,
  *  backed-off retry the backfill sweep re-attempts WITHOUT rerunning transcription;
  *  success/permanent outcomes clear it. Bookkeeping never throws into the analysis. */
+const MAX_DESCRIPTION_EVENTS = 5000;   // AI's /v1/audio/descriptions events cap
+
+/**
+ * Register the VOD's sound events as its descriptions track in OpenVibe.AI (M34): the
+ * timeline's classifier events (stream time), mapped into the VOD's own time, capped at
+ * AI's events limit by confidence. Media merges the stored cues into the captions track
+ * it serves. VODs only — a clip's window into the stream timeline is a later refinement.
+ * Same outcome vocabulary as publishSourceCaptions.
+ */
+async function publishDescriptions(kind, item, lang) {
+    if (kind !== 'vod' || !item || !item.stream_id || !aiService.enabled()) return 'skip';
+    let events = [];
+    try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000 }) || []; } catch { return 'skip'; }
+    const shaped = events
+        .filter((e) => e && Number.isFinite(Number(e.start_sec)) && String(e.label || '').trim())
+        .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
+        .slice(0, MAX_DESCRIPTION_EVENTS)
+        .map((e) => ({ start: Number(e.start_sec), end: Number(e.end_sec ?? e.start_sec), label: String(e.label), confidence: Number(e.confidence) || 0 }));
+    if (!shaped.length) return 'skip';
+    let mapped = shaped;
+    try { mapped = await inVodTime(item, shaped, 'start', { round: false }); } catch { mapped = shaped; }
+    const evts = mapped.map((e) => ({ start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence }));
+    const objectId = await resolveObjectId(kind, item);
+    if (!objectId) return 'retry';
+    const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
+    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts }).catch(() => ({ status: 0 }));
+    const status = (r && r.status) || 0;
+    if (status === 200 || status === 201 || status === 202) return 'done';
+    if (status === 0 || status === 429 || status >= 500) return 'retry';
+    console.warn(`[AI media] ${kind} ${item.id}: descriptions registration refused (${status}); not retrying`);
+    return 'skip';
+}
+
+/** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:
+ *  a transient failure of either schedules the bounded retry (both re-register
+ *  idempotently); a permanent skip of one does not block the other's landed state. */
+async function publishTracks(kind, item, segments, language) {
+    const captions = await publishSourceCaptions(kind, item, segments, language);
+    const lang = String(language || '').trim();
+    const descriptions = await publishDescriptions(kind, item, lang).catch(() => 'skip');
+    if (captions === 'retry' || descriptions === 'retry') return 'retry';
+    if (captions === 'done' || descriptions === 'done') return 'done';
+    return 'skip';
+}
+
 async function recordCaptionPublish(kind, id, outcome, lang) {
     try {
         if (outcome === 'retry') {
@@ -111,7 +157,14 @@ async function publishDueRetries(kind) {
             await recordCaptionPublish(kind, row.id, 'skip', row.caption_publish_lang);
             continue;
         }
-        const outcome = await publishSourceCaptions(kind, { id: row.id }, segments, row.caption_publish_lang);
+        let dueItem = { id: row.id };
+        if (kind === 'vod') {
+            try {
+                const v = await media.getVod(row.id);
+                if (v) dueItem = { id: row.id, stream_id: v.stream_id, duration_seconds: v.duration_seconds ?? v.duration };
+            } catch { /* descriptions simply skip this round */ }
+        }
+        const outcome = await publishTracks(kind, dueItem, segments, row.caption_publish_lang);
         await recordCaptionPublish(kind, row.id, outcome, row.caption_publish_lang);
         tried++;
     }
@@ -176,7 +229,7 @@ async function analyze(kind, item) {
             if (hasSpeech || !state || !state.ai_transcript_json) {
                 if (kind === 'vod') await db.setVodTranscript(item.id, out.transcript.text || ' ', segments);
                 else await db.setClipTranscript(item.id, out.transcript.text || ' ', segments);
-                const publishOutcome = await publishSourceCaptions(kind, item, segments, out.transcript.language);
+                const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language);
                 await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
             }
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
@@ -204,4 +257,4 @@ async function analyze(kind, item) {
     }
 }
 
-module.exports = { enabled, analyze, publishSourceCaptions, recordCaptionPublish, publishDueRetries, resolveObjectId, registerMetrics, stats: () => ({ failures }) };
+module.exports = { enabled, analyze, publishSourceCaptions, publishDescriptions, publishTracks, recordCaptionPublish, publishDueRetries, resolveObjectId, registerMetrics, stats: () => ({ failures }) };
