@@ -29,7 +29,7 @@ function extract(name) {
 const images = [];
 const otCalls = [];
 const fakeOT = {
-    frameFor: (frames, atMs, ranges) => { otCalls.push(['frameFor', atMs, ranges]); if (ranges && !ranges.some((r) => atMs >= r.from && atMs <= r.to)) return null; return { kind: 'sheet', url: '/f/s0.webp', x: 160, y: 0, w: 160, h: 90, cols: 12, rows: 1 }; },
+    frameFor: (frames, atMs, ranges) => { otCalls.push(['frameFor', atMs, ranges]); if (ranges && ranges.length && !ranges.some((r) => atMs >= r.from && atMs <= r.to)) return null; return { kind: 'sheet', url: '/f/s0.webp', x: 160, y: 0, w: 160, h: 90, cols: 12, rows: 1 }; },
     frameUrlFor: (frames, atMs, ranges) => { otCalls.push(['frameUrlFor', atMs, ranges]); return atMs >= 0 && atMs <= 60000 ? `/f/image?at_ms=${Math.round(atMs)}` : null; },
 };
 function ImageStub() { this._src = ''; }
@@ -126,7 +126,8 @@ assert.strictEqual(JSON.stringify(otCalls[otCalls.length - 1][2]), JSON.stringif
 set({ duration: 900, seekable: true, earlier: [], activeAt: 0, frames: FRAMES, framesPreloaded: [], ranges: [] });
 otCalls.length = 0;
 assert.strictEqual(vm.runInContext('_dvrFramesCell(10000, false)', ctx), null, 'confirmed-empty ranges resolve no frame');
-assert.strictEqual(JSON.stringify(otCalls[otCalls.length - 1][2]), '[]', 'the resolver is handed the empty ranges, not the span');
+assert.strictEqual(vm.runInContext('_dvrFramesCell(10000, true)', ctx), null, 'confirmed-empty ranges resolve no paused still either');
+assert.strictEqual(otCalls.length, 0, 'the resolver is never consulted for a confirmed-empty snapshot (real ov-timeline reads [] as unrestricted)');
 
 (async () => {
     const timers = [];

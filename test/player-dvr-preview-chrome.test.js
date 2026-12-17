@@ -166,13 +166,22 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.ok(!t.hidden && t.empty, 'an earlier part shows the glyph with the time');
         assert.strictEqual(t.title, '2:08', 'the title is that moment in the stream (128 s)');
 
+        // Confirmed-empty ranges (ranges: []): real ov-timeline reads [] as unrestricted,
+        // so Live must short-circuit before the lookup — the glyph with the time, no frame.
+        await p.evaluate(`dvrState.ranges = []`);
+        await p.evaluate(`window.__hoverFrac(${691 / 1581})`);
+        await wait(400);
+        t = await p.evaluate(`window.__thumb()`);
+        assert.ok(!t.hidden && t.empty && !t.bg.includes('/frames/'), `confirmed-empty ranges show no frame against real Shared (${JSON.stringify(t)})`);
+        await p.evaluate(`dvrState.ranges = null`);
+
         // Leaving the bar hides the preview.
         await p.evaluate(`document.getElementById('dvr-progress-wrap').dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }))`);
         await wait(200);
         t = await p.evaluate(`window.__thumb()`);
         assert.ok(t.hidden, 'leaving the bar hides the preview');
 
-        console.log('player-dvr-preview-chrome: paused still, playing tile once, earlier-part glyph, leave hides');
+        console.log('player-dvr-preview-chrome: paused still, playing tile once, earlier-part glyph, confirmed-empty short-circuit, leave hides');
     } finally {
         await browser.close().catch(() => {});
         server.close();

@@ -3265,6 +3265,9 @@ function _dvrFramesCell(elapsedMs, paused) {
     // only the fallback for an UNKNOWN snapshot (null), never a licence to resolve across gaps.
     const ranges = Array.isArray(dvrState.ranges) ? dvrState.ranges
         : dvrState.duration > 0 ? [{ from: 0, to: dvrState.duration * 1000 }] : undefined;
+    // Confirmed-empty snapshot: ov-timeline's resolver treats [] as unrestricted, so an empty
+    // ranges list must short-circuit HERE, before any frame lookup (paused still included).
+    if (Array.isArray(dvrState.ranges) && dvrState.ranges.length === 0) return null;
     if (paused && OT.frameUrlFor) {
         const u = OT.frameUrlFor(fr, elapsedMs, ranges);
         if (u) return { url: u, cover: true };
