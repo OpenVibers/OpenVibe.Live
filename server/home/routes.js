@@ -334,16 +334,30 @@ router.get('/featured', async (req, res) => {
 // The last few public chat lines of a live stream for the featured Live Now card. Chat's public
 // history is the source (the popout's source); server/home/featured-chat.js filters the stream's
 // visible lines and server/web/serializers.js allow-lists what leaves. Deleted, expired/moderated
-// and hidden relay lines never appear. Fail-soft: Chat away → `available: false`, no lines.
-router.get('/featured/chat', async (req, res) => {
-    res.set('Cache-Control', 'public, max-age=2');
+// and hidden relay lines never appear. An 18+ stream returns no chat lines at all (confirmation is
+// a device/viewer gate, not something this public route can verify). A signed-in viewer's Network
+// token is passed to Chat so its block filter applies; anonymous and API-token callers get the
+// anonymous room. Responses are per-viewer and never public-cached. Fail-soft: Chat away →
+// `available: false`, no lines.
+function _isAdultStream(s) {
+    if (!s) return false;
+    if (s.is_nsfw === true || Number(s.is_nsfw) === 1) return true;
+    if (s.force_nsfw === true || Number(s.force_nsfw) === 1) return true;
+    if (s.channel_force_nsfw === true || Number(s.channel_force_nsfw) === 1) return true;
+    if (s.channel && (s.channel.force_nsfw === true || Number(s.channel.force_nsfw) === 1)) return true;
+    try { return require('../labels').labelsOf(s).labels.includes('18+'); } catch { return false; }
+}
+router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
     const streamId = Number.parseInt(req.query.stream_id, 10);
     if (!Number.isSafeInteger(streamId) || streamId <= 0) return res.status(400).json({ error: 'stream_id required' });
     const limit = Math.max(1, Math.min(12, Number.parseInt(req.query.limit, 10) || 6));
     try {
         const stream = await db.getStreamById(streamId);
         if (!stream || !Number(stream.is_live)) return res.json({ stream_id: streamId, live: false, messages: [] });
-        const out = await featuredChat.recent(stream, { limit });
+        if (_isAdultStream(stream)) return res.json({ stream_id: streamId, live: true, available: false, messages: [] });
+        const viewerToken = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
+        const out = await featuredChat.recent(stream, { limit, viewerToken });
         res.json({ stream_id: streamId, live: true, ...out });
     } catch (err) {
         console.warn('[Home] Featured chat error:', err.message);

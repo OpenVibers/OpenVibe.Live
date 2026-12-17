@@ -11,6 +11,11 @@
  *
  * Everything is fail-soft: when Chat does not answer the endpoint answers `available: false` with
  * no lines (the card shows its "Say hi first" empty state), never a 500.
+ *
+ * The hidden-relay list is read fresh for every request (never cached): a moderator hiding a relay
+ * user takes effect on the next poll, not 30 s later. A signed-in viewer's Network token is passed
+ * to Chat's public history so Chat drops the people they blocked, just as its popout does; callers
+ * with no Network token (anonymous, or a Live API token) see the anonymous room.
  */
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
@@ -20,12 +25,9 @@ const { publicChatPreviewMessage } = require('../web/serializers');
 
 const HISTORY_FETCH = 60;        // enough rows to skip system/hidden/other streams and still fill the card
 const TIMEOUT_MS = 2500;
-const RELAY_CACHE_MS = 30_000;
-const RELAY_FAIL_MS = 2_000;
 const MAX_LIMIT = 12;
 
 let _fetch = (...args) => fetch(...args);
-const relayCache = new Map();    // channel id -> { at, value }
 
 function drill() { try { return require('../drill').enabled; } catch { return false; } }
 
@@ -40,17 +42,11 @@ async function channelIdOf(stream) {
 }
 
 async function hiddenRelays(channelId, loadRelayUsers = (id) => chatReads.relayUsers(id, { limit: 500 })) {
-    const key = Number(channelId) || 0;
-    const hit = relayCache.get(key);
-    if (hit && Date.now() - hit.at < (Array.isArray(hit.value) ? RELAY_CACHE_MS : RELAY_FAIL_MS)) return hit.value;
-    let value;
+    // Fresh every request: a hidden/visible change is reflected on the next poll, never stale for 30 s.
     try {
         const list = await loadRelayUsers(Number(channelId) || undefined);
-        value = Array.isArray(list) ? list : null;
-    } catch { value = null; }
-    relayCache.set(key, { at: Date.now(), value });
-    if (relayCache.size > 500) relayCache.delete(relayCache.keys().next().value);
-    return value;
+        return Array.isArray(list) ? list : null;
+    } catch { return null; }
 }
 
 const RELAY_PLATFORMS = { twitch: 'twitch', kick: 'kick', youtube: 'youtube', yt: 'youtube', rs: 'rs', robotstreamer: 'rs' };
@@ -81,12 +77,15 @@ function isHiddenRelay(row, hidden) {
     });
 }
 
-async function fetchHistory(streamId, fetchImpl, chatUrl) {
+async function fetchHistory(streamId, fetchImpl, chatUrl, viewerToken) {
     if (drill()) throw new Error('Chat is not configured (restore drill)');
     const base = String(chatUrl || CHAT_URL || (fetchImpl ? 'http://127.0.0.1:4400' : '')).replace(/\/+$/, '');
     if (!base) throw new Error('Chat is not configured');
     const url = `${base}/api/chat/${encodeURIComponent(String(streamId))}/history?limit=${HISTORY_FETCH}`;
-    const res = await (fetchImpl || _fetch)(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const headers = { Accept: 'application/json' };
+    // Chat's optional auth applies the viewer's network blocks only when it knows the viewer.
+    if (viewerToken) headers.Authorization = `Bearer ${viewerToken}`;
+    const res = await (fetchImpl || _fetch)(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!res || !res.ok) throw new Error(`Chat history answered ${res && res.status}`);
     const data = await res.json();
     if (!data || !Array.isArray(data.messages)) throw new Error('Chat sent no messages');
@@ -95,7 +94,7 @@ async function fetchHistory(streamId, fetchImpl, chatUrl) {
 
 /**
  * Load the preview for one live stream. options (tests can inject):
- *   limit, fetchImpl, loadRelayUsers, moderationFor
+ *   limit, fetchImpl, chatUrl, viewerToken, loadRelayUsers, moderationFor
  * → { available: true, messages: [...] } or { available: false, messages: [] }
  */
 async function recent(stream, options = {}) {
@@ -105,7 +104,7 @@ async function recent(stream, options = {}) {
     const fetchImpl = options.fetchImpl || null;
     const channelId = await channelIdOf(stream);
     const [rows, hidden, mod] = await Promise.all([
-        fetchHistory(id, fetchImpl, options.chatUrl).catch(() => null),
+        fetchHistory(id, fetchImpl, options.chatUrl, options.viewerToken).catch(() => null),
         hiddenRelays(channelId, options.loadRelayUsers),
         Promise.resolve()
             .then(() => (options.moderationFor || ((cid) => moderation.getChannelModeration(cid)))(channelId))
@@ -137,6 +136,6 @@ async function recent(stream, options = {}) {
     return { available: true, messages: out.slice(-limit) };
 }
 
-function _reset() { relayCache.clear(); }
+function _reset() { /* the hidden-relay list is not cached */ }
 
 module.exports = { recent, setFetch, _reset, MAX_LIMIT };

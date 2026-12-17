@@ -17,13 +17,19 @@ const express = require('express');
 let historyRows = [];
 let historyFail = false;
 const historyRequests = [];
+const historyAuth = [];
 const chatStub = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     if (/^\/api\/chat\/\d+\/history$/.test(u.pathname)) {
         historyRequests.push(u.pathname + u.search);
+        historyAuth.push(String(req.headers.authorization || ''));
         if (historyFail) { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"error":"down"}'); }
+        // Chat's public history filters the people a signed-in viewer blocked on the Network.
+        const messages = req.headers.authorization === 'Bearer viewer-token'
+            ? historyRows.filter((m) => !m || Number(m.user_id) !== 999)
+            : historyRows;
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ messages: historyRows }));
+        return res.end(JSON.stringify({ messages }));
     }
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end('{}');
@@ -175,14 +181,27 @@ const chatStub = http.createServer((req, res) => {
     const sid = Number(created.lastInsertRowid);
     await db.run('UPDATE streams SET ai_overview_short = ? WHERE id = ?', ['Building a small robot with chat', sid]);
 
+    // Route-level auth: a real Network session arrives as Authorization or the ov_token cookie; a
+    // Live API token resolves to an account but carries no Network session token for Chat.
+    const auth = require('../server/auth/auth');
+    auth.optionalAuth = (req, _res, next) => {
+        const h = String(req.headers.authorization || '');
+        const cookie = String(req.headers.cookie || '');
+        if (h === 'Bearer viewer-token' || /(?:^|;\s*)ov_token=viewer-token(?:;|$)/.test(cookie)) {
+            req.user = { id: 9999, username: 'viewer' }; req.authSource = 'network';
+        } else if (/^Bearer hbt_/.test(h)) {
+            req.user = { id: 9998, username: 'bot' }; req.authSource = 'api_token';
+        }
+        next();
+    };
     const app = express();
     app.use('/api/home', require('../server/home/routes'));
     const server = http.createServer(app);
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const base = `http://127.0.0.1:${server.address().port}`;
-    const get = async (path) => {
-        const res = await fetch(base + path);
-        return { status: res.status, body: await res.json() };
+    const get = async (path, headers = null) => {
+        const res = await fetch(base + path, headers ? { headers } : undefined);
+        return { status: res.status, body: await res.json(), cache: res.headers.get('cache-control') || '' };
     };
 
     try {
@@ -243,6 +262,55 @@ const chatStub = http.createServer((req, res) => {
         const c2 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=1`);
         assert.deepStrictEqual(c2.body.messages.map((m) => m.id), [14], 'limit returns the newest line');
 
+        // The hidden-relay list is re-read on every request: a hide/unhide takes effect on the next
+        // poll, never 30 s later. No cache reset between these calls.
+        hiddenList = [{ platform: 'twitch', external_username: 'Ghost' }];
+        const rh1 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
+        assert.ok(!rh1.body.messages.some((m) => m.id === 7), 'hidden relay user is not shown');
+        hiddenList = [];
+        const rh2 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
+        assert.ok(rh2.body.messages.some((m) => m.id === 7), 'a hidden-relay change is visible on the next request (no stale cache)');
+        hiddenList = [{ platform: 'twitch', external_username: 'Ghost' }];
+        const rh3 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
+        assert.ok(!rh3.body.messages.some((m) => m.id === 7), 'hiding them again applies immediately too');
+
+        // 18+ streams return no chat lines at all (and never ask Chat for them), by Mature/is_nsfw or the 18+ label.
+        const reqBefore18 = historyRequests.length;
+        await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ?', [sid]);
+        const c18 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
+        assert.strictEqual(c18.status, 200);
+        assert.deepStrictEqual(c18.body, { stream_id: sid, live: true, available: false, messages: [] });
+        assert.strictEqual(historyRequests.length, reqBefore18, 'an 18+ stream never asks Chat for chat');
+        await db.run('UPDATE streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: ['18+'], suggested: [] }), sid]);
+        const c18b = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
+        assert.deepStrictEqual(c18b.body, { stream_id: sid, live: true, available: false, messages: [] }, 'the 18+ content label hides chat too');
+        assert.strictEqual(historyRequests.length, reqBefore18);
+        await db.run('UPDATE streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: [], suggested: [] }), sid]);
+
+        // Signed-in viewer: their Network token is passed to Chat, so Chat's block filter applies; an
+        // anonymous caller and a Live API-token caller see the anonymous room; never public-cached.
+        historyRows = [
+            { ...row(20, { message: 'blocked by this viewer', user_id: 999 }), stream_id: sid },
+            { ...row(21, { message: 'visible to this viewer', user_id: 100 }), stream_id: sid },
+        ];
+        hiddenList = []; moderatorList = [];
+        const authStart = historyAuth.length;
+        const anon = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
+        assert.deepStrictEqual(anon.body.messages.map((m) => m.id), [20, 21]);
+        assert.strictEqual(historyAuth[authStart], '', 'anonymous call asks Chat without viewer auth');
+        assert.match(anon.cache, /private|no-store/, 'the per-viewer response is not public-cached');
+        const signed = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`, { Authorization: 'Bearer viewer-token' });
+        assert.deepStrictEqual(signed.body.messages.map((m) => m.id), [21], 'signed-in viewer gets Chat block-filtered history');
+        assert.strictEqual(historyAuth[historyAuth.length - 1], 'Bearer viewer-token', 'the viewer token is passed through to Chat');
+        assert.match(signed.cache, /private|no-store/);
+        const cookieSigned = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`, { Cookie: 'ov_token=viewer-token' });
+        assert.deepStrictEqual(cookieSigned.body.messages.map((m) => m.id), [21], 'the ov_token cookie session is passed through too');
+        assert.strictEqual(historyAuth[historyAuth.length - 1], 'Bearer viewer-token');
+        const apiTok = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`, { Authorization: 'Bearer hbt_not_a_network_session' });
+        assert.deepStrictEqual(apiTok.body.messages.map((m) => m.id), [20, 21], 'an API token has no Network session: anonymous room');
+        assert.strictEqual(historyAuth[historyAuth.length - 1], '', 'no hbt_ token is forwarded to Chat');
+        assert.match(apiTok.cache, /private|no-store/);
+
         assert.strictEqual((await get('/api/home/featured/chat')).status, 400, 'stream_id is required');
         assert.strictEqual((await get('/api/home/featured/chat?stream_id=nope')).status, 400);
 
@@ -253,6 +321,11 @@ const chatStub = http.createServer((req, res) => {
         assert.strictEqual(c3.status, 200);
         assert.deepStrictEqual(c3.body, { stream_id: sid, live: true, available: false, messages: [] });
         historyFail = false;
+
+        // Restore the mixed route rows for the ending and hidden-list failure cases.
+        historyRows = rows.map((r) => ({ ...r, ...(r.stream_id === 7 ? { stream_id: sid } : {}), ...(r.id === 12 ? { user_id: moderUserId } : {}), ...(r.id === 13 ? { user_id: streamerId } : {}) }));
+        hiddenList = [{ platform: 'twitch', external_username: 'Ghost' }];
+        moderatorList = [moderUserId];
 
         // Ended stream: no chat preview.
         await db.run('UPDATE streams SET is_live = 0 WHERE id = ?', [sid]);
@@ -273,6 +346,6 @@ const chatStub = http.createServer((req, res) => {
         server.close();
         chatStub.close();
     }
-    console.log('home featured chat: serialized preview, Chat history filters, hidden relay fail-closed, Now line and 18+ labels');
+    console.log('home featured chat: serialized preview, Chat history filters, hidden relay fresh/fail-closed, viewer blocks passed through, 18+ blanked, Now line and 18+ labels');
     process.exit(0);
 })().catch((err) => { console.error(err); try { chatStub.close(); } catch { /* */ } process.exit(1); });
