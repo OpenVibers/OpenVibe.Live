@@ -442,7 +442,8 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
                     managed_stream_id: slotId,
                 };
             }
-            // Per-slot external (Twitch/Kick/YouTube) + RS totals attached to this stream.
+            // Per-slot external (Twitch/Kick/YouTube, legacy restream and OpenRestream destinations alike -
+            // merged inside viewer-totals liveCounts) + RS totals attached to this stream.
             ls.rs_viewers = rsActive ? rsVc : 0;
             ls.platform_viewers = ext.breakdown;
             ls.external_viewer_count = ext.total + ls.rs_viewers;
@@ -1403,6 +1404,25 @@ router.get('/mine', requireAuth, async (req, res) => {
     try {
         const limit = Math.min(parseInt(req.query.limit || '50'), 200);
         const streams = await db.getStreamsByUserId(req.user.id, limit);
+        // Destination peaks and this moment's places (12-16, the owner: viewers by destination): every stream
+        // carries its per-platform peak; a live one also carries the current OpenRestream places, recorded as
+        // peaks on the way through. Decorative next to the streams, so any failure just leaves them off.
+        try {
+            const peaks = await db.getDestinationPeaks(streams.map((s) => s.id));
+            for (const s of streams) if (peaks[s.id]) s.destination_peaks = peaks[s.id];
+            for (const s of streams.filter((x) => x.is_live)) {
+                const c = await require('./viewer-totals').liveCounts(s).catch(() => null);
+                if (!c) continue;
+                s.viewer_places = viewerPlaces({
+                    native: Math.max(s.viewer_count || 0, c.sockets),
+                    rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null,
+                    platforms: c.ext.breakdown || [],
+                });
+                s.total_viewer_count = s.viewer_places.total;
+                const fresh = await db.getDestinationPeaks([s.id]);
+                if (fresh[s.id]) s.destination_peaks = fresh[s.id];
+            }
+        } catch { /* peaks and places are extras on the list */ }
         // ?vods=1: the newest ended streams carry their public VOD (the Go Live page's "Your last streams" replays).
         if (req.query.vods === '1') {
             const ended = streams.filter((s) => !s.is_live).slice(0, 8);
