@@ -9,6 +9,9 @@
  *     or back to live when the recording is within a few seconds of live;
  *   - a seek aimed inside the recording lands where it was aimed (the last half second of a part is its end);
  *   - an earlier part is played at its own time, never past its end;
+ *   - a part with nothing to play (no verified end, or playable: false) stays on the bar as its own stretch, and a
+ *     seek aimed there goes on to the next part that can be played;
+ *   - the playing part is found again by its VOD id when a poll rebuilds the parts;
  *   - the numbers agree: a moment, its place on the bar and how far behind live it is are one calculation.
  *
  *   node test/dvr-time.test.js
@@ -149,6 +152,65 @@ for (const m of [owner, keeping, two, behind]) {
     }
 }
 
+// ── A part with nothing to play stays on the bar (stream 3413, 2026-12-17: after the recording rolled to part 2 at
+//    4,125.3 s, part 1 was reported with end: null and src: null, and dropped off the bar, which then began at 4,125.3 s) ──
+const lost = { at: 2.4, end: null, playable: false, vodId: 7074 };
+const rolled = T.model({ parts: [lost], recordingStart: 4125.3, recorded: 600, liveEdge: 4730.7 });
+assert.strictEqual(rolled.start, 2.4, 'the bar begins where the first part did');
+assert.strictEqual(rolled.total, 4730.7 - 2.4);
+assert.deepStrictEqual(rolled.parts, [], 'nothing before the recording can be played');
+assert.deepStrictEqual(rolled.all.map((p) => p.at), [2.4], 'but the part is still on the bar');
+assert.strictEqual(rolled.unavailable.length, 1);
+nearTo(rolled.unavailable[0].from, 0);
+nearTo(rolled.unavailable[0].to, (4125.3 - 2.4) / (4730.7 - 2.4), 1e-9, 'the stretch with nothing to play ends where the recording starts');
+// A seek aimed there goes to the start of the recording part: the next thing that can be played.
+same(rolled.resolve(1000), { part: -1, local: 0, toLive: false, pending: false, behind: 4730.7 - 4125.3, partRef: null }, 'a part with nothing to play');
+// A part without a verified end is one with nothing to play, whatever the player says.
+assert.strictEqual(T.model({ parts: [{ at: 10, end: null }], recordingStart: 50, recorded: 10, liveEdge: 60 }).parts.length, 0);
+// A part the player cannot play (no URL for this viewer), though its end is known.
+const noUrl = T.model({ parts: [{ at: 10, end: 40, playable: false }], recordingStart: 50, recorded: 10, liveEdge: 60 });
+assert.strictEqual(noUrl.parts.length, 0);
+nearTo(noUrl.unavailable[0].from, 0);
+nearTo(noUrl.unavailable[0].to, (50 - 10) / 50);
+
+// With parts that can be played on both sides of it: the stretch is that part's own, and a seek aimed there goes on
+// to the start of the next part that can be played.
+const hole = T.model({ parts: [{ at: 10, end: 60, vodId: 1 }, { at: 100, end: 200, vodId: 2, playable: false }, { at: 240, end: 300, vodId: 3 }], recordingStart: 340, recorded: 100, liveEdge: 440 });
+assert.deepStrictEqual(hole.parts.map((p) => p.at), [10, 240]);
+assert.strictEqual(hole.unavailable.length, 1);
+nearTo(hole.unavailable[0].from, (100 - 10) / 430);
+nearTo(hole.unavailable[0].to, (240 - 10) / 430);
+for (const t of [100, 150, 239.9]) same(hole.resolve(t), { part: 1, local: 0, toLive: false, pending: false, behind: 440 - 240, partRef: hole.parts[1].ref }, 'aimed at ' + t);
+same(hole.resolve(99), { part: 0, local: 49.5, toLive: false, pending: false, behind: 440 - 59.5, partRef: hole.parts[0].ref }, 'the gap before it still plays the part before it to its end');
+same(hole.resolve(240), { part: 1, local: 0, toLive: false, pending: false, behind: 440 - 240, partRef: hole.parts[1].ref }, 'the next part itself');
+// Two parts with nothing to play in a row: one stretch each, up to the next part's start; the last one up to the recording's.
+const twoHoles = T.model({ parts: [{ at: 10, end: null }, { at: 60, end: null }, { at: 120, end: 150 }], recordingStart: 200, recorded: 50, liveEdge: 250 });
+assert.deepStrictEqual(twoHoles.unavailable.map((u) => [Math.round(u.from * 240), Math.round(u.to * 240)]), [[0, 50], [50, 110]], 'the bar is 240 s long and starts at 10 s');
+same(twoHoles.resolve(170), { part: 0, local: 29.5, toLive: false, pending: false, behind: 100.5, partRef: twoHoles.parts[0].ref }, 'the gap after the last part plays it to its end');
+// A click further right never lands further back, here either.
+for (const m of [rolled, noUrl, hole, twoHoles]) {
+    let prev = -Infinity;
+    for (let i = 0; i <= 1000; i++) {
+        const r = m.resolve(m.streamSec(i / 1000));
+        const t = r.toLive ? m.live : m.at(r.part, r.local);
+        assert.ok(t >= prev - 1e-9, 'a click at ' + (i / 10) + '% landed before the one before it');
+        prev = t;
+    }
+}
+
+// ── One part by two names: a poll rebuilds the parts, and the one playing is then an older object ──
+const named = T.model({ parts: [{ vodId: 6025, at: 28, end: 706 }, { vodId: 6026, at: 709, end: 1200 }], recordingStart: 1205, recorded: 880, liveEdge: 2100 });
+const older = { vodId: 6025, at: 28, end: 706 };
+assert.strictEqual(named.at(older, 20), 48, 'the paused frame is still 48 s into the stream');
+assert.strictEqual(named.at({ vodId: 6026, at: 709, end: 1200 }, 20), 729);
+assert.strictEqual(T.samePart(older, named.parts[0].ref), true);
+assert.strictEqual(T.samePart(older, named.parts[1].ref), false);
+assert.strictEqual(T.samePart(null, null), true, 'no part on either side: the recording part');
+assert.strictEqual(T.samePart(null, older), false);
+assert.strictEqual(T.samePart({ at: 28 }, { at: 28 }), false, 'without a VOD id only the object itself is the part');
+// A part that has become one with nothing to play still says where its picture is.
+assert.strictEqual(T.model({ parts: [{ vodId: 6025, at: 28, end: null, playable: false }], recordingStart: 709, recorded: 100, liveEdge: 900 }).at(older, 20), 48);
+
 // ── A playlist's own numbers (durations from stream 3413's first and last segments) ──
 const text = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:10', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:EVENT',
     '#EXT-X-INDEPENDENT-SEGMENTS', '#EXT-X-MAP:URI="dvr/init.mp4"', '#EXTINF:6.000,', 'dvr/1000-2000.m4s', '#EXTINF:6.007,',
@@ -162,4 +224,4 @@ assert.strictEqual(T.playlist(text + '#EXT-X-ENDLIST\n').ended, true);
 assert.deepStrictEqual(T.playlist(''), { total: 0, segments: 0, ended: false });
 assert.deepStrictEqual(T.playlist('#EXTINF:abc,\nx.m4s\n#EXTINF:,\ny.m4s\n#EXTINF:-2,\nz.m4s\n'), { total: 0, segments: 0, ended: false });
 
-console.log('dvr time: the bar shows what can be watched, the part not in the recording is not landable, a seek lands where it was aimed — all checks passed');
+console.log('dvr time: the bar shows what can be watched, a part with nothing to play stays on it, the part not in the recording is not landable, a seek lands where it was aimed — all checks passed');

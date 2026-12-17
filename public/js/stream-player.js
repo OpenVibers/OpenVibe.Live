@@ -706,9 +706,11 @@ let dvrState = {
     dvrSrc: null,        // the source the rewound video is playing (the recording's playlist or file, or an earlier part's)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
-    earlier: [],         // finished parts before the recording one: [{ vodId, at, end, src, hls }] (at/end: stream seconds)
+    earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
+                         // seconds; end: null or playable: false → nothing to play it with, it stays on the bar)
     activeAt: null,      // where the recording part starts, in stream seconds (null: no history, the bar is that part)
     playingPart: null,   // the earlier part playing while rewound, or null for the recording part
+    partEnds: {},        // a finished part's end, read from its own recording's length, by VOD id (the history may not carry it)
     recorded: null,      // seconds of the recording part its DVR playlist really has (null: not measured yet)
     serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
     serverNowAt: 0,
@@ -2971,7 +2973,12 @@ async function pollDVR(streamId) {
     dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 20000);
 }
 
-/** The stream's recording parts (its history): the earlier, finished ones to rewind into, and where the recording one starts. */
+/**
+ * The stream's recording parts (its history): every part before the recording one stays on the bar, and where the
+ * recording one starts. A part can be played when the history gave a URL for it and its end is known: the history's
+ * own, or the length of its finished recording. Nothing is guessed: a part with no URL for this viewer, or whose end
+ * cannot be verified, is on the bar with nothing to play.
+ */
 async function _pollDvrParts(streamId) {
     let h = null;
     try { h = await api(`/streams/${streamId}/history`); } catch { return; }
@@ -2980,9 +2987,32 @@ async function _pollDvrParts(streamId) {
     if (h && Number.isFinite(h.now_sec)) { dvrState.serverNow = h.now_sec; dvrState.serverNowAt = Date.now(); }
     const rec = parts.find((p) => p.recording) || null;
     dvrState.activeAt = rec ? rec.at : null;
-    dvrState.earlier = rec ? parts
-        .filter((p) => !p.recording && p.vod_id && typeof p.src === 'string' && /^https:\/\//.test(p.src) && Number.isFinite(p.end) && p.end > p.at + 1 && p.at < rec.at)
-        .map((p) => ({ vodId: p.vod_id, at: p.at, end: Math.min(p.end, rec.at), src: p.src, hls: !!p.hls })) : [];
+    const before = rec ? parts.filter((p) => !p.recording && p.at < rec.at) : [];
+    dvrState.earlier = await Promise.all(before.map(async (p) => {
+        const src = typeof p.src === 'string' && /^https:\/\//.test(p.src) ? p.src : null;
+        let end = Number.isFinite(p.end) && p.end > p.at + 1 ? Math.min(p.end, rec.at) : null;
+        if (src && end == null) {
+            end = dvrState.partEnds[p.vod_id] ?? await _dvrPartEnd(p.vod_id, p.at, rec.at);
+            if (end != null) dvrState.partEnds[p.vod_id] = end;
+        }
+        return { vodId: p.vod_id || null, at: p.at, end, src, hls: !!(src && p.hls), playable: !!(src && end != null) };
+    }));
+}
+
+/**
+ * Where a finished part ends, from the length of its own recording (GET /api/vods/:id/live-info, which answers 404 for
+ * a recording this viewer may not see): only a recording that is no longer being written, with a length, whose end
+ * falls before the recording part starts. Anything else is not an end: null.
+ */
+async function _dvrPartEnd(vodId, at, before) {
+    if (!vodId) return null;
+    try {
+        const info = await api(`/vods/${vodId}/live-info`);
+        const length = Number(info && info.duration);
+        if (!info || info.isRecording || !Number.isFinite(length) || length <= 1) return null;
+        const end = at + length;
+        return end <= before ? end : null;
+    } catch { return null; }
 }
 
 /**
@@ -2995,7 +3025,9 @@ function _dvrRecorded() {
         const hls = dvrState.dvrHls;
         const details = hls && hls.levels && hls.levels[0] && hls.levels[0].details;
         if (dvrState.dvrSrc === dvrState.hlsUrl && details && details.totalduration > 0) return details.totalduration;
-        if (dvrState.recorded != null) return dvrState.recorded;
+        // Nothing has been read from the playlist yet (its first probe failed, or is on its way): the bar may not
+        // offer the recorder's wall clock as if the playlist had it.
+        return dvrState.recorded != null ? dvrState.recorded : 0;
     }
     return dvrState.duration;
 }
@@ -3049,8 +3081,15 @@ function _dvrBarTime(video) {
     return m.at(dvrState.playingPart, video ? video.currentTime : 0) - m.start;
 }
 
-/** Is there anything to play the recording part with (its file, or its own playlist)? */
-function _dvrRecordingReady() { return !!(dvrState.seekable && (dvrState.vodFile || dvrState.hlsUrl)); }
+/**
+ * Is there anything to play the recording part with? Its playlist when it has one, and then only once its own total has
+ * been read (its file is what a playlist that fails falls back to, not a second answer); else its file.
+ */
+function _dvrRecordingReady() {
+    if (!dvrState.seekable) return false;
+    if (dvrState.hlsUrl) return _dvrRecorded() > 0;
+    return !!dvrState.vodFile;
+}
 
 /** Go where the model resolves a moment to: the recording part, the earlier part that holds it, or live. */
 function _dvrGo(m, r) {
@@ -3059,7 +3098,7 @@ function _dvrGo(m, r) {
         // Nothing to play the recording part with yet (its file or playlist is not there): the newest moment of the
         // part before it, instead of a picture with nothing behind it.
         const last = m.parts[m.parts.length - 1];
-        if (!last || last.ref === dvrState.playingPart) return;
+        if (!last || OVDvrTime.samePart(last.ref, dvrState.playingPart)) return;
         return switchToDVR(Math.max(0, last.end - last.at - OVDvrTime.END_MARGIN), last.ref);
     }
     switchToDVR(r.local, r.partRef || null);
@@ -3077,7 +3116,7 @@ function _dvrNudge(video, delta) {
     const playing = dvrState.playingPart || null;
     const r = m.resolve(m.at(playing, video.currentTime) + delta);
     if (r.toLive) return jumpToLive();
-    if (r.partRef === playing) { video.currentTime = r.local; updateDVRUI(); return; }
+    if (OVDvrTime.samePart(r.partRef, playing)) { video.currentTime = r.local; updateDVRUI(); return; }
     _dvrGo(m, r);
 }
 
@@ -3138,6 +3177,22 @@ function updateDVRUI() {
         pending.hidden = landable >= 0.999;
         pending.style.left = (landable * 100) + '%';
         pending.style.width = ((1 - landable) * 100) + '%';
+    }
+
+    // The stretches with nothing to play (a part that cannot be played): drawn apart from the fill, never hit.
+    const missing = document.getElementById('dvr-progress-missing');
+    if (missing) {
+        const holes = m.unavailable;
+        while (missing.children.length < holes.length) missing.appendChild(document.createElement('div'));
+        for (let i = 0; i < missing.children.length; i++) {
+            const el = missing.children[i];
+            const hole = holes[i];
+            el.hidden = !hole;
+            if (!hole) continue;
+            el.style.left = (hole.from * 100) + '%';
+            el.style.width = ((hole.to - hole.from) * 100) + '%';
+        }
+        missing.hidden = !holes.length;
     }
 
     if (dvrState.isLive) {
@@ -3265,7 +3320,7 @@ function setupDVRSeek() {
  * @param {number} targetTime - Seek position in seconds
  */
 function switchToDVR(targetTime, part = null) {
-    if (!part && ((!dvrState.vodFile && !dvrState.hlsUrl) || !dvrState.seekable)) return;
+    if (!part && !_dvrRecordingReady()) return;
 
     const video = document.getElementById('video-element');
     const canvas = document.getElementById('video-canvas');
@@ -3325,7 +3380,7 @@ function switchToDVR(targetTime, part = null) {
 function _dvrPartEnded() {
     const p = dvrState.playingPart;
     if (!p || dvrState.isLive) return;
-    const next = dvrState.earlier.find((x) => x.at > p.at);
+    const next = _dvrModel().parts.find((x) => x.at > p.at);
     const at = next ? next.at : dvrState.activeAt;
     if (at == null) return;
     _dvrSeekBar(at - _dvrSpan().start + 0.01);
@@ -3481,6 +3536,7 @@ function destroyDVR() {
     _destroyDvrHls();
     dvrState.hlsUrl = null;
     dvrState.earlier = [];
+    dvrState.partEnds = {};
     dvrState.activeAt = null;
     dvrState.playingPart = null;
     dvrState.recorded = null;

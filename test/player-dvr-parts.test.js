@@ -12,7 +12,12 @@
  *   of what the recording has goes back to live;
  * - a point past the end of what the recording's playlist has goes to the newest playable moment, or back to live when
  *   the recording is within a few seconds of live. The bar draws that part apart, and the label says how far behind
- *   live the viewer is (stream 3413, 2026-12-17: 443.58 s of a 1,980 s recording, the stream 1,990 s old).
+ *   live the viewer is (stream 3413, 2026-12-17: 443.58 s of a 1,980 s recording, the stream 1,990 s old);
+ * - a part the history reports with no end and no URL stays on the bar with nothing to play (its end is read only from
+ *   the length of its own finished recording, never guessed), and a seek aimed there goes on to the next part that
+ *   can be played;
+ * - nothing is offered that has not been read: a recording whose playlist has not been read yet offers nothing;
+ * - a poll that changes nothing does not move the clock of the paused frame (the playing part is an older object).
  *
  *   node test/player-dvr-parts.test.js
  */
@@ -42,13 +47,14 @@ let live = 0;   // the stream's elapsed time (history now_sec)
 const els = {
     'dvr-progress-fill': { style: {} },
     'dvr-progress-pending': { hidden: false, style: {} },
+    'dvr-progress-missing': { hidden: false, style: {}, children: [], appendChild(el) { this.children.push(el); } },
     'dvr-time-display': { hidden: false, textContent: '', title: '' },
     'video-container': { classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); } } },
     'video-element': video,
 };
 const ctx = {
     Math, Number, Date, calls, video,
-    document: { getElementById: (id) => els[id] || null },
+    document: { getElementById: (id) => els[id] || null, createElement: () => ({ hidden: false, style: {} }) },
     OVDvrTime: require('../public/js/dvr-time.js'),
     getLiveStreamElapsedSeconds: () => live,
     jumpToLive: () => calls.push(['live']),
@@ -58,11 +64,11 @@ vm.createContext(ctx);
 vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrNudge', '_dvrForward', '_dvrPartEnded', 'updateDVRUI'].map(extract).join('\n'), ctx);
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, a + ' is not ' + b);
-const set = (state) => vm.runInContext('var dvrState = ' + JSON.stringify(state) + ';', ctx);
+const set = (state) => vm.runInContext('var dvrState = ' + JSON.stringify({ partEnds: {}, ...state }) + ';', ctx);
 
 // Stream 2795's shape: part 1 (VOD 6025) from 28 s to 706 s, part 2 recording since 709 s and 900 s long so far.
 const part1 = { vodId: 6025, at: 28, end: 706, src: 'https://media.test/o/med_1/master.m3u8', hls: true };
-set({ duration: 900, seekable: true, hlsUrl: 'https://media.test/v/6026/dvr.m3u8', vodFile: null, earlier: [part1], activeAt: 709, playingPart: null });
+set({ duration: 900, seekable: true, hlsUrl: 'https://media.test/v/6026/dvr.m3u8', vodFile: null, earlier: [part1], activeAt: 709, playingPart: null, recorded: 900 });
 
 const span = vm.runInContext('_dvrSpan()', ctx);
 assert.deepStrictEqual({ ...span }, { start: 28, total: 709 - 28 + 900 }, 'the bar runs from part 1\'s start to the live edge');
@@ -106,13 +112,13 @@ vm.runInContext('dvrState.earlier.push(' + JSON.stringify({ vodId: 6027, at: 710
 assert.deepStrictEqual(calls.pop(), [0, 6027]);
 
 // No history: the bar is the recording part alone, as before.
-set({ duration: 300, seekable: true, hlsUrl: 'https://media.test/v/7/dvr.m3u8', vodFile: null, earlier: [], activeAt: null, playingPart: null });
+set({ duration: 300, seekable: true, hlsUrl: 'https://media.test/v/7/dvr.m3u8', vodFile: null, earlier: [], activeAt: null, playingPart: null, recorded: 300 });
 assert.deepStrictEqual({ ...vm.runInContext('_dvrSpan()', ctx) }, { start: 0, total: 300 });
 vm.runInContext('_dvrSeekBar(120)', ctx);
 assert.deepStrictEqual(calls.pop(), [120, 'rec']);
 
 // History for a single part (no earlier ones): seconds into the recording, wherever it starts in the stream.
-set({ duration: 300, seekable: true, hlsUrl: 'https://media.test/v/7/dvr.m3u8', vodFile: null, earlier: [], activeAt: 40, playingPart: null });
+set({ duration: 300, seekable: true, hlsUrl: 'https://media.test/v/7/dvr.m3u8', vodFile: null, earlier: [], activeAt: 40, playingPart: null, recorded: 300 });
 vm.runInContext('_dvrSeekBar(120)', ctx);
 assert.deepStrictEqual(calls.pop(), [120, 'rec']);
 video.currentTime = 50;
@@ -193,18 +199,68 @@ assert.ok(fragment.includes('<div class="dvr-progress-pending" id="dvr-progress-
 const css = fs.readFileSync(path.join(root, 'public', 'css', 'style.css'), 'utf8');
 assert.match(css, /\.dvr-progress-pending \{[^}]*position: absolute;[^}]*repeating-linear-gradient[^}]*pointer-events: none;/);
 assert.match(css, /\.dvr-progress-pending\[hidden\] \{ display: none; \}/);
+assert.ok(fragment.includes('<div class="dvr-progress-missing" id="dvr-progress-missing" hidden></div>'), 'and so is the stretch with nothing to play');
+assert.match(css, /\.dvr-progress-missing \{[^}]*position: absolute;[^}]*pointer-events: none;/);
+assert.match(css, /\.dvr-progress-missing\[hidden\] \{ display: none; \}/);
+assert.match(src, /function switchToDVR\(targetTime, part = null\) \{\n    if \(!part && !_dvrRecordingReady\(\)\) return;/, 'the recording part is switched to only when there is something verified to play');
 const features = JSON.parse(fs.readFileSync(path.join(root, 'public', 'features.json'), 'utf8')).features.player.js;
 assert.ok(features.indexOf('/js/dvr-time.js') >= 0 && features.indexOf('/js/dvr-time.js') < features.indexOf('/js/stream-player.js'), 'dvr-time.js is loaded before the player');
+
+// ── A part the history reports with no end and no URL stays on the bar, with nothing to play (stream 3413, 2026-12-17:
+//    part 1 after the recording rolled to part 2 at 4,125.3 s; it dropped off the bar, which then began at 4,125.3 s) ──
+const lost1 = { vodId: null, at: 2.4, end: null, src: null, hls: false, playable: false };
+live = 4730.7;
+set({ active: true, isLive: true, duration: 605, seekable: true, hlsUrl: 'https://media.test/v/7075/dvr.m3u8', vodFile: null, earlier: [lost1], activeAt: 4125.3, playingPart: null, recorded: 600 });
+assert.deepStrictEqual({ ...vm.runInContext('_dvrSpan()', ctx) }, { start: 2.4, total: 4730.7 - 2.4 }, 'the bar still begins where part 1 did');
+vm.runInContext('updateDVRUI()', ctx);
+const missing = els['dvr-progress-missing'];
+assert.strictEqual(missing.hidden, false, 'the stretch with nothing to play is drawn');
+assert.strictEqual(missing.children.length, 1);
+near(parseFloat(missing.children[0].style.left), 0);
+near(parseFloat(missing.children[0].style.width), (4125.3 - 2.4) / (4730.7 - 2.4) * 100);
+calls.length = 0;
+vm.runInContext('_dvrSeekBar(1000)', ctx);   // stream 1,002.4 s: in the stretch with nothing to play
+assert.deepStrictEqual(calls.pop(), [0, 'rec'], 'it goes to the start of the recording part, the next thing that can be played');
+
+// The recording's playlist has not been read yet (its first probe failed, or is on its way): the recorder's wall
+// clock is not offered as if the playlist had it.
+set({ active: true, isLive: true, duration: 1980, seekable: true, hlsUrl: 'https://media.test/v/7075/dvr.m3u8', vodFile: '/api/vods/7075/file', earlier: [part1], activeAt: 709, playingPart: null, recorded: null });
+assert.strictEqual(vm.runInContext('_dvrRecorded()', ctx), 0);
+assert.strictEqual(vm.runInContext('_dvrRecordingReady()', ctx), false, 'its file is what a playlist that fails falls back to, not a second answer');
+vm.runInContext('_dvrSeekBar(1000)', ctx);   // stream 1,028 s: in the recording part, which has nothing verified
+assert.deepStrictEqual(calls.pop(), [677.5, 6025], 'the newest moment of the part before it, not a picture with nothing behind it');
+set({ active: true, isLive: true, duration: 1980, seekable: true, hlsUrl: 'https://media.test/v/7075/dvr.m3u8', vodFile: '/api/vods/7075/file', earlier: [], activeAt: 2.4, playingPart: null, recorded: null });
+vm.runInContext('_dvrSeekBar(1000)', ctx);
+assert.strictEqual(calls.length, 0, 'with no part before it, nothing happens');
+set({ active: true, isLive: true, duration: 1980, seekable: true, hlsUrl: 'https://media.test/v/7075/dvr.m3u8', vodFile: '/api/vods/7075/file', earlier: [], activeAt: 2.4, playingPart: null, recorded: 443.58 });
+assert.strictEqual(vm.runInContext('_dvrRecordingReady()', ctx), true, 'once the playlist has been read, the recording is offered again');
+// A recording that is a plain file is its own timeline: its reported length is what it has.
+set({ active: true, isLive: true, duration: 900, seekable: true, hlsUrl: null, vodFile: '/api/vods/7/file', earlier: [], activeAt: 0, playingPart: null, recorded: null });
+assert.strictEqual(vm.runInContext('_dvrRecorded()', ctx), 900);
+assert.strictEqual(vm.runInContext('_dvrRecordingReady()', ctx), true);
+
+// A part with nothing to play between two that can be played: the one playing to its end carries on with the next
+// one that can be played, not with the part that has nothing.
+const lost2 = { vodId: null, at: 710, end: null, src: null, hls: false, playable: false };
+const part3 = { vodId: 6030, at: 800, end: 900, src: 'https://media.test/v/6030', hls: false, playable: true };
+set({ duration: 100, seekable: true, hlsUrl: 'https://media.test/v/6031/dvr.m3u8', vodFile: null, earlier: [part1, lost2, part3], activeAt: 905, playingPart: part1, recorded: 80 });
+vm.runInContext('dvrState.isLive = false; _dvrPartEnded();', ctx);
+assert.deepStrictEqual(calls.pop(), [0, 6030]);
+vm.runInContext('_dvrSeekBar(750)', ctx);   // stream 778 s: inside the stretch with nothing to play
+assert.deepStrictEqual(calls.pop(), [0, 6030], 'a click there goes on to the next part that can be played');
 
 // The recording rolls to another part (stream 3413, 2026-12-17: part 1 ended and part 2 began at 4,125 s). The new
 // part's playlist starts again: its own total is what the bar may offer, and until it can be read the old part's
 // length is not the new part's. An answer for a part that is no longer the current one is not stored either.
 (async () => {
-    vm.runInContext(['pollDVR', '_probeDvrPlaylist', '_pollDvrParts'].map(extract).join('\n'), ctx);
+    vm.runInContext(['pollDVR', '_probeDvrPlaylist', '_pollDvrParts', '_dvrPartEnd'].map(extract).join('\n'), ctx);
     ctx.setTimeout = () => 0;
     ctx.showDVRControls = () => {};
     ctx.window = { dispatchEvent: () => {} };
     ctx.CustomEvent = function () {};
+    // A poll stamps the server's clock as it answers, and the live edge is that clock plus the time since. With the
+    // wall clock running, a millisecond passing before a check moved the edge (4,730.701 s instead of 4,730.7 s).
+    ctx.Date = { now: () => 1700000000000 };
     const playlist = (total) => '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n' + Array.from({ length: Math.round(total / 6) }, () => '#EXTINF:6.000000,\nseg.m4s\n').join('');
     const before = { duration: 1980, seekable: true, hlsUrl: 'https://media.test/v/7074/dvr.m3u8', recorded: 443.58, vodFile: null, earlier: [], activeAt: 2.4, playingPart: null, serverNow: null, serverNowAt: 0 };
     const part2 = { id: 7075, duration: 605, hls: 'https://media.test/v/7075/dvr.m3u8' };
@@ -237,6 +293,91 @@ assert.ok(features.indexOf('/js/dvr-time.js') >= 0 && features.indexOf('/js/dvr-
         return { ok: true, text: async () => playlist(600) };
     });
     assert.strictEqual(stale.recorded, null, 'an answer for a part that is no longer the current one is not stored');
+
+    // An unchanged poll while rewound: the history answers the same, the parts are new objects, and the paused frame's
+    // clock stays where it was (stream 2795: part 1 from 28 s, 20 s in → 48 s; by object identity it jumped to the
+    // recording part's start, 130 s).
+    set({ duration: 900, seekable: true, hlsUrl: 'https://media.test/v/6026/dvr.m3u8', recorded: 900, vodFile: null, earlier: [], activeAt: null, playingPart: null, serverNow: null, serverNowAt: 0 });
+    ctx.api = async (p) => {
+        if (p === '/vods/stream/2795/live') return { vod: { id: 6026, file_path: 'vod-live-6026.mp4', is_recording: true } };
+        if (p === '/vods/6026/live-info') return { duration: 900, seekable: true, dvr_hls: 'https://media.test/v/6026/dvr.m3u8' };
+        if (p === '/streams/2795/history') return { now_sec: 1609, parts: [
+            { part: 1, vod_id: 6025, at: 28, end: 706, recording: false, src: 'https://media.test/o/med_1/master.m3u8', hls: true },
+            { part: 2, vod_id: 6026, at: 709, end: null, recording: true, src: null, hls: false }] };
+        throw new Error('unexpected ' + p);
+    };
+    ctx.fetch = async () => ({ ok: true, text: async () => playlist(900) });
+    await vm.runInContext('pollDVR(2795)', ctx);
+    const first = vm.runInContext('dvrState.earlier[0]', ctx);
+    vm.runInContext('dvrState.isLive = false; dvrState.playingPart = dvrState.earlier[0];', ctx);
+    video.currentTime = 20;
+    const clockBefore = vm.runInContext('_dvrBarTime(video)', ctx);
+    assert.strictEqual(clockBefore, 20, 'part 1 from 28 s, 20 s in: 48 s into the stream');
+    await vm.runInContext('pollDVR(2795)', ctx);
+    assert.notStrictEqual(vm.runInContext('dvrState.earlier[0]', ctx), first, 'the poll rebuilt the parts');
+    assert.strictEqual(vm.runInContext('dvrState.playingPart', ctx), first, 'and the player still holds the older object');
+    assert.strictEqual(vm.runInContext('_dvrBarTime(video)', ctx), clockBefore, 'the clock of the paused frame has not moved');
+    vm.runInContext('_dvrNudge(video, 5)', ctx);
+    assert.strictEqual(video.currentTime, 25, 'five seconds on moves within the part, with no new source');
+    assert.strictEqual(calls.length, 0);
+    // The recording part has nothing verified to play (its playlist has not been read): a click in it lets the part
+    // playing play on, though the poll rebuilt it.
+    vm.runInContext('dvrState.recorded = null;', ctx);
+    vm.runInContext('_dvrSeekBar(1000)', ctx);   // stream 1,028 s: in the recording part
+    assert.strictEqual(calls.length, 0, 'the part playing is not started again');
+
+    // The reported part 1 with end: null and src: null (the dot's review, stream 3413): it stays on the bar with nothing
+    // to play. No URL is made up for it, and the next part's start is not taken for its end. With a URL for this viewer,
+    // its end is the length of its own finished recording — and only that.
+    const rolled = async (part1, info, keep = false) => {
+        if (!keep) set({ duration: 605, seekable: true, hlsUrl: 'https://media.test/v/7075/dvr.m3u8', recorded: 600, vodFile: null, earlier: [], activeAt: 4125.3, playingPart: null, serverNow: null, serverNowAt: 0 });
+        let asked = 0;
+        ctx.api = async (p) => {
+            if (p === '/vods/stream/3413/live') return { vod: { id: 7075, file_path: 'vod-live-7075.mp4', is_recording: true } };
+            if (p === '/vods/7075/live-info') return { duration: 605, seekable: true, dvr_hls: 'https://media.test/v/7075/dvr.m3u8' };
+            if (p === '/streams/3413/history') return { now_sec: 4730.7, parts: [Object.assign({ part: 1, at: 2.4, end: null, recording: false }, part1), { part: 2, vod_id: 7075, at: 4125.3, end: null, recording: true }] };
+            if (p === '/vods/7074/live-info') { asked++; if (info instanceof Error) throw info; return info; }
+            throw new Error('unexpected ' + p);
+        };
+        ctx.fetch = async () => ({ ok: true, text: async () => playlist(600) });
+        await vm.runInContext('pollDVR(3413)', ctx);
+        return { earlier: JSON.parse(vm.runInContext('JSON.stringify(dvrState.earlier)', ctx)), asked, span: { ...vm.runInContext('_dvrSpan()', ctx) } };
+    };
+    const seen1 = { vod_id: 7074, src: 'https://media.test/v/7074/master.m3u8', hls: true };
+    const none = await rolled({ vod_id: null, src: null, hls: false }, null);
+    assert.deepStrictEqual(none.earlier, [{ vodId: null, at: 2.4, end: null, src: null, hls: false, playable: false }]);
+    assert.strictEqual(none.asked, 0, 'with no VOD to ask about, nothing is asked');
+    assert.deepStrictEqual(none.span, { start: 2.4, total: 4730.7 - 2.4 }, 'the bar still begins where part 1 did');
+    // A VOD id but no URL for this viewer (the history gives a URL only when the VOD has one): nothing is asked about
+    // it, and no URL is made up for it.
+    const noUrl = await rolled({ vod_id: 7074, src: null, hls: false }, { duration: 4108, isRecording: false, seekable: true, dvr_hls: null });
+    assert.deepStrictEqual(noUrl.earlier, [{ vodId: 7074, at: 2.4, end: null, src: null, hls: false, playable: false }]);
+    assert.strictEqual(noUrl.asked, 0, 'with no URL for this viewer, nothing is asked');
+    assert.deepStrictEqual(noUrl.span, { start: 2.4, total: 4730.7 - 2.4 }, 'it stays on the bar');
+    // A part this viewer may not see, though the history knows its end: its end is not an offer to play it.
+    const hidden = await rolled({ vod_id: null, src: null, hls: false, end: 4110.4 }, null);
+    assert.deepStrictEqual(hidden.earlier, [{ vodId: null, at: 2.4, end: 4110.4, src: null, hls: false, playable: false }]);
+    assert.strictEqual(hidden.asked, 0);
+    assert.deepStrictEqual(hidden.span, { start: 2.4, total: 4730.7 - 2.4 }, 'it stays on the bar');
+
+    const seen = await rolled(seen1, { duration: 4108, isRecording: false, seekable: true, dvr_hls: null });
+    assert.deepStrictEqual(seen.earlier, [{ vodId: 7074, at: 2.4, end: 4110.4, src: 'https://media.test/v/7074/master.m3u8', hls: true, playable: true }], 'its end is the length of its own finished recording');
+    const once = await rolled(seen1, { duration: 4108, isRecording: false, seekable: true, dvr_hls: null }, true);
+    assert.strictEqual(once.asked, 0, 'a verified end is not asked for again');
+    assert.deepStrictEqual(once.earlier, seen.earlier);
+
+    for (const [why, info] of [
+        ['a recording still being written', { duration: 4108, isRecording: true }],
+        ['no length', { duration: 0, isRecording: false }],
+        ['a length that runs into the next part', { duration: 4200, isRecording: false }],
+        ['a recording this viewer may not see', new Error('404')],
+    ]) {
+        const r = await rolled(seen1, info);
+        assert.strictEqual(r.earlier[0].end, null, why + ': no end is guessed');
+        assert.strictEqual(r.earlier[0].playable, false, why + ': nothing to play it with');
+        assert.strictEqual(r.earlier[0].src, 'https://media.test/v/7074/master.m3u8', why + ': the URL is still the one the history gave');
+        assert.strictEqual(r.span.start, 2.4, why + ': it stays on the bar');
+    }
 
     console.log('player dvr parts: ok');
 })().catch((e) => { console.error(e); process.exit(1); });
