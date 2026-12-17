@@ -321,9 +321,11 @@ function sendBroadcastSignal(ss, msg) {
 
 function _ensureSfuBroadcastReady(streamId, reason = 'startup') {
     const ss = getStreamState(streamId);
-    if (!ss?.localStream || !ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return;
-    _handleSfuProduceRequest(streamId).catch((err) => {
+    if (!ss?.localStream || !ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+    // Resolves true once the studio produces again, false when it could not (so a caller can report the outcome).
+    return _handleSfuProduceRequest(streamId).then(() => true).catch((err) => {
         console.warn(`[SFU Produce] Auto-start failed for stream ${streamId} during ${reason}:`, err.message);
+        return false;
     });
 }
 
@@ -4792,13 +4794,19 @@ function _sfuProduceLost(streamId, why) {
     console.warn(`[SFU Produce] Transport lost for stream ${streamId} (${why}): producing again on a new one`);
     _cleanupSfuProduce(streamId);
     const r = _sfuProduceRetries.get(streamId) || { n: 0, timer: null };
+    // The server's log gets it: why the send transport was lost, and what came of producing again.
+    const lostAt = Date.now();
+    const attempt = r.n + 1;
+    _bcCamDiag(getStreamState(streamId), 'send-lost', { why: String(why || '').slice(0, 80), attempt });
     if (r.timer) clearTimeout(r.timer);
     const delay = Math.min(1000 * 2 ** r.n, 15000);
     r.n += 1;
     r.timer = setTimeout(() => {
         r.timer = null;
         if (!getStreamState(streamId)) { _sfuProduceRetries.delete(streamId); return; }   // the stream ended meanwhile
-        _ensureSfuBroadcastReady(streamId, 'transport-lost');
+        _ensureSfuBroadcastReady(streamId, 'transport-lost').then((ok) => {
+            _bcCamDiag(getStreamState(streamId), ok ? 'send-lost-ok' : 'send-lost-failed', { attempt, after_ms: Date.now() - lostAt });
+        });
     }, delay);
     _sfuProduceRetries.set(streamId, r);
 }

@@ -1855,7 +1855,9 @@ async function initWebRTC(stream) {
                         _rewatchCount = 0; // source loss does not count as a retry failure
                         _updateStatus('Hang tight — reconnecting', {
                             phase: 'queue',
-                            detail: msg.reason === 'producer_removed'
+                            // Anything but the server never having had a healthy source (ingest_stale) is a source that
+                            // dropped out after it was playing: the send transport went down (ingest_down) or its producer went.
+                            detail: msg.reason === 'ingest_stale'
                                 ? 'Stream source temporarily unavailable. The live source dropped out after it was already playing. Waiting for the broadcaster to publish again.'
                                 : 'Stream source temporarily unavailable. The server sees the stream, but it does not have a healthy live source for viewers yet.',
                             hint: 'Copy the playback log if this keeps looping so we can see whether the stall is before publish, during transport setup, or after media starts.',
