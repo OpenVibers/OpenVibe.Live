@@ -19,6 +19,12 @@ assert.ok(!('real' in pub.counts), 'a public row never carries counts.real');
 const own = takeViews({ id: 2, counts: raw }, { owner: true });
 assert.deepStrictEqual(own.views_real, { people: 9, watched: 8, engaged: 4, completed: 2 });
 assert.deepStrictEqual(own.counts, { views: 12, peak_concurrent: 3 });
+// ── Named crawlers (12-16): Media's counts.real.bots ride through views_real for the owner only ──
+const rawBots = { views: 30, real: { watched: 5, bot_views: 6, bots: [{ agent: 'GPTBot', views: 4 }, { agent: 'Googlebot', views: 2 }] } };
+assert.deepStrictEqual(splitCounts(rawBots, { owner: true }).views_real.bots, [{ agent: 'GPTBot', views: 4 }, { agent: 'Googlebot', views: 2 }], 'the owner sheet names each crawler and how often');
+const pubBots = splitCounts(rawBots, { owner: false });
+assert.strictEqual(pubBots.views_real, null, 'a stranger gets no views_real');
+assert.ok(!('bots' in pubBots.counts) && !('real' in pubBots.counts), 'public counts name no crawler');
 assert.strictEqual(viewTotal({ counts: { views: 42 }, view_count: 7 }), 42, 'counts.views is preferred');
 assert.strictEqual(viewTotal({ view_count: 7 }), 7, 'view_count stays the fallback');
 assert.strictEqual(viewTotal({}), 0);
