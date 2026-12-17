@@ -47,6 +47,8 @@ async function linkSession(row, session = undefined) {
     }
     const found = vodOf(s);
     if (!found) return null;
+    // A recording exists for the session: the mirrored stream had media (streams.media_seen_at, migration 0055).
+    db.noteStreamMedia(streamId).catch(() => {});
     const last = done.get(sessionId);
     if (last && last.vodId === found.vodId && !last.filed) return null;
     if (!last || last.vodId !== found.vodId) {

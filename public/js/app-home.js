@@ -2024,18 +2024,22 @@ function renderRecentlyOnline(containerId, streamers, append) {
         card.append(about);
         const history = el('div', 'recent-streamer-history');
         for (const h of (facts.streams || []).slice(0, 2)) {
-            const replay = !h.is_live && h.vod_id;
+            // A stream whose camera or screen never sent anything never started (12-17): it is not a replay, and not
+            // a stream that was not recorded.
+            const didntStart = !h.is_live && h.didnt_start === true;
+            const replay = !h.is_live && h.vod_id && !didntStart;
             // What was recorded, said on the picture: the replay's own length, "0:32 of 9:34" when only part of the
             // stream was (Maticus, 2026-11-17: two tiles said Replay and opened one 32-second part), and "Not
             // recorded" when Media has nothing for it. Not knowing (Media slow) claims neither.
-            const unrecorded = !h.is_live && h.recorded === false;
+            const unrecorded = !h.is_live && h.recorded === false && !didntStart;
             const len = Number(h.length_seconds) || 0, rec = Number(h.recorded_seconds) || 0;
             const partial = replay && rec > 0 && len - rec > 30 && rec < len * 0.9;
-            const row = el('a', 'recent-stream-row' + (h.is_live ? ' is-live' : '') + (unrecorded ? ' is-unrecorded' : ''));
+            const row = el('a', 'recent-stream-row' + (h.is_live ? ' is-live' : '') + (unrecorded || didntStart ? ' is-unrecorded' : ''));
             row.href = replay ? videoHref('vod', h.vod_id) : channelHref;
             // 11-20: a replay its streamer (or a moderator) deleted is not "Not recorded".
             const removed = unrecorded && (h.replay_removed === 'streamer' || h.replay_removed === 'moderator') ? h.replay_removed : null;
-            if (removed) row.title = removed === 'streamer' ? 'The streamer deleted this replay' : 'This replay was removed';
+            if (didntStart) row.title = 'This stream never started: no picture or sound reached OpenVibe';
+            else if (removed) row.title = removed === 'streamer' ? 'The streamer deleted this replay' : 'This replay was removed';
             else if (unrecorded) row.title = 'This stream was not recorded';
             else if (partial) row.title = `Only ${formatDuration(rec)} of this ${formatDuration(len)} stream was recorded`;
             // A picture on every one: the replay's own, else the one Live can make from the recording, else a mark
@@ -2043,7 +2047,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
             const thumb = el('span', 'recent-stream-thumb');
             const made = replay ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
             const src = _sgThumbSrc(h.thumbnail_url) || made;
-            const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
+            const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : didntStart ? 'fa-video-slash' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
             if (src) {
                 const img = el('img');
                 img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
@@ -2054,6 +2058,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
             } else blank();
             const span = (n) => (n ? ' · ' + formatDuration(n) : '');
             const tag = h.is_live ? 'Live' + span(len)
+                : didntStart ? "Didn't start"
                 // Short enough for a phone's 100 px thumbnail (11-20: "Replay deleted by the streamer · 18:08" took four lines there
                 // and its first word was clipped).
                 : removed ? (removed === 'streamer' ? 'Deleted by streamer' : 'Replay removed') + span(len)

@@ -1561,7 +1561,7 @@ router.get('/recently-online', async (req, res) => {
         const ids = streamers.map(s => s.user_id).filter(Boolean);
         if (ids.length) {
             const rows = await db.all(`SELECT * FROM (
-                SELECT id,user_id,title,started_at,ended_at,duration_seconds,thumbnail_url,managed_stream_id,is_live,replay_removed_by,
+                SELECT id,user_id,title,started_at,ended_at,duration_seconds,thumbnail_url,managed_stream_id,is_live,replay_removed_by,media_seen_at,
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY started_at DESC) AS history_rank
                 FROM streams WHERE user_id IN (${ids.map(() => '?').join(',')}) AND started_at IS NOT NULL AND COALESCE(is_nsfw,0)=0
             ) history WHERE history_rank <= 40`, ids);
@@ -1588,6 +1588,7 @@ router.get('/recently-online', async (req, res) => {
                     h.audio_only = null;
                     h.recorded = null;
                     h.recorded_seconds = null;
+                    h.didnt_start = false;
                     // While live the stream's capture still exists and is its picture. After, streams.thumbnail_url
                     // is that deleted capture (owner, 2026-11-10: every replay row named a 404 or a 1×1 pixel), so
                     // an ended row pictures its recording or nothing, and the page marks it.
@@ -1599,11 +1600,17 @@ router.get('/recently-online', async (req, res) => {
                     // Recorded, then the replay deleted (migration 0044): the card says so instead of "Not recorded".
                     if (!list.length && h.replay_removed_by) h.replay_removed = h.replay_removed_by;
                     h.recorded_seconds = Math.round(list.reduce((n, v) => n + (Number(v.duration_seconds) || 0), 0));
+                    // A stream nothing ever reached (streams.media_seen_at IS NULL, migration 0055) is not one that was
+                    // not recorded: it never started, even when Media holds an empty file for it. A recording with
+                    // seconds in it wins: the signal missed something, and a replay is never hidden.
+                    h.didnt_start = h.media_seen_at === null && !(list.length && h.recorded_seconds > 0);
                     if (!list.length) continue;
                     h.vod_id = list[0].id;
                     const pic = list.find(v => v.thumbnail_url);
                     h.thumbnail_url = pic ? media.publicUrl(pic.thumbnail_url) : null;
                     h.audio_only = list[0].audio_only != null ? !!list[0].audio_only : null;
+                    // An empty file is not a replay: a stream that never started opens nothing and shows no picture.
+                    if (h.didnt_start) { h.vod_id = null; h.thumbnail_url = null; h.audio_only = null; }
                 }
             }
         }

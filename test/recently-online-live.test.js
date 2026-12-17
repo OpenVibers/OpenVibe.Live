@@ -22,10 +22,11 @@ const db = require('../server/db/database');
     const slot = async (uid, slug) => Number((await db.run('INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ov_now(), ov_now()) RETURNING id', [uid, slug, `${slug} title`, 'webrtc', `${slug}-key-${uid}`])).lastInsertRowid);
     const ranked = await slot(izor, 'ranked'), chill = await slot(izor, 'chill'), q = await slot(quiet1, 'main');
     const irl = await slot(owner, 'irl'), bench = await slot(keyUser, 'bench');
+    const at = "to_char(now() - make_interval(mins => ?), 'YYYY-MM-DD HH24:MI:SS')";
     const stream = async (uid, ms, { live = false, startedAgo, endedAgo = null, viewers = 0 }) => await db.run(
-        `INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, ended_at, thumbnail_url, created_at)
-         VALUES (?, ?, ?, 'webrtc', ?, ?, to_char(now() - make_interval(mins => ?), 'YYYY-MM-DD HH24:MI:SS'), ${live ? 'NULL' : "to_char(now() - make_interval(mins => ?), 'YYYY-MM-DD HH24:MI:SS')"}, ?, ov_now())`,
-        live ? [uid, ms, 'DUO RANKED', 1, viewers, startedAgo, 'https://openvibe.media/live/frame.jpg'] : [uid, ms, 'old', 0, 0, startedAgo, endedAgo, null]);
+        `INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, ended_at, thumbnail_url, media_seen_at, created_at)
+         VALUES (?, ?, ?, 'webrtc', ?, ?, ${at}, ${live ? 'NULL' : at}, ?, ${at}, ov_now())`,
+        live ? [uid, ms, 'DUO RANKED', 1, viewers, startedAgo, 'https://openvibe.media/live/frame.jpg', startedAgo] : [uid, ms, 'old', 0, 0, startedAgo, endedAgo, null, startedAgo]);
     await stream(izor, chill, { startedAgo: 3000, endedAgo: 2900 });
     await stream(izor, ranked, { startedAgo: 2000, endedAgo: 1900 });
     await stream(izor, ranked, { live: true, startedAgo: 120, viewers: 7 });
@@ -86,7 +87,8 @@ const db = require('../server/db/database');
     const path = require('path');
     const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
     const body = src.slice(src.indexOf('function renderRecentlyOnline('), src.indexOf('async function loadHomeRecentVods('));
-    assert.ok(body.includes('const replay = !h.is_live && h.vod_id;'));
+    assert.ok(body.includes('const replay = !h.is_live && h.vod_id && !didntStart;'));
+    assert.ok(body.includes(': didntStart ? "Didn\'t start"'), 'a stream that never started says so, not "Not recorded"');
     assert.ok(body.includes("row.href = replay ? videoHref('vod', h.vod_id) : channelHref;"));
     // The picture says what was recorded: Live, the replay's own length (or "0:32 of 9:34"), or Not recorded.
     assert.ok(body.includes("const tag = h.is_live ? 'Live' + span(len)"));

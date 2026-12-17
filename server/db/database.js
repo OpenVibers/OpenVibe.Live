@@ -414,6 +414,23 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
     return result;
 }
 
+/**
+ * First picture or sound from a stream's source (streams.media_seen_at, migration 0055): stamped once, the first time
+ * anything arrives (server/streaming/first-media.js says who). → true when this call is the one that stamped it.
+ * Never throws: a stream that cannot be stamped is not worth failing its ingest for.
+ */
+async function noteStreamMedia(streamId) {
+    const id = Number(streamId);
+    if (!Number.isInteger(id) || id <= 0) return false;
+    try {
+        const result = await run('UPDATE streams SET media_seen_at = ov_now() WHERE id = ? AND media_seen_at IS NULL', [id]);
+        return !!(result && result.changes > 0);
+    } catch (err) {
+        console.warn('[DB] media_seen_at for stream', id, 'not written:', err.message);
+        return false;
+    }
+}
+
 /** The reasons a stream ends (streams.end_reason, migration 0014). */
 const END_REASONS = new Set(['streamer', 'staff', 'broadcaster_left', 'ingest_ended', 'heartbeat_lost', 'dead_air']);
 
@@ -4015,7 +4032,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
+    createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

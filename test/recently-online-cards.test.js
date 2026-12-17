@@ -27,10 +27,12 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
     const picSlot = await slot(pic, 'main'), livSlot = await slot(liv, 'main'), probeSlot = await slot(probe, 'main');
     // A test account (OpenVibe.Network users.is_test) with a stream must never be a public card.
     await db.run('UPDATE users SET is_test = 1 WHERE id = ?', [probe]);
-    const stream = async (uid, ms, { live = false, startedAgo, endedAgo = null, thumb = null }) => await db.run(
-        `INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, ended_at, thumbnail_url, created_at)
-         VALUES (?, ?, ?, 'webrtc', ?, 0, to_char(now() - make_interval(mins => ?), 'YYYY-MM-DD HH24:MI:SS'), ${live ? 'NULL' : "to_char(now() - make_interval(mins => ?), 'YYYY-MM-DD HH24:MI:SS')"}, ?, ov_now()) RETURNING id`,
-        live ? [uid, ms, 'LIVE NOW', 1, startedAgo, thumb] : [uid, ms, 'old', 0, startedAgo, endedAgo, thumb]);
+    const at = "to_char(now() - make_interval(mins => ?), 'YYYY-MM-DD HH24:MI:SS')";
+    // media: false is a "Go live" press whose camera or screen never sent anything (streams.media_seen_at IS NULL).
+    const stream = async (uid, ms, { live = false, startedAgo, endedAgo = null, thumb = null, media = true }) => await db.run(
+        `INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, ended_at, thumbnail_url, media_seen_at, created_at)
+         VALUES (?, ?, ?, 'webrtc', ?, 0, ${at}, ${live ? 'NULL' : at}, ?, ${media ? at : 'NULL'}, ov_now()) RETURNING id`,
+        (() => { const args = [uid, ms, live ? 'LIVE NOW' : 'old', live ? 1 : 0, startedAgo]; if (!live) args.push(endedAgo); args.push(thumb); if (media) args.push(startedAgo); return args; })());
     // Ended streams whose stored picture is the deleted live capture, on one slot.
     const picOld = Number((await stream(pic, picSlot, { startedAgo: 3000, endedAgo: 2900, thumb: '/api/thumbnails/stream-9101-1.jpg' })).lastInsertRowid);
     const picNew = Number((await stream(pic, picSlot, { startedAgo: 600, endedAgo: 500, thumb: '/api/thumbnails/stream-9102-2.jpg' })).lastInsertRowid);
@@ -40,6 +42,13 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
     const del = await mk('deleter');
     const delId = Number((await stream(del, null, { startedAgo: 800, endedAgo: 780 })).lastInsertRowid);
     await db.run("UPDATE streams SET replay_removed_at = ov_now(), replay_removed_by = 'streamer' WHERE id = ?", [delId]);
+    // 12-17: a "Go live" press whose camera never sent anything is not a stream that was not recorded.
+    const nope = await mk('nopicture');
+    const nopeId = Number((await stream(nope, null, { startedAgo: 900, endedAgo: 899, media: false })).lastInsertRowid);
+    // Media holds an empty file for one that never started (the source sent nothing): still "Didn't start", and the
+    // row opens nothing.
+    const empty = await mk('emptyfile');
+    const emptyId = Number((await stream(empty, null, { startedAgo: 950, endedAgo: 949, media: false })).lastInsertRowid);
     // A live stream: its capture still exists.
     await stream(liv, livSlot, { live: true, startedAgo: 10, thumb: '/api/thumbnails/stream-9104-live.jpg' });
     await stream(probe, probeSlot, { startedAgo: 400, endedAgo: 350, thumb: '/api/thumbnails/stream-9105-probe.jpg' });
@@ -68,6 +77,8 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
             [picNew, [{ id: 9, duration_seconds: 32, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true }]],
             [novId, []],
             [delId, []],
+            [nopeId, []],
+            [emptyId, [{ id: 11, duration_seconds: 0, thumbnail_url: '/t/empty.jpg', audio_only: false }]],
         ]);
     };
     lookups.publicVodsForStreams = async () => new Map();
@@ -84,17 +95,26 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         assert.ok(p && n && l, JSON.stringify(body.streamers.map((s) => s.username)));
         assert.strictEqual(by('ovprobe_recently'), undefined, 'a test account is never on Recently Online');
         assert.ok(!JSON.stringify(body).includes('ovprobe_recently'), 'the test account is nowhere in the public read');
-        assert.strictEqual(body.streamers.length, 4, 'the probe is counted out too');
+        assert.strictEqual(body.streamers.length, 6, 'the probe is counted out too');
 
         // Media is asked about the ended rows only, by their own stream ids.
-        assert.deepStrictEqual(asked, [picOld, picNew, novId, delId].sort((a, b) => a - b));
+        assert.deepStrictEqual(asked, [picOld, picNew, novId, delId, nopeId, emptyId].sort((a, b) => a - b));
         // A replay its streamer deleted says so; a stream never recorded says nothing of the kind.
         const d = by('deleter').recent_facts.streams[0];
         assert.deepStrictEqual([d.recorded, d.replay_removed], [false, 'streamer'], 'deleted by the streamer, not "Not recorded"');
         assert.strictEqual(n.recent_facts.streams[0].replay_removed, undefined);
+        // A stream nothing ever reached says "Didn't start" (didnt_start), not "Not recorded", and is not counted.
+        const np = by('nopicture');
+        assert.deepStrictEqual([np.recent_facts.streams[0].recorded, np.recent_facts.streams[0].didnt_start], [false, true]);
+        assert.deepStrictEqual([np.recent_facts.streams_this_week, np.recent_facts.last_stream_seconds], [0, null]);
+        assert.strictEqual(n.recent_facts.streams[0].didnt_start, false, 'a stream that had media and no recording is still "Not recorded"');
+        assert.strictEqual(d.didnt_start, false);
+        const ef = by('emptyfile').recent_facts.streams[0];
+        assert.deepStrictEqual([ef.recorded, ef.recorded_seconds, ef.didnt_start, ef.vod_id, ef.thumbnail_url], [true, 0, true, null, null], 'an empty file is not a replay');
         // The card's words fit a phone's 100 px thumbnail in three lines (11-20: the longer label lost its first word).
         const homeJs = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
         assert.ok(homeJs.includes("removed === 'streamer' ? 'Deleted by streamer' : 'Replay removed'"), 'the short label');
+        assert.ok(homeJs.includes(': didntStart ? "Didn\'t start"'), 'a stream that never started says so');
         // Each replay row is its own stream's recording, never the slot's newest (Maticus, 2026-11-17).
         assert.strictEqual(p.recent_facts.streams.length, 2);
         const [newer, older] = p.recent_facts.streams;

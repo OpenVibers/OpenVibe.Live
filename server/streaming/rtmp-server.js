@@ -240,6 +240,9 @@ class RTMPServer extends EventEmitter {
             });
             console.log(`[RTMP] Stream started: ${resolvedUser.username} (stream ${streamId})`);
 
+            // First audio or video packet from the publisher: the stream is a stream (streams.media_seen_at, migration 0055).
+            require('./first-media').watchRtmpSession(this.nms, id, streamId);
+
             // Emit event for restream auto-start
             this.emit('publish', { streamId, userId: resolvedUser.id, streamKey });
 

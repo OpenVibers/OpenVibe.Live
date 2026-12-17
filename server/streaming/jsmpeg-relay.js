@@ -66,6 +66,14 @@ class JSMPEGRelay {
 
         // Shared data tap set — restream manager registers callbacks here
         const dataTaps = new Set();
+        // First data for this key: the live JSMPEG stream of the key has media (streams.media_seen_at, migration 0055).
+        // Each POST is a new encoder connection, so the next one says it again (it may be another stream).
+        let mediaNoted = false;
+        const noteMedia = () => {
+            if (mediaNoted) return;
+            mediaNoted = true;
+            require('./first-media').noteJsmpegKey(streamKey).catch(() => {});
+        };
 
         // ── Video relay ──────────────────────────────────────
         const videoWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
@@ -74,6 +82,7 @@ class JSMPEGRelay {
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
                 req.on('data', (chunk) => {
+                    noteMedia();
                     // Broadcast to WebSocket viewers
                     if (videoWss.clients.size > 0) {
                         videoWss.clients.forEach(client => {
@@ -90,6 +99,7 @@ class JSMPEGRelay {
                     }
                 });
                 req.on('end', () => {
+                    mediaNoted = false;
                     res.writeHead(200);
                     res.end();
                 });
@@ -119,6 +129,7 @@ class JSMPEGRelay {
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
                 req.on('data', (chunk) => {
+                    noteMedia();
                     // Broadcast to WebSocket viewers
                     if (audioWss.clients.size > 0) {
                         audioWss.clients.forEach(client => {
@@ -135,6 +146,7 @@ class JSMPEGRelay {
                     }
                 });
                 req.on('end', () => {
+                    mediaNoted = false;
                     res.writeHead(200);
                     res.end();
                 });
