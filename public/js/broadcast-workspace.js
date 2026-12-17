@@ -1066,12 +1066,29 @@ function _glSyncRestreams() {
    suggested titles (GET /title-suggestions), a keyword, the creator's own seed title, and an Auto/Lock mode;
    saving PUTs /auto-title. While live the card reads the current title, latest reason and reasoned history
    (Undo restores a title and locks). "Your style" opens the same sheet on its instructions details. ── */
-let _glAuto = null;   // { msId, enabled, mode, seed_title, keyword, instructions, next_check_at, last_signal, history }
+let _glAuto = null;   // v2: { msId, v2:true, enabled, mode, seed_title, keyword, instructions, next_check_at, last_signal, history }; legacy: { msId, v2:false, enabled, instructions, every_minutes, history }
 let _glAutoSheet = null;
+let _glAutoLoadSeq = 0;
 
 function _glAutoApi(path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {}, { 'X-OpenVibe-Auto-Title': '2' });
     return api(path, Object.assign({}, opts, { headers }));
+}
+
+/** Response metadata (api(..., { withMeta: true })): the server's X-OpenVibe-Auto-Title: 2 header is the only
+ * proof this server offers v2; without it the legacy controls stay in charge. Plain stubbed responses count as legacy. */
+function _glAutoMeta(res) {
+    if (res && res.headers && Object.prototype.hasOwnProperty.call(res, 'data')) {
+        const h = res.headers;
+        const marker = typeof h.get === 'function' ? h.get('X-OpenVibe-Auto-Title') : (h['X-OpenVibe-Auto-Title'] || h['x-openvibe-auto-title']);
+        return { data: res.data, v2: String(marker || '') === '2' };
+    }
+    return { data: res, v2: false };
+}
+/** Initial read WITHOUT the v2 marker: an off node or a pilot-miss account falls back to the legacy GET shape
+ * (no capability header), while a v2 account gets the v2 shape plus the header. */
+async function _glAutoRead(path) {
+    return _glAutoMeta(await api(path, { withMeta: true }));
 }
 
 function _glAutoMerge(r) {
@@ -1092,7 +1109,9 @@ function _glAutoTitlePaint() {
     if (!btn || !_glAuto) return;
     btn.setAttribute('aria-checked', _glAuto.enabled ? 'true' : 'false');
     btn.classList.toggle('is-on', !!_glAuto.enabled);
-    if (state) state.textContent = _glAuto.enabled ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : 'off';
+    if (state) state.textContent = _glAuto.enabled
+        ? (_glAuto.v2 === true ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : `every ${_glAuto.every_minutes || 10} min`)
+        : 'off';
     // With Auto title on there is no title to type (12-15, the owner of the Go Live page, the title box circled: "no input
     // on auto title, pure vibes"): the AI names the stream when it goes live and keeps it named. Off, the box is back with
     // the slot's own title.
@@ -1116,7 +1135,7 @@ function _glAutoCurrentTitle() {
 function _glAutoLivePaint() {
     const box = document.getElementById('gl-auto-live');
     if (!box) return;
-    const live = !!(_glAuto && _glAuto.msId && _wsState.selectedMs && _wsState.selectedMs.id === _glAuto.msId && _wsIsManagedStreamLive(_glAuto.msId));
+    const live = !!(_glAuto && _glAuto.v2 === true && _glAuto.msId && _wsState.selectedMs && _wsState.selectedMs.id === _glAuto.msId && _wsIsManagedStreamLive(_glAuto.msId));
     if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); return; }
     box.hidden = false;
     const make = (tag, cls, text) => {
@@ -1180,10 +1199,16 @@ function _glAutoLivePaint() {
 async function _glAutoTitleLoad(ms) {
     if (!ms || !ms.id) return;
     _glAutoSheetClose();
-    try {
-        const r = await _glAutoApi(`/streams/managed/${ms.id}/auto-title`);
+    const seq = ++_glAutoLoadSeq;
+    let read = { data: null, v2: false };
+    try { read = await _glAutoRead(`/streams/managed/${ms.id}/auto-title`); } catch { read = { data: null, v2: false }; }
+    // A late response after another slot was picked (or a newer load started) must never touch the controls.
+    if (seq !== _glAutoLoadSeq) return;
+    if (!_wsState.selectedMs || _wsState.selectedMs.id !== ms.id) return;
+    const r = read.data || {};
+    if (read.v2) {
         _glAuto = {
-            msId: ms.id,
+            msId: ms.id, v2: true,
             enabled: !!r.enabled,
             mode: r.mode === 'lock' ? 'lock' : 'auto',
             seed_title: r.seed_title || '',
@@ -1194,16 +1219,72 @@ async function _glAutoTitleLoad(ms) {
             history: Array.isArray(r.history) ? r.history : [],
             _polledAt: Date.now(),
         };
-    } catch {
-        _glAuto = { msId: ms.id, enabled: false, mode: 'auto', seed_title: '', keyword: '', instructions: '', next_check_at: null, last_signal: null, history: [] };
+    } else {
+        _glAuto = {
+            msId: ms.id, v2: false,
+            enabled: !!r.enabled,
+            instructions: r.instructions || '',
+            every_minutes: r.every_minutes || 10,
+            history: Array.isArray(r.history) ? r.history : [],
+        };
     }
-    if (!_wsState.selectedMs || _wsState.selectedMs.id !== ms.id) return;
     _glAutoTitlePaint();
 }
 
-/** Turn Auto title off directly; turning it on opens the start sheet (task Z). */
+/** Legacy Auto title (servers without the v2 marker / accounts outside the pilot): direct save, inline panel. */
+async function _glAutoTitleSave(patch) {
+    if (!_glAuto) return null;
+    const id = _glAuto.msId;
+    const r = await api(`/streams/managed/${id}/auto-title`, { method: 'PUT', body: patch });
+    if (!_glAuto || _glAuto.msId !== id) return r;
+    Object.assign(_glAuto, { enabled: !!r.enabled, instructions: r.instructions || '', every_minutes: r.every_minutes || 10 });
+    _glAutoTitlePaint();
+    return r;
+}
+
+function _glAutoTitleLegacyHow() {
+    const box = document.getElementById('gl-ideas');
+    const how = document.getElementById('gl-auto-how');
+    if (!box || !_glAuto) return;
+    const open = box.hidden;
+    box.hidden = !open;
+    if (how) how.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open) return;
+    const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter(Boolean)); return n; };
+    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions });
+    const every = el('select', { id: 'gl-auto-every', 'aria-label': 'How often' });
+    [5, 10, 15, 30, 60].forEach((m) => every.append(el('option', { value: String(m), textContent: `every ${m} min`, selected: m === _glAuto.every_minutes })));
+    const save = el('button', { type: 'button', className: 'ovk-btn', textContent: 'Save' });
+    save.onclick = async () => {
+        try { await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) }); toast('Saved: Auto title writes your next title this way', 'success'); }
+        catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
+    };
+    const when = (iso) => { try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch { return ''; } };
+    const words = { streamer: 'you', start: 'Auto title, at the start', auto: 'Auto title' };
+    const list = el('ol', { className: 'gl-auto-history' }, ...(_glAuto.history || []).slice(0, 8).map((h) => el('li', {}, el('b', { textContent: h.title }), el('small', { textContent: ` · ${words[h.source] || h.source} · ${when(h.at)}` }))));
+    box.replaceChildren(
+        el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-instructions', textContent: 'Your style, in your words' }), area,
+        el('div', { className: 'gl-auto-row' }, every, save),
+        el('p', { className: 'gl-ideas-note', textContent: 'It reads what you say, what the camera shows and your chat, and writes in the style of your past titles. When you go live it starts from those titles.' }),
+        (_glAuto.history || []).length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
+        (_glAuto.history || []).length ? list : null,
+    );
+}
+
+/** Turn Auto title off directly; turning it on opens the start sheet (v2). Legacy servers toggle in place. */
 async function _glAutoTitleToggle(btn) {
     if (!_glAuto || !_glAuto.msId || (btn && btn.getAttribute('aria-busy') === 'true')) return;
+    if (_glAuto.v2 !== true) {
+        if (btn) btn.setAttribute('aria-busy', 'true');
+        try {
+            await _glAutoTitleSave({ enabled: !_glAuto.enabled });
+            toast(_glAuto.enabled
+                ? `Auto title is on: the AI names your stream in your style when you go live, then keeps the name up to date every ${_glAuto.every_minutes || 10} minutes.`
+                : 'Auto title is off: write your own title.', 'info');
+        } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
+        finally { if (btn) btn.removeAttribute('aria-busy'); }
+        return;
+    }
     if (!_glAuto.enabled) { _glAutoTitleOpenSheet({ enabledOnSave: true }); return; }
     if (btn) btn.setAttribute('aria-busy', 'true');
     try {
@@ -1218,11 +1299,15 @@ async function _glAutoTitleToggle(btn) {
     finally { if (btn) btn.removeAttribute('aria-busy'); }
 }
 
-/** "Your style": the same sheet, opened on the optional style instructions. */
-function _glAutoTitleHow() { if (_glAuto && _glAuto.msId) _glAutoTitleOpenSheet({ enabledOnSave: !!_glAuto.enabled, focusStyle: true }); }
+/** "Your style": the same sheet on v2, opened on the optional style instructions; the legacy inline panel otherwise. */
+function _glAutoTitleHow() {
+    if (!_glAuto || !_glAuto.msId) return;
+    if (_glAuto.v2 !== true) { _glAutoTitleLegacyHow(); return; }
+    _glAutoTitleOpenSheet({ enabledOnSave: !!_glAuto.enabled, focusStyle: true });
+}
 
 function _glAutoTitleOpenSheet({ enabledOnSave = true, focusStyle = false } = {}) {
-    if (!_glAuto || !_glAuto.msId) return;
+    if (!_glAuto || !_glAuto.msId || _glAuto.v2 !== true) return;
     _glAutoSheetClose();
     const make = (tag, cls, text) => {
         const n = document.createElement(tag);
@@ -1464,7 +1549,7 @@ function _glAutoSheetClose() {
 
 /** Undo: restore that title on the slot and lock Auto title to it. */
 async function _glAutoTitleUndo(title) {
-    if (!_glAuto || !_glAuto.msId || !title) return;
+    if (!_glAuto || _glAuto.v2 !== true || !_glAuto.msId || !title) return;
     const id = _glAuto.msId;
     const clean = String(title).slice(0, 140);
     try {
@@ -1486,7 +1571,7 @@ async function _glAutoTitleUndo(title) {
 
 /** While live, refresh the card's auto-title state now and then (the engine changes the title in the background). */
 async function _glAutoTitleMaybePoll() {
-    if (!_glAuto || !_glAuto.enabled || !_glAuto.msId || !_wsIsManagedStreamLive(_glAuto.msId)) return;
+    if (!_glAuto || _glAuto.v2 !== true || !_glAuto.enabled || !_glAuto.msId || !_wsIsManagedStreamLive(_glAuto.msId)) return;
     const now = Date.now();
     if (_glAuto._polling || now - (_glAuto._polledAt || 0) < 15000) return;
     _glAuto._polledAt = now; _glAuto._polling = true;

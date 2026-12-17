@@ -29,7 +29,7 @@ const html = `<!doctype html><html lang="en" data-theme="vibe"><head><meta chars
 <div class="bc-workspace"><div class="bc-ws-main"><div class="bc-ws-empty" id="bc-ws-empty"></div><div class="bc-ws-panel" id="bc-ws-panel" style="display:none"></div></div></div></div></div>
 <script>
 window.__toasts = [];
-window.__apiState = { calls: [], auto: {
+window.__apiState = { calls: [], v2: !/(?:^|[?&])legacy(?:=1)?(?:&|$)/.test(location.search), hold7: null, auto: {
   enabled: false, mode: 'auto', seed_title: '', keyword: '', instructions: '', next_check_at: null, last_signal: null, history: []
 }, title: 'Sunday robot repair' };
 const MS = {
@@ -44,7 +44,7 @@ window.toast = (m, k) => window.__toasts.push([k || 'info', String(m)]);
 window.currentUser = { username: 'alex', display_name: 'Alex' };
 window.broadcastState = { streams: new Map(), settings: {}, stats: {} };
 window._bcMyLive = [];
-window.api = async (p, opts = {}) => {
+window.__apiData = async (p, opts = {}) => {
   const method = String(opts.method || 'GET').toUpperCase();
   const body = opts.body ? JSON.parse(JSON.stringify(opts.body)) : null;
   window.__apiState.calls.push({ path: p, method, body, headers: opts.headers || {} });
@@ -52,7 +52,14 @@ window.api = async (p, opts = {}) => {
   if (p === '/streams/managed') return { managed_streams: [ { ...MS, title: window.__apiState.title } ] };
   if (p === '/streams/channel') return {};
   if (p === '/streams/managed/7/profile') return { managed_stream: { ...MS, title: window.__apiState.title }, broadcast_settings: {}, stream_key: MS.stream_key };
-  if (p === '/streams/managed/7/auto-title' && method === 'GET') return JSON.parse(JSON.stringify(window.__apiState.auto));
+  if (p === '/streams/managed/7/auto-title' && method === 'GET') {
+    if (window.__apiState.hold7) await window.__apiState.hold7;
+    if (!window.__apiState.v2) {
+      const a = window.__apiState.auto;
+      return { enabled: a.enabled, instructions: a.instructions, every_minutes: 10, history: [] };
+    }
+    return JSON.parse(JSON.stringify(window.__apiState.auto));
+  }
   if (p === '/streams/managed/7/auto-title' && method === 'PUT') {
     const b = body || {};
     const a = window.__apiState.auto;
@@ -90,6 +97,14 @@ window.api = async (p, opts = {}) => {
     return { managed_stream: { ...MS, title: window.__apiState.title } };
   }
   return {};
+};
+window.api = async (p, opts = {}) => {
+  const data = await window.__apiData(p, opts);
+  if (opts && opts.withMeta) {
+    const headers = { get: (name) => (String(name).toLowerCase() === 'x-openvibe-auto-title' && window.__apiState.v2) ? '2' : null };
+    return { data, headers, status: 200 };
+  }
+  return data;
 };
 </script>
 <script src="/js/broadcast-workspace.js"></script>
@@ -132,6 +147,8 @@ const server = http.createServer((req, res) => {
             }, { timeout: 5000 });
             await h.eventually(async () => {
                 assert.strictEqual(await p.evaluate('document.getElementById("gl-auto-state").textContent'), 'off', `${width}: starts off`);
+                const gets = await p.evaluate('window.__apiState.calls.filter((c) => c.method === "GET" && c.path === "/streams/managed/7/auto-title")');
+                assert.ok(gets.length >= 1 && !Object.keys(gets[0].headers || {}).some((k) => /auto-title/i.test(k)), `${width}: the capability read is unmarked`);
             }, { timeout: 5000 });
 
             // 1. Turning Auto title on opens the small shared sheet; the card does not move.
@@ -215,6 +232,52 @@ const server = http.createServer((req, res) => {
             await p.close();
             await context.dispose();
         }
-        console.log('auto-title-v2-chrome: sheet opens (no card shift), suggested/keyword chips with why, pick+lock saves seed/mode, live history reason + Undo at 1280/390');
+        // Legacy controls: without the server's X-OpenVibe-Auto-Title: 2 marker (off node or outside the pilot),
+        // no v2 sheet: the chip toggles directly and "Your style" opens the legacy inline panel.
+        const ctx2 = await browser.newContext();
+        const p2 = await h.openPage(browser, ctx2, { width: 1280, height: 900 });
+        await p2.goto(`${base}/?legacy=1`, { maxMs: 8000 });
+        await h.eventually(async () => {
+            assert.strictEqual(await p2.evaluate('!!window.__readyError'), false, await p2.evaluate('window.__readyError || ""'));
+            assert.ok(await p2.evaluate('!!document.querySelector("#gl-auto-title")'));
+        }, { timeout: 5000 });
+        await p2.evaluate('document.getElementById("gl-auto-title").click()');
+        await h.eventually(async () => {
+            assert.strictEqual(await p2.evaluate('document.getElementById("gl-auto-state").textContent'), 'every 10 min', 'legacy chip shows its cadence');
+            assert.strictEqual(await p2.evaluate('!!document.querySelector("dialog#gl-auto-sheet")'), false, 'legacy: no v2 sheet opens');
+            const puts = await p2.evaluate('window.__apiState.calls.filter((c) => c.method === "PUT" && c.path === "/streams/managed/7/auto-title")');
+            assert.ok(puts.length >= 1);
+            assert.ok(!puts[0].headers['X-OpenVibe-Auto-Title'], 'legacy PUT carries no v2 marker');
+            assert.deepStrictEqual(Object.keys(puts[0].body).sort(), ['enabled']);
+        }, { timeout: 4000 });
+        await p2.evaluate('document.getElementById("gl-auto-how").click()');
+        assert.ok(await p2.evaluate('!!document.querySelector("#gl-ideas:not([hidden]) #gl-auto-instructions")'), 'legacy Your style opens its inline panel');
+        assert.strictEqual(await p2.evaluate('!!document.querySelector("dialog#gl-auto-sheet")'), false);
+        await p2.close(); await ctx2.dispose();
+
+        // Late slot response: switching slots while the old read is in flight must not aim the controls at slot 7.
+        const ctx3 = await browser.newContext();
+        const p3 = await h.openPage(browser, ctx3, { width: 1280, height: 900 });
+        await p3.goto(`${base}/`, { maxMs: 8000 });
+        await h.eventually(async () => {
+            assert.strictEqual(await p3.evaluate('!!window.__readyError'), false, await p3.evaluate('window.__readyError || ""'));
+        }, { timeout: 5000 });
+        const race = await p3.evaluate(`(async () => {
+            let release; const gate = new Promise((resolve) => { release = resolve; });
+            window.__apiState.hold7 = gate;
+            _wsState.selectedMs = { ...window.MS, id: 7 };
+            const pending = _glAutoTitleLoad({ id: 7, user_id: 1 });
+            _wsState.selectedMs = { ...window.MS, id: 8 };
+            _glAuto = { msId: 8, v2: true, enabled: false, mode: 'lock', seed_title: '', keyword: '', instructions: '', history: [] };
+            _glAutoTitlePaint();
+            window.__apiState.hold7 = null;
+            release();
+            await pending;
+            return { msId: _glAuto && _glAuto.msId, mode: _glAuto && _glAuto.mode };
+        })()`);
+        assert.deepStrictEqual(race, { msId: 8, mode: 'lock' }, 'a late slot 7 response is discarded for slot 8');
+        await p3.close(); await ctx3.dispose();
+
+        console.log('auto-title-v2-chrome: sheet opens (no card shift), suggested/keyword chips with why, pick+lock saves seed/mode, live history reason + Undo, v2 marker required, late slot discarded at 1280/390');
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });
