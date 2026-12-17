@@ -35,9 +35,14 @@ const fakeOT = {
 function ImageStub() { this._src = ''; }
 Object.defineProperty(ImageStub.prototype, 'src', { set(v) { this._src = v; images.push(v); }, get() { return this._src; } });
 
-const ctx = { Math, Number, URL, window: { OpenVibeTimeline: fakeOT }, Image: ImageStub };
+const ctx = {
+    Math, Number, URL, window: { OpenVibeTimeline: fakeOT }, Image: ImageStub,
+    // Main's bar refactor: _dvrSpan delegates to _dvrModel (dvr-time.js).
+    OVDvrTime: require('../public/js/dvr-time.js'),
+    getLiveStreamElapsedSeconds: () => 1609,
+};
 vm.createContext(ctx);
-vm.runInContext(['_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker'].map(extract).join('\n'), ctx);
 const set = (state) => vm.runInContext(`var dvrState = ${JSON.stringify(state)};`, ctx);
 
 // Stream 2795's shape again: part 1 at 28..706 s, recording since 709 s, 900 s long so far (span start 28, total 1581).
@@ -116,4 +121,44 @@ assert.ok(vm.runInContext('_dvrFramesCell(200000, false)', ctx), 'inside the lat
 assert.strictEqual(vm.runInContext('_dvrFramesCell(null, false)', ctx), null, 'an earlier part moment has no cell on this object');
 assert.strictEqual(JSON.stringify(otCalls[otCalls.length - 1][2]), JSON.stringify([{ from: 0, to: 120000 }, { from: 145000, to: 900000 }]), 'the snapshot ranges are what the resolver is handed');
 
-console.log('player-dvr-preview: bar\u2192object elapsed (parts/no-parts), paused still vs tile, preload once, URL resolution, M27 gap/marker naming, batch-7 ranges');
+// Re-check: confirmed-empty ranges (ranges: []) stay empty — no whole-span fallback preview; and
+// the frames fetch retries pending/transient failures with bounded backoff per active object.
+set({ duration: 900, seekable: true, earlier: [], activeAt: 0, frames: FRAMES, framesPreloaded: [], ranges: [] });
+otCalls.length = 0;
+assert.strictEqual(vm.runInContext('_dvrFramesCell(10000, false)', ctx), null, 'confirmed-empty ranges resolve no frame');
+assert.strictEqual(JSON.stringify(otCalls[otCalls.length - 1][2]), '[]', 'the resolver is handed the empty ranges, not the span');
+
+(async () => {
+    const timers = [];
+    ctx.setTimeout = (fn, ms) => { timers.push([fn, ms]); return timers.length; };
+    vm.runInContext(['_ensureOvTimeline', '_scheduleDvrFramesRetry', '_loadDvrFrames'].map(extract).join('\n'), ctx);
+    vm.runInContext(src.slice(src.indexOf('const _DVR_FRAMES_BACKOFF'), src.indexOf('\n', src.indexOf('const _DVR_FRAMES_BACKOFF')) + 1), ctx);
+    let fetchN = 0;
+    ctx.fetch = async () => {
+        fetchN++;
+        if (fetchN === 1) throw new Error('transient');
+        if (fetchN === 2) return { ok: true, json: async () => ({ frames: { status: 'pending', sheets: [] } }) };
+        return { ok: true, json: async () => ({ frames: { status: 'ready', sheets: [] }, ranges: [{ from_ms: 0, to_ms: 1000 }] }) };
+    };
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
+    set({ duration: 900, seekable: true, earlier: [], activeAt: 0, frames: null, framesUrl: 'https://media.test/v1/timelines/med_1', framesPreloaded: [], framesRetry: null });
+    await vm.runInContext('_loadDvrFrames()', ctx);
+    assert.strictEqual(fetchN, 1);
+    assert.deepStrictEqual(timers.map((x) => x[1]), [2000], 'a thrown fetch schedules the first backoff retry on the same URL');
+    timers.shift()[0]();
+    await flush();
+    assert.strictEqual(fetchN, 2, 'the retry fetched again');
+    assert.deepStrictEqual(timers.map((x) => x[1]), [5000], 'a still-pending index backs off further (not one retry only)');
+    timers.shift()[0]();
+    await flush();
+    assert.strictEqual(fetchN, 3);
+    assert.strictEqual(vm.runInContext('dvrState.framesRetry', ctx), null, 'a ready index clears the tracker');
+    assert.deepStrictEqual(vm.runInContext('JSON.stringify(dvrState.ranges)', ctx), JSON.stringify([{ from: 0, to: 1000 }]));
+    // A retry scheduled for an object the viewer has left never fires.
+    vm.runInContext("dvrState.framesUrl = 'https://media.test/v1/timelines/med_2'; _scheduleDvrFramesRetry('https://media.test/v1/timelines/med_1')", ctx);
+    const before = fetchN;
+    timers.shift()[0]();
+    await flush();
+    assert.strictEqual(fetchN, before, 'a stale object retry does not fetch');
+    console.log('player-dvr-preview: bar\u2192object elapsed (parts/no-parts), paused still vs tile, preload once, URL resolution, M27 gap/marker naming, batch-7 ranges, re-check empty+backoff');
+})().catch((e) => { console.error(e); process.exit(1); });
