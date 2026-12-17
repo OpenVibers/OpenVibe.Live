@@ -2213,7 +2213,7 @@ async function loadHomeClips(opts) {
                         <div class="stream-card-title">${esc(c.title || 'Untitled Clip')}</div>
                         <div class="stream-card-streamer">
                             ${_avatarSpan(c.avatar_url, c.username, c.profile_color)}
-                            <span${_ovNameAttr(c)}>${esc(c.username || 'Anonymous')}</span>
+                            <span${_ovNameAttr(c)}>${esc(c.display_name || c.username || 'Anonymous')}</span>
                             <span class="muted" style="margin-left:auto;font-size:0.75rem">${timeAgo(c.created_at)}</span>
                         </div>
                         ${_cardAiHTML(c.ai_overview_short, c.ai_overview)}
@@ -2253,7 +2253,7 @@ async function loadHomePastes(opts) {
                     <div class="home-paste-info">
                         <div class="home-paste-title">${esc(p.title || 'Untitled')}</div>
                         <div class="home-paste-meta">
-                            ${p.username ? `<span${_ovNameAttr(p)}>${esc(p.username)}</span>` : 'Anonymous'}
+                            ${p.username || p.display_name ? `<span${_ovNameAttr(p)}>${esc(p.display_name || p.username)}</span>` : 'Anonymous'}
                             ${p.language && p.language !== 'plaintext' ? ` · <span class="home-paste-lang">${esc(p.language)}</span>` : ''}
                             · ${timeAgo(p.created_at)}
                         </div>
@@ -2448,7 +2448,7 @@ function streamCardHTML(s, isLive) {
                 ${ovLabelChips(s)}
                 <div class="stream-card-streamer">
                     ${_avatarSpan(s.avatar_url, s.username, s.profile_color)}
-                    ${s.username ? `@<span${_ovNameAttr(s)}>${esc(s.username)}</span>` : 'Anonymous'}
+                    ${s.username || s.display_name ? `@<span${_ovNameAttr(s)}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
                     ${endedAgo}
                 </div>
                 ${(isLive && s.description) ? `<div class="stream-card-desc" title="Click to expand" onclick="event.preventDefault();event.stopPropagation();this.classList.toggle('expanded')">${esc(s.description)}</div>` : ''}
