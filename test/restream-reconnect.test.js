@@ -266,22 +266,23 @@ const check = async (name, fn) => {
         assert.strictEqual(session.webrtcState.videoProducerId, 'v2');
     });
 
-    await check('a replaced FFmpeg that will not die does not hold the next run for ever', async () => {
+    await check('a replaced FFmpeg that will not die never overlaps the next run', async () => {
         addProducer('v1', 'video');
         addProducer('a1', 'audio');
         const session = await m.startRestream(STREAM, dest, { protocol: 'webrtc' });
         const first = spawned[0];
-        first.kill = () => { first.killed = true; return true; };
+        first.kill = (sig) => { first.killed = sig || true; return true; };
         session.status = 'live';
         room.producers.delete('v1');
         addProducer('v2', 'video');
         m.timings.exitWaitMs = 150;
         sfu.emit('producer-removed', { roomId: ROOM, kind: 'video', producerId: 'v1' });
         await sleep(400);
-        assert.strictEqual(spawned.length, 2, 'the next run started after the wait ran out');
-        first.emit('close', null);                                // the stuck one finally goes
-        await sleep(100);
-        assert.strictEqual(spawned.length, 2, 'and its exit queued nothing');
+        assert.strictEqual(spawned.length, 1, 'the timeout does not start a second output while the old FFmpeg lives');
+        assert.strictEqual(first.killed, 'SIGKILL', 'the timeout asks the old FFmpeg to die');
+        first.emit('close', null);                                // confirmed exit releases the pending replacement
+        await sleep(150);
+        assert.strictEqual(spawned.length, 2, 'one replacement starts only after the old process is confirmed gone');
     });
 
     await check('the producer a run is on going away restarts it at once', async () => {

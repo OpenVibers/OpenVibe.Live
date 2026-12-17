@@ -1355,7 +1355,9 @@ class RestreamManager extends EventEmitter {
                 proc.removeListener('close', done);
                 resolve();
             };
-            const timer = setTimeout(done, this.timings.exitWaitMs);
+            // The timeout is only a permission to SIGKILL: it does not resolve this promise. A replacement stays
+            // pending until the old process has really exited, so two FFmpeg can never own one destination.
+            const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* gone */ } }, this.timings.exitWaitMs);
             timer.unref?.();
             proc.once('exit', done);
             proc.once('close', done);
