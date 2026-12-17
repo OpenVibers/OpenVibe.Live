@@ -1804,6 +1804,7 @@ router.get('/managed/:managedStreamId/profile', requireAuth, async (req, res) =>
             const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
             Object.assign(body, { stream_key: null, whip_url_base: null, whip_url_source: null, whip_url_warning: null }, await openreAuthority.ingestFor(ms, subject).catch((err) => ({
                 ingest_authority: 'openre', stream_key_managed_by: 'openre', rtmp_url: null, whip_url: null, jsmpeg_url: null, stream_key_hint: `OpenRe.Stream is unreachable (${err.message})`,
+                recording_mode: null, recording_visibility: null,
             })));
         }
         res.json(body);
@@ -2282,6 +2283,29 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('[ManagedStreams] Regenerate key error:', err.message);
         res.status(500).json({ error: 'Failed to regenerate key' });
+    }
+});
+
+// ── Recording of a slot that goes live through OpenRestream ───────────────
+// OpenRestream records such a stream by its own setting (its definition's recording_mode), not by Live's slot
+// switches: the Go Live page shows what OpenRestream will really do, and this is its one press that turns recording
+// on, carried to OpenRestream as the slot's owner. Live never records a mirrored stream against that setting.
+router.post('/managed/:id/openre-recording', requireAuth, async (req, res) => {
+    try {
+        const msId = parseInt(req.params.id, 10);
+        const ms = Number.isFinite(msId) ? await db.getManagedStreamById(msId) : null;
+        if (!ms) return res.status(404).json({ error: 'Managed stream not found' });
+        if (ms.user_id !== req.user.id) return res.status(403).json({ error: 'Not your managed stream' });
+        if (openreAuthority.authorityOf(ms) !== 'openre') {
+            return res.status(409).json({ error: 'This slot goes live on OpenVibe Live: its recording is set on this page' });
+        }
+        const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
+        const out = await openreAuthority.setRecordingMode(ms, 'vod', { subject });
+        console.log(`[OpenRe.Stream] ${req.user.username} turned recording on for slot ${ms.id} (stream ${out.openre_stream_id})`);
+        return res.json(out);
+    } catch (err) {
+        console.error('[OpenRe.Stream] recording change failed:', err.message);
+        return res.status(err.status && err.status < 500 ? err.status : 502).json({ error: `Could not change the recording on OpenRe.Stream: ${err.message}` });
     }
 });
 

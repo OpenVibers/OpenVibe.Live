@@ -24,7 +24,7 @@ const ingestOf = (protocols) => ({
     ...(protocols.includes('webrtc') ? { webrtc: { whip_url: 'https://ingest.openre.stream/whip', signaling_url: 'wss://ingest.openre.stream/b', key_hint: 'WXYZ' } } : {}),
     ...(protocols.includes('jsmpeg') ? { jsmpeg: { url: 'http://ingest.openre.stream:8081', key_hint: 'WXYZ' } } : {}),
 });
-const view = (def) => ({ id: def.id, protocols: def.protocols, ingest: ingestOf(def.protocols) });
+const view = (def) => ({ id: def.id, protocols: def.protocols, ingest: ingestOf(def.protocols), recording_mode: def.recording_mode || 'vod', recording_visibility: def.recording_visibility || 'public' });
 
 const stub = http.createServer((req, res) => {
     let body = '';
@@ -48,13 +48,16 @@ const stub = http.createServer((req, res) => {
         if (req.method === 'POST' && req.url === '/api/v1/streams') {
             const b = JSON.parse(body);
             const slotId = b.external_refs[0].id;
-            const def = { id: slotId === '701' ? 'std_01J0000000000000000000000S' : `std_slot${slotId}`, ref: `live:managed_stream:${slotId}`, protocols: b.protocols || ['rtmp'] };
+            const def = { id: slotId === '701' ? 'std_01J0000000000000000000000S' : `std_slot${slotId}`, ref: `live:managed_stream:${slotId}`, protocols: b.protocols || ['rtmp'], recording_mode: b.recording_mode, recording_visibility: b.recording_visibility };
             openreDefs[def.id] = def;
             return send(201, { stream: view(def), key: { key: 'ork_dropped' } });
         }
         if (req.method === 'PATCH' && req.url.startsWith('/api/v1/streams/std_')) {
             const def = defOf(req.url);
-            def.protocols = JSON.parse(body).protocols;
+            const patch = JSON.parse(body);
+            if (patch.protocols) def.protocols = patch.protocols;
+            if (patch.recording_mode) def.recording_mode = patch.recording_mode;
+            if (patch.recording_visibility) def.recording_visibility = patch.recording_visibility;
             return send(200, { stream: view(def) });
         }
         if (req.method === 'GET' && req.url.startsWith('/api/v1/streams/std_')) return send(200, { stream: view(defOf(req.url)) });
@@ -194,6 +197,20 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.strictEqual(ingest.whip_url, null);
     assert.strictEqual(ingest.jsmpeg_url, null);
     assert.match(ingest.stream_key_hint, /…WXYZ/);
+    // What OpenRestream will really record is its own setting: the Go Live page is told that, and its one press
+    // ("Turn on recording") changes it there, as the owner. Live's slot switches do not decide.
+    assert.strictEqual(created.body.recording_mode, 'vod', 'the definition was created with the slot\'s recording mode');
+    assert.deepStrictEqual([ingest.recording_mode, ingest.recording_visibility], ['vod', 'public']);
+    openreDefs.std_01J0000000000000000000000S.recording_mode = 'none';
+    assert.strictEqual((await authority.ingestFor(switched, SUBJECT)).recording_mode, 'none', 'a stream OpenRestream does not record says so');
+    const turnedOn = await authority.setRecordingMode(switched, 'vod', { subject: SUBJECT });
+    assert.strictEqual(turnedOn.recording_mode, 'vod');
+    assert.ok(turnedOn.openre_manage_url.endsWith('/streams/std_01J0000000000000000000000S'), turnedOn.openre_manage_url);
+    const recPatch = openreCalls.filter(c => c.method === 'PATCH').pop();
+    assert.strictEqual(recPatch.url, '/api/v1/streams/std_01J0000000000000000000000S');
+    assert.strictEqual(recPatch.subject, SUBJECT, 'changed as the owner');
+    assert.deepStrictEqual(recPatch.body, { recording_mode: 'vod' });
+    await assert.rejects(() => authority.setRecordingMode(switched, 'everything', { subject: SUBJECT }), /recording mode must be one of/);
     const rotated = await authority.rotateFor(switched, SUBJECT);
     assert.strictEqual(rotated.stream_key, 'ork_newkey_shown_once');
     assert.strictEqual(rotated.rtmp_url, 'rtmp://ingest.openre.stream:1936/live');
@@ -406,6 +423,18 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.deepStrictEqual([whipProfile.stream_key, whipProfile.whip_url_base, whipProfile.whip_url], [null, null, 'https://ingest.openre.stream/whip'], JSON.stringify(whipProfile));
     const jsmpegProfile = await (await fetch(`${streamsBase}/managed/709/profile`)).json();
     assert.deepStrictEqual([jsmpegProfile.stream_key, jsmpegProfile.whip_url_base, jsmpegProfile.jsmpeg_url], [null, null, 'http://ingest.openre.stream:8081'], JSON.stringify(jsmpegProfile));
+    // The Go Live page is told what OpenRestream will really record (not what Live's slot switches say), and its
+    // one press turns recording on there. A slot on Live's own ingest, or someone else's, is not OpenRestream's to change.
+    openreDefs.std_slot708.recording_mode = 'none';
+    const noneProfile = await (await fetch(`${streamsBase}/managed/708/profile`)).json();
+    assert.deepStrictEqual([noneProfile.ingest_authority, noneProfile.recording_mode], ['openre', 'none'], JSON.stringify(noneProfile));
+    const turnedOnRes = await fetch(`${streamsBase}/managed/708/openre-recording`, { method: 'POST' });
+    assert.strictEqual(turnedOnRes.status, 200, await turnedOnRes.clone().text());
+    assert.strictEqual((await turnedOnRes.json()).recording_mode, 'vod');
+    assert.strictEqual(openreCalls.filter(c => c.method === 'PATCH').pop().body.recording_mode, 'vod');
+    assert.strictEqual((await (await fetch(`${streamsBase}/managed/708/profile`)).json()).recording_mode, 'vod', 'and the page is told so');
+    assert.strictEqual((await fetch(`${streamsBase}/managed/702/openre-recording`, { method: 'POST' })).status, 409, 'a slot on Live\'s own ingest');
+    assert.strictEqual((await fetch(`${streamsBase}/managed/703/openre-recording`, { method: 'POST' })).status, 403, 'someone else\'s slot');
     const whipStreamId = Number((await db.createStream({ user_id: 601, managed_stream_id: 708, title: 'w', protocol: 'webrtc' })).lastInsertRowid);
     const jsmpegStreamId = Number((await db.createStream({ user_id: 601, managed_stream_id: 709, title: 'j', protocol: 'jsmpeg' })).lastInsertRowid);
     const whipEndpoint = await (await fetch(`${streamsBase}/${whipStreamId}/endpoint`)).json();
@@ -427,5 +456,5 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     mirror._reset();
     server.close();
     stub.close();
-    console.log('✅ openre switch: off = unchanged, switch/rotation, RTMP/WHIP/browser/JSMPEG refusal, OpenRestream ingest URLs, signed mirror (once, ordered), reconcile, rollback');
+    console.log('✅ openre switch: off = unchanged, switch/rotation, RTMP/WHIP/browser/JSMPEG refusal, OpenRestream ingest URLs and recording setting, signed mirror (once, ordered), reconcile, rollback');
 })().catch((err) => { console.error(err); process.exit(1); });

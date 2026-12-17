@@ -7,9 +7,13 @@
  * stream_id: Live found no replay for the stream ("Not recorded" on a 2:22 robot stream whose recording was fine),
  * and the Clip button, auto-clips and live previews found no recording while it was live. Here Live
  *   - files the VOD under its stream (Media PUT /vods/:id { stream_id }: the app only, once), and
- *   - while the stream is live, adopts it as the stream's active recording (recorder.adoptExternal).
+ *   - while the stream is live, adopts it as the stream's active recording (recorder.adoptExternal),
+ *   - when the session is over and was never adopted (it ended inside the 30 s between two reconciles: 12-15, a 4 s
+ *     session whose recording was fine had no part in the stream's history), notes it as the stream's part, timed
+ *     from the session's own start and end.
  * When: on the mirror's 30 s reconcile of a live session (as soon as OpenRestream names the VOD), when the session
- * ends, and once after boot for the sessions of the last 30 days (the ones recorded before this existed).
+ * ends, for a quarter of an hour after an end (the ended event can beat OpenRestream's own recording row), and once
+ * after boot for the sessions of the last 30 days (the ones recorded before this existed).
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -30,7 +34,33 @@ function vodOf(session) {
     const m = rec && rec.media;
     if (!m || !m.vod_id) return null;
     if (m.app && String(m.app) !== String(media.MEDIA_APP_ID)) return null;
-    return { vodId: String(m.vod_id), state: String(rec.state || '') };
+    return { vodId: String(m.vod_id), state: String(rec.state || ''), mode: String(rec.mode || '') };
+}
+
+// Recording states that hold nothing to play: OpenRestream cancelled the request, or gave up on it.
+const EMPTY = new Set(['cancelled', 'failed']);
+
+/**
+ * The session is over and its recording was never the stream's active one, so nothing wrote the stream's history:
+ * note the part now, timed from the session's own start and end, so a seek, a clip, the Rundown and the parts of a
+ * stream know where the recording sits. Once per VOD (a part adopted while live is left alone); a recording made
+ * for clips only, or one that failed or was cancelled, is not a part.
+ */
+async function noteEndedPart(streamId, found, s) {
+    if (found.mode === 'clips' || EMPTY.has(found.state)) return false;
+    const history = require('../streaming/stream-history');
+    const recorder = require('../streaming/recorder');
+    if (String(recorder.getActiveRecording(streamId)?.vodId || '') === found.vodId) return false;   // adopted: its row is on its way
+    if (await history.partForVod(found.vodId).catch(() => null)) return false;
+    const stream = await db.getStreamById(streamId).catch(() => null);
+    if (!stream) return false;
+    const startMs = Date.parse((s && s.live_at) || '') || Date.now();
+    const seconds = Number(s && s.duration_seconds);
+    const endMs = Date.parse((s && s.ended_at) || '') || (Number.isFinite(seconds) ? startMs + seconds * 1000 : null);
+    const ok = await history.partStarted(stream, { vodId: found.vodId, part: 1, why: 'recorded by OpenRe.Stream', atMs: startMs }).catch(() => false);
+    if (!ok) return false;
+    if (endMs != null) await history.partEnded(streamId, found.vodId, endMs).catch(() => {});
+    return true;
 }
 
 /**
@@ -61,15 +91,23 @@ async function linkSession(row, session = undefined) {
             return null;
         }
     }
-    if (found.state === 'recording' && s && (s.state === 'live' || s.state === 'starting')) {
+    const liveSession = Boolean(s) && (s.state === 'live' || s.state === 'starting');
+    if (liveSession && found.state === 'recording') {
         const live = await db.getStreamById(streamId).catch(() => null);
         if (live && live.is_live) {
             const at = Date.parse(s.live_at || '') || Date.now();
             require('../streaming/recorder').adoptExternal(streamId, { vodId: found.vodId, source: 'OpenRe.Stream', startedAtMs: at });
+            return found.vodId;
         }
+    }
+    if (!liveSession && await noteEndedPart(streamId, found, s)) {
+        console.log(`[OpenRe.Stream] recording ${found.vodId} of ended session ${sessionId} is stream ${streamId}'s part`);
     }
     return found.vodId;
 }
+
+/** Has this session's recording been filed under its stream (so there is nothing more to ask OpenRestream for it)? */
+const linked = (sessionId) => Boolean(done.get(sessionId)?.filed);
 
 /** Once after boot: the mirrored sessions of the last 30 days whose recording may not be filed yet. */
 async function backfill({ days = BACKFILL_DAYS } = {}) {
@@ -90,4 +128,4 @@ async function backfill({ days = BACKFILL_DAYS } = {}) {
 
 function _reset() { done.clear(); }
 
-module.exports = { linkSession, backfill, vodOf, _reset };
+module.exports = { linkSession, backfill, vodOf, linked, _reset };

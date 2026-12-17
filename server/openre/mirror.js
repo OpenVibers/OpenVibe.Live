@@ -194,10 +194,22 @@ async function ownsStream(streamId) {
     return Boolean(await sessionForStream(streamId));
 }
 
+// A session that ended before OpenRestream named its recording (the ended event can beat OpenRestream's own
+// recording row) is asked again for a quarter of an hour, so its replay is linked without waiting for a restart.
+const RELINK_MIN = 15;
+async function relinkRecent() {
+    try {
+        const link = require('./recording-link');
+        const rows = await db.all(`SELECT session_id, stream_id FROM openre_sessions WHERE stream_id IS NOT NULL
+            AND state IN ('ended', 'failed', 'detached') AND updated_at > datetime('now', '-${RELINK_MIN} minutes') ORDER BY updated_at DESC LIMIT 50`);
+        for (const r of rows) if (!link.linked(r.session_id)) await link.linkSession(r).catch(() => {});
+    } catch (err) { console.warn('[OpenRestream] recording relink failed:', err.message); }
+}
+
 async function reconcileOnce() {
+    if (!client.enabled()) return 0;
     let rows = [];
-    try { rows = await db.all("SELECT * FROM openre_sessions WHERE state = 'live'"); } catch { return 0; }
-    if (!rows.length || !client.enabled()) return 0;
+    try { rows = await db.all("SELECT * FROM openre_sessions WHERE state = 'live'"); } catch { rows = []; }
     let n = 0;
     for (const r of rows) {
         // Live ended the row itself (End Stream, or stale cleanup while OpenRestream was unreachable):
@@ -224,6 +236,7 @@ async function reconcileOnce() {
             n++;
         }
     }
+    await relinkRecent();
     return n;
 }
 

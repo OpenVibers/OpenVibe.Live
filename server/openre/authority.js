@@ -16,6 +16,8 @@ const db = require('../db/database');
 const client = require('./openre-client');
 
 const OPENRE_PROTOCOLS = new Set(['rtmp', 'webrtc', 'jsmpeg']);
+// What OpenRestream can be asked to record for a stream (its definition's recording_mode; the same three as Live's).
+const RECORDING_MODES = ['vod', 'clips', 'none'];
 
 /** The OpenRestream definition protocol a slot publishes with (OpenRestream's own migrate-live mapping). */
 function openreProtocolOf(slot) {
@@ -97,6 +99,10 @@ async function ingestFor(slot, subject) {
             ? `Shown once: press Regenerate for a new key (current key ends in …${keyHint})`
             : 'Press Regenerate to get your OpenRe.Stream stream key',
         openre_manage_url: client.manageUrl(stream ? stream.id : slot.openre_stream_id),
+        // What OpenRestream will really record for this stream: its own setting, which is what decides (not Live's
+        // slot switches). The Go Live page shows this, so nobody is told a stream is recorded when it is not.
+        recording_mode: stream && RECORDING_MODES.includes(stream.recording_mode) ? stream.recording_mode : null,
+        recording_visibility: (stream && stream.recording_visibility) || null,
     };
 }
 
@@ -106,6 +112,23 @@ async function rotateFor(slot, subject) {
     if (!streamId) throw new client.OpenReError('this slot has no OpenRe.Stream stream yet', 409);
     const r = await client.rotateKey(streamId, { subject });
     return { stream_key: r.key.key, stream_key_managed_by: 'openre', ...ingestUrls(r.ingest) };
+}
+
+/**
+ * What OpenRestream records for a slot's stream is its definition's recording_mode, not Live's slot switches. This
+ * sets it, as the slot's owner (the Go Live page's "Turn on recording"). Answers what OpenRestream now has.
+ */
+async function setRecordingMode(slot, mode, { subject } = {}) {
+    if (!RECORDING_MODES.includes(mode)) throw new client.OpenReError(`the recording mode must be one of ${RECORDING_MODES.join(', ')}`, 400);
+    const stream = slot.openre_stream_id ? await client.getStream(slot.openre_stream_id, { subject }) : await client.streamForSlot(slot.id);
+    if (!stream || !stream.id) throw new client.OpenReError('this slot has no OpenRe.Stream stream yet', 409);
+    const updated = await client.updateStream(stream.id, { recording_mode: mode }, { subject });
+    return {
+        openre_stream_id: stream.id,
+        recording_mode: RECORDING_MODES.includes(updated && updated.recording_mode) ? updated.recording_mode : null,
+        recording_visibility: (updated && updated.recording_visibility) || null,
+        openre_manage_url: client.manageUrl(stream.id),
+    };
 }
 
 async function recordingModeFor(slot) {
@@ -174,4 +197,4 @@ async function setAuthority(slotId, authority, { force = false } = {}) {
     };
 }
 
-module.exports = { OPENRE_PROTOCOLS, authorityOf, slotById, slotIsOpenre, refusesLiveIngest, serializeSlot, ingestFor, rotateFor, setAuthority };
+module.exports = { OPENRE_PROTOCOLS, RECORDING_MODES, authorityOf, slotById, slotIsOpenre, refusesLiveIngest, serializeSlot, ingestFor, rotateFor, setRecordingMode, setAuthority };

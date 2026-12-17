@@ -29,6 +29,7 @@ let _wsState = {
     selectedId: null,       // currently selected managed stream ID
     selectedMs: null,       // Class A structured fields (from managed_streams table)
     streamKey: null,        // per-managed-stream key (shown in endpoint tools)
+    openreRecording: null,  // a slot OpenRestream ingests: { mode, visibility, manageUrl } — what OpenRestream will really record
     profile: {},            // Class A blob: { bitrate, fps, resolution, browserMode, ... }
     dirty: false,           // any unsaved change (stream fields or profile blob)
     saving: false,
@@ -191,8 +192,13 @@ async function _wsLoadProfile(managedStreamId) {
         // OpenRestream-ingested slot: OpenRestream's WHIP and JSMPEG servers (the key goes after each).
         _wsState.openreWhipUrl = data.whip_url || null;
         _wsState.openreJsmpegUrl = data.jsmpeg_url || null;
+        // OpenRestream-ingested slot: OpenRestream records it by its own setting, which is what the Recording fold shows.
+        _wsState.openreRecording = data.ingest_authority === 'openre'
+            ? { mode: data.recording_mode || null, visibility: data.recording_visibility || null, manageUrl: data.openre_manage_url || null }
+            : null;
     } catch {
         _wsState.profile = {};
+        _wsState.openreRecording = null;
         _wsState.streamKey = _wsState.selectedMs?.stream_key || null;
         _wsState.streamKeyHint = null;
         _wsState.rtmpUrl = null;
@@ -864,6 +870,7 @@ function _wsRenderPanel() {
                 <details class="gl-fold">
                     <summary><i class="fa-solid fa-film" aria-hidden="true"></i><span class="bc-sum-title">Recording</span><small class="bc-sum-val" id="gl-rec-sum">${_glRecSummary(ms)}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
                     <div class="bc-ws-slot-settings-inner">
+                        ${_wsState.openreRecording ? _wsRenderOpenreRecording(ms) : `
                         <div class="bc-ws-row">
                             <div class="form-group" style="flex:1">
                                 <label class="bc-toggle-label">
@@ -879,7 +886,7 @@ function _wsRenderPanel() {
                                     Allow Clips
                                 </label>
                             </div>
-                        </div>
+                        </div>`}
                         <div class="bc-ws-row">
                             <div class="form-group" style="flex:1">
                                 <label class="bc-toggle-label">
@@ -889,7 +896,7 @@ function _wsRenderPanel() {
                                 </label>
                             </div>
                         </div>
-                        <div class="bc-ws-row">
+                        ${_wsState.openreRecording ? '' : `<div class="bc-ws-row">
                             <div class="form-group" style="flex:1">
                                 <label>Default VOD Visibility</label>
                                 <select id="bc-ws-vod-visibility" class="form-input" onchange="_wsSlotSettingChanged()">${_wsVisOptions(ms.default_vod_visibility, 'vod')}</select>
@@ -899,7 +906,7 @@ function _wsRenderPanel() {
                                 <select id="bc-ws-clip-visibility" class="form-input" onchange="_wsSlotSettingChanged()">${_wsVisOptions(ms.default_clip_visibility, 'clip')}</select>
                                 <small class="muted" style="display:block;margin-top:4px;font-size:0.78rem">Change it for every slot at once on your <a href="/dashboard#dash-card-recordings">Dashboard</a>.</small>
                             </div>
-                        </div>
+                        </div>`}
                     </div>
                 </details>
 
@@ -1012,7 +1019,55 @@ function _glDetailsSummary(ms) {
     return (`${desc ? 'Description set' : 'No description'} · ${slug ? '/' + esc(slug) : 'no short link'}`) + adult;
 }
 
+/**
+ * The Recording fold of a slot that goes live through OpenRestream. OpenRestream records such a stream by its own
+ * setting, so the fold says what OpenRestream will really do (a slot whose OpenRestream setting says "Do not record"
+ * is not recorded, whatever Live's own switches say) and offers the one press that turns recording on.
+ */
+function _wsRenderOpenreRecording(ms) {
+    const r = _wsState.openreRecording;
+    if (!r) return '';
+    const state = {
+        vod: 'This stream is recorded: OpenRe.Stream saves a VOD of every stream.',
+        clips: 'OpenRe.Stream records clips only for this stream: there is no replay of it.',
+        none: 'This stream is not recorded: recording is off on OpenRe.Stream, so there will be no replay.',
+    }[r.mode] || 'OpenRe.Stream did not say what it records for this stream.';
+    const fix = (r.mode === 'none' || r.mode === 'clips')
+        ? `<button class="btn btn-small btn-outline" id="bc-ws-openre-rec-on" onclick="_wsOpenreRecordOn(${ms.id})"><i class="fa-solid fa-record-vinyl"></i> ${r.mode === 'none' ? 'Turn on recording' : 'Record the full stream'}</button>`
+        : '';
+    const manage = r.manageUrl ? `<a href="${esc(r.manageUrl)}" target="_blank" rel="noopener">Recording settings on OpenRe.Stream</a>` : '';
+    const vis = r.visibility ? ` <span class="muted">VOD visibility: ${esc(r.visibility)}.</span>` : '';
+    return `
+                        <div class="bc-ws-row" id="bc-ws-openre-recording">
+                            <div class="form-group" style="flex:1">
+                                <p style="margin:0 0 8px">${state}${vis}</p>
+                                <p style="margin:0;display:flex;gap:12px;align-items:center;flex-wrap:wrap">${fix}${manage}</p>
+                            </div>
+                        </div>`;
+}
+
+/** The Go Live page's "Turn on recording" for a slot OpenRestream ingests: OpenRestream's own setting, changed as the owner. */
+async function _wsOpenreRecordOn(managedStreamId) {
+    const btn = document.getElementById('bc-ws-openre-rec-on');
+    if (btn) btn.disabled = true;
+    try {
+        const data = await api(`/streams/managed/${managedStreamId}/openre-recording`, { method: 'POST' });
+        _wsState.openreRecording = { mode: data.recording_mode || null, visibility: data.recording_visibility || null, manageUrl: data.openre_manage_url || null };
+        const block = document.getElementById('bc-ws-openre-recording');
+        if (block && _wsState.selectedMs) block.outerHTML = _wsRenderOpenreRecording(_wsState.selectedMs);
+        _glSyncSummaries();
+        if (data.recording_mode === 'vod') toast('Recording is on for this stream', 'success');
+        else toast('OpenRe.Stream did not turn recording on', 'error');
+    } catch (err) {
+        if (btn) btn.disabled = false;
+        toast(err?.message || 'OpenRe.Stream did not change the recording', 'error');
+    }
+}
+
 function _glRecSummary(ms) {
+    // A slot OpenRestream ingests is recorded (or not) by OpenRestream's own setting: say that, not Live's switches.
+    const openre = _wsState.openreRecording;
+    if (openre) return { vod: 'VOD on OpenRe.Stream', clips: 'Clips only', none: 'Off on OpenRe.Stream' }[openre.mode] || 'Set on OpenRe.Stream';
     const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis && _wsState.accountVis.vod) || 'public'] || 'public';
     if (ms.slot_vod_recording_enabled === 0) return ms.slot_clip_recording_enabled === 0 ? 'Off' : 'Clips only';
     return `VODs ${vis}${ms.slot_clip_recording_enabled === 0 ? ' · no clips' : ' · clips on'}`;
@@ -3191,10 +3246,12 @@ function _wsSlotSettingChanged() {
     if (!_wsState.selectedMs) return;
     const ms = _wsState.selectedMs;
     // '' is "Account default": the slot keeps none of its own (null).
-    ms.default_vod_visibility = document.getElementById('bc-ws-vod-visibility')?.value || null;
-    ms.default_clip_visibility = document.getElementById('bc-ws-clip-visibility')?.value || null;
-    ms.slot_vod_recording_enabled = document.getElementById('bc-ws-vod-recording')?.checked ? 1 : 0;
-    ms.slot_clip_recording_enabled = document.getElementById('bc-ws-clip-recording')?.checked ? 1 : 0;
+    // A slot OpenRestream ingests shows OpenRestream's own recording settings instead of these four (they are not on
+    // the page): what is not on the page is not read, so a save never turns Live's switches off behind the streamer's back.
+    { const el = document.getElementById('bc-ws-vod-visibility'); if (el) ms.default_vod_visibility = el.value || null; }
+    { const el = document.getElementById('bc-ws-clip-visibility'); if (el) ms.default_clip_visibility = el.value || null; }
+    { const el = document.getElementById('bc-ws-vod-recording'); if (el) ms.slot_vod_recording_enabled = el.checked ? 1 : 0; }
+    { const el = document.getElementById('bc-ws-clip-recording'); if (el) ms.slot_clip_recording_enabled = el.checked ? 1 : 0; }
     ms.slot_clip_notify_enabled = document.getElementById('bc-ws-clip-notify')?.checked ? 1 : 0;
     { const pc = document.getElementById('bc-ws-powerchat-relay'); if (pc) ms.slot_powerchat_relay = pc.checked ? 1 : 0; }
     { const pv = document.getElementById('bc-ws-powerchat-rs-views'); if (pv) ms.slot_powerchat_count_rs_views = pv.checked ? 1 : 0; }
