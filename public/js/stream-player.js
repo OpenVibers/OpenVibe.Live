@@ -704,6 +704,13 @@ let dvrState = {
     dvrHls: null,        // the hls.js instance playing it while rewound
     dvrNative: false,    // or the browser's own HLS (Safari) playing it
     dvrSrc: null,        // the source the rewound video is playing (the recording's playlist or file, or an earlier part's)
+    framesUrl: null,     // hover-preview frames index URL (Media /v1/timelines/<objectId>, M24)
+    frames: null,        // the loaded frames index (sheets/recent/template)
+    ranges: null,        // D17 snapshot watchable ranges on the object (elapsed ms, M27)
+    gaps: null,          // D17 snapshot gaps on the object (elapsed ms + reason, M27)
+    markers: null,       // D17 snapshot markers on the object (elapsed ms + kind, M27)
+    framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
+    framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
     earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
@@ -3050,6 +3057,17 @@ async function pollDVR(streamId) {
                 dvrState.hlsUrl = hlsUrl;
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
+                const framesUrl = typeof info.frames_url === 'string' && /^https:\/\//.test(info.frames_url) ? info.frames_url : null;
+                if (framesUrl !== dvrState.framesUrl) {
+                    dvrState.framesUrl = framesUrl;
+                    dvrState.frames = null;
+                    dvrState.ranges = null;
+                    dvrState.gaps = null;
+                    dvrState.markers = null;
+                    dvrState.framesPreloaded = new Set();
+                    dvrState.framesRetry = null;
+                    if (framesUrl) _loadDvrFrames();
+                }
             } catch {}
 
         }
@@ -3312,6 +3330,254 @@ function updateDVRUI() {
         }
         if (container) container.classList.add('dvr-rewound');
     }
+    _dvrGapPaint();
+}
+
+/**
+ * Hover previews over the DVR bar (M24): frames from the recording's Media object, resolved by
+ * ov-timeline's frameFor/frameUrlFor (loaded lazily; until the pin or the index lands, the preview
+ * shows the time on the quiet glyph). This layer only paints: the bar's own mapping above is
+ * untouched (X5's seek fix swaps the bar itself; this rides along).
+ */
+
+/** Elapsed ms on the recording object for a bar position (seconds from the span's start), or null in an earlier part. */
+function _dvrObjectElapsedMs(barTimeSec) {
+    const span = _dvrSpan();
+    const t = span.start + Math.max(0, Math.min(barTimeSec, span.total));
+    const base = dvrState.activeAt != null ? dvrState.activeAt : span.start;
+    const sec = t - base;
+    return sec >= 0 ? sec * 1000 : null;
+}
+
+/** The preview cell for an object moment: the 640 px still while paused, else the nearest sheet tile/recent frame. */
+function _dvrFramesCell(elapsedMs, paused) {
+    const fr = dvrState.frames;
+    const OT = window.OpenVibeTimeline;
+    if (!fr || !OT || elapsedMs == null) return null;
+    // The snapshot's own ranges when Media sent them (a restarted recording is parts with gaps
+    // between: a moment in a gap must not resolve to a frame across it); the whole-object span
+    // only as the fallback for an older snapshot.
+    // Confirmed-empty ranges (the snapshot sent ranges: []) stay empty — the whole-object span is
+    // only the fallback for an UNKNOWN snapshot (null), never a licence to resolve across gaps.
+    const ranges = Array.isArray(dvrState.ranges) ? dvrState.ranges
+        : dvrState.duration > 0 ? [{ from: 0, to: dvrState.duration * 1000 }] : undefined;
+    // Confirmed-empty snapshot: ov-timeline's resolver treats [] as unrestricted, so an empty
+    // ranges list must short-circuit HERE, before any frame lookup (paused still included).
+    if (Array.isArray(dvrState.ranges) && dvrState.ranges.length === 0) return null;
+    if (paused && OT.frameUrlFor) {
+        const u = OT.frameUrlFor(fr, elapsedMs, ranges);
+        if (u) return { url: u, cover: true };
+    }
+    return OT.frameFor ? OT.frameFor(fr, elapsedMs, ranges) : null;
+}
+
+/** Preload the sheets around a moment (and recent frames in reach) once each: hovering never waits or storms. */
+function _dvrPreloadFrames(elapsedMs) {
+    const fr = dvrState.frames;
+    if (!fr || !dvrState.framesPreloaded) return;
+    const seen = dvrState.framesPreloaded;
+    const load = (u) => { if (u && !seen.has(u)) { seen.add(u); const im = new Image(); im.src = u; } };
+    const sheets = (fr.sheets || []).filter((sh) => sh && sh.url);
+    if (sheets.length) {
+        let idx = sheets.findIndex((sh) => elapsedMs >= +sh.from_ms && elapsedMs <= +sh.to_ms);
+        if (idx < 0) {
+            let bd = Infinity; idx = 0;
+            sheets.forEach((sh, i) => { const d = Math.abs((+sh.from_ms + +sh.to_ms) / 2 - elapsedMs); if (d < bd) { bd = d; idx = i; } });
+        }
+        [idx - 1, idx, idx + 1].forEach((j) => { if (sheets[j]) load(sheets[j].url); });
+    }
+    const maxD = Number.isFinite(+fr.max_distance_ms) ? +fr.max_distance_ms : 10000;
+    (fr.recent || []).forEach((f) => { if (f && f.url && Math.abs(+f.at_ms - elapsedMs) <= maxD) load(f.url); });
+}
+
+function _dvrAbsolutizeFrames(frames, base) {
+    if (!frames || !base) return frames;
+    const fix = (u) => {
+        if (!u || /^(https?:|data:|blob:)/i.test(u)) return u;
+        try { return new URL(u, base).toString(); } catch { return u; }
+    };
+    (frames.sheets || []).forEach((sh) => { sh.url = fix(sh.url); });
+    (frames.recent || []).forEach((fr) => { fr.url = fix(fr.url); });
+    frames.frame_url_template = fix(frames.frame_url_template);
+    return frames;
+}
+
+/** ov-timeline rides in lazily (the pin carries it from 4.464.0); before that previews stay time-only. */
+function _ensureOvTimeline() {
+    if (window.OpenVibeTimeline || dvrState._otLoading) return;
+    dvrState._otLoading = true;
+    const sc = document.createElement('script');
+    sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-timeline.js') : '/shared/ov-timeline.js';
+    sc.onload = () => { dvrState._otLoading = false; };
+    sc.onerror = () => { dvrState._otLoading = false; };
+    document.head.appendChild(sc);
+}
+
+const _DVR_FRAMES_BACKOFF = [2000, 5000, 15000, 30000, 60000];
+
+/**
+ * Retry the frames fetch for the ACTIVE object with bounded backoff (re-check): a failed or pending
+ * answer retries the same URL (2s…60s, then stops), always re-checking that this URL is still the
+ * active object's — switching recordings resets the tracker with the rest of the frames state.
+ */
+function _scheduleDvrFramesRetry(url) {
+    if (!dvrState.framesRetry || dvrState.framesRetry.url !== url) dvrState.framesRetry = { url, n: 0 };
+    const cur = dvrState.framesRetry;
+    if (cur.n >= _DVR_FRAMES_BACKOFF.length) return;
+    const delay = _DVR_FRAMES_BACKOFF[cur.n++];
+    setTimeout(() => { if (dvrState.framesUrl === url) _loadDvrFrames(); }, delay);
+}
+
+async function _loadDvrFrames() {
+    const url = dvrState.framesUrl;
+    if (!url) return;
+    _ensureOvTimeline();
+    try {
+        const r = await fetch(url, { headers: { accept: 'application/json' } });
+        if (dvrState.framesUrl !== url) return;
+        if (!r.ok) { _scheduleDvrFramesRetry(url); return; }
+        const body = await r.json();
+        if (dvrState.framesUrl !== url || !body) return;
+        if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
+        // The D17 snapshot fields ride the same answer (M27): ranges, gaps and markers in elapsed
+        // ms on the object, for the preview naming and the reconnecting chip.
+        if (Array.isArray(body.ranges)) {
+            dvrState.ranges = body.ranges.map((r) => ({ from: +r.from_ms, to: +r.to_ms }))
+                .filter((r) => Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from);
+        }
+        if (Array.isArray(body.gaps)) {
+            dvrState.gaps = body.gaps.map((g) => ({ from: +g.from_ms, to: +g.to_ms, ...(g.reason ? { reason: String(g.reason) } : {}) }))
+                .filter((g) => Number.isFinite(g.from) && Number.isFinite(g.to) && g.to > g.from);
+        }
+        if (Array.isArray(body.markers)) {
+            dvrState.markers = body.markers.filter((m) => m && Number.isFinite(+m.at_ms))
+                .map((m) => ({ at_ms: +m.at_ms, ...(m.kind ? { kind: String(m.kind) } : {}), ...(m.label || m.title ? { label: String(m.label || m.title) } : {}) }));
+        }
+        if (dvrState.frames && dvrState.frames.status === 'pending') _scheduleDvrFramesRetry(url);
+        else if (dvrState.framesRetry && dvrState.framesRetry.url === url) dvrState.framesRetry = null;
+    } catch {
+        // Transient failure: bounded-backoff retry on the same active URL, never a dead end.
+        if (dvrState.framesUrl === url) _scheduleDvrFramesRetry(url);
+    }
+}
+
+const _DVR_GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
+
+/** The D17 gap an object moment (elapsed ms) sits in, or null. */
+function _dvrGapAt(elapsedMs) {
+    if (elapsedMs == null || !Array.isArray(dvrState.gaps)) return null;
+    return dvrState.gaps.find((g) => elapsedMs >= g.from && elapsedMs < g.to) || null;
+}
+
+/** The nearest D17 marker within 15 s of an object moment, or null (for the preview naming). */
+function _dvrNearMarker(elapsedMs) {
+    if (elapsedMs == null || !Array.isArray(dvrState.markers)) return null;
+    let best = null, bestD = Infinity;
+    for (const m of dvrState.markers) {
+        const d = Math.abs(m.at_ms - elapsedMs);
+        if (d <= 15000 && d < bestD) { bestD = d; best = m; }
+    }
+    return best;
+}
+
+/**
+ * The reconnecting chip over the last frame (M27): shown while the rewound playhead sits in a
+ * snapshot gap, naming the reason and the wait left in it. Painted from the 1 s DVR tick.
+ */
+function _dvrGapPaint() {
+    const container = document.getElementById('video-container');
+    if (!container) return;
+    let chip = document.getElementById('dvr-reconnecting');
+    const video = document.getElementById('video-element');
+    const elapsedMs = (dvrState.active && video && !dvrState.isLive) ? _dvrObjectElapsedMs(_dvrBarTime(video)) : null;
+    const gap = _dvrGapAt(elapsedMs);
+    if (!gap) { if (chip) chip.hidden = true; return; }
+    if (!chip) {
+        chip = document.createElement('div');
+        chip.className = 'dvr-reconnecting';
+        chip.id = 'dvr-reconnecting';
+        chip.setAttribute('role', 'status');
+        const label = document.createElement('p');
+        label.textContent = 'Reconnecting… ';
+        const sub = document.createElement('span');
+        sub.className = 'dvr-reconnecting-sub';
+        label.appendChild(sub);
+        chip.appendChild(label);
+        container.appendChild(chip);
+    }
+    const leftSec = Math.max(0, (gap.to - elapsedMs) / 1000);
+    const sub = chip.querySelector('.dvr-reconnecting-sub');
+    if (sub) sub.textContent = `${_DVR_GAP_WORDS[gap.reason] || 'Gap in the stream'} · back in ${_dvrFmtTime(leftSec)}`;
+    chip.hidden = false;
+}
+
+function _dvrPreviewHide() {
+    const prev = document.getElementById('dvr-preview');
+    if (prev) prev.hidden = true;
+}
+
+/** Paint the hover/scrub preview for a pointer x over the bar. */
+function _dvrPreviewPaint(clientX) {
+    const wrap = document.getElementById('dvr-progress-wrap');
+    const prev = document.getElementById('dvr-preview');
+    if (!wrap || !prev || !dvrState.active) return;
+    const span = _dvrSpan();
+    if (!(span.total > 0)) { _dvrPreviewHide(); return; }
+    const rect = wrap.getBoundingClientRect();
+    if (!rect.width) return;
+    const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const barSec = pct * span.total;
+    const t = span.start + barSec;
+    const elapsedMs = _dvrObjectElapsedMs(barSec);
+    const video = document.getElementById('video-element');
+    const cell = _dvrFramesCell(elapsedMs, !!(video && video.paused));
+    const thumb = prev.querySelector('.dvr-preview-thumb');
+    if (thumb && cell && cell.url) {
+        thumb.classList.remove('is-empty');
+        const dispW = thumb.clientWidth || 168;
+        if (cell.cover || cell.kind === 'frame') {
+            thumb.style.backgroundImage = `url("${cell.url}")`;
+            thumb.style.backgroundSize = 'cover';
+            thumb.style.backgroundPosition = '50% 50%';
+            thumb.style.backgroundPositionX = '';
+            thumb.style.backgroundPositionY = '';
+        } else {
+            const scale = dispW / (cell.w || 160);
+            thumb.style.backgroundImage = `url("${cell.url}")`;
+            thumb.style.backgroundSize = `${Math.round((cell.cols || 1) * dispW)}px ${Math.round((cell.rows || 1) * scale * (cell.h || 90))}px`;
+            thumb.style.backgroundPosition = '';
+            thumb.style.backgroundPositionX = `${-cell.x * scale}px`;
+            thumb.style.backgroundPositionY = `${-cell.y * scale}px`;
+        }
+        if (cell.kind === 'sheet' && elapsedMs != null) _dvrPreloadFrames(elapsedMs);
+    } else if (thumb) {
+        thumb.classList.add('is-empty');
+        thumb.style.backgroundImage = '';
+        thumb.style.backgroundSize = '';
+        thumb.style.backgroundPosition = '';
+        thumb.style.backgroundPositionX = '';
+        thumb.style.backgroundPositionY = '';
+    }
+    const bEl = prev.querySelector('.dvr-preview-t b');
+    const sEl = prev.querySelector('.dvr-preview-t span');
+    if (bEl) bEl.textContent = _dvrFmtTime(t);
+    const behind = span.total - barSec;
+    if (sEl) {
+        const gap = _dvrGapAt(elapsedMs);
+        const marker = gap ? null : _dvrNearMarker(elapsedMs);
+        if (gap) {
+            sEl.textContent = `Gap · ${_DVR_GAP_WORDS[gap.reason] || 'in the stream'} · ${_dvrFmtTime((gap.to - gap.from) / 1000)}`;
+        } else if (marker) {
+            const OT = window.OpenVibeTimeline;
+            const badge = OT && OT.markerBadge ? OT.markerBadge(marker.kind) : (marker.kind ? marker.kind[0].toUpperCase() + marker.kind.slice(1) : '');
+            sEl.textContent = marker.label ? `${badge}: ${marker.label}` : badge;
+        } else {
+            sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
+        }
+    }
+    const x = Math.max(92, Math.min(clientX - rect.left, Math.max(92, rect.width - 92)));
+    prev.style.left = `${x}px`;
+    prev.hidden = false;
 }
 
 /**
@@ -3372,12 +3638,14 @@ function setupDVRSeek() {
         if (!dvrState.seeking) return;
         const pct = pctAt(e.clientX);
         preview(pct);
+        _dvrPreviewPaint(e.clientX);
     };
     const onUp = (e) => {
         if (!dvrState.seeking) return;
         dvrState.seeking = false;
         const pct = pctAt(e.clientX);
         seekToPercent(pct).catch(() => {});
+        _dvrPreviewHide();
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -3388,12 +3656,14 @@ function setupDVRSeek() {
         dvrState.seeking = true;
         const pct = pctAt(e.touches[0].clientX);
         preview(pct);
+        _dvrPreviewPaint(e.touches[0].clientX);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchmove', (e) => {
         if (!dvrState.seeking || !e.touches[0]) return;
         const pct = pctAt(e.touches[0].clientX);
         preview(pct);
+        _dvrPreviewPaint(e.touches[0].clientX);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchend', (e) => {
@@ -3401,12 +3671,21 @@ function setupDVRSeek() {
         dvrState.seeking = false;
         const t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : 0;
         seekToPercent(pctAt(t)).catch(() => {});
+        _dvrPreviewHide();
     });
 
     // Live button — jump back to real-time stream
     if (liveBtn) {
         liveBtn.onclick = () => jumpToLive();
     }
+
+    // Hover preview (M24): a mouse hover paints the frame at that moment; scrubbing paints via
+    // the existing move handlers above. Leaving the bar hides it unless scrubbing.
+    wrap.addEventListener('pointermove', (e) => {
+        if (e.pointerType !== 'mouse' || dvrState.seeking) return;
+        _dvrPreviewPaint(e.clientX);
+    });
+    wrap.addEventListener('mouseleave', () => { if (!dvrState.seeking) _dvrPreviewHide(); });
 }
 
 /**

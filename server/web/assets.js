@@ -36,7 +36,7 @@ const HASH_LEN = 12;
 const MANIFEST_DIRS = ['js', 'css', 'fragments'];
 /** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
-    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js'];
+    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js'];
 // The first-paint subset of style.css (server/web/critical-css.js): generated, not a file in public/.
 const critical = require('./critical-css');
 const glyphHtml = require('./glyphs-html');
