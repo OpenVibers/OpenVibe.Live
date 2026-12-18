@@ -85,7 +85,7 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
 
     // Regenerate in the background (best-effort) so the request never blocks on the LLM.
     const ai = require('./ai-analysis');
-    if (!_combinedBusy.has(userId) && ai.isEnabled && await ai.isEnabled() && ai.withinBudget && await ai.withinBudget()) {
+    if (!_combinedBusy.has(userId) && ai.isEnabled && await ai.isEnabled() && ai.bulkWithinBudget && await ai.bulkWithinBudget()) {
         _combinedBusy.add(userId);
         // The prompt is OpenVibe.AI's versioned template live.person.overview (WS-O task 2).
         Promise.resolve(require('./ai-service').structured('live.person.overview', { as_streamer: String(sOv).slice(0, 4000), as_chatter: String(cOv).slice(0, 4000) }, { meter: { kind: 'combined_overview', role: 'legacy', ownerUserId: userId } }))
@@ -103,7 +103,7 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
 const _titlingBusy = new Set();
 async function _ensureSessionTitles(userId) {
     const ai = require('./ai-analysis');
-    if (_titlingBusy.has(userId) || !(ai.isEnabled && await ai.isEnabled() && ai.withinBudget && await ai.withinBudget())) return;
+    if (_titlingBusy.has(userId) || !(ai.isEnabled && await ai.isEnabled() && ai.bulkWithinBudget && await ai.bulkWithinBudget())) return;
     const pending = await db.getUntitledAiSessions(userId, 20);
     if (!pending.length) return;
     _titlingBusy.add(userId);
