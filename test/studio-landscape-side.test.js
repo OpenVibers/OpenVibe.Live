@@ -19,7 +19,7 @@ const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'feature
 // The tabs come with the studio and go with it.
 const mount = js.slice(js.indexOf('    function mount() {'), js.indexOf('    function unmount() {'));
 assert.match(mount, /\n\s+sideTabs\(\);\n/, 'mounted with the studio');
-assert.match(js, /function unmount\(\) \{\n\s+sideTabsGone\(\);/, 'and taken away with it');
+assert.match(js, /function unmount\(\) \{[\s\S]*?stopCaptions\(\);\s*\n\s*sideTabsGone\(\);/, 'and taken away with it, captions stopped first');
 assert.match(js, /side\.prepend\(el\('div', \{ class: 'bcs-side-tabs', id: 'bcs-side-tabs', role: 'tablist'/);
 assert.match(js, /tab\('chat', 'fa-comment', 'Chat'\), tab\('viewers', 'fa-users', 'Viewers'\)/);
 

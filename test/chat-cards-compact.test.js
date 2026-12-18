@@ -47,7 +47,10 @@ const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
     // ── A new announcement carries the recording's picture (Media's own address only) ──
     const { createVodNotify } = require('../server/media-proxy/vod-notify');
     const sent = [];
-    const vn = createVodNotify({ db: { getStreamById: async () => ({ id: 5, user_id: 1, title: 'T', is_live: 1 }), getUserById: async () => ({ username: 'alex' }) }, deliver: async (b) => { sent.push(b); return 1; }, now: () => t, log: { warn() {} } });
+    const vn = createVodNotify({ db: { getStreamById: async () => ({ id: 5, user_id: 1, title: 'T', is_live: 0 }), getUserById: async () => ({ username: 'alex' }) },
+        recordingOf: async (id) => ({ id: Number(id), status: 'ready', visibility: 'public', is_public: true, is_recording: false, duration_seconds: 600 }),
+        partCountOf: async () => 1,
+        deliver: async (b) => { sent.push(b); return 1; }, now: () => t, log: { warn() {} } });
     await vn.announce({ id: 77, stream_id: 5, visibility: 'public', duration_seconds: 600, thumbnail_url: 'https://openvibe.media/t/vod-77-1.jpg' });
     assert.strictEqual(sent[0].metadata.thumbnail_url, 'https://openvibe.media/t/vod-77-1.jpg', 'the picture goes with the line');
     sent.length = 0;

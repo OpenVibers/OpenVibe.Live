@@ -1,4 +1,5 @@
 'use strict';
+require('./helpers/no-db-guard.js');
 /**
  * The home's Live Now grid is newest first, never by crowd (market research, Live's outcome: a channel that just went
  * live is seen instead of the biggest staying on top), and the section says so. The server's /api/streams keeps its

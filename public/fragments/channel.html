@@ -39,6 +39,7 @@
                                     <div class="dvr-progress-pending" id="dvr-progress-pending" hidden></div>
                                     <div class="dvr-progress-missing" id="dvr-progress-missing" hidden></div>
                                 </div>
+                                <button type="button" class="dvr-share-btn" id="dvr-share-btn" title="Copy link to this moment" aria-label="Copy link to this moment" hidden><i class="fa-solid fa-link" aria-hidden="true"></i></button>
                             </div>
                             <div class="video-controls">
                                 <button class="vc-btn" id="btn-play-pause" title="Play/Pause">
@@ -54,7 +55,7 @@
                                 <div class="vc-spacer"></div>
                                 <button class="vc-btn dvr-live-btn" id="dvr-live-btn" title="Jump to live" style="display:none"><span class="live-dot"></span>LIVE</button>
                                 <button type="button" class="viewer-badge" id="viewer-count-badge" aria-haspopup="dialog" aria-expanded="false" title="Watching now: tap to see where">
-                                    <i class="fa-solid fa-eye" aria-hidden="true"></i> <span id="vc-viewers">0</span>
+                                    <i class="fa-solid fa-eye" aria-hidden="true"></i> <span id="vc-viewers">0</span> <span class="viewer-ai" id="vc-ai" hidden></span>
                                 </button>
                                 <span class="uptime-badge" id="uptime-badge">
                                     <i class="fa-solid fa-clock"></i> <span id="vc-uptime">0:00:00</span>

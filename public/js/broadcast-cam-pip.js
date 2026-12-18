@@ -146,7 +146,7 @@
     }
 
     /** Publish the camera into its stream (prepared first if it was not), or swap its track when it already goes out. */
-    async function start(ss, camStream) {
+    async function start(ss, camStream, { reportFailure = true } = {}) {
         const mainId = ss && ss.streamData && ss.streamData.id;
         if (!mainId || !camStream) return false;
         let sess = sessions.get(mainId);
@@ -170,7 +170,7 @@
             return true;
         } catch (err) {
             console.warn('[Camera PiP] the camera could not go out on its own:', err.message);
-            if (typeof toast === 'function') toast(`Your camera could not go live as its own stream (${err.message}). The screen share carries on.`, 'error');
+            if (reportFailure && typeof toast === 'function') toast('Your camera could not go live as its own stream. The screen share carries on.', 'error');
             stop(mainId);
             return false;
         }

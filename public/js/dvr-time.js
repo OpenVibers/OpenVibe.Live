@@ -127,6 +127,59 @@
         return { start, total, live, recordingStart, recorded, dvrEnd, gap: live - dvrEnd, parts, all, unavailable, pending: fraction(dvrEnd), fraction, streamSec, at, resolve };
     }
 
+    /**
+     * A shared moment's wall-clock time (plan-dvr §1): ?t=<ISO UTC> or a relative ?t=-90s (also -1m / -1h) before the live
+     * edge. Returns stream seconds (seconds since the stream started), or null when the value is not one of those forms
+     * or the clock it needs is unknown.
+     */
+    const ISO_SEEK = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$/;
+    const REL_SEEK = /^-(\d+(?:\.\d+)?)([smh])$/i;
+    function parseSeek(raw, opts) {
+        const v = typeof raw === 'string' ? raw.trim() : '';
+        const o = opts || {};
+        if (!v) return null;
+        const rel = REL_SEEK.exec(v);
+        if (rel) {
+            const live = num(o.liveSec);
+            const secs = Number(rel[1]) * ({ s: 1, m: 60, h: 3600 }[rel[2].toLowerCase()] || 0);
+            if (live == null || !Number.isFinite(secs) || secs <= 0) return null;
+            return live - secs;
+        }
+        const m = ISO_SEEK.exec(v);
+        if (!m) return null;
+        const [, ys, mos, ds, hs, mis, ss, , , ohs, oms] = m;
+        const y = Number(ys), mo = Number(mos), day = Number(ds), hh = Number(hs), mi = Number(mis), sec = Number(ss);
+        const oh = ohs === undefined ? 0 : Number(ohs), om = oms === undefined ? 0 : Number(oms);
+        if (mo < 1 || mo > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || sec > 59 || oh > 23 || om > 59) return null;
+        const calendar = new Date(Date.UTC(y, mo - 1, day));
+        if (calendar.getUTCFullYear() !== y || calendar.getUTCMonth() !== mo - 1 || calendar.getUTCDate() !== day) return null;
+        const ms = Date.parse(v);
+        const start = num(o.streamStartMs);
+        if (!Number.isFinite(ms) || start == null || start <= 0) return null;
+        return (ms - start) / 1000;
+    }
+
+    /** A moment as the shareable UTC tag: 2026-12-17T07:40:12Z (whole seconds). */
+    function momentIso(ms) {
+        const n = num(ms);
+        if (n == null) return null;
+        return new Date(Math.floor(n / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    /** The page URL carrying ?t=<ISO> for this moment, other query parameters kept. */
+    function momentLink(href, ms) {
+        const iso = momentIso(ms);
+        if (!iso) return null;
+        try {
+            const u = new URL(String(href));
+            const q = new URLSearchParams(u.search);
+            q.set('t', iso);
+            // Keep the ISO colons readable in the link (?t=2026-12-17T07:40:12Z), as plan-dvr §1 writes it.
+            u.search = q.toString().replace(/%3A/gi, ':');
+            return u.href;
+        } catch { return null; }
+    }
+
     /** A playlist's own total: the sum of its #EXTINF durations (what a player can reach), its segment count, and whether it has ended. */
     function playlist(text) {
         let total = 0;
@@ -141,5 +194,5 @@
         return { total, segments, ended };
     }
 
-    return { model, playlist, samePart, LIVE_SLACK, END_MARGIN };
+    return { model, playlist, parseSeek, momentIso, momentLink, samePart, LIVE_SLACK, END_MARGIN };
 });

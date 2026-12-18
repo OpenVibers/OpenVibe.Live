@@ -9,7 +9,17 @@
  *
  * The channel page, the studio (which shows the channel page's places), the viewer-count overlay, /api/streams, the
  * home strip's "Watching", its five-minute samples and Happening Now all read it from here.
+ *
+ * Task CO (the owner): the channel's running AI chat viewers are `ai`, beside `native` (people on OpenVibe) and
+ * `external` (restream platforms + RobotStreamer). The shown total is native + external + ai; humans stay separate
+ * where counts are stored (streams.peak_viewers / viewer_snapshots.viewer_count vs the ai_* columns).
  */
+const aiViewerCount = (streamId) => {
+    try {
+        const n = Number(require('../ai/viewers/engine').activeViewerCount(streamId));
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    } catch { return 0; }
+};
 
 /** A live stream's counts by place: the shape the channel page and the overlay use (viewer-places.js lists them). */
 async function liveCounts(ls) {
@@ -45,25 +55,30 @@ async function liveCounts(ls) {
     } catch { externalComplete = false; /* OpenRestream data was unavailable */ }
     let sockets = 0;
     try { sockets = require('./broadcast-server').getViewerCount(ls.id) || 0; } catch { /* no signaling */ }
-    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, sockets };
+    const ai = aiViewerCount(ls.id);
+    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, sockets, ai };
 }
 
-/** { native, external, total } for one live stream row (needs id, user_id, managed_stream_id, viewer_count). */
+/** { native, external, ai, total } for one live stream row (needs id, user_id, managed_stream_id, viewer_count). */
 async function forStream(ls) {
-    if (!ls) return { native: 0, external: 0, total: 0, complete: true };
+    if (!ls) return { native: 0, external: 0, ai: 0, total: 0, complete: true };
     let c;
-    try { c = await liveCounts(ls); } catch { c = { rsActive: false, rsVc: 0, ext: { total: 0 }, externalComplete: false, sockets: 0 }; }
+    try { c = await liveCounts(ls); } catch { c = { rsActive: false, rsVc: 0, ext: { total: 0 }, externalComplete: false, sockets: 0, ai: 0 }; }
     const native = Math.max(Number(ls.viewer_count) || 0, Number(c.sockets) || 0);
     const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
+    const ai = Math.max(0, Number(c.ai) || 0);
     const complete = c.externalComplete !== false;
-    return { native, external, total: native + external, complete };
+    return { native, external, ai, total: native + external + ai, complete };
 }
 
-/** Map of stream id → { total (known subtotal), complete } for the given live streams. */
+/** Map of stream id → { native, external, ai, total (known subtotal), complete } for the given live streams. */
 async function totalsInfoById(streams) {
     const rows = streams || await require('../db/database').getLiveStreams() || [];
     const out = new Map();
-    await Promise.all(rows.map(async (s) => { const c = await forStream(s); out.set(Number(s.id), { total: c.total, complete: c.complete }); }));
+    await Promise.all(rows.map(async (s) => {
+        const c = await forStream(s);
+        out.set(Number(s.id), { native: c.native, external: c.external, ai: c.ai, total: c.total, complete: c.complete });
+    }));
     return out;
 }
 
@@ -73,11 +88,20 @@ async function totalsById(streams) {
     return new Map([...info].map(([id, c]) => [id, c.total]));
 }
 
-/** Everyone watching any live stream right now, every place counted. */
+/** Everyone watching any live stream right now, every place counted (native + external + ai). */
 async function liveTotal(streams) {
     let n = 0;
     for (const v of (await totalsById(streams)).values()) n += v;
     return n;
+}
+
+/** The site-wide live reading split apart: { native, external, ai, total } (Task CO). */
+async function liveBreakdown(streams) {
+    const out = { native: 0, external: 0, ai: 0, total: 0 };
+    for (const v of (await totalsInfoById(streams)).values()) {
+        out.native += v.native; out.external += v.external; out.ai += v.ai; out.total += v.total;
+    }
+    return out;
 }
 
 /** Give live stream rows their `total_viewer_count` (and OpenVibe's own as `viewer_count`), in place; returns them. */
@@ -86,10 +110,13 @@ async function attach(rows) {
         if (!s || s.id == null) return;
         const c = await forStream(s);
         s.viewer_count = c.native;
+        s.external_viewer_count = c.external;
+        s.ai_viewer_count = c.ai;
         s.total_viewer_count = c.total;
         s.viewer_count_complete = c.complete;
+        s.viewer_counts = { native: c.native, external: c.external, ai: c.ai, total: c.total };
     }));
     return rows;
 }
 
-module.exports = { liveCounts, forStream, totalsById, totalsInfoById, liveTotal, attach };
+module.exports = { liveCounts, forStream, totalsById, totalsInfoById, liveTotal, liveBreakdown, attach };

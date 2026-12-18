@@ -345,7 +345,7 @@ async function topic(slug, { viewer = null } = {}) {
  * One stream written up: the episode, its segments and the streamer's other episodes. The episode's own audience
  * decides who may open it: anybody with the link, the people it is shared with, or the streamer.
  */
-async function episode(streamId, { viewer = null } = {}) {
+async function episode(streamId, { viewer = null, fresh = false } = {}) {
     const id = parseInt(streamId, 10);
     if (!(id > 0)) return null;
     const v = who(viewer);
@@ -354,8 +354,31 @@ async function episode(streamId, { viewer = null } = {}) {
     if (!stream) return null;
     // Until Media's event lands, the episode page re-checks the recording (cached 60 s). The same Media row carries
     // the watch id the episode's chapters and Report's links are addressed by.
-    const recheck = await visibility.recheck(id);
-    const eff = await visibility.effective(id);
+    const recheck = await visibility.recheck(id, { fresh });
+    // One read decides and proves (06:26): when the fresh recheck answered, the access
+    // decision is built from THAT audience and membership, combined with the episode's
+    // own share -- not from a second effective() read a concurrent normal read could
+    // have re-cached in between. The normal path keeps effective() as before.
+    let eff;
+    if (fresh && recheck && recheck.audience != null) {
+        // ownAudience returns the audience STRING (06:36). Apply the episode owner's
+        // rule to the validated snapshot: stricter wins, and restricted lists
+        // intersect -- exactly as effective() composes the noted state.
+        const own = await visibility.ownAudience(id);
+        if (own == null) return null;   // local shares lookup failed: withhold body and proof (06:42)
+        const audience = visibility.stricter(own, recheck.audience);
+        let members = [];
+        if (audience === 'people') {
+            const ownList = own === 'people' ? await visibility.memberSubjects(id) : null;
+            const vodList = recheck.audience === 'people'
+                ? (recheck.members || []).map((m) => String(m && m.id ? m.id : m)).filter(Boolean) : null;
+            members = ownList && vodList ? ownList.filter((x) => vodList.includes(x)) : (vodList || ownList || []);
+        }
+        eff = { audience, members, member_count: members.length,
+            following_vod: audience !== own, vod: recheck.audience };
+    } else {
+        eff = await visibility.effective(id);
+    }
     const ownerUserId = e ? e.user_id : stream.user_id;
     if (!sharing.maySee(eff, { ownerUserId, viewer: v })) return null;
     const mine = v.userId != null && Number(v.userId) === Number(ownerUserId);
@@ -380,8 +403,12 @@ async function episode(streamId, { viewer = null } = {}) {
         episodeOut.audience = eff.audience;
         episodeOut.audience_chip = eff.audience === 'public' ? null : visibility.label(eff.audience, eff.member_count);
     }
-    return { mine, episode: episodeOut, stream: { id: Number(stream.id), title: stream.title || null, is_live: !!Number(stream.is_live), started_at: stream.started_at, ended_at: stream.ended_at, user: ppl.get(Number(stream.user_id)) || null },
+    const out = { mine, episode: episodeOut, stream: { id: Number(stream.id), title: stream.title || null, is_live: !!Number(stream.is_live), started_at: stream.started_at, ended_at: stream.ended_at, user: ppl.get(Number(stream.user_id)) || null },
         segments: await segmentsOut(segs, v.key), more: await episodesOut(others, v.key) };
+    // Authority proof (06:13): claimed only when this read actually bypassed the
+    // cache and Media answered -- never on a warmed or unavailable answer.
+    Object.defineProperty(out, '_freshProof', { value: Boolean(fresh && recheck && recheck.audience != null), enumerable: false });
+    return out;
 }
 
 /** A streamer's own page: their episodes, topics, lines and the crossovers (takes that name them). */
