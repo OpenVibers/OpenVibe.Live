@@ -69,21 +69,28 @@ How a slot goes live depends on its `streaming_method`.
 
 ## What this server accepts
 
-`GET /api/v1/streaming/capabilities` answers, without signing in, what Live takes in and what a stream can be played as
-(`streaming.capabilities@1` in openvibe-contracts):
+`GET /api/v1/streaming/capabilities` is an anonymous, cross-origin capability document
+(`streaming.capabilities@1`); it also supports HEAD and a read-only CORS preflight. Send no credentials. A successful
+answer is public and cacheable for one minute. No descriptor is returned when the contract is unavailable or in a restore
+drill. A capability is based on local service state and configured addresses, not an external reachability probe or a
+promise that a particular stream is online.
 
-- `ingest`: `webrtc` (Go live in the browser), `whip` (with `enabled` saying whether it is switched on), `rtmp` (with
-  the public ingest URL) and `jsmpeg` (ffmpeg's MPEG-1 pushed to the relay). Each has its codecs.
-- `egress`: `webrtc` (realtime), `mse` (RTMP's FLV, low latency) and `jsmpeg` (low latency, no seeking). A live stream's
-  own choices, best first, are in its `playback` (`streaming.offer@1`) on the channel and stream endpoints.
-- `transcode`: `allowed: false`. Live passes WebRTC through and remuxes RTMP; it does not re-encode.
+**Release gate:** Live must first pin the published Contracts v0.475.0 or newer
+([Live #1521](https://github.com/OpenVibers/OpenVibe.Live/pull/1521)). Before that pin this route returns a
+`503` with `Cache-Control: no-store`, not an unvalidated document. Reverify this route against the actual main and
+published schema after the pin lands, before announcing or consuming it.
 
-```json
-{ "service": "live",
-  "ingest": [{ "kind": "rtmp", "codecs": ["h264", "aac"], "url": "rtmp://ingest.openvibe.live/live", "enabled": true }, …],
-  "egress": [{ "tech": "webrtc", "codecs": ["opus", "vp8", "h264"], "latency_class": "realtime", "enabled": true }, …],
-  "transcode": { "allowed": false, "targets": [] } }
-```
+- **Ingest:** Live's WebRTC signaling when its local SFU and signaling are ready; WHIP discovery only when the designated
+  public HTTPS origin is enabled and the local WHIP handler/SFU are available; RTMP only when its local listener is up and
+  a safe public ingest address is configured. WHIP's URL is a prefix: the actual publisher uses its authorized stream
+  endpoint as in [WHIP ingest](whip.md). The public URL switch does not disable the legacy authorized same-site WHIP route.
+  A listed RTC codec comes from the router, not a guess about a particular stream; RTMP's codec metadata is not advertised.
+- **Egress:** the verified ordinary Live viewer surface is WebRTC through Live's own SFU. Per-stream availability and access
+  come from separate playback discovery when available. Legacy JSMPEG and RTMP/FLV playback, agent WHEP, DVR and
+  OpenRestream keep their own paths. The JSMPEG relay's local ports do not establish publicly reachable TLS or actual
+  per-port tracks; an RTMP ingress listener does not establish the MSE decoder profile. Neither is promised here.
+- **Transcoding:** `allowed: false` describes this advertised ordinary viewer surface. It does not describe Live's other
+  jobs, such as encoding streams for external restream destinations.
 
 ## Errors
 

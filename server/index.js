@@ -451,6 +451,18 @@ function isAllowedOrigin(origin) {
 
 // The WHIP host answers WHIP only; its other paths go to the site (server/web/whip-host.js).
 app.use(require('./web/whip-host').createWhipHostRedirect({ whipUrl: () => (config.whip?.enabled ? config.whip.publicUrl : null), siteUrl: () => config.baseUrl }));
+// Shared public discovery takes no session and must not inherit the credentialed CORS allowlist.
+require('./streaming/capabilities').mountPublicCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 // WHIP ingest is keyed by the stream key, not by a cookie, so it is open to every origin —
 // that is what lets a static, backend-less site publish from the browser (docs/whip.md).
 // It must therefore bypass the credentialed allowlist below, which would 403 the preflight.
@@ -904,8 +916,6 @@ const searchMedia = require('./events/search-media-documents');
 app.use('/api/vods', searchMedia.afterChange('vod'), vodRoutes);
 app.use('/api/clips', searchMedia.afterChange('clip'), clipRoutes);
 app.use('/api/v1/views', require('./media-proxy/view-counts').createViewCounts());
-// What this server accepts and serves (streaming.capabilities@1): ingest kinds, playback techs, codecs. Public, the same for all.
-app.get('/api/v1/streaming/capabilities', require('./streaming/capabilities').route);
 app.use('/api/chat-ai', require('./ai/chat-ai-routes'));
 app.use('/api/rundown', require('./rundown/routes'));        // what streamers talked about, written up (docs/rundown.md)
 app.use('/api/today', require('./today/routes').createTodayRoutes());   // a channel's schedule, read from OpenVibe.Today
