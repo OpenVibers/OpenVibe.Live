@@ -313,6 +313,28 @@ const path = require('path');
     assert.ok(rosterCalls >= 3, 'the roster was re-read until two snapshots agreed');
     await engine.stopForStream(9603);
 
+    // A pause that lands after the snapshot's last settings read (during its final roster read) must not leave an
+    // active worker or persist a nonzero AI count: the final fresh read + synchronous pause intent catch it.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9604, 950, ?, 'AI viewers pause-during-startup', 'irl', 'rtmp', 1, 1, ov_now(), 0, 7) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    runtime = { paused: false, muted: [] };
+    db.getChannelAiConfig = async () => ({ enabled: true, updated_at: 'same' });
+    settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [] }, slots: {}, roster_size: 1 });
+    let startupRosterCalls = 0;
+    roster.ensureRoster = async () => {
+        startupRosterCalls++;
+        if (startupRosterCalls === 2) await engine.onModCommand(950, null, ['pause'], {});   // pause after settingsAfter, during botsAfter
+        return [bots[0]];
+    };
+    await engine.startForStream({ id: 9604, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    const raceWorker = engine.workers.get(9604);
+    assert.ok(raceWorker, 'the slot registered (paused) after the race');
+    assert.strictEqual(raceWorker.paused, true, 'a pause during startup marks the registered worker paused');
+    assert.strictEqual(engine.activeViewerCount(9604), 0, 'and it does not count as active AI viewers');
+    const raceRow = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9604');
+    assert.deepStrictEqual([raceRow.ai_viewer_count, raceRow.ai_peak_viewers].map(Number), [0, 7], 'no nonzero AI count is persisted after the pause (peak kept)');
+    await engine.stopForStream(9604);
+
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream; roster.ensureRoster = origEnsure;
     chatReads.channelMaxIdPeek = origPeek; chatReads.channelMaxId = origMax;
     runtime.paused = false;
