@@ -185,6 +185,33 @@ const run = (over = {}) => ({ id: 'run_01JAB2C3D4E5F6G7H8J9K0MNPA', status: 'suc
     assert.strictEqual(calls.length, 3, 'invalid explicit keys cannot silently become unkeyed spend');
     assert.strictEqual(tokenCalls, tokensBeforeKeyed + 1, 'invalid keys also do not touch OAuth');
 
+    // 5b. A stop/Kill while service headers resolve (or before a 401 retry) never dispatches the billable run POST.
+    {
+        const principal = require('../server/net/network-principal');
+        const origHeaders = principal.serviceHeaders;
+        let guardAlive = true;
+        principal.serviceHeaders = async (...args) => { const headers = await origHeaders(...args); guardAlive = false; return headers; };
+        calls.length = 0;
+        const stoppedBeforePost = await svc.run('live.translate', { text: 'stopped during headers' }, { guard: async () => guardAlive });
+        assert.strictEqual(stoppedBeforePost, null, 'a stop during serviceHeaders resolves no run');
+        assert.strictEqual(calls.length, 0, 'the initial run POST is never sent after the stop');
+
+        guardAlive = true;
+        let headerCalls = 0;
+        principal.serviceHeaders = async (...args) => {
+            const headers = await origHeaders(...args);
+            headerCalls++;
+            if (headerCalls >= 2) guardAlive = false;
+            return headers;
+        };
+        calls.length = 0;
+        script.next.push({ status: 401, body: { code: 'token.expired' } });
+        const stoppedBeforeRetry = await svc.run('live.translate', { text: 'stopped before retry' }, { guard: async () => guardAlive });
+        assert.strictEqual(stoppedBeforeRetry, null, 'a stop before the 401 retry resolves no run');
+        assert.strictEqual(calls.length, 1, 'only the initial POST was sent; the 401 retry POST is suppressed');
+        principal.serviceHeaders = origHeaders;
+    }
+
     // 6. Images: OpenVibe.Media URLs are passed as URLs; anything else is downscaled here and sent inline.
     assert.deepStrictEqual(await svc.imageInput('https://openvibe.media/t/9', {}), { url: 'https://openvibe.media/t/9', max_width: 1024 });
     const inline = await svc.imageInput('/tmp/frame.jpg', { toVisionJpeg: async () => 'data:image/jpeg;base64,AAAA', maxWidth: 768 });

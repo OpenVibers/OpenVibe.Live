@@ -21,7 +21,7 @@ async function viewerRun(workflow, input, { provider = null, ownerUserId = null,
     // worker that stopped while preflight was in flight.
     if (guard && !await guard()) return null;
     const started = Date.now();
-    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000 });
+    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard });
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
     const output = aiService.usable(r);
     if (!output) return null;
