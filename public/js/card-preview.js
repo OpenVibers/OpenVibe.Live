@@ -135,20 +135,37 @@
                 if (video.duration) bar.style.setProperty('--p', String(Math.min(1, video.currentTime / video.duration)));
             });
         }
-        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0 };
+        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0, seeking: false };
         current = entry;
         video.addEventListener('playing', () => {
             if (current !== entry) return;
             card.classList.add('is-previewing');
             startPreviewViews(entry, video);
         });
+        // A seek (including a short forward jump or a seek from near the end to near the start) moves the playhead
+        // without playing: reset the baseline on the element's seek events and never count time while seeking.
+        const seekReset = () => {
+            if (current !== entry) return;
+            entry.ovLast = Number(video.currentTime) || 0;
+        };
+        video.addEventListener('seeking', () => {
+            if (current !== entry) return;
+            entry.seeking = true;
+            seekReset();
+        });
+        video.addEventListener('seeked', () => {
+            if (current !== entry) return;
+            entry.seeking = false;
+            seekReset();
+        });
         video.addEventListener('timeupdate', () => {
             if (current !== entry) return;
             if (!entry.ov) { startPreviewViews(entry, video); if (!entry.ov) return; }
             const t = Number(video.currentTime) || 0;
+            if (video.seeking || entry.seeking) { entry.ovLast = t; return; }
             let delta = t - entry.ovLast;
             if (delta < 0) delta = isLoopWrap(video, entry.ovLast, t) ? t : 0;
-            else if (delta > 2) delta = 0;                         // a seek, not played time
+            else if (delta > 2) delta = 0;                         // a forward seek without seek events, not played time
             entry.ovLast = t;
             if (delta > 0) { try { entry.ov.tick(delta); } catch { /* counting is optional */ } }
         });

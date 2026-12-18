@@ -109,15 +109,33 @@ for (const t of ['document:pointerover', 'document:pointerout', 'document:focusi
     assert.strictEqual(calls[0][1], 6, 'the preview video duration goes with it');
     const v = (fakeDoc.created || [])[0];
     assert.ok(v, 'video was created');
+    const sum = () => ticks.reduce((a, b) => a + b, 0);
+    const seekTo = (time) => {
+        v.currentTime = time; v.seeking = true;
+        for (const f of events.seeking || []) f();
+        for (const f of events.timeupdate || []) f();   // a timeupdate during the seek never counts
+        v.seeking = false;
+        for (const f of events.seeked || []) f();
+        for (const f of events.timeupdate || []) f();
+    };
     v.currentTime = 1.4; for (const f of events.timeupdate || []) f();
-    assert.strictEqual(ticks.reduce((a, b) => a + b, 0), 1.4, 'played seconds are ticked');
-    v.currentTime = 0.5; for (const f of events.timeupdate || []) f();   // backward seek, not a loop
-    assert.strictEqual(ticks.reduce((a, b) => a + b, 0), 1.4, 'a backward seek adds no watched seconds');
+    assert.strictEqual(sum(), 1.4, 'played seconds are ticked');
+    seekTo(0.5);                                    // backward seek, not a loop
+    assert.strictEqual(sum(), 1.4, 'a backward seek adds no watched seconds');
     v.currentTime = 1.5; for (const f of events.timeupdate || []) f();   // played forward from the seek
     assert.ok(Math.abs(ticks[ticks.length - 1] - 1) < 1e-9, 'playback after a seek resumes from its new place');
-    v.currentTime = 5.9; for (const f of events.timeupdate || []) f();   // forward seek near the end
-    v.currentTime = 0.2; for (const f of events.timeupdate || []) f();   // the 6 s preview looped
-    assert.strictEqual(ticks[ticks.length - 1], 0.2, 'playback after a loop wrap ticks from zero again');
+    const beforeShort = sum();
+    seekTo(2.0);                                    // short forward seek (under 2 s) is still a seek
+    assert.strictEqual(sum(), beforeShort, 'a short forward seek adds no watched seconds');
+    v.currentTime = 2.3; for (const f of events.timeupdate || []) f();
+    assert.ok(Math.abs(ticks[ticks.length - 1] - 0.3) < 1e-9, 'playback after a short forward seek ticks only real play');
+    seekTo(5.9);                                    // reach the end zone without counting the jump
+    const beforeNear = sum();
+    seekTo(0.1);                                    // near-end to start seek: looks like a wrap, but is a seek
+    assert.strictEqual(sum(), beforeNear, 'a near-end-to-start seek is not counted as a loop');
+    seekTo(5.9);
+    v.currentTime = 0.2; for (const f of events.timeupdate || []) f();   // the 6 s preview actually looped
+    assert.ok(Math.abs(ticks[ticks.length - 1] - 0.2) < 1e-9, 'an actual loop wrap ticks the new loop from zero');
     fakeWin.cardPreview.stop();
     assert.strictEqual(stopped, 1, 'leaving the card stops the preview view');
 }
