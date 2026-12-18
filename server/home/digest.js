@@ -2,7 +2,10 @@
 
 const { frontPageOk } = require('./front-page-text');
 
-/** Rows arrive best first. Skip unsafe or unlabelled takes and keep distinct topics; each person's row shows three cards and a +N chip. */
+/** The line a take card actually shows: its headline when it has one, else the streamer's own words. */
+const takeHeadline = (t) => String(t.headline && t.headline.trim() ? t.headline : (t.quote || t.text || '')).trim();
+
+/** Rows arrive best first. Skip unsafe or unlabelled takes and keep distinct topics per streamer; each person's row shows three cards and a +N chip. */
 function selectTopics(rows) {
     const seen = new Set();
     return (rows || []).map((r) => {
@@ -11,8 +14,9 @@ function selectTopics(rows) {
         return { id: r.id, stream_id: r.stream_id, text: quote?.text || r.title, headline: r.title || null, quote: quote?.text || null,
             topic: r.topic, kind: r.kind, said_at: r.said_at, username: r.username, display_name: r.display_name, avatar_url: r.avatar_url };
     }).filter((r) => {
-        if (!frontPageOk(r.text) || !frontPageOk(r.topic) || seen.has(r.topic)) return false;
-        seen.add(r.topic);
+        const key = `${String(r.username || '').toLowerCase()}\u0000${r.topic}`;
+        if (!frontPageOk(r.text) || !frontPageOk(takeHeadline(r)) || !frontPageOk(r.topic) || seen.has(key)) return false;
+        seen.add(key);
         return true;
     });
 }
@@ -69,7 +73,7 @@ const whole = (s, max = 220) => {
 /** One small take card under its person: the topic chip, the take's headline (two lines on CSS), and when. */
 function takeCard(t) {
     const link = `/rundown/e/${Number(t.stream_id)}#rd-take-${Number(t.id)}`;
-    const headline = String(t.headline && t.headline.trim() ? t.headline : (t.quote || t.text || '')).trim();
+    const headline = takeHeadline(t);
     return `<a class="digest-topic-row digest-take-card" href="${link}">`
         + `<span class="digest-topic-chip digest-topic-chip--${esc(t.kind || 'other')}">${whole(t.topic, 60)}</span>`
         + `<strong>${whole(headline, 140)}</strong>`
