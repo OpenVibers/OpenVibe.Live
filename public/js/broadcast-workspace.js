@@ -1056,7 +1056,7 @@ function _wsRenderOpenreRecording(ms) {
     }[r.mode] || 'OpenRe.Stream did not say what it records for this stream.';
     const limited = r.protocol === 'jsmpeg' || r.supported === false;
     const fix = r.supported !== false && (r.mode === 'none' || r.mode === 'clips')
-        ? `<button class="btn btn-small btn-outline" id="bc-ws-openre-rec-on" onclick="_wsOpenreRecordOn(${ms.id})"><i class="fa-solid fa-record-vinyl"></i> ${r.mode === 'none' ? 'Turn on recording' : 'Record the full stream'}</button>`
+        ? `<button class="btn btn-small btn-outline" id="bc-ws-openre-rec-on" onclick="_wsOpenreRecordOn(${ms.id})"><i class="fa-solid fa-film" aria-hidden="true"></i> ${r.mode === 'none' ? 'Turn on recording' : 'Record the full stream'}</button>`
         : '';
     const manage = r.manageUrl ? `<a href="${esc(r.manageUrl)}" target="_blank" rel="noopener">Recording settings on OpenRe.Stream</a>` : '';
     const vis = r.visibility && !limited ? ` <span class="muted">VOD visibility: ${esc(r.visibility)}.</span>` : '';
