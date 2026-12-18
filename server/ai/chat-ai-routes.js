@@ -245,11 +245,12 @@ router.get('/vod-transcripts', optionalAuth, async (req, res) => {
         // shared by any cache.
         const media = require('../media-client');
         const items = ids.map((id) => ({ legacy_ref: `legacy:${media.MEDIA_APP_ID}:vod:${id}` }));
+        const viewer = req.get('X-OV-Viewer-Subject') || null;
         let results;
         let expectedIds;
         try {
             [results, expectedIds] = await Promise.all([
-                media.transcriptAccess(items, { authorization: req.get('Authorization') || null }),
+                media.transcriptAccess(items, { authorization: req.get('Authorization') || null, viewer }),
                 Promise.all(ids.map((id) => media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${id}`, { timeoutMs: 5000 })
                     .then((obj) => (obj && typeof obj.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(obj.id) ? obj.id : null), () => null))),
             ]);
@@ -315,7 +316,7 @@ router.get('/vod-transcripts', optionalAuth, async (req, res) => {
         // Reauthorize the same source IDs under current Media access before returning transcript text: access
         // withdrawn or the physical object changed during the read withholds that part, and a Media outage fails closed.
         let recheck;
-        try { recheck = await media.transcriptAccess(items, { authorization: req.get('Authorization') || null }); }
+        try { recheck = await media.transcriptAccess(items, { authorization: req.get('Authorization') || null, viewer }); }
         catch { return res.status(503).json({ error: 'Transcript access is unavailable' }); }
         const stillAllowed = new Map();
         for (let i = 0; i < ids.length; i++) {

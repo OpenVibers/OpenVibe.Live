@@ -431,11 +431,13 @@ async function finalizeVod(vodId, opts = {}) {
  * Each input is { legacy_ref } or { object_id }; results align with inputs as
  * { allowed: true, object_id, app_id, kind, legacy_ref } or { allowed: false }.
  */
-async function transcriptAccess(objects, { authorization = null, timeoutMs = 5000 } = {}) {
+async function transcriptAccess(objects, { authorization = null, viewer = null, timeoutMs = 5000 } = {}) {
     const list = Array.isArray(objects) ? objects : [];
     if (!list.length) return [];
     const auth = typeof authorization === 'string' && authorization.trim() ? authorization.trim() : '';
-    const headers = { Accept: 'application/json', 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) };
+    const delegated = typeof viewer === 'string' && /^(user:)?[a-z]{3}_[0-9A-HJKMNP-TV-Z]{26}$/.test(viewer.trim()) ? viewer.trim() : null;
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/json',
+        ...(auth ? { Authorization: auth } : {}), ...(delegated ? { 'X-OV-Viewer-Subject': delegated } : {}) };
     let res;
     try {
         res = await fetch(`${MEDIA_URL}/api/v1/transcripts/access`, { method: 'POST', headers, body: JSON.stringify({ objects: list }), signal: AbortSignal.timeout(timeoutMs) });
