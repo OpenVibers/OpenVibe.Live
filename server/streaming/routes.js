@@ -30,6 +30,7 @@ const { can, isOwner: isSiteOwner } = require('../auth/permissions');
 const config = require('../config');
 const { requireAuth, requireStreamer, optionalAuth } = require('../auth/auth');
 const jsmpegRelay = require('./jsmpeg-relay');
+const streamOffers = require('./offers');
 const webrtcSFU = require('./webrtc-sfu');
 const { viewerPlaces } = require('./viewer-places');
 const recorder = require('./recorder');
@@ -308,15 +309,10 @@ async function channelPage(req, res) {
             // Use managed stream key from the JOIN, else fall back to user key
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
-            if (liveStream.protocol === 'jsmpeg') {
-                liveStream.endpoint = jsmpegRelay.getChannelInfo(lsKey);
-            } else if (liveStream.protocol === 'webrtc') {
-                liveStream.endpoint = await webrtcEndpoint(liveStream.id);
-            } else if (liveStream.protocol === 'rtmp') {
-                liveStream.endpoint = {
-                    flvUrl: `/api/streams/rtmp-proxy/${liveStream.id}.flv`,
-                };
-            }
+            // The endpoint today's player reads, and the same as a streaming.offer@1 document for the shared one.
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            if (endpoint !== undefined) liveStream.endpoint = endpoint;
+            liveStream.playback = streamOffers.offersFor(liveStream, endpoint, { baseUrl: config.baseUrl });
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
             try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
@@ -823,15 +819,10 @@ router.get('/channel/:username/live', async (req, res) => {
             // Use managed stream key from the JOIN, else fall back to user key
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
-            if (liveStream.protocol === 'jsmpeg') {
-                liveStream.endpoint = jsmpegRelay.getChannelInfo(lsKey);
-            } else if (liveStream.protocol === 'webrtc') {
-                liveStream.endpoint = await webrtcEndpoint(liveStream.id);
-            } else if (liveStream.protocol === 'rtmp') {
-                liveStream.endpoint = {
-                    flvUrl: `/api/streams/rtmp-proxy/${liveStream.id}.flv`,
-                };
-            }
+            // The endpoint today's player reads, and the same as a streaming.offer@1 document for the shared one.
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            if (endpoint !== undefined) liveStream.endpoint = endpoint;
+            liveStream.playback = streamOffers.offersFor(liveStream, endpoint, { baseUrl: config.baseUrl });
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
             try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
@@ -2454,15 +2445,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
         delete stream.managed_stream_key;
 
         if (stream.is_live) {
-            if (stream.protocol === 'jsmpeg') {
-                stream.endpoint = jsmpegRelay.getChannelInfo(jsmpegKey);
-            } else if (stream.protocol === 'webrtc') {
-                stream.endpoint = await webrtcEndpoint(stream.id);
-            } else if (stream.protocol === 'rtmp') {
-                stream.endpoint = {
-                    flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv`,
-                };
-            }
+            const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint });
+            if (endpoint !== undefined) stream.endpoint = endpoint;
+            stream.playback = streamOffers.offersFor(stream, endpoint, { baseUrl: config.baseUrl });
         }
 
         stream.cameras = await db.all('SELECT * FROM cameras WHERE stream_id = ?', [stream.id]);
