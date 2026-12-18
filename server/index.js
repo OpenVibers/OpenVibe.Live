@@ -186,8 +186,11 @@ const stopper = gracefulStop({
             _shuttingDown = true;
             console.log('\n[Server] Shutting down...');
             // Stop admitting broadcast sockets immediately (including an upgrade already waiting on the ban check):
-            // the reconnecting studio must reach the new process, not this draining one.
+            // the reconnecting studio must reach the new process, not this draining one. Announce the restart now,
+            // before any slow flush (the RUM save below can await the database), so a studio that drops gets the fast
+            // reconnect notice and a stalled flush cannot consume the exit deadline before the notice is sent.
             try { broadcastServer.beginDrain(); } catch { /* */ }
+            try { broadcastServer.announceRestart({ reconnectInMs: 500 }); } catch { /* */ }
             // Stop advertising readiness immediately: from here on this process is draining, and anything
             // gating on /api/ready should see that before the socket actually closes.
             _bootComplete = false;
@@ -212,9 +215,7 @@ const stopper = gracefulStop({
         () => { require('./streaming/live-events').closeAll(); },
     ],
     beforeDrain: async () => {
-        // A deploy that restarts ingest announces itself to every live studio first: the page reconnects at once
-        // instead of waiting out its backoff, and the same broadcast continues as a new part (plan-continuity-1217).
-        try { broadcastServer.announceRestart({ reconnectInMs: 500 }); } catch { /* */ }
+        // The restart notice was sent when drain began (first stop step), before any slow database flush.
         // Small delay to let the message reach clients before closing sockets
         await new Promise((resolve) => setTimeout(resolve, 300));
         try { restreamManager.stopViewerCountPolling(); } catch { /* */ }
@@ -1360,8 +1361,16 @@ app.use((err, req, res, _next) => {
 // ── WebSocket Upgrade Handler ────────────────────────────────
 const wsPaths = require('./net/ws-paths');
 function refuseDrainingBroadcastUpgrade(socket) {
-    try { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n'); } catch { /* gone */ }
-    try { socket.destroy(); } catch { /* gone */ }
+    const response = 'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n';
+    let done = false;
+    const finish = () => { if (done) return; done = true; try { socket.destroy(); } catch { /* gone */ } };
+    try {
+        if (typeof socket.end === 'function') socket.end(response, finish);
+        else if (typeof socket.write === 'function') socket.write(response, finish);
+        else finish();
+        if (typeof socket.once === 'function') socket.once('error', finish);
+        if (typeof socket.setTimeout === 'function') socket.setTimeout(1000, finish);
+    } catch { finish(); }
 }
 server.on('upgrade', async (req, socket, head) => {
     // A restore-drill instance has no WebSocket servers: chat, broadcast, calls and controls are live

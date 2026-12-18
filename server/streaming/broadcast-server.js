@@ -283,10 +283,19 @@ class BroadcastServer extends EventEmitter {
         return this.draining === true;
     }
 
-    /** Answer a WebSocket upgrade during drain with plain HTTP 503 (nginx/ws clients retry a moment later). */
+    /** Answer a WebSocket upgrade during drain with plain HTTP 503 (nginx/ws clients retry a moment later): let the
+     *  response and Retry-After finish writing before the socket is destroyed. */
     refuseDrainingUpgrade(socket) {
-        try { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n'); } catch { /* gone */ }
-        try { socket.destroy(); } catch { /* gone */ }
+        const response = 'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n';
+        let done = false;
+        const finish = () => { if (done) return; done = true; try { socket.destroy(); } catch { /* gone */ } };
+        try {
+            if (typeof socket.end === 'function') socket.end(response, finish);
+            else if (typeof socket.write === 'function') socket.write(response, finish);
+            else finish();
+            if (typeof socket.once === 'function') socket.once('error', finish);
+            if (typeof socket.setTimeout === 'function') socket.setTimeout(1000, finish);
+        } catch { finish(); }
     }
 
     handleUpgrade(req, socket, head) {

@@ -53,13 +53,25 @@ function scoped(fixtures, body) {
     assert.deepStrictEqual(sent.map(([id, msg]) => [id, msg.type, msg.reconnectInMs]), [['b', 'server-restarting', 500]]);
     assert.ok(sent[0][1].graceMs >= 30000, 'carries the hold duration for diagnostics');
 
-    // A new upgrade during drain gets a 503 rather than entering the old process.
+    // A new upgrade during drain gets a 503 rather than entering the old process; the response (with Retry-After) is
+    // written before the socket is destroyed.
     const writes = [];
     let destroyed = false;
-    const raw = { write: (s) => writes.push(String(s)), destroy: () => { destroyed = true; } };
+    let writeDone = null;
+    const raw = { write: (s, cb) => { writes.push(String(s)); writeDone = cb; }, destroy: () => { destroyed = true; } };
     assert.strictEqual(server.handleUpgrade({ url: '/ws/broadcast?streamId=7&role=broadcaster' }, raw, null), true);
     assert.match(writes[0] || '', /^HTTP\/1\.1 503 Service Unavailable/, 'draining process refuses the upgrade');
-    assert.strictEqual(destroyed, true);
+    assert.match(writes[0] || '', /Retry-After: 1/, 'and carries Retry-After');
+    assert.strictEqual(destroyed, false, 'the socket is kept until the response finishes writing');
+    writeDone();
+    assert.strictEqual(destroyed, true, 'then the socket is destroyed');
+    const indexRefuse = scoped({}, `${extract(index, 'refuseDrainingBroadcastUpgrade')}\nreturn refuseDrainingBroadcastUpgrade;`);
+    const indexWrites = []; let indexDestroyed = false; let indexDone = null;
+    indexRefuse({ write: (s, cb) => { indexWrites.push(String(s)); indexDone = cb; }, destroy: () => { indexDestroyed = true; } });
+    assert.match(indexWrites[0] || '', /Retry-After: 1/);
+    assert.strictEqual(indexDestroyed, false);
+    indexDone();
+    assert.strictEqual(indexDestroyed, true);
 
     // A socket already inside handleConnection (for example after an awaited auth check) is closed 1013 on drain.
     let closedWs = null;
@@ -74,9 +86,45 @@ function scoped(fixtures, body) {
     server.announceRestart({ reconnectInMs: 1 });
     assert.strictEqual(sent[0][1].reconnectInMs, 250, 'clamped to 250 ms at the bottom');
 
-    // Shutdown stops admission up front and sends the frame before it closes sockets.
-    assert.match(index, /_shuttingDown = true;[\s\S]{0,500}broadcastServer\.beginDrain\(\)/, 'drain starts before upgrades can be admitted');
-    assert.match(index, /beforeDrain: async \(\) => \{[\s\S]{0,500}broadcastServer\.announceRestart\(\{ reconnectInMs: 500 \}\)[\s\S]{0,1200}broadcastServer\.close\(\)/, 'shutdown announces the restart first');
+    // Shutdown stops admission and sends the restart notice in the first stop step, before the RUM flush can block.
+    // Drive the real stop array with the database flush held open: the notice must already be sent while the flush pends.
+    const stopStart = index.indexOf('stop: [');
+    const stopEnd = index.indexOf('\n    beforeDrain:', stopStart);
+    assert.ok(stopStart > 0 && stopEnd > stopStart, 'stop array present');
+    const stopSrc = index.slice(stopStart + 'stop: '.length, stopEnd).trim().replace(/,$/, '');
+    const order = [];
+    let releaseFlush;
+    const heldFlush = new Promise((resolve) => { releaseFlush = resolve; });
+    let startedFlush;
+    const flushStarted = new Promise((resolve) => { startedFlush = resolve; });
+    const stubs = {
+        drill: { enabled: false }, _shuttingDown: false, _bootComplete: true, rumRestored: true,
+        rum: { state: () => ({ pages: {} }) },
+        console: { log() {}, warn() {}, error() {} },
+        broadcastServer: {
+            beginDrain() { order.push('beginDrain'); },
+            announceRestart(opts) { order.push(['announceRestart', opts.reconnectInMs]); },
+        },
+        db: { async setState(key) { order.push('flush-start:' + key); startedFlush(); await heldFlush; order.push('flush-done'); } },
+        require: (name) => ({
+            './ai/transcribe': { killActive() {} }, './ai/timeline-job': { stopAll() {} }, './ai/media-analysis': { killActive() {} },
+            './integrations/rs-passthrough-relay': { stopAll() {} }, './utils/jobs': { stopAll() {} },
+            './events/stream-events': { stop() {} }, './streaming/live-events': { closeAll() {} },
+        })[name] || {},
+    };
+    const steps = scoped(stubs, `return ${stopSrc};`);
+    const runStop = (async () => { for (const fn of steps) await fn(); })();
+    await flushStarted;
+    assert.deepStrictEqual(order, ['beginDrain', ['announceRestart', 500], 'flush-start:rum_state'],
+        'notice sent when drain begins, before awaiting the held RUM flush');
+    assert.strictEqual(stubs._shuttingDown, true);
+    assert.strictEqual(stubs._bootComplete, false, 'readiness flipped immediately');
+    releaseFlush();
+    await runStop;
+    assert.deepStrictEqual(order, ['beginDrain', ['announceRestart', 500], 'flush-start:rum_state', 'flush-done']);
+    const beforeDrain = index.slice(index.indexOf('beforeDrain:'), index.indexOf('close: [', index.indexOf('beforeDrain:')));
+    assert.ok(!beforeDrain.includes('announceRestart'), 'beforeDrain does not wait for the slow flush to announce');
+    assert.match(beforeDrain, /broadcastServer\.close\(\)/, 'beforeDrain still closes sockets after the short delay');
     assert.match(index, /const broadcastPath = url\.startsWith\('\/ws\/broadcast'\);[\s\S]{0,500}refuseDrainingBroadcastUpgrade\(socket\)/, 'upgrade rejects broadcast paths during drain');
     console.log('OK server announces a restart to live broadcasters only, and drain refuses new/pending admissions');
 
