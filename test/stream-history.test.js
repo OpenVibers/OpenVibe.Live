@@ -77,6 +77,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.strictEqual(history.vodTime(700, 709), 0, 'never before the VOD starts');
     });
 
+    await check('concurrent finalized import inserts only one complete part and can repair an earlier start', async () => {
+        const sid2 = Number((await db.createStream({ user_id: 80, channel_id: chan.id, title: 'Mirror', protocol: 'webrtc' })).lastInsertRowid);
+        await raw.prepare('UPDATE streams SET started_at = ? WHERE id = ?').run(stamp(startMs), sid2);
+        const mirrorStream = await db.getStreamById(sid2);
+        const a = { vodId: 6040, startMs: startMs + 20000, endMs: startMs + 41000 };
+        assert.deepStrictEqual(await Promise.all(Array.from({ length: 8 }, () => history.partRecorded(sid2, a))), Array(8).fill(true));
+        await history.partStarted(mirrorStream, { vodId: 6041, part: 2, atMs: startMs + 60000 });
+        const b = { vodId: 6041, startMs: startMs + 60000, endMs: startMs + 83000 };
+        assert.strictEqual(await history.partRecorded(sid2, b), true);
+        const { parts } = await history.forStream(sid2);
+        assert.deepStrictEqual(parts.map(p => [p.part, p.vod_id, p.at, p.end]), [[1, 6040, 20, 41], [2, 6041, 60, 83]]);
+    });
+
     await check('a burst of shape changes is written at most every 2 s, the last one kept; the same shape adds nothing', async () => {
         assert.strictEqual(history.shape(sid, 720, 1280), true);
         await wait(50);
@@ -173,6 +186,28 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.strictEqual(r.status, 201, r.text);
         const c = made[made.length - 1];
         assert.deepStrictEqual([c.vod_id, c.start_s, c.end_s], [6025, 662.5, 678]);
+    });
+
+    await check('a live external part can be clipped past a prior closed part without publishing replay history', async () => {
+        await wait(2600);
+        const oldActive = recorder.getActiveRecording;
+        recorder.getActiveRecording = (id) => Number(id) === sid
+            ? { vodId: 6027, type: 'external', part: 3, mediaStartedAt: startMs + 1400 * 1000 }
+            : oldActive(id);
+        VODS[6027] = { id: 6027, user_id: 80, stream_id: sid, visibility: 'public', status: 'recording' };
+        try {
+            await history.partEnded(sid, 6026, startMs + 1300 * 1000);
+            const r = await clipAt(1450, 1470);
+            assert.strictEqual(r.status, 201, r.text);
+            assert.deepStrictEqual([r.json.vod_id, r.json.part], [6027, 3]);
+            const c = made[made.length - 1];
+            assert.deepStrictEqual([c.vod_id, c.start_s, c.end_s], [6027, 50, 70]);
+            assert.strictEqual(await history.partForVod(6027), null, 'the active file is not a lasting replay part');
+        } finally {
+            recorder.getActiveRecording = oldActive;
+            // Restore the original native part's open state for the rest of the fixture.
+            await db.run("UPDATE stream_history SET end_sec = NULL WHERE stream_id = ? AND kind = 'part' AND vod_id = 6026", [sid]);
+        }
     });
 
     await check('before anything was recorded: refused, nothing cut', async () => {

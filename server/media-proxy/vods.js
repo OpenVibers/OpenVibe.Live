@@ -1153,13 +1153,14 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
 async function clipPlace(stream, startTime, endTime) {
     const history = require('../streaming/stream-history');
     let part = await history.partAt(stream.id, endTime);
-    if (!part) {
-        const rec = recorder.getActiveRecording(stream.id);
-        const at = rec && rec.vodId ? history.streamSeconds(stream, rec.mediaStartedAt || rec.startedAt) : null;
-        if (at == null || at > endTime) return null;
+    const rec = stream.is_live && recorder.getActiveRecording(stream.id);
+    const at = rec?.vodId ? history.streamSeconds(stream, rec.mediaStartedAt || rec.startedAt) : null;
+    // An active OpenRestream file may not have durable history yet. A closed part before it cannot
+    // take a clip whose end is inside the active file; gaps and earlier windows still use history.
+    if (at != null && at <= endTime && (!part || (rec.type === 'external' && part.at <= at && part.end != null && part.end <= at))) {
         part = { vod_id: rec.vodId, part: rec.part || 1, at, end: null };
     }
-    if (!part.vod_id) return null;
+    if (!part?.vod_id) return null;
     let end = endTime - part.at;
     if (part.end != null) end = Math.min(end, part.end - part.at);
     // A window that begins before its part did (the reconnect's gap): the part's own seconds only, at most as long as asked.

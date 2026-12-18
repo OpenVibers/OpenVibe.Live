@@ -16,6 +16,8 @@ const db = require('../db/database');
 const client = require('./openre-client');
 
 const OPENRE_PROTOCOLS = new Set(['rtmp', 'webrtc', 'jsmpeg']);
+// What OpenRestream can be asked to record for a stream (its definition's recording_mode; the same three as Live's).
+const RECORDING_MODES = ['vod', 'clips', 'none'];
 
 /** The OpenRestream definition protocol a slot publishes with (OpenRestream's own migrate-live mapping). */
 function openreProtocolOf(slot) {
@@ -97,6 +99,11 @@ async function ingestFor(slot, subject) {
             ? `Shown once: press Regenerate for a new key (current key ends in …${keyHint})`
             : 'Press Regenerate to get your OpenRe.Stream stream key',
         openre_manage_url: client.manageUrl(stream ? stream.id : slot.openre_stream_id),
+        // What OpenRestream will really record for this stream: its own setting, which is what decides (not Live's
+        // slot switches). The Go Live page shows this, so nobody is told a stream is recorded when it is not.
+        recording_mode: stream && RECORDING_MODES.includes(stream.recording_mode) ? stream.recording_mode : null,
+        recording_visibility: (stream && stream.recording_visibility) || null,
+        ...recordingCapability(stream),
     };
 }
 
@@ -106,6 +113,40 @@ async function rotateFor(slot, subject) {
     if (!streamId) throw new client.OpenReError('this slot has no OpenRe.Stream stream yet', 409);
     const r = await client.rotateKey(streamId, { subject });
     return { stream_key: r.key.key, stream_key_managed_by: 'openre', ...ingestUrls(r.ingest) };
+}
+
+/** Actual ingest capability, separate from what the definition saves as its default. */
+function recordingCapability(stream) {
+    return {
+        recording_protocol: stream?.session?.protocol || null,
+        recording_supported: Array.isArray(stream?.protocols) && stream.protocols.length > 0
+            ? stream.protocols.some(p => p === 'webrtc' || p === 'rtmp')
+            : null,
+    };
+}
+
+/** Only the canonical slot owner may change this exact OpenRestream definition. */
+async function setRecordingMode(slot, mode, { subject } = {}) {
+    if (!subject) throw new client.OpenReError('this slot has no confirmed OpenVibe owner', 409);
+    if (!RECORDING_MODES.includes(mode)) throw new client.OpenReError(`the recording mode must be one of ${RECORDING_MODES.join(', ')}`, 400);
+    // A service lookup may locate a legacy definition but never authorizes its read or write.
+    const id = slot.openre_stream_id || (await client.streamForSlot(slot.id))?.id;
+    const stream = id ? await client.getStream(id, { subject }) : null;
+    if (!stream || stream.id !== id || stream.owner?.type !== 'user' || stream.owner.id !== subject
+        || !stream.external_refs?.some(ref => ref.service === 'live' && ref.type === 'managed_stream' && String(ref.id) === String(slot.id))) {
+        throw new client.OpenReError('this slot has no matching OpenRe.Stream definition', 409);
+    }
+    if (mode !== 'none' && recordingCapability(stream).recording_supported === false) {
+        throw new client.OpenReError('OpenRe.Stream can record RTMP or WebRTC, but not JSMPEG', 409);
+    }
+    const updated = await client.updateStream(id, { recording_mode: mode }, { subject });
+    return {
+        openre_stream_id: id,
+        recording_mode: RECORDING_MODES.includes(updated?.recording_mode) ? updated.recording_mode : null,
+        recording_visibility: updated?.recording_visibility || null,
+        openre_manage_url: client.manageUrl(id),
+        ...recordingCapability(updated),
+    };
 }
 
 async function recordingModeFor(slot) {
@@ -174,4 +215,4 @@ async function setAuthority(slotId, authority, { force = false } = {}) {
     };
 }
 
-module.exports = { OPENRE_PROTOCOLS, authorityOf, slotById, slotIsOpenre, refusesLiveIngest, serializeSlot, ingestFor, rotateFor, setAuthority };
+module.exports = { OPENRE_PROTOCOLS, RECORDING_MODES, authorityOf, slotById, slotIsOpenre, refusesLiveIngest, serializeSlot, ingestFor, rotateFor, setRecordingMode, setAuthority };
