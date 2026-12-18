@@ -136,6 +136,7 @@ async function attachPublicVods(streams) {
     const list = Array.isArray(streams) ? streams : [];
     const ids = [...new Set(list.map((s) => Number(s.id)))];
     const cards = new Map();
+    const joinedCandidates = new Map();
     // Re-authorize every public card instead of trusting the parts cache, including Media client's shared reads.
     // The entire page shares a budget, including a queue slot, auth, both upstream reads and the response body.
     const deadline = Date.now() + RECORDING_READ_MS;
@@ -148,8 +149,8 @@ async function attachPublicVods(streams) {
     const budget = new Promise((resolve) => {
         timer = setTimeout(() => { ctrl.abort(); resolve(); }, RECORDING_READ_MS);
     });
-    try {
-        await Promise.race([budget, pool(ids, 6, async (sid) => {
+    const readPage = async () => {
+        await pool(ids, 6, async (sid) => {
             const firstOpts = opts();
             if (!firstOpts) return;
             let parts;
@@ -159,13 +160,19 @@ async function attachPublicVods(streams) {
             const own = Number(first.duration_seconds ?? first.duration) || 0;
             cards.set(sid, { first, seconds: own });
             const summary = first.recording;
-            if (!summary || !(Number(summary.parts) > 1) || Number(summary.first_vod_id) !== Number(first.id) || !summary.recording_id) return;
+            if (summary && Number(summary.parts) > 1 && Number(summary.first_vod_id) === Number(first.id) && summary.recording_id) {
+                joinedCandidates.set(sid, parts);
+            }
+        });
+        // Optional duration lookups must not occupy slots needed to determine whether another card can show a replay.
+        await pool([...joinedCandidates], 6, async ([sid, parts]) => {
+            const first = parts[0];
             const readOpts = opts();
             if (!readOpts) return;
             try {
                 const key = require('../streaming/recordings').keyOf(sid);
                 const whole = await media.getRecording(key, readOpts);
-                if (!opts() || !whole || whole.key !== key || whole.id !== summary.recording_id
+                if (!opts() || !whole || whole.key !== key || whole.id !== first.recording.recording_id
                     || Number(whole.vod_id) !== Number(first.id) || !whole.hls_url) return;
                 const joined = whole.parts;
                 if (!Array.isArray(joined) || joined.length < 2 || joined.length > 500 || Number(joined[0].vod_id) !== Number(first.id)) return;
@@ -179,8 +186,9 @@ async function attachPublicVods(streams) {
                 const seconds = Number(whole.duration_seconds ?? whole.duration_ms / 1000);
                 if (Number.isFinite(seconds) && seconds > 0) cards.set(sid, { first, seconds });
             } catch { /* Recording not confirmed; keep the part's separately verified public metadata. */ }
-        })]);
-    } finally { clearTimeout(timer); }
+        });
+    };
+    try { await Promise.race([budget, readPage()]); } finally { clearTimeout(timer); }
     for (const s of list) {
         const card = cards.get(Number(s.id));
         const v = card?.first;

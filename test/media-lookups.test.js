@@ -275,6 +275,19 @@ async function check(name, fn) {
         } finally { media.listVods = saved; }
     });
 
+    await check('optional stalls cannot starve a seventh card of its public check', async () => {
+        const ids = Array.from({ length: 7 }, (_, i) => ({ id: SID + i }));
+        const rows = ids.flatMap(({ id }, i) => partsOf(i === 6 ? 1 : 2, 20).map((v, j) => ({ ...v, stream_id: id, id: 8001 + i * 2 + j,
+            recording: { recording_id: `rec_${i}`, parts: i === 6 ? 1 : 2, first_vod_id: 8001 + i * 2 } })));
+        await withParts(rows, async () => {
+            recordingAnswer = () => new Promise(() => {});
+            const cards = await lookups.attachPublicVods(ids);
+            assert.strictEqual(recordingAsked.length, 6, 'the optional lookups stalled all six slots');
+            assert.strictEqual(asked.filter((q) => q.kind === 'vods' && q.stream_id >= SID).length, 7);
+            assert.deepStrictEqual(cards.map((c) => [c.vod_id, c.vod_duration]), ids.map((_, i) => [8001 + i * 2, 20]));
+        });
+    });
+
     await check('recording lookups for a page are bounded and retain the right duration for each card', async () => {
         const ids = Array.from({ length: 14 }, (_, i) => ({ id: SID + i }));
         const rows = ids.flatMap(({ id }, i) => partsOf(2, 20).map((v, j) => ({ ...v, stream_id: id, id: 8001 + i * 2 + j,
