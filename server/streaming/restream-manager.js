@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const config = require('../config');
+const restreamIssues = require('./restream-issues');
 
 const RESTART_BASE_DELAY = 5000;
 const RESTART_MAX_DELAY = 120000;          // 2 min cap (was 60s — too aggressive for persistent outages)
@@ -2107,10 +2108,18 @@ class RestreamManager extends EventEmitter {
                     }
                 }
 
+                // What went wrong, as one plain issue with its one action (restream-issues.js); the raw text stays here.
+                const platformId = session.destination?.platform || null;
+                const issue = effectiveError
+                    ? (effectiveError === session.lastError && session.lastErrorRaw
+                        ? restreamIssues.fromFfmpeg(session.lastErrorRaw, platformId)
+                        : restreamIssues.fromStored(effectiveError, platformId))
+                    : null;
                 statuses.push({
                     destId: session.destId,
                     platform: session.destination?.platform || null,
                     status: effectiveStatus,
+                    issue,
                     startedAt: session.startedAt,
                     liveAt: session.liveAt || null,
                     uptimeMs: session.liveAt && effectiveStatus === 'live' ? Date.now() - session.liveAt : 0,

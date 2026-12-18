@@ -4211,6 +4211,12 @@ function restreamDetailLine(st) {
     if (!st) return '';
     const bits = [];
     const now = Date.now();
+    // 12-18: a problem is one plain issue with its one button (restream-issue.js), not the platform's raw text.
+    if (st.issue && st.status !== 'live' && st.status !== 'starting' && window.ovRestreamIssue) {
+        const wait = st.status === 'error' && st.nextRestartAt && st.nextRestartAt > now
+            ? `<div class="bc-restream-detail">next try in ${Math.max(1, Math.round((st.nextRestartAt - now) / 1000))}s</div>` : '';
+        return window.ovRestreamIssue.html(st.issue, { destId: st.destId, compact: true }) + wait;
+    }
     if (st.status === 'live') {
         if (st.uptimeMs) bits.push(`up ${fmtUptime(st.uptimeMs)}`);
         const p = st.progress;

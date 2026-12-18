@@ -4073,3 +4073,31 @@ button.glvp-ctl { cursor: pointer; } button.glvp-ctl:hover { background: rgba(25
 }
 @media (max-width: 420px) { .glvp-only span { display: none; } .glvp-tab { padding: 0 10px; } }
 html[data-ov-motion=off] .glvp { animation: none; }
+
+/* Restream and account-link issues (restream-issue.js; the owner, 12-18: "better and cleaner and smooth and seamless"):
+   one plain title, one line, one button; tinted by tone, never a wall of red. */
+.ovri { --ovri-c: var(--accent, #3b82f6); display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 4px 10px; align-items: start;
+    margin-top: 8px; padding: 10px 12px; border-radius: 12px; text-align: left;
+    background: color-mix(in srgb, var(--ovri-c) 9%, transparent); border: 1px solid color-mix(in srgb, var(--ovri-c) 30%, transparent); }
+.ovri--info { --ovri-c: var(--accent, #3b82f6); }
+.ovri--warn { --ovri-c: var(--warning, #f59e0b); }
+.ovri--error { --ovri-c: var(--danger, #e74c3c); }
+.ovri-ic { color: var(--ovri-c); font-size: 18px; line-height: 20px; display: inline-grid; place-items: center; }
+.ovri-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ovri-t { font-size: 0.86rem; font-weight: 650; color: var(--text-primary, inherit); overflow-wrap: anywhere; }
+.ovri-d { font-size: 0.8rem; line-height: 1.4; color: var(--text-secondary, inherit); overflow-wrap: anywhere; }
+.ovri-row { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.ovri-act { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 14px; border-radius: 999px; cursor: pointer;
+    font-family: inherit; font-size: 0.82rem; font-weight: 600; line-height: 1.1; text-decoration: none; color: var(--text-primary, inherit);
+    background: color-mix(in srgb, var(--ovri-c) 20%, transparent); border: 1px solid color-mix(in srgb, var(--ovri-c) 50%, transparent);
+    transition: background 0.15s ease, transform 0.1s ease; }
+.ovri-act:hover { background: color-mix(in srgb, var(--ovri-c) 30%, transparent); }
+.ovri-act:active { transform: scale(0.97); }
+.ovri-act:focus-visible { outline: 2px solid var(--ovri-c); outline-offset: 2px; }
+.ovri-act i { font-size: 15px; }
+.ovri-auto { display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; color: var(--text-muted, var(--text-secondary, inherit)); }
+.ovri-auto i { display: inline-block; animation: ovri-turn 1.8s linear infinite; }
+@keyframes ovri-turn { to { transform: rotate(360deg); } }
+html[data-ov-motion="off"] .ovri-auto i { animation: none; }
+.ovri--compact { margin-top: 6px; padding: 8px 10px; }
+@media (pointer: coarse) { .ovri-act { min-height: 44px; } }
