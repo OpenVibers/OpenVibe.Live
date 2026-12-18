@@ -70,8 +70,15 @@ sfu.rooms = new Map();
 // A room the real SFU reads: a transport that is up, and producers of both kinds receiving new bytes (the recorder
 // starts a part only on a producer that is really sending: webrtc-sfu.producerLiveness).
 const producer = (kind, codec) => {
-    let bytes = 1000;
-    return { kind, closed: false, paused: false, getStats: async () => [{ byteCount: bytes += 120 }], rtpParameters: { codecs: [codec] } };
+    const producer = new (require('events').EventEmitter)();
+    let timer;
+    return Object.assign(producer, { kind, closed: false, paused: false, rtpParameters: { codecs: [codec] },
+        enableTraceEvent(types) {
+            clearInterval(timer);
+            if (types.includes('rtp')) timer = setInterval(() => producer.emit('trace', { type: 'rtp', direction: 'in',
+                info: { rtpPacket: { payloadType: codec.payloadType, payloadSize: 120n } } }), 35).unref();
+        },
+    });
 };
 const room = (roomId) => ({
     router: { rtpCapabilities: { codecs: [{ mimeType: 'video/VP8', preferredPayloadType: 96 }, { mimeType: 'audio/opus', preferredPayloadType: 100 }] } },
@@ -86,6 +93,7 @@ sfu.createPlainConsumer = async (roomId, producerId, ip, rtpPort) => {
     return { transportId: `plain-${rtpPort}`, payloadType: producerId.endsWith('video') ? 96 : 100 };
 };
 sfu.closePlainConsumer = (roomId, transportId) => { plain.closed.push(transportId); };
+sfu.setPlainConsumerPaused = async () => {};
 
 const recorder = require('../server/streaming/recorder');
 

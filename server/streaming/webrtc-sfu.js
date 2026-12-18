@@ -10,6 +10,11 @@
 const EventEmitter = require('events');
 const config = require('../config');
 
+// Bound probing rather than tracing a padding-only producer for a whole broadcast. A persistent watch (late
+// track) may retry after a quiet interval; ordinary start waits close every probe as soon as they finish.
+const RTP_PROBE_MS = 5000;
+const RTP_PROBE_REST_MS = 1000;
+
 const DEBUG_MEDIA = process.env.LIVE_DEBUG_MEDIA === '1';   // per-request keyframe lines (off: one line per failure only)
 
 let mediasoup;
@@ -28,6 +33,7 @@ class WebRTCSFU extends EventEmitter {
         this._recorderTransportEpoch = new WeakMap();   // invalidate pre-disconnect RTP observations
         this._recorderProducerEpoch = new WeakMap();
         this._recorderEvidence = new WeakMap();
+        this._payloadObservers = new WeakMap();
         this.worker = null;
         this.ready = false;
     }
@@ -342,7 +348,7 @@ class WebRTCSFU extends EventEmitter {
      * @param {string} remoteIp - Where to send RTP (FFmpeg listen address)
      * @param {number} remoteRtpPort - FFmpeg RTP listen port
      * @param {number} remoteRtcpPort - FFmpeg RTCP listen port
-     * @param {{ keyframeEverySec?: number }} [opts] - keyframeEverySec: keep asking the source for a keyframe this often
+     * @param {{ keyframeEverySec?: number, paused?: boolean }} [opts] - keyframeEverySec: keep asking the source for a keyframe this often
      *   (a recording: see RECORDING_KEYFRAME_SEC in recorder.js)
      * @returns {{ transportId, consumerId, kind, rtpParameters, payloadType, ssrc, clockRate }}
      */
@@ -371,22 +377,24 @@ class WebRTCSFU extends EventEmitter {
             throw err;
         }
 
-        await transport.connect({
-            ip: remoteIp,
-            port: remoteRtpPort,
-            rtcpPort: remoteRtcpPort,
-        });
-
-        const consumer = await transport.consume({
-            producerId,
-            rtpCapabilities: room.router.rtpCapabilities,
-            paused: false,
-        });
+        let consumer;
+        try {
+            await transport.connect({ ip: remoteIp, port: remoteRtpPort, rtcpPort: remoteRtcpPort });
+            consumer = await transport.consume({
+                producerId,
+                rtpCapabilities: room.router.rtpCapabilities,
+                paused: opts.paused === true,
+            });
+        } catch (err) {
+            try { transport.close(); } catch { /* gone */ }
+            throw err;
+        }
 
         // Track for cleanup
         const key = `plain-${transport.id}`;
         room.transports.set(key, transport);
         room.consumers.set(consumer.id, { consumer, peerId: '__restream__' });
+        room.plainRecordingTransportConsumers.set(transport.id, consumer.id);
 
         const clearPlainRecordingTimers = () => {
             const timers = room.plainRecordingTimers.get(consumer.id) || [];
@@ -417,6 +425,7 @@ class WebRTCSFU extends EventEmitter {
             const scheduleKeyframe = (delayMs, attempt) => {
                 const timer = setTimeout(async () => {
                     try {
+                        if (consumer.closed || consumer.paused) return;
                         await consumer.requestKeyFrame();
                         if (DEBUG_MEDIA) console.log(`[WebRTC] Recording keyframe request #${attempt} sent for consumer ${consumer.id} in room ${roomId}`);
                     } catch (err) {
@@ -428,7 +437,6 @@ class WebRTCSFU extends EventEmitter {
                 room.plainRecordingTimers.set(consumer.id, timers);
             };
 
-            room.plainRecordingTransportConsumers.set(transport.id, consumer.id);
             scheduleKeyframe(0, 1);
             scheduleKeyframe(500, 2);
             scheduleKeyframe(1500, 3);
@@ -442,7 +450,7 @@ class WebRTCSFU extends EventEmitter {
             const every = Number(opts.keyframeEverySec) || 0;
             if (every > 0) {
                 const steady = setInterval(() => {
-                    if (consumer.closed) return;
+                    if (consumer.closed || consumer.paused) return;
                     consumer.requestKeyFrame().catch(() => {});
                 }, every * 1000);
                 if (steady.unref) steady.unref();
@@ -466,6 +474,19 @@ class WebRTCSFU extends EventEmitter {
             rtcpFeedback: codec?.rtcpFeedback || [],
             headerExtensions: consumer.rtpParameters.headerExtensions || [],
         };
+    }
+
+    /** Pause the old RTP output before any prepared replacement can send to Media. */
+    async setPlainConsumerPaused(roomId, transportId, paused) {
+        const room = this.rooms.get(roomId);
+        const id = room?.plainRecordingTransportConsumers.get(transportId);
+        const consumer = room?.consumers.get(id)?.consumer;
+        if (!consumer || consumer.closed) {
+            if (paused) return;   // a closed consumer is already silent
+            throw new Error('Plain RTP consumer disappeared before activation');
+        }
+        if (paused) await consumer.pause();
+        else await consumer.resume();   // mediasoup requests a keyframe when a video consumer resumes
     }
 
     /**
@@ -649,10 +670,60 @@ class WebRTCSFU extends EventEmitter {
             && this._recorderProducerEpoch.get(producer) === producerEpoch;
     }
 
+    /** Fan out one short native RTP probe per producer to overlapping recorder waits. */
+    observeInboundMediaPayload(producer, onPayload) {
+        if (typeof producer.on !== 'function' || typeof producer.enableTraceEvent !== 'function') return () => {};
+        let observer = this._payloadObservers.get(producer);
+        if (!observer) {
+            const listeners = new Set();
+            const onTrace = (ev) => {
+                if (ev?.type !== 'rtp' || ev.direction !== 'in') return;
+                const packet = ev.info?.rtpPacket;
+                if (!(Number(packet?.payloadSize) > 0)) return;
+                // PT 127 conventionally marks WebRTC probation. Do not reject a real negotiated media codec at 127.
+                if (packet.payloadType === 127 && !producer.rtpParameters?.codecs?.some((c) =>
+                    c.payloadType === 127 && !/\/(rtx|ulpfec|flexfec[^/]*)$/i.test(c.mimeType))) return;
+                for (const listener of [...listeners]) listener();
+            };
+            let timer;
+            const stop = () => {
+                if (this._payloadObservers.get(producer)?.stop !== stop) return;
+                clearTimeout(timer);
+                this._payloadObservers.delete(producer);
+                listeners.clear();
+                producer.off?.('trace', onTrace);
+                producer.off?.('transportclose', stop);
+                producer.observer?.off?.('close', stop);
+                if (!producer.closed) {
+                    try { Promise.resolve(producer.enableTraceEvent([])).catch(() => {}); }
+                    catch { /* gone */ }
+                }
+            };
+            observer = { listeners, stop };
+            this._payloadObservers.set(producer, observer);
+            producer.on('trace', onTrace);
+            producer.once?.('transportclose', stop);
+            producer.observer?.once?.('close', stop);
+            timer = setTimeout(stop, RTP_PROBE_MS).unref();
+            try { Promise.resolve(producer.enableTraceEvent(['rtp'])).catch(stop); }
+            catch { stop(); }
+        }
+        observer.listeners.add(onPayload);
+        return () => {
+            observer.listeners.delete(onPayload);
+            if (!observer.listeners.size) observer.stop();
+        };
+    }
+
+    closeProducerProbes(samples) {
+        for (const sample of samples.values()) sample.stop?.();
+        samples.clear();
+    }
+
     /**
      * What a room's producers of one kind are doing, newest first, for a caller that must not start anything on a
      * producer that sends nothing (the recorder):
-     *   - 'sending': its transport is up (DTLS connected, ICE connected or completed) and the RTP count advanced since a healthy sample in this wait;
+     *   - 'sending': its transport is up (DTLS connected, ICE connected or completed) and a fresh nonempty media RTP payload arrived in this healthy wait;
      *   - 'dead': it has no transport, or one that is closed or has failed;
      *   - 'waiting': anything else — connecting, a connection that dropped and may come back, paused, or a transport
      *     that is up but has not shown fresh RTP yet.
@@ -661,47 +732,62 @@ class WebRTCSFU extends EventEmitter {
      * connected, records nothing and ends as a zero-byte VOD (8 streams in the week to 2026-12-17).
      * @param {string} roomId
      * @param {string} kind - 'audio' or 'video'
-     * @param {WeakMap} samples - private to one wait; progress from earlier polls in that wait also counts.
+     * @param {Map} samples - private to one wait; progress from earlier polls in that wait also counts.
      * @returns {Promise<Array<{ id: string, peerId: string, transportId: string, state: 'sending'|'waiting'|'dead' }>>}
      */
     async producerLiveness(roomId, kind, samples) {
         const room = this.rooms.get(roomId);
         if (!room) return [];
         const list = [];
-        for (const [id, entry] of room.producers) {
-            const { producer, peerId, transportId } = entry;
+        const present = new Set();
+        for (const [id, { producer, peerId, transportId }] of room.producers) {
             if (!producer || producer.kind !== kind || producer.closed) continue;
-            const key = `${peerId}-${transportId}`;
-            const transport = room.transports.get(key);
-            const dead = () => !transport || transport.closed || ['failed', 'closed'].includes(transport.dtlsState)
+            present.add(producer);
+            const transport = room.transports.get(`${peerId}-${transportId}`);
+            const dead = !transport || transport.closed || ['failed', 'closed'].includes(transport.dtlsState)
                 || ['failed', 'closed'].includes(transport.iceState);
-            const up = () => !producer.paused && this._recorderTransportUp(transport);
-            const candidate = { id, peerId, transportId, state: 'waiting' };
-            let state = 'waiting';
-            if (up()) {
-                const epoch = this._recorderTransportEpoch.get(transport);
-                const producerEpoch = this._recorderProducerEpoch.get(producer);
-                let bytes = null;
-                try {
-                    const stats = await producer.getStats();
-                    if (stats.length) bytes = stats.reduce((n, st) => n + Number(st.byteCount || 0), 0);
-                } catch { /* producer closed or stats unavailable */ }
-                if (room.producers.get(id) !== entry || producer.closed || room.transports.get(key) !== transport) continue;
-                if (Number.isFinite(bytes) && up() && this._recorderTransportEpoch.get(transport) === epoch
-                    && this._recorderProducerEpoch.get(producer) === producerEpoch) {
-                    const prev = samples.get(producer);
-                    const progress = !!(prev && prev.transport === transport && prev.epoch === epoch
-                        && prev.producerEpoch === producerEpoch && (bytes > prev.bytes || (bytes === prev.bytes && prev.progress)));
-                    const sample = { producer, transport, epoch, producerEpoch, bytes, progress };
+            const candidate = { id, peerId, transportId, state: dead ? 'dead' : 'waiting' };
+            let sample = samples.get(producer);
+            const epoch = transport && this._recorderTransportEpoch.get(transport);
+            const producerEpoch = this._recorderProducerEpoch.get(producer);
+            const up = !producer.paused && this._recorderTransportUp(transport);
+            if (sample && (!up || sample.transport !== transport || sample.epoch !== epoch || sample.producerEpoch !== producerEpoch)) {
+                sample.stop?.();
+                samples.delete(producer);
+                sample = null;
+            }
+            if (up) {
+                if (!sample) {
+                    sample = { producer, transport, epoch, producerEpoch, since: 0, received: false, stop: null };
                     samples.set(producer, sample);
-                    if (progress) {
-                        state = 'sending';
-                        this._recorderEvidence.set(candidate, sample);
-                    }
-                } else samples.delete(producer);
-            } else samples.delete(producer);
-            candidate.state = dead() ? 'dead' : state;
+                }
+                const now = Date.now();
+                if (!sample.received && sample.stop && now - sample.since >= RTP_PROBE_MS) {
+                    sample.stop();
+                    sample.stop = null;
+                }
+                if (!sample.received && !sample.stop && (!sample.since || now - sample.since >= RTP_PROBE_MS + RTP_PROBE_REST_MS)) {
+                    sample.since = now;
+                    sample.stop = this.observeInboundMediaPayload(producer, () => {
+                        if (!this._recorderTransportUp(transport) || producer.paused
+                            || this._recorderTransportEpoch.get(transport) !== epoch
+                            || this._recorderProducerEpoch.get(producer) !== producerEpoch) return;
+                        sample.received = true;
+                        sample.stop?.();
+                        sample.stop = null;
+                    });
+                }
+                if (sample.received) {
+                    candidate.state = 'sending';
+                    this._recorderEvidence.set(candidate, sample);
+                }
+            }
             list.push(candidate);
+        }
+        for (const [producer, sample] of samples) {
+            if (producer.kind !== kind || present.has(producer)) continue;
+            sample.stop?.();
+            samples.delete(producer);
         }
         return list.reverse();   // newest first (a Map keeps insertion order)
     }

@@ -59,6 +59,8 @@ sfu.producerEvidenceCurrent = (roomId, candidate) => {
 };
 sfu.createPlainConsumer = async (roomId, producerId, ip, port) => { sfu.consumers.push({ roomId, producerId, port }); return { transportId: `plain-${producerId}`, payloadType: producerId.startsWith('video') ? 96 : 111 }; };
 sfu.closePlainConsumer = () => {};
+sfu.setPlainConsumerPaused = async () => {};
+sfu.closeProducerProbes = () => {};
 require.cache[path.resolve(__dirname, '../server/streaming/webrtc-sfu.js')] = { id: 'sfu', filename: 'sfu', loaded: true, exports: sfu };
 
 const db = require('../server/db/database');
