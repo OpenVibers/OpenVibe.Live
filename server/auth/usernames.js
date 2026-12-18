@@ -200,8 +200,11 @@ async function profileTarget({ subject, name, allowLocal }) {
 async function channelGuard(req, res, next) {
     if (!['GET', 'HEAD'].includes(req.method)) return next();
     const durable = /^\/u\/(usr_[0-9A-HJKMNP-TV-Z]{26})\/?$/.exec(req.path);
+    // Some share sheets encode the leading @. Admit only the standalone raw
+    // spelling: decoding the path would also change slots and path separators.
+    const encoded = /^\/%40([A-Za-z0-9_]{3,24})\/?$/.exec(req.path);
     // The SPA trims repeated slashes and leading @ signs too.
-    const m = /^\/+@+([A-Za-z0-9_]{3,24})(\/(?:[^/]+|agents\/ags_[0-9A-HJKMNP-TV-Z]{26}))?\/*$/.exec(req.path);
+    const m = encoded || /^\/+@+([A-Za-z0-9_]{3,24})(\/(?:[^/]+|agents\/ags_[0-9A-HJKMNP-TV-Z]{26}))?\/*$/.exec(req.path);
     if (!durable && !m) return next();
     const q = req.originalUrl.indexOf('?');
     const params = new URLSearchParams(q >= 0 ? req.originalUrl.slice(q + 1) : '');
@@ -217,9 +220,13 @@ async function channelGuard(req, res, next) {
             : await profileTarget({ subject: durable ? durable[1] : pins[0], name: m?.[1], allowLocal });
         if (!target) return missing();
         if (target === LOCAL_PAGE) {
+            if (encoded) return redirect(req, res, m[1]);
             req.liveLocalProfile = true; // normal SEO and SPA path; never set liveIdentity
             return next();
         }
+        // Spelling only: retain the whole raw query. Renames and case
+        // normalization keep the existing pinned redirect below.
+        if (encoded && target.username === m[1]) return redirect(req, res, target.username);
         if (durable || target.username !== m[1]) {
             if (subpath) return redirect(req, res, target.username, m[2]);
             // Pin the second hop, including aliases and payment-return queries.
