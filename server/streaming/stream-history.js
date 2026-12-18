@@ -248,14 +248,14 @@ async function partAt(streamId, sec) {
     return best;
 }
 
-async function partForVod(vodId) {
+async function partForVod(vodId, { strict = false } = {}) {
     if (!vodId) return null;
     try {
         const r = await db.get(`SELECT stream_id, at_sec, end_sec, detail FROM stream_history WHERE kind = 'part' AND vod_id = ? ORDER BY id ASC LIMIT 1`, [vodId]);
         if (!r) return null;
         const d = parse(r.detail);
         return { stream_id: Number(r.stream_id), vod_id: Number(vodId), part: d.part || 1, at: Number(r.at_sec), end: r.end_sec == null ? null : Number(r.end_sec) };
-    } catch { return null; }
+    } catch (err) { if (strict) throw err; return null; }
 }
 
 /**
@@ -263,14 +263,14 @@ async function partForVod(vodId) {
  * time (a timeline row's start_sec, a Rundown segment's). A VOD with no part row (recorded before the history) is
  * left out: its rows are read as they always were.
  */
-async function vodOffsets(vodIds) {
+async function vodOffsets(vodIds, { strict = false } = {}) {
     const ids = [...new Set((vodIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 500);
     const out = new Map();
     if (!ids.length) return out;
     try {
         const rows = await db.all(`SELECT vod_id, MIN(at_sec) AS at FROM stream_history WHERE kind = 'part' AND vod_id IN (${ids.map(() => '?').join(',')}) GROUP BY vod_id`, ids);
         for (const r of rows) out.set(Number(r.vod_id), Number(r.at));
-    } catch { /* none */ }
+    } catch (err) { if (strict) throw err; }
     return out;
 }
 
