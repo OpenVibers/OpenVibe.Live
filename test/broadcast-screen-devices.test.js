@@ -40,8 +40,8 @@ for (const id of ['bc-ws-screen-mic', 'bc-ws-screen-mic-select', 'bc-ws-screen-c
 console.log('OK A: workspace renders the four screen-share device controls');
 
 // ── B: the capture path reads those ids, not only the hidden stubs ───────────────────
-const capture = broadcast.slice(broadcast.indexOf('async function createNewStream()'),
-                                broadcast.indexOf('await startMediaCapture(streamData.id, captureOpts)'));
+const capture = broadcast.slice(broadcast.indexOf('async function createNewStream('),
+                                broadcast.indexOf('await captureMediaInto(pending, captureOpts)'));
 assert.ok(capture.length > 0, 'could not locate createNewStream() capture section');
 
 for (const id of ['bc-ws-screen-mic', 'bc-ws-screen-mic-select', 'bc-ws-screen-cam', 'bc-ws-screen-cam-select']) {
@@ -77,12 +77,12 @@ assert.ok(/id="bc-screen-cam-enabled"(?![^>]*checked)/.test(workspace),
 console.log('OK D: confirmed the stubs carry fixed values and cannot reflect user intent');
 
 // ── E: the camera overlay flag is derived from the toggle, before capture starts ──────
-assert.ok(/ss\._cameraOverlayEnabled\s*=\s*screenCamEnabled/.test(broadcast),
+assert.ok(/pending\._cameraOverlayEnabled\s*=\s*isScreenMode && screenCamEnabled/.test(broadcast),
     'the camera overlay flag must come from the screen-share camera toggle');
-const flagAt = broadcast.indexOf('ss._cameraOverlayEnabled = screenCamEnabled');
-const captureAt = broadcast.indexOf('await startMediaCapture(streamData.id, captureOpts)');
+const flagAt = broadcast.indexOf('pending._cameraOverlayEnabled = isScreenMode && screenCamEnabled');
+const captureAt = broadcast.indexOf('await captureMediaInto(pending, captureOpts)');
 assert.ok(flagAt > 0 && flagAt < captureAt,
-    'the overlay flag must be set before startMediaCapture() reads it');
+    'the overlay flag must be set before captureMediaInto() reads it');
 console.log('OK E: camera overlay flag set from the toggle, before capture');
 
 console.log('✅ broadcast screen-share device wiring test passed');

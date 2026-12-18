@@ -414,6 +414,26 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
     return result;
 }
 
+/**
+ * First picture or sound from a stream's source (streams.media_seen_at, migration 0058): stamped once, the first time
+ * anything arrives (server/streaming/first-media.js says who). → true when this call is the one that stamped it.
+ * "already" proves a prior stamp, false is no matching row, and null means retryable database failure.
+ */
+async function noteStreamMedia(streamId) {
+    const id = Number(streamId);
+    if (!Number.isInteger(id) || id <= 0) return false;
+    try {
+        const result = await run('UPDATE streams SET media_seen_at = ov_now() WHERE id = ? AND media_seen_at IS NULL', [id]);
+        if (result?.changes > 0) return true;
+        // Another process may have stamped while the UPDATE was waiting, so check in a fresh statement.
+        const row = await get('SELECT media_seen_at FROM streams WHERE id = ?', [id]);
+        return row?.media_seen_at != null ? 'already' : false;
+    } catch (err) {
+        console.warn('[DB] media_seen_at for stream', id, 'not written:', err.message);
+        return null;
+    }
+}
+
 /** The reasons a stream ends (streams.end_reason, migration 0014). */
 const END_REASONS = new Set(['streamer', 'staff', 'broadcaster_left', 'ingest_ended', 'heartbeat_lost', 'dead_air']);
 
@@ -1736,7 +1756,7 @@ async function getHomePulse() {
     // people (and the week before), the hours of live watched (five-minute viewer samples) and the hour most people
     // watch, the week's longest stream, the channel live on the most days and the one that gained the most followers.
     const person = 'COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0';
-    const [newPeople, newestPerson, watched, busiestHour, longestStream, mostDays, rising, peakCounts, peakBest] = await Promise.all([
+    const [newPeople, newestPerson, watched, busiestHour, longestStream, mostDays, rising, newChannelStar, peakCounts, peakBest] = await Promise.all([
         safe(() => get(`SELECT SUM(CASE WHEN u.created_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) AS week,
                 SUM(CASE WHEN u.created_at < datetime('now','-7 days') THEN 1 ELSE 0 END) AS before
             FROM users u WHERE u.created_at >= datetime('now','-14 days') AND ${person}`)),
@@ -1762,6 +1782,16 @@ async function getHomePulse() {
             FROM follows f JOIN users u ON u.id=f.streamer_id
             WHERE f.created_at >= datetime('now','-7 days') AND ${person}
             GROUP BY u.id, u.username ORDER BY follows DESC, MAX(f.created_at) DESC LIMIT 1`)),
+        // The most-followed channel that went live for the first time this week (plan views Happening Now): followers
+        // are all-time; a channel with an older stream is not new, and test/banned accounts and 18+ streams stay out.
+        safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url,
+                MAX(u.profile_color) AS profile_color, COUNT(DISTINCT f.follower_id) AS follows, MIN(s.started_at) AS first_at
+            FROM streams s JOIN users u ON u.id = s.user_id
+            LEFT JOIN follows f ON f.streamer_id = u.id
+            WHERE ${shown}
+            GROUP BY u.id, u.username
+            HAVING MIN(s.started_at) >= datetime('now','-7 days') AND COUNT(DISTINCT f.follower_id) > 0
+            ORDER BY follows DESC, MIN(s.started_at) DESC LIMIT 1`)),
         // 12-16 (the owner: "more cool metrics to this"): streams that beat their channel's previous best (a channel's
         // first stream has nothing to beat), this week and the week before, test and banned accounts left out.
         safe(() => get(`SELECT SUM(CASE WHEN q.started_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) AS week,
@@ -1788,6 +1818,7 @@ async function getHomePulse() {
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,
         risingChannel: rising && Number(rising.follows) > 0 ? rising : null,
+        mostFollowedNewChannel: newChannelStar && Number(newChannelStar.follows) > 0 ? { ...newChannelStar, follows: Number(newChannelStar.follows) } : null,
         newPeaks: peakCounts && Number(peakCounts.week) > 0 ? { count: Number(peakCounts.week), before: Number(peakCounts.before) || 0, best: peakBest || null } : null };
 }
 
@@ -4046,7 +4077,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
+    createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

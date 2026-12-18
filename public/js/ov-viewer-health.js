@@ -40,7 +40,13 @@
         keyframeIntervalMs: 2000,// the server takes one keyframe ask per consumer every 2 s
         restartAfterMs: 8000,    // eight seconds of asking = restart the transport anyway
         rebuildAfterMs: 8000,    // a restarted transport gets eight seconds before a full rebuild
-        silentMs: 20000,         // no video packets at all for this long = the transport may be dead: climb the ladder
+        silentMs: 20000,         // no initial frame or video packets for this long: probe startup
+        // A transport that has not shown a frame yet is starting, not frozen: its first frame needs a keyframe from
+        // the encoder, and a restart of the viewer's own making must not be fed by its own start-up (12-17: six of
+        // the week's freezes began within 15 s of a fresh transport, because its first frame had not come 1.5 s
+        // after its packets). This is how long it gets from its first video packet; a freeze that begins then is
+        // tagged, not hidden. After a restart this grace is capped by the existing rebuild deadline.
+        firstFrameMs: 5000,
         telemetryMs: 5000,       // one telemetry message every five seconds
         pollMs: 1000,            // how often the decoder's numbers are read
         stuckMs: 4000,           // frames decode but none reaches the screen for this long, on screen = a stuck picture
@@ -95,11 +101,18 @@
         let connected = false;
         let held = false;
         let holdReason = '';
-        // Video packets since the last decoded frame, and when the last one came. A still picture with no packets is a
-        // quiet sender (a static screen share sends frames only when something changes), not a frozen decoder: the
-        // ladder climbs only when packets arrive and no frame decodes, or when nothing at all has arrived for silentMs.
+        // Once this transport has shown a picture, a quiet sender may stay quiet indefinitely.
+        // A first-frame timeout is not a post-start liveness test.
+        let hasFrame = false;
         let packetsSinceFrame = false;
         let lastPacketAt = now();
+        let firstPacketAt = null;     // when this transport's first video packet arrived (null until then)
+        let lastFreezeFresh = false;  // the last freeze began before this transport showed a frame
+
+        // A late first packet cannot extend the deadline of a transport the ladder already restarted.
+        const inFirstFrameGrace = (at) => !hasFrame && firstPacketAt !== null
+            && at - firstPacketAt < th.firstFrameMs
+            && (stage < 2 || (stage === 2 && at - stageAt < rebuildAfterMs));
 
         const closeFreeze = (at) => {
             if (freezeStartedAt === null) return;
@@ -116,6 +129,16 @@
             /** Total time the picture stood still, including the freeze that is running now. */
             get freezeMs() { return freezeMs + (freezeStartedAt !== null ? Math.max(0, now() - freezeStartedAt) : 0); },
             get connected() { return connected; },
+            get hasFrame() { return hasFrame; },
+            /** The last freeze began on a transport that had not shown a frame yet (its first frame never came in time). */
+            get lastFreezeFresh() { return lastFreezeFresh; },
+            /**
+             * This transport has not shown a frame yet and is inside its first-frame grace: starting, not frozen (the rule
+             * tick() waits on). The telemetry carries it, so the server does not count what the player is waiting out.
+             */
+            get starting() {
+                return connected && !held && inFirstFrameGrace(now());
+            },
             get stalledFor() { return now() - lastFrameAt; },
             get held() { return held; },
             get holdReason() { return holdReason; },
@@ -134,14 +157,14 @@
                 stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0;
                 // A picture that was already frozen stays one freeze, and its time keeps counting while held. On release the
                 // ladder starts again from now, so a picture that comes back gets the usual grace for its first frame.
-                if (!next) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; }
+                if (!next) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; firstPacketAt = null; }
             },
             /** The transport is up (or went down): a fresh transport has not delivered a frame yet. */
             setConnected(v) {
                 const next = !!v;
                 if (next === connected) return;
                 connected = next;
-                if (connected) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; }
+                if (connected) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; firstPacketAt = null; }
                 else { stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0; }
             },
             /**
@@ -176,13 +199,17 @@
                 freezeCount = 0;
                 freezeMs = 0;
                 freezeStartedAt = null;
+                hasFrame = false;
                 packetsSinceFrame = false;
                 lastPacketAt = now();
+                firstPacketAt = null;
+                lastFreezeFresh = false;
             },
             /** A new decoded frame: the picture moved. */
             markFrame(at) {
                 const t0 = typeof at === 'number' ? at : now();
                 lastFrameAt = t0;
+                hasFrame = true;
                 packetsSinceFrame = false;
                 if (stage !== 0) { stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0; }
                 closeFreeze(t0);
@@ -191,6 +218,7 @@
             markPackets(at) {
                 lastPacketAt = typeof at === 'number' ? at : now();
                 packetsSinceFrame = true;
+                if (firstPacketAt === null) firstPacketAt = lastPacketAt;
             },
             /** One step of the ladder. Returns what the caller should do now. */
             tick() {
@@ -200,7 +228,7 @@
                 if (held) {
                     // Waiting for the source. A picture that is still counts as a freeze (once), tagged with the reason.
                     if (stalledFor >= th.freezeMs) {
-                        if (freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; }
+                        if (freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; lastFreezeFresh = !hasFrame; }
                     } else {
                         closeFreeze(t0);
                     }
@@ -210,16 +238,22 @@
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor };
                 }
-                // Nothing arrived since the last frame and not for long: a quiet sender, not a freeze.
-                if (!packetsSinceFrame && t0 - lastPacketAt < th.silentMs) {
+                // No new decodable input is not a freeze after startup. Transport, track, and source events still
+                // handle real disconnects. An unanswered startup (even with no RTP) still gets the timed probe.
+                if (!packetsSinceFrame && (hasFrame || t0 - lastPacketAt < th.silentMs)) {
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor, reason: 'quiet' };
+                }
+                // Suppress recovery only while both the first-frame grace and any existing rebuild budget last.
+                if (inFirstFrameGrace(t0)) {
+                    return { action: 'none', stage, stalledFor, reason: 'starting' };
                 }
                 // A freeze lasts from the moment the picture stopped. The 2 s threshold is the
                 // server's rule for calling it a freeze; the duration is measured from the stop.
                 if (freezeStartedAt === null) {
                     freezeStartedAt = lastFrameAt;
                     freezeCount++;
+                    lastFreezeFresh = !hasFrame;
                 }
                 if (stage === 0) {
                     stage = 1; stageAt = t0; keyframeAsks = 1; lastAskAt = t0;
@@ -320,7 +354,7 @@
     }
 
     /** A telemetry message, ready to be sent over the signaling websocket. */
-    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null }) {
+    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null, fresh = false, starting = false }) {
         return {
             type: 'sfu-viewer-telemetry',
             streamId: str(streamId, 32),
@@ -334,6 +368,11 @@
                 delayMs: num(delayMs),
                 // Why the ladder is waiting for the source rather than recovering ('' when it is not).
                 hold: str(hold, 32),
+                // The last freeze began before this transport showed a frame (a start-up that never got its first frame).
+                fresh: !!fresh,
+                // This transport has not shown a frame yet and is inside its first-frame grace: the server must not count
+                // it as frozen while it waits.
+                starting: !!starting,
                 at: Date.now(),
             },
         };
@@ -466,6 +505,7 @@
         let lastStats = null;
         let lastFramesDecoded = null;
         let lastPacketsReceived = null;
+        let lastFramesReceived = null;
         let lastSampleAt = 0;
         let stopped = false;
         let polling = false;
@@ -618,25 +658,35 @@
                 // No video receiver (an audio-only stream) or no stats yet: nothing to judge, so the ladder waits.
                 if (!sample) return;
                 lastStats = sample;
-                const pr = num(sample.packetsReceived);
-                const packetsRose = pr !== null && lastPacketsReceived !== null && pr > lastPacketsReceived;
-                if (packetsRose) ladder.markPackets();
-                if (pr !== null) lastPacketsReceived = pr;
-                // Held for a source that sends nothing: packets arriving again mean it is back.
-                if (packetsRose && held && holdReason === 'source-silent') hold(false);
                 const fd = num(sample.framesDecoded);
-                // The first sample is where the count starts, not a frame that arrived: a transport restarted by the ladder
-                // (startStage 2) must not be put back to the first step by it, and a wait for the source must not be lifted.
+                const firstSample = lastFramesDecoded === null;
+                // Stats can arrive before the transport's connected event. Set up the ladder first so connecting does
+                // not clear the first observed packet, then count a positive first cumulative RTP sample once.
+                if (firstSample && !ladder.connected) ladder.setConnected(true);
+                const pr = num(sample.packetsReceived);
+                const packetsRose = pr !== null && pr > (lastPacketsReceived ?? 0);
+                const fr = num(sample.framesReceived);
+                const framesReceivedRose = fr !== null && lastFramesReceived !== null && fr > lastFramesReceived;
+                const emitted = num(sample.jitterBufferEmittedCount);
+                const previousEmitted = lastDelay?.jitterBufferEmittedCount;
+                const emittedRose = emitted !== null && previousEmitted != null && emitted > previousEmitted;
+                // After startup, demand actual video-frame progress. Packet counts alone include padding and RTX,
+                // even on browsers exposing neither frame counter. Startup can still use packets to probe sooner.
+                const videoProgress = framesReceivedRose || (fr === null && emittedRose) || (!ladder.hasFrame && packetsRose);
+                if (videoProgress) ladder.markPackets();
+                lastFramesReceived = fr;
+                if (pr !== null) lastPacketsReceived = pr;
+                // A silent source comes back when video returns, not when only padding returns.
+                if (videoProgress && held && holdReason === 'source-silent') hold(false);
+                // The first sample is where the decoded-frame count starts. Do not reset the restart ladder
+                // (startStage 2) or lift a source hold simply because the initial counter is nonzero.
                 // Until 2026-12-17 it was counted as a frame, so a restarted transport asked three more times and restarted
                 // again (stream 3393: restarts one after another, never a rebuild).
-                const firstSample = lastFramesDecoded === null;
                 const framesMoved = fd !== null && !firstSample && fd !== lastFramesDecoded;
                 if (fd !== null) lastFramesDecoded = fd;
-                if (framesMoved) {
+                if (framesMoved || (firstSample && fd > 0 && ladder.stage === 0 && !held)) {
                     lastDecodedAt = now();
                     noteFrame();
-                } else if (firstSample && !ladder.connected) {
-                    ladder.setConnected(true);   // stats are coming: the media path exists, so the grace starts now
                 }
                 // Far behind live while the picture moves: the frames of the last second waited longer than
                 // behindLiveMs in the jitter buffer, behindLiveSamples samples in a row. A fresh transport starts again
@@ -689,6 +739,8 @@
                 decoder: lastStats ? lastStats.decoderImplementation : '',
                 hold: holdReason,
                 delayMs: lastDelayMs,
+                fresh: ladder.lastFreezeFresh,
+                starting: ladder.starting,
             });
             try { opts.send(t); } catch { /* the socket is gone; the ladder still runs */ }
         };
@@ -754,6 +806,7 @@
                 lastStats = null;
                 lastFramesDecoded = null;
                 lastPacketsReceived = null;
+                lastFramesReceived = null;
                 lastDelay = null;
                 lastDelayMs = null;
                 behindSamples = 0;

@@ -277,9 +277,10 @@ const sharedReads = new Map();   // base + path + query → { at, promise }
 function _forgetSharedReads() { sharedReads.clear(); }
 
 async function request(method, apiPath, opts = {}) {
-    const { query, actingUser, headers, base = API_BASE } = opts;
+    const { query, actingUser, headers, signal, base = API_BASE } = opts;
     if (method !== 'GET') { sharedReads.clear(); return requestNow(method, apiPath, opts); }
-    if (actingUser || (headers && Object.keys(headers).length) || !SHARED_READ.test(apiPath)) return requestNow(method, apiPath, opts);
+    // A caller with its own authority deadline must never reuse or populate a shared read.
+    if (signal || actingUser || (headers && Object.keys(headers).length) || !SHARED_READ.test(apiPath)) return requestNow(method, apiPath, opts);
     const key = `${base}${apiPath}${_qs(query)}`;
     const hit = sharedReads.get(key);
     let promise = hit && Date.now() - hit.at < SHARED_READ_MS ? hit.promise : null;
@@ -297,8 +298,24 @@ async function request(method, apiPath, opts = {}) {
  * Core request helper. `body` may be a plain object (JSON) or FormData (multipart).
  * Returns parsed JSON (or null for empty responses). Throws MediaApiError on !ok.
  */
-async function requestNow(method, apiPath, { body, query, actingUser, headers = {}, timeoutMs = 30000, base = API_BASE } = {}) {
-    const auth = await _authHeader({ actingUser });
+async function requestNow(method, apiPath, { body, query, actingUser, headers = {}, timeoutMs = 30000, signal, base = API_BASE } = {}) {
+    const canceled = () => new MediaApiError(`Media request canceled (${method} ${apiPath})`, 0, null);
+    if (signal?.aborted) throw canceled();
+    let cancelAuth;
+    let auth;
+    try {
+        // Token refresh may be shared with unrelated requests. Stop waiting at this caller's deadline without
+        // canceling the shared refresh, and never start a Media fetch after that deadline.
+        const authorization = _authHeader({ actingUser });
+        auth = signal ? await Promise.race([authorization, new Promise((_, reject) => {
+            cancelAuth = () => reject(canceled());
+            signal.addEventListener('abort', cancelAuth, { once: true });
+            if (signal.aborted) cancelAuth();
+        })]) : await authorization;
+    } finally {
+        if (cancelAuth) signal.removeEventListener('abort', cancelAuth);
+    }
+    if (signal?.aborted) throw canceled();
     const url = `${base}${apiPath}${_qs(query)}`;
     const opts = {
         method,
@@ -314,7 +331,7 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    opts.signal = ctrl.signal;
+    opts.signal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;
     let res;
     let text = '';
     try {
@@ -327,8 +344,9 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
         // this handler — and whatever request was waiting on it — indefinitely. Consuming the body
         // inside the same guarded region means one deadline covers the whole exchange.
         text = await res.text().catch(() => '');
+        if (opts.signal.aborted) throw canceled();
     } catch (err) {
-        const aborted = err && (err.name === 'AbortError' || ctrl.signal.aborted);
+        const aborted = err && (err.name === 'AbortError' || opts.signal.aborted);
         throw new MediaApiError(
             aborted
                 ? `Media timed out after ${timeoutMs}ms (${method} ${apiPath})`
