@@ -32,7 +32,8 @@ const seenOpts = { vod: [], clip: [] };
     let slowPart = false;
     let freshRevMismatch = false;
     let freshDurMismatch = false;
-    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) === 301) { if (slowPart && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') await new Promise((resolve, reject) => { const t = setTimeout(resolve, 3000); if (opts.signal) opts.signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true }); }); return { id: 301, content_revision: 'b'.repeat(64) }; } if (Number(id) !== 300) throw notFound('VOD'); if (freshRevMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, content_revision: 'c'.repeat(64) }; if (freshDurMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, duration_seconds: 61 }; return { ...vodBacking }; };
+    let freshPlanMismatch = false;
+    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) === 301) { if (slowPart && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') await new Promise((resolve, reject) => { const t = setTimeout(resolve, 3000); if (opts.signal) opts.signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true }); }); return { id: 301, content_revision: 'b'.repeat(64) }; } if (Number(id) !== 300) throw notFound('VOD'); if (freshRevMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, content_revision: 'c'.repeat(64) }; if (freshDurMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, duration_seconds: 61 }; if (freshPlanMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, recording: { ...vodBacking.recording, parts: vodBacking.recording.parts.map((p) => p.vod_id === 301 ? { ...p, stream_offset_ms: 61000 } : p) } }; return { ...vodBacking }; };
     media.getClip = async (id, opts) => { seenOpts.clip.push(opts); if (Number(id) !== 400) throw notFound('Clip'); return { ...clipBacking }; };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
@@ -204,10 +205,19 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(r.status, 200);
     assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a duration that moved since the presented read stamps nothing');
     freshDurMismatch = false;
+    // Media's actual joined shape: millisecond fields (Live presents seconds).
     vodBacking.recording = { id: 'med_REC300', vod_id: 300, joined: true, duration_ms: 120000, parts: [
-        { vod_id: 300, start_sec: 0, duration_sec: 60, stream_offset_sec: 0, gap_before_sec: 0 },
-        { vod_id: 301, start_sec: 60, duration_sec: 60, stream_offset_sec: 60, gap_before_sec: 0 },
+        { vod_id: 300, start_ms: 0, duration_ms: 60000, stream_offset_ms: 0, gap_before_ms: 0 },
+        { vod_id: 301, start_ms: 60000, duration_ms: 60000, stream_offset_ms: 60000, gap_before_ms: 0 },
     ] };
+    r = await get('/api/vods/300', '203.0.113.35');
+    assert.strictEqual(r.status, 200);
+    assert.match(JSON.parse(r.body).vod.source_revision || '', /^[0-9a-f]{64}$/, 'a healthy joined recording stamps (normalized plans agree)');
+    freshPlanMismatch = true;
+    r = await get('/api/vods/300', '203.0.113.36');
+    assert.strictEqual(r.status, 200);
+    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a mid-read recording-plan change (offset moved in the fresh read) withholds');
+    freshPlanMismatch = false;
     slowPart = true;
     const t0 = Date.now();
     r = await get('/api/vods/300', '203.0.113.32');

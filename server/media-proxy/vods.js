@@ -712,10 +712,26 @@ router.get('/:id', optionalAuth, async (req, res) => {
                     // revision and the part's own duration, never Live's stream start
                     // (that comes from Live's stream row on the presented vod). Compare
                     // stream_started_at only when the fresh read actually carries it.
+                    const planMs = (v, alt, dflt = null) => (v != null ? Math.round(Number(v)) : (alt != null ? Math.round(Number(alt) * 1000) : dflt));
+                    const planOf = (rec) => {
+                        if (!rec || !Array.isArray(rec.parts) || !rec.parts.length) return null;
+                        return JSON.stringify({
+                            id: rec.id != null ? String(rec.id) : null,
+                            parts: rec.parts.map(p => ({
+                                vod_id: Number(p && p.vod_id),
+                                start_ms: planMs(p && p.start_ms, p && p.start_sec),
+                                duration_ms: planMs(p && p.duration_ms, p && p.duration_sec),
+                                gap_before_ms: planMs(p && p.gap_before_ms, p && p.gap_before_sec, 0),
+                                stream_offset_ms: planMs(p && p.stream_offset_ms, p && p.stream_offset_sec),
+                            })).sort((a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0) || a.vod_id - b.vod_id),
+                        });
+                    };
+                    const presentedPlan = planOf(vod.recording);
                     const sameSnapshot = !!fresh
                         && fresh.content_revision === vod.content_revision
                         && Number(fresh.duration_seconds) === Number(vod.part_duration_seconds ?? vod.duration_seconds)
-                        && (fresh.stream_started_at == null || String(fresh.stream_started_at) === String(vod.stream_started_at ?? ''));
+                        && (fresh.stream_started_at == null || String(fresh.stream_started_at) === String(vod.stream_started_at ?? ''))
+                        && (presentedPlan == null || presentedPlan === planOf(fresh.recording));
                     if (sameSnapshot) {
                         const stampVod = { ...vod, content_revision: fresh.content_revision };
                         const partStamps = new Map();
