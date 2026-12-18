@@ -79,6 +79,15 @@ const path = require('path');
     await db.recordViewerSample(20, 12);
     const sample = await db.get('SELECT viewers, ai_viewers FROM viewer_samples WHERE ai_viewers = 12 ORDER BY sampled_at DESC LIMIT 1');
     assert.deepStrictEqual([Number(sample.viewers), Number(sample.ai_viewers)], [20, 12], 'five-minute sample keeps the total and its AI part');
+    // Without the caller's breakdown, the fallback stores the combined live total (people + AI), never the human-only sum
+    // with the AI count beside it (which made watch hours subtract the AI twice).
+    await db.run('UPDATE streams SET viewer_count = 5, ai_viewer_count = 12 WHERE id = 9500');
+    const liveTotals = await db.get('SELECT COALESCE(SUM(viewer_count + COALESCE(ai_viewer_count,0))::float8,0) AS total, COALESCE(SUM(COALESCE(ai_viewer_count,0))::float8,0) AS ai FROM streams WHERE is_live = 1');
+    await db.recordViewerSample();
+    const fallback = await db.get('SELECT viewers, ai_viewers FROM viewer_samples ORDER BY ctid DESC LIMIT 1');
+    assert.deepStrictEqual([Number(fallback.viewers), Number(fallback.ai_viewers)], [Number(liveTotals.total), Number(liveTotals.ai)],
+        'the sampler fallback stores people + AI as the total and AI apart');
+    await db.run('UPDATE streams SET viewer_count = 5, ai_viewer_count = 12 WHERE id = 9500');
 
     // The public API: the streams list and channel endpoints carry the AI count and include it in the total.
     const express = require('express');
@@ -149,6 +158,7 @@ const path = require('path');
     engine._scheduleTick = () => {};
     engine._fold = async () => {};
     await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at) OVERRIDING SYSTEM VALUE VALUES (9501, 950, ?, 'AI viewers second slot', 'irl', 'rtmp', 1, 2, ov_now()) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at) OVERRIDING SYSTEM VALUE VALUES (9502, 950, ?, 'AI viewers starting slot', 'irl', 'rtmp', 1, 1, ov_now()) ON CONFLICT (id) DO NOTHING`).run(ch.id);
     const bots = Array.from({ length: 13 }, (_, i) => ({ username: `bot${i + 1}` }));
     const mkWorker = (streamId, list) => ({
         streamId, userId: 950, stream: { id: streamId, is_live: 1 }, bots: list,
@@ -197,11 +207,56 @@ const path = require('path');
     assert.strictEqual(cleared, 2, 'pause clears both streams synchronously before awaiting the settings write');
     assert.strictEqual(worker.paused, true, 'the sibling worker is paused synchronously');
     assert.strictEqual(worker2.paused, true, 'the requested worker is paused synchronously');
+    // A slot that registers while the pause write is in flight must be caught by the channel-wide save and cleared.
+    const worker3 = mkWorker(9502, bots.slice(0, 2));
+    let worker3Cleared = 0;
+    worker3.scheduler.clear = () => { worker3Cleared++; };
+    engine.workers.set(9502, worker3);
     // A queued sibling line fires while the settings write is still pending: it must post nothing.
     await engine._post(worker, { bot: 'bot1', text: 'sibling after pause', botRow: bots[0] });
     await engine._post(worker2, { bot: 'bot1', text: 'requested after pause', botRow: bots[0] });
     assert.strictEqual(posted, 0, 'no sibling line posts during the pause write');
     releaseWrite(); await pausing;
+    assert.strictEqual(worker3.paused, true, 'a worker registered during the pause write is paused when it lands');
+    assert.strictEqual(worker3.settings.runtime.paused, true, 'and carries the fresh paused settings');
+    assert.strictEqual(worker3Cleared >= 1, true, 'its queue is cleared too');
+    const w3row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9502');
+    assert.strictEqual(Number(w3row.ai_viewer_count), 0, 'its saved AI count is cleared');
+    engine.workers.delete(9502);
+    // A worker whose cached runtime is stale still checks the owner's pause state right before sending.
+    settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] }; };
+    worker.paused = false; worker.settings.runtime.paused = false; runtime.paused = true;
+    let workerCleared = 0;
+    worker.scheduler.clear = () => { workerCleared++; };
+    await engine._post(worker, { bot: 'bot1', text: 'stale worker line', botRow: bots[0] });
+    assert.strictEqual(posted, 0, 'a stale worker does not send once the owner is paused');
+    assert.strictEqual(worker.paused, true, 'the sending worker picks up the pause state');
+    assert.ok(workerCleared >= 1, 'and drops its queue');
+    runtime.paused = false; worker.paused = false; worker.settings.runtime.paused = false;
+    // A slot already starting rechecks the owner's pause state before registering (not only the settings it read at entry).
+    const origCfg = db.getChannelAiConfig, origGetStream = db.getStreamById, origEnsure = require('../server/ai/viewers/roster').ensureRoster;
+    const origPeek = require('../server/chat/chat-reads').channelMaxIdPeek, origMax = require('../server/chat/chat-reads').channelMaxId;
+    const roster = require('../server/ai/viewers/roster');
+    const chatReads = require('../server/chat/chat-reads');
+    let reads = 0;
+    settingsMod.getSettings = async () => {
+        reads++;
+        return { runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 1 };
+    };
+    db.getChannelAiConfig = async () => ({ enabled: true });
+    db.getStreamById = async (id) => ({ id, user_id: 950, protocol: 'rtmp', managed_stream_id: null, is_live: 1 });
+    roster.ensureRoster = async () => { runtime.paused = true; return [bots[0]]; };
+    chatReads.channelMaxIdPeek = async () => 0;
+    chatReads.channelMaxId = async () => 0;
+    await engine.startForStream({ id: 9599, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    assert.ok(reads >= 2, 'startForStream re-read the settings before registration');
+    const started = engine.workers.get(9599);
+    assert.ok(started && started.paused === true, 'a slot that started while paused registers paused');
+    assert.strictEqual(engine.activeViewerCount(9599), 0, 'and does not count as active AI viewers');
+    await engine.stopForStream(9599);
+    db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream; roster.ensureRoster = origEnsure;
+    chatReads.channelMaxIdPeek = origPeek; chatReads.channelMaxId = origMax;
+    runtime.paused = false;
     settingsMod.updateSettings = origUpdate;
     poster.post = origPost;
     await engine.onModCommand(950, 9501, ['resume'], {});

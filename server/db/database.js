@@ -1679,7 +1679,10 @@ const _HOME_STATS_TTL = 30 * 1000; // 30s memo for the windowed COUNTs
 // ── Viewer trend sampling (home hero sparkline) ──────────────
 // One row every ~5 minutes: total native viewers + live stream count.
 async function recordViewerSample(viewers = null, aiViewers = null) {
-    const r = await get(`SELECT COALESCE(SUM(viewer_count)::float8,0) AS v, COALESCE(SUM(COALESCE(ai_viewer_count,0))::float8,0) AS a, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, a: 0, n: 0 };
+    // Fallback without the live breakdown: streams.viewer_count is people (native) and ai_viewer_count is AI, so the
+    // stored combined total must include the AI part or the human watch-hours queries (viewers - ai_viewers) subtract
+    // it twice.
+    const r = await get(`SELECT COALESCE(SUM(viewer_count + COALESCE(ai_viewer_count,0))::float8,0) AS v, COALESCE(SUM(COALESCE(ai_viewer_count,0))::float8,0) AS a, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, a: 0, n: 0 };
     // The caller's count of everyone watching, every place counted (viewer-totals.js), when it has one; the AI
     // part is recorded beside it so people and AI stay separable in the five-minute history.
     if (Number.isFinite(viewers)) r.v = Math.max(0, viewers);

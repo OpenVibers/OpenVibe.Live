@@ -91,7 +91,7 @@ class AiViewersEngineV3 {
             if (await this._killSwitch()) return;
             const cfg = await db.getChannelAiConfig(stream.user_id);
             if (!cfg.enabled) return;
-            const settings = await settingsMod.getSettings(stream.user_id, cfg);
+            let settings = await settingsMod.getSettings(stream.user_id, cfg);
             let full = stream;
             try { full = await db.getStreamById(stream.id) || stream; } catch { /* */ }
             let openreLive = false;
@@ -106,10 +106,22 @@ class AiViewersEngineV3 {
             const bots = await roster.ensureRoster(stream.user_id, settings.roster_size);
             if (!bots.length) return;
 
+            const lastChatId = await chatReads.channelMaxIdPeek(stream.user_id);   // Chat's cursor, so the first tick does not replay old lines
+            // Recheck the owner's pause state (and slots/roster settings) immediately before registration: a pause command may
+            // have landed while roster/cursor reads were in flight, and this worker was not in its worker list yet.
+            try {
+                const freshSettings = await settingsMod.getSettings(stream.user_id, cfg);
+                if (freshSettings) settings = freshSettings;
+            } catch { /* keep the last read */ }
+            if (this.workers.has(stream.id)) return;
+            if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) {
+                console.log(`[AI-Viewers] slot ${full.managed_stream_id} has AI viewers off — not starting for stream ${stream.id}`);
+                return;
+            }
             const worker = {
                 streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots,
                 stable: null,                       // cached stable prefix {text,hash,at}
-                lastChatId: await chatReads.channelMaxIdPeek(stream.user_id),   // Chat's cursor, so the first tick does not replay old lines
+                lastChatId,                         // Chat's cursor, so the first tick does not replay old lines
                 lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, ticking: false,
                 lastRealInputAt: 0, lastStreamerReplyAt: 0, lastSkipLogAt: 0, lastVolatileHash: null,
                 intents: [],                        // [{ kind:'streamer'|'mention'|'sound'|'scene', text, bots:[], at }]
@@ -219,14 +231,15 @@ class AiViewersEngineV3 {
     // ── Mod commands: /ai … or !ai … ─────────────────────────
     async onModCommand(channelUserId, streamId, args = [], { by = null } = {}) {
         const [cmd, ...rest] = (args || []).map(a => String(a || '').trim()).filter(Boolean);
-        const workerList = [...this.workers.values()].filter((x) => Number(x.userId) === Number(channelUserId));
+        const channelWorkers = () => [...this.workers.values()].filter((x) => Number(x.userId) === Number(channelUserId));
         const w = streamId != null ? (this.workers.get(Number(streamId)) || null) : this.workerForUser(channelUserId);
         const command = String(cmd || 'status').toLowerCase();
         // A pause must take effect synchronously, before even reading or writing settings: another live slot may
         // have a line queued in its scheduler right now. Flip every worker and clear its queue first.
-        const pausedList = workerList.length ? workerList : (w ? [w] : []);
+        const pausedList = channelWorkers();
+        const targetList = pausedList.length ? pausedList : (w ? [w] : []);
         if (command === 'pause') {
-            for (const x of pausedList) { x.paused = true; if (x.scheduler) x.scheduler.clear(); }
+            for (const x of targetList) { x.paused = true; if (x.scheduler) x.scheduler.clear(); }
         }
         const settings = await settingsMod.getSettings(channelUserId);
         const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
@@ -234,9 +247,10 @@ class AiViewersEngineV3 {
             await settingsMod.updateSettings(channelUserId, { runtime });
             const fresh = await settingsMod.getSettings(channelUserId);
             // The runtime settings are the channel's: update every running worker of this channel, including the one
-            // for the requested stream (a two-stream channel has one worker per live stream).
-            for (const x of workerList.length ? workerList : (w ? [w] : [])) {
+            // for the requested stream and any slot that registered while the settings write was in flight.
+            for (const x of channelWorkers()) {
                 x.settings = fresh; x.paused = runtime.paused; x.stable = null;
+                if (runtime.paused && x.scheduler) x.scheduler.clear();
                 await this._syncAiViewerCount(x);
             }
         };
@@ -249,9 +263,8 @@ class AiViewersEngineV3 {
             }
             case 'resume': {
                 runtime.paused = false; await save();
-                const resumedList = workerList.length ? workerList : (w ? [w] : []);
                 if (w) await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` });
-                for (const x of resumedList) this._scheduleTick(x, 3000);
+                for (const x of channelWorkers()) this._scheduleTick(x, 3000);
                 return 'AI viewers resumed.';
             }
             case 'mute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); if (!n) return 'Usage: /ai mute <viewer>'; if (!runtime.muted.includes(n)) runtime.muted.push(n); await save(); return `Muted ${n}.`; }
@@ -404,6 +417,19 @@ class AiViewersEngineV3 {
 
     async _post(w, line) {
         if (!w || w.stopped || w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused)) return;
+        // Recheck the owner's pause state right before sending: a pause may have landed after this worker registered
+        // (or while a line was queued), without this worker's cached settings knowing.
+        try {
+            const current = await settingsMod.getSettings(w.userId);
+            if (current && current.runtime && current.runtime.paused) {
+                w.paused = true;
+                w.settings = current;
+                if (w.scheduler) w.scheduler.clear();
+                await this._syncAiViewerCount(w);
+                return;
+            }
+        } catch { /* settings unreadable: fall through to the cached state */ }
+        if (w.stopped || w.paused) return;
         const bot = line.botRow || w.bots.find(b => b.username === line.bot);
         if (!bot) return;
         const id = await poster.post(w, bot, line.text, { threadId: line.threadId, replyToId: line.replyToId });
