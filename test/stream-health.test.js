@@ -137,6 +137,19 @@ s = health.summarize(stream, {
 });
 assert.deepStrictEqual(s.drops.networks, { unknown: 1 }, 'the unrelated persisted interval stays unknown');
 
+// A disjoint browser reconnect nearby (same duration, end 10 s later) does not share its Wi-Fi label with the server drop.
+s = health.summarize(stream, {
+    reconnects: [{ at: 100, gap_s: 2 }],
+    events: [{ at: 110, kind: 'reconnect', gap_s: 2, network: 'wifi' }],
+});
+assert.deepStrictEqual(s.drops.networks, { unknown: 1 }, 'a disjoint interval with the same duration does not borrow the cause');
+// A shared reconnect id is explicit identity and still matches even if the measured times differ.
+s = health.summarize(stream, {
+    reconnects: [{ at: 100, gap_s: 2, reconnect_id: 'r-42' }],
+    events: [{ at: 110, kind: 'reconnect', gap_s: 2, reconnect_id: 'r-42', network: 'wifi' }],
+});
+assert.deepStrictEqual(s.drops.networks, { wifi: 1 }, 'a shared reconnect id matches explicitly');
+
 // Integer milliseconds: a reconnect interval starting exactly at the gap end (99.9 s) only touches it, never overlaps.
 s = health.summarize(stream, {
     parts: [{ at: 0, end: 99 }, { at: 99.9, end: 200 }],

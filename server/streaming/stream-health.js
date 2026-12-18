@@ -110,10 +110,11 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
         const persisted = msOf(e.at);
         const fromTimestamp = e.timestamp && Number.isFinite(Date.parse(e.timestamp)) && Number.isFinite(startMs)
             ? Math.round(Date.parse(e.timestamp) - startMs) : null;
+        const reconnectId = e.reconnect_id != null ? String(e.reconnect_id) : (e.id != null ? String(e.id) : null);
         return {
             kind: 'reconnect', gap_s: Number(e.gap_s), gapMs: msOf(e.gap_s),
             ...(persisted != null ? { at: Number(e.at), atMs: persisted } : {}),
-            clockMs: persisted != null ? persisted : fromTimestamp,
+            clockMs: persisted != null ? persisted : fromTimestamp, reconnectId,
             network: NETWORKS.has(e.network) ? e.network : 'unknown', timestamp: e.timestamp,
         };
     });
@@ -121,7 +122,8 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
         .filter((r) => r && Number.isFinite(Number(r.gap_s)) && Number(r.gap_s) > 0)
         .map((r) => {
             const atMs = msOf(r.at);
-            return { kind: 'reconnect', gap_s: Number(r.gap_s), gapMs: msOf(r.gap_s), at: r.at, atMs, clockMs: atMs, network: 'unknown', _server: true };
+            const reconnectId = r.reconnect_id != null ? String(r.reconnect_id) : (r.id != null ? String(r.id) : null);
+            return { kind: 'reconnect', gap_s: Number(r.gap_s), gapMs: msOf(r.gap_s), at: r.at, atMs, clockMs: atMs, reconnectId, network: 'unknown', _server: true };
         });
     // Server signaling reconnects are the baseline (every drop and its measured gap). Browser
     // reconnect observations join the matching server drop to add the network label where reported;
@@ -139,8 +141,14 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
                 const gapDiff = Math.abs(d.gapMs - c.gapMs);
                 const gapOk = gapDiff <= Math.max(2000, d.gapMs * 0.25);
                 const timeDiff = d.clockMs != null && c.clockMs != null ? Math.abs(d.clockMs - c.clockMs) : null;
-                if (timeDiff == null || timeDiff > 15000 || !gapOk) continue;
-                const score = timeDiff / 1000 + gapDiff / 1000 * 0.1;
+                const sharedId = d.reconnectId != null && c.reconnectId != null && d.reconnectId === c.reconnectId;
+                if (!sharedId) {
+                    if (timeDiff == null || timeDiff > 15000 || !gapOk) continue;
+                    const overlap = d.clockMs != null && c.clockMs != null
+                        && Math.min(d.clockMs, c.clockMs) > Math.max(d.clockMs - d.gapMs, c.clockMs - c.gapMs);
+                    if (!overlap) continue;   // a disjoint interval never lends its reason, even nearby
+                }
+                const score = (timeDiff != null ? timeDiff / 1000 : 0) + gapDiff / 1000 * 0.1;
                 if (score < bestScore) { best = d; bestScore = score; }
             }
             if (best) {
