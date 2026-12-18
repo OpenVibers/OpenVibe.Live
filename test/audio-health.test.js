@@ -315,6 +315,25 @@ const segments = (from, to, file, t0, stream, notify) => {
         await flush();
         assert.strictEqual(okAttempts, 1, 'a restart during the first resolve still settles from the persisted intent');
     }
+    // Restart during the first SEND (06:42): the warned marker persists before the
+    // upsert leaves, so a restarted process can settle the alert even when the
+    // write only arrives late (or never lands and the resolve simply misses).
+    {
+        health._reset();
+        let sendAttempts = 0;
+        const hangingUpsert = async () => { sendAttempts++; return new Promise(() => {}); };
+        await silentRun({ id: 9370, user_id: 786, protocol: 'rtmp' }, { upsert: hangingUpsert, resolve: resolveLog }, t0);
+        assert.strictEqual(sendAttempts, 1, 'the first send is in flight');
+        const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.warned && store.warned[9370], 'the pending send persisted its warned marker BEFORE delivery');
+        const audioPath = require.resolve('../server/streaming/audio-health');
+        delete require.cache[audioPath];
+        const restarted = require('../server/streaming/audio-health');
+        let settleAttempts = 0;
+        assert.strictEqual(restarted.streamEnded(9370, { resolve: async () => { settleAttempts++; return true; } }), true, 'a restarted process still settles from the persisted pending send');
+        await flush();
+        assert.strictEqual(settleAttempts, 1, 'the idle restarted process settled the alert it never saw sent');
+    }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles
     // from the persisted warned map.

@@ -301,10 +301,17 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         // delivery lands: a failed write must not burn the 6 h (02:47).
         const prevSent = lastSent(stream.user_id);
         markSent(stream.user_id, at);
+        // Persist the pending send BEFORE the request leaves (06:42): the warned
+        // marker is what lets a restarted process settle this alert at stream end.
+        // Written only after delivery, a restart during the first send left no
+        // marker -- the late-landing row could never be settled. Forgotten only
+        // when delivery finally fails everywhere (unburn below).
+        noteWarned(stream.id, stream.user_id, at);
         const unburn = () => {
             const box = loadSent();
             if (prevSent) box.sent[stream.user_id] = prevSent; else delete box.sent[stream.user_id];
             persistSent();
+            forgetWarned(stream.id);
             if (state.get(stream.id) === s) { s.alerted = false; s.told = false; }
         };
         let attempt;
