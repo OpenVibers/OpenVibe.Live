@@ -1609,8 +1609,8 @@ router.get('/recently-online', async (req, res) => {
                 for (const row of history.get(s.user_id) || []) {
                     if (row.is_live || row.media_seen_at !== null) continue;
                     const confirmed = parts.get(Number(row.id));
-                    if (!confirmed) { incomplete = true; continue; }
-                    if (confirmed.some(v => replayPartSeconds(v) > 0)) recordedIds.add(Number(row.id));
+                    if (confirmed?.some(v => replayPartSeconds(v) > 0)) recordedIds.add(Number(row.id));
+                    else if (!confirmed || parts.incomplete?.has(Number(row.id))) incomplete = true;
                 }
                 for (const h of s.recent_facts.streams) {
                     h.vod_id = null;
@@ -1625,16 +1625,18 @@ router.get('/recently-online', async (req, res) => {
                     h.thumbnail_url = null;
                     const list = parts.get(Number(h.id));
                     if (!list) continue;
+                    const partial = parts.incomplete?.has(Number(h.id));
+                    // A positive-length finished public part disproves a missing ingest stamp, even if it rounds to
+                    // 0 seconds on the card. The first page proves presence, never absence or a partial final duration.
+                    const playable = list.find(v => replayPartSeconds(v) > 0);
+                    if (partial && !playable) continue;
                     h.recorded = list.length > 0;
                     // Recorded, then the replay deleted (migration 0044): the card says so instead of "Not recorded".
                     if (!list.length && h.replay_removed_by) h.replay_removed = h.replay_removed_by;
-                    h.recorded_seconds = Math.round(list.reduce((n, v) => n + replayPartSeconds(v), 0));
-                    // A positive-length finished public part disproves a missing ingest stamp, even if it rounds to
-                    // 0 seconds on the card. Use that same evidence for the replay and the history totals.
-                    const playable = list.find(v => replayPartSeconds(v) > 0);
+                    h.recorded_seconds = partial ? null : Math.round(list.reduce((n, v) => n + replayPartSeconds(v), 0));
                     h.didnt_start = h.media_seen_at === null && !playable;
                     if (!list.length || h.didnt_start) continue;
-                    const vod = h.media_seen_at === null ? playable : list[0];
+                    const vod = h.media_seen_at === null || partial ? playable : list[0];
                     h.vod_id = vod.id;
                     const pic = list.find(v => v.thumbnail_url);
                     h.thumbnail_url = pic ? media.publicUrl(pic.thumbnail_url) : null;

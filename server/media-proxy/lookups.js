@@ -86,11 +86,14 @@ const _streamVod = ttlCache(5 * 60_000);
  * recording") for five minutes. The whole lookup gets `budgetMs`: a stream not asked about by then is left out of the
  * map this time, so a slow Media cannot hold a list for minutes. requireFresh makes Media re-authorize the public
  * parts now, rather than reuse a previous public answer. → Map(streamId → rows[]): an empty list is Media's
- * answer "none"; a stream missing from the map is not known.
+ * answer "none"; a stream missing from the map is not known. `incomplete` contains streams for which only the
+ * first page could be verified: existing public parts prove presence, but missing parts and total duration are unknown.
  */
 async function publicPartsForStreams(streamIds, { budgetMs = 4000, requireFresh = false } = {}) {
     const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
     const out = new Map();
+    if (requireFresh) out.incomplete = new Set();
+    const pageSize = 20;
     const deadline = Date.now() + budgetMs;
     const ctrl = requireFresh ? new AbortController() : null;
     let timer;
@@ -98,19 +101,32 @@ async function publicPartsForStreams(streamIds, { budgetMs = 4000, requireFresh 
         const left = deadline - Date.now();
         if (left <= 0 || ctrl?.signal.aborted) return;
         try {
+            let partial = false;
             const load = async () => {
                 // Every part (include_parts) and oldest first: Media normally lists only a recording's first part,
                 // and its first part must be on the page even for a stream with more than 20.
                 const opts = { timeoutMs: Math.min(TIMEOUT_MS, left), ...(ctrl ? { signal: ctrl.signal } : {}) };
-                const list = await media.listVods({ stream_id: sid, limit: 20, order: 'oldest', include_parts: 1 }, opts);
+                const list = await media.listVods({ stream_id: sid, limit: pageSize, order: 'oldest', include_parts: 1 }, opts);
                 if (requireFresh && !Array.isArray(list?.vods) && !Array.isArray(list)) throw new Error('Missing VOD list');
-                return rowsOf(list, 'vods').filter((v) => isPublic(v) && finished(v)
+                const rows = rowsOf(list, 'vods');
+                if (requireFresh) {
+                    if (rows.length > pageSize) throw new Error('Oversized VOD page');
+                    const total = list?.total == null ? null : Number(list.total);
+                    // Use the raw count, not the filtered count. A full legacy page without pagination
+                    // metadata is not proof this is the final page; neither is a contradictory count.
+                    partial = list?.hasMore === true || (total != null && total !== rows.length)
+                        || (total == null && list?.hasMore !== false && rows.length === pageSize);
+                }
+                return rows.filter((v) => isPublic(v) && finished(v)
                     && (!requireFresh || (Number(v.stream_id) === sid && (v.audience == null || v.audience === 'public'))))
                     .sort((a, b) => Number(a.id) - Number(b.id));
             };
             const parts = requireFresh ? await load() : await _streamVod.get(sid, load);
             // In addition to cancellation, ignore late results from an upstream that doesn't honor it.
-            if (!ctrl || (!ctrl.signal.aborted && Date.now() < deadline)) out.set(sid, parts);
+            if (!ctrl || (!ctrl.signal.aborted && Date.now() < deadline)) {
+                out.set(sid, parts);
+                if (partial) out.incomplete.add(sid);
+            }
         } catch { /* Media down: not known this time */ }
     });
     if (ctrl) {

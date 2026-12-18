@@ -10,7 +10,7 @@
  *     seen. Aggregate stats cannot prove media: their transport bytes include padding-only packets;
  *   - RTMP: a complete audio or video message with a media body arrives on the publisher's RTMP stream.
  *     The watch starts before the database has resolved the stream. Codec configuration and control aren't media;
- *   - JSMPEG: the first data of each encoder request for the key;
+ *   - JSMPEG: the first MPEG picture slice or complete MP2 audio frame in each encoder request;
  *   - a mirrored OpenRestream session: it is live when Live is told (the note is made in server/openre/).
  * Nothing starts at boot or at module load (drill mode, test/drill-mode.test.js): a watch begins when a producer or a
  * publisher is made, and ends by itself.
@@ -18,6 +18,7 @@
 const db = require('../db/database');
 const { subscribeInboundMediaPayload } = require('./rtp-trace');
 const { watchRtmpMediaPayload } = require('./rtmp-media-payload');
+const { createJsmpegMediaProbe } = require('./jsmpeg-media-payload');
 
 // Streams this process has already noted: nothing to watch for them again.
 const noted = new Set();
@@ -174,8 +175,8 @@ function endRtmpSession(sessionId, streamPath) {
 }
 
 /**
- * The JSMPEG relay got data for a key: the stream of that key (its slot's key, or the account key for a stream on no
- * slot) has media. The newest such stream, live or not: an encoder that sends its first bytes and drops at once is
+ * The JSMPEG relay verified picture or sound for a key: the stream of that key (its slot's key, or the account key for a stream on no
+ * slot) has media. The newest such stream, live or not: an encoder that sends its first media and drops at once is
  * still a stream that had media. → true when this call stamped it. Never rejects.
  */
 async function noteJsmpegKey(streamKey) {
@@ -195,14 +196,14 @@ async function noteJsmpegKey(streamKey) {
 }
 
 /**
- * → a function for one encoder request: its first data chunk notes the key, later chunks do nothing. One per request,
- * so an encoder that aborts can never leave the next one unobserved.
+ * One detector per encoder request; it consumes split transport packets without buffering the stream.
+ * After real media is found, stop inspecting this request. The next request always gets a fresh detector.
  */
 function jsmpegRequestNotifier(streamKey) {
-    let done = false;
-    return () => {
-        if (done) return;
-        done = true;
+    let probe = createJsmpegMediaProbe();
+    return (chunk) => {
+        if (!probe?.(chunk)) return;
+        probe = null;
         noteJsmpegKey(streamKey).catch(() => {});
     };
 }

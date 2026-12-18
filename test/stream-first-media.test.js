@@ -16,19 +16,26 @@ const db = require('../server/db/database');
 const first = require('../server/streaming/first-media');
 const { subscribeInboundMediaPayload } = require('../server/streaming/rtp-trace');
 const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
+const { fixture: jsmpegSample, TS_SIZE } = require('./helpers/jsmpeg-first-media-fixtures');
 const { summarizeHistory } = require('../server/home/recent-facts');
 const http = require('http');
 const net = require('net');
 const { EventEmitter } = require('events');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 1000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(10); } };
-// An encoder request to the JSMPEG relay: a first chunk, then either a proper end or an abort (the socket is dropped).
-const post = (port, key, { abort = false } = {}) => new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port, path: '/' + key, method: 'POST', agent: false, headers: { 'Content-Length': abort ? 4096 : 16 } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+// Send real transport chunks to the HTTP relay; optionally disconnect before the declared request ends.
+const post = (port, key, data, { abort = false } = {}) => new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/' + key, method: 'POST', agent: false,
+        headers: { 'Content-Length': data.length + (abort ? TS_SIZE : 0) } }, (res) => {
+        res.resume(); res.on('end', () => resolve(res.statusCode));
+    });
     req.on('error', () => resolve('error'));
-    req.write(Buffer.alloc(16, 1));
-    if (abort) setTimeout(() => { req.destroy(); resolve('aborted'); }, 30);
-    else req.end();
+    req.write(data.subarray(0, TS_SIZE + 3)); // Deliberately cut a transport packet.
+    setTimeout(() => {
+        req.write(data.subarray(TS_SIZE + 3));
+        if (abort) setTimeout(() => { req.destroy(); resolve('aborted'); }, 50);
+        else req.end();
+    }, 10);
 });
 const freePort = () => new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -271,7 +278,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
         rtmp.activeStreams.delete(key);
     }
 
-    // JSMPEG: the newest stream of the key that got data, live or not: an encoder that sends its first bytes and drops at once is still a stream that had media.
+    // JSMPEG: the newest stream of the key with proven media, live or not: an encoder that sends its first picture and drops at once is still a stream that had media.
     const js = await slot(u1, 'js');
     const g = await stream(u1, { protocol: 'jsmpeg', ms: js, live: true });
     assert.strictEqual(await first.noteJsmpegKey(`js-key-${u1}`), true);
@@ -282,16 +289,16 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.strictEqual(await first.noteJsmpegKey(`js-key-${u2}`), true, 'the newest stream of the key, ended or not');
     assert.ok(await seenAt(h), 'and it is stamped');
 
-    // JSMPEG: one notifier per encoder request — its first chunk notes the key, its later chunks do not.
+    // JSMPEG: one notifier per encoder request: the first coded frame notes the key, later frames do not.
     const js3 = await slot(u1, 'js3');
     const once = first.jsmpegRequestNotifier('js3-key-' + u1);
-    once();
+    once(jsmpegSample('video'));
     await sleep(30);
     const m = await stream(u1, { protocol: 'jsmpeg', ms: js3 });
-    once();
+    once(jsmpegSample('video'));
     await sleep(30);
     assert.strictEqual(await seenAt(m), null, 'one request notes once');
-    first.jsmpegRequestNotifier('js3-key-' + u1)();
+    first.jsmpegRequestNotifier('js3-key-' + u1)(jsmpegSample('video'));
     assert.ok(await waitFor(() => seenAt(m)), 'the next request has its own');
     // The relay itself: an encoder that aborts can never leave the next request unobserved.
     const js4 = await slot(u1, 'js4');
@@ -301,17 +308,20 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     await listening(relay.channels.get(key4).videoServer);
     await listening(relay.channels.get(key4).audioServer);
     const n1 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
-    await post(ports.videoPort, key4, { abort: true });
-    assert.ok(await waitFor(() => seenAt(n1)), 'the encoder that aborted had sent data: noted');
+    await post(ports.videoPort, key4, Buffer.alloc(16, 1));
+    await post(ports.videoPort, key4, jsmpegSample('video').subarray(0, TS_SIZE * 3), { abort: true });
+    assert.strictEqual(await seenAt(n1), null, 'arbitrary bytes and actual FFmpeg transport headers do not prove media');
+    await post(ports.videoPort, key4, jsmpegSample('video'), { abort: true });
+    assert.ok(await waitFor(() => seenAt(n1)), 'a real encoded picture counts even if the HTTP request aborts');
     const n2 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
-    await post(ports.videoPort, key4);
+    await post(ports.videoPort, key4, jsmpegSample('mixed'));
     assert.ok(await waitFor(() => seenAt(n2)), 'the next encoder request is watched on its own');
     const js5 = await slot(u1, 'js5');
     const key5 = 'js5-key-' + u1;
     const ports5 = relay.createChannel(key5);
     await listening(relay.channels.get(key5).audioServer);
     const n3 = await stream(u1, { protocol: 'jsmpeg', ms: js5 });
-    await post(ports5.audioPort, key5);
+    await post(ports5.audioPort, key5, jsmpegSample('audio'));
     assert.ok(await waitFor(() => seenAt(n3)), 'sound alone is media too');
     relay.closeAll();
 

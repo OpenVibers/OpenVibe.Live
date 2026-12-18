@@ -89,7 +89,8 @@ const db = require('../server/db/database');
     const body = src.slice(src.indexOf('function renderRecentlyOnline('), src.indexOf('async function loadHomeRecentVods('));
     assert.ok(body.includes('const replay = !h.is_live && h.vod_id && !didntStart;'));
     assert.ok(body.includes(': didntStart ? "Didn\'t start"'), 'a stream that never started says so, not "Not recorded"');
-    assert.ok(body.includes("row.href = replay ? videoHref('vod', h.vod_id) : channelHref;"));
+    assert.ok(body.includes("const row = el(didntStart ? 'div' : 'a',"), 'a never-started tile is noninteractive');
+    assert.ok(body.includes("if (!didntStart) row.href = replay ? videoHref('vod', h.vod_id) : channelHref;"));
     // The picture says what was recorded: Live, the replay's own length (or "0:32 of 9:34"), or Not recorded.
     assert.ok(body.includes("const tag = h.is_live ? 'Live' + span(len)"));
     assert.ok(body.includes(": unrecorded ? 'Not recorded' + span(len)"));

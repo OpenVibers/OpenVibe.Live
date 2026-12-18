@@ -74,11 +74,10 @@ class JSMPEGRelay {
             // FFmpeg sends MPEG1 data via HTTP POST
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
-                // This encoder request's first data: the stream of the key has media (streams.media_seen_at, migration
-                // 0058). One notifier per request, so an encoder that aborts can never leave the next one unobserved.
+                // Only coded media proves the stream started. Keep each request's partial packets separate.
                 const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
                 req.on('data', (chunk) => {
-                    noteMedia();
+                    noteMedia(chunk);
                     // Broadcast to WebSocket viewers
                     if (videoWss.clients.size > 0) {
                         videoWss.clients.forEach(client => {
@@ -123,10 +122,10 @@ class JSMPEGRelay {
         const audioServer = http.createServer(async (req, res) => {
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
-                // This encoder request's first data (see the video relay): one notifier per request.
+                // The audio request has its own media detector, just like the video relay.
                 const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
                 req.on('data', (chunk) => {
-                    noteMedia();
+                    noteMedia(chunk);
                     // Broadcast to WebSocket viewers
                     if (audioWss.clients.size > 0) {
                         audioWss.clients.forEach(client => {

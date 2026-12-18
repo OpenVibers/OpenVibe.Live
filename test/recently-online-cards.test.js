@@ -167,6 +167,28 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         assert.deepStrictEqual(KEYS.map(k => incomplete[k]), KEYS.map(() => null), 'unverified history is not advertised as exact');
         assert.deepStrictEqual(incomplete.streams.map(h => h.vod_id), [9, 7], 'independently verified tiles remain playable');
 
+        // The real loader drives the real page: the only playable part is beyond page one.
+        const zeros = Array.from({ length: 20 }, (_, i) => ({ id: i + 100, duration_seconds: 0, visibility: 'public', stream_id: nopeId }));
+        media.listVods = async ({ stream_id, limit, offset = 0 }) => {
+            if (stream_id !== nopeId) return { vods: [], total: 0, hasMore: false };
+            const parts = [...zeros, { id: 120, duration_seconds: 12, visibility: 'public', stream_id: nopeId }];
+            return { vods: parts.slice(offset, offset + limit), total: parts.length, hasMore: offset + limit < parts.length };
+        };
+        lookups.publicPartsForStreams = loadParts;
+        const readNoPicture = async () => {
+            const r = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/recently-online?limit=10`);
+            assert.strictEqual(r.status, 200);
+            return (await r.json()).streamers.find(s => s.username === 'nopicture').recent_facts;
+        };
+        const unknown = await readNoPicture();
+        assert.deepStrictEqual([unknown.streams[0].didnt_start, unknown.streams[0].recorded, unknown.streams[0].vod_id],
+            [false, null, null], 'an incomplete page without proof must not claim Didn\'t start or Not recorded');
+        assert.deepStrictEqual(KEYS.map(k => unknown[k]), KEYS.map(() => null), 'unknown replay evidence cannot lower the totals');
+        zeros[19] = { ...zeros[19], duration_seconds: 2 };
+        const found = await readNoPicture();
+        assert.deepStrictEqual([found.streams[0].didnt_start, found.streams[0].recorded, found.streams[0].vod_id, found.streams[0].recorded_seconds],
+            [false, true, 119, null], 'positive first-page evidence opens the replay but does not claim final recorded seconds');
+        assert.strictEqual(found.streams_this_week, 1);
         // Over 60 historical candidates: at most 60 extra lookups across the whole request. Others remain unknown.
         const capUsers = [await mk('historycapone'), await mk('historycaptwo')];
         const capIds = [];

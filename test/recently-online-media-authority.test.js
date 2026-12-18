@@ -8,6 +8,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 (async () => {
     let visibility = 'public', audience, responseStreamId, mediaCalls = 0, mode = 'normal';
+    let pages;
     let releaseAuth, oauthStarted, bodyStarted, abandoned = 0;
     const server = http.createServer((req, res) => {
         const u = new URL(req.url, 'http://fixture.test');
@@ -33,6 +34,14 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
             return;
         }
         const id = Number(u.searchParams.get('stream_id'));
+        if (pages) {
+            const limit = Number(u.searchParams.get('limit'));
+            const offset = Number(u.searchParams.get('offset')) || 0;
+            const vods = pages.slice(offset, offset + limit).map(v => ({ ...v, stream_id: id, visibility: 'public' }));
+            if (mode === 'partial-total') return json({ vods, total: pages.length });
+            if (mode === 'partial-flag') return json({ vods, hasMore: offset + vods.length < pages.length });
+            return json(mode === 'no-paging' ? { vods } : { vods, total: pages.length, hasMore: offset + vods.length < pages.length });
+        }
         json({ vods: [{ id: 9, stream_id: responseStreamId ?? id, visibility, audience, duration_seconds: 12 }] });
     });
     server.listen(0, '127.0.0.1');
@@ -61,6 +70,23 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
         responseStreamId = id;
         assert.strictEqual((await fresh([id])).get(id)[0].id, 9, 'genuinely public matching evidence still works');
 
+        // Twenty zero-length parts do not prove no replay: part 21 can still be playable.
+        const zeros = Array.from({ length: 20 }, (_, i) => ({ id: i + 1, duration_seconds: 0 }));
+        pages = [...zeros, { id: 21, duration_seconds: 12 }];
+        for (mode of ['partial-total', 'partial-flag', 'no-paging']) {
+            const before = mediaCalls;
+            const partial = await fresh([id]);
+            assert.strictEqual(partial.get(id).length, 20);
+            assert.strictEqual(partial.incomplete.has(id), true, mode);
+            assert.strictEqual(mediaCalls - before, 1, 'unknown without opening another upstream page');
+        }
+        mode = 'normal';
+        pages = zeros;
+        const complete = await fresh([id]);
+        assert.strictEqual(complete.get(id).length, 20);
+        assert.strictEqual(complete.incomplete.has(id), false, 'an explicitly complete full page is known');
+        pages = null;
+
         // Hold authorization until after the page budget. It may finish for other callers but must not start a late VOD request.
         process.env.OV_OAUTH_CLIENT_SECRET = 'local-fixture';
         media._reset();
@@ -87,7 +113,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
         for (let i = 0; i < 15 && abandoned < 6; i++) await sleep(15);
         assert.strictEqual(mediaCalls - countBeforeBody, 6, 'one page budget caps the in-flight batch at six');
         assert.strictEqual(abandoned, 6, 'the same deadline aborts reading the bodies');
-        console.log('recently-online Media authority: warmed revocation, binding, OAuth, body, and queue cutoff passed');
+        console.log('recently-online Media authority: warmed revocation, binding, pagination, OAuth, body, and queue cutoff passed');
     } finally {
         server.closeAllConnections();
         server.close();
