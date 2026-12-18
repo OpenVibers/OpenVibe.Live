@@ -44,7 +44,7 @@ const ctx = {
     getLiveStreamElapsedSeconds: () => 5417,   // the stream is 1:30:17 old
 };
 vm.createContext(ctx);
-vm.runInContext([...['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', 'updateDVRUI'].map(extract), 'this.run = updateDVRUI;'].join('\n'), ctx);
+vm.runInContext([...['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrGapPaint', '_dvrGapAt', '_dvrObjectElapsedMs', 'updateDVRUI'].map(extract), 'this.run = updateDVRUI;'].join('\n'), ctx);
 
 // At the live edge: no time of its own (the buffer is 1:30:00 while the stream is 1:30:17 old).
 ctx.dvrState = { active: true, isLive: true, duration: 5400, streamStartTime: Date.now() - 5417000, seeking: false, earlier: [], activeAt: null, playingPart: null };

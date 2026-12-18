@@ -24,8 +24,8 @@ assert.ok(want.includes("mode === 'screen'"), 'a screen share has nothing to pre
 // Go live: stop the preview before the studio opens the camera, and release the hold whatever happens.
 const golive = ws.slice(ws.indexOf('async function goLiveFromWorkspace('), ws.indexOf('function updateWorkspaceLiveStatus('));
 const stopAt = golive.indexOf('_glPreviewStop();');
-assert.ok(stopAt > 0 && stopAt < golive.indexOf('await createNewStream()'), 'the preview lets go before going live');
-assert.ok(/try \{\s*await createNewStream\(\);\s*\} finally \{[\s\S]*?_glPv\.hold = 0;/.test(golive), 'the hold ends when going live succeeds or fails');
+assert.ok(stopAt > 0 && stopAt < golive.indexOf('await createNewStream(accept)'), 'the preview lets go before going live');
+assert.ok(/try \{\s*await createNewStream\(accept\);\s*\} finally \{[\s\S]*?_glPv\.hold = 0;/.test(golive), 'the hold ends when going live succeeds or fails');
 
 // A camera that opened after things moved on is closed again; every track stops.
 assert.ok(fn('_glPreviewStart').includes('if (_glPreviewWant() !== key) { stream.getTracks().forEach((t) => t.stop()); return; }'), 'a late camera is let go');

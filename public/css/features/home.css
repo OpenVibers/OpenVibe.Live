@@ -141,7 +141,7 @@
 .recent-stream-row { display: grid; gap: 6px; min-width: 0; color: inherit; text-decoration: none; }
 .recent-stream-thumb { position: relative; display: grid; place-items: center; aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; background: var(--bg-tertiary); color: var(--text-muted); transition: transform var(--ov-dur-2, .15s), box-shadow var(--ov-dur-2, .15s); }
 .recent-stream-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.recent-stream-row:hover .recent-stream-thumb { transform: translateY(-2px); box-shadow: 0 8px 18px -10px rgba(0, 0, 0, .6); }
+a.recent-stream-row:hover .recent-stream-thumb { transform: translateY(-2px); box-shadow: 0 8px 18px -10px rgba(0, 0, 0, .6); }
 .recent-stream-row.is-live .recent-stream-thumb { box-shadow: 0 0 0 2px var(--live, #ef4444); }
 .recent-stream-tag { position: absolute; left: 6px; bottom: 6px; padding: 2px 7px; border-radius: 6px; font-size: .75rem; font-weight: 700; color: #fff; background: rgba(0, 0, 0, .66); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .recent-stream-row.is-live .recent-stream-tag { background: var(--live-red-fill); }
@@ -150,7 +150,7 @@
 .recent-stream-row.is-unrecorded .recent-stream-thumb > i { font-size: 1.4rem; opacity: .7; }
 .recent-stream-row.is-unrecorded .recent-stream-tag { color: var(--text-primary); background: var(--bg-secondary); }
 .recent-stream-title { font-size: .8rem; font-weight: 600; line-height: 1.3; color: var(--text-primary); overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
+a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .streamer-group-identity {
     display: flex; align-items: center; gap: 8px;
     text-decoration: none; color: inherit; flex-wrap: wrap;
@@ -252,6 +252,12 @@
 .recent-streamer-go:hover, .recent-streamer-go:focus-visible { border-color: var(--accent); color: var(--accent); }
 .pulse-fact-number { margin-top: auto; font-size: clamp(2rem, 3vw, 2.6rem); line-height: 1; font-variant-numeric: tabular-nums; }
 .pulse-fact-context { color: var(--text-secondary); font-size: .78rem; line-height: 1.35; min-height: 2.7em; }
+/* MOST DAYS LIVE (12-17, the owner screenshot): its "N of 7" is short text, so keep the number directly under the
+   name row, compact and on one caption line, while the card still stretches to the row's height like its neighbours. */
+.pulse-fact-card.is-compact { gap: 6px; }
+.pulse-fact-card.is-compact .pulse-kicker { margin-bottom: 0; }
+.pulse-fact-card.is-compact .pulse-fact-number { margin-top: 0; font-size: clamp(1.45rem, 2.2vw, 1.85rem); line-height: 1.05; }
+.pulse-fact-card.is-compact .pulse-fact-context { min-height: 0; white-space: nowrap; }
 /* 12-15: every card's number on one line across the row (a context of two lines lifted its number), and on a wide
    screen the cards share the row rather than leave its end empty; past what fits, the row scrolls as before. */
 @media (min-width: 600px) { .pulse-grid > .pulse-fact-card { flex: 1 0 230px; max-width: 340px; } }
@@ -382,9 +388,10 @@
    3.5:1 on the pale hero). */
 .hero-slogan-timer {
     margin: -14px 0 22px; font-size: .75rem; letter-spacing: 0.02em;
+    line-height: 1.5; min-block-size: 1.5em;
     color: var(--text-secondary);
 }
-.hero-slogan-timer[hidden] { display: none; }
+.hero-slogan-timer[aria-hidden="true"] { visibility: hidden; }
 
 @media (max-width: 640px) {
     .hero-stats { border-radius: 14px; }

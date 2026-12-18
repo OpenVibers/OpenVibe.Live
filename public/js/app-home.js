@@ -46,7 +46,7 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000 } = {}) {
+async function apiSWR(path, onData, { ttl = 120000, onFresh } = {}) {
     const key = _swrKey(path);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
@@ -58,6 +58,7 @@ async function apiSWR(path, onData, { ttl = 120000 } = {}) {
         const same = cached && JSON.stringify(cached.d) === JSON.stringify(live);
         try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: live })); _swrTrim(); } catch { /* quota or private mode */ }
         if (!fresh || !same) onData(live, false);
+        onFresh?.(live);
         return live;
     } catch (err) {
         // Offline or the server is having a moment: whatever we already drew stands.
@@ -139,31 +140,34 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
-const HERO_ROTATE_WORDS = [
-    'stealth campers', 'nomads', 'outdoor enthusiasts',
-    'nerds', 'IRL streamers', 'desktop gamers', 'openvibes',
-    'van dwellers', 'digital nomads', 'backpackers',
-    'overlanders', 'thru-hikers', 'urban explorers',
-    'tinkerers', 'makers', 'coders',
-];
-let _heroRotateIdx = 0;
 let _heroRotateTimer = null;
-
 function startHeroRotation(words) {
-    const list = (Array.isArray(words) && words.length) ? words : HERO_ROTATE_WORDS;
     const el = document.getElementById('hero-rotate');
-    if (!el) return;
-    _heroRotateIdx = 0;
-    // The server already drew the first word: replacing it with the same text is a new paint for nothing (and a late
-    // largest-paint candidate on phones).
-    if (el.textContent !== list[0]) el.textContent = list[0];
+    const generated = document.getElementById('hero-tagline-generated');
+    const authored = document.getElementById('hero-tagline-static');
+    clearInterval(_heroRotateTimer);
+    _heroRotateTimer = null;
+    if (!el || !generated || !authored) return;
+    if (!words?.length) {
+        generated.hidden = true;
+        el.textContent = '';
+        authored.classList.remove('is-standby');
+        authored.removeAttribute('aria-hidden');
+        return;
+    }
+    let i = 0;
+    el.textContent = words[i];
     el.classList.add('visible');
-    if (_heroRotateTimer) clearInterval(_heroRotateTimer);
-    _heroRotateTimer = setInterval(() => {
+    authored.classList.add('is-standby');
+    authored.setAttribute('aria-hidden', 'true');
+    generated.hidden = false;
+    if (words.length < 2) return;
+    const timer = _heroRotateTimer = setInterval(function rotateHeroAudience() {
         el.classList.remove('visible');
         setTimeout(() => {
-            _heroRotateIdx = (_heroRotateIdx + 1) % list.length;
-            el.textContent = list[_heroRotateIdx];
+            if (_heroRotateTimer !== timer) return;
+            i = (i + 1) % words.length;
+            el.textContent = words[i];
             el.classList.add('visible');
         }, 400);
     }, 3000);
@@ -187,9 +191,10 @@ function startHeroQuips(quips) {
     el.textContent = list[0];
     el.classList.add('visible');
     if (_heroQuipTimer) clearInterval(_heroQuipTimer);
-    _heroQuipTimer = setInterval(() => {
+    const timer = _heroQuipTimer = setInterval(() => {
         el.classList.remove('visible');
         setTimeout(() => {
+            if (_heroQuipTimer !== timer) return;
             _heroQuipIdx = (_heroQuipIdx + 1) % list.length;
             el.textContent = list[_heroQuipIdx];
             el.classList.add('visible');
@@ -849,9 +854,9 @@ function _heroParallaxInit() {
 
 // ── Hero data: stats + collage + AI slogans (falls back gracefully) ──
 function _cleanAudiences(arr) {
-    if (!Array.isArray(arr)) return arr;
-    return arr
-        .map(s => String(s == null ? '' : s)
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(s => typeof s === 'string')
+        .map(s => s
             .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
             .replace(/^\s*for\s+/i, '')
             .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
@@ -859,21 +864,61 @@ function _cleanAudiences(arr) {
             .replace(/[.!,;:]+$/, ''))
         .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
 }
+let _heroSloganView = null;
+function _heroSlogansCurrent(view) {
+    return _heroSloganView === view && view.page.classList.contains('active')
+        && document.getElementById('page-home') === view.page;
+}
+function _stopHeroSlogans(view) {
+    if (_heroSloganView !== view) return;
+    _heroSloganView = null;
+    clearInterval(view.clock);
+    clearTimeout(view.retry);
+    clearTimeout(view.overdue);
+    clearInterval(_heroQuipTimer);
+    _heroQuipTimer = null;
+    startHeroRotation();
+    const quip = view.page.querySelector('#hero-quip');
+    if (quip) {
+        if (quip.textContent !== HERO_FALLBACK_QUIPS[0]) quip.textContent = HERO_FALLBACK_QUIPS[0];
+        quip.classList.add('visible');
+    }
+    _showSloganTimer(view.timer, false);
+}
+function _applyHeroSlogans(view, batch) {
+    if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
+        || batch.updated_at <= view.updatedAt || !Number.isSafeInteger(batch.next_at) || batch.next_at <= batch.updated_at) return false;
+    // The API also sends authored arrays on ai:false. Only a real, dated batch can replace either line.
+    const words = _cleanAudiences(batch.audiences);
+    const quips = Array.isArray(batch.quips) ? batch.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
+    if (!words.length && !quips.length) return false;
+    view.updatedAt = batch.updated_at;
+    if (words.length) startHeroRotation(words);
+    if (quips.length) startHeroQuips(quips);
+    startSloganCountdown(view, batch.next_at);
+    return true;
+}
 async function loadHeroData() {
-    // Last visit's hero (stats, collage, slogans) paints at once; the fresh numbers then roll in
-    // through the odometer instead of the board appearing empty and filling after the request.
+    if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
+    const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
+    if (!page) return;
+    const view = _heroSloganView = { page, timer, updatedAt: 0, loading: true, clock: null, retry: null, overdue: null };
+    window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
+    startSloganCountdown(view, null);
+    // Cached stats/collage still paint immediately; never treat ordinary SWR bytes as a confirmed batch.
     try {
-        await apiSWR('/home/hero', (data) => _renderHeroData(data), { ttl: 15 * 60 * 1000 });
-    } catch { _renderHeroData(null); }
+        await apiSWR('/home/hero', (data) => { if (_heroSlogansCurrent(view)) _renderHeroData(data); }, {
+            ttl: 15 * 60 * 1000,
+            onFresh: (data) => _applyHeroSlogans(view, data?.slogans),
+        });
+    } catch { /* authored copy or a previously accepted batch stands */ }
+    finally { view.loading = false; }
 }
 // The hero is drawn from last visit's copy, then again when the fresh one lands (apiSWR). The collage places its cards
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
 function _renderHeroData(data) {
-    startHeroRotation(_cleanAudiences(data && data.slogans && data.slogans.audiences));
-    startHeroQuips(data && data.slogans && data.slogans.quips);
-    startSloganCountdown(data && data.slogans && data.slogans.next_at);
     if (data && data.stats) renderHeroStats(data.stats);
     if (data && data.media) {
         let key = '';
@@ -883,59 +928,72 @@ function _renderHeroData(data) {
     }
 }
 
-// Playful countdown to the next AI slogan/label batch (regenerates every 12h).
-let _sloganCountdownTimer = null;
-let _sloganRefreshTimer = null;
-// After the countdown hits 0, poll the hero endpoint until the new batch lands, then swap the
-// slogans in + restart the countdown — so it never gets stuck on "brewing…".
-async function _refreshSlogansIfReady(prevNextAt) {
-    try {
-        const data = await api('/home/hero');
-        const sl = data && data.slogans;
-        if (sl && sl.next_at && (!prevNextAt || sl.next_at > prevNextAt)) {
-            startHeroRotation(_cleanAudiences(sl.audiences));
-            startHeroQuips(sl.quips);
-            startSloganCountdown(sl.next_at);
-            return true;
-        }
-    } catch { /* keep polling */ }
-    return false;
-}
-function startSloganCountdown(nextAt) {
-    const el = document.getElementById('hero-slogan-timer');
+// Playful countdown and one bounded recovery loop for the current home view.
+const SLOGAN_OVERDUE_HIDE_MS = 10 * 60 * 1000;
+// Keep the first-paint slot the same size without announcing or drawing stale timer copy.
+function _showSloganTimer(el, visible) {
     if (!el) return;
-    if (_sloganCountdownTimer) { clearInterval(_sloganCountdownTimer); _sloganCountdownTimer = null; }
-    if (_sloganRefreshTimer) { clearInterval(_sloganRefreshTimer); _sloganRefreshTimer = null; }
-    if (!nextAt) { el.hidden = true; return; }
-    el.hidden = false;
+    if (visible) {
+        if (el.hasAttribute('aria-hidden')) el.removeAttribute('aria-hidden');
+    } else {
+        if (el.getAttribute('aria-hidden') !== 'true') el.setAttribute('aria-hidden', 'true');
+        if (el.firstChild) el.textContent = '';
+    }
+}
+function startSloganCountdown(view, nextAt) {
+    const el = view.timer;
+    if (!el) return;
+    clearInterval(view.clock); view.clock = null;
+    clearTimeout(view.retry); view.retry = null;
+    clearTimeout(view.overdue); view.overdue = null;
+    const ensureRefreshPoll = (delay = 60_000) => {
+        if (view.retry !== null || !_heroSlogansCurrent(view)) return;
+        view.retry = setTimeout(async function pollHeroSlogans() {
+            view.retry = null;
+            if (!_heroSlogansCurrent(view)) return;
+            if (document.hidden || view.loading) return ensureRefreshPoll(delay);
+            const previous = view.updatedAt;
+            try {
+                const data = await api('/home/hero');
+                if (_applyHeroSlogans(view, data?.slogans)) return;
+            } catch { /* keep the current copy */ }
+            if (view.updatedAt === previous) ensureRefreshPoll(Math.min(delay * 2, 300_000));
+        }, delay);
+    };
+    if (!nextAt) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
     const pad = (n) => String(n).padStart(2, '0');
     const tick = () => {
-        let ms = nextAt - Date.now();
+        if (!_heroSlogansCurrent(view)) { _stopHeroSlogans(view); return; }
+        const now = Date.now();
+        const ms = nextAt - now;
         if (ms <= 0) {
-            el.innerHTML = `<i class="fa-solid fa-fire"></i> brewing fresh slogans…`;
-            if (_sloganCountdownTimer) { clearInterval(_sloganCountdownTimer); _sloganCountdownTimer = null; }
-            // Poll for the freshly-generated batch, then restart the countdown.
-            if (!_sloganRefreshTimer) {
-                _sloganRefreshTimer = setInterval(async () => {
-                    if (await _refreshSlogansIfReady(nextAt)) {
-                        clearInterval(_sloganRefreshTimer); _sloganRefreshTimer = null;
-                    }
-                }, 60000);
+            if (view.clock !== null) { clearInterval(view.clock); view.clock = null; }
+            ensureRefreshPoll();
+            if (now - nextAt > SLOGAN_OVERDUE_HIDE_MS) {
+                _showSloganTimer(el, false);
+                if (view.overdue !== null) { clearTimeout(view.overdue); view.overdue = null; }
+                return;
+            }
+            _showSloganTimer(el, true);
+            el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> brewing fresh slogans…`;
+            if (view.overdue === null) {
+                view.overdue = setTimeout(tick, Math.max(1000, nextAt + SLOGAN_OVERDUE_HIDE_MS - now + 50));
             }
             return;
         }
+        _showSloganTimer(el, true);
         const s = Math.floor(ms / 1000) % 60, m = Math.floor(ms / 60000) % 60, h = Math.floor(ms / 3600000);
         const clock = `${pad(h)}:${pad(m)}:${pad(s)}`;
         // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
         // second re-created the icon element and was the largest remaining source of idle DOM churn
         // on the home page (20 of 82 mutations in a 20s idle sample).
         let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire"></i> next fresh batch of memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
+        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> next fresh batch of memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
         if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
         else b.textContent = clock;
     };
     tick();
-    _sloganCountdownTimer = setInterval(tick, 1000);
+    if (nextAt > Date.now()) view.clock = setInterval(tick, 1000);
 }
 
 // The "Streaming the way it should be" About block is collapsed by default — but expanded for
@@ -1422,7 +1480,6 @@ async function loadHome() {
     void loadHomeChangelog();
     _initHomeAbout();
     updateNavHeroTransparency();  // transparent nav over the hero at the top
-    startHeroRotation();      // instant static rotation; loadHeroData upgrades it with AI slogans
     void loadHeroData();      // stats bar, floating-thumbnail collage, AI slogans
     void loadDailyQuest();     // shared daily quest from OpenVibe.Quest
 
@@ -1580,7 +1637,7 @@ function _renderHomePulse(p) {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
-        card.className = 'pulse-card pulse-fact-card';
+        card.className = 'pulse-card pulse-fact-card' + (opts.compact ? ' is-compact' : '');
         card.href = href;
         const k = document.createElement('span');
         k.className = 'pulse-kicker';
@@ -1648,6 +1705,11 @@ function _renderHomePulse(p) {
     if (fresh && fresh.newest && fresh.newest.username) {
         add('NEW THIS WEEK', fresh.newest, Number(fresh.count), `${Number(fresh.count) === 1 ? 'channel' : 'channels'} went live for the first time`, '/@' + encodeURIComponent(fresh.newest.username));
     }
+    // The most-followed channel that went live for the first time this week (plan views Happening Now).
+    const newStar = p.mostFollowedNewChannel;
+    if (newStar && newStar.username && Number(newStar.follows) > 0) {
+        add('MOST-FOLLOWED NEW CHANNEL', newStar, Number(newStar.follows), `${plural(Number(newStar.follows), 'follower', 'followers')} · went live for the first time this week`, '/@' + encodeURIComponent(newStar.username));
+    }
     const follows = p.followsDay;
     if (follows && Number(follows.follows) > 0) {
         const to = p.newestFollow && p.newestFollow.streamer_username ? '/@' + encodeURIComponent(p.newestFollow.streamer_username) : '/';
@@ -1693,7 +1755,7 @@ function _renderHomePulse(p) {
     }
     const days = p.mostDaysLive;
     if (days && days.username && Number(days.days) >= 2) {
-        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7`, compact: true });
     }
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
@@ -1953,7 +2015,6 @@ function renderRecentlyOnline(containerId, streamers, append) {
         const channelHref = '/@' + encodeURIComponent(s.username || '');
         const card = el('article', 'streamer-group-card recent-streamer-card');
         const head = el('header', 'streamer-group-identity recent-streamer-head');
-        // The picture opens the person's menu, as a name in chat does (ovUserMenu); the name is the way to the channel.
         const shown = s.display_name || s.username || '?';
         const face = el('span', 'recent-streamer-face' + (s.live ? ' is-live' : ''), shown.charAt(0).toUpperCase());
         face.setAttribute('role', 'button'); face.tabIndex = 0; face.title = shown + ': open menu';
@@ -1973,19 +2034,14 @@ function renderRecentlyOnline(containerId, streamers, append) {
         if (s.subject) name.dataset.ovSubject = s.subject;
         const when = el('span', 'streamer-group-last-online' + (s.live ? ' is-live' : ''), s.live ? 'Live now' : timeAgo(s.last_online_at));
         if (!s.live) when.title = 'Last live ' + timeAgo(s.last_online_at);
-        // The name has its line to itself and wraps before it is ever cut; "Live now" or when they were last live goes on
-        // the line under it with their usual time (owner, 2026-11-11: "@Matic…" beside a Live now chip).
         const meta = el('span', 'recent-streamer-meta');
         meta.append(when);
         if (facts.usual_time) meta.append(el('span', 'recent-streamer-usual', facts.usual_time));
-        // The name on a line of its own, so what it wears (a hat, a badge: items.js puts them just before it) sits beside it.
         const line = el('span', 'recent-streamer-line');
         line.append(name);
         who.append(line, meta);
         head.append(face, who);
         card.append(head);
-        // This week, as even tiles: a number and what it counts. One with nothing to say is not drawn; the rest share
-        // the row, so a card with one number is not a card with two holes.
         const stats = el('div', 'recent-streamer-stats');
         const stat = (icon, value, unit, label) => {
             if (!value) return;
@@ -1996,7 +2052,6 @@ function renderRecentlyOnline(containerId, streamers, append) {
             stats.append(n);
         };
         stat('fa-tower-broadcast', facts.streams_this_week || '', Number(facts.streams_this_week) === 1 ? 'stream' : 'streams', 'Streams this week');
-        // Whole hours from ten up ("15 h", not "15.3 h"): a number that fits its tile at a phone's width (2026-11-11).
         const hrs = Number(facts.hours_this_week) || 0;
         stat('fa-clock', hrs ? (hrs >= 10 ? Math.round(hrs) : hrs) + ' h' : '', 'live', `Hours live this week: ${hrs}`);
         stat('fa-fire', facts.days_in_a_row >= 3 ? facts.days_in_a_row + ' d' : '', 'in a row', 'Days in a row');
@@ -2024,26 +2079,23 @@ function renderRecentlyOnline(containerId, streamers, append) {
         card.append(about);
         const history = el('div', 'recent-streamer-history');
         for (const h of (facts.streams || []).slice(0, 2)) {
-            const replay = !h.is_live && h.vod_id;
-            // What was recorded, said on the picture: the replay's own length, "0:32 of 9:34" when only part of the
-            // stream was (Maticus, 2026-11-17: two tiles said Replay and opened one 32-second part), and "Not
-            // recorded" when Media has nothing for it. Not knowing (Media slow) claims neither.
-            const unrecorded = !h.is_live && h.recorded === false;
+            const didntStart = !h.is_live && h.didnt_start === true;
+            const replay = !h.is_live && h.vod_id && !didntStart;
+            // Distinguish verified partial replays, absent recordings and unknown Media state.
+            const unrecorded = !h.is_live && h.recorded === false && !didntStart;
             const len = Number(h.length_seconds) || 0, rec = Number(h.recorded_seconds) || 0;
             const partial = replay && rec > 0 && len - rec > 30 && rec < len * 0.9;
-            const row = el('a', 'recent-stream-row' + (h.is_live ? ' is-live' : '') + (unrecorded ? ' is-unrecorded' : ''));
-            row.href = replay ? videoHref('vod', h.vod_id) : channelHref;
-            // 11-20: a replay its streamer (or a moderator) deleted is not "Not recorded".
+            const row = el(didntStart ? 'div' : 'a', 'recent-stream-row' + (h.is_live ? ' is-live' : '') + (unrecorded || didntStart ? ' is-unrecorded' : ''));
+            if (!didntStart) row.href = replay ? videoHref('vod', h.vod_id) : channelHref;
             const removed = unrecorded && (h.replay_removed === 'streamer' || h.replay_removed === 'moderator') ? h.replay_removed : null;
-            if (removed) row.title = removed === 'streamer' ? 'The streamer deleted this replay' : 'This replay was removed';
+            if (didntStart) row.title = 'This stream never started: no picture or sound reached OpenVibe';
+            else if (removed) row.title = removed === 'streamer' ? 'The streamer deleted this replay' : 'This replay was removed';
             else if (unrecorded) row.title = 'This stream was not recorded';
             else if (partial) row.title = `Only ${formatDuration(rec)} of this ${formatDuration(len)} stream was recorded`;
-            // A picture on every one: the replay's own, else the one Live can make from the recording, else a mark
-            // that says what it is. Never an empty box.
             const thumb = el('span', 'recent-stream-thumb');
             const made = replay ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
             const src = _sgThumbSrc(h.thumbnail_url) || made;
-            const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
+            const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : didntStart ? 'fa-video-slash' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
             if (src) {
                 const img = el('img');
                 img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
@@ -2054,19 +2106,16 @@ function renderRecentlyOnline(containerId, streamers, append) {
             } else blank();
             const span = (n) => (n ? ' · ' + formatDuration(n) : '');
             const tag = h.is_live ? 'Live' + span(len)
-                // Short enough for a phone's 100 px thumbnail (11-20: "Replay deleted by the streamer · 18:08" took four lines there
-                // and its first word was clipped).
+                : didntStart ? "Didn't start"
                 : removed ? (removed === 'streamer' ? 'Deleted by streamer' : 'Replay removed') + span(len)
                 : unrecorded ? 'Not recorded' + span(len)
-                    : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec || len))
+                    : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec))
                         : 'Stream' + span(len);
             thumb.append(el('span', 'recent-stream-tag', tag));
             row.append(thumb, el('span', 'recent-stream-title', h.title || 'Stream'));
             history.append(row);
         }
-        // Nothing of theirs to show this week (no numbers, no rows: 12-15, the owner: "looks dumb empty like this … needs
-        // something at least"): their channel slots as rows of the same shape, each opening that slot; with none, the way
-        // to their channel.
+        // Fall back to slots or the channel itself when there are no recent rows.
         if (!history.childElementCount) {
             for (const ms of (s.managed_streams || []).filter((m) => m && m.title).slice(0, 2)) {
                 const row = el('a', 'recent-stream-row is-slot');
@@ -2091,11 +2140,6 @@ function renderRecentlyOnline(containerId, streamers, append) {
     homeDecorateNames(container);
 }
 
-/**
- * Names wear what their people wear (12-15, the owner: "name effects and equipped stuff and all that other stuff needs to
- * apply to names all throughout"): openvibe-shared items.js gives each [data-ov-subject] name its effect, hat, badge and
- * particles from OpenVibe.Inventory. Loaded once, the first time names with a subject are on the page.
- */
 // A person's name element wears their items (12-16): data-ov-subject when the object carries the subject,
 // else data-ov-user with the username (shared 4.457.0's navbar dresses both).
 function _ovNameAttr(person, username) {
@@ -2457,7 +2501,7 @@ function streamCardHTML(s, isLive) {
                 ${ovLabelChips(s)}
                 <div class="stream-card-streamer">
                     ${_avatarSpan(s.avatar_url, s.username, s.profile_color)}
-                    ${s.username || s.display_name ? `@<span${_ovNameAttr(s)}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
+                    ${s.username || s.display_name ? `<span${_ovNameAttr(s)}${s.username ? ` title="@${esc(s.username)}"` : ''}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
                     ${endedAgo}
                 </div>
                 ${(isLive && s.description) ? `<div class="stream-card-desc" title="Click to expand" onclick="event.preventDefault();event.stopPropagation();this.classList.toggle('expanded')">${esc(s.description)}</div>` : ''}
@@ -3072,12 +3116,12 @@ function _renderHomeStar(data) {
         </div>
         <div class="star-card-border">
             <div class="star-card${isLive ? ' is-live' : ''}">
+                ${isLive ? '<span class="star-live-pill">LIVE</span>' : ''}
                 <div class="star-petals" aria-hidden="true"><span>🌸</span><span>🌸</span><span>✨</span><span>🌸</span><span>✨</span><span>🌸</span></div>
                 <div class="star-avatar-wrap">
                     <div class="star-avatar-glow" aria-hidden="true"></div>
                     <div class="star-avatar-ring" aria-hidden="true"></div>
                     <a class="star-avatar" href="${esc(path)}" onclick="return handleLinkClick(event, '${esc(path)}')" style="${s.profile_color ? `background:${esc(s.profile_color)}` : ''}">${avatar}</a>
-                    ${isLive ? '<span class="star-live-pill">LIVE</span>' : ''}
                     <span class="star-badge"><i class="fa-solid fa-star" aria-hidden="true"></i> Star</span>
                 </div>
                 <div class="star-body">

@@ -273,8 +273,19 @@ async function heroStats(timing) {
 // ── GET /api/home/featured ──────────────────────────────────────────
 // The stream the home page opens on. Everyone live, busiest first, and the pick moves along that
 // list every few minutes so a small stream gets its turn while the busy one is still one click
-// away. `?not=<id>` asks for the next one after that stream (the reader pressed Next).
+// away. Repeat reads pin the watched stream with `?current=<id>`; `?not=<id>` advances to the next stream.
 const FEATURED_ROTATE_MS = 4 * 60 * 1000;
+const FEATURED_MOMENT_MAX_AGE = 5 * 60 * 1000;
+function featuredMoment(m, now = Date.now()) {
+    if (!m) return null;
+    const raw = m.captured_at || m.created_at;
+    const normalized = typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)
+        ? raw.replace(' ', 'T') + 'Z' : raw;
+    const ms = new Date(normalized).getTime();
+    if (!raw || !Number.isFinite(ms) || ms > now || now - ms > FEATURED_MOMENT_MAX_AGE) return null;
+    const text = db.publicMemoryText(m.description);
+    return text ? { description: text, captured_at: new Date(ms).toISOString(), thumbnail_url: m.thumbnail_url || null } : null;
+}
 router.get('/featured', async (req, res) => {
     res.set('Cache-Control', 'public, max-age=10');
     try {
@@ -286,11 +297,13 @@ router.get('/featured', async (req, res) => {
         if (!live.length) return res.json({ stream: null, count: 0 });
         await require('../streaming/viewer-totals').attach(live);   // the same count as the studio and Live Now
         let idx = Math.floor(Date.now() / FEATURED_ROTATE_MS) % live.length;
+        const current = parseInt(req.query.current, 10);
+        const currentAt = current > 0 ? live.findIndex((s) => Number(s.id) === current) : -1;
         const not = parseInt(req.query.not, 10);
-        if (not && live.length > 1) {
-            const at = live.findIndex((s) => s.id === not);
+        if (not > 0 && live.length > 1) {
+            const at = live.findIndex((s) => Number(s.id) === not);
             if (at >= 0) idx = (at + 1) % live.length;
-        }
+        } else if (currentAt >= 0) idx = currentAt;
         const pick = live[idx];
         const { publicStream } = require('../web/serializers');
         const stream = publicStream(pick);
@@ -305,9 +318,7 @@ router.get('/featured', async (req, res) => {
         } else stream.endpoint = null;
         let moment = null;
         try {
-            const m = await db.getLatestStreamMemory(pick.id);
-            const text = m && db.publicMemoryText(m.description);
-            if (text) moment = { description: text, captured_at: m.captured_at || m.created_at || null, thumbnail_url: m.thumbnail_url || null };
+            moment = featuredMoment(await db.getLatestStreamMemory(pick.id));
         } catch { /* */ }
         // The one-line "Now:" above the chat preview: the stream's short AI overview, else the Rundown topic
         // its live desk is discussing now. A missing desk/topic never holds up the card.
@@ -324,7 +335,7 @@ router.get('/featured', async (req, res) => {
         const overviewShort = String(pick.ai_overview_short || '').trim();
         const now = overviewShort ? { kind: 'overview', text: overviewShort.slice(0, 240) }
             : topic ? { kind: 'topic', text: topic.title } : null;
-        res.json({ stream, moment, topic, now, count: live.length, index: idx, next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
+        res.json({ stream, moment, topic, now, count: live.length, index: idx, ...(current > 0 ? { current_live: currentAt >= 0 } : {}), next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
     } catch (err) {
         res.status(500).json({ error: 'featured unavailable' });
     }
@@ -338,7 +349,8 @@ router.get('/featured', async (req, res) => {
 // a device/viewer gate, not something this public route can verify). A signed-in viewer's Network
 // token is passed to Chat so its block filter applies; anonymous and API-token callers get the
 // anonymous room. Responses are per-viewer and never public-cached. Fail-soft: Chat away →
-// `available: false`, no lines.
+// `available: false`, no lines. A known policy denial also returns `withheld: true` so a
+// preview that was already open can remove its previously displayed lines, not retain them.
 function _isAdultStream(s, channel) {
     if (!s) return false;
     if (s.is_nsfw === true || Number(s.is_nsfw) === 1) return true;
@@ -359,7 +371,7 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
         // The channel's admin force_nsfw is authoritative and is not on getStreamById's row: load it before
         // deciding, so a channel forced 18+ after go-live still never reaches Chat.
         const channel = stream.user_id != null ? await db.getChannelByUserId(stream.user_id) : null;
-        if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, messages: [] });
+        if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, withheld: true, messages: [] });
         const viewerToken = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
         const out = await featuredChat.recent(stream, { limit, viewerToken });
         res.json({ stream_id: streamId, live: true, ...out });
@@ -617,7 +629,7 @@ async function buildPulse() {
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
-        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.newPeaks && pulse.newPeaks.best, pulse.watchingNow && pulse.watchingNow.busiest]);
+        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.mostFollowedNewChannel, pulse.newPeaks && pulse.newPeaks.best, pulse.watchingNow && pulse.watchingNow.busiest]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }

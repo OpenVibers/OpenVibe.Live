@@ -61,7 +61,8 @@ const ctx = {
     switchToDVR: (t, part = null) => calls.push([Math.round(t * 10) / 10, part ? part.vodId : 'rec']),
 };
 vm.createContext(ctx);
-vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrNudge', '_dvrForward', '_dvrPartEnded', 'updateDVRUI'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrNudge', '_dvrForward', '_dvrPartEnded', '_dvrObjectElapsedMs', '_dvrGapAt', '_dvrGapPaint', 'updateDVRUI'].map(extract).join('\n'), ctx);
+vm.runInContext(src.slice(src.indexOf('const _DVR_GAP_WORDS'), src.indexOf('\n', src.indexOf('const _DVR_GAP_WORDS')) + 1), ctx);
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, a + ' is not ' + b);
 const set = (state) => vm.runInContext('var dvrState = ' + JSON.stringify({ partEnds: {}, ...state }) + ';', ctx);
@@ -378,6 +379,38 @@ assert.deepStrictEqual(calls.pop(), [0, 6030], 'a click there goes on to the nex
         assert.strictEqual(r.earlier[0].src, 'https://media.test/v/7074/master.m3u8', why + ': the URL is still the one the history gave');
         assert.strictEqual(r.span.start, 2.4, why + ': it stays on the bar');
     }
+
+    // D25: the reconnect completes during replay. The next live receiver is saved for Go live,
+    // and cannot replace the replay source or reset its cursor while it is on screen.
+    set({ active: true, isLive: false, duration: 300, seekable: true, earlier: [], activeAt: 0 });
+    vm.runInContext(['_attachSfuLiveStream', 'jumpToLive'].map(extract).join('\n'), ctx);
+    ctx.playerType = 'webrtc';
+    ctx._destroyDvrHls = () => {};
+    ctx.console = { log() {} };
+    const freshLive = { id: 'new receiver' };
+    const previousLive = { id: 'closed receiver' };
+    ctx.dvrState.savedSrcObject = previousLive;
+    const replay = 'https://media.test/v/7074/replay.mp4';
+    Object.assign(video, {
+        srcObject: null, src: replay, style: {}, currentTime: 123,
+        removeAttribute(name) { delete this[name]; }, play: async () => {},
+    });
+    live = 400;
+    ctx.updateDVRUI();
+    const replayBar = els['dvr-progress-fill'].style.width;
+    ctx._attachSfuLiveStream(video, freshLive);
+    ctx.updateDVRUI();
+    assert.equal(video.src, replay);
+    assert.equal(video.srcObject, null);
+    assert.equal(video.currentTime, 123);
+    assert.equal(els['dvr-progress-fill'].style.width, replayBar);
+    assert.equal(els['dvr-time-display'].hidden, false);
+    assert.equal(ctx.dvrState.isLive, false);
+    ctx.jumpToLive();
+    assert.equal(video.src, undefined);
+    assert.strictEqual(video.srcObject, freshLive);
+    assert.equal(els['dvr-progress-fill'].style.width, '100%');
+    assert.equal(els['dvr-time-display'].hidden, true);
 
     console.log('player dvr parts: ok');
 })().catch((e) => { console.error(e); process.exit(1); });

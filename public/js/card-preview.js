@@ -54,12 +54,47 @@
     let current = null;           // { card, video, bar, hls }
     let restTimer = 0;
 
+    /** The card's view-store ref (`data-ov-view="service:kind:id"`), or null. */
+    function viewRefOf(card) {
+        const raw = card && card.getAttribute ? card.getAttribute('data-ov-view') : '';
+        if (!raw) return null;
+        const s = String(raw);
+        const a = s.indexOf(':');
+        const b = a < 0 ? -1 : s.indexOf(':', a + 1);
+        if (a <= 0 || b <= a + 1 || b >= s.length - 1) return null;
+        const ref = { service: s.slice(0, a), kind: s.slice(a + 1, b), id: s.slice(b + 1) };
+        const site = card.getAttribute('data-ov-view-site');
+        if (site) ref.site = site;
+        const creator = card.getAttribute('data-ov-view-creator');
+        if (creator) ref.creator = creator;
+        return ref;
+    }
+    /** A playing card preview is a preview view in OpenVibe's two-count store (plan views, step 3): tick played seconds. */
+    function startPreviewViews(entry, video) {
+        if (entry.ov) return;
+        const ref = viewRefOf(entry.card);
+        const api = window.OpenVibeViews;
+        if (!ref || !api || typeof api.preview !== 'function') return;
+        const dur = Number(video.duration);
+        entry.ov = api.preview(ref, Number.isFinite(dur) && dur > 0 ? dur : undefined);
+        entry.ovLast = Number(video.currentTime) || 0;
+    }
+    /** Only a looping preview jumping from near its end to near its start wrapped; a seek or HLS reset did not play. */
+    function isLoopWrap(video, prev, t) {
+        if (!video.loop) return false;
+        const dur = Number(video.duration);
+        if (!Number.isFinite(dur) || dur <= 0) return false;
+        const slack = Math.min(1, Math.max(0.25, dur * 0.2));
+        return prev >= dur - slack && t <= slack;
+    }
+
     function stop() {
         clearTimeout(restTimer);
         const c = current;
         current = null;
         if (!c) return;
         c.card.classList.remove('is-previewing');
+        if (c.ov) { try { c.ov.stop(); } catch { /* */ } c.ov = null; }
         try { c.video.pause(); } catch { /* */ }
         if (c.hls) { try { c.hls.destroy(); } catch { /* */ } }
         // Let the fade run before the video leaves (the picture is underneath the whole time).
@@ -100,9 +135,45 @@
                 if (video.duration) bar.style.setProperty('--p', String(Math.min(1, video.currentTime / video.duration)));
             });
         }
-        const entry = { card, video, bar, hls: null };
+        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0, seeking: false, played: false };
         current = entry;
-        video.addEventListener('playing', () => { if (current === entry) card.classList.add('is-previewing'); }, { once: true });
+        video.addEventListener('playing', () => {
+            if (current !== entry) return;
+            entry.played = true;
+            card.classList.add('is-previewing');
+            startPreviewViews(entry, video);
+        });
+        // A seek (including a short forward jump or a seek from near the end to near the start) moves the playhead
+        // without playing: reset the baseline on the element's seek events and never count time while seeking.
+        // A real Chromium loop also fires seeking/seeked while resetting to zero: count the remaining tail of the
+        // loop (up to the video's end) before resetting, so a full loop still ticks its whole played duration.
+        const seekReset = () => {
+            if (current !== entry) return;
+            entry.ovLast = Number(video.currentTime) || 0;
+        };
+        video.addEventListener('seeking', () => {
+            if (current !== entry) return;
+            // A loop's own seeking event is indistinguishable from an explicit seek to zero (and played ranges are
+            // cumulative across loops), so omit the ambiguous tail: the next loop counts its own played seconds.
+            entry.seeking = true;
+            entry.ovLast = Number(video.currentTime) || 0;
+        });
+        video.addEventListener('seeked', () => {
+            if (current !== entry) return;
+            entry.seeking = false;
+            seekReset();
+        });
+        video.addEventListener('timeupdate', () => {
+            if (current !== entry || !entry.played) return;   // a pre-play timeupdate never opens a preview view
+            if (!entry.ov) { startPreviewViews(entry, video); if (!entry.ov) return; }
+            const t = Number(video.currentTime) || 0;
+            if (video.seeking || entry.seeking) { entry.ovLast = t; return; }
+            let delta = t - entry.ovLast;
+            if (delta < 0) delta = isLoopWrap(video, entry.ovLast, t) ? t : 0;
+            else if (delta > 2) delta = 0;                         // a forward seek without seek events, not played time
+            entry.ovLast = t;
+            if (delta > 0) { try { entry.ov.tick(delta); } catch { /* counting is optional */ } }
+        });
         video.addEventListener('error', () => { if (current === entry) stop(); }, { once: true });
         // Under the badges: right after the picture, so LIVE and the length stay on top.
         const img = thumb.querySelector(':scope > img');

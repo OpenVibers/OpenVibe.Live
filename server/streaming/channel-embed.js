@@ -1,5 +1,8 @@
 'use strict';
 
+const { applyStandaloneCsp } = require('../web/standalone-csp');
+const escHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
 // Snapshot of Network /api/frame nav hosts (2026-11-08), plus the wildcard host rule.
 const FALLBACK_SITES = [
     'https://openvibe.live', 'https://openvibe.community', 'https://openvibe.chat', 'https://openvibe.video',
@@ -48,8 +51,8 @@ const LOADER_CSS = '.player-loader-shell{position:absolute;inset:0;display:grid;
     + '@media (max-width:360px),(max-height:200px){.player-loader-shell{padding:10px}.player-loader-title{font-size:14px}.player-loader-brief,.player-loader-hint{display:none}}'
     + '@media (prefers-reduced-motion:reduce){.player-loader-title{animation:none}}';
 function html(origins = FALLBACK_SITES) {
-    const originData = JSON.stringify(origins.filter((o) => o !== "'self'")).replace(/</g, '\\u003c');
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Live channel</title><style>*{box-sizing:border-box}${LOADER_CSS}html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui;overflow:hidden}#video-container{position:relative;display:grid;place-items:center}#video-canvas,#video-element{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}.video-placeholder{position:absolute;inset:0;z-index:1}.badge{position:absolute;top:10px;left:10px;background:#e11d48;border-radius:4px;padding:3px 7px;font-size:11px;font-weight:700;z-index:5}#offline{display:none;text-align:center;padding:24px}#offline img{width:64px;height:64px;border-radius:50%;object-fit:cover}#offline strong{display:block;margin-top:12px}#gate{display:none;position:absolute;inset:0;z-index:10;background:#111;place-content:center;text-align:center;padding:22px}#gate button{padding:10px 16px}.player-internals{display:none!important}</style></head><body><main id="video-container" class="video-container"><div class="video-placeholder" style="display:none"></div><canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline muted autoplay style="display:none"></video><span id="live" class="badge" hidden>LIVE</span><div id="offline"></div><section id="gate"><h2>18+ content</h2><p>You must be 18 or older to view this stream.</p><button id="continue">I'm 18+ — Continue</button></section><div class="player-internals" aria-hidden="true"><button id="btn-play-pause"></button><button id="btn-volume" class="volume"></button><input id="volume-slider" type="range" value="75"><button id="btn-fullscreen"></button><button id="btn-clip"></button></div></main><script>window.__OV_EMBED_ORIGINS=${originData};window.OVChannelEmbedForceMuted=true</script><script src="/js/dvr-time.js" defer></script><script src="/js/stream-player.js" defer></script><script src="/js/channel-embed.js" defer></script></body></html>`;
+    const originData = escHtml(JSON.stringify(origins.filter((o) => o !== "'self'")));
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Live channel</title><style>*{box-sizing:border-box}${LOADER_CSS}html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui;overflow:hidden}#video-container{position:relative;display:grid;place-items:center}#video-canvas,#video-element{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}.video-placeholder{position:absolute;inset:0;z-index:1}.badge{position:absolute;top:10px;left:10px;background:#e11d48;border-radius:4px;padding:3px 7px;font-size:11px;font-weight:700;z-index:5}#offline{display:none;text-align:center;padding:24px}#offline img{width:64px;height:64px;border-radius:50%;object-fit:cover}#offline strong{display:block;margin-top:12px}#gate{display:none;position:absolute;inset:0;z-index:10;background:#111;place-content:center;text-align:center;padding:22px}#gate button{padding:10px 16px}.player-internals{display:none!important}</style></head><body><main id="video-container" class="video-container" data-ov-embed-origins="${originData}"><div class="video-placeholder" style="display:none"></div><canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline muted autoplay style="display:none"></video><span id="live" class="badge" hidden>LIVE</span><div id="offline"></div><section id="gate"><h2>18+ content</h2><p>You must be 18 or older to view this stream.</p><button id="continue">I'm 18+ — Continue</button></section><div class="player-internals" aria-hidden="true"><button id="btn-play-pause"></button><button id="btn-volume" class="volume"></button><input id="volume-slider" type="range" value="75"><button id="btn-fullscreen"></button><button id="btn-clip"></button></div></main><script src="/js/dvr-time.js" defer></script><script src="/js/stream-player.js" defer></script><script src="/js/channel-embed.js" defer></script></body></html>`;
 }
 async function page(req, res) {
     const username = String(req.params.username || '').replace(/^@/, '');
@@ -57,8 +60,10 @@ async function page(req, res) {
     const db = require('../db/database');
     const channel = await db.getChannelByUsername(username).catch(() => null) || await db.getUserByUsername(username).catch(() => null);
     if (!channel) return res.sendStatus(404);
-    res.set('Content-Security-Policy', `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors ${(await frameSites()).join(' ')}; base-uri 'none'; form-action 'none'`);
-    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html').send(html(await frameSites()));
+    const origins = await frameSites();
+    res.set('Content-Security-Policy', `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors ${origins.join(' ')}; base-uri 'none'; form-action 'none'`);
+    applyStandaloneCsp(res, 'embed');
+    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html').send(html(origins));
 }
 /**
  * A stream's popout (12-02, the owner: "a popout version of the stream … not include any of the chat or page javascript
@@ -69,11 +74,10 @@ async function page(req, res) {
  * Any page may frame it, and a browser source loads it on its own.
  */
 const SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,39}$/;
-const escHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const VOLUME_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9z"/><path class="pv-wave" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path class="pv-x" d="M16 9l5 6M21 9l-5 6"/></svg>';
 function popoutHtml({ username, slot = null, title = '' }) {
     const label = slot ? `${username}/${slot.slug || slot.id}` : username;
-    const cfg = JSON.stringify({ username, slotId: slot ? slot.id : null, label: `@${label}` }).replace(/</g, '\\u003c');
+    const cfg = escHtml(JSON.stringify({ username, slotId: slot ? slot.id : null, label: `@${label}` }));
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escHtml(title || `@${label}`)} · OpenVibe Live</title>`
         + '<style>*{box-sizing:border-box}' + LOADER_CSS + 'html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui,sans-serif;overflow:hidden}'
         + '#video-container{position:relative;display:grid;place-items:center}#video-canvas,#video-element{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}'
@@ -92,14 +96,14 @@ function popoutHtml({ username, slot = null, title = '' }) {
         + '.pv-fill #video-canvas,.pv-fill #video-element{object-fit:cover}'
         + 'html.pv-clear,.pv-clear body,.pv-clear #video-container{background:transparent}'
         + '@media (prefers-reduced-motion:reduce){.pv{transition:none}}</style></head>'
-        + '<body><main id="video-container" class="video-container"><div class="video-placeholder" style="display:none"></div>'
+        + `<body><main id="video-container" class="video-container" data-ov-popout="${cfg}"><div class="video-placeholder" style="display:none"></div>`
         + '<canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline autoplay style="display:none"></video>'
         + '<p id="offline" hidden></p>'
         + '<section id="gate" hidden><h2>18+ content</h2><p>You must be 18 or older to view this stream.</p><button id="continue" type="button">I\'m 18+, continue</button></section>'
         + '<div class="player-internals" aria-hidden="true"><button id="btn-play-pause"></button><button id="btn-volume" class="volume"></button><input id="volume-slider" type="range" value="75"><button id="btn-fullscreen"></button><button id="btn-clip"></button></div>'
         + '</main>'
         + `<div class="pv" id="pv" role="group" aria-label="Volume"><button type="button" id="pv-mute" aria-label="Mute">${VOLUME_ICON}</button><input id="pv-vol" type="range" min="0" max="100" step="1" value="75" aria-label="Volume"></div>`
-        + `<script>window.__OV_POPOUT=${cfg}</script><script src="/js/dvr-time.js" defer></script><script src="/js/stream-player.js" defer></script><script src="/js/stream-popout.js" defer></script></body></html>`;
+        + `<script src="/js/dvr-time.js" defer></script><script src="/js/stream-player.js" defer></script><script src="/js/stream-popout.js" defer></script></body></html>`;
 }
 async function popout(req, res) {
     const username = String(req.params.username || '').replace(/^@/, '');
@@ -116,6 +120,7 @@ async function popout(req, res) {
         if (!slot) return res.sendStatus(404);
     }
     res.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors *; base-uri 'none'; form-action 'none'");
+    applyStandaloneCsp(res, 'popout');
     res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html')
         .send(popoutHtml({ username: user.username, slot, title: slot ? slot.title : (user.display_name || user.username) }));
 }
