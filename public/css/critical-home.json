@@ -52,8 +52,6 @@
   ".hero-philosophy-link:hover",
   ".hero-philosophy-links",
   ".hero-quip",
-  ".hero-rotate",
-  ".hero-rotate-wrap",
   ".hero-slogan-timer",
   ".hero-stat > i",
   ".hero-stat--clickable",
@@ -103,6 +101,13 @@
   ".home-topics::-webkit-scrollbar",
   ".home-topics[hidden]",
   ".section-header:has(+ #stream-grid-live:not(:has(.stream-card:not(.is-featured))):has(.stream-card))",
-  ".section-kicker"
+  ".section-kicker",
+  ".hero-net",
+  ".hero-net a",
+  ".hero-net b",
+  ".hero-net a:hover",
+  ".hero-net .hn-here",
+  ".hero-net .hn-here::before",
+  ".hero-net .hn-more"
  ]
 }
