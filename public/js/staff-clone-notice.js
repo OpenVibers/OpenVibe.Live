@@ -3,16 +3,33 @@
     'use strict';
     const path = '/api/ai-viewers/clone-notice';
     let active = null;
+    let expected = '';
+    let parked = false;
 
-    async function sync(userId) {
-        // Cancel the previous account's request AND ignore its response if it already crossed the wire.
+    function clear() {
+        // Discard the old DOM and abort the request even if the browser is about to freeze this page.
         active?.abort();
+        active = null;
+        document.getElementById('live-staff-clone-notice')?.remove();
+    }
+
+    function foreground() {
+        // A second, separately focused window may still leave this document visible.
+        return !parked && !document.hidden && document.hasFocus();
+    }
+
+    function sync(userId) {
+        clear();
+        expected = String(userId || '');
+        return revalidate();
+    }
+
+    async function revalidate() {
+        // The visible/focus/pageshow events can arrive together. Only revalidate once per return.
+        const mount = document.getElementById('app');
+        if (active || !foreground() || !mount || !/^[1-9][0-9]*$/.test(expected)) return;
         const controller = new AbortController();
         active = controller;
-        document.getElementById('live-staff-clone-notice')?.remove();
-        const mount = document.getElementById('app');
-        const expected = String(userId || '');
-        if (!mount || !/^[1-9][0-9]*$/.test(expected)) return;
         const options = {
             credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
             signal: controller.signal, headers: { 'X-OV-Expected-Account': expected },
@@ -21,7 +38,7 @@
             const response = await fetch(path, options);
             if (!response.ok) return;
             const body = await response.json();
-            if (active !== controller || controller.signal.aborted || !body.notice?.id) return;
+            if (active !== controller || controller.signal.aborted || !foreground() || !body.notice?.id) return;
 
             if (!document.getElementById('live-staff-clone-notice-style')) {
                 const styles = document.createElement('link');
@@ -42,7 +59,7 @@
             button.className = 'btn btn-outline btn-sm';
             button.textContent = 'Dismiss';
             button.addEventListener('click', async () => {
-                if (active !== controller || controller.signal.aborted) return;
+                if (active !== controller || controller.signal.aborted || !foreground()) return;
                 button.disabled = true;
                 try {
                     const result = await fetch(path + '/dismiss', {
@@ -62,6 +79,19 @@
             mount.insertBefore(box, mount.querySelector(':scope > .page'));
         } catch { /* No notice on unavailable, expired session, or an account switch. */ }
     }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) clear();
+        else revalidate();
+    });
+    window.addEventListener('blur', clear);
+    window.addEventListener('focus', revalidate);
+    window.addEventListener('pagehide', () => { parked = true; clear(); });
+    window.addEventListener('pageshow', event => {
+        if (!event.persisted) return;
+        parked = false;
+        revalidate();
+    });
 
     window.LiveStaffCloneNotice = { sync };
 })();

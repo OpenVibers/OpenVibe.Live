@@ -23,7 +23,7 @@ const html = `<!doctype html><meta name="viewport" content="width=device-width,i
 <main id="app"><div id="fixture-page" class="page">Live fixture</div></main><script src="/js/staff-clone-notice.js" defer></script>`;
 
 const notices = new Map([[4, 'notice-a'], [5, 'notice-b']]);
-const dismissals = [];
+const dismissals = [], reads = [];
 let hold = null, holdNext = false;
 const send = (res, notice) => {
     res.writeHead(200, { 'Cache-Control': 'private, no-store', 'Content-Type': 'application/json' });
@@ -32,6 +32,7 @@ const send = (res, notice) => {
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(html); return; }
+    if (url.pathname === '/peer') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<!doctype html>Other tab'); return; }
     if (url.pathname === '/js/staff-clone-notice.js') { res.writeHead(200, { 'Content-Type': 'application/javascript' }); res.end(client); return; }
     if (url.pathname === '/css/staff-clone-notice.css') { res.writeHead(200, { 'Content-Type': 'text/css' }); res.end(css); return; }
     if (url.pathname === '/test-session') {
@@ -42,7 +43,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (!url.pathname.startsWith('/api/ai-viewers/clone-notice')) { res.writeHead(404); res.end(); return; }
     const owner = Number(/\btest_account=(\d+)(?:;|$)/.exec(req.headers.cookie || '')?.[1]);
-    if (!owner || String(owner) !== req.headers['x-ov-expected-account'] || req.headers.authorization) {
+    const expected = req.headers['x-ov-expected-account'];
+    if (req.method === 'GET') reads.push({ owner, expected });
+    if (!owner || String(owner) !== expected || req.headers.authorization) {
         res.writeHead(403); res.end(); return;
     }
     const notice = notices.get(owner);
@@ -63,10 +66,10 @@ const server = http.createServer(async (req, res) => {
     }
     send(res, notice);
 });
-const until = async fn => {
+const until = async (fn, message = 'browser assertion timed out') => {
     const stop = Date.now() + 5000;
     do { if (await fn()) return; await new Promise(resolve => setTimeout(resolve, 15)); } while (Date.now() < stop);
-    assert.fail('browser assertion timed out');
+    assert.fail(message);
 };
 
 (async () => {
@@ -75,8 +78,13 @@ const until = async fn => {
     try {
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
         browser = await harness.launch({ tmpDir: dir });
-        const tab = await harness.openPage(browser, await browser.newContext(), { width: 390, height: 700 });
-        await tab.goto('http://127.0.0.1:' + server.address().port + '/');
+        const context = await browser.newContext();
+        const tab = await harness.openPage(browser, context, { width: 390, height: 700 });
+        const base = 'http://127.0.0.1:' + server.address().port;
+        await tab.goto(base + '/');
+        await tab.send('Page.bringToFront');
+        await until(() => tab.evaluate('document.hasFocus()'));
+        const shown = () => tab.evaluate("!!document.querySelector('#live-staff-clone-notice')");
         await tab.evaluate('LiveStaffCloneNotice.sync(null)');
         assert.equal(await tab.evaluate("document.querySelector('#live-staff-clone-notice')"), null);
 
@@ -126,8 +134,68 @@ const until = async fn => {
         await until(() => dismissals.length === 2);
         assert.deepEqual(dismissals.at(-1), { owner: 5, id: 'notice-b' }, 'late response did not replace the new account notice');
         assert.equal(notices.get(4), 'notice-after');
+        // Leave the first SPA alive while a second page in the same profile changes the cookie.
+        // It does not call the first page's auth hook or change its displayed account ID.
+        await tab.evaluate("fetch('/test-session?id=4').then(() => LiveStaffCloneNotice.sync(4))");
+        assert.ok(await shown());
+        const other = await harness.openPage(browser, context);
+        await other.goto(base + '/peer');
+        await other.send('Page.bringToFront');
+        // Some Chrome headless shells keep all tabs visible. Model the visibility events on that shell
+        // while still making the change from a real second document sharing the same browser cookie jar.
+        const tabSwitchHides = await tab.evaluate('document.hidden');
+        const foregroundTab = async visible => {
+            await (visible ? tab : other).send('Page.bringToFront');
+            if (!tabSwitchHides) {
+                await tab.evaluate(`Object.defineProperty(document, 'hidden', { configurable: true, value: ${!visible} });
+                    document.dispatchEvent(new Event('visibilitychange'))`);
+            }
+            await until(() => tab.evaluate(visible ? '!document.hidden && document.hasFocus()' : 'document.hidden'));
+        };
+        await foregroundTab(false);
+        assert.equal(await shown(), false, 'remove the private DOM while the original tab is in the background');
+
+        const beforeSwitch = reads.length;
+        await other.evaluate("fetch('/test-session?id=5').then(() => undefined)");
+        await foregroundTab(true);
+        await until(() => reads.length > beforeSwitch, 'a surviving tab must check the current cookie when shown');
+        assert.deepEqual(reads.slice(beforeSwitch), [{ owner: 5, expected: '4' }]);
+        assert.equal(await shown(), false, 'a sibling tab switched accounts; never reuse the old private DOM');
+
+        // A fresh same-account response may render after coming back, but not while the tab is hidden.
+        await foregroundTab(false);
+        await other.evaluate("fetch('/test-session?id=4').then(() => undefined)");
+        holdNext = true;
+        await foregroundTab(true);
+        await until(() => hold);
+        assert.equal(await shown(), false, 'returning to a visible tab still waits for fresh authorization');
+        await foregroundTab(false);
+        hold(); hold = null;
+        await tab.settle({ minMs: 0, quietMs: 30 });
+        assert.equal(await shown(), false, 'a delayed response must not restore the notice while hidden');
+
+        holdNext = true;
+        await foregroundTab(true);
+        await until(() => hold);
+        assert.equal(await shown(), false, 'a second return cannot display the prior hidden response');
+        hold(); hold = null;
+        await until(shown);
+
+        // Exercise the back/forward restore hooks explicitly; the Shared harness disables the browser cache.
+        const beforeCache = reads.length;
+        await tab.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))");
+        assert.equal(await shown(), false, 'remove the private DOM before a document can be cached');
+        await tab.evaluate("window.dispatchEvent(new Event('focus'))");
+        assert.equal(reads.length, beforeCache, 'do not refresh a parked page before pageshow');
+        holdNext = true;
+        await tab.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))");
+        await until(() => hold, 'a back/forward restore must also recheck the current session');
+        assert.equal(await shown(), false, 'cache restore waits for fresh authorization');
+        hold(); hold = null;
+        await until(shown);
+        await other.close();
         await tab.close();
-        console.log('ai-clone-notice-chrome: 390px in-app notice, private cookie, persistent dismissal and both auth races passed');
+        console.log('ai-clone-notice-chrome: 390px, cookie auth without JS token, dismissal, auth races and cross-tab/lifecycle revalidation passed');
     } finally {
         hold?.();
         await browser?.close();
