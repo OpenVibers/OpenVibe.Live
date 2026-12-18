@@ -1,6 +1,6 @@
 -- phase: expand
 -- The last device class for a logical broadcast (Task AA device switch across studio sessions).
--- Keyed by the logical broadcast: the managed stream slot when the stream has one, else the stream id.
+-- Keyed by the logical broadcast: the show's live stream id (not the reusable managed stream slot).
 CREATE TABLE IF NOT EXISTS broadcast_device_state (
     broadcast_key text COLLATE "C" PRIMARY KEY,
     device text COLLATE "C" NOT NULL CHECK (device IN ('desktop', 'phone', 'tablet')),

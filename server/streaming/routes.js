@@ -2943,7 +2943,9 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
             await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), event.device).catch(() => {});
         }
         if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
-        const at = Date.parse(event.timestamp) || Date.now();
+        // The switch record's time is the server's, never the browser's clock.
+        const at = Date.now();
+        event.timestamp = new Date(at).toISOString();
         const sent = await require('../chat/chat-client').event({
             key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
             target: { kind: 'stream', id: stream.id },

@@ -6,12 +6,11 @@
  */
 const KINDS = new Set(['device', 'orientation', 'source', 'reconnect']);
 const DEVICES = new Set(['desktop', 'phone', 'tablet']);
-/** The logical broadcast id used to carry the last device across studio sessions and parts. */
+/** The logical broadcast id: one show's live stream row. A reusable slot carries many shows, so keying by the
+ *  slot would let a new show inherit the last show's device and report a false switch. */
 function broadcastKey(stream) {
-    if (!stream) return null;
-    return stream.managed_stream_id != null && Number(stream.managed_stream_id) > 0
-        ? `m:${Number(stream.managed_stream_id)}`
-        : `s:${Number(stream.id)}`;
+    const id = stream && Number(stream.id);
+    return Number.isFinite(id) && id > 0 ? `s:${id}` : null;
 }
 const ORIENTATIONS = new Set(['portrait', 'landscape']);
 const SOURCES = new Set(['camera', 'screen', 'audio', 'app']);

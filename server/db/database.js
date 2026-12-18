@@ -1522,7 +1522,7 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
     );
 }
 
-/** The last device class recorded for a logical broadcast (Task AA): key is managed slot or stream id. */
+/** The last device class recorded for a logical broadcast (Task AA): key is the show's live stream id. */
 async function getBroadcastDevice(broadcastKey) {
     if (!broadcastKey) return null;
     const row = await get('SELECT device FROM broadcast_device_state WHERE broadcast_key = ?', [String(broadcastKey)]);

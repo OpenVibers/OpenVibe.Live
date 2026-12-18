@@ -97,7 +97,7 @@ const fn = (name) => {
     return src.slice(start, i + 1);
 };
 const serverDevices = new Map();
-const logicalKey = (d) => (d.managed_stream_id != null ? `m:${d.managed_stream_id}` : `s:${d.id}`);
+const logicalKey = (d) => `s:${d.id}`;
 function studio(streamData, { ua, width, height }) {
     const calls = [];
     const browserStore = new Map(); // each browser session has its own storage
@@ -129,27 +129,35 @@ function studio(streamData, { ua, width, height }) {
 const desktopBrowser = studio({ id: 42, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130', width: 1280, height: 720 });
 desktopBrowser.observe(desktopBrowser.ss);
 assert.strictEqual(desktopBrowser.calls.length, 0, 'the first studio session sets the baseline and emits nothing');
-assert.strictEqual(serverDevices.get('m:7'), 'desktop', 'the baseline device is saved server-side by logical broadcast slot');
-// Part two of the same logical broadcast on a phone with its own empty browser storage.
-const phoneBrowser = studio({ id: 43, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 });
+assert.strictEqual(serverDevices.get('s:42'), 'desktop', 'the baseline device is saved server-side by logical broadcast (stream id)');
+// A second studio session on the same logical broadcast, phone with its own empty browser storage.
+const phoneBrowser = studio({ id: 42, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 });
 assert.notStrictEqual(desktopBrowser.browserStore, phoneBrowser.browserStore, 'two independent browser stores');
 assert.strictEqual(phoneBrowser.ss.streamData.broadcast_device, 'desktop', 'the phone reads the last device from the server, not the desktop storage');
 phoneBrowser.observe(phoneBrowser.ss);
 assert.strictEqual(phoneBrowser.calls.length, 1, 'the fresh phone session emits the desktop → phone switch');
-assert.strictEqual(phoneBrowser.calls[0].url, '/api/streams/43/broadcast-event');
+assert.strictEqual(phoneBrowser.calls[0].url, '/api/streams/42/broadcast-event');
 assert.deepStrictEqual({ kind: phoneBrowser.calls[0].body.kind, from: phoneBrowser.calls[0].body.from_device, to: phoneBrowser.calls[0].body.device, orientation: phoneBrowser.calls[0].body.orientation },
     { kind: 'device', from: 'desktop', to: 'phone', orientation: 'portrait' });
 assert.ok(!('name' in phoneBrowser.calls[0].body), 'the browser never supplies the card attribution');
-assert.strictEqual(serverDevices.get('m:7'), 'phone', 'the phone updates the shared server state for the slot');
+assert.strictEqual(serverDevices.get('s:42'), 'phone', 'the phone updates the shared server state for this show');
 assert.strictEqual(desktopBrowser.browserStore.size, 0, 'the desktop store never held device state');
 assert.strictEqual(phoneBrowser.browserStore.size, 0, 'the phone store never needed device state');
-const phoneAgain = studio({ id: 43, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 });
+const phoneAgain = studio({ id: 42, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 });
 phoneAgain.observe(phoneAgain.ss);
 assert.strictEqual(phoneAgain.calls.length, 0, 'a later phone session starts from the remembered phone');
-const desktopAgain = studio({ id: 44, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130', width: 1280, height: 720 });
+const desktopAgain = studio({ id: 42, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130', width: 1280, height: 720 });
 desktopAgain.observe(desktopAgain.ss);
 assert.strictEqual(desktopAgain.calls[0].body.from_device, 'phone');
 assert.strictEqual(desktopAgain.calls[0].body.device, 'desktop');
+// A distinct show on the same reusable slot starts clean: no last device leaks from the previous show and
+// its first studio session is a quiet baseline, never a false switch.
+const newShowPhone = studio({ id: 43, managed_stream_id: 7, protocol: 'webrtc' }, { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 });
+assert.strictEqual(newShowPhone.ss.streamData.broadcast_device, null, 'a new show on the same slot inherits no previous device');
+newShowPhone.observe(newShowPhone.ss);
+assert.strictEqual(newShowPhone.calls.length, 0, 'the new show baseline emits no switch card');
+assert.strictEqual(serverDevices.get('s:43'), 'phone');
+assert.strictEqual(serverDevices.get('s:42'), 'desktop', 'the previous show device is untouched');
 
 // Server module shares the vocabulary and rate limit
 const srv = require('../server/streaming/broadcast-events');
@@ -172,5 +180,6 @@ srv._reset();
 // Server attribution comes from the verified stream owner, not the browser body.
 const routes = fs.readFileSync(path.join(__dirname, '..', 'server/streaming/routes.js'), 'utf8');
 assert.ok(/Attribution is the verified stream owner/.test(routes) && /event\.name = String\(ownerName\)/.test(routes), 'broadcast-event attribution uses the stream owner');
+assert.ok(/const at = Date\.now\(\);\s*event\.timestamp = new Date\(at\)\.toISOString\(\);/.test(routes), 'the switch record uses server time, not the browser clock');
 
-console.log('broadcast-events: device/orientation/source/reconnect detection, both events in one observe, server-side handoff across store-independent studio parts, rate limit and server validation');
+console.log('broadcast-events: device/orientation/source/reconnect detection, both events in one observe, server-side handoff within one show, no leak to a new show on the same slot, server time, rate limit and server validation');
