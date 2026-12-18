@@ -353,6 +353,13 @@ window.OVLiveCaptionsTransport = function (streamId) {
                 return true;
             } catch { return false; }
         },
+        // Captions off (05:06): tell the server to discard queued transcriptions for
+        // this stream instead of publishing them to viewers after the toggle.
+        sendStop() {
+            const ss = getStreamState(streamId);
+            if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
+            try { ss.signalingWs.send(JSON.stringify({ type: 'caption-segment-stop' })); return true; } catch { return false; }
+        },
         onCue(cb) {
             let set = _captionCueListeners.get(streamId);
             if (!set) { set = new Set(); _captionCueListeners.set(streamId, set); }

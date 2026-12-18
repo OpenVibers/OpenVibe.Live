@@ -171,8 +171,10 @@ function makeCtx(extra) {
 
         const sent = [];
         const listeners = new Set();
+        let stops = 0;
         const transport = {
             sendSegment(pcm16, t0_ms) { sent.push([pcm16.length, t0_ms]); return true; },
+            sendStop() { stops++; return true; },
             onCue(cb) { listeners.add(cb); return () => listeners.delete(cb); },
         };
         const srvCues = [];
@@ -190,6 +192,7 @@ function makeCtx(extra) {
         assert.deepEqual([srvCues[0].text, srvCues[0].engine, srvCues[0].engineMs], ['from the server', 'server', 42], 'cue shape with measured latency');
         assert.strictEqual(srv.stats().lastLatencyMs, 42, 'stats carry the server latency');
         srv.stop();
+        assert.strictEqual(stops, 1, 'stop fences the server queue (05:06)');
         for (const cb of [...listeners]) cb({ text: 'late', t0_ms: 0, t1_ms: 1 });
         assert.strictEqual(srvCues.length, 1, 'unsubscribed after stop');
     }

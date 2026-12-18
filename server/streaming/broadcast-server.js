@@ -602,6 +602,16 @@ class BroadcastServer extends EventEmitter {
                 if (client.role === 'broadcaster') require('./stream-history').shape(client.streamId, msg.width, msg.height, { why: msg.why, kbps: msg.kbps });
                 break;
 
+            case 'caption-segment-stop': {
+                // Captions toggled off (05:06): discard queued transcriptions for this
+                // stream -- work already fed must not publish to viewers after Off.
+                if (config.captions && config.captions.enabled && client.role === 'broadcaster' && room.broadcaster === ws) {
+                    captionSessions.end(String(client.streamId), { discard: true });
+                    captionCueRate.forget(String(client.streamId));
+                }
+                break;
+            }
+
             case 'caption-segment': {
                 // M30 step 3: PCM16 from the studio (the authenticated broadcaster socket only;
                 // the stream key is the socket's own streamId, never a payload claim). Cues come

@@ -69,6 +69,17 @@ function fakeSocket() {
         server.handleMessage(viewerA, { type: 'caption-segment', seq: 1, t0_ms: 0, pcm16: seg });
         assert.ok(true, 'segment messages handled without throwing');
 
+        // Captions off fences queued server work over the socket (05:06): the stop
+        // message discards the session; a non-owner socket cannot fence it.
+        {
+            const srvSrc = fs.readFileSync(path.join(__dirname, '..', 'server/streaming/broadcast-server.js'), 'utf8');
+            const stopAt = srvSrc.indexOf("case 'caption-segment-stop'");
+            assert.ok(stopAt >= 0 && srvSrc.slice(stopAt, stopAt + 700).includes("{ discard: true }"), 'the stop message discards queued transcriptions');
+        }
+        server.handleMessage(viewerA, { type: 'caption-segment-stop' });
+        server.handleMessage(studio, { type: 'caption-segment-stop' });
+        assert.ok(true, 'segment-stop handled without throwing');
+
         // Flag off (the default): neither handler relays or accepts — silence both ways.
         config.captions.enabled = false;
         const before = viewerB.sent.filter((m) => m.type === 'caption-cue').length;

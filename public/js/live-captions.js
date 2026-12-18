@@ -237,7 +237,13 @@
                 if (typeof cue.engineMs === 'number' && Number.isFinite(cue.engineMs)) out.engineMs = cue.engineMs;
                 opts.onCue(out);
             }) : () => {};
-            return { stop() { stopped = true; try { off(); } catch { /* already off */ } }, stats() { return {}; } };
+            return { stop() {
+                stopped = true;
+                try { off(); } catch { /* already off */ }
+                // Fence queued server work (05:06): the server discards this stream's
+                // buffered/queued transcriptions so nothing publishes after Off.
+                try { if (typeof transport.sendStop === 'function') transport.sendStop(); } catch { /* socket gone */ }
+            }, stats() { return {}; } };
         },
     });
 
