@@ -909,6 +909,36 @@ const path = require('path');
         engine.channelControl.set(950, { paused: true, seq: 1, pending: 0 });
         assert.strictEqual(await guard(), false, 'synchronous Pause intent blocks the guard before its settings write');
         engine.channelControl.delete(950);
+        // Kill enabled while the persisted Pause read is in flight still blocks (Pause is read before the final Kill check).
+        {
+            let releasePauseRead = null, killNow = false;
+            const baseGet = settingsMod.getSettings;
+            settingsMod.getSettings = async () => {
+                if (!releasePauseRead) return await new Promise((resolve) => { releasePauseRead = () => { killNow = true; resolve({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 }); }; });
+                return await baseGet();
+            };
+            engine._killActive = async () => killNow;
+            const pendingGuard = engine._aiGuard(sw)();
+            for (let i = 0; i < 50 && !releasePauseRead; i++) await new Promise((r) => setImmediate(r));
+            assert.ok(releasePauseRead, 'guard is awaiting the persisted Pause value');
+            releasePauseRead();
+            assert.strictEqual(await pendingGuard, false, 'a Kill turned on during the Pause read still blocks the dispatch');
+            settingsMod.getSettings = baseGet;
+            engine._killActive = async () => false;
+        }
+        // A synchronous Pause arriving during the Kill read wins after it returns.
+        {
+            let releaseKill = null;
+            engine._killActive = () => new Promise((resolve) => { releaseKill = () => resolve(false); });
+            const pendingGuard = engine._aiGuard(sw)();
+            for (let i = 0; i < 50 && !releaseKill; i++) await new Promise((r) => setImmediate(r));
+            assert.ok(releaseKill, 'guard is awaiting the Kill read');
+            engine.channelControl.set(950, { paused: true, seq: 1, pending: 0 });
+            releaseKill();
+            assert.strictEqual(await pendingGuard, false, 'a synchronous Pause during the Kill read blocks the dispatch');
+            engine.channelControl.delete(950);
+            engine._killActive = async () => false;
+        }
         await engine._tick(sw);
         assert.strictEqual(planCalls, 1, 'the tick reached the delayed director caller');
         assert.strictEqual(dispatches.plan, 0, 'a Pause during delayed director planning dispatches no AI request');

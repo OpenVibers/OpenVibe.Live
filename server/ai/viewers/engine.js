@@ -175,12 +175,15 @@ class AiViewersEngineV3 {
     _aiGuard(w) {
         return async () => {
             if (!this._isCurrent(w)) return false;
+            // Read Pause before the final Kill check: a Kill turned on while the persisted Pause is being read must
+            // still block, and a synchronous Pause landed during the Kill read wins after it returns.
+            if (await this._pausedFor(w)) return false;
             if (await this._killActive()) return false;
             if (!this._isCurrent(w)) return false;
-            if (await this._pausedFor(w)) return false;
-            if (!this._isCurrent(w)) return false;
             const ctrl = this.channelControl.get(Number(w.userId));
-            return !(ctrl && ctrl.paused === true);
+            if (ctrl && ctrl.paused === true) return false;
+            if (w.paused && !(ctrl && ctrl.paused === false)) return false;
+            return this._isCurrent(w);
         };
     }
 
