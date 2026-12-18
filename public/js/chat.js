@@ -3498,7 +3498,9 @@ function renderChatEventCard(ev, opts = {}) {
     cta.setAttribute('aria-label', ev.kind === 'live' ? `Watch ${ev.name} live` : ev.kind === 'vod' ? `Watch ${ev.name}'s broadcast` : `Read ${ev.name}'s Rundown episode`);
     cta.addEventListener('click', (e) => {
         try {
-            const u = new URL(ev.url);
+            // The anchor's CURRENT href (02:58): a folded rename rewrites it, and a
+            // handler closing over the first announcement's URL would open the old handle.
+            const u = new URL(cta.href);
             if (u.origin === window.location.origin && typeof handleLinkClick === 'function') handleLinkClick(e, u.pathname + u.search + u.hash);
         } catch { /* a normal link */ }
     });
