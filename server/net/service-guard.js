@@ -28,7 +28,7 @@ function viaProxy(req) {
 
 const AUDIENCE = 'openvibe.live';
 
-function guard(capability) {
+function guard(capability, { checkClaims = null } = {}) {
     const registered = !!capabilities.get(capability);
     return function liveServiceGuard(req, res, next) {
         check(req, res, next).catch(next);
@@ -45,6 +45,9 @@ function guard(capability) {
             ? capabilities.check(r.claims, capability)
             : (capabilities.grants(r.claims.cap, capability) ? { allowed: true } : { allowed: false, code: 'capability.denied', reason: `${capability} not granted` });
         if (!c.allowed) return http.sendProblem(res, 403, c.code || 'capability.denied', { detail: c.reason, ctx });
+        // Some internal routes deliberately allow only one non-delegated service.
+        // Check its signed claims here, not at a module after they are projected.
+        if (checkClaims && !checkClaims(r.claims)) return http.sendProblem(res, 403, 'capability.denied', { detail: 'service principal not allowed', ctx });
         req.principal = { sub: r.claims.sub, cap: r.claims.cap, jti: r.claims.jti };
         next();
     }
