@@ -226,6 +226,35 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
             [`vod:link:rec:${lateId}`, 3, 2, 180]);
     }
 
+    // A closed recording whose final part is still processing must wait for the ready snapshot instead of posting
+    // a short card that the dedupe key would then keep forever.
+    {
+        streams[54] = { id: 54, user_id: 1, title: 'Still processing', is_live: 0 };
+        const procRecId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7V';
+        const procSent = [];
+        const procKeys = new Set();
+        const procNotify = createVodNotify({ db, recordingOf: async () => null,
+            deliver: async (b) => { if (procKeys.has(b.key)) return null; procKeys.add(b.key); procSent.push(b); return procSent.length; },
+            now: () => t, log: { warn() {} } });
+        r = await procNotify.announce({ id: 980, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
+            recording: { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 1_800_000,
+                parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 0 }] } });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'recording part still processing'], 'a closed recording with a processing part waits');
+        assert.strictEqual(procSent.length, 0);
+        r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
+            recording: { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 3_600_000,
+                parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 1_800_000 }] } });
+        assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the ready full recording posts the one full card');
+        assert.strictEqual(procSent.length, 2);
+        assert.deepStrictEqual([procSent[0].key, procSent[0].metadata.parts, procSent[0].metadata.resumed, procSent[0].metadata.duration],
+            [`vod:link:rec:${procRecId}`, 2, 1, 3600]);
+        assert.match(procSent[0].message, /\(1h 00m\)/);
+        r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
+            recording: { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 3_600_000,
+                parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 1_800_000 }] } });
+        assert.deepStrictEqual(r.posted, [], 'the ready update does not duplicate the posted card');
+    }
+
     assert.deepStrictEqual([length(125), length(3600), length(59)], ['2 min', '1h 00m', '1 min']);
     console.log('vod-notify: channel and global lines once per recording; private, short, non-stream and 18+ (global) held back; 30-minute gap and 6 an hour');
 })().catch((e) => { console.error(e); process.exit(1); });

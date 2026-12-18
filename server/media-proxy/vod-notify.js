@@ -85,6 +85,17 @@ function createVodNotify({ db, deliver, recordingOf = null, base = 'https://open
             const why = thisPart && Number(thisPart.seq) < parts.length ? 'recording part not last yet' : 'recording not finalized yet';
             return { posted: [], why };
         }
+        // A closed recording can still list a final part whose VOD is processing (no duration yet, or a non-ready
+        // status). Posting that short snapshot would occupy the recording's dedupe key and drop the full update.
+        const pendingPart = parts.find((part) => {
+            if (!part || typeof part !== 'object') return false;
+            if (part.status != null && !['ready', 'ok'].includes(String(part.status).toLowerCase())) return true;
+            if (part.is_recording === true || part.is_recording === 1) return true;
+            if (part.ready === false || part.ready === 0) return true;
+            const d = Number(part.duration_ms);
+            return Number.isFinite(d) && d <= 0;
+        });
+        if (rec && finalized && pendingPart) return { posted: [], why: 'recording part still processing' };
         const recordingId = rec && typeof rec.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(rec.id) && parts.length > 0 ? rec.id : null;
         const wholeVodId = recordingId && Number(rec.vod_id) > 0 ? Number(rec.vod_id) : vodId;
         const seconds = Number(recordingId && Number(rec.duration_ms) > 0 ? Math.round(Number(rec.duration_ms) / 1000) : Number(data.duration_seconds || data.duration || 0));
