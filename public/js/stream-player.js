@@ -4776,7 +4776,16 @@ function _pushLiveCaption(msg) {
     const text = String((msg && msg.text) || '').trim();
     if (!text || !player) return;
     if (!window.OVCaptions || !window.OVPlayerPrefs) {
-        _ensureCaptionAssets().then((ok) => { if (ok) _renderLiveCaption(msg); });
+        // Bind the queued cue to the player it arrived for (04:19): if the viewer
+        // switches streams while the assets load, the old stream's words must not
+        // render on the new player when the load lands.
+        const pl = player;
+        const gen = (typeof _playerGen === 'number') ? _playerGen : 0;
+        _ensureCaptionAssets().then((ok) => {
+            if (!ok || player !== pl) return;
+            if (gen !== ((typeof _playerGen === 'number') ? _playerGen : gen)) return;
+            _renderLiveCaption(msg);
+        });
         return;
     }
     _renderLiveCaption(msg);

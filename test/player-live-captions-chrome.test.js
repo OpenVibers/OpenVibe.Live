@@ -65,6 +65,7 @@ html,body{margin:0;height:100%;background:#0b0e14}
 <div id="video-container"><div id="video-element"></div></div>
 <script>
 var player = {};
+var _playerGen = 1;
 ${playerCaptionBlock}
 window.__ready = true;
 </script></body></html>`;
@@ -85,8 +86,11 @@ window.__ready = true;
     assert.ok(!page.includes('<script src="/shared/'), 'this test page itself eager-loads neither (the lazy path is exercised)');
 }
 
+let holdCaptions = false;
+let heldResponses = [];
 const server = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
+    if (p === '/shared/ov-captions.js' && holdCaptions) { heldResponses.push(res); return; }
     if (p === '/shared/ov-captions.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(captionsJs)); }
     if (p === '/shared/player-prefs.js' && prefsJs) { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(prefsJs)); }
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
@@ -129,7 +133,31 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         await p.evaluate(`window.OVPlayerPrefs.set('captions', true)`);
         await wait(350);
         assert.strictEqual(await vis(), true, 'shown again with captions back on');
-        console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button, real prefs off hides / on shows');
+
+        // A cue queued while the lazy assets load belongs to the player it arrived
+        // for (04:19): switch streams mid-load and the old cue never renders on the
+        // new player; a fresh cue for the new player still does.
+        {
+            const p2 = await h.openPage(browser, await browser.newContext(), { width: 900, height: 600 });
+            try {
+                holdCaptions = true;
+                await p2.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
+                const until2 = async (expr) => { const end = Date.now() + 8000; while (Date.now() < end) { if (await p2.evaluate(expr)) return true; await wait(60); } return false; };
+                assert.ok(await until2(`!!window.__ready`), 'the second player caption layer mounts');
+                await p2.evaluate(`_pushLiveCaption({ text: 'stream A words', t0_ms: 0, t1_ms: 3000 })`);
+                await wait(300);
+                await p2.evaluate(`player = {}; _playerGen++;`);
+                holdCaptions = false;
+                for (const res of heldResponses.splice(0)) { res.writeHead(200, { 'content-type': 'application/javascript' }); res.end(fs.readFileSync(captionsJs)); }
+                await until2(`!!window.OVCaptions`);
+                await wait(500);
+                const leaked = await p2.evaluate(`(document.body.textContent || '').includes('stream A words')`);
+                assert.strictEqual(leaked, false, 'stream A cue queued during the load never renders on stream B player');
+                await p2.evaluate(`_pushLiveCaption({ text: 'stream B words', t0_ms: 0, t1_ms: 3000 })`);
+                assert.ok(await until2(`((document.querySelector('.ovc-card') || {}).textContent || '').includes('stream B words')`), 'a cue for the current player renders after the switch');
+            } finally { await p2.close().catch(() => {}); }
+        }
+        console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button, real prefs off hides / on shows, queued cue drops on player switch');
     } finally {
         await browser.close();
         server.close();
