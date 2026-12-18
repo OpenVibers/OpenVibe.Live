@@ -2578,16 +2578,17 @@ async function upsertPlatformConnection(userId, platform, fields) {
     const liveStatus = Object.prototype.hasOwnProperty.call(fields, 'live_status') ? (fields.live_status || null) : null;
     if (existing) {
         // A relink to another channel must never keep the previous channel's refresh token, and every relink is a new
-        // generation so an in-flight token refresh for the old link cannot overwrite the new credentials.
-        const channelChanged = String(existing.platform_user_id || '') !== String(fields.platform_user_id || '');
-        const refreshSql = channelChanged ? 'refresh_token = ?' : 'refresh_token = COALESCE(?, refresh_token)';
+        // generation so an in-flight token refresh for the old link cannot overwrite the new credentials. The channel
+        // comparison is done atomically in the UPDATE against the row being written (never a pre-write read).
+        const nextChannel = fields.platform_user_id || '';
         await run(`UPDATE platform_connections SET
                 platform_user_id = ?, platform_username = ?, channel_url = ?,
-                access_token = ?, ${refreshSql},
+                access_token = ?,
+                refresh_token = CASE WHEN COALESCE(platform_user_id, '') = ? THEN COALESCE(?, refresh_token) ELSE ? END,
                 token_expires_at = ?, scope = ?, live_status = ?, generation = generation + 1, updated_at = ov_now()
              WHERE id = ?`,
             [fields.platform_user_id || null, fields.platform_username || null, fields.channel_url || null,
-             fields.access_token || null, fields.refresh_token || null,
+             fields.access_token || null, nextChannel, fields.refresh_token || null, fields.refresh_token || null,
              fields.token_expires_at || null, fields.scope || null, liveStatus, existing.id]);
         return await getPlatformConnectionById(existing.id);
     }

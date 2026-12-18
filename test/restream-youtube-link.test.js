@@ -36,6 +36,7 @@ const jsonRes = (body, status = 200) => ({
 let ytEnabled = false, tokenCalls = 0, liveCalls = 0;
 let onLiveFetch = null;
 let onTokenFetch = null;
+let ytTokenFail = false;
 let ytReason = 'liveStreamingNotEnabled';
 let ytIngestUrl = 'rtmp://a.rtmp.youtube.com/live2';
 global.fetch = async (url, opts = {}) => {
@@ -43,6 +44,7 @@ global.fetch = async (url, opts = {}) => {
     if (u === 'https://oauth2.googleapis.com/token') {
         tokenCalls++;
         if (onTokenFetch) { const hook = onTokenFetch; onTokenFetch = null; await hook(); }
+        if (ytTokenFail) return jsonRes({ error: 'invalid_grant', error_description: 'Token has been revoked.' }, 400);
         return jsonRes({ access_token: 'yt-access-1', refresh_token: 'yt-refresh-1', expires_in: 3600, scope: 'https://www.googleapis.com/auth/youtube', token_type: 'Bearer' });
     }
     if (u.startsWith('https://www.googleapis.com/youtube/v3/channels')) {
@@ -325,6 +327,29 @@ let server;
             access_token: 'new-access-4', refresh_token: null, token_expires_at: Date.now() + 3600000, scope: 'youtube', live_status: null,
         });
         assert.strictEqual(switched.refresh_token, null, 'switching channels clears the old channel refresh token');
+
+        // A failed refresh after a relink must not return the previous channel's access token to the caller.
+        const conn5 = await db.upsertPlatformConnection(904, 'youtube', {
+            platform_user_id: 'UC_FAILED_REFRESH', platform_username: 'Failed Refresh', channel_url: null,
+            access_token: 'old-access-5', refresh_token: 'old-refresh-5', token_expires_at: Date.now() - 1000,
+            scope: 'youtube', live_status: 'not_enabled',
+        });
+        ytTokenFail = true;
+        onTokenFetch = async () => {
+            await db.upsertPlatformConnection(904, 'youtube', {
+                platform_user_id: 'UC_NEW_ON_FAILED_REFRESH', platform_username: 'New On Failed Refresh', channel_url: null,
+                access_token: 'new-access-6', refresh_token: 'new-refresh-6', token_expires_at: Date.now() + 3600000,
+                scope: 'youtube', live_status: 'not_enabled',
+            });
+        };
+        const refreshFailRace = await call('POST', '/api/restream/oauth/youtube/retry', { user: 904, body: { destination_id: dest4.id } });
+        ytTokenFail = false;
+        assert.strictEqual(refreshFailRace.status, 409, refreshFailRace.text);
+        const conn5After = await db.getPlatformConnection(904, 'youtube');
+        assert.strictEqual(conn5After.platform_user_id, 'UC_NEW_ON_FAILED_REFRESH');
+        assert.strictEqual(conn5After.access_token, 'new-access-6');
+        assert.strictEqual(conn5After.refresh_token, 'new-refresh-6');
+        assert.ok(conn5.id !== undefined && conn5After.id === conn5.id);
     }
 
     // The opener UI has the pending message, the Retry action, and surfaces callback errors on every channel.

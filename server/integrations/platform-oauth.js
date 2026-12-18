@@ -398,6 +398,13 @@ async function getValidAccessToken(connection) {
         return tok.accessToken;
     } catch (e) {
         console.warn('[PlatformOAuth] token refresh failed for', connection.platform, e.message);
+        // A failed refresh must not hand back the previous channel's access token after a relink.
+        if (expectedGeneration != null) {
+            try {
+                const current = await db.getPlatformConnectionById(connection.id);
+                if (!current || Number(current.generation) !== expectedGeneration) return null;
+            } catch { return null; }
+        }
         return connection.access_token || null;
     }
 }
