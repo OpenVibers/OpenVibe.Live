@@ -24,7 +24,7 @@
     padding: 4px 10px; border-radius: 999px; font-size: .75rem; font-weight: 800; letter-spacing: 0.08em; color: #fff;
     background: var(--live-red-fill); box-shadow: 0 4px 14px rgba(239, 68, 68, 0.45);
 }
-.hf-live i { font-size: 0.5rem; animation: hfBlink 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
+.hf-live-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; flex: none; animation: hfBlink 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes hfBlink { 50% { opacity: 0.35; } }
 .hf-viewers { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: .75rem; color: #fff; background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(6px); }
 .hf-sound, .hf-hide {
@@ -71,10 +71,64 @@
 /* "Right now · 23m ago" runs into the note's first line instead of taking a line of its own. */
 .hf-now-head { display: inline; margin-right: 6px; font-size: .75rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-primary, #e6edf7); white-space: nowrap; }
 .hf-now-head i { margin-right: 3px; }
+.hf-now-head [data-ov-icon] { vertical-align: -0.14em; }
 .hf-now-head span { margin-left: 4px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-muted); }
 .hf-now-head span:not(:empty)::before { content: '· '; }
 .hf-now.is-updating { opacity: 0.4; }
-.hf-overview { font-size: 0.8rem; color: var(--text-muted); line-height: 1.45; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+/* Live chat preview: the featured stream's last few lines in the panel's empty space. The whole box is a
+   link into the stream's chat (read-only here); names are chat-coloured, messages are plain text, emotes are
+   DOM <img> elements. On a phone only the newest three lines show. */
+.hf-livechat {
+    display: flex; flex-direction: column; gap: 7px; flex: 1 1 auto; min-height: 0; min-width: 0; box-sizing: border-box;
+    padding: 10px 12px 11px; border-radius: 12px; text-decoration: none; color: inherit; overflow: hidden;
+    background: color-mix(in srgb, var(--bg-primary) 46%, transparent);
+    border: 1px solid color-mix(in srgb, var(--text-primary) 12%, transparent);
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text-primary) 5%, transparent);
+    transition: border-color var(--ov-dur-2, 0.15s), background var(--ov-dur-2, 0.15s);
+}
+.hf-livechat:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.hf-livechat:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hf-livechat-now { flex: none; display: block; margin: 0; padding-bottom: 6px; border-bottom: 1px solid color-mix(in srgb, var(--text-primary) 9%, transparent); font-size: 0.74rem; line-height: 1.35; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hf-livechat-now[hidden] { display: none; }
+.hf-now-k { margin-right: 3px; font-weight: 800; letter-spacing: 0.02em; color: var(--text-primary); }
+.hf-livechat-now-v { color: var(--text-secondary); }
+/* The oldest messages fade out at the top of the chat text only (never over the video); the oldest entries are
+   dropped at the bottom of the list by updateChatList and the phone rule below, never by cutting names. */
+.hf-livechat-list {
+    flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; justify-content: flex-end; gap: 7px; overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 100%);
+    -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-size: 100% 100%; mask-size: 100% 100%;
+}
+.hf-chat-line { display: grid; grid-template-columns: 6px minmax(0, 1fr); column-gap: 7px; align-items: start; min-width: 0; padding: 0; font-size: 0.8rem; line-height: 1.35; color: var(--text-secondary); white-space: normal; }
+.hf-chat-line.is-new { animation: hfChatIn 0.26s var(--ov-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)); }
+@keyframes hfChatIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+html[data-ov-motion="off"] .hf-chat-line.is-new { animation: none; }
+html[data-ov-motion="reduced"] .hf-chat-line.is-new { animation-duration: 0.14s; }
+@media (prefers-reduced-motion: reduce) { .hf-chat-line.is-new { animation: none; } }
+.hf-chat-dot { width: 6px; height: 6px; margin-top: 0.4em; border-radius: 50%; background: var(--text-muted); }
+.hf-chat-body { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.hf-chat-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; min-width: 0; font-size: 0.72rem; line-height: 1.25; }
+.hf-chat-badges { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.hf-chat-badge { display: inline-flex; align-items: center; justify-content: center; width: 1.05em; height: 1.05em; color: var(--text-muted); }
+.hf-chat-badge [data-ov-icon] { width: 1em; height: 1em; }
+.hf-chat-badge--admin, .hf-chat-badge--global_mod { color: #f39c12; }
+.hf-chat-badge--streamer { color: #ef4444; }
+.hf-chat-badge--moderator { color: #2ecc71; }
+.hf-chat-badge--subscriber { color: #3498db; }
+.hf-chat-badge--twitch { color: #9146ff; }
+.hf-chat-badge--kick { color: #53fc18; }
+.hf-chat-badge--youtube, .hf-chat-badge--yt { color: #ff0000; }
+.hf-chat-badge--rs, .hf-chat-badge--robotstreamer { color: #7dd3fc; }
+.hf-chat-badge--ai, .hf-chat-badge--vip { color: var(--accent); }
+.hf-chat-name { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; font-weight: 700; color: var(--text-primary); white-space: normal; }
+.hf-chat-text { min-width: 0; overflow-wrap: anywhere; word-break: break-word; white-space: normal; color: var(--text-secondary); }
+.hf-emote { display: inline-block; height: 1.35em; width: auto; max-width: 3em; margin: 0 1px; vertical-align: -0.25em; }
+.hf-chat-empty { display: flex; align-items: center; justify-content: center; gap: 7px; margin: auto 0; padding: 6px 0; color: var(--text-muted); font-size: 0.82rem; }
+.hf-chat-empty [data-ov-icon] { width: 16px; height: 16px; color: var(--accent); }
+.hf-head .ovk-labels, .hf-cap .ovk-labels { margin: 0; }
+/* 18+ (or any label) on the featured card: the whole card is the media, so Shared's ov-labels / ov-gate cover and
+   blur the picture and chat together until the viewer's setting allows them. */
+html:not(.ov-adult-ok) .hf[data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) > :not(.ov-gate-cover) { filter: blur(24px) saturate(0.65) brightness(0.8); }
 .hf-actions { display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 2px; }
 .hf-watch {
     display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 12px; text-decoration: none;
@@ -105,7 +159,7 @@
 @media (max-width: 860px) {
     .hf { grid-template-columns: 1fr; }
     .hf-panel { gap: 9px; padding: 12px 12px 12px; }
-    .hf-overview { display: none; }
+    .hf-livechat-list .hf-chat-line:nth-last-child(n+4) { display: none; }
     .hf-watch { flex: 1; justify-content: center; }
 }
 @media (max-width: 420px) {

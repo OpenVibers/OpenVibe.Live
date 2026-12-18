@@ -80,6 +80,19 @@ async function check(name, fn) {
     media.generateThumbnail = async () => ({ url: '/t/x.jpg' });
     media.createClip = async () => ({ id: 999, status: 'processing' });
     media.updateVod = async () => ({});
+    // The object-id projection's resolver (M41): owning-tenant v2 reads by legacy ref.
+    const OBJECT_IDS = { 'legacy:live:vod:100': 'med_01M41V0D100ABJECT000000001', 'legacy:live:vod:101': 'med_01M41V0D101ABJECT000000002', 'legacy:live:vod:103': 'med_01M41V0D103ABJECT000000003', 'legacy:live:clip:200': 'med_01M41C11P200ABJECT00000004', 'legacy:live:clip:201': 'med_01M41C11P201ABJECT00000005' };
+    let objectResolveFails = false;
+    let objectHang = false;
+    let lastObjectTimeoutMs = null;
+    media.getObjectV2 = async (ref, opts = {}) => {
+        if (objectResolveFails) throw new Error('media v2 down');
+        lastObjectTimeoutMs = opts.timeoutMs ?? null;
+        if (objectHang) { await new Promise((r) => setTimeout(r, opts.timeoutMs || 30000)); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
+        const id = OBJECT_IDS[String(ref)];
+        if (!id) throw missing('Object');
+        return { id };
+    };
     media.updateClip = async () => ({});
     media.deleteClip = async () => ({});
     // Comments are OpenVibe.Community threads: a stub Community (started below) and a stub service token.
@@ -136,6 +149,36 @@ async function check(name, fn) {
     if (!server.listening) await new Promise((r) => server.once('listening', r));
     const community = await startCommunityStub();
     process.env.OV_COMMUNITY_INTERNAL_URL = community.url;
+
+    await check('object_id projection: authorized viewers get the med_ id on VOD and clip detail (M41)', async () => {
+        const pub = await call('GET', '/api/vods/100', null);
+        assert.strictEqual(pub.status, 200);
+        assert.strictEqual(pub.json.vod.object_id, 'med_01M41V0D100ABJECT000000001', 'public VOD carries its object id');
+        const asOwner = await call('GET', '/api/vods/101', 3);
+        assert.strictEqual(asOwner.status, 200);
+        assert.strictEqual(asOwner.json.vod.object_id, 'med_01M41V0D101ABJECT000000002', 'the owner gets the private VOD object id');
+        const clip = await call('GET', '/api/clips/200', null);
+        assert.strictEqual(clip.status, 200);
+        assert.strictEqual(clip.json.clip.object_id, 'med_01M41C11P200ABJECT00000004', 'public clip carries its object id');
+        const privClip = await call('GET', '/api/clips/201', 3);
+        assert.strictEqual(privClip.json.clip.object_id, 'med_01M41C11P201ABJECT00000005', 'the channel owner gets the private clip object id');
+        assert.ok(lastObjectTimeoutMs && lastObjectTimeoutMs <= 5000, `the optional lookup carries a short deadline (${lastObjectTimeoutMs} ms)`);
+        objectResolveFails = true;
+        try {
+            const degraded = await call('GET', '/api/vods/100', null);
+            assert.strictEqual(degraded.status, 200, 'detail still answers when the projection cannot resolve');
+            assert.ok(!degraded.json.vod.object_id, 'no object id is invented on failure');
+        } finally { objectResolveFails = false; }
+        objectHang = true;
+        try {
+            const started = Date.now();
+            const hung = await call('GET', '/api/vods/100', null);
+            const elapsed = Date.now() - started;
+            assert.strictEqual(hung.status, 200, 'detail answers while Media hangs');
+            assert.ok(!hung.json.vod.object_id, 'no object id from a hung lookup');
+            assert.ok(elapsed < 10000, `the hang does not stall the detail (${elapsed} ms)`);
+        } finally { objectHang = false; }
+    });
 
     await check('VOD detail: private and legacy-private look missing to anonymous and other users', async () => {
         for (const user of [null, 7, 5]) {

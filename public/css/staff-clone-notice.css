@@ -1,0 +1,13 @@
+/* The regular page already reserves the fixed navbar height. Position this in that same flow
+   without changing page offsets, forcing focus, or covering the player. */
+#live-staff-clone-notice {
+    position: relative;
+    top: var(--navbar-h, 0px);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    padding-block: 8px;
+}
+#live-staff-clone-notice p { flex: 1 1 240px; margin: 0; }
+#live-staff-clone-notice button { min-height: 44px; }

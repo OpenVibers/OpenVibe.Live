@@ -50,12 +50,46 @@ a sentence a streamer can act on (`RestreamManager.friendlyFfmpegError`): reject
 or unresolvable ingest, TLS failure, connection closed by the platform, SRT passphrase mismatch,
 bad encoder option. Restarts back off exponentially (5 s → 2 min, 30 attempts); a destination
 that never went live and crashes four times in a row is put in a persisted cooldown
-(circuit breaker) so it is not hammered on every go-live.
+(circuit breaker) so it is not hammered on every go-live. A start that never got as far as
+spawning FFmpeg (no broadcaster, no producer yet, the SFU refusing the consumers) is retried on
+that schedule but does not count as a crash. A restart caused by the source changing does not
+use this schedule at all (below).
+
+A run killed by the 20 s rule exits with code 0, as a clean end does. It is marked as a failure
+from inside the run, so it is retried instead of being left `idle`: on 2026-12-17 both outputs
+of stream 3400 went idle that way while the stream was still live and never came back. Only an
+FFmpeg that ends by itself with code 0 leaves a restream `idle`.
 
 `GET /api/restream/status` returns, per live stream and destination: `status`, `platform`,
 `transport` (`rtmp`/`srt`), `liveAt`, `uptimeMs`, `restartAttempts`/`maxRestartAttempts`,
 `nextRestartAt`, `lastError` and the latest `progress` (`fps`, `bitrate_kbps`, `speed`,
 `dropped`, `frame`). It also carries `robotstreamer[streamId]` — the passthrough state below.
+
+### Following a broadcaster who reconnects (ffmpeg restreams)
+
+A broadcaster whose network drops produces again on a new transport while the old producers stay
+open on the dead one. `findProducerByKind` answers "the newest producer whose ICE is up", which
+is the lingering one about half the time, so a restream start takes the producer that is
+**really sending** instead: two byte readings 400 ms apart (`webrtc-sfu.producerBytesById`); a
+producer counts when its bytes rose (or it appeared during the sample), it is not paused and its
+transport's ICE is up. The SFU's own choice still wins when it is sending, so a screen share next
+to the camera does not replace the camera. After 3 s of nothing sending the room's producer is
+taken as it is (a paused camera must not starve a start), and a start waits up to 2.5 s for a
+microphone, which a studio publishes a moment after the camera.
+
+While a run is up, its session remembers which producers it consumes and looks every 5 s — and
+300 ms after any producer appears or goes away in the room — at whether its own producer has gone
+quiet while the room sends from another. If so, the run is stopped and another started 300 ms
+later; a run that is still receiving is never moved for a newer producer alone. That is a
+**source-change restart**: it does not wait on the crash back-off and does not count toward the
+circuit breaker, because nothing was wrong with the destination (the rapid-crash rule used to
+double the wait to 10 s on every video-first start). A producer going away restarts only the
+sessions that are on it. The next run waits for the FFmpeg it replaces to have exited before it
+connects, so there is never a second output on the same stream key.
+
+A stop that lands while a start is waiting — for a producer, for the database, for the SFU's
+consumers, or during the 3 s RTMP start-up delay — ends that start: nothing is spawned, and
+whatever was created (PlainTransports, the SDP file) is closed.
 
 ## RobotStreamer passthrough lifecycle
 
@@ -126,5 +160,7 @@ and passphrase.
   simulated switch reaching RS as one contiguous stream, and the wiring (a stale producer closing is ignored).
 - `test/restream-manager-lifecycle.test.js` — URL building (RTMP/RTMPS/Kick/SRT), per-transport
   output flags, 1× VBV, friendly errors, and the progress-based live ACK against a real ffmpeg.
+- `test/restream-reconnect.test.js` — the reconnect decisions: which producer a start takes, fast source-change
+  restarts, one output per destination, nothing left behind by a stopped start, the no-data retry.
 - `test/rs-passthrough-ssrc-filter.test.js`, `test/rs-chat-bridge-single-flight.test.js` — earlier
   regressions.

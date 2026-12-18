@@ -81,8 +81,8 @@ function gumWith(getUserMedia) {
     // Wired: the preview hands over at Go live, the studio takes it before opening, mic/camera-only let it go.
     assert.ok(/window\._glHandoff = handoff;\s*_glPv\.stream = null;/.test(workspace), 'Go live hands the preview over instead of stopping it');
     assert.ok(workspace.indexOf('window._glHandoff = handoff;') < workspace.indexOf('_glPreviewStop();', workspace.indexOf('window._glHandoff = handoff;') - 2000), 'before the preview stops');
-    assert.ok(/const handed = _takeGoLiveHandoff\([\s\S]{0,200}if \(!ss\.localStream\) try \{\s*ss\.localStream = await _getUserMediaWithTimeout/.test(broadcast), 'the studio takes it before asking');
-    assert.ok(/\(s\.micOnly \|\| s\.cameraOnly\) && window\._glHandoff\) _takeGoLiveHandoff/.test(broadcast), 'mic-only and camera-only let it go');
+    assert.ok(/const handed = _takeGoLiveHandoff\([^;]*;\s*if \(handed\) \{[^}]*\}\s*const tried = \[\];[^\n]*\n\s*if \(!ss\.localStream\) try \{\s*ss\.localStream = await _getUserMediaWithTimeout/.test(broadcast), 'the studio takes it before asking');
+    assert.ok(/\(s\.micOnly \|\| s\.cameraOnly \|\| soundOnly\) && window\._glHandoff\) _takeGoLiveHandoff/.test(broadcast), 'mic-only, camera-only and a sound-only choice let it go');
 
     // The reports: the browser's own reasons on a failure, how it went on every go-live, a country and never an address.
     assert.ok(/name: \(lastErr && lastErr\.name\) \|\| 'Error',\s*causes:/.test(broadcast), 'the real reason rides along');

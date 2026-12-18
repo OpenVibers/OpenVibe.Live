@@ -704,11 +704,24 @@ let dvrState = {
     dvrHls: null,        // the hls.js instance playing it while rewound
     dvrNative: false,    // or the browser's own HLS (Safari) playing it
     dvrSrc: null,        // the source the rewound video is playing (the recording's playlist or file, or an earlier part's)
+    framesUrl: null,     // hover-preview frames index URL (Media /v1/timelines/<objectId>, M24)
+    frames: null,        // the loaded frames index (sheets/recent/template)
+    ranges: null,        // D17 snapshot watchable ranges on the object (elapsed ms, M27)
+    gaps: null,          // D17 snapshot gaps on the object (elapsed ms + reason, M27)
+    markers: null,       // D17 snapshot markers on the object (elapsed ms + kind, M27)
+    framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
+    framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
-    earlier: [],         // finished parts before the recording one: [{ vodId, at, end, src, hls }] (at/end: stream seconds)
+    earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
+                         // seconds; end: null or playable: false → nothing to play it with, it stays on the bar)
     activeAt: null,      // where the recording part starts, in stream seconds (null: no history, the bar is that part)
     playingPart: null,   // the earlier part playing while rewound, or null for the recording part
+    partEnds: {},        // a finished part's end, read from its own recording's length, by VOD id (the history may not carry it)
+    recorded: null,      // seconds of the recording part its DVR playlist really has (null: not measured yet)
+    serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
+    serverNowAt: 0,
+    seekSeq: 0,          // the newest seek asked for: an older one still waiting for the playlist gives up
 };
 
 function loadExternalScriptOnce(src) {
@@ -789,9 +802,16 @@ function _showCameraPausedNote() {
     container.appendChild(el);
 }
 
-/** The camera shows only black (12-12; VOD 6908): viewers are told it is the camera, not their player. */
-function _showCameraDarkNote() {
-    if (document.getElementById('camera-dark-note')) return;
+/**
+ * The camera or the screen share shows only black (12-12; VOD 6908): viewers are told what is black, and that it is not
+ * their player. `screen` is what the server says the picture is; a note that is already up takes the new words.
+ */
+function _showCameraDarkNote(screen) {
+    const text = screen
+        ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
+        : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    const shown = document.getElementById('camera-dark-note');
+    if (shown) { shown.querySelector('span').textContent = text; return; }
     const container = document.getElementById('video-container');
     if (!container) return;
     const el = document.createElement('div');
@@ -802,7 +822,7 @@ function _showCameraDarkNote() {
     icon.className = 'fa-solid fa-eye-slash';
     icon.setAttribute('aria-hidden', 'true');
     const words = document.createElement('span');
-    words.textContent = 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    words.textContent = text;
     el.append(icon, words);
     container.appendChild(el);
 }
@@ -813,6 +833,71 @@ function _hideCameraDarkNote() {
 
 function _hideCameraPausedNote() {
     document.getElementById('camera-paused-note')?.remove();
+}
+
+/* ── The source, not this viewer (12-16) ──
+   Two days of freeze reports showed most of them were the source's doing: the streamer's camera paused or black, the
+   producer under the viewer dead, the ingest stalled. Nothing the viewer does brings that picture back, so the health
+   monitor waits for the source instead of restarting transports and rebuilding the session (stream 3363: 27 s frozen
+   while the camera was paused, all of it spent on the ladder). The server says so in its own messages; these flags
+   remember it for as long as this viewer session lives (the server repeats both states to every new session). */
+function _setSourceFlag(flag, on) {
+    if (!player) return;
+    player[flag] = !!on;
+    _holdViewerForSource();
+}
+
+/** Why the picture stands still because of the source ('' when the source is fine). */
+function _sourceHoldReason() {
+    if (!player) return '';
+    if (player._sourceGone) return 'source-gone';
+    if (player._sourcePaused) return 'source-paused';
+    if (player._sourceBlack) return 'source-black';
+    return '';
+}
+
+/** Tell the health monitor to wait for the source, or to stop waiting. */
+function _holdViewerForSource() {
+    if (!player?._viewerHealth) return;
+    const why = _sourceHoldReason();
+    try { why ? player._viewerHealth.hold(true, why) : player._viewerHealth.hold(false); } catch { /* the monitor is optional */ }
+}
+
+/* Transport restarts this viewer needed lately (12-16, stream 3393: four in a minute, none brought a picture). The
+   health monitor gives a session that has needed them more asks and more time before the next one; they are kept here
+   so a rebuilt session (a new player object) still knows about them. */
+const _viewerRestartLog = { streamId: null, at: [] };
+function _recentViewerRestarts(streamId) {
+    if (_viewerRestartLog.streamId !== streamId) { _viewerRestartLog.streamId = streamId; _viewerRestartLog.at = []; }
+    const now = Date.now();
+    _viewerRestartLog.at = _viewerRestartLog.at.filter(at => now - at < 120000);
+    return _viewerRestartLog.at.length;
+}
+function _noteViewerRestart(streamId) {
+    _recentViewerRestarts(streamId);
+    _viewerRestartLog.at.push(Date.now());
+}
+
+/**
+ * The viewer-health monitor for a transport (12-17): one for as long as this viewer session lives. The first
+ * transport gets a new one; every fresh transport after it is pointed out to the monitor that is already watching, so
+ * a catch-up cannot forget its cooldown by restarting — a new monitor began with a fresh one, and a viewer that stayed
+ * far behind live was given a fresh transport again and again.
+ *
+ * `make()` returns the options for this transport (what createMonitor takes). Returns the monitor, or null when this
+ * transport is not the one to watch (or is already watched).
+ */
+function _monitorForTransport(transport, make) {
+    if (!window.OVViewerHealth || !player || player._sfuRecvTransport !== transport) return null;
+    if (player._viewerHealthFor === transport) return null;
+    player._viewerHealthFor = transport;
+    const options = make();
+    const current = player._viewerHealth;
+    if (current && !current.stopped && typeof current.retarget === 'function') { current.retarget(options); return current; }
+    const health = window.OVViewerHealth.createMonitor(options);
+    player._viewerHealth = health;
+    health.start();
+    return health;
 }
 
 /** A WebSocket that is closed when it is still connecting after 10 s, so its own close handler retries (ov-playback-life.js,
@@ -1422,7 +1507,7 @@ async function initWebRTC(stream) {
         video.preload = 'auto';
         // Keep placeholder visible ("Connecting to stream...") until video actually plays
         // The video element stays hidden until ontrack + playing event
-        video.style.display = 'none';
+        if (dvrState.isLive) video.style.display = 'none';
         playerType = 'webrtc';
         // The WebRTC client loads while the viewer session is negotiated (2026-11-19: it was fetched only after the
         // server's answer, one step after another before the first frame).
@@ -1430,6 +1515,7 @@ async function initWebRTC(stream) {
 
         // Status phase tracking — shown in the rich placeholder so the viewer can see what is happening.
         const _updateStatus = (text, options = {}) => {
+            if (!dvrState.isLive) return; // a background live reconnect must not cover the DVR
             _setPlayerStatus({
                 protocol: 'webrtc',
                 phase: options.phase || 'signal',
@@ -1747,10 +1833,12 @@ async function initWebRTC(stream) {
                     case 'video-paused':
                         // The streamer's camera paused (a phone in another app) while the sound goes on (12-11).
                         if (msg.paused) _showCameraPausedNote(); else _hideCameraPausedNote();
+                        _setSourceFlag('_sourcePaused', msg.paused);
                         break;
                     case 'picture-dark':
-                        // The streamer's camera shows only black (their studio's OVCapture.light, 12-12).
-                        if (msg.black) _showCameraDarkNote(); else _hideCameraDarkNote();
+                        // The streamer's camera or screen share shows only black (their studio's OVCapture.light, 12-12).
+                        if (msg.black) _showCameraDarkNote(msg.screen); else _hideCameraDarkNote();
+                        _setSourceFlag('_sourceBlack', msg.black);
                         break;
                     case 'viewer-count':
                         // The channel's count adds the restream platforms' viewers to it (app-channel.js).
@@ -1761,12 +1849,16 @@ async function initWebRTC(stream) {
                         // We will poll gently every 10 s; if the source comes back, the server
                         // sends sfu-viewer-ready (or broadcaster-ready) and we resume.
                         console.warn(`[Player] SFU source unavailable (reason: ${msg.reason || 'unknown'}) — waiting for recovery`);
+                        _setSourceFlag('_sourceGone', true);
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         if (_viewerRewatchTimer) { clearTimeout(_viewerRewatchTimer); _viewerRewatchTimer = null; }
                         _rewatchCount = 0; // source loss does not count as a retry failure
                         _updateStatus('Hang tight — reconnecting', {
                             phase: 'queue',
-                            detail: msg.reason === 'producer_removed'
+                            // Why the server says so: the stream has producers but none is healthy for viewers yet
+                            // (ingest_stale), or the source this viewer had dropped out after it was playing — its
+                            // producer went (producer_removed) or the studio's send transport went down (ingest_down).
+                            detail: msg.reason === 'producer_removed' || msg.reason === 'ingest_down'
                                 ? 'Stream source temporarily unavailable. The live source dropped out after it was already playing. Waiting for the broadcaster to publish again.'
                                 : 'Stream source temporarily unavailable. The server sees the stream, but it does not have a healthy live source for viewers yet.',
                             hint: 'Copy the playback log if this keeps looping so we can see whether the stall is before publish, during transport setup, or after media starts.',
@@ -1787,15 +1879,25 @@ async function initWebRTC(stream) {
                         }, 10000);
                         break;
                     case 'watch-queued':
-                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue.
+                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue, with the reason
+                        // (warming_up, awaiting_broadcaster, connecting, sfu_error).
                         // Stop the watch→offer timeout; we'll receive broadcaster-ready when ready.
-                        console.log('[Player] Watch queued — waiting for stream source to become available');
+                        console.log(`[Player] Watch queued (${msg.reason || 'no reason'}) — waiting for stream source to become available`);
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         _rewatchCount = 0;
-                        _updateStatus('Waiting for the stream', {
+                        // Nobody is sending to the stream: whatever the page says, it is not really live.
+                        const notLive = msg.reason === 'awaiting_broadcaster';
+                        // A no-source frame that carries no words of its own must not fall back to the stream-is-live
+                        // line under the Not-live heading (12-17): it says what the server says for that reason.
+                        const queueFallback = notLive
+                            ? 'This stream shows as live, but nobody is sending to it right now. It starts playing as soon as the streamer does.'
+                            : 'The stream is live, but the viewer path is still warming up and waiting for usable media.';
+                        _updateStatus(notLive ? 'Not live right now' : 'Waiting for the stream', {
                             phase: 'queue',
-                            detail: msg.detail || 'The stream is live, but the viewer path is still warming up and waiting for usable media.',
-                            hint: 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
+                            detail: msg.detail || queueFallback,
+                            hint: notLive
+                                ? 'The page keeps checking, and plays the stream as soon as the streamer starts sending.'
+                                : 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
                             showDiagnostics: true,
                         });
                         break;
@@ -1803,6 +1905,7 @@ async function initWebRTC(stream) {
                         // The broadcaster reconnected and produces on a new transport; this viewer was still on the old
                         // producers (a frozen picture, no sound). Watching again gets the current ones, with no reload.
                         console.log('[Player] The stream moved to a new producer — watching it');
+                        _setSourceFlag('_sourceGone', false);
                         if (!player?.ws || player.ws.readyState !== WebSocket.OPEN || _viewerIntentionalClose) break;
                         player.watchSent = false;
                         sendPlayerSignal({ type: 'watch' });
@@ -1815,6 +1918,14 @@ async function initWebRTC(stream) {
                         console.log('[Player] SFU keyframe requested by server — clearing watch timeout, waiting for first frame');
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         _rewatchCount = 0;
+                        // The server also says what the source is doing. One that sends nothing or is gone is not something
+                        // a keyframe, a new transport or a new session can fix: the monitor waits for it instead.
+                        if (msg.source) {
+                            try { player?._viewerHealth?.sourceStatus(msg.source); } catch { /* the monitor is optional */ }
+                            if (msg.source === 'silent' || msg.source === 'gone') {
+                                console.warn(`[Player] The stream's source ${msg.source === 'silent' ? 'is not sending video' : 'is gone'} — waiting for it instead of reconnecting`);
+                            }
+                        }
                         break;
                 }
             } catch (err) {
@@ -1900,6 +2011,37 @@ async function initWebRTC(stream) {
     }
 }
 
+async function _loadSfuViewerDevice(Device, rtpCapabilities) {
+    const options = { routerRtpCapabilities: rtpCapabilities };
+    let device;
+    try {
+        device = new Device();
+    } catch (error) {
+        // A browser can implement WebRTC even if its UA is not recognized (notably HeadlessChrome).
+        // Only recover from auto-detection, never from a normal handler's load or a signaling error.
+        const Peer = globalThis.RTCPeerConnection;
+        if (error?.name !== 'UnsupportedError' || typeof Peer !== 'function'
+            || typeof globalThis.RTCRtpTransceiver !== 'function'
+            || !['addTransceiver', 'getTransceivers', 'createOffer', 'createAnswer', 'setLocalDescription', 'setRemoteDescription']
+                .every((method) => typeof Peer.prototype[method] === 'function')) throw error;
+        for (const handlerName of ['Chrome111', 'Firefox120', 'Safari12']) {
+            // Firefox120 probes a canvas-capture track to get its native SDP extensions.
+            if (handlerName === 'Firefox120' && typeof globalThis.HTMLCanvasElement?.prototype?.captureStream !== 'function') continue;
+            try {
+                const candidate = new Device({ handlerName });
+                // The handler probes native capabilities through local offers; no SFU transport is created here.
+                await candidate.load(options);
+                return candidate;
+            } catch (unsupported) {
+                if (unsupported?.name !== 'UnsupportedError' && unsupported?.name !== 'NotSupportedError') throw unsupported;
+            }
+        }
+        throw error;
+    }
+    await device.load(options);
+    return device;
+}
+
 async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatch) {
     if (!player) return;
 
@@ -1908,9 +2050,11 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
     if (player._playRetryTimer) { clearTimeout(player._playRetryTimer); player._playRetryTimer = null; }
     // Clear any post-play frozen-video checker from the previous SFU session
     if (player._sfuFrozenInterval) { clearInterval(player._sfuFrozenInterval); player._sfuFrozenInterval = null; }
-    // The viewer-health monitor (telemetry + the recovery ladder) of the previous session
-    if (player._viewerHealth) { try { player._viewerHealth.stop(); } catch { /* */ } player._viewerHealth = null; }
+    // The viewer-health monitor (telemetry + the recovery ladder) of the previous transport stays: one monitor watches
+    // for as long as this viewer session lives, and the fresh transport is pointed out to it below (12-17).
     player._viewerHealthFor = null;
+    // The server sends this only when the stream has a live producer to consume: a source that was gone is back.
+    player._sourceGone = false;
     // Cancel pending ICE/DTLS connect timeout for any prior SFU transport
     if (player._sfuTransportConnectTimeout) {
         clearTimeout(player._sfuTransportConnectTimeout);
@@ -1935,6 +2079,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
     // Declared out here: the catch below closes it (a const inside the try was out of the catch's scope, so a
     // failed setup threw a ReferenceError there and never re-watched or showed an error).
     let recvTransport = null;
+    // Which step the set-up is on, for the server's log when it fails (the server only knows how far it got).
+    let setupStep = 'library';
     // The transport is asked for now, while the media library loads (12-15, a phone viewer's first frame: 11-15 s at
     // 150 ms; the library, the transport, then each track's consume came one after another, a round trip each). Its
     // answer is waited for at step 3; a setup that fails first lets the request time out quietly.
@@ -1952,8 +2098,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         if (!Device) throw new Error('mediasoup-client Device not available');
 
         // Step 2: Create and load Device with router capabilities
-        const device = new Device();
-        await device.load({ routerRtpCapabilities: rtpCapabilities });
+        setupStep = 'device';
+        const device = await _loadSfuViewerDevice(Device, rtpCapabilities);
         _mediasoupDevice = device;
 
         // Step 3: Request a recv transport from the server
@@ -1962,6 +2108,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             detail: 'Negotiating ICE and DTLS with the SFU so media can flow to this viewer.',
             hint: 'If this takes too long, TURN / firewall / ICE connectivity is the first thing to inspect.',
         });
+        setupStep = 'transport';
         const transportParams = await transportReq;
 
         // Step 4: Create the local RecvTransport
@@ -1999,6 +2146,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             if (!player || player._sfuRecvTransport !== recvTransport) return;
             if (recvTransport.connectionState === 'connected') return;
             console.warn(`[Player] SFU recv transport failed to connect within 15s (state: ${recvTransport.connectionState}) — re-watching`);
+            sendPlayerSignal({ type: 'sfu-viewer-setup', outcome: 'timeout', step: 'connect', detail: `transport ${recvTransport.connectionState} after 15 s` });
             if (player._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
             player._sfuTransportConnectTimeout = null;
             _totalIceFailures++;
@@ -2040,7 +2188,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 // Start the first-frame grace window NOW, from when media can actually flow.
                 // OBS default keyint=250 @ 30fps = ~8.33s per keyframe. Allow 20s so a
                 // late-joining viewer receives the next keyframe even under jitter/TCP fallback.
-                if (!_hasVideoFrames && !player._stallTimer) {
+                if (!_hasVideoFrames && !player._stallTimer && player._viewerHealthFor !== recvTransport) {
                     console.log('[Player] SFU transport connected — starting 20s first-frame grace window');
                     player._stallTimer = setTimeout(() => {
                         // The player can be torn down (player = null) before this fires: RUM saw the TypeError.
@@ -2090,9 +2238,10 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         const mediaStream = new MediaStream();
         let _hasVideoFrames = false;
         let _playPending = false;
+        const inFront = () => dvrState.isLive && player?._sfuRecvTransport === recvTransport && video.srcObject === mediaStream;
 
         const tryPlay = () => {
-            if (_playPending || !player) return;
+            if (_playPending || !inFront()) return;
             // Viewer deliberately paused — don't force playback on a reconnect.
             if (viewerWantsPaused()) { try { video.pause(); } catch {} return; }
             _playPending = true;
@@ -2104,6 +2253,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
 
             video.play().then(() => {
                 _playPending = false;
+                if (!inFront()) return;
                 console.log(`[Player] SFU playback started (muted) — readyState=${video.readyState} videoWidth=${video.videoWidth}`);
                 const audioPrefs = getSavedPlayerAudioState();
                 if (!audioPrefs.muted) {
@@ -2111,6 +2261,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     video.muted = false;
                     const p = video.play();
                     if (p) p.catch(() => {
+                        if (!inFront()) return;
                         video.muted = true;
                         video.play().catch(() => {});
                         showUnmuteOverlay(video);
@@ -2127,10 +2278,10 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 console.warn(`[Player] play() failed: ${err.name}: ${err.message} — readyState=${video.readyState} videoWidth=${video.videoWidth} networkState=${video.networkState}`);
                 // A play() that settles after the player was torn down retries nothing (RUM: "Cannot set properties of
                 // null (setting '_playRetryTimer')").
-                if (!player) return;
+                if (!inFront()) return;
                 const retryIn = err.name === 'AbortError' ? 300 : 1000;
                 player._playRetryTimer = setTimeout(() => {
-                    if (!player) return;
+                    if (!inFront()) return;
                     player._playRetryTimer = null;
                     _playPending = false;
                     tryPlay();
@@ -2209,9 +2360,9 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             consumedCount++;
         }
 
-        // Set video source
-        video.srcObject = mediaStream;
-        video.style.display = 'block';
+        // Live may reconnect in the background while the shared video element plays a DVR part.
+        if (player?._sfuRecvTransport !== recvTransport) return;
+        _attachSfuLiveStream(video, mediaStream);
 
         // Start the viewer-health monitor with the media, not on the first painted frame: a
         // transport that connects but never delivers a decoded frame is exactly the freeze we
@@ -2219,18 +2370,18 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // the 20 s first-frame timer). The monitor asks for a keyframe after 1.5 s without a
         // decoded frame, restarts the transport after three asks (or 8 s of asking), then
         // rebuilds the whole viewer session. Telemetry goes to the server every 5 s.
-        let health = null;
         const startViewerHealth = () => {
-            if (!window.OVViewerHealth || !player || player._sfuRecvTransport !== recvTransport) return;
-            if (player._viewerHealthFor === recvTransport) return;
-            player._viewerHealthFor = recvTransport;
-            health = OVViewerHealth.createMonitor({
+            const health = _monitorForTransport(recvTransport, () => ({
                 streamId: streamRef?.id,
                 codec: videoCodec,
                 // A transport that was restarted by the previous ladder starts at stage 2: the
                 // keyframe asks were already spent, so a picture that stays frozen rebuilds the
                 // session after the grace period instead of asking the same encoder again.
                 startStage: player._viewerRestarts ? 2 : 0,
+                // A session that needed a transport restart in the last two minutes gets more keyframe asks and more
+                // time before the next restart (a decoder that cannot decode this stream was restarted four times in a
+                // minute without a picture, stream 3393, 2026-12-16).
+                restarts: _recentViewerRestarts(streamRef?.id),
                 getReceiver: () => player?._sfuVideoReceiver || null,
                 send: (m) => sendPlayerSignal(m),
                 notice: () => document.getElementById('ov-mini-player') || document.getElementById('video-container') || document.body,
@@ -2238,26 +2389,25 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 // A picture stuck on the screen while frames decode (12-10): the stream attached again, and a picture the
                 // browser paused (not the viewer) played again. Judged only while the video is on screen.
                 onScreen: () => {
-                    if (video.paused || !video.srcObject || document.visibilityState !== 'visible') return false;
+                    if (!inFront() || video.paused || document.visibilityState !== 'visible') return false;
                     const r = video.getBoundingClientRect();
                     return r.width > 40 && r.height > 40 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
                 },
                 repaint: () => {
-                    if (!player || player._sfuRecvTransport !== recvTransport) return;
-                    const ms = video.srcObject || mediaStream;
+                    if (!inFront()) return;
                     video.srcObject = null;
-                    video.srcObject = ms;
+                    video.srcObject = mediaStream;
                     const p = video.play();
-                    if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
+                    if (p) p.catch(() => { if (inFront()) { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); } });
                     armPresented();
                 },
                 ensurePlaying: () => {
-                    if (!player || player._sfuRecvTransport !== recvTransport || !video.paused || !video.srcObject) return false;
-                    if (document.visibilityState !== 'visible' || viewerWantsPaused() || !dvrState.isLive) return false;
+                    if (!inFront() || !video.paused) return false;
+                    if (document.visibilityState !== 'visible' || viewerWantsPaused()) return false;
                     // The iPhone's own fullscreen player and the floating window have their own pause buttons.
                     if (video.webkitDisplayingFullscreen || document.pictureInPictureElement === video) return false;
                     const p = video.play();
-                    if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
+                    if (p) p.catch(() => { if (inFront()) { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); } });
                     return true;
                 },
                 onStage: (stage) => {
@@ -2265,19 +2415,34 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     if (stage === 1) console.warn('[Player] SFU video frozen — asking for a keyframe');
                     if (stage === 2) console.warn('[Player] SFU video still frozen — restarting the receive transport');
                     if (stage === 3) console.warn('[Player] SFU video still frozen — rebuilding the viewer session');
+                    if (stage === 'catch-up') console.warn('[Player] SFU far behind the live edge — a fresh transport brings it back');
                 },
                 // Step 2: a fresh receive transport. The server drops this viewer's old one and
                 // sends a new sfu-viewer-ready, so the media session is rebuilt without a reload.
+                // The monitor lives across the restart, so these act on whichever transport is current.
                 restartTransport: () => {
-                    if (!player || player._sfuRecvTransport !== recvTransport) return;
+                    const current = player?._sfuRecvTransport;
+                    if (!current) return;
                     player._viewerRestarts = (Number(player._viewerRestarts) || 0) + 1;
+                    _noteViewerRestart(streamRef?.id);
                     player._sfuRecvTransport = null;
-                    try { recvTransport.close(); } catch { /* */ }
+                    try { current.close(); } catch { /* */ }
+                    sendPlayerSignal({ type: 'sfu-viewer-restart' });
+                },
+                // Far behind the live edge while the picture moves: a fresh transport starts again at the live edge. It is
+                // not a freeze and not a failed recovery, so it is not counted as a restart.
+                catchUp: () => {
+                    const current = player?._sfuRecvTransport;
+                    if (!current) return;
+                    player._sfuRecvTransport = null;
+                    try { current.close(); } catch { /* */ }
                     sendPlayerSignal({ type: 'sfu-viewer-restart' });
                 },
                 // Step 3: the whole viewer session — a new signaling socket and a new SFU session.
                 rebuild: () => {
                     const stream = streamRef;
+                    // The monitor watches one session: it ends with this one (the next session gets its own).
+                    try { player?._viewerHealth?.stop(); } catch { /* */ }
                     try { if (player?.ws) player.ws.close(); } catch { /* */ }
                     try { if (player?._sfuRecvTransport) player._sfuRecvTransport.close(); } catch { /* */ }
                     player = null;
@@ -2285,9 +2450,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     _sfuViewerSetupInProgress = false;
                     if (stream) initWebRTC(stream);
                 },
-            });
-            player._viewerHealth = health;
-            health.start();
+            }));
+            if (!health) return;
             // The monitor's 1.5 s rule replaces the 20 s first-frame timer.
             if (player._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
             if (recvTransport.connectionState === 'connected') health.connected();
@@ -2302,30 +2466,31 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // (a new srcObject may drop the pending callback).
         let _presentedChain = 0;
         function armPresented() {
-            if (typeof video.requestVideoFrameCallback !== 'function') return;
+            if (!inFront() || typeof video.requestVideoFrameCallback !== 'function') return;
             const chain = ++_presentedChain;
             const _onFrame = () => {
-                if (chain !== _presentedChain || !player || player._viewerHealth !== health || !health) return;
+                const health = player?._viewerHealth;
+                if (chain !== _presentedChain || !inFront() || !health) return;
                 if (health.markPresented) health.markPresented(); else health.markFrame();
-                if (player._sfuRecvTransport === recvTransport && video.srcObject) {
-                    try { video.requestVideoFrameCallback(_onFrame); } catch { /* */ }
-                }
+                try { video.requestVideoFrameCallback(_onFrame); } catch { /* */ }
             };
             try { video.requestVideoFrameCallback(_onFrame); } catch { /* not supported */ }
         }
         startViewerHealth();
+        // A source that is paused or black stays that way across a new transport: the new monitor waits for it too.
+        _holdViewerForSource();
 
         startClipRecordingIfNeeded(mediaStream, streamRef?.id);
 
         const _onVideoPlaybackProgress = () => {
-            if (_maybeHidePlayerPlaceholderForLiveVideo(video)) {
+            if (inFront() && _maybeHidePlayerPlaceholderForLiveVideo(video)) {
                 video.removeEventListener('timeupdate', _onVideoPlaybackProgress);
                 video.removeEventListener('loadeddata', _onVideoPlaybackProgress);
             }
         };
         video.addEventListener('timeupdate', _onVideoPlaybackProgress);
         video.addEventListener('loadeddata', _onVideoPlaybackProgress);
-        _maybeHidePlayerPlaceholderForLiveVideo(video);
+        if (inFront()) _maybeHidePlayerPlaceholderForLiveVideo(video);
 
         // Log MediaStream state
         const tracks = mediaStream.getTracks();
@@ -2333,7 +2498,12 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
 
         // Playing event — hide placeholder
         const onPlaying = () => {
-            video.removeEventListener('playing', onPlaying);
+            if (player?._sfuRecvTransport !== recvTransport) {
+                video.removeEventListener('playing', onPlaying);
+                return;
+            }
+            if (!inFront()) return; // this playing event belongs to DVR, not to the live receiver
+            armPresented();
             _hasVideoFrames = true;
             if (player?._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
             console.log(`[Player] SFU video playing! videoWidth=${video.videoWidth} videoHeight=${video.videoHeight}`);
@@ -2345,6 +2515,11 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             player?._viewerHealth?.markFrame();
         };
         video.addEventListener('playing', onPlaying);
+        recvTransport.observer?.once?.('close', () => {
+            video.removeEventListener('playing', onPlaying);
+            video.removeEventListener('timeupdate', _onVideoPlaybackProgress);
+            video.removeEventListener('loadeddata', _onVideoPlaybackProgress);
+        });
 
         // NOTE: the first-frame stall timer is armed in the 'connected'
         // connectionstatechange handler above. The health monitor takes over as soon as the
@@ -2354,9 +2529,9 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // Start playback after all tracks consumed
         if (consumedCount >= 2) {
             tryPlay();
-        } else if (player) {
+        } else if (inFront()) {
             player._playRetryTimer = setTimeout(() => {
-                if (!player) return;
+                if (!inFront()) return;
                 player._playRetryTimer = null;
                 _playPending = false;
                 tryPlay();
@@ -2374,6 +2549,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             return;
         }
         console.error('[Player] SFU viewer setup failed:', err);
+        // The server only sees how far the set-up got: say which step failed, and why (it logs one line per report).
+        try { sendPlayerSignal({ type: 'sfu-viewer-setup', outcome: 'failed', step: setupStep, detail: String((err && err.message) || err).slice(0, 160) }); } catch { /* the re-watch below matters more */ }
         // Close the transport explicitly so the server sees it as dead on the next
         // watch — otherwise the server's re-watch guard keeps the old transport alive
         // and never sends a fresh sfu-viewer-ready (root cause of the Firefox retry loop).
@@ -2388,6 +2565,16 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             showStreamError('Could not establish media connection. Try refreshing.');
         }
     }
+}
+
+/** A replacement live receiver belongs to Go live, not to the recording currently on screen. */
+function _attachSfuLiveStream(video, mediaStream) {
+    if (!dvrState.isLive) {
+        dvrState.savedSrcObject = mediaStream;
+        return;
+    }
+    video.srcObject = mediaStream;
+    video.style.display = 'block';
 }
 
 /**
@@ -2943,7 +3130,22 @@ async function pollDVR(streamId) {
                 const info = await api(`/vods/${vod.id}/live-info`);
                 dvrState.duration = info.duration || 0;
                 dvrState.seekable = info.seekable || false;
-                dvrState.hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
+                const hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
+                if (hlsUrl !== dvrState.hlsUrl) dvrState.recorded = null;   // another recording part: its playlist starts again
+                dvrState.hlsUrl = hlsUrl;
+                // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
+                if (hlsUrl) await _probeDvrPlaylist();
+                const framesUrl = typeof info.frames_url === 'string' && /^https:\/\//.test(info.frames_url) ? info.frames_url : null;
+                if (framesUrl !== dvrState.framesUrl) {
+                    dvrState.framesUrl = framesUrl;
+                    dvrState.frames = null;
+                    dvrState.ranges = null;
+                    dvrState.gaps = null;
+                    dvrState.markers = null;
+                    dvrState.framesPreloaded = new Set();
+                    dvrState.framesRetry = null;
+                    if (framesUrl) _loadDvrFrames();
+                }
             } catch {}
 
         }
@@ -2963,58 +3165,158 @@ async function pollDVR(streamId) {
     dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 20000);
 }
 
-/** The stream's recording parts (its history): the earlier, finished ones to rewind into, and where the recording one starts. */
+/**
+ * The stream's recording parts (its history): every part before the recording one stays on the bar, and where the
+ * recording one starts. A part can be played when the history gave a URL for it and its end is known: the history's
+ * own, or the length of its finished recording. Nothing is guessed: a part with no URL for this viewer, or whose end
+ * cannot be verified, is on the bar with nothing to play.
+ */
 async function _pollDvrParts(streamId) {
     let h = null;
     try { h = await api(`/streams/${streamId}/history`); } catch { return; }
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
+    // The stream's own clock (seconds since it started), so the bar's live edge does not rest on the viewer's.
+    if (h && Number.isFinite(h.now_sec)) { dvrState.serverNow = h.now_sec; dvrState.serverNowAt = Date.now(); }
     const rec = parts.find((p) => p.recording) || null;
     dvrState.activeAt = rec ? rec.at : null;
-    dvrState.earlier = rec ? parts
-        .filter((p) => !p.recording && p.vod_id && typeof p.src === 'string' && /^https:\/\//.test(p.src) && Number.isFinite(p.end) && p.end > p.at + 1 && p.at < rec.at)
-        .map((p) => ({ vodId: p.vod_id, at: p.at, end: Math.min(p.end, rec.at), src: p.src, hls: !!p.hls })) : [];
+    const before = rec ? parts.filter((p) => !p.recording && p.at < rec.at) : [];
+    dvrState.earlier = await Promise.all(before.map(async (p) => {
+        const src = typeof p.src === 'string' && /^https:\/\//.test(p.src) ? p.src : null;
+        let end = Number.isFinite(p.end) && p.end > p.at + 1 ? Math.min(p.end, rec.at) : null;
+        if (src && end == null) {
+            end = dvrState.partEnds[p.vod_id] ?? await _dvrPartEnd(p.vod_id, p.at, rec.at);
+            if (end != null) dvrState.partEnds[p.vod_id] = end;
+        }
+        return { vodId: p.vod_id || null, at: p.at, end, src, hls: !!(src && p.hls), playable: !!(src && end != null) };
+    }));
 }
 
 /**
- * The bar's span in seconds: from the first earlier part's start to the live edge of the recording part, in stream time;
- * without history, the recording part alone. → { start, total } (start in stream seconds).
+ * Where a finished part ends, from the length of its own recording (GET /api/vods/:id/live-info, which answers 404 for
+ * a recording this viewer may not see): only a recording that is no longer being written, with a length, whose end
+ * falls before the recording part starts. Anything else is not an end: null.
+ */
+async function _dvrPartEnd(vodId, at, before) {
+    if (!vodId) return null;
+    try {
+        const info = await api(`/vods/${vodId}/live-info`);
+        const length = Number(info && info.duration);
+        if (!info || info.isRecording || !Number.isFinite(length) || length <= 1) return null;
+        const end = at + length;
+        return end <= before ? end : null;
+    } catch { return null; }
+}
+
+/**
+ * How many seconds of the recording part can be played now: its DVR playlist's own total. (Media's `duration` is the
+ * recording's wall clock, which runs ahead of the playlist: by a segment, or by everything once the playlist has stopped
+ * growing.) While the playlist itself is playing, hls.js's last read of it is the freshest number there is.
+ */
+function _dvrRecorded() {
+    if (dvrState.hlsUrl) {
+        const hls = dvrState.dvrHls;
+        const details = hls && hls.levels && hls.levels[0] && hls.levels[0].details;
+        if (dvrState.dvrSrc === dvrState.hlsUrl && details && details.totalduration > 0) return details.totalduration;
+        // Nothing has been read from the playlist yet (its first probe failed, or is on its way): the bar may not
+        // offer the recorder's wall clock as if the playlist had it.
+        return dvrState.recorded != null ? dvrState.recorded : 0;
+    }
+    return dvrState.duration;
+}
+
+/** Read the recording's DVR playlist for its own total (Media serves it CORS-open and never cached). */
+async function _probeDvrPlaylist() {
+    const url = dvrState.hlsUrl;
+    if (!url) return;
+    try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok || dvrState.hlsUrl !== url) return;   // the recording rolled to another part meanwhile
+        const p = OVDvrTime.playlist(await res.text());
+        if (p.total > 0 && dvrState.hlsUrl === url) dvrState.recorded = p.total;
+    } catch { /* the last measurement stands */ }
+}
+
+/** The stream's live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
+function _dvrLiveEdge() {
+    if (dvrState.serverNow != null) return dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000);
+    return getLiveStreamElapsedSeconds();
+}
+
+/** The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the live edge. */
+function _dvrModel() {
+    return OVDvrTime.model({
+        parts: dvrState.earlier,
+        recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0,
+        recorded: _dvrRecorded(),
+        liveEdge: _dvrLiveEdge(),
+    });
+}
+
+/**
+ * Where on the bar (0–1) the part a seek can land in ends: the recording's own end, or the bar's end when the recording
+ * is within a few seconds of live (those last seconds are live for the viewer).
+ */
+function _dvrLandable(m) { return m.gap > OVDvrTime.LIVE_SLACK ? m.pending : 1; }
+
+/**
+ * The bar's span in seconds: from the earliest moment there is anything for to the live edge, in stream time.
+ * → { start, total } (start in stream seconds).
  */
 function _dvrSpan() {
-    const first = dvrState.earlier[0];
-    if (!first || dvrState.activeAt == null) return { start: dvrState.activeAt || 0, total: dvrState.duration };
-    return { start: first.at, total: dvrState.activeAt - first.at + dvrState.duration };
+    const m = _dvrModel();
+    return { start: m.start, total: m.total };
 }
 
 /** Where the rewound video is on the bar, in seconds from its start. */
 function _dvrBarTime(video) {
-    const span = _dvrSpan();
-    const p = dvrState.playingPart;
-    const base = p ? p.at : (dvrState.activeAt != null && dvrState.earlier.length ? dvrState.activeAt : span.start);
-    return (base - span.start) + (video ? video.currentTime : 0);
+    const m = _dvrModel();
+    return m.at(dvrState.playingPart, video ? video.currentTime : 0) - m.start;
 }
 
-/** Seek to a point of the bar (seconds from its start): the recording part, or the earlier part that holds it. */
-function _dvrSeekBar(barTime) {
-    const span = _dvrSpan();
-    const t = span.start + Math.max(0, Math.min(barTime, span.total));
-    if (!dvrState.earlier.length || dvrState.activeAt == null || t >= dvrState.activeAt) {
-        if (dvrState.seekable && (dvrState.vodFile || dvrState.hlsUrl)) return switchToDVR(t - (dvrState.earlier.length ? dvrState.activeAt : span.start));
-        if (!dvrState.earlier.length) return;
+/**
+ * Is there anything to play the recording part with? Its playlist when it has one, and then only once its own total has
+ * been read (its file is what a playlist that fails falls back to, not a second answer); else its file.
+ */
+function _dvrRecordingReady() {
+    if (!dvrState.seekable) return false;
+    if (dvrState.hlsUrl) return _dvrRecorded() > 0;
+    return !!dvrState.vodFile;
+}
+
+/** Go where the model resolves a moment to: the recording part, the earlier part that holds it, or live. */
+function _dvrGo(m, r) {
+    if (r.toLive) return jumpToLive();
+    if (!r.partRef && !_dvrRecordingReady()) {
+        // Nothing to play the recording part with yet (its file or playlist is not there): the newest moment of the
+        // part before it, instead of a picture with nothing behind it.
+        const last = m.parts[m.parts.length - 1];
+        if (!last || OVDvrTime.samePart(last.ref, dvrState.playingPart)) return;
+        return switchToDVR(Math.max(0, last.end - last.at - OVDvrTime.END_MARGIN), last.ref);
     }
-    let part = dvrState.earlier[0];
-    for (const p of dvrState.earlier) if (p.at <= t) part = p;
-    switchToDVR(Math.max(0, Math.min(t - part.at, part.end - part.at - 0.5)), part);
+    switchToDVR(r.local, r.partRef || null);
+}
+
+/** Seek to a point of the bar (seconds from its start): the recording part, the earlier part that holds it, or live. */
+function _dvrSeekBar(barTime) {
+    const m = _dvrModel();
+    _dvrGo(m, m.resolve(m.start + Math.max(0, Math.min(barTime, m.total))));
 }
 
 /** Move the rewound video by `delta` seconds: within what it is playing, or on to the part that holds the new time. */
 function _dvrNudge(video, delta) {
-    const span = _dvrSpan();
-    const target = Math.max(0, Math.min(_dvrBarTime(video) + delta, span.total));
-    const p = dvrState.playingPart;
-    const local = target - ((p ? p.at : (dvrState.earlier.length ? dvrState.activeAt : span.start)) - span.start);
-    const length = p ? p.end - p.at : dvrState.duration;
-    if (local >= 0 && local <= length) { video.currentTime = local; updateDVRUI(); return; }
-    _dvrSeekBar(target);
+    const m = _dvrModel();
+    const playing = dvrState.playingPart || null;
+    const r = m.resolve(m.at(playing, video.currentTime) + delta);
+    if (r.toLive) return jumpToLive();
+    if (OVDvrTime.samePart(r.partRef, playing)) { video.currentTime = r.local; updateDVRUI(); return; }
+    _dvrGo(m, r);
+}
+
+/** Five seconds on from where the rewound video is: within what the recording has, or back to live past its end. */
+function _dvrForward(video) {
+    const m = _dvrModel();
+    if (m.resolve(_dvrBarTime(video) + m.start + 5).pending) return jumpToLive();
+    _dvrNudge(video, 5);
 }
 
 /**
@@ -3056,31 +3358,304 @@ function updateDVRUI() {
     if (!dvrState.active) return;
 
     const fill = document.getElementById('dvr-progress-fill');
+    const pending = document.getElementById('dvr-progress-pending');
     const timeEl = document.getElementById('dvr-time-display');
     const container = document.getElementById('video-container');
+    const m = _dvrModel();
+    const landable = _dvrLandable(m);
+
+    // The part the recording does not have yet (its playlist's end → the live edge): drawn apart, never landed in.
+    if (pending) {
+        pending.hidden = landable >= 0.999;
+        pending.style.left = (landable * 100) + '%';
+        pending.style.width = ((1 - landable) * 100) + '%';
+    }
+
+    // The stretches with nothing to play (a part that cannot be played): drawn apart from the fill, never hit.
+    const missing = document.getElementById('dvr-progress-missing');
+    if (missing) {
+        const holes = m.unavailable;
+        while (missing.children.length < holes.length) missing.appendChild(document.createElement('div'));
+        for (let i = 0; i < missing.children.length; i++) {
+            const el = missing.children[i];
+            const hole = holes[i];
+            el.hidden = !hole;
+            if (!hole) continue;
+            el.style.left = (hole.from * 100) + '%';
+            el.style.width = ((hole.to - hole.from) * 100) + '%';
+        }
+        missing.hidden = !holes.length;
+    }
 
     if (dvrState.isLive) {
         // At the live edge the bar shows no time of its own: the uptime beside it is the one clock. This read the DVR
         // buffer's length, which trails the stream by a segment or more ("1:30:00 [LIVE]" next to "1:30:17").
-        if (fill) fill.style.width = '100%';
+        if (fill && !dvrState.seeking) fill.style.width = '100%';   // while a press is held the thumb is where the pointer put it
         if (timeEl) { timeEl.hidden = true; timeEl.textContent = ''; }
         if (container) container.classList.remove('dvr-rewound');
     } else {
-        // Rewound: how far behind live, with the position in the buffer as its title
+        // Rewound: how far behind live, with the position in the stream as its title
         const video = document.getElementById('video-element');
-        const span = _dvrSpan();
-        if (video && span.total > 0 && !dvrState.seeking) {
-            const at = _dvrBarTime(video);
-            const pct = (at / span.total) * 100;
+        if (video && m.total > 0 && !dvrState.seeking) {
+            const at = m.at(dvrState.playingPart, video.currentTime);
+            const pct = m.fraction(at) * 100;
             if (fill) fill.style.width = Math.min(pct, 100) + '%';
             if (timeEl) {
                 timeEl.hidden = false;
-                timeEl.textContent = `\u2212${_dvrFmtTime(span.total - at)}`;
-                timeEl.title = `${_dvrFmtTime(at)} of ${_dvrFmtTime(span.total)} recorded; behind live`;
+                timeEl.textContent = `\u2212${_dvrFmtTime(m.live - at)}`;
+                timeEl.title = `${_dvrFmtTime(at)} of ${_dvrFmtTime(m.live)}; behind live`;
             }
         }
         if (container) container.classList.add('dvr-rewound');
     }
+    _dvrGapPaint();
+}
+
+/**
+ * Hover previews over the DVR bar (M24): frames from the recording's Media object, resolved by
+ * ov-timeline's frameFor/frameUrlFor (loaded lazily; until the pin or the index lands, the preview
+ * shows the time on the quiet glyph). This layer only paints: the bar's own mapping above is
+ * untouched (X5's seek fix swaps the bar itself; this rides along).
+ */
+
+/** Elapsed ms on the recording object for a bar position (seconds from the span's start), or null in an earlier part. */
+function _dvrObjectElapsedMs(barTimeSec) {
+    const span = _dvrSpan();
+    const t = span.start + Math.max(0, Math.min(barTimeSec, span.total));
+    const base = dvrState.activeAt != null ? dvrState.activeAt : span.start;
+    const sec = t - base;
+    return sec >= 0 ? sec * 1000 : null;
+}
+
+/** The preview cell for an object moment: the 640 px still while paused, else the nearest sheet tile/recent frame. */
+function _dvrFramesCell(elapsedMs, paused) {
+    const fr = dvrState.frames;
+    const OT = window.OpenVibeTimeline;
+    if (!fr || !OT || elapsedMs == null) return null;
+    // The snapshot's own ranges when Media sent them (a restarted recording is parts with gaps
+    // between: a moment in a gap must not resolve to a frame across it); the whole-object span
+    // only as the fallback for an older snapshot.
+    // Confirmed-empty ranges (the snapshot sent ranges: []) stay empty — the whole-object span is
+    // only the fallback for an UNKNOWN snapshot (null), never a licence to resolve across gaps.
+    const ranges = Array.isArray(dvrState.ranges) ? dvrState.ranges
+        : dvrState.duration > 0 ? [{ from: 0, to: dvrState.duration * 1000 }] : undefined;
+    // Confirmed-empty snapshot: ov-timeline's resolver treats [] as unrestricted, so an empty
+    // ranges list must short-circuit HERE, before any frame lookup (paused still included).
+    if (Array.isArray(dvrState.ranges) && dvrState.ranges.length === 0) return null;
+    if (paused && OT.frameUrlFor) {
+        const u = OT.frameUrlFor(fr, elapsedMs, ranges);
+        if (u) return { url: u, cover: true };
+    }
+    return OT.frameFor ? OT.frameFor(fr, elapsedMs, ranges) : null;
+}
+
+/** Preload the sheets around a moment (and recent frames in reach) once each: hovering never waits or storms. */
+function _dvrPreloadFrames(elapsedMs) {
+    const fr = dvrState.frames;
+    if (!fr || !dvrState.framesPreloaded) return;
+    const seen = dvrState.framesPreloaded;
+    const load = (u) => { if (u && !seen.has(u)) { seen.add(u); const im = new Image(); im.src = u; } };
+    const sheets = (fr.sheets || []).filter((sh) => sh && sh.url);
+    if (sheets.length) {
+        let idx = sheets.findIndex((sh) => elapsedMs >= +sh.from_ms && elapsedMs <= +sh.to_ms);
+        if (idx < 0) {
+            let bd = Infinity; idx = 0;
+            sheets.forEach((sh, i) => { const d = Math.abs((+sh.from_ms + +sh.to_ms) / 2 - elapsedMs); if (d < bd) { bd = d; idx = i; } });
+        }
+        [idx - 1, idx, idx + 1].forEach((j) => { if (sheets[j]) load(sheets[j].url); });
+    }
+    const maxD = Number.isFinite(+fr.max_distance_ms) ? +fr.max_distance_ms : 10000;
+    (fr.recent || []).forEach((f) => { if (f && f.url && Math.abs(+f.at_ms - elapsedMs) <= maxD) load(f.url); });
+}
+
+function _dvrAbsolutizeFrames(frames, base) {
+    if (!frames || !base) return frames;
+    const fix = (u) => {
+        if (!u || /^(https?:|data:|blob:)/i.test(u)) return u;
+        try { return new URL(u, base).toString(); } catch { return u; }
+    };
+    (frames.sheets || []).forEach((sh) => { sh.url = fix(sh.url); });
+    (frames.recent || []).forEach((fr) => { fr.url = fix(fr.url); });
+    frames.frame_url_template = fix(frames.frame_url_template);
+    return frames;
+}
+
+/** ov-timeline rides in lazily (the pin carries it from 4.464.0); before that previews stay time-only. */
+function _ensureOvTimeline() {
+    if (window.OpenVibeTimeline || dvrState._otLoading) return;
+    dvrState._otLoading = true;
+    const sc = document.createElement('script');
+    sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-timeline.js') : '/shared/ov-timeline.js';
+    sc.onload = () => { dvrState._otLoading = false; };
+    sc.onerror = () => { dvrState._otLoading = false; };
+    document.head.appendChild(sc);
+}
+
+const _DVR_FRAMES_BACKOFF = [2000, 5000, 15000, 30000, 60000];
+
+/**
+ * Retry the frames fetch for the ACTIVE object with bounded backoff (re-check): a failed or pending
+ * answer retries the same URL (2s…60s, then stops), always re-checking that this URL is still the
+ * active object's — switching recordings resets the tracker with the rest of the frames state.
+ */
+function _scheduleDvrFramesRetry(url) {
+    if (!dvrState.framesRetry || dvrState.framesRetry.url !== url) dvrState.framesRetry = { url, n: 0 };
+    const cur = dvrState.framesRetry;
+    if (cur.n >= _DVR_FRAMES_BACKOFF.length) return;
+    const delay = _DVR_FRAMES_BACKOFF[cur.n++];
+    setTimeout(() => { if (dvrState.framesUrl === url) _loadDvrFrames(); }, delay);
+}
+
+async function _loadDvrFrames() {
+    const url = dvrState.framesUrl;
+    if (!url) return;
+    _ensureOvTimeline();
+    try {
+        const r = await fetch(url, { headers: { accept: 'application/json' } });
+        if (dvrState.framesUrl !== url) return;
+        if (!r.ok) { _scheduleDvrFramesRetry(url); return; }
+        const body = await r.json();
+        if (dvrState.framesUrl !== url || !body) return;
+        if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
+        // The D17 snapshot fields ride the same answer (M27): ranges, gaps and markers in elapsed
+        // ms on the object, for the preview naming and the reconnecting chip.
+        if (Array.isArray(body.ranges)) {
+            dvrState.ranges = body.ranges.map((r) => ({ from: +r.from_ms, to: +r.to_ms }))
+                .filter((r) => Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from);
+        }
+        if (Array.isArray(body.gaps)) {
+            dvrState.gaps = body.gaps.map((g) => ({ from: +g.from_ms, to: +g.to_ms, ...(g.reason ? { reason: String(g.reason) } : {}) }))
+                .filter((g) => Number.isFinite(g.from) && Number.isFinite(g.to) && g.to > g.from);
+        }
+        if (Array.isArray(body.markers)) {
+            dvrState.markers = body.markers.filter((m) => m && Number.isFinite(+m.at_ms))
+                .map((m) => ({ at_ms: +m.at_ms, ...(m.kind ? { kind: String(m.kind) } : {}), ...(m.label || m.title ? { label: String(m.label || m.title) } : {}) }));
+        }
+        if (dvrState.frames && dvrState.frames.status === 'pending') _scheduleDvrFramesRetry(url);
+        else if (dvrState.framesRetry && dvrState.framesRetry.url === url) dvrState.framesRetry = null;
+    } catch {
+        // Transient failure: bounded-backoff retry on the same active URL, never a dead end.
+        if (dvrState.framesUrl === url) _scheduleDvrFramesRetry(url);
+    }
+}
+
+const _DVR_GAP_WORDS = { restart: 'Stream restarted', network: 'Network lost', away: 'Unreachable', unavailable: 'No recording there' };
+
+/** The D17 gap an object moment (elapsed ms) sits in, or null. */
+function _dvrGapAt(elapsedMs) {
+    if (elapsedMs == null || !Array.isArray(dvrState.gaps)) return null;
+    return dvrState.gaps.find((g) => elapsedMs >= g.from && elapsedMs < g.to) || null;
+}
+
+/** The nearest D17 marker within 15 s of an object moment, or null (for the preview naming). */
+function _dvrNearMarker(elapsedMs) {
+    if (elapsedMs == null || !Array.isArray(dvrState.markers)) return null;
+    let best = null, bestD = Infinity;
+    for (const m of dvrState.markers) {
+        const d = Math.abs(m.at_ms - elapsedMs);
+        if (d <= 15000 && d < bestD) { bestD = d; best = m; }
+    }
+    return best;
+}
+
+/**
+ * The reconnecting chip over the last frame (M27): shown while the rewound playhead sits in a
+ * snapshot gap, naming the reason and the wait left in it. Painted from the 1 s DVR tick.
+ */
+function _dvrGapPaint() {
+    const container = document.getElementById('video-container');
+    if (!container) return;
+    let chip = document.getElementById('dvr-reconnecting');
+    const video = document.getElementById('video-element');
+    const elapsedMs = (dvrState.active && video && !dvrState.isLive) ? _dvrObjectElapsedMs(_dvrBarTime(video)) : null;
+    const gap = _dvrGapAt(elapsedMs);
+    if (!gap) { if (chip) chip.hidden = true; return; }
+    if (!chip) {
+        chip = document.createElement('div');
+        chip.className = 'dvr-reconnecting';
+        chip.id = 'dvr-reconnecting';
+        chip.setAttribute('role', 'status');
+        const label = document.createElement('p');
+        label.textContent = 'Reconnecting… ';
+        const sub = document.createElement('span');
+        sub.className = 'dvr-reconnecting-sub';
+        label.appendChild(sub);
+        chip.appendChild(label);
+        container.appendChild(chip);
+    }
+    const leftSec = Math.max(0, (gap.to - elapsedMs) / 1000);
+    const sub = chip.querySelector('.dvr-reconnecting-sub');
+    if (sub) sub.textContent = `${_DVR_GAP_WORDS[gap.reason] || 'Gap in the stream'} · back in ${_dvrFmtTime(leftSec)}`;
+    chip.hidden = false;
+}
+
+function _dvrPreviewHide() {
+    const prev = document.getElementById('dvr-preview');
+    if (prev) prev.hidden = true;
+}
+
+/** Paint the hover/scrub preview for a pointer x over the bar. */
+function _dvrPreviewPaint(clientX) {
+    const wrap = document.getElementById('dvr-progress-wrap');
+    const prev = document.getElementById('dvr-preview');
+    if (!wrap || !prev || !dvrState.active) return;
+    const span = _dvrSpan();
+    if (!(span.total > 0)) { _dvrPreviewHide(); return; }
+    const rect = wrap.getBoundingClientRect();
+    if (!rect.width) return;
+    const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const barSec = pct * span.total;
+    const t = span.start + barSec;
+    const elapsedMs = _dvrObjectElapsedMs(barSec);
+    const video = document.getElementById('video-element');
+    const cell = _dvrFramesCell(elapsedMs, !!(video && video.paused));
+    const thumb = prev.querySelector('.dvr-preview-thumb');
+    if (thumb && cell && cell.url) {
+        thumb.classList.remove('is-empty');
+        const dispW = thumb.clientWidth || 168;
+        if (cell.cover || cell.kind === 'frame') {
+            thumb.style.backgroundImage = `url("${cell.url}")`;
+            thumb.style.backgroundSize = 'cover';
+            thumb.style.backgroundPosition = '50% 50%';
+            thumb.style.backgroundPositionX = '';
+            thumb.style.backgroundPositionY = '';
+        } else {
+            const scale = dispW / (cell.w || 160);
+            thumb.style.backgroundImage = `url("${cell.url}")`;
+            thumb.style.backgroundSize = `${Math.round((cell.cols || 1) * dispW)}px ${Math.round((cell.rows || 1) * scale * (cell.h || 90))}px`;
+            thumb.style.backgroundPosition = '';
+            thumb.style.backgroundPositionX = `${-cell.x * scale}px`;
+            thumb.style.backgroundPositionY = `${-cell.y * scale}px`;
+        }
+        if (cell.kind === 'sheet' && elapsedMs != null) _dvrPreloadFrames(elapsedMs);
+    } else if (thumb) {
+        thumb.classList.add('is-empty');
+        thumb.style.backgroundImage = '';
+        thumb.style.backgroundSize = '';
+        thumb.style.backgroundPosition = '';
+        thumb.style.backgroundPositionX = '';
+        thumb.style.backgroundPositionY = '';
+    }
+    const bEl = prev.querySelector('.dvr-preview-t b');
+    const sEl = prev.querySelector('.dvr-preview-t span');
+    if (bEl) bEl.textContent = _dvrFmtTime(t);
+    const behind = span.total - barSec;
+    if (sEl) {
+        const gap = _dvrGapAt(elapsedMs);
+        const marker = gap ? null : _dvrNearMarker(elapsedMs);
+        if (gap) {
+            sEl.textContent = `Gap · ${_DVR_GAP_WORDS[gap.reason] || 'in the stream'} · ${_dvrFmtTime((gap.to - gap.from) / 1000)}`;
+        } else if (marker) {
+            const OT = window.OpenVibeTimeline;
+            const badge = OT && OT.markerBadge ? OT.markerBadge(marker.kind) : (marker.kind ? marker.kind[0].toUpperCase() + marker.kind.slice(1) : '');
+            sEl.textContent = marker.label ? `${badge}: ${marker.label}` : badge;
+        } else {
+            sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
+        }
+    }
+    const x = Math.max(92, Math.min(clientX - rect.left, Math.max(92, rect.width - 92)));
+    prev.style.left = `${x}px`;
+    prev.hidden = false;
 }
 
 /**
@@ -3096,40 +3671,59 @@ function setupDVRSeek() {
     if (wrap._dvrListenersAttached) return;
     wrap._dvrListenersAttached = true;
 
-    const seekToPercent = (pct) => {
-        const span = _dvrSpan();
-        if (!(dvrState.seekable || dvrState.earlier.length) || span.total <= 0) return;
-        _dvrSeekBar(pct * span.total);
+    // The wrap's padding makes the bar easy to hit; where on the bar a press is, is measured on the bar itself (on the
+    // wrap, a click at the drawn end of the bar was 12 px short of it: about 24 s on a 33-minute stream).
+    const bar = document.getElementById('dvr-progress-bar');
+    const pctAt = (clientX) => {
+        const rect = (bar || wrap).getBoundingClientRect();
+        return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    };
+
+    // While the pointer is down the thumb follows it, but stops where the part a seek can land in ends.
+    const preview = (pct) => { if (fill) fill.style.width = Math.min(pct, _dvrLandable(_dvrModel())) * 100 + '%'; };
+
+    const seekToPercent = async (pct) => {
+        let m = _dvrModel();
+        if (!(dvrState.seekable || dvrState.earlier.length) || m.total <= 0) return;
+        const target = m.streamSec(pct);
+        const seq = ++dvrState.seekSeq;
+        // Aimed at the part the recording may not have yet: ask its playlist again before deciding where that is
+        // (hls.js's own read of the playlist, while it is playing, is fresher than any probe).
+        const playing = dvrState.dvrHls && dvrState.dvrSrc === dvrState.hlsUrl;
+        if (target >= m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK && dvrState.hlsUrl && !playing) {
+            await _probeDvrPlaylist();
+            if (seq !== dvrState.seekSeq) return;   // a newer seek took over meanwhile
+            m = _dvrModel();
+        }
+        _dvrSeekBar(target - m.start);
     };
 
     wrap.addEventListener('click', (e) => {
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        seekToPercent(pct);
+        const pct = pctAt(e.clientX);
+        seekToPercent(pct).catch(() => {});
     });
 
     // Drag to seek
     wrap.addEventListener('mousedown', (e) => {
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
         dvrState.seeking = true;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.clientX);
+        preview(pct);
     });
 
     const onMove = (e) => {
         if (!dvrState.seeking) return;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.clientX);
+        preview(pct);
+        _dvrPreviewPaint(e.clientX);
     };
     const onUp = (e) => {
         if (!dvrState.seeking) return;
         dvrState.seeking = false;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        seekToPercent(pct);
+        const pct = pctAt(e.clientX);
+        seekToPercent(pct).catch(() => {});
+        _dvrPreviewHide();
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -3138,31 +3732,38 @@ function setupDVRSeek() {
     wrap.addEventListener('touchstart', (e) => {
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length) || !e.touches[0]) return;
         dvrState.seeking = true;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.touches[0].clientX);
+        preview(pct);
+        _dvrPreviewPaint(e.touches[0].clientX);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchmove', (e) => {
         if (!dvrState.seeking || !e.touches[0]) return;
-        const rect = wrap.getBoundingClientRect();
-        const pct = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
-        if (fill) fill.style.width = pct * 100 + '%';
+        const pct = pctAt(e.touches[0].clientX);
+        preview(pct);
+        _dvrPreviewPaint(e.touches[0].clientX);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchend', (e) => {
         if (!dvrState.seeking) return;
         dvrState.seeking = false;
-        const rect = wrap.getBoundingClientRect();
-        const t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : rect.left;
-        const pct = Math.max(0, Math.min(1, (t - rect.left) / rect.width));
-        seekToPercent(pct);
+        const t = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : 0;
+        seekToPercent(pctAt(t)).catch(() => {});
+        _dvrPreviewHide();
     });
 
     // Live button — jump back to real-time stream
     if (liveBtn) {
         liveBtn.onclick = () => jumpToLive();
     }
+
+    // Hover preview (M24): a mouse hover paints the frame at that moment; scrubbing paints via
+    // the existing move handlers above. Leaving the bar hides it unless scrubbing.
+    wrap.addEventListener('pointermove', (e) => {
+        if (e.pointerType !== 'mouse' || dvrState.seeking) return;
+        _dvrPreviewPaint(e.clientX);
+    });
+    wrap.addEventListener('mouseleave', () => { if (!dvrState.seeking) _dvrPreviewHide(); });
 }
 
 /**
@@ -3172,7 +3773,7 @@ function setupDVRSeek() {
  * @param {number} targetTime - Seek position in seconds
  */
 function switchToDVR(targetTime, part = null) {
-    if (!part && ((!dvrState.vodFile && !dvrState.hlsUrl) || !dvrState.seekable)) return;
+    if (!part && !_dvrRecordingReady()) return;
 
     const video = document.getElementById('video-element');
     const canvas = document.getElementById('video-canvas');
@@ -3181,7 +3782,8 @@ function switchToDVR(targetTime, part = null) {
     const liveBtn = document.getElementById('dvr-live-btn');
 
     // Save the live state for later restoration
-    if (dvrState.isLive) {
+    const leavingLive = dvrState.isLive;
+    if (leavingLive) {
         if (playerType === 'webrtc' && video.srcObject) {
             dvrState.savedSrcObject = video.srcObject;
         } else if (playerType === 'jsmpeg') {
@@ -3210,7 +3812,10 @@ function switchToDVR(targetTime, part = null) {
     // Ensure the video element is visible (JSMPEG normally hides it)
     video.style.display = 'block';
 
-    video.srcObject = null;
+    // Let go of the live picture when leaving it, and only then: setting srcObject again while the recording's own
+    // source plays closes hls.js's MediaSource, which starts over, and goes back to where it was before the click when
+    // its first segment arrives before the element is ready. The click is lost.
+    if (leavingLive) video.srcObject = null;
     dvrState.playingPart = part;
     if (part) {
         if (part.hls) _playDvrHls(video, targetTime, part.src);
@@ -3228,7 +3833,7 @@ function switchToDVR(targetTime, part = null) {
 function _dvrPartEnded() {
     const p = dvrState.playingPart;
     if (!p || dvrState.isLive) return;
-    const next = dvrState.earlier.find((x) => x.at > p.at);
+    const next = _dvrModel().parts.find((x) => x.at > p.at);
     const at = next ? next.at : dvrState.activeAt;
     if (at == null) return;
     _dvrSeekBar(at - _dvrSpan().start + 0.01);
@@ -3384,8 +3989,13 @@ function destroyDVR() {
     _destroyDvrHls();
     dvrState.hlsUrl = null;
     dvrState.earlier = [];
+    dvrState.partEnds = {};
     dvrState.activeAt = null;
     dvrState.playingPart = null;
+    dvrState.recorded = null;
+    dvrState.serverNow = null;
+    dvrState.serverNowAt = 0;
+    dvrState.seekSeq = 0;
     dvrState.active = false;
     dvrState.isLive = true;
     dvrState.vodId = null;
@@ -3563,21 +4173,18 @@ function setupVideoControls() {
             if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
             const video = document.getElementById('video-element');
             if (!video) return;
-            const span = _dvrSpan();
+            const m = _dvrModel();
 
             switch (e.key) {
                 case 'ArrowLeft':
                     e.preventDefault();
                     // First rewind: 10 s before the live edge; then 5 s more each time, into an earlier part when it gets there
-                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, span.total - 10));
+                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.total - 10));
                     else _dvrNudge(video, -5);
                     break;
                 case 'ArrowRight':
                     e.preventDefault();
-                    if (!dvrState.isLive) {
-                        if (_dvrBarTime(video) + 5 >= span.total - 2) jumpToLive();
-                        else _dvrNudge(video, 5);
-                    }
+                    if (!dvrState.isLive) _dvrForward(video);
                     break;
             }
         });

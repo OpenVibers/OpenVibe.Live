@@ -338,6 +338,7 @@ async function check(name, fn) {
             'server/net/network-json.js': 'OpenVibe.Network internal identity API for the sharing system (configured OV_NETWORK_INTERNAL_URL, fixed paths, no URL from a person)',
             'server/drill.js': 'the restore-drill guard (refuses connections)',
             'server/home/routes.js': 'the digest\'s cards from other sites: OpenVibe.Network\'s frame (OV_NETWORK_INTERNAL_URL, configured) and OpenVibe.Report\'s stats (OV_REPORT_INTERNAL_URL, configured), fixed paths; no URL comes from a request',
+            'server/home/featured-chat.js': 'OpenVibe.Chat public stream history (configured OV_CHAT_INTERNAL_URL, fixed /api/chat/:streamId/history path, numeric id validated)',
             'server/report.js': 'OpenVibe.Report (OV_REPORT_INTERNAL_URL, configured) for the report of an agent stream, and the Network token endpoint (OV_NETWORK_INTERNAL_URL, configured) for the Live service token; the paths are fixed, no URL from a person',
             'server/config.js': 'Network registry (configured)',
             'server/seo/pages.js': 'no server request: its fetch( is in CHANNEL_EARLY, a script it writes into channel pages that the visitor\'s browser runs against this site\'s own /api (two fixed paths)',

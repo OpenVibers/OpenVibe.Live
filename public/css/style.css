@@ -294,9 +294,9 @@ body.ov-nav-overlay .navbar.ovnav-top {
    BUTTONS
    ═══════════════════════════════════════════════════════════════ */
 .btn {
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     padding: 8px 16px; border-radius: var(--radius);
-    font-size: 0.9rem; font-weight: 500;
+    font-size: 0.9rem; font-weight: 500; line-height: 1.2; text-align: center;
     border: 1px solid transparent; transition: all var(--ov-dur-2, 0.2s); cursor: pointer;
     box-shadow: 0 6px 18px rgba(0,0,0,0.14);
 }
@@ -2187,6 +2187,25 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     height: 100%; background: rgba(255,255,255,0.15);
     border-radius: 2px; width: 0%;
 }
+/* What the recording does not have yet (its DVR playlist's end → the live edge): drawn apart, never landed in. */
+.dvr-progress-pending {
+    position: absolute; top: 0; bottom: 0; left: 100%; width: 0;
+    border-radius: 0 2px 2px 0;
+    background: repeating-linear-gradient(135deg, rgba(255,255,255,0.62) 0 3px, rgba(255,255,255,0.2) 3px 6px);
+    pointer-events: none;
+}
+.dvr-progress-pending[hidden] { display: none; }
+/* A part of the stream with nothing to play (no URL for this viewer, or no end that can be verified): drawn apart
+   from the fill, never landed in; a seek aimed there goes to the next part that can be played. */
+.dvr-progress-missing {
+    position: absolute; inset: 0;
+    pointer-events: none;
+}
+.dvr-progress-missing > div {
+    position: absolute; top: 0; bottom: 0;
+    background: rgba(0,0,0,0.5);
+}
+.dvr-progress-missing[hidden] { display: none; }
 /* DVR in non-live (rewound) mode: use accent color instead of red */
 
 .dvr-time-display {
@@ -4747,8 +4766,10 @@ html[data-ov-motion="off"] .camera-paused-note { animation: none; }
 /* ── Offline Area ────────────────────────────────────────── */
 .ch-offline-area { padding: 0; }
 /* Offline area reuses .stream-layout (main + chat sidebar). The offline screen fills
-   the main column with small gutters; the header sits above it, mirroring the live page. */
-.ch-offline-area .ch-offline-screen { margin: 14px; width: auto; flex-shrink: 0; }
+   the main column with small gutters; the header sits above it, mirroring the live page.
+   The width is explicit: with width:auto + aspect-ratio + max-height, browsers can size the box from
+   70vh x 16/9 instead of the column, leaving it narrower than the header and the away bar. */
+.ch-offline-area .ch-offline-screen { margin: 14px; width: calc(100% - 28px); align-self: stretch; flex-shrink: 0; }
 /* The name block keeps a real width: with a 0 basis it shrank to nothing whenever the actions fit beside the picture
    (your own channel on a phone: Share and Ask your agent, no Follow), and its text ran under the buttons. Now the
    actions wrap to their own row instead. */
@@ -10012,3 +10033,14 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 
 /* Task 121 (12-16): modal close targets are 44 px on touch (#2325). */
 @media (pointer: coarse) { .modal-close { display: grid; place-items: center; width: 44px; height: 44px; top: 4px; right: 8px; padding: 0; } }
+
+/* S4 (12-17): while the phone chat sheet is open it owns the screen down to the bottom nav; the page footer is not
+   shown behind it, and the sheet grows to the app bar so the chat list reaches the composer. */
+@media (max-width: 1180px) and (orientation: portrait) {
+  body.mobile-chat-visible .chat-sidebar.mobile-chat-open {
+    height: calc(100dvh - var(--navbar-h, 56px) - var(--ovnav-appbar-h, 0px));
+    max-height: none;
+    bottom: var(--ovnav-appbar-h, 0px) !important;
+    transform: none !important;
+  }
+}

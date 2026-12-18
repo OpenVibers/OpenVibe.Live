@@ -21,10 +21,12 @@ function room() {
             rtpCapabilities: { codecs: [] },
             createPlainTransport: async () => {
                 const t = { id: `t${++n}`, closed: false, handlers: {}, connect: async () => {}, close() { this.closed = true; (this.handlers.close || []).forEach((f) => f()); } };
-                t.consume = async () => {
-                    const c = { id: `c${n}`, kind: 'video', closed: false, keyframes: 0, handlers: {},
+                t.consume = async ({ paused }) => {
+                    const c = { id: `c${n}`, kind: 'video', closed: false, paused, keyframes: 0, handlers: {},
                         rtpParameters: { codecs: [{ payloadType: 102, clockRate: 90000, mimeType: 'video/H264' }], encodings: [{ ssrc: 1 }] },
                         on(ev, f) { (this.handlers[ev] = this.handlers[ev] || []).push(f); },
+                        async pause() { this.paused = true; },
+                        async resume() { this.paused = false; },
                         async requestKeyFrame() { this.keyframes++; } };
                     consumers.push(c);
                     return c;
@@ -63,6 +65,22 @@ function room() {
         assert.strictEqual(consumers[0].keyframes, 4, 'a consumer without the option gets the four start-up requests');
         sfu.closePlainConsumer('stream-91', info.transportId);
         sfu.rooms.delete('stream-91');
+    }
+
+    // Recorder staging passes paused all the way to the native consumer; it has no startup PLI while staged.
+    {
+        const { r, consumers } = room();
+        sfu.rooms.set('stream-92', r);
+        const info = await sfu.createPlainConsumer('stream-92', 'video-1', '127.0.0.1', 12020, 12021, { paused: true });
+        assert.ok(consumers[0].paused, 'native consumer was built paused');
+        await wait(50);
+        assert.strictEqual(consumers[0].keyframes, 0, 'no staged keyframe asks');
+        await sfu.setPlainConsumerPaused('stream-92', info.transportId, false);
+        assert.strictEqual(consumers[0].paused, false);
+        await sfu.setPlainConsumerPaused('stream-92', info.transportId, true);
+        assert.strictEqual(consumers[0].paused, true);
+        sfu.closePlainConsumer('stream-92', info.transportId);
+        sfu.rooms.delete('stream-92');
     }
 
     // The recorder's interval.
