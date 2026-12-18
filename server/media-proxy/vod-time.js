@@ -9,15 +9,18 @@
  */
 'use strict';
 
-async function inVodTime(vod, rows, key, { round = true } = {}) {
+async function inVodTime(vod, rows, key, { round = true, mapping = undefined } = {}) {
     const fix = (v) => (round ? Math.round(v) : Math.round(v * 100) / 100);
     if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) {
         const recordings = require('../streaming/recordings');
-        const parts = await recordings.presentParts(vod.recording);
+        // A caller that already resolved the mapping (22:21) passes it in: verify and map
+        // read the SAME parts, so a recording finalized between two reads can never publish
+        // stream times under a verification made against a different mapping.
+        const parts = mapping && mapping.parts ? mapping.parts : await recordings.presentParts(vod.recording);
         return rows.map((r) => ({ r, at: recordings.toRecordingTime(parts, Number(r[key])) }))
             .filter((x) => x.at != null).map(({ r, at }) => ({ ...r, [key]: fix(at), ...(r.end != null ? { end: fix(at + (Number(r.end) - Number(r[key]))) } : {}) }));
     }
-    const part = await require('../streaming/stream-history').partForVod(vod.id);
+    const part = mapping && 'part' in mapping ? mapping.part : await require('../streaming/stream-history').partForVod(vod.id);
     if (!part) return rows;
     const len = part.end != null ? part.end - part.at : Infinity;
     return rows
@@ -32,10 +35,20 @@ async function inVodTime(vod, rows, key, { round = true } = {}) {
  * descriptions) must retry later instead of publishing unverified times.
  */
 async function mappingVerified(vod) {
-    if (!vod || vod.id == null) return false;
-    if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) return true;
-    const part = await require('../streaming/stream-history').partForVod(vod.id);
-    return Boolean(part);
+    return Boolean(await clockMapping(vod));
 }
 
-module.exports = { inVodTime, mappingVerified };
+/** The one authoritative stream-to-VOD clock mapping for a vod (22:21), or null when neither
+ *  the joined-recording parts nor a recorded history part exists yet. Publishers verify AND
+ *  map against this single resolution (inVodTime's mapping option), never two reads. */
+async function clockMapping(vod) {
+    if (!vod || vod.id == null) return null;
+    if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) {
+        const parts = await require('../streaming/recordings').presentParts(vod.recording);
+        return { parts };
+    }
+    const part = await require('../streaming/stream-history').partForVod(vod.id);
+    return part ? { part } : null;
+}
+
+module.exports = { inVodTime, mappingVerified, clockMapping };

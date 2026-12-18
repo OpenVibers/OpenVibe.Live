@@ -336,6 +336,30 @@ const server = http.createServer((req, res) => {
             media.getVod = realGetVod940;
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
+
+            // Empty speech does not lose descriptions (22:21): a due retry whose stored
+            // transcript is empty still attempts the descriptions track independently.
+            recordings.presentParts = async () => ([
+                { vod_id: 950, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 951, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            const joined950 = { id: 950, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000007',
+                recording: { vod_id: 950, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 950 }, { vod_id: 951 }] } };
+            await db.run("INSERT INTO vod_ai_state (vod_id, transcript_status, ai_overview, ai_transcript_json, caption_publish_attempts, caption_publish_next_at, caption_publish_lang) VALUES (950, 'done', 'A silent recording.', '[]', 1, '2000-01-01 00:00:00', 'en')");
+            db.getTimeline = async () => ([{ start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 }]);
+            const realGetVod950 = media.getVod;
+            media.getVod = async (id) => (Number(id) === 950 ? joined950 : realGetVod950(id));
+            const before950 = calls.length;
+            assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the empty-speech due retry runs');
+            const desc950 = calls.slice(before950).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc950.length, 1, 'descriptions publish despite empty stored speech');
+            assert.deepStrictEqual(desc950[0].events.map((e) => e.start_sec), [120], 'joined timing on the empty-speech retry');
+            assert.strictEqual(calls.slice(before950).filter((c) => c && Array.isArray(c.segments)).length, 0, 'no captions registration for empty speech');
+            const st950 = await db.getVodAiState(950);
+            assert.strictEqual(Number(st950.caption_publish_attempts) || 0, 0, 'success clears the retry');
+            media.getVod = realGetVod950;
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
         }
 
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");

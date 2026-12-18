@@ -5,7 +5,7 @@
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
-const { inVodTime, mappingVerified } = require('../media-proxy/vod-time');
+const { inVodTime, clockMapping } = require('../media-proxy/vod-time');
 
 const inFlight = new Set();
 let failures = 0;
@@ -100,12 +100,14 @@ async function publishDescriptions(kind, item, lang) {
         .map((e) => ({ start: Number(e.start_sec), end: Number(e.end_sec ?? e.start_sec), label: String(e.label), confidence: Number(e.confidence) || 0 }));
     if (!shaped.length) return 'skip';
     // Never publish raw stream times (Review 8): without a verified mapping this is a
-    // retry — the bounded sweep re-attempts once history/recording metadata lands.
-    let verified = false;
-    try { verified = await mappingVerified(item); } catch { verified = false; }
-    if (!verified) return 'retry';
+    // retry — the bounded sweep re-attempts once history/recording metadata lands. ONE
+    // resolution verifies and maps (22:21): two reads could straddle a finalized recording
+    // and publish stream times verified against a different parts list.
+    let mapping = null;
+    try { mapping = await clockMapping(item); } catch { mapping = null; }
+    if (!mapping) return 'retry';
     let mapped;
-    try { mapped = await inVodTime(item, shaped, 'start', { round: false }); } catch { return 'retry'; }
+    try { mapped = await inVodTime(item, shaped, 'start', { round: false, mapping }); } catch { return 'retry'; }
     // Cap AFTER the recording filter: inVodTime already dropped gap/outside cues, so the
     // confidence cap spends only on events that will actually publish.
     const evts = mapped
@@ -163,10 +165,6 @@ async function publishDueRetries(kind) {
     for (const row of rows || []) {
         let segments = [];
         try { segments = JSON.parse(row.ai_transcript_json || '[]'); } catch { segments = []; }
-        if (!Array.isArray(segments) || !segments.length) {
-            await recordCaptionPublish(kind, row.id, 'skip', row.caption_publish_lang);
-            continue;
-        }
         let dueItem = { id: row.id };
         let vodReadFailed = false;
         if (kind === 'vod') {
@@ -178,7 +176,11 @@ async function publishDueRetries(kind) {
                 else vodReadFailed = true;
             } catch { vodReadFailed = true; }
         }
-        const tracksOutcome = await publishTracks(kind, dueItem, segments, row.caption_publish_lang);
+        // Empty stored speech skips only the captions registration (22:21): descriptions
+        // still owe their attempt on the same bounded retry.
+        const tracksOutcome = Array.isArray(segments) && segments.length
+            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang)
+            : await publishDescriptions(kind, dueItem, row.caption_publish_lang).catch(() => 'retry');
         // Descriptions were never even attempted without the full Media view (21:53): a
         // captions success this round must not clear the owed retry.
         const outcome = vodReadFailed ? 'retry' : tracksOutcome;
@@ -246,9 +248,12 @@ async function analyze(kind, item) {
             if (hasSpeech || !state || !state.ai_transcript_json) {
                 if (kind === 'vod') await db.setVodTranscript(item.id, out.transcript.text || ' ', segments);
                 else await db.setClipTranscript(item.id, out.transcript.text || ' ', segments);
-                const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language);
-                await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
             }
+            // Tracks publish whenever the transcript landed (22:21): captions skip on empty
+            // speech internally, but descriptions still owe their attempt -- gating on
+            // hasSpeech used to lose the descriptions retry entirely on a silent replay.
+            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language);
+            await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {
             if (!state || !state.ai_transcript_json) {
