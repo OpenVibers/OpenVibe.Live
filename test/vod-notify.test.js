@@ -97,23 +97,25 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     {
         streams[50] = { id: 50, user_id: 1, title: 'Robot stream', is_live: 1 };
         const recId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W';
-        const detail = (seq, parts = 3, durationMs = 5_400_000) => ({ id: 801 + seq, recording: {
-            id: recId, key: 'stream:50', state: 'open', vod_id: 801, duration_ms: durationMs,
+        const detail = (seq, parts = 3, durationMs = 5_400_000, state = 'open') => ({ id: 801 + seq, recording: {
+            id: recId, key: 'stream:50', state, vod_id: 801, duration_ms: durationMs,
             parts: Array.from({ length: parts }, (_, i) => ({ seq: i + 1, vod_id: 801 + i, start_ms: i * 1000, duration_ms: 1000 })),
             this_part: { seq, vod_id: 801 + seq - 1, start_ms: seq * 1000, duration_ms: 1000 },
         } });
         const recSent = [];
         const recKeys = new Set();
         const recDeliver = async (b) => { if (recKeys.has(b.key)) return null; recKeys.add(b.key); recSent.push(b); return recSent.length; };
-        const recNotify = createVodNotify({ db, deliver: recDeliver, recordingOf: async (id) => {
-            const part = Number(String(id).replace(/\./g, '').slice(-1)) || 1;
-            return detail(part);
-        }, now: () => t, log: { warn() {} } });
+        let currentDetail = detail(1);
+        const recNotify = createVodNotify({ db, deliver: recDeliver, recordingOf: async () => currentDetail, now: () => t, log: { warn() {} } });
         r = await recNotify.announce({ id: 801, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording part not last yet'], 'an earlier part does not post its own card');
         assert.strictEqual(recSent.length, 0);
+        currentDetail = detail(2);
         r = await recNotify.announce({ id: 802, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording part not last yet']);
+        // The last part of the ended stream posts the one card (recording still open in Media until its sweep closes).
+        streams[50].is_live = 0;
+        currentDetail = detail(3);
         r = await recNotify.announce({ id: 803, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the last part posts the one broadcast card');
         assert.strictEqual(recSent.length, 2, 'one channel line and one global line, not one per part');
@@ -126,10 +128,36 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
         r = await recNotify.announce({ id: 803, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual(r.posted, [], 'the same recording keys dedupe a repeat (Chat keeps the key)');
         assert.strictEqual(recSent.length, 2);
-        // A single-part recording still uses its recording key and length; a recording object on data avoids a lookup.
+
+        // One known recording part growing to two must not post the short first part: Chat would dedupe the full card.
+        streams[51] = { id: 51, user_id: 1, title: 'Growing stream', is_live: 1 };
+        const growId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7Y';
+        const growSent = [];
+        const growKeys = new Set();
+        const growDeliver = async (b) => { if (growKeys.has(b.key)) return null; growKeys.add(b.key); growSent.push(b); return growSent.length; };
+        const growRec = (parts, state = 'open') => ({ id: 951, recording: {
+            id: growId, key: 'stream:51', state, vod_id: 951, duration_ms: parts * 60_000,
+            parts: Array.from({ length: parts }, (_, i) => ({ seq: i + 1, vod_id: 951 + i, start_ms: i * 60_000, duration_ms: 60_000 })),
+            this_part: { seq: parts, vod_id: 951 + parts - 1, start_ms: (parts - 1) * 60_000, duration_ms: 60_000 },
+        } });
+        let growDetail = growRec(1);
+        const growNotify = createVodNotify({ db, deliver: growDeliver, recordingOf: async () => growDetail, now: () => t, log: { warn() {} } });
+        r = await growNotify.announce({ id: 951, stream_id: 51, visibility: 'public', title: 'Growing stream', duration_seconds: 60 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'recording not finalized yet'], 'a one-part open recording waits, not posts short');
+        assert.strictEqual(growSent.length, 0);
+        growDetail = growRec(2);
+        streams[51].is_live = 0;
+        r = await growNotify.announce({ id: 952, stream_id: 51, visibility: 'public', title: 'Growing stream', duration_seconds: 60 });
+        assert.deepStrictEqual(r.posted, ['channel', 'global'], 'when the stream ends, the grown recording posts one full card');
+        assert.strictEqual(growSent.length, 2);
+        assert.strictEqual(growSent[0].key, `vod:link:rec:${growId}`);
+        assert.deepStrictEqual([growSent[0].metadata.duration, growSent[0].metadata.parts, growSent[0].metadata.resumed], [120, 2, 1]);
+        assert.match(growSent[0].message, /\(2 min\)/);
+
+        // An authoritative closed recording posts its one-part card even without a stream-end read.
         const direct = createVodNotify({ db, deliver: recDeliver, now: () => t, log: { warn() {} } });
         r = await direct.announce({ id: 901, stream_id: 50, visibility: 'public', title: 'Solo', duration_seconds: 300,
-            recording: { id: 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7X', vod_id: 901, duration_ms: 300_000, parts: [{ seq: 1, vod_id: 901, start_ms: 0, duration_ms: 300_000 }] } });
+            recording: { id: 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7X', state: 'closed', vod_id: 901, duration_ms: 300_000, parts: [{ seq: 1, vod_id: 901, start_ms: 0, duration_ms: 300_000 }] } });
         assert.strictEqual(r.posted[0], 'channel');
         assert.strictEqual(recSent[recSent.length - (r.posted.includes('global') ? 2 : 1)].key, 'vod:link:rec:med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7X');
     }

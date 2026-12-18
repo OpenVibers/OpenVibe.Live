@@ -61,12 +61,19 @@ function createVodNotify({ db, deliver, recordingOf = null, base = 'https://open
         if (!stream.is_live && Number.isFinite(endedAt) && now() - endedAt > ANNOUNCE_WITHIN_MS) {
             return { posted: [], why: `late: the stream ended ${Math.round((now() - endedAt) / 3600000)} h before it was ready` };
         }
-        // One card per broadcast recording, not per recording part (continuity plan: one chat card). Wait for the last
-        // part so the card carries the whole video's length; earlier parts are the same broadcast and post nothing.
+        // One card per broadcast recording, not per recording part (continuity plan: one chat card). Wait for the
+        // authoritative end: Media closes the recording (no more parts) or the stream has ended and this is the last
+        // known part. A one-part recording that grows to two must not post its short first part under the recording's
+        // dedupe key, because Chat drops the later full card as a duplicate.
         const rec = await recordingFor(vodId, data);
         const parts = rec && Array.isArray(rec.parts) ? rec.parts : [];
         const thisPart = rec && rec.this_part && typeof rec.this_part === 'object' ? rec.this_part : null;
-        if (thisPart && parts.length > 1 && Number(thisPart.seq) < parts.length) return { posted: [], why: 'recording part not last yet' };
+        const lastKnown = !thisPart || Number(thisPart.seq) >= parts.length;
+        const finalized = rec && (rec.state === 'closed' || (!stream.is_live && lastKnown));
+        if (rec && parts.length > 0 && !finalized) {
+            const why = thisPart && Number(thisPart.seq) < parts.length ? 'recording part not last yet' : 'recording not finalized yet';
+            return { posted: [], why };
+        }
         const recordingId = rec && typeof rec.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(rec.id) && parts.length > 0 ? rec.id : null;
         const wholeVodId = recordingId && Number(rec.vod_id) > 0 ? Number(rec.vod_id) : vodId;
         const seconds = Number(recordingId && Number(rec.duration_ms) > 0 ? Math.round(Number(rec.duration_ms) / 1000) : Number(data.duration_seconds || data.duration || 0));
