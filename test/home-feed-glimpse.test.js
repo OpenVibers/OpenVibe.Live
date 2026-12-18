@@ -1,4 +1,5 @@
 'use strict';
+require('./helpers/no-db-guard.js');
 // The feed's glimpse on the home (2026-11-20; plan §V.1 guests, the owner's #800; 12-18 H1 "Show more of feed on home"):
 //   - the section sits under Live Now (after the agents live), before For you;
 //   - the network feed is read only when the section comes near (800 px): no feed script or request in the first paint;

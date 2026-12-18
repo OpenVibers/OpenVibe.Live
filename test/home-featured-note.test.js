@@ -1,4 +1,5 @@
 'use strict';
+require('./helpers/no-db-guard.js');
 // The home page's Featured live card shows the AI note alone in "Right now": the raw speech-to-text after " — heard:"
 // (up to 500 characters, often another language) is never shown (owner, 2026-10-17: a Greek stream's transcript
 // filled the card).

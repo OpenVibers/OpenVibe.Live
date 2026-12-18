@@ -1,4 +1,5 @@
 'use strict';
+require('./helpers/no-db-guard.js');
 // server/streaming/restream-issues.js (the owner, 12-18: "detect the different error messages for restreaming or account
 // linking … provide the user something better and cleaner and smooth and seamless"): every restream or link failure
 // becomes one issue with a code, a plain title, one line and the one thing to do. Real-shaped inputs: ffmpeg's lines,
