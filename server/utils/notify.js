@@ -87,9 +87,13 @@ async function _upsertNotification(payload) {
     if (!payload || !payload.key) return;
     const body = await _networkBody(payload, 'upsert');
     if (!body) return;
-    _post('/internal/notifications/upsert', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' })
-        .then(r => { if (r && !r.ok) console.warn(`[Notify] Upsert failed: ${r.status}`); })
-        .catch(err => console.warn('[Notify] Upsert error:', err.message));
+    // Awaited (02:05): the returned promise settles only when the POST settles, so a
+    // caller chaining resolve-after-upsert cannot let a slow upsert land afterwards
+    // and resurrect the alert the resolve just settled.
+    try {
+        const r = await _post('/internal/notifications/upsert', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' });
+        if (r && !r.ok) console.warn(`[Notify] Upsert failed: ${r.status}`);
+    } catch (err) { console.warn('[Notify] Upsert error:', err.message); }
 }
 function upsertNotification(payload) { return _upsertNotification(payload).catch(err => console.warn('[Notify] Upsert error:', err.message)); }
 
@@ -99,9 +103,10 @@ async function _resolveNotification(payload) {
     if (!payload || !payload.key) return;
     const networkId = payload.network_user_id || await toNetworkId(payload.user_id);
     if (!networkId) return;
-    _post('/internal/notifications/resolve', { key: payload.key, user_id: networkId, ...(payload.expires_at ? { expires_at: payload.expires_at } : {}) })
-        .then(r => { if (r && !r.ok && r.status !== 404) console.warn(`[Notify] Resolve failed: ${r.status}`); })
-        .catch(err => console.warn('[Notify] Resolve error:', err.message));
+    try {
+        const r = await _post('/internal/notifications/resolve', { key: payload.key, user_id: networkId, ...(payload.expires_at ? { expires_at: payload.expires_at } : {}) });
+        if (r && !r.ok && r.status !== 404) console.warn(`[Notify] Resolve failed: ${r.status}`);
+    } catch (err) { console.warn('[Notify] Resolve error:', err.message); }
 }
 function resolveNotification(payload) { return _resolveNotification(payload).catch(err => console.warn('[Notify] Resolve error:', err.message)); }
 
