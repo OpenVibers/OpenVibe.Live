@@ -101,11 +101,18 @@ router.get('/t/:slug', optionalAuth, async (req, res) => {
     } catch (err) { fail(res, err, 'Failed to load the topic'); }
 });
 router.get('/e/:streamId', optionalAuth, async (req, res) => {
-    // ?fresh=1 authority read (06:06): same proof as the VOD detail route, set before
-    // the read so the gated 404 carries it too.
+    // ?fresh=1 authority read (06:06, 06:13): the proof is claimed only when the read
+    // actually bypassed the 60 s recording cache and Media answered (read.js marks
+    // it per-response); a warmed or unavailable authority answer omits the proof, so
+    // callers gating on it fail closed instead of trusting a stale episode.
     const authority = req.query && req.query.fresh === '1';
-    if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
-    try { const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req) }); if (!e) return res.status(404).json({ error: 'No such episode' }); if (!authority) fresh(res); res.json(e); }
+    try {
+        const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req), fresh: authority });
+        if (!e) return res.status(404).json({ error: 'No such episode' });
+        if (authority && e._freshProof) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
+        else if (!authority) fresh(res);
+        res.json(e);
+    }
     catch (err) { fail(res, err, 'Failed to load the episode'); }
 });
 router.get('/s/by-subject/:subject_id', optionalAuth, streamerPage);

@@ -151,16 +151,19 @@ const _rechecked = new Map();      // stream id → { at, audience }
  * Ask Media what the recording is now, until its event says the same thing (design: "until the event lands, the episode
  * page re-checks the VOD's visibility through media-client when it is opened, cached 60 s").
  */
-async function recheck(streamId) {
+async function recheck(streamId, { fresh = false } = {}) {
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
+    // A fresh authority read (06:13) skips the 60 s cache entirely and asks Media on
+    // the bypass path -- a warmed public answer must not outlive a revocation. The
+    // answer still refreshes the cache and the noted visibility below.
     const hit = _rechecked.get(id);
-    if (hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null };
+    if (!fresh && hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null };
     const vodId = await vodIdFor(id);
     if (!vodId) return null;
     let audience = null, members = null, watchId = null;
     try {
-        const vod = await require('../media-client').getVod(vodId);
+        const vod = await require('../media-client').getVod(vodId, fresh ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         // Media's `audience` is the share.v1 answer (people included); `visibility` keeps old servers working.
         if (vod && (vod.audience || vod.visibility)) audience = mediaAudience(vod.audience || vod.visibility);
         if (vod && Array.isArray(vod.members)) members = vod.members;
