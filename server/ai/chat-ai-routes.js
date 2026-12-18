@@ -312,7 +312,21 @@ router.get('/vod-transcripts', optionalAuth, async (req, res) => {
                 ai_overview_short: overviewShort,
             };
         }
-        res.json({ transcripts: out });
+        // Reauthorize the same source IDs under current Media access before returning transcript text: access
+        // withdrawn or the physical object changed during the read withholds that part, and a Media outage fails closed.
+        let recheck;
+        try { recheck = await media.transcriptAccess(items, { authorization: req.get('Authorization') || null }); }
+        catch { return res.status(503).json({ error: 'Transcript access is unavailable' }); }
+        const stillAllowed = new Map();
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i], r = recheck[i], ref = items[i].legacy_ref, expected = expectedIds[i];
+            if (expected && r && r.allowed === true && r.app_id === media.MEDIA_APP_ID && r.kind === 'vod' && r.legacy_ref === ref && r.object_id === expected) {
+                stillAllowed.set(id, expected);
+            }
+        }
+        const finalOut = {};
+        for (const { id, objectId } of allowed) if (stillAllowed.get(id) === objectId) finalOut[id] = out[id];
+        res.json({ transcripts: finalOut });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load transcripts' });
     }

@@ -100,9 +100,10 @@ async function check(name, fn) {
     media.transcriptAccess = async (items, opts = {}) => {
         const m = /^Bearer test-user-(\d+)$/.exec(String(opts.authorization || ''));
         const viewer = m ? Number(m[1]) : null;
+        const round = transcriptAccessCalls.length + 1;
         transcriptAccessCalls.push({ refs: items.map((it) => it.legacy_ref || it.object_id), auth: opts.authorization || null });
         return items.map((it) => {
-            if (transcriptAccessHook) { const hooked = transcriptAccessHook(it, viewer); if (hooked) return hooked; }
+            if (transcriptAccessHook) { const hooked = transcriptAccessHook(it, viewer, round); if (hooked) return hooked; }
             const id = Number((/^legacy:live:vod:(\d+)$/.exec(it.legacy_ref || '') || [])[1] || 0);
             const allowed = viewer === 3 || viewer === 6 || viewer === 1 ? [100, 101, 102].includes(id) : id === 100;
             return allowed
@@ -394,6 +395,20 @@ async function check(name, fn) {
         transcriptAccessHook = () => ({ allowed: false });
         r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
         assert.deepStrictEqual(Object.keys(r.json.transcripts), [], 'Media denial wins even for a legacy-public VOD');
+        transcriptAccessHook = null;
+        // Access withdrawn while the transcript data is being read is rechecked on the same source ids before responding.
+        let seenRounds = [];
+        transcriptAccessHook = (it, viewer, round) => {
+            if (it.legacy_ref !== 'legacy:live:vod:100') return undefined;
+            seenRounds.push(round);
+            return seenRounds.length === 1
+                ? { allowed: true, object_id: OBJECT_IDS['legacy:live:vod:100'], app_id: 'live', kind: 'vod', legacy_ref: it.legacy_ref }
+                : { allowed: false };
+        };
+        r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
+        assert.strictEqual(r.status, 200);
+        assert.deepStrictEqual(Object.keys(r.json.transcripts), [], 'a recheck denial withholds the transcript fetched earlier');
+        assert.ok(seenRounds.length >= 2, 'the source ids were authorized again before responding');
         transcriptAccessHook = null;
         const saved = media.transcriptAccess;
         media.transcriptAccess = async () => { throw new media.MediaApiError('media down', 503); };
