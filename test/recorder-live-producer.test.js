@@ -633,6 +633,66 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.deepStrictEqual(recorded(stream23), ['v1', 'a1', 'v2'], 'only the sending replacement was bound');
     assert.strictEqual(recorder.activeRecordings.get(223).audioProducerId, null);
 
+    // Both replacement events arrive, but only the second queued track sends one packet.
+    for (const [id, firstKind, superseded] of [[224, 'video', false], [225, 'audio', false], [227, 'video', true]]) {
+        const roomId = 'stream-' + id;
+        const room = makeRoom();
+        sfu.rooms.set(roomId, room);
+        const oldTransport = addTransport(room, 'old');
+        const freshTransport = addTransport(room, 'new');
+        addProducer(room, 'v1', 'video', 'old', { flowing: true });
+        addProducer(room, 'a1', 'audio', 'old', { flowing: true });
+        start(id);
+        await until(() => recorder.activeRecordings.get(id)?.mediaStartedAt);
+        const startsBefore = parts.length;
+        oldTransport.dtlsState = 'failed';
+        const camera = addProducer(room, 'v2', 'video', 'new', { detached: true });
+        const mic = addProducer(room, 'a2', 'audio', 'new', { detached: true });
+        freshTransport.produce = async ({ kind }) => (kind === 'audio' ? mic : camera).producer;
+        const byKind = { video: camera, audio: mic };
+        const secondKind = firstKind === 'video' ? 'audio' : 'video';
+        for (const kind of [firstKind, secondKind]) {
+            await sfu.produce(roomId, 'b', 'new', kind, byKind[kind].producer.rtpParameters);
+        }
+        const proven = byKind[secondKind];
+        await until(() => proven.producer.listenerCount('trace') === 1, 800);
+        proven.bytes += 120; // The first kind stays silent; this is the proven track's only packet.
+        if (superseded) {
+            const later = addProducer(room, 'v3', 'video', 'new', { detached: true });
+            freshTransport.produce = async () => later.producer;
+            await sfu.produce(roomId, 'b', 'new', 'video', later.producer.rtpParameters);
+        }
+        await until(() => recorder.activeRecordings.get(id)?.part === 2, 2400);
+        assert.deepStrictEqual(recorded(roomId), ['v1', 'a1', proven.producer.id], firstKind + ' queued first: keep the proven sibling');
+        assert.strictEqual(parts.length, startsBefore + 1, 'one committed successor');
+        assert.strictEqual(recorder.activeRecordings.get(id).sources[firstKind], null, 'no unproven track was attached');
+        await until(() => !proven.producer.listenerCount('trace'), 400);
+        await recorder.finalizeStream(id);
+        live.delete(id);
+    }
+
+    // A timed-out replacement cannot end the currently recorded part when its transport can recover.
+    const room24 = makeRoom();
+    sfu.rooms.set('stream-226', room24);
+    const old24 = addTransport(room24, 'old');
+    const fresh24 = addTransport(room24, 'new');
+    addProducer(room24, 'v1', 'video', 'old', { flowing: true });
+    addProducer(room24, 'a1', 'audio', 'old', { flowing: true });
+    start(226);
+    await until(() => recorder.activeRecordings.get(226)?.mediaStartedAt);
+    const incumbent24 = recorder.activeRecordings.get(226);
+    old24.iceState = 'disconnected';
+    const camera24 = addProducer(room24, 'v2', 'video', 'new', { detached: true });
+    fresh24.produce = async () => camera24.producer;
+    await sfu.produce('stream-226', 'b', 'new', 'video', camera24.producer.rtpParameters);
+    assert.ok(incumbent24._replacementWorker, 'replacement was queued');
+    await until(() => !incumbent24._replacementWorker, 1600);
+    assert.strictEqual(recorder.activeRecordings.get(226), incumbent24, 'no cutover before a recoverable part has a successor');
+    assert.deepStrictEqual(recorded('stream-226'), ['v1', 'a1']);
+    await recorder.finalizeStream(226);
+    live.delete(226);
+
+
     // A finite startup observation must cover its whole window, including the old 5–6s blind spot.
     const r16 = makeRoom();
     sfu.rooms.set('stream-220', r16);

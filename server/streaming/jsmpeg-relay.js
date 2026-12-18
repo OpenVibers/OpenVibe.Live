@@ -41,11 +41,12 @@ async function refusedByOpenre(streamKey) {
 }
 
 class JSMPEGRelay {
-    constructor() {
+    /** basePort: the first port pair (9710/9711 in production; a test gives it a free one). */
+    constructor({ basePort = 9710 } = {}) {
         /** @type {Map<string, { videoWss: WebSocket.Server, audioWss: WebSocket.Server, videoServer: http.Server, audioServer: http.Server }>} */
         this.channels = new Map();
-        this.nextVideoPort = 9710;
-        this.nextAudioPort = 9711;
+        this.nextVideoPort = basePort;
+        this.nextAudioPort = basePort + 1;
     }
 
     /**
@@ -73,7 +74,10 @@ class JSMPEGRelay {
             // FFmpeg sends MPEG1 data via HTTP POST
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
+                // Only coded media proves the stream started. Keep each request's partial packets separate.
+                const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
                 req.on('data', (chunk) => {
+                    noteMedia(chunk);
                     // Broadcast to WebSocket viewers
                     if (videoWss.clients.size > 0) {
                         videoWss.clients.forEach(client => {
@@ -118,7 +122,10 @@ class JSMPEGRelay {
         const audioServer = http.createServer(async (req, res) => {
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
+                // The audio request has its own media detector, just like the video relay.
+                const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
                 req.on('data', (chunk) => {
+                    noteMedia(chunk);
                     // Broadcast to WebSocket viewers
                     if (audioWss.clients.size > 0) {
                         audioWss.clients.forEach(client => {
@@ -235,3 +242,4 @@ class JSMPEGRelay {
 }
 
 module.exports = new JSMPEGRelay();
+module.exports.JSMPEGRelay = JSMPEGRelay;

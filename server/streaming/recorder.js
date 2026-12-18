@@ -203,41 +203,68 @@ class StreamRecorder {
         const roomId = `stream-${streamId}`;
         const requests = rec._replacementRequests;
         const webrtcSFU = require('./webrtc-sfu');
-        while (!rec._cancel && this.activeRecordings.get(streamId) === rec && requests.size) {
-            const req = requests.values().next().value;
-            const timeoutMs = req.kind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS;
-            const siblingKind = req.kind === 'video' ? 'audio' : 'video';
-            const incumbent = rec.sources?.[siblingKind];
-            const siblingSamples = new Map();
-            const deadline = Date.now() + timeoutMs +
-                (siblingKind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS);
-            try {
-                const target = await this._waitForSendingProducer(roomId, req.kind, timeoutMs, rec, streamId, {
-                    targetId: req.producerId, stillWanted: () => requests.get(req.kind) === req,
-                    // A reconnect can replace BOTH tracks. Observe the missing sibling now, not only after
-                    // this track wins: a static camera may send its sole payload before the microphone.
-                    onPoll: async () => {
-                        if (incumbent && !webrtcSFU.producerMayRecover(roomId, incumbent)) {
-                            await webrtcSFU.producerLiveness(roomId, siblingKind, siblingSamples, { deadline }).catch(() => {});
-                        }
-                    },
-                });
-                if (requests.get(req.kind) !== req) continue;
-                requests.delete(req.kind);
-                if (rec._cancel || this.activeRecordings.get(streamId) !== rec) return;
-                if (target) {
-                    await this._replaceWithRecoveredTrack(streamId, rec, req.kind, target, req.why,
-                        () => !requests.has(req.kind), siblingSamples);
-                } else if (!requests.size && !rec._handoff && !Object.values(rec.sources || {}).some(
-                    (p) => webrtcSFU.producerEvidenceCurrent(roomId, p))) {
-                    // There is no good old track to preserve. End only that part, retaining its next number for retry.
-                    rec._rolling = true;
-                    this._pendingParts.set(streamId, { mode: rec.mode, part: (rec.part || 1) + 1, baseTitle: rec.baseTitle, why: req.why });
-                    this.stopRecording(streamId);
+        let carry = null;
+        try {
+            while (!rec._cancel && this.activeRecordings.get(streamId) === rec && requests.size) {
+                const req = requests.values().next().value;
+                const siblingKind = req.kind === 'video' ? 'audio' : 'video';
+                const carriedSamples = carry?.request === req ? carry.samples : null;
+                const siblingCarry = carry && carry.request === requests.get(siblingKind) ? carry : null;
+                if (carry && !carriedSamples && !siblingCarry) webrtcSFU.closeProducerProbes(carry.samples);
+                carry = null;
+                const timeoutMs = req.kind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS;
+                const incumbent = rec.sources?.[siblingKind];
+                let siblingRequest = siblingCarry?.request ?? null;
+                const siblingSamples = siblingCarry?.samples ?? new Map();
+                const carrySibling = () => {
+                    if (!siblingRequest || requests.get(siblingKind) !== siblingRequest) return false;
+                    carry = { request: siblingRequest, samples: siblingSamples };
+                    return true;
+                };
+                const deadline = Date.now() + timeoutMs +
+                    (siblingKind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS);
+                try {
+                    const target = await this._waitForSendingProducer(roomId, req.kind, timeoutMs, rec, streamId, {
+                        targetId: req.producerId, stillWanted: () => requests.get(req.kind) === req,
+                        sharedSamples: carriedSamples,
+                        // Observe the sibling during this wait: a static track may send its only RTP
+                        // payload before the primary track sends anything (or times out).
+                        onPoll: async () => {
+                            if (incumbent && !webrtcSFU.producerMayRecover(roomId, incumbent)) {
+                                const currentSibling = requests.get(siblingKind);
+                                if (siblingRequest && siblingRequest !== currentSibling) webrtcSFU.closeProducerProbes(siblingSamples);
+                                siblingRequest = currentSibling;
+                                await webrtcSFU.producerLiveness(roomId, siblingKind, siblingSamples, {
+                                    deadline, targetId: siblingRequest?.producerId,
+                                }).catch(() => {});
+                            }
+                        },
+                    });
+                    if (requests.get(req.kind) !== req) {
+                        carrySibling();
+                        continue;
+                    }
+                    requests.delete(req.kind);
+                    if (rec._cancel || this.activeRecordings.get(streamId) !== rec) return;
+                    if (target) {
+                        await this._replaceWithRecoveredTrack(streamId, rec, req.kind, target, req.why,
+                            () => !requests.has(req.kind), siblingSamples);
+                    // Pass only this exact sibling's probe to the next wait, even if a silent
+                    // primary was superseded; a different candidate must prove its own RTP.
+                    } else if (!carrySibling() && !requests.size && !rec._handoff && !Object.values(rec.sources || {}).some(
+                        (p) => webrtcSFU.producerMayRecover(roomId, p))) {
+                        // A temporarily disconnected or paused source still owns this part.
+                        rec._rolling = true;
+                        this._pendingParts.set(streamId, { mode: rec.mode, part: (rec.part || 1) + 1, baseTitle: rec.baseTitle, why: req.why });
+                        this.stopRecording(streamId);
+                    }
+                } finally {
+                    webrtcSFU.closeProducerProbes(carriedSamples);
+                    if (carry?.samples !== siblingSamples) webrtcSFU.closeProducerProbes(siblingSamples);
                 }
-            } finally {
-                webrtcSFU.closeProducerProbes(siblingSamples);
             }
+        } finally {
+            webrtcSFU.closeProducerProbes(carry?.samples);
         }
     }
 

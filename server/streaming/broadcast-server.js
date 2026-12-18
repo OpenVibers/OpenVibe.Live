@@ -1122,6 +1122,9 @@ class BroadcastServer extends EventEmitter {
             const result = await webrtcSFU.produce(
                 roomId, `sfu-${client.peerId}`, msg.transportId, msg.kind, msg.rtpParameters
             );
+            // First picture or sound from this producer: the stream is a stream (streams.media_seen_at, migration 0058).
+            const made = webrtcSFU.rooms.get(roomId)?.producers.get(result.id);
+            if (made) require('./first-media').watchSfuProducer(roomId, made.producer);
             this.safeSend(ws, { type: 'sfu-produced', id: result.id, kind: msg.kind });
             client._sfuReproduceTries = 0;   // producing again: the next loss starts its backoff from 3 s
             // Record from the first picture or sound (recorder.startOnProduce), not from the next 45 s reconcile.

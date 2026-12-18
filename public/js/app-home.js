@@ -1975,7 +1975,6 @@ function renderRecentlyOnline(containerId, streamers, append) {
         const channelHref = '/@' + encodeURIComponent(s.username || '');
         const card = el('article', 'streamer-group-card recent-streamer-card');
         const head = el('header', 'streamer-group-identity recent-streamer-head');
-        // The picture opens the person's menu, as a name in chat does (ovUserMenu); the name is the way to the channel.
         const shown = s.display_name || s.username || '?';
         const face = el('span', 'recent-streamer-face' + (s.live ? ' is-live' : ''), shown.charAt(0).toUpperCase());
         face.setAttribute('role', 'button'); face.tabIndex = 0; face.title = shown + ': open menu';
@@ -1995,19 +1994,14 @@ function renderRecentlyOnline(containerId, streamers, append) {
         if (s.subject) name.dataset.ovSubject = s.subject;
         const when = el('span', 'streamer-group-last-online' + (s.live ? ' is-live' : ''), s.live ? 'Live now' : timeAgo(s.last_online_at));
         if (!s.live) when.title = 'Last live ' + timeAgo(s.last_online_at);
-        // The name has its line to itself and wraps before it is ever cut; "Live now" or when they were last live goes on
-        // the line under it with their usual time (owner, 2026-11-11: "@Matic…" beside a Live now chip).
         const meta = el('span', 'recent-streamer-meta');
         meta.append(when);
         if (facts.usual_time) meta.append(el('span', 'recent-streamer-usual', facts.usual_time));
-        // The name on a line of its own, so what it wears (a hat, a badge: items.js puts them just before it) sits beside it.
         const line = el('span', 'recent-streamer-line');
         line.append(name);
         who.append(line, meta);
         head.append(face, who);
         card.append(head);
-        // This week, as even tiles: a number and what it counts. One with nothing to say is not drawn; the rest share
-        // the row, so a card with one number is not a card with two holes.
         const stats = el('div', 'recent-streamer-stats');
         const stat = (icon, value, unit, label) => {
             if (!value) return;
@@ -2018,7 +2012,6 @@ function renderRecentlyOnline(containerId, streamers, append) {
             stats.append(n);
         };
         stat('fa-tower-broadcast', facts.streams_this_week || '', Number(facts.streams_this_week) === 1 ? 'stream' : 'streams', 'Streams this week');
-        // Whole hours from ten up ("15 h", not "15.3 h"): a number that fits its tile at a phone's width (2026-11-11).
         const hrs = Number(facts.hours_this_week) || 0;
         stat('fa-clock', hrs ? (hrs >= 10 ? Math.round(hrs) : hrs) + ' h' : '', 'live', `Hours live this week: ${hrs}`);
         stat('fa-fire', facts.days_in_a_row >= 3 ? facts.days_in_a_row + ' d' : '', 'in a row', 'Days in a row');
@@ -2046,26 +2039,23 @@ function renderRecentlyOnline(containerId, streamers, append) {
         card.append(about);
         const history = el('div', 'recent-streamer-history');
         for (const h of (facts.streams || []).slice(0, 2)) {
-            const replay = !h.is_live && h.vod_id;
-            // What was recorded, said on the picture: the replay's own length, "0:32 of 9:34" when only part of the
-            // stream was (Maticus, 2026-11-17: two tiles said Replay and opened one 32-second part), and "Not
-            // recorded" when Media has nothing for it. Not knowing (Media slow) claims neither.
-            const unrecorded = !h.is_live && h.recorded === false;
+            const didntStart = !h.is_live && h.didnt_start === true;
+            const replay = !h.is_live && h.vod_id && !didntStart;
+            // Distinguish verified partial replays, absent recordings and unknown Media state.
+            const unrecorded = !h.is_live && h.recorded === false && !didntStart;
             const len = Number(h.length_seconds) || 0, rec = Number(h.recorded_seconds) || 0;
             const partial = replay && rec > 0 && len - rec > 30 && rec < len * 0.9;
-            const row = el('a', 'recent-stream-row' + (h.is_live ? ' is-live' : '') + (unrecorded ? ' is-unrecorded' : ''));
-            row.href = replay ? videoHref('vod', h.vod_id) : channelHref;
-            // 11-20: a replay its streamer (or a moderator) deleted is not "Not recorded".
+            const row = el(didntStart ? 'div' : 'a', 'recent-stream-row' + (h.is_live ? ' is-live' : '') + (unrecorded || didntStart ? ' is-unrecorded' : ''));
+            if (!didntStart) row.href = replay ? videoHref('vod', h.vod_id) : channelHref;
             const removed = unrecorded && (h.replay_removed === 'streamer' || h.replay_removed === 'moderator') ? h.replay_removed : null;
-            if (removed) row.title = removed === 'streamer' ? 'The streamer deleted this replay' : 'This replay was removed';
+            if (didntStart) row.title = 'This stream never started: no picture or sound reached OpenVibe';
+            else if (removed) row.title = removed === 'streamer' ? 'The streamer deleted this replay' : 'This replay was removed';
             else if (unrecorded) row.title = 'This stream was not recorded';
             else if (partial) row.title = `Only ${formatDuration(rec)} of this ${formatDuration(len)} stream was recorded`;
-            // A picture on every one: the replay's own, else the one Live can make from the recording, else a mark
-            // that says what it is. Never an empty box.
             const thumb = el('span', 'recent-stream-thumb');
             const made = replay ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
             const src = _sgThumbSrc(h.thumbnail_url) || made;
-            const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
+            const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : didntStart ? 'fa-video-slash' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
             if (src) {
                 const img = el('img');
                 img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
@@ -2076,19 +2066,16 @@ function renderRecentlyOnline(containerId, streamers, append) {
             } else blank();
             const span = (n) => (n ? ' · ' + formatDuration(n) : '');
             const tag = h.is_live ? 'Live' + span(len)
-                // Short enough for a phone's 100 px thumbnail (11-20: "Replay deleted by the streamer · 18:08" took four lines there
-                // and its first word was clipped).
+                : didntStart ? "Didn't start"
                 : removed ? (removed === 'streamer' ? 'Deleted by streamer' : 'Replay removed') + span(len)
                 : unrecorded ? 'Not recorded' + span(len)
-                    : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec || len))
+                    : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec))
                         : 'Stream' + span(len);
             thumb.append(el('span', 'recent-stream-tag', tag));
             row.append(thumb, el('span', 'recent-stream-title', h.title || 'Stream'));
             history.append(row);
         }
-        // Nothing of theirs to show this week (no numbers, no rows: 12-15, the owner: "looks dumb empty like this … needs
-        // something at least"): their channel slots as rows of the same shape, each opening that slot; with none, the way
-        // to their channel.
+        // Fall back to slots or the channel itself when there are no recent rows.
         if (!history.childElementCount) {
             for (const ms of (s.managed_streams || []).filter((m) => m && m.title).slice(0, 2)) {
                 const row = el('a', 'recent-stream-row is-slot');
@@ -2113,11 +2100,6 @@ function renderRecentlyOnline(containerId, streamers, append) {
     homeDecorateNames(container);
 }
 
-/**
- * Names wear what their people wear (12-15, the owner: "name effects and equipped stuff and all that other stuff needs to
- * apply to names all throughout"): openvibe-shared items.js gives each [data-ov-subject] name its effect, hat, badge and
- * particles from OpenVibe.Inventory. Loaded once, the first time names with a subject are on the page.
- */
 // A person's name element wears their items (12-16): data-ov-subject when the object carries the subject,
 // else data-ov-user with the username (shared 4.457.0's navbar dresses both).
 function _ovNameAttr(person, username) {

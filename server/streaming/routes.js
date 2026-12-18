@@ -1471,6 +1471,12 @@ router.get('/recent', async (req, res) => {
 // ── Recently Online (grouped by user) ────────────────────────
 // The card's numbers: every card carries all five, present or null, so the page lays them out the same.
 const RECENT_FACT_KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_row', 'last_stream_seconds'];
+const RECENT_REPLAY_LOOKUP_LIMIT = 100;
+const RECENT_FACT_REPLAY_LOOKUP_LIMIT = 60;
+function replayPartSeconds(part) {
+    const n = Number(part.duration_seconds ?? part.duration);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
 router.get('/recently-online', async (req, res) => {
     try {
         const limit = Math.min(Math.max(parseInt(req.query.limit || '20', 10), 1), 100);
@@ -1562,33 +1568,56 @@ router.get('/recently-online', async (req, res) => {
         const ids = streamers.map(s => s.user_id).filter(Boolean);
         if (ids.length) {
             const rows = await db.all(`SELECT * FROM (
-                SELECT id,user_id,title,started_at,ended_at,duration_seconds,thumbnail_url,managed_stream_id,is_live,replay_removed_by,
+                SELECT id,user_id,title,started_at,ended_at,duration_seconds,thumbnail_url,managed_stream_id,is_live,replay_removed_by,media_seen_at,
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY started_at DESC) AS history_rank
                 FROM streams WHERE user_id IN (${ids.map(() => '?').join(',')}) AND started_at IS NOT NULL AND COALESCE(is_nsfw,0)=0
             ) history WHERE history_rank <= 40`, ids);
             const summarize = require('../home/recent-facts').summarizeHistory;
+            const history = new Map();
+            for (const r of rows) {
+                if (!history.has(r.user_id)) history.set(r.user_id, []);
+                history.get(r.user_id).push(r);
+            }
+            const now = Date.now();
             for (const s of streamers) {
-                s.recent_facts = summarize(rows.filter(r => r.user_id === s.user_id));
+                s.recent_facts = summarize(history.get(s.user_id), now);
                 for (const k of RECENT_FACT_KEYS) if (s.recent_facts[k] === undefined) s.recent_facts[k] = null;
             }
             // Each row is its own stream's recording, asked of Media by stream id. Rows used to take their slot's
             // newest recording, so two streams on one slot showed one picture and both opened it (Maticus,
             // 2026-11-17: a 9:34 and a 6:07 stream Media had refused to record, the disk being full, both opened
             // the 32-second part of the first). Parts are summed; Media's "none" is said; not knowing claims nothing.
-            const ended = streamers.flatMap(s => s.recent_facts.streams.filter(h => !h.is_live).map(h => h.id));
+            const ended = new Set(streamers.flatMap(s => s.recent_facts.streams.filter(h => !h.is_live).map(h => Number(h.id)))
+                .slice(0, RECENT_REPLAY_LOOKUP_LIMIT));
+            // Put visible tiles first, then recent missing stamps across all cards. Do not grow this request's queue
+            // with all 40 rows per user. IDs not verified within the cap/deadline remain unknown, not zero.
+            const extraIds = rows.filter(r => !r.is_live && r.media_seen_at === null && !ended.has(Number(r.id)))
+                .sort((a, b) => a.history_rank - b.history_rank)
+                .slice(0, Math.min(RECENT_FACT_REPLAY_LOOKUP_LIMIT, RECENT_REPLAY_LOOKUP_LIMIT - ended.size))
+                .map(r => Number(r.id));
+            for (const id of extraIds) ended.add(id);
             let parts = new Map();
-            if (ended.length) {
-                try { parts = await require('../media-proxy/lookups').publicPartsForStreams(ended, { budgetMs: 3000 }); } catch (err) {
+            if (ended.size) {
+                try { parts = await require('../media-proxy/lookups').publicPartsForStreams([...ended], { budgetMs: 3000, requireFresh: true }); } catch (err) {
                     console.warn('[Streaming] recently-online recordings failed:', err.message);
                 }
             }
             const media = require('../media-client');
             for (const s of streamers) {
+                const recordedIds = new Set();
+                let incomplete = false;
+                for (const row of history.get(s.user_id) || []) {
+                    if (row.is_live || row.media_seen_at !== null) continue;
+                    const confirmed = parts.get(Number(row.id));
+                    if (confirmed?.some(v => replayPartSeconds(v) > 0)) recordedIds.add(Number(row.id));
+                    else if (!confirmed || parts.incomplete?.has(Number(row.id))) incomplete = true;
+                }
                 for (const h of s.recent_facts.streams) {
                     h.vod_id = null;
                     h.audio_only = null;
                     h.recorded = null;
                     h.recorded_seconds = null;
+                    h.didnt_start = false;
                     // While live the stream's capture still exists and is its picture. After, streams.thumbnail_url
                     // is that deleted capture (owner, 2026-11-10: every replay row named a 404 or a 1×1 pixel), so
                     // an ended row pictures its recording or nothing, and the page marks it.
@@ -1596,15 +1625,30 @@ router.get('/recently-online', async (req, res) => {
                     h.thumbnail_url = null;
                     const list = parts.get(Number(h.id));
                     if (!list) continue;
+                    const partial = parts.incomplete?.has(Number(h.id));
+                    // A positive-length finished public part disproves a missing ingest stamp, even if it rounds to
+                    // 0 seconds on the card. The first page proves presence, never absence or a partial final duration.
+                    const playable = list.find(v => replayPartSeconds(v) > 0);
+                    if (partial && !playable) continue;
                     h.recorded = list.length > 0;
                     // Recorded, then the replay deleted (migration 0044): the card says so instead of "Not recorded".
                     if (!list.length && h.replay_removed_by) h.replay_removed = h.replay_removed_by;
-                    h.recorded_seconds = Math.round(list.reduce((n, v) => n + (Number(v.duration_seconds) || 0), 0));
-                    if (!list.length) continue;
-                    h.vod_id = list[0].id;
+                    h.recorded_seconds = partial ? null : Math.round(list.reduce((n, v) => n + replayPartSeconds(v), 0));
+                    h.didnt_start = h.media_seen_at === null && !playable;
+                    if (!list.length || h.didnt_start) continue;
+                    const vod = h.media_seen_at === null || partial ? playable : list[0];
+                    h.vod_id = vod.id;
                     const pic = list.find(v => v.thumbnail_url);
                     h.thumbnail_url = pic ? media.publicUrl(pic.thumbnail_url) : null;
-                    h.audio_only = list[0].audio_only != null ? !!list[0].audio_only : null;
+                    h.audio_only = vod.audio_only != null ? !!vod.audio_only : null;
+                }
+                if (incomplete) {
+                    // Unknown is preferable to a fabricated lower total/streak when an eligible recording could
+                    // not be checked. Suppress the facts, not independently verified tiles.
+                    for (const k of RECENT_FACT_KEYS) s.recent_facts[k] = null;
+                } else if (recordedIds.size) {
+                    const corrected = summarize(history.get(s.user_id), now, recordedIds);
+                    for (const k of RECENT_FACT_KEYS) s.recent_facts[k] = corrected[k] ?? null;
                 }
             }
         }
