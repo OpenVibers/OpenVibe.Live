@@ -2291,7 +2291,12 @@ function updateBroadcastSetting(key, value) {
     broadcastState.settings[key] = value; saveBroadcastSettings();
     // Size, frame rate and bitrate apply to a live broadcast at once (no restart).
     if (['broadcastRes', 'broadcastFps', 'broadcastBps'].includes(key) && broadcastState.activeStreamId) applyBroadcastQuality().catch(() => {});
-    if (['screenShare', 'micOnly'].includes(key)) for (const [, ss] of broadcastState.streams) { try { _bcHealthObserve(ss); } catch { /* optional */ } }
+    if (['screenShare', 'micOnly'].includes(key)) {
+        for (const [, ss] of broadcastState.streams) {
+            try { _bcObserveEvents(ss); } catch { /* optional */ }
+            try { _bcHealthObserve(ss); } catch { /* optional */ }
+        }
+    }
 }
 
 /**
@@ -2526,6 +2531,8 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
     const ws = ss.signalingWs;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try { ws.send(JSON.stringify({ type: 'shape', width: Number(m[1]), height: Number(m[2]), why: how.why || null, kbps: how.kbps || null })); ss._reportedShape = resolution; } catch { /* next tick */ }
+    // A new shape can be an orientation change: the timeline card follows the same moment.
+    try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
     try { _bcHealthObserve(ss); } catch { /* optional */ }
 }
 
@@ -2994,6 +3001,95 @@ function clearGlobalDisplayTimers() {
     _stopViewerPlacesPoll();
 }
 
+/* ── Broadcast timeline events (Task AA) ────────────────────────
+   Device class, orientation, source switch and reconnect-after-drop are detected at the studio
+   (public/js/broadcast-events.js) and posted to /api/streams/:id/broadcast-event, which forwards
+   them to OpenVibe.Chat's timeline (chat_timeline_events, scope 'stream'). One card a minute per
+   kind is enforced in the detector and again on the server. */
+function _bcCurrentOrientation(ss) {
+    const E = window.OVBroadcastEvents;
+    if (!E) return null;
+    const v = document.getElementById('bc-video-preview');
+    if (v && v.videoWidth && v.videoHeight) return E.orientationOf(v.videoWidth, v.videoHeight);
+    const track = ss && ss.localStream && ss.localStream.getVideoTracks()[0];
+    const set = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+    if (set && set.width && set.height) return E.orientationOf(set.width, set.height);
+    if (screen.orientation && /^(portrait|landscape)/.test(screen.orientation.type || '')) return screen.orientation.type.split('-')[0];
+    if (window.innerWidth && window.innerHeight) return E.orientationOf(window.innerWidth, window.innerHeight);
+    return null;
+}
+function _bcCurrentSource(ss) {
+    const E = window.OVBroadcastEvents;
+    if (!E) return null;
+    const ms = (ss && ss.streamData) || {};
+    return E.sourceOf({
+        method: ms.streaming_method || ms.protocol || (typeof broadcastState !== 'undefined' ? broadcastState.selectedMethod : null) || 'browser',
+        screenShare: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.screenShare),
+        micOnly: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.micOnly),
+        browser_mode: ms.browser_mode || (typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.browserMode),
+    });
+}
+/* The last device is persisted server-side against the logical broadcast (the stream slot when there
+   is one, else the live stream): a fresh studio on another device reads it from streamData.broadcast_device
+   and emits the switch, never relying on the other device's browser storage. */
+function _bcRememberedDevice(ss) {
+    const d = ss && ss.streamData;
+    const v = d && d.broadcast_device;
+    return v && ['desktop', 'phone', 'tablet'].includes(v) ? v : null;
+}
+function _bcRememberDevice(ss, device) {
+    const d = ss && ss.streamData;
+    if (!d || !device || ss._bcSavedDevice === device || ss._bcSavingDevice === device) return;
+    // Saved means the server answered ok: until then another observe retries. A failed write must not leave the
+    // local baseline marked saved or the in-flight state stuck, or another device never hears this one's choice.
+    ss._bcSavingDevice = device;
+    const clear = () => { if (ss._bcSavingDevice === device) ss._bcSavingDevice = null; };
+    try {
+        const req = fetch(`/api/streams/${d.id}/broadcast-device`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({ device }),
+            keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') { clear(); return; }
+        req.then((r) => {
+            if (!r || !r.ok) { clear(); return; }
+            ss._bcSavedDevice = device;
+            d.broadcast_device = device;
+            clear();
+        }, clear);
+    } catch { clear(); /* a device never stops the stream */ }
+}
+function _bcPostBroadcastEvent(ss, event) {
+    if (!ss || !ss.streamData || !event) return;
+    const sid = ss.streamData.id;
+    try {
+        fetch(`/api/streams/${sid}/broadcast-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(event),
+            keepalive: true,
+        }).catch(() => {});
+    } catch { /* a card never stops the stream */ }
+}
+function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
+    const E = window.OVBroadcastEvents;
+    if (!E || !ss || !ss.streamData || typeof WebSocket === 'undefined' || !ss.signalingWs) return;
+    if (!ss._bcEvents) ss._bcEvents = E.create({ limitMs: 60000 });
+    const obs = { device: E.deviceClass(navigator), orientation: _bcCurrentOrientation(ss), source: _bcCurrentSource(ss) };
+    if (!ss._bcEvents.snapshot()) {
+        const last = _bcRememberedDevice(ss);
+        ss._bcEvents.init(last && last !== obs.device ? { device: last, orientation: obs.orientation, source: obs.source } : obs);
+    }
+    if (reconnectGapMs != null && reconnectGapMs >= 1000) {
+        const rec = ss._bcEvents.reconnect(reconnectGapMs);
+        if (rec) _bcPostBroadcastEvent(ss, rec);
+    }
+    const events = ss._bcEvents.observe(obs) || [];
+    for (const ev of events) _bcPostBroadcastEvent(ss, ev);
+    if (obs.device) _bcRememberDevice(ss, obs.device);
+}
+
 /* ── Stream health session facts (Task AC) ──────────────────────
    The streamer's own studio reports device/orientation/source/network/reconnect facts to Live
    (POST /api/streams/:id/health-event, owner-only, stored in stream_history scope) and, after the
@@ -3115,6 +3211,7 @@ function startHeartbeat(streamId) {
             // Network error — don't clean up, server may be restarting
         }
         try { _bcHealthObserve(ss); } catch { /* optional */ }
+        try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
         // Only capture thumbnail if this is the active stream (has the preview element)
         if (broadcastState.activeStreamId === streamId) captureLiveThumbnail(streamId);
     }, 30000);
@@ -5019,11 +5116,12 @@ function connectSignaling(streamId) {
         console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
         _goLiveMarkOnce('signal', streamId);
         ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
-        const _hGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
-        if (_hGap != null) ss._bcDropAt = null;
+        const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
+        if (_bcGap != null) ss._bcDropAt = null;
         try {
-            if (_hGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _hGap); } else _bcHealthObserve(ss);
+            if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
         } catch { /* optional */ }
+        try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
         // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
         // so any old producers are invalid and would cause "already-producing" false positives.
         if (_sfuProduceStates.has(streamId)) {
@@ -6627,6 +6725,7 @@ async function toggleScreenShare() {
             startVodRecording(streamId);
             _replaceAllViewerTracks(streamId);
             ss._suppressRecovery = false;
+            try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
             try { _bcHealthObserve(ss); } catch { /* optional */ }
             toast(broadcastState.settings.screenShare ? 'Screen share on' : 'Camera on', 'success');
         } catch (err) {
