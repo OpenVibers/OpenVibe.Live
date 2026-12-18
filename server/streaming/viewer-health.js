@@ -15,12 +15,12 @@
  *     but the media is flowing, so the fault is in the decode or the display, not in the network;
  *   • the player's own freezeCount went up — the player saw it too.
  *
- * A transport that has not shown a frame yet is starting, not frozen: the player gives its first frame five seconds from
- * its first video packet and says so in its samples (`starting`), and the server's own rule does not count it meanwhile.
- *
  * A freeze is logged once (one line: the stream, the peer, the codec) and counted, per stream and
  * per codec, so /metrics can show it as live_viewer_freezes_total{codec,hold} (hold says whether the
  * source was paused, black, gone or sending nothing at the time).
+ *
+ * A transport that has not shown a frame yet is starting, not frozen: the player gives its first frame five seconds from
+ * its first video packet and says so in its samples (`starting`), and the server's own rule does not count it meanwhile.
  */
 const FREEZE_MS = 2000;
 
