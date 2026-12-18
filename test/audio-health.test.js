@@ -239,6 +239,20 @@ const segments = (from, to, file, t0, stream, notify) => {
         await flush();
         assert.strictEqual(settleAttempts, beforeExpiry, 'the aged-out slot does not resolve while its sibling is still told');
     }
+    // A failed end-of-stream settle retries from later notes (05:19): the job's
+    // spool is already gone, so the pending queue is the production trigger.
+    {
+        health._reset();
+        let settleAttempts = 0;
+        const falseResolve = async () => { settleAttempts++; return false; };
+        await silentRun({ id: 9330, user_id: 781, protocol: 'rtmp' }, { upsert: async () => true, resolve: falseResolve }, t0);
+        assert.strictEqual(health.streamEnded(9330, { resolve: falseResolve }), true, 'end issues the settle');
+        await flush();
+        assert.strictEqual(settleAttempts, 1, 'the failed settle is parked, not forgotten');
+        health.noteSegment({ id: 9331, user_id: 782, protocol: 'rtmp' }, { path: loud, endedAtMs: t0 + 300000 }, { upsert: async () => true, resolve: falseResolve });
+        await flush();
+        assert.ok(settleAttempts >= 2, `a later note retries the parked settle (got ${settleAttempts})`);
+    }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles
     // from the persisted warned map.

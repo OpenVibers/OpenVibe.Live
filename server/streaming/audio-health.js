@@ -70,14 +70,42 @@ function forgetWarnedForUser(userId) { const w = loadSent().warned; let changed 
  * in flight for the user, repeat ends are no-ops (the marker is already spoken for).
  */
 const _settleInFlight = new Set();
+/**
+ * Bounded retry queue for failed settles (05:19): the timeline job deletes its
+ * spool entry before the only end callback, so a resolve that fails at stream
+ * end has no natural second trigger. Failed settles park here and retry on
+ * later notes (any stream's segments drive note()), sibling-aware, until the
+ * resolve lands or the queue cap drops the oldest (the persisted warned
+ * marker still settles at a later end/restart).
+ */
+const _pendingSettles = new Map();
+const SETTLE_QUEUE_CAP = 200;
+function queuePendingSettle(userId, key, fn, payload) {
+    if (!_pendingSettles.has(userId) && _pendingSettles.size >= SETTLE_QUEUE_CAP) {
+        _pendingSettles.delete(_pendingSettles.keys().next().value);
+    }
+    _pendingSettles.set(userId, { key, fn, payload });
+}
+function retryPendingSettles() {
+    for (const [userId, p] of [..._pendingSettles]) {
+        if (_settleInFlight.has(userId)) continue;
+        if (otherToldStream(userId, null)) continue;   // a sibling still carries the warning
+        const payload = p.payload && p.payload.key ? { ...p.payload, expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() } : p.payload;
+        settleKeyedRow(userId, p.key, p.fn, payload);
+    }
+}
 function settleKeyedRow(userId, key, fn, payload) {
     if (_settleInFlight.has(userId)) return false;
     _settleInFlight.add(userId);
     let p;
-    try { p = chained(key, fn, payload); } catch { _settleInFlight.delete(userId); return true; }
+    try { p = chained(key, fn, payload); } catch { _settleInFlight.delete(userId); queuePendingSettle(userId, key, fn, payload); return true; }
     Promise.resolve(p).then(
-        (r) => { _settleInFlight.delete(userId); if (r !== false) forgetWarnedForUser(userId); /* false = resolve did not land: marker kept for a later retry (04:46) */ },
-        () => { _settleInFlight.delete(userId); /* marker kept: a later end/rearm retries the settle */ }).catch(() => {});
+        (r) => {
+            _settleInFlight.delete(userId);
+            if (r !== false) { _pendingSettles.delete(userId); forgetWarnedForUser(userId); }
+            else queuePendingSettle(userId, key, fn, payload);   // false = resolve did not land (04:46)
+        },
+        () => { _settleInFlight.delete(userId); queuePendingSettle(userId, key, fn, payload); }).catch(() => {});
     return true;
 }
 /** Another live stream of the same streamer still carries the told alert: settling this
@@ -188,6 +216,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
     if (!stream || stream.id == null || peakDb == null) return null;
     const sendUpsert = (payload) => chained(payload && payload.key, upsert || notify || defaultUpsert, payload);
     const sendResolve = (payload) => chained(payload && payload.key, resolve || defaultResolve, payload);
+    retryPendingSettles();
     forgetOld(at, sendResolve);
     const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, told: false, user_id: stream.user_id, username: stream.username || null };
     if (stream.username) s.username = stream.username;
@@ -318,4 +347,4 @@ function stateOf(streamId, now = Date.now()) {
     return out;
 }
 
-module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; _settleInFlight.clear(); } };
+module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; _settleInFlight.clear(); _pendingSettles.clear(); } };
