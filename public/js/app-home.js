@@ -2501,7 +2501,7 @@ function streamCardHTML(s, isLive) {
                 ${ovLabelChips(s)}
                 <div class="stream-card-streamer">
                     ${_avatarSpan(s.avatar_url, s.username, s.profile_color)}
-                    ${s.username || s.display_name ? `@<span${_ovNameAttr(s)}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
+                    ${s.username || s.display_name ? `<span${_ovNameAttr(s)}${s.username ? ` title="@${esc(s.username)}"` : ''}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
                     ${endedAgo}
                 </div>
                 ${(isLive && s.description) ? `<div class="stream-card-desc" title="Click to expand" onclick="event.preventDefault();event.stopPropagation();this.classList.toggle('expanded')">${esc(s.description)}</div>` : ''}
@@ -3116,12 +3116,12 @@ function _renderHomeStar(data) {
         </div>
         <div class="star-card-border">
             <div class="star-card${isLive ? ' is-live' : ''}">
+                ${isLive ? '<span class="star-live-pill">LIVE</span>' : ''}
                 <div class="star-petals" aria-hidden="true"><span>🌸</span><span>🌸</span><span>✨</span><span>🌸</span><span>✨</span><span>🌸</span></div>
                 <div class="star-avatar-wrap">
                     <div class="star-avatar-glow" aria-hidden="true"></div>
                     <div class="star-avatar-ring" aria-hidden="true"></div>
                     <a class="star-avatar" href="${esc(path)}" onclick="return handleLinkClick(event, '${esc(path)}')" style="${s.profile_color ? `background:${esc(s.profile_color)}` : ''}">${avatar}</a>
-                    ${isLive ? '<span class="star-live-pill">LIVE</span>' : ''}
                     <span class="star-badge"><i class="fa-solid fa-star" aria-hidden="true"></i> Star</span>
                 </div>
                 <div class="star-body">
