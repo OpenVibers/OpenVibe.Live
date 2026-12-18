@@ -17,8 +17,22 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
         // read the SAME parts, so a recording finalized between two reads can never publish
         // stream times under a verification made against a different mapping.
         const parts = mapping && mapping.parts ? mapping.parts : await recordings.presentParts(vod.recording);
-        return rows.map((r) => ({ r, at: recordings.toRecordingTime(parts, Number(r[key])) }))
-            .filter((x) => x.at != null).map(({ r, at }) => ({ ...r, [key]: fix(at), ...(r.end != null ? { end: fix(at + (Number(r.end) - Number(r[key]))) } : {}) }));
+        return rows.map((r) => {
+            const s = Number(r[key]);
+            const at = recordings.toRecordingTime(parts, s);
+            if (at == null) return null;
+            // Clipped to the part boundary (23:21): a cue starting before a recording gap
+            // must not play/display across it -- its end stops where its part stops.
+            let end = null;
+            if (r.end != null) {
+                const part = parts.find((pt) => s >= pt.stream_offset_sec && s < pt.stream_offset_sec + pt.duration_sec);
+                const partEnd = part ? part.start_sec + part.duration_sec : null;
+                const mappedEnd = at + (Number(r.end) - s);
+                end = partEnd != null ? Math.min(mappedEnd, partEnd) : mappedEnd;
+                if (!(end > at)) return null;
+            }
+            return { ...r, [key]: fix(at), ...(end != null ? { end: fix(end) } : {}) };
+        }).filter(Boolean);
     }
     const part = mapping && 'part' in mapping ? mapping.part : await require('../streaming/stream-history').partForVod(vod.id);
     if (!part) return rows;

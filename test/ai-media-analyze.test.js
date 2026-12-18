@@ -395,6 +395,27 @@ const server = http.createServer((req, res) => {
             media.getVod = realGetVod960;
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
+
+            // Clipped at the gap (23:21): a cue starting before the part boundary ends where
+            // its part ends -- never displayed or played across the recording gap.
+            const joined970 = { id: 970, status: 'ready', user_id: 7, duration_seconds: 203, stream_id: 55, object_id: 'med_desc000000000000000009',
+                recording: { vod_id: 970, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 970 }, { vod_id: 971 }] } };
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (970)');
+            recordings.presentParts = async () => ([
+                { vod_id: 970, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 971, start_sec: 103, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 98, end_sec: 105, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            const before970 = calls.length;
+            await remote.analyze('vod', joined970);
+            const desc970 = calls.slice(before970).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc970.length, 1, 'descriptions publish for the gapped recording');
+            assert.deepStrictEqual(desc970[0].events.map((e) => [e.start_sec, e.end_sec]), [[98, 100], [123, 128]], 'the pre-gap cue clips at its part boundary (100), never across the gap');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
         }
 
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");
