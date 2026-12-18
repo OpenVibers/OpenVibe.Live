@@ -31,8 +31,9 @@ function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, 
 class AiViewersEngineV3 {
     constructor() {
         this.workers = new Map(); this.waiting = new Map(); this.version = 'v3';
-        this.countSyncs = new Map();   // one ordered count write per stream: pause/stop can never be overtaken by an earlier nonzero write
-        this.pauseIntents = new Map(); // per channel: a pause/resume intent applied synchronously, before its settings write
+        this.countSyncs = new Map();        // one ordered count write per stream: pause/stop can never be overtaken by an earlier nonzero write
+        this.streamGenerations = new Map(); // current worker generation per stream: an old worker's count write is ignored
+        this.channelControl = new Map();    // per channel: synchronous pause intent + generation of pending settings commands
     }
 
     /**
@@ -78,11 +79,16 @@ class AiViewersEngineV3 {
     activeViewerCount(streamId) {
         return this.activeBots(this.workers.get(Number(streamId))).length;
     }
-    /** Queue one count write per stream; the count is read when its turn runs, so a pause/stop always wins. */
-    _queueAiCount(streamId, resolveCount) {
+    /**
+     * Queue one count write per stream; the count is read when its turn runs, so a pause/stop always wins. A write
+     * bound to an older worker generation is dropped instead of overwriting the current worker's count/peak.
+     */
+    _queueAiCount(streamId, resolveCount, generation) {
         const sid = Number(streamId);
+        const gen = generation == null ? null : Number(generation);
         const prev = this.countSyncs.get(sid) || Promise.resolve();
         const run = prev.catch(() => {}).then(async () => {
+            if (gen != null && this.streamGenerations.get(sid) !== gen) return;
             let count = 0;
             try { count = Math.max(0, Math.floor(Number(resolveCount()) || 0)); } catch { count = 0; }
             await db.updateAiViewerCount(sid, count).catch(() => {});
@@ -94,11 +100,19 @@ class AiViewersEngineV3 {
     /** Keep the saved live AI count and its human-separate peak in step with the one active rule. */
     _syncAiViewerCount(w) {
         if (!w) return Promise.resolve();
-        return this._queueAiCount(w.streamId, () => this.activeBots(w).length);
+        return this._queueAiCount(w.streamId, () => this.activeBots(w).length, w.generation);
     }
-    /** The owner's pause intent (synchronous) or the fresh persisted runtime state. */
+    _control(userId) {
+        const id = Number(userId);
+        let c = this.channelControl.get(id);
+        if (!c) { c = { paused: null, seq: 0, pending: 0 }; this.channelControl.set(id, c); }
+        return c;
+    }
+    /** The owner's synchronous pause intent (including a pending command) or the fresh persisted runtime state. */
     _pausedNow(userId, settings) {
-        if (this.pauseIntents.get(Number(userId)) === true) return true;
+        const c = this.channelControl.get(Number(userId));
+        if (c && c.paused === true) return true;
+        if (c && c.pending > 0 && c.paused === false) return false;
         return !!(settings && settings.runtime && settings.runtime.paused);
     }
     workerForUser(userId) { for (const w of this.workers.values()) if (w.userId === userId) return w; return null; }
@@ -161,20 +175,28 @@ class AiViewersEngineV3 {
             const snap = await this._startSnapshot(stream.user_id, full);
             if (!snap) return;
             if (this.workers.has(stream.id)) return;
-            // One final fresh read immediately before registration: a pause that landed after the snapshot agreed (during
-            // its last roster read, or while this last read was in flight) is caught by the synchronous pause intent;
-            // there is no await between this check and workers.set, so a pause after it finds the worker and clears it.
+            // Fresh config, kill switch, then fresh settings immediately before registration: a pause, disable or
+            // disabled slot that landed after the snapshot agreed is caught by the synchronous intent / final read.
+            // There is no await between these final checks and workers.set, so a pause/disable after them finds the
+            // worker and clears it.
+            let freshCfg;
+            try { freshCfg = await db.getChannelAiConfig(stream.user_id); } catch { return; }
+            if (!freshCfg || !freshCfg.enabled) return;
+            if (await this._killSwitch()) return;
             let freshSettings;
             try { freshSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
             if (!freshSettings) return;
             if (this.workers.has(stream.id)) return;
+            if (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false) return;
             const pausedNow = this._pausedNow(stream.user_id, freshSettings);
             const { cfg, bots } = snap;
             const settings = pausedNow && !(freshSettings.runtime && freshSettings.runtime.paused)
                 ? { ...freshSettings, runtime: { ...(freshSettings.runtime || {}), paused: true } }
                 : freshSettings;
+            const generation = (this.streamGenerations.get(Number(stream.id)) || 0) + 1;
+            this.streamGenerations.set(Number(stream.id), generation);
             const worker = {
-                streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots,
+                streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots, generation,
                 stable: null,                       // cached stable prefix {text,hash,at}
                 lastChatId,                         // Chat's cursor, so the first tick does not replay old lines
                 lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, ticking: false,
@@ -215,7 +237,7 @@ class AiViewersEngineV3 {
         if (w.foldTimer) clearInterval(w.foldTimer);
         w.scheduler.stop();
         this.workers.delete(streamId);
-        await this._queueAiCount(streamId, () => 0);
+        await this._queueAiCount(streamId, () => 0, w.generation);
         try { await db.closeAllAiViewerThreads(w.userId); } catch { /* */ }
         this._fold(w).catch(() => {});
         await poster.log(w, { event: 'info', reason: `stopped — ${w.stats.lines} line(s), ${w.stats.ticks} pass(es), $${w.stats.cost.toFixed(4)}` });
@@ -225,14 +247,26 @@ class AiViewersEngineV3 {
 
     /** Hot-apply config: reload settings/roster on live workers; start/stop as needed. */
     async applyConfigForUser(userId) {
+        const ctrlBefore = this.channelControl.get(Number(userId));
+        const seqBefore = ctrlBefore ? ctrlBefore.seq : 0;
+        const pendingBefore = ctrlBefore ? ctrlBefore.pending : 0;
         const cfg = await db.getChannelAiConfig(userId);
         const settings = await settingsMod.getSettings(userId, cfg);
-        if (settings) this.pauseIntents.set(Number(userId), !!(settings.runtime && settings.runtime.paused));
+        if (!settings) return;
+        // A refresh reading stale settings must not overwrite an owner pause/resume intent or a command in flight.
+        const ctrl = this._control(userId);
+        if (ctrl.pending === 0 && pendingBefore === 0 && ctrl.seq === seqBefore) {
+            ctrl.paused = !!(settings.runtime && settings.runtime.paused);
+        }
+        const pausedNow = this._pausedNow(userId, settings);
+        const effectiveSettings = pausedNow && !(settings.runtime && settings.runtime.paused)
+            ? { ...settings, runtime: { ...(settings.runtime || {}), paused: true } }
+            : settings;
         const live = await (async () => { try { return await db.getLiveStreamsByUserId(userId) || []; } catch { return []; } })();
         for (const [sid, w] of this.workers) {
             if (w.userId !== userId) continue;
             if (!cfg.enabled || (await this._killSwitch()) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) { this.stopForStream(sid); continue; }
-            w.cfg = cfg; w.settings = settings; w.paused = !!(settings.runtime && settings.runtime.paused);
+            w.cfg = cfg; w.settings = effectiveSettings; w.paused = pausedNow;
             try { w.bots = await roster.ensureRoster(userId, settings.roster_size); } catch { /* */ }
             await this._syncAiViewerCount(w);
             w.stable = null;  // prefix inputs may have changed
@@ -291,10 +325,15 @@ class AiViewersEngineV3 {
         const channelWorkers = () => [...this.workers.values()].filter((x) => Number(x.userId) === Number(channelUserId));
         const w = streamId != null ? (this.workers.get(Number(streamId)) || null) : this.workerForUser(channelUserId);
         const command = String(cmd || 'status').toLowerCase();
-        // Record a pause/resume intent synchronously too: a startup already awaiting its snapshot/final settings read
-        // checks this before registering, so it cannot register and count viewers after the owner paused.
-        if (command === 'pause') this.pauseIntents.set(Number(channelUserId), true);
-        else if (command === 'resume') this.pauseIntents.set(Number(channelUserId), false);
+        const ctrl = this._control(channelUserId);
+        const isPauseState = command === 'pause' || command === 'resume';
+        const changesSettings = isPauseState || command === 'mute' || command === 'unmute';
+        let controlSeq = null;
+        if (changesSettings) {
+            controlSeq = ++ctrl.seq;
+            ctrl.pending++;
+            if (isPauseState) ctrl.paused = command === 'pause';
+        }
         // A pause must take effect synchronously, before even reading or writing settings: another live slot may
         // have a line queued in its scheduler right now. Flip every worker and clear its queue first.
         const pausedList = channelWorkers();
@@ -302,39 +341,52 @@ class AiViewersEngineV3 {
         if (command === 'pause') {
             for (const x of targetList) { x.paused = true; if (x.scheduler) x.scheduler.clear(); }
         }
-        const settings = await settingsMod.getSettings(channelUserId);
-        const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
-        const save = async () => {
-            await settingsMod.updateSettings(channelUserId, { runtime });
-            const fresh = await settingsMod.getSettings(channelUserId);
-            this.pauseIntents.set(Number(channelUserId), !!runtime.paused);
-            // The runtime settings are the channel's: update every running worker of this channel, including the one
-            // for the requested stream and any slot that registered while the settings write was in flight.
-            for (const x of channelWorkers()) {
-                x.settings = fresh; x.paused = runtime.paused; x.stable = null;
-                if (runtime.paused && x.scheduler) x.scheduler.clear();
-                await this._syncAiViewerCount(x);
+        try {
+            const settings = await settingsMod.getSettings(channelUserId);
+            const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
+            const save = async () => {
+                await settingsMod.updateSettings(channelUserId, { runtime });
+                const fresh = await settingsMod.getSettings(channelUserId);
+                const ctrlNow = this._control(channelUserId);
+                const ownStateWins = isPauseState && ctrlNow.seq === controlSeq;
+                if (ownStateWins) ctrlNow.paused = !!runtime.paused;
+                const pausedValue = ownStateWins ? !!runtime.paused : this._pausedNow(channelUserId, fresh);
+                const freshSettings = pausedValue && !(fresh.runtime && fresh.runtime.paused)
+                    ? { ...fresh, runtime: { ...(fresh.runtime || {}), paused: true } }
+                    : fresh;
+                // The runtime settings are the channel's: update every running worker of this channel, including the one
+                // for the requested stream and any slot that registered while the settings write was in flight.
+                for (const x of channelWorkers()) {
+                    x.settings = freshSettings; x.paused = pausedValue; x.stable = null;
+                    if (pausedValue && x.scheduler) x.scheduler.clear();
+                    await this._syncAiViewerCount(x);
+                }
+            };
+            switch (command) {
+                case 'pause': {
+                    runtime.paused = true;
+                    await save();
+                    if (w) await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` });
+                    return 'AI viewers paused.';
+                }
+                case 'resume': {
+                    runtime.paused = false; await save();
+                    if (w) await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` });
+                    for (const x of channelWorkers()) this._scheduleTick(x, 3000);
+                    return 'AI viewers resumed.';
+                }
+                case 'mute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); if (!n) return 'Usage: /ai mute <viewer>'; if (!runtime.muted.includes(n)) runtime.muted.push(n); await save(); return `Muted ${n}.`; }
+                case 'unmute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); runtime.muted = runtime.muted.filter(x => x !== n); await save(); return `Unmuted ${n}.`; }
+                case 'nudge': if (w) { this._scheduleTick(w, 500); return 'Nudged the director.'; } return 'AI viewers are not running right now.';
+                default: {
+                    if (!w) return `AI viewers: ${runtime.paused ? 'paused' : 'not running for a live stream'}${runtime.muted.length ? `, muted: ${runtime.muted.join(', ')}` : ''}.`;
+                    return `AI viewers: ${w.paused ? 'paused' : 'running'} · ${this.activeViewerCount(w.streamId)} viewers · mode ${w.mode} · ${w.stats.lines} lines this stream${runtime.muted.length ? ` · muted: ${runtime.muted.join(', ')}` : ''}. Commands: pause, resume, mute <name>, unmute <name>, nudge.`;
+                }
             }
-        };
-        switch (command) {
-            case 'pause': {
-                runtime.paused = true;
-                await save();
-                if (w) await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` });
-                return 'AI viewers paused.';
-            }
-            case 'resume': {
-                runtime.paused = false; await save();
-                if (w) await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` });
-                for (const x of channelWorkers()) this._scheduleTick(x, 3000);
-                return 'AI viewers resumed.';
-            }
-            case 'mute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); if (!n) return 'Usage: /ai mute <viewer>'; if (!runtime.muted.includes(n)) runtime.muted.push(n); await save(); return `Muted ${n}.`; }
-            case 'unmute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); runtime.muted = runtime.muted.filter(x => x !== n); await save(); return `Unmuted ${n}.`; }
-            case 'nudge': if (w) { this._scheduleTick(w, 500); return 'Nudged the director.'; } return 'AI viewers are not running right now.';
-            default: {
-                if (!w) return `AI viewers: ${runtime.paused ? 'paused' : 'not running for a live stream'}${runtime.muted.length ? `, muted: ${runtime.muted.join(', ')}` : ''}.`;
-                return `AI viewers: ${w.paused ? 'paused' : 'running'} · ${this.activeViewerCount(w.streamId)} viewers · mode ${w.mode} · ${w.stats.lines} lines this stream${runtime.muted.length ? ` · muted: ${runtime.muted.join(', ')}` : ''}. Commands: pause, resume, mute <name>, unmute <name>, nudge.`;
+        } finally {
+            if (controlSeq != null) {
+                if (ctrl.pending > 0) ctrl.pending--;
+                if (isPauseState && ctrl.seq === controlSeq) ctrl.paused = command === 'pause';
             }
         }
     }

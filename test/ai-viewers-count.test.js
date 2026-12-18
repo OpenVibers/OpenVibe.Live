@@ -349,6 +349,73 @@ const path = require('path');
     await engine.stopForStream(9500);
     row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
     assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 13], 'stopped clears the live count and keeps the AI peak');
+
+    // A slot disabled in the final fresh settings does not start.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9605, 950, ?, 'AI viewers disabled slot', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9606, 950, ?, 'AI viewers refresh race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9608, 950, ?, 'AI viewers generation', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    const liveStub = db.getLiveStreamsByUserId;
+    db.getLiveStreamsByUserId = async () => [];
+    runtime = { paused: false, muted: [] };
+    db.getChannelAiConfig = async () => ({ enabled: true });
+    db.getStreamById = async (id) => ({ id, user_id: 950, protocol: 'rtmp', managed_stream_id: id === 9605 ? 95 : null, is_live: 1 });
+    let slotReads = 0;
+    settingsMod.getSettings = async () => {
+        slotReads++;
+        return { runtime: { paused: !!runtime.paused, muted: [] }, slots: slotReads <= 2 ? { 95: true } : { 95: false }, roster_size: 2 };
+    };
+    roster.ensureRoster = async (_u, size = 2) => bots.slice(0, size);
+    await engine.startForStream({ id: 9605, user_id: 950, protocol: 'rtmp', managed_stream_id: 95 });
+    assert.strictEqual(engine.workers.has(9605), false, 'a slot disabled in the final fresh settings does not start');
+
+    // A config refresh reading stale settings cannot overwrite a pending owner pause.
+    settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [] }, slots: {}, roster_size: 2 });
+    const active = mkWorker(9606, bots.slice(0, 2));
+    engine.workers.set(9606, active);
+    await engine._syncAiViewerCount(active);
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9606');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [2, 2], 'the active worker starts at 2');
+    let releasePauseWrite = null;
+    settingsMod.updateSettings = (_id, patch) => new Promise((resolve) => {
+        releasePauseWrite = () => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [] }; resolve(); };
+    });
+    const pausingRefresh = engine.onModCommand(950, 9606, ['pause'], {});
+    assert.strictEqual(active.paused, true, 'the worker pauses synchronously');
+    await engine.applyConfigForUser(950);
+    assert.strictEqual(active.paused, true, 'a refresh cannot overwrite the pending pause');
+    assert.strictEqual(active.settings.runtime.paused, true, 'and keeps the paused runtime on the worker');
+    assert.strictEqual(engine._pausedNow(950), true, 'the pause intent still stands');
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9606');
+    assert.strictEqual(Number(row.ai_viewer_count), 0, 'the stale refresh writes no active count');
+    releasePauseWrite(); await pausingRefresh;
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9606');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 2], 'the pause lands at zero and keeps the legitimate peak');
+    engine.workers.delete(9606);
+
+    // An old worker generation cannot overwrite the current worker's count or leave a bogus peak.
+    const oldWorker = mkWorker(9608, bots.slice(0, 2)); oldWorker.generation = 1;
+    const currentWorker = mkWorker(9608, bots.slice(0, 1)); currentWorker.generation = 2;
+    engine.streamGenerations.set(9608, 2);
+    engine.workers.set(9608, currentWorker);
+    await engine._syncAiViewerCount(oldWorker);
+    await engine._queueAiCount(9608, () => 0, oldWorker.generation);
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9608');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 0], 'the old worker writes neither count nor peak');
+    await engine._syncAiViewerCount(currentWorker);
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9608');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [1, 1], 'the current worker writes its own count');
+    await engine._queueAiCount(9608, () => 0, oldWorker.generation);
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9608');
+    assert.strictEqual(Number(row.ai_viewer_count), 1, 'an old stop cannot clear the current worker count');
+    engine.workers.delete(9608);
+
+    db.getLiveStreamsByUserId = liveStub;
+    db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
+    roster.ensureRoster = origEnsure;
+    chatReads.channelMaxIdPeek = origPeek; chatReads.channelMaxId = origMax;
     settingsMod.getSettings = origSettings.get; settingsMod.updateSettings = origSettings.update;
     poster.log = origLog; engine._scheduleTick = origSchedule; engine._fold = origFold;
 
