@@ -144,8 +144,6 @@ function createVodNotify({ db, deliver, recordingOf = null, partCountOf = null, 
         // A closed recording can still list a final part whose VOD is growing or processing. Read every part's own
         // VOD detail (the joined-recording parts omit status/is_recording): posting a short snapshot would occupy
         // the recording's dedupe key and drop the full update. Lookup errors defer rather than publish unverified.
-        let partSeconds = 0;
-        let everyPartDuration = true;
         if (rec && finalized && parts.length > 0) {
             if (!recordingOf) {
                 if (!parts.every(inlinePartReady)) return { posted: [], why: 'recording part still processing' };
@@ -157,9 +155,6 @@ function createVodNotify({ db, deliver, recordingOf = null, partCountOf = null, 
                     if (r.error) return { posted: [], why: 'recording part lookup failed' };
                     if (!r.vod) return { posted: [], why: 'recording part still processing' };
                     if (!finalPartReady(r.vod)) return { posted: [], why: 'recording part still processing' };
-                    const sec = Number(r.vod.duration_seconds != null ? r.vod.duration_seconds : r.vod.duration);
-                    if (Number.isFinite(sec) && sec > 0) partSeconds += sec;
-                    else everyPartDuration = false;
                 }
             }
         }
@@ -175,10 +170,11 @@ function createVodNotify({ db, deliver, recordingOf = null, partCountOf = null, 
         const linkSeconds = link.available && link.vod ? Number(link.vod.duration_seconds != null ? link.vod.duration_seconds : link.vod.duration) : NaN;
         const recSeconds = recordingId && Number(rec.duration_ms) > 0 ? Math.round(Number(rec.duration_ms) / 1000) : 0;
         const inputSeconds = Number(data.duration_seconds || data.duration || 0);
-        const detailSeconds = everyPartDuration && partSeconds > 0 ? Math.round(partSeconds) : 0;
         const linkSec = Number.isFinite(linkSeconds) && linkSeconds > 0 ? Math.round(linkSeconds) : 0;
+        // For a joined recording, use Media's joined playable duration (recording duration_ms). Part VOD details can
+        // carry a longer physical file duration; that must never override the playable length or bypass the minimum.
         const seconds = recordingId
-            ? Math.max(recSeconds, detailSeconds, linkSec)
+            ? recSeconds
             : (inputSeconds > 0 ? inputSeconds : linkSec);
         if (!(seconds >= MIN_SECONDS)) return { posted: [], why: 'too short' };
         const user = await db.getUserById(stream.user_id);

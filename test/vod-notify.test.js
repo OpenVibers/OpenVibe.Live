@@ -251,23 +251,46 @@ function recLookup(recId, firstVodId, key) {
         const procNotify = createVodNotify({ db, recordingOf: async (id) => procVods.get(Number(id)) || null,
             deliver: async (b) => { if (procKeys.has(b.key)) return null; procKeys.add(b.key); procSent.push(b); return procSent.length; },
             now: () => t, log: { warn() {} } });
-        const shortRec = { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 1_800_000,
-            parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 1_800_000 }] };
+        const recOf = (durationMs) => ({ id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: durationMs,
+            parts: [{ seq: 1, vod_id: 980, duration_ms: durationMs / 2 }, { seq: 2, vod_id: 981, duration_ms: durationMs / 2 }] });
         r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
-            recording: shortRec });
+            recording: recOf(1_800_000) });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording part still processing'], 'a growing part with a positive joined duration still waits');
         assert.strictEqual(procSent.length, 0);
         procVods.set(981, readyVod(981, { duration_seconds: 1800 }));
         r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
-            recording: shortRec });
+            recording: recOf(3_600_000) });
         assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the ready full recording posts the one full card');
         assert.strictEqual(procSent.length, 2);
         assert.deepStrictEqual([procSent[0].key, procSent[0].metadata.parts, procSent[0].metadata.resumed, procSent[0].metadata.duration],
-            [`vod:link:rec:${procRecId}`, 2, 1, 3600], 'the full length comes from the final lookups, not the stale 30-minute snapshot');
+            [`vod:link:rec:${procRecId}`, 2, 1, 3600], 'the joined playable length is used');
         assert.match(procSent[0].message, /\(1h 00m\)/);
         r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
-            recording: shortRec });
+            recording: recOf(3_600_000) });
         assert.deepStrictEqual(r.posted, [], 'the ready update does not duplicate the posted card');
+
+        // Joined playable duration wins over a longer physical file duration on the part/link VOD detail (87.5 s replay
+        // and a 270 s replay whose physical file says 600 s): never posted as 600 s or over the two-minute minimum.
+        const playRecId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7R';
+        const playSent = [];
+        const playVods = new Map([
+            [995, readyVod(995, { duration_seconds: 600 })],
+            [996, readyVod(996, { duration_seconds: 600 })],
+        ]);
+        const playNotify = createVodNotify({ db, recordingOf: async (id) => playVods.get(Number(id)) || null,
+            deliver: async (b) => { playSent.push(b); return playSent.length; }, now: () => t, log: { warn() {} } });
+        const playRec = (durationMs) => ({ id: playRecId, key: 'stream:57', state: 'closed', vod_id: 995, duration_ms: durationMs,
+            parts: [{ seq: 1, vod_id: 995, duration_ms: durationMs }, { seq: 2, vod_id: 996, duration_ms: 0 }] });
+        streams[57] = { id: 57, user_id: 1, title: 'Replay', is_live: 0 };
+        r = await playNotify.announce({ id: 996, stream_id: 57, visibility: 'public', title: 'Replay', duration_seconds: 600,
+            recording: playRec(87_500) });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'too short'], '87.5 s joined replay is not 600 s and stays under two minutes');
+        assert.strictEqual(playSent.length, 0);
+        r = await playNotify.announce({ id: 996, stream_id: 57, visibility: 'public', title: 'Replay', duration_seconds: 600,
+            recording: playRec(270_000) });
+        assert.strictEqual(r.posted[0], 'channel');
+        assert.strictEqual(playSent[0].metadata.duration, 270, 'the 270 s joined replay keeps its playable length');
+        assert.match(playSent[0].message, /\(4 min\)/);
     }
 
     // Lookup errors defer rather than publish on stale data, and the actual card link must be public.
