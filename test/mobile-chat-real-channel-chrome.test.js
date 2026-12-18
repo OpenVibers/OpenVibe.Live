@@ -15,24 +15,25 @@ if (!h.findChrome()) throw new Error('Chrome is required for mobile-chat-real-ch
         const page = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
         await page.goto(srv.base + '/@rover', { maxMs: 20000 });
         await page.evaluate('new Promise(r=>setTimeout(r,1200))');
-        const before = JSON.parse(await page.evaluate(`JSON.stringify({tabs:document.querySelectorAll('[data-bot-tab]').length,fab:!!document.getElementById('mobile-chat-toggle'),open:document.getElementById('offline-global-chat')?.classList.contains('mobile-chat-open'),footer:document.getElementById('ov-footer')?.hidden})`));
+        const before = JSON.parse(await page.evaluate(`JSON.stringify({tabs:document.querySelectorAll('[data-bot-tab]').length,fab:!!document.getElementById('mobile-chat-toggle'),open:document.getElementById('offline-global-chat')?.classList.contains('mobile-chat-open'),footer:getComputedStyle(document.getElementById('ov-footer')).display})`));
         assert.strictEqual(before.tabs, 3, 'the real channel has the robot tabs');
         assert.strictEqual(before.open, false, 'the sheet starts closed');
-        assert.strictEqual(before.footer, false, 'the footer starts visible');
+        assert.notStrictEqual(before.footer, 'none', 'the footer starts visible');
         // Put the robot panel on Robot, then tap the round chat button.
         await page.evaluate("document.querySelector('[data-bot-tab=robot]').click(); document.getElementById('mobile-chat-toggle').click()");
         await page.evaluate('new Promise(r=>setTimeout(r,500))');
-        const open = JSON.parse(await page.evaluate(`JSON.stringify({chat:document.querySelector('[data-bot-tab=chat]')?.getAttribute('aria-selected'),open:document.getElementById('offline-global-chat')?.classList.contains('mobile-chat-open'),footer:document.getElementById('ov-footer')?.hidden,list:document.querySelector('#offline-chat-messages')?.getBoundingClientRect().bottom,composer:document.querySelector('#offline-global-chat .chat-input-row')?.getBoundingClientRect().bottom,bar:innerHeight,appbar:parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ovnav-appbar-h'))||0})`));
+        const open = JSON.parse(await page.evaluate(`JSON.stringify({chat:document.querySelector('[data-bot-tab=chat]')?.getAttribute('aria-selected'),open:document.getElementById('offline-global-chat')?.classList.contains('mobile-chat-open'),footer:getComputedStyle(document.getElementById('ov-footer')).display,list:document.querySelector('#offline-chat-messages')?.getBoundingClientRect().bottom,composer:document.querySelector('#offline-global-chat .chat-input-row')?.getBoundingClientRect().bottom,bar:(()=>{const b=document.querySelector('.ovnav-appbar'),r=b&&b.getBoundingClientRect();return {display:getComputedStyle(b).display,visibility:getComputedStyle(b).visibility,top:r&&r.top,height:r&&r.height}})()})`));
         assert.strictEqual(open.chat, 'true', 'the sheet selects Chat');
         assert.strictEqual(open.open, true, 'the real mobile sheet is open');
-        assert.strictEqual(open.footer, true, 'the footer is hidden while the sheet is open');
+        assert.strictEqual(open.footer, 'none', 'the footer is hidden while the sheet is open');
         assert.ok(open.list > 0 && open.composer > 0, 'the chat list and composer are laid out');
-        assert.ok(open.composer <= open.bar - open.appbar + 1, `the composer sits above the app bar (${open.composer} <= ${open.bar - open.appbar})`);
+        assert.ok(open.bar && open.bar.display !== 'none' && open.bar.visibility !== 'hidden' && open.bar.height > 0, `the real app bar is visible (${JSON.stringify(open.bar)})`);
+        assert.ok(open.composer <= open.bar.top + 1, `the composer sits above the app bar (${open.composer} <= ${open.bar.top})`);
         await page.evaluate("document.querySelector('#offline-global-chat .mobile-chat-close').click()");
         await page.evaluate('new Promise(r=>setTimeout(r,300))');
-        const closed = JSON.parse(await page.evaluate(`JSON.stringify({open:document.getElementById('offline-global-chat')?.classList.contains('mobile-chat-open'),footer:document.getElementById('ov-footer')?.hidden})`));
+        const closed = JSON.parse(await page.evaluate(`JSON.stringify({open:document.getElementById('offline-global-chat')?.classList.contains('mobile-chat-open'),footer:getComputedStyle(document.getElementById('ov-footer')).display})`));
         assert.strictEqual(closed.open, false, 'the sheet closes');
-        assert.strictEqual(closed.footer, false, 'the footer comes back on close');
+        assert.notStrictEqual(closed.footer, 'none', 'the footer comes back on close');
         console.log('mobile-chat-real-channel-chrome: real /@rover robot channel, Chat tab, footer and composer at 390 px');
     } finally { if (browser) await browser.close(); if (srv && srv.close) srv.close(); tmp.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
 })().then(() => process.exit(0)).catch(e => { process.stderr.write(String(e.stack || e) + '\n'); process.exit(1); });
