@@ -487,6 +487,42 @@ const path = require('path');
     assert.ok(ensureCalls > 3, 'the drift triggered a snapshot retry');
     await engine.stopForStream(9612);
 
+    // A Resume awaiting the first slot's count write cannot unpause a second slot after a newer Pause has started.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9620, 950, ?, 'AI viewers two slots A', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9621, 950, ?, 'AI viewers two slots B', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    engine.channelControl.delete(950);
+    runtime = { paused: true, muted: [] };
+    settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [] }, slots: {}, roster_size: 2 });
+    settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [] }; };
+    const w20 = mkWorker(9620, bots.slice(0, 2)); w20.paused = true;
+    const w21 = mkWorker(9621, bots.slice(0, 2)); w21.paused = true;
+    engine.workers.set(9620, w20); engine.workers.set(9621, w21);
+    const origSync = engine._syncAiViewerCount;
+    let releaseFirstSync = null;
+    const synced = [];
+    engine._syncAiViewerCount = (x) => {
+        synced.push(x.streamId);
+        if (!releaseFirstSync) return new Promise((resolve) => { releaseFirstSync = resolve; });
+        return Promise.resolve();
+    };
+    const resumeTwo = engine.onModCommand(950, 9620, ['resume'], {});
+    for (let i = 0; i < 50 && !releaseFirstSync; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseFirstSync, 'the resume reached its first slot count write');
+    const pauseTwo = engine.onModCommand(950, 9621, ['pause'], {});   // newer pause starts while resume awaits the first count
+    assert.strictEqual(w20.paused, true, 'the pause sync-pauses the first slot');
+    assert.strictEqual(w21.paused, true, 'and the second slot');
+    releaseFirstSync(); await resumeTwo;
+    assert.strictEqual(w21.paused, true, 'the resume does not unpause the second slot after the newer pause');
+    assert.deepStrictEqual(synced, [9620], 'the stale resume queues no second-slot count write');
+    await pauseTwo;
+    assert.strictEqual(w20.paused, true);
+    assert.strictEqual(w21.paused, true);
+    engine._syncAiViewerCount = origSync;
+    engine.workers.delete(9620); engine.workers.delete(9621);
+    engine.channelControl.delete(950);
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;

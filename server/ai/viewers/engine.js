@@ -400,11 +400,16 @@ class AiViewersEngineV3 {
                     const freshSettings = pausedValue && !(fresh.runtime && fresh.runtime.paused)
                         ? { ...fresh, runtime: { ...(fresh.runtime || {}), paused: true } }
                         : fresh;
-                    // The runtime settings are the channel's: update every running worker of this channel, including the one
-                    // for the requested stream and any slot that registered while the settings write was in flight.
-                    for (const x of channelWorkers()) {
+                    // The runtime settings are the channel's: apply them to every running worker synchronously before
+                    // any count write await (a newer Pause during the first write cannot have a second slot re-unpaused
+                    // by this stale loop). If a newer command took over meanwhile, its save owns the stale count writes.
+                    const targets = channelWorkers();
+                    for (const x of targets) {
                         x.settings = freshSettings; x.paused = pausedValue; x.stable = null;
                         if (pausedValue && x.scheduler) x.scheduler.clear();
+                    }
+                    for (const x of targets) {
+                        if (controlSeq != null && this._control(channelUserId).seq !== controlSeq) break;
                         await this._syncAiViewerCount(x);
                     }
                 };
