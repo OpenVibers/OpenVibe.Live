@@ -664,6 +664,29 @@ const path = require('path');
     engine._killSwitch = origKill;
     engine.workers.delete(9626);
 
+    // Stopping during the initial count write must not leave a repeating memory-fold timer behind a dead worker.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9627, 950, ?, 'AI viewers fold timer stop race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    engine.channelControl.delete(950);
+    runtime = { paused: false, muted: [] };
+    const origSyncCount = engine._syncAiViewerCount;
+    let capturedWorker = null, releaseInitialCount = null;
+    engine._syncAiViewerCount = (w) => {
+        capturedWorker = w;
+        return new Promise((resolve) => { releaseInitialCount = resolve; });
+    };
+    const foldRaceStart = engine.startForStream({ id: 9627, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    for (let i = 0; i < 50 && !releaseInitialCount; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseInitialCount && capturedWorker, 'startup reached its initial AI count write');
+    await engine.stopForStream(9627);
+    releaseInitialCount();
+    await foldRaceStart;
+    engine._syncAiViewerCount = origSyncCount;
+    assert.strictEqual(engine.workers.has(9627), false, 'the stopped worker stays gone after the count write settles');
+    assert.strictEqual(capturedWorker.foldTimer, null, 'no repeating memory-fold timer is armed after the worker is gone');
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = ?', [9627]);
+    assert.strictEqual(Number(row.ai_viewer_count), 0, 'the stopped stream keeps a zero AI count');
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;

@@ -267,13 +267,16 @@ class AiViewersEngineV3 {
                 this.workers.set(stream.id, worker);
                 if (pausedNow && worker.scheduler) worker.scheduler.clear();
                 await this._syncAiViewerCount(worker);
+                // A stop during the initial count write invalidates this startup: never arm timers for a dead worker.
+                if (worker.stopped || this.workers.get(stream.id) !== worker) return;
                 // The peek above may have answered Live's mirror while Chat's cache was cold; refresh the
                 // cursor from Chat before the first tick (4 s away) so it cannot replay lines from earlier.
                 chatReads.channelMaxId(stream.user_id).then((id) => { if (!worker.stopped) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
                 await poster.log(worker, { event: 'info', reason: `engine v3 started — ${bots.length} viewer(s), ${settings.activity} activity, director every ${settings.director_interval_sec}s` });
+                if (worker.stopped || this.workers.get(stream.id) !== worker) return;
                 console.log(`[AI-Viewers v3] started for stream ${stream.id} (user ${stream.user_id}, ${bots.length} bots)`);
                 this._scheduleTick(worker, 4000);
-                worker.foldTimer = setInterval(() => this._fold(worker).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000);
+                this._armFoldTimer(worker);
                 return;
             }
         } catch (e) { console.warn('[AI-Viewers v3] start failed:', e.message); }
@@ -289,8 +292,8 @@ class AiViewersEngineV3 {
         const w = this.workers.get(streamId);
         if (!w) return;
         w.stopped = true;
-        if (w.tickTimer) clearTimeout(w.tickTimer);
-        if (w.foldTimer) clearInterval(w.foldTimer);
+        if (w.tickTimer) { clearTimeout(w.tickTimer); w.tickTimer = null; }
+        if (w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = null; }
         w.scheduler.stop();
         this.workers.delete(streamId);
         await this._queueAiCount(streamId, () => 0, w.generation);
@@ -344,8 +347,9 @@ class AiViewersEngineV3 {
                 : settings;
             w.cfg = cfg; w.settings = commitSettings; w.paused = pausedAtCommit; w.bots = nextBots;
             await this._syncAiViewerCount(w);
+            if (this.workers.get(sid) !== w || w.stopped) continue;   // a stop during the count write wins
             w.stable = null;  // prefix inputs may have changed
-            if (w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = setInterval(() => this._fold(w).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000); }
+            this._armFoldTimer(w);
             await poster.log(w, { event: 'info', reason: 'settings applied' });
         }
         if (cfg.enabled && !(await this._killSwitch()) && current()) for (const s of live) if (!this.workers.has(s.id)) this.startForStream(s).catch(() => {});
@@ -476,6 +480,14 @@ class AiViewersEngineV3 {
     }
 
     // ── Director loop ────────────────────────────────────────
+    _armFoldTimer(w) {
+        if (!w || w.stopped || this.workers.get(w.streamId) !== w) return;
+        if (w.foldTimer) clearInterval(w.foldTimer);
+        w.foldTimer = setInterval(() => {
+            if (w.stopped || this.workers.get(w.streamId) !== w) { clearInterval(w.foldTimer); w.foldTimer = null; return; }
+            this._fold(w).catch(() => {});
+        }, Math.max(3, w.settings && w.settings.memory_fold_min || 3) * 60000);
+    }
     _scheduleTick(w, delayMs) {
         if (w.stopped) return;
         const at = Date.now() + Math.max(250, delayMs);
