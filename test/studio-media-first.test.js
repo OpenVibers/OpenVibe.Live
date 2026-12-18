@@ -144,7 +144,7 @@ const black = () => ({ mean: 2, p90: 4, p95: 5 });
 const soundOnlyGum = (c) => (c.video ? Promise.reject(err('NotReadableError', 'Could not start video source')) : Promise.resolve(mic()));
 const defaultGum = (c) => Promise.resolve(c.video ? (c.audio ? both({ frames: 30 }, {}) : cam({ frames: 30 })) : mic());
 
-function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.resolve(cam({ frames: 30 })), luma = () => ({ mean: 90, p90: 200, p95: 230 }), phone = false } = {}) {
+function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.resolve(cam({ frames: 30 })), luma = () => ({ mean: 90, p90: 200, p95: 230 }), phone = false, ensureMixer = () => {} } = {}) {
     opened.length = 0;
     const calls = { probes: [], api: [], posts: [], gum: [], display: [], toasts: [], fetches: [], wired: [], again: [], order: [], previewControl: [], otherWays: 0 };
     const els = {
@@ -200,7 +200,7 @@ function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.res
         Path2D: class { constructor() {} },
         console: { warn() {}, error() {}, log() {} },
         saveBroadcastSettings() {}, _syncCameraSelectionUI() {}, _syncAudioSelectionUI() {}, requestMediaPermissions: async () => {},
-        _ensureAudioMixer() {}, _mixSetSource() {}, _mixOutputTrack: () => null, _teardownAudioMixer() {}, _cleanupComposite() {}, _warnDeviceMismatch() {},
+        _ensureAudioMixer: ensureMixer, _mixSetSource() {}, _mixOutputTrack: () => null, _teardownAudioMixer() {}, _cleanupComposite() {}, _warnDeviceMismatch() {},
         _buildDisplayMediaConstraints: () => ({}), getBroadcastResolution: () => '720', getBroadcastFrameRate: () => 30, BROADCAST_RES_SIZES: { 720: { w: 1280, h: 720 } },
         // The wiring itself is the studio's own business (its helpers are no-ops here); when it happens is this test's.
         wireMediaCapture: (id) => { calls.wired.push({ id, posts: calls.posts.length }); calls.order.push('wire'); },
@@ -458,6 +458,22 @@ async function check(name, fn) {
         await s.captureMediaInto(ss);
         assert.deepStrictEqual(s.calls.gum.map((c) => [!!c.video, !!c.audio]), [[false, true]], 'a later re-capture of a sound-only stream asks for the microphone only');
         assert.strictEqual(ss.localStream.getAudioTracks().length, 1);
+    });
+
+    await check('screen-share mixer failure releases the display and separately acquired microphone', async () => {
+        for (const relaxed of [false, true]) {
+            let micAttempts = 0;
+            const s = studio({ mode: 'screen',
+                gum: () => { if (++micAttempts === 1 && relaxed) return Promise.reject(err('OverconstrainedError')); return Promise.resolve(mic()); },
+                ensureMixer: () => { throw err('NotSupportedError', 'No audio mixer'); },
+            });
+            if (relaxed) s.els['bc-ws-screen-mic-select'] = Object.assign(fakeElement('select'), { value: 'first-mic' });
+            await s.createNewStream();
+            assert.strictEqual(micAttempts, relaxed ? 2 : 1, 'the microphone was acquired');
+            assert.deepStrictEqual(opened.map(t => [t.kind, t.stopped]), [['video', 1], ['audio', 1]]);
+            assert.deepStrictEqual(s.calls.posts, [], 'mixer failure never creates a live row');
+            assert.deepStrictEqual(s.calls.wired, [], 'nothing is wired on a failed capture');
+        }
     });
 
     await check('the camera bubble on a screen share is opened once the stream exists', async () => {

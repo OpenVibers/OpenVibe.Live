@@ -3578,28 +3578,31 @@ async function captureMediaInto(ss, opts = {}) {
 
         // Get mic audio separately (unless skipped). Desktop audio comes from getDisplayMedia.
         let micStream = null;
+        let relaxedMic = false;
         if (forceAudio !== null) {
             audioConstraints = buildAudioConstraints(s, forceAudio); // uses exact for explicit devices
             try {
                 micStream = await _getUserMediaWithTimeout({ audio: audioConstraints, video: false });
-                // Verify the browser attached the requested mic
-                if (forceAudio && forceAudio !== 'default') {
-                    const appliedMic = micStream.getAudioTracks()[0]?.getSettings?.().deviceId;
-                    if (appliedMic && appliedMic !== forceAudio) {
-                        console.warn('[Broadcast] Screen share mic mismatch: requested', forceAudio, 'got', appliedMic);
-                        _warnDeviceMismatch('mic');
-                    }
-                }
             } catch (micErr) {
                 // Exact constraint rejected — retry soft
                 if ((micErr.name === 'OverconstrainedError' || micErr.name === 'NotFoundError') && forceAudio && forceAudio !== 'default') {
                     try {
                         const softAudio = buildAudioConstraints(s, forceAudio, { soft: true });
                         micStream = await _getUserMediaWithTimeout({ audio: softAudio, video: false });
-                        _warnDeviceMismatch('mic');
-                    } catch { micStream = null; }
-                } else {
-                    micStream = null;
+                        relaxedMic = true;
+                    } catch { /* screen sharing can continue without a microphone */ }
+                }
+            }
+        }
+        if (micStream) {
+            // Own the newly opened mic before diagnostics or Web Audio setup can fail.
+            ss._micStream = micStream;
+            if (relaxedMic) _warnDeviceMismatch('mic');
+            else if (forceAudio && forceAudio !== 'default') {
+                const appliedMic = micStream.getAudioTracks()[0]?.getSettings?.().deviceId;
+                if (appliedMic && appliedMic !== forceAudio) {
+                    console.warn('[Broadcast] Screen share mic mismatch: requested', forceAudio, 'got', appliedMic);
+                    _warnDeviceMismatch('mic');
                 }
             }
         }
@@ -3612,7 +3615,7 @@ async function captureMediaInto(ss, opts = {}) {
         const screenAudioTracks = screenStream.getAudioTracks();
         _ensureAudioMixer(ss);
         if (screenAudioTracks.length > 0) _mixSetSource(ss, 'desktop', new MediaStream(screenAudioTracks));
-        if (micStream) { _mixSetSource(ss, 'mic', micStream); ss._micStream = micStream; }
+        if (micStream) _mixSetSource(ss, 'mic', micStream);
         const finalAudioTrack = _mixOutputTrack(ss);
 
         // The screen and the sound are in. A camera bubble is added once the stream's row exists, because its own
