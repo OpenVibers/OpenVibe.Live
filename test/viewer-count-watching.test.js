@@ -151,6 +151,29 @@ const fakeTransport = (id) => {
         assert.strictEqual(last(), 2);
         assert.ok(logs.some((l) => l.includes('(ICE connected, DTLS connected') && l.includes('ms after the connect was accepted')), 'the log says when the transport really came up');
 
+        // After a rewatch an old transport's consume can finish late. Count only this viewer's
+        // tracked IDs on its current transport, never an unrelated consumer or the whole room.
+        const currentIds = vclient._sfuViewerConsumerIds;
+        const realConsumers = sfuRoom.consumers;
+        const crowded = new Map(realConsumers);
+        for (let i = 0; i < 1000; i++) crowded.set('other-' + i, { peerId: 'other-' + i, transportId: 'vt-3', consumer: { closed: false } });
+        crowded.set('old-transport', { peerId: vclient.peerId, transportId: 'previous-vt', consumer: { closed: false } });
+        crowded.set('closed', { peerId: vclient.peerId, transportId: 'vt-3', consumer: { closed: true } });
+        const lookedUp = [];
+        // Expose only keyed lookups, so any full collection walk fails deterministically.
+        sfuRoom.consumers = { get(id) { lookedUp.push(id); return crowded.get(id); } };
+        try {
+            assert.strictEqual(count(), 2, 'the connected viewer still counts in a crowded SFU room');
+            assert.deepStrictEqual(lookedUp, [vtransport.consumers[0].id], 'only its own consumer was looked up');
+            lookedUp.length = 0;
+            vclient._sfuViewerConsumerIds = ['old-transport', 'other-3', 'closed', 'missing'];
+            assert.strictEqual(count(), 1, 'old transport, wrong peer, closed and missing consumers do not count');
+            assert.deepStrictEqual(lookedUp, vclient._sfuViewerConsumerIds);
+        } finally {
+            vclient._sfuViewerConsumerIds = currentIds;
+            sfuRoom.consumers = realConsumers;
+        }
+
         // The consumer goes (its producer closed): a connected transport with no consumer is not a picture.
         vtransport.consumers[0].emit('producerclose');
         assert.strictEqual(count(), 1, 'the consumer closed: not watching');

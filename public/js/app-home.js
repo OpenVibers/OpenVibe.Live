@@ -1665,6 +1665,11 @@ function _renderHomePulse(p) {
     if (fresh && fresh.newest && fresh.newest.username) {
         add('NEW THIS WEEK', fresh.newest, Number(fresh.count), `${Number(fresh.count) === 1 ? 'channel' : 'channels'} went live for the first time`, '/@' + encodeURIComponent(fresh.newest.username));
     }
+    // The most-followed channel that went live for the first time this week (plan views Happening Now).
+    const newStar = p.mostFollowedNewChannel;
+    if (newStar && newStar.username && Number(newStar.follows) > 0) {
+        add('MOST-FOLLOWED NEW CHANNEL', newStar, Number(newStar.follows), `${plural(Number(newStar.follows), 'follower', 'followers')} · went live for the first time this week`, '/@' + encodeURIComponent(newStar.username));
+    }
     const follows = p.followsDay;
     if (follows && Number(follows.follows) > 0) {
         const to = p.newestFollow && p.newestFollow.streamer_username ? '/@' + encodeURIComponent(p.newestFollow.streamer_username) : '/';
