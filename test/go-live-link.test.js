@@ -29,13 +29,14 @@ process.env.NODE_ENV = 'test';
 
     await check('a stream going live puts its plain link in the channel\'s chat, once', async () => {
         liveEvents.announceGoLive({ id: 501, user_id: 9, managed_stream_id: 77, managed_stream_slug: 'my-second-stream' }, { id: 9, username: 'goosely', display_name: 'Goosely' });
-        await new Promise((r) => setImmediate(r));
+        for (let i = 0; i < 50 && !lines.length; i++) await new Promise((r) => setImmediate(r));
         assert.strictEqual(lines.length, 1);
         const l = lines[0];
         assert.match(l.message, /^🔴 Goosely is live\. Share the stream: https?:\/\/[^ ]+\/@goosely$/);
         assert.ok(!l.message.includes('my-second-stream'), 'never the stream\'s slug');
         assert.deepStrictEqual([l.stream_id, l.channel_user_id, l.user_id, l.message_type, l.key], [501, 9, null, 'system', 'live:link:501']);
         assert.strictEqual(l.metadata.kind, 'live_link');
+        assert.strictEqual(l.metadata.streamer_subject, null, 'no linked subject in the fixture: stamped null, never the sender');
         liveEvents.announceGoLive({ id: 502, user_id: 9, managed_stream_id: 77 }, { id: 9, username: 'goosely' });
         await new Promise((r) => setImmediate(r));
         assert.strictEqual(lines.length, 1, 'a quick reconnect within the hour says nothing again');
