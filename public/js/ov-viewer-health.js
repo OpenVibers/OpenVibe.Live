@@ -658,8 +658,13 @@
                 // No video receiver (an audio-only stream) or no stats yet: nothing to judge, so the ladder waits.
                 if (!sample) return;
                 lastStats = sample;
+                const fd = num(sample.framesDecoded);
+                const firstSample = lastFramesDecoded === null;
+                // Stats can arrive before the transport's connected event. Set up the ladder first so connecting does
+                // not clear the first observed packet, then count a positive first cumulative RTP sample once.
+                if (firstSample && !ladder.connected) ladder.setConnected(true);
                 const pr = num(sample.packetsReceived);
-                const packetsRose = pr !== null && lastPacketsReceived !== null && pr > lastPacketsReceived;
+                const packetsRose = pr !== null && pr > (lastPacketsReceived ?? 0);
                 const fr = num(sample.framesReceived);
                 const framesReceivedRose = fr !== null && lastFramesReceived !== null && fr > lastFramesReceived;
                 const emitted = num(sample.jitterBufferEmittedCount);
@@ -673,19 +678,15 @@
                 if (pr !== null) lastPacketsReceived = pr;
                 // A silent source comes back when video returns, not when only padding returns.
                 if (videoProgress && held && holdReason === 'source-silent') hold(false);
-                const fd = num(sample.framesDecoded);
-                // The first sample is where the count starts, not a frame that arrived: a transport restarted by the ladder
-                // (startStage 2) must not be put back to the first step by it, and a wait for the source must not be lifted.
+                // The first sample is where the decoded-frame count starts. Do not reset the restart ladder
+                // (startStage 2) or lift a source hold simply because the initial counter is nonzero.
                 // Until 2026-12-17 it was counted as a frame, so a restarted transport asked three more times and restarted
                 // again (stream 3393: restarts one after another, never a rebuild).
-                const firstSample = lastFramesDecoded === null;
                 const framesMoved = fd !== null && !firstSample && fd !== lastFramesDecoded;
                 if (fd !== null) lastFramesDecoded = fd;
                 if (framesMoved || (firstSample && fd > 0 && ladder.stage === 0 && !held)) {
                     lastDecodedAt = now();
                     noteFrame();
-                } else if (firstSample && !ladder.connected) {
-                    ladder.setConnected(true);   // stats are coming: the media path exists, so the grace starts now
                 }
                 // Far behind live while the picture moves: the frames of the last second waited longer than
                 // behindLiveMs in the jitter buffer, behindLiveSamples samples in a row. A fresh transport starts again

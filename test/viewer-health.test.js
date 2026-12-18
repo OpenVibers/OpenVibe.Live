@@ -1342,7 +1342,7 @@ function hiddenRig({ framesMove }) {
         for (let i = 0; i < 5; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
         assert.equal(r.catchUps, 0);
         r.freshTransport({ startStage: 0 });
-        await r.step(0);
+        await r.step(0, { packets: 0 });   // baseline before the first RTP arrives
         for (let i = 0; i < 5; i++) await r.step(1000);
         assert.equal(r.asks(), 0, 'the fresh transport is still starting: its first frame has its own grace');
         assert.equal(r.mon.ladder.freezeCount, 0, 'and a start-up is not a freeze');
@@ -1376,7 +1376,7 @@ function hiddenRig({ framesMove }) {
         for (let i = 0; i < 6; i++) await r.step(1000, { frames: 30 });
         assert.equal(r.telemetry().data.fresh, false, 'a picture that was playing is not a start-up');
         r.freshTransport({ startStage: 0 });
-        await r.step(0);
+        await r.step(0, { packets: 0 });   // baseline before the first RTP arrives
         for (let i = 0; i < 5; i++) await r.step(1000);
         assert.deepEqual([r.asks(), r.restarts, r.rebuilds, r.mon.ladder.freezeCount], [0, 0, 0, 0],
             'packets and no frame on the fresh transport: starting, not frozen');
@@ -1409,6 +1409,48 @@ function hiddenRig({ framesMove }) {
         assert.equal(r.mon.ladder.starting, false);
         for (let i = 0; i < 4; i++) await r.step(1000, { packets: 50 });
         assert.equal(r.telemetry().data.starting, false, 'the grace is over: the server judges it as it always did');
+    });
+
+    await checkAsync('K11 the first receiver sample can be the only RTP before the rebuild deadline', async () => {
+        for (const connectedFirst of [true, false]) {
+            const r = sourceRig();
+            r.mon.connected();
+            await r.step(0, { frames: 30 });
+            assert.equal(r.freshTransport({ startStage: 2, restarts: 0 }), true);
+            if (connectedFirst) r.mon.connected();
+
+            // No earlier sample: the receiver only appears at +6 s. Its cumulative first burst is already positive.
+            await r.step(6000, { packets: 50 });
+            assert.equal(r.mon.ladder.starting, true, 'positive first stats start the grace in either connection order');
+            await r.step(1999, { packets: 0 });
+            assert.equal(r.rebuilds, 0, 'not before the deadline');
+            assert.equal(r.mon.ladder.freezeCount, 0);
+            await r.step(1, { packets: 0 });
+            assert.equal(r.rebuilds, 1, 'no further RTP is needed for the +8 s rebuild');
+            assert.equal(r.mon.ladder.lastFreezeFresh, true);
+            assert.equal(r.mon.ladder.starting, false);
+        }
+
+        // A first report of zero is just a baseline: with no packets the longer silence watchdog still applies.
+        const quiet = sourceRig();
+        quiet.freshTransport({ startStage: 2, restarts: 0 });
+        quiet.mon.connected();
+        await quiet.step(6000, { packets: 0 });
+        assert.equal(quiet.mon.ladder.starting, false);
+        await quiet.step(2000, { packets: 0 });
+        assert.equal(quiet.rebuilds, 0, 'zero-packet silence must not be mistaken for a startup burst');
+    });
+
+    await checkAsync('K12 unchanged initial receiver packets do not renew the first-frame grace', async () => {
+        const r = sourceRig();
+        r.frames = 0;
+        await r.step(1000, { packets: 50 });
+        assert.equal(r.mon.ladder.starting, true);
+        for (let i = 0; i < 4; i++) await r.step(1000, { packets: 0 });
+        assert.equal(r.mon.ladder.freezeCount, 0);
+        await r.step(1000, { packets: 0 });
+        assert.equal(r.mon.ladder.starting, false, 'the grace is measured only from the first positive sample');
+        assert.equal(r.asks(), 1, 'the receiver was not silent; probe when the first-frame grace expires');
     });
 
     // ── L. The player: one monitor for as long as the viewer session lives (12-17) ──
