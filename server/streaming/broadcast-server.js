@@ -1304,6 +1304,7 @@ class BroadcastServer extends EventEmitter {
             reason: seen.reason,
             detail: seen.detail,
             hold: seen.hold,
+            fresh: seen.fresh,
         });
         // hold= says why the player's ladder was waiting rather than recovering: the source's picture was paused, black or
         // gone (a freeze the viewer cannot fix), or it was held for a source that sends nothing.

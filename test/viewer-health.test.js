@@ -22,6 +22,8 @@
  *   K. Repeated restarts slow the ladder down; a viewer far behind live gets a fresh transport — measured on the
  *      frames since the previous sample, and with one cooldown for as long as the viewer stays on.
  *   L. The player keeps one monitor for as long as the viewer session lives.
+ *   M. A transport that has not shown a frame yet is starting, not frozen (12-17): its first frame has its own
+ *      grace, and a freeze that begins before it is tagged, on the player and in the server's line.
  *
  *   node test/viewer-health.test.js
  */
@@ -56,6 +58,7 @@ check('A1 the ladder asks for a keyframe after 1.5 s of a still picture', () => 
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t });
     ladder.setConnected(true);
+    ladder.markFrame();      // the picture was moving before it stood still
     ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
     assert.equal(ladder.tick().action, 'none', 'a moving picture asks for nothing');
     t += 1600;
@@ -68,6 +71,7 @@ check('A2 the ladder asks three times, then restarts the transport, then rebuild
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t });
     ladder.setConnected(true);
+    ladder.markFrame();      // the picture was moving before it stood still
     ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
     t += 1600;
     assert.equal(ladder.tick().action, 'keyframe');
@@ -91,6 +95,7 @@ check('A3 the ladder restarts the transport after 8 s of asking, even with fewer
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t });
     ladder.setConnected(true);
+    ladder.markFrame();      // the picture was moving before it stood still
     ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
     t += 1600;
     assert.equal(ladder.tick().action, 'keyframe');
@@ -104,6 +109,7 @@ check('A4 the ladder asks again no more often than every 2 s', () => {
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t });
     ladder.setConnected(true);
+    ladder.markFrame();      // the picture was moving before it stood still
     ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
     t += 1600;
     assert.equal(ladder.tick().action, 'keyframe');
@@ -122,6 +128,7 @@ check('A5 a transport that is not connected never escalates', () => {
     t += 60000;
     assert.equal(ladder.tick().action, 'none');
     ladder.setConnected(true);
+    ladder.markFrame();      // the picture was moving before it stood still
     ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
     t += 1600;
     assert.equal(ladder.tick().action, 'keyframe');
@@ -131,10 +138,15 @@ check('A6 a transport restarted by the ladder starts at the rebuild step', () =>
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t, startStage: 2 });
     ladder.setConnected(true);
-    ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
+    ladder.markPackets();   // video packets keep arriving, but no frame has come yet
     t += 1600;
+    assert.equal(ladder.tick().action, 'none', 'the fresh transport is still starting: its first frame has its own grace');
+    assert.equal(ladder.tick().reason, 'starting');
+    t += 4000;
     assert.equal(ladder.tick().action, 'wait', 'the keyframe asks were already spent on the old transport');
-    t += 7000;
+    assert.equal(ladder.freezeCount, 1, 'a picture that never came is still one freeze');
+    assert.equal(ladder.lastFreezeFresh, true);
+    t += 3000;
     assert.equal(ladder.tick().action, 'rebuild', 'a restarted transport that stays frozen rebuilds the session');
     assert.equal(ladder.stage, 3);
     // A frame that arrives after all that puts the ladder back to zero.
@@ -173,6 +185,7 @@ check('A11 a session that already needed restarts gets more asks and more time b
         let t = 10000;
         const ladder = VH.createLadder({ now: () => t, restarts });
         ladder.setConnected(true);
+        ladder.markFrame();      // the picture was moving before it stood still
         const at = { asks: 0, restart: null, rebuild: null };
         for (let i = 0; i < 400 && at.rebuild === null; i++) {
             t += 500;
@@ -192,6 +205,63 @@ check('A11 a session that already needed restarts gets more asks and more time b
         'twice the asks after one restart, four times after two, never more');
     assert.ok(second.restart > first.restart && third.restart > second.restart, 'and more time before the next restart');
     assert.ok(second.rebuild > first.rebuild && third.rebuild > second.rebuild, 'and before the rebuild');
+});
+
+check('A12 a transport that has not shown a frame is starting, not frozen', () => {
+    let t = 10000;
+    const ladder = VH.createLadder({ now: () => t });
+    ladder.setConnected(true);
+    t += 1000;
+    ladder.markPackets();   // video packets arrive; the first frame has not
+    for (let i = 0; i < 4; i++) {
+        t += 1000;
+        const step = ladder.tick();
+        assert.equal(step.action, 'none', 'nothing is asked, restarted or rebuilt while the transport starts');
+        assert.equal(step.reason, 'starting');
+    }
+    assert.equal(ladder.freezeCount, 0, 'and a start-up is not a freeze');
+    assert.equal(ladder.stage, 0);
+    t += 1000;   // five seconds after the first packet
+    assert.equal(ladder.tick().action, 'keyframe', 'then the ladder treats it as it always did');
+    assert.equal(ladder.freezeCount, 1);
+    assert.equal(ladder.lastFreezeFresh, true, 'and the freeze is tagged: it began before the transport showed a frame');
+    assert.ok(ladder.freezeMs >= 5000, 'its time is measured from the moment the transport started');
+});
+
+check('A13 a first frame inside the grace ends the start-up; a later still picture is an ordinary freeze', () => {
+    let t = 10000;
+    const ladder = VH.createLadder({ now: () => t });
+    ladder.setConnected(true);
+    t += 1000;
+    ladder.markPackets();
+    t += 3000;
+    assert.equal(ladder.tick().reason, 'starting');
+    ladder.markFrame();   // three seconds after the first packet the first frame decodes
+    assert.equal(ladder.freezeCount, 0, 'no freeze was ever counted');
+    ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
+    t += 1600;
+    assert.equal(ladder.tick().action, 'keyframe', 'a picture that stood still after it played is the same as before');
+    assert.equal(ladder.lastFreezeFresh, false, 'and it is not tagged');
+});
+
+check('A14 a fresh transport starts the grace again, and never delays its rebuild', () => {
+    let t = 10000;
+    const ladder = VH.createLadder({ now: () => t });
+    ladder.setConnected(true);
+    ladder.markFrame();
+    t += 5000;
+    ladder.freshTransport(2);   // the ladder restarted the transport: the keyframe asks were spent on the old one
+    ladder.setConnected(true);
+    t += 500;
+    ladder.markPackets();
+    t += 1600;
+    assert.equal(ladder.tick().reason, 'starting', 'the fresh transport gets its own first-frame grace');
+    assert.equal(ladder.freezeCount, 0);
+    t += 3500;
+    assert.equal(ladder.tick().action, 'wait', 'after it, a restarted transport is still at the rebuild step');
+    assert.equal(ladder.lastFreezeFresh, true);
+    t += 2500;
+    assert.equal(ladder.tick().action, 'rebuild', 'and the rebuild comes 8 s after the restart, as before');
 });
 
 // ── B: a frame that arrives ──────────────────────────────────────────────────────────────────────
@@ -229,6 +299,7 @@ check('B1 a new frame puts the ladder back to zero and closes the freeze', () =>
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t });
     ladder.setConnected(true);
+    ladder.markFrame();      // the picture was moving before it stood still
     ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
     t += 1600;
     ladder.tick();
@@ -248,6 +319,7 @@ check('B2 the duration counts the freeze that is still running', () => {
     let t = 10000;
     const ladder = VH.createLadder({ now: () => t });
     ladder.setConnected(true);
+    ladder.markFrame();      // the picture was moving before it stood still
     ladder.markPackets();   // video packets keep arriving: a still picture is a decoder stall
     t += 1600;
     ladder.tick();
@@ -285,6 +357,9 @@ check('C2 a browser that reports nothing still sends a usable message', () => {
     assert.equal(msg.data.framesDecoded, null);
     assert.equal(msg.data.freezeCount, 0);
     assert.equal(msg.data.codec, '');
+    assert.equal(msg.data.fresh, false, 'a picture that never froze is not a start-up');
+    assert.equal(VH.buildTelemetry({ streamId: '7', stats: {}, fresh: true }).data.fresh, true,
+        'a freeze that began before the first frame says so');
 });
 
 check('C3 how far behind live: the jitter-buffer sum over the frames it was counted for', () => {
@@ -683,6 +758,32 @@ const { WebSocket } = require('ws');
         }
     });
 
+    check('G3 a freeze that began before the transport showed a frame is logged as one', () => {
+        viewerHealth.reset();
+        const logged = [];
+        const realLog = console.log;
+        console.log = (...args) => { logged.push(args.join(' ')); };
+        try {
+            const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: () => {} };
+            const client = { role: 'viewer', peerId: 'peer-6', streamId: 2835 };
+            broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 0, packetsReceived: 400, codec: 'video/H264', freezeCount: 1, freezeMs: 5200, fresh: true } }, 1000);
+            const lines = logged.filter((l) => l.includes('froze on stream 2835'));
+            assert.equal(lines.length, 1, 'the freeze is logged');
+            assert.ok(lines[0].includes('before this transport showed a frame'), 'the line says it was a start-up');
+            assert.ok(lines[0].includes('fresh=1'));
+            assert.equal(viewerHealth.streamFreezes(2835), 1);
+            // The next freeze, after the picture had played, is an ordinary one.
+            broadcastServer._handleSfuViewerTelemetry(ws, client, { data: { framesDecoded: 300, packetsReceived: 900, codec: 'video/H264', freezeCount: 2, freezeMs: 3000, fresh: false } }, 6000);
+            const after = logged.filter((l) => l.includes('froze on stream 2835'));
+            assert.equal(after.length, 2);
+            assert.ok(after[1].includes('— the player saw the picture freeze |'), 'a freeze after the first frame is an ordinary one');
+            assert.ok(after[1].includes('fresh=0'));
+        } finally {
+            console.log = realLog;
+            viewerHealth.reset();
+        }
+    });
+
     // ── H. Behind another app (12-10, the owner: "often never recovers … especially if you switch apps") ──
     // A phone stops decoding a hidden page's video while packets keep arriving: the ladder must wait, not climb to a rebuild
     // that cannot finish in the background.
@@ -890,11 +991,17 @@ function hiddenRig({ framesMove }) {
         assert.equal(r.asks(), 1, 'no further asks while the source sends nothing');
         assert.equal(r.restarts + r.rebuilds, 0, 'no restart and no rebuild');
         assert.equal(r.mon.holdReason, 'source-silent');
-        // Packets arrive again: the source is back, the wait is over, and the ladder has its usual grace.
+        // Packets arrive again: the source is back and the wait is over. This transport never showed a frame, so its
+        // first frame gets the start-up grace: nothing is asked for five seconds after the first packet, then one ask.
         await r.step(1000, { packets: 50 });
         assert.equal(r.mon.held, false);
         await r.step(1600, { packets: 50 });
-        assert.equal(r.asks(), 2);
+        assert.equal(r.asks(), 1, 'a transport that never showed a frame is starting again, not frozen');
+        for (let i = 0; i < 4; i++) await r.step(1000, { packets: 50 });
+        assert.equal(r.asks(), 1, 'still inside the five seconds');
+        await r.step(1000, { packets: 50 });
+        assert.equal(r.asks(), 2, 'five seconds after its first packet the ladder asks as it always did');
+        assert.equal(r.mon.ladder.lastFreezeFresh, true, 'and that freeze is tagged: it began before the transport showed a frame');
     });
     await checkAsync('D25 a low-FPS screen keeps its transport: 75 s of silence or padding between decoded frames', async () => {
         const r = sourceRig();
@@ -1070,8 +1177,13 @@ function hiddenRig({ framesMove }) {
         for (let i = 0; i < 5; i++) await r.step(1000, { frames: 30, behindMs: 4000 });
         assert.equal(r.catchUps, 0);
         r.freshTransport({ startStage: 0 });
-        for (let i = 0; i < 7; i++) await r.step(1000);
+        await r.step(0);
+        for (let i = 0; i < 5; i++) await r.step(1000);
+        assert.equal(r.asks(), 0, 'the fresh transport is still starting: its first frame has its own grace');
+        assert.equal(r.mon.ladder.freezeCount, 0, 'and a start-up is not a freeze');
+        for (let i = 0; i < 5; i++) await r.step(1000);
         assert.equal(r.asks(), 3, 'a picture that does not arrive on the fresh transport is asked for a keyframe first');
+        assert.equal(r.mon.ladder.lastFreezeFresh, true, 'and that freeze is tagged as one that began before the first frame');
         assert.equal(r.restarts, 0, 'and only then is it restarted');
         await r.step(1000);
         assert.equal(r.restarts, 1);
@@ -1091,6 +1203,30 @@ function hiddenRig({ framesMove }) {
         r.mon.stop();
         assert.equal(r.mon.retarget({}), false, 'a stopped monitor is not pointed at a transport');
         assert.equal(r.mon.stopped, true);
+    });
+
+    await checkAsync('K9 a fresh transport gets its first-frame grace; a freeze that begins on it is tagged', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        for (let i = 0; i < 6; i++) await r.step(1000, { frames: 30 });
+        assert.equal(r.telemetry().data.fresh, false, 'a picture that was playing is not a start-up');
+        r.freshTransport({ startStage: 0 });
+        await r.step(0);
+        for (let i = 0; i < 5; i++) await r.step(1000);
+        assert.deepEqual([r.asks(), r.restarts, r.rebuilds, r.mon.ladder.freezeCount], [0, 0, 0, 0],
+            'packets and no frame on the fresh transport: starting, not frozen');
+        await r.step(1000);
+        assert.equal(r.mon.ladder.freezeCount, 1, 'five seconds after its first packet it is a freeze like any other');
+        for (let i = 0; i < 5; i++) await r.step(1000);
+        assert.equal(r.telemetry().data.freezeCount, 1);
+        assert.equal(r.telemetry().data.fresh, true, 'and the server is told it began before the transport showed a frame');
+        await r.step(1000, { frames: 30 });   // the first frame arrives at last
+        for (let i = 0; i < 6; i++) {
+            r.jitter.count += 30;   // complete frames leave the buffer but the decoder produces none
+            await r.step(1000);
+        }
+        assert.equal(r.mon.ladder.freezeCount, 2, 'the picture stops again');
+        assert.equal(r.mon.ladder.lastFreezeFresh, false, 'and a freeze after the first frame is an ordinary one');
     });
 
     // ── L. The player: one monitor for as long as the viewer session lives (12-17) ──

@@ -90,6 +90,8 @@ function normalize(sample) {
         // Why the player's ladder was waiting instead of recovering: 'source-paused', 'source-black', 'source-gone',
         // 'source-silent', or '' for a freeze the viewer itself can do something about.
         hold: str(s.hold, 32),
+        // The player's last freeze began before its transport showed a frame (a start-up that never got a first frame).
+        fresh: s.fresh === true,
     };
 }
 
@@ -113,7 +115,7 @@ class ViewerTracker {
      */
     observe(sample, now = Date.now()) {
         const s = normalize(sample);
-        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, bufferMs: bufferMs(s), delayMs: s.delayMs };
+        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, fresh: s.fresh, bufferMs: bufferMs(s), delayMs: s.delayMs };
         const prev = this.last;
         this.last = { ...s, at: now };
         // What tells a decoder waiting for a keyframe (no keyframe decoded) from one that cannot keep up (keyframes
@@ -126,8 +128,10 @@ class ViewerTracker {
             this.clientFreezeCount = cf;
             out.freeze = true;
             out.first = true;
-            out.reason = 'the player saw the picture freeze';
-            out.detail = `freezeCount=${cf} freezeMs=${s.freezeMs ?? '?'} framesDecoded=${s.framesDecoded ?? '?'} framesDropped=${s.framesDropped ?? '?'} packetsLost=${s.packetsLost ?? '?'} jitter=${s.jitter ?? '?'} jitterBufferDelay=${s.jitterBufferDelay ?? '?'} ${more}`;
+            // A freeze that began before the transport showed a frame is a start-up that never got its first frame, not
+            // a picture that stopped (12-17: six of the week's freezes began within 15 s of a fresh transport).
+            out.reason = s.fresh ? 'the player saw the picture freeze before this transport showed a frame' : 'the player saw the picture freeze';
+            out.detail = `freezeCount=${cf} freezeMs=${s.freezeMs ?? '?'} fresh=${s.fresh ? 1 : 0} framesDecoded=${s.framesDecoded ?? '?'} framesDropped=${s.framesDropped ?? '?'} packetsLost=${s.packetsLost ?? '?'} jitter=${s.jitter ?? '?'} jitterBufferDelay=${s.jitterBufferDelay ?? '?'} ${more}`;
             this.inFreeze = true;
             return out;
         }
@@ -159,7 +163,7 @@ class ViewerTracker {
 }
 
 /** Count a freeze for a stream (and for the metric). */
-function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold }) {
+function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold, fresh = false }) {
     const key = String(streamId || 'unknown');
     const c = String(codec || 'unknown').slice(0, 32) || 'unknown';
     const h = String(hold || '').slice(0, 32);
@@ -168,7 +172,7 @@ function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold }) 
     s.total++;
     s.byCodec[c] = (s.byCodec[c] || 0) + 1;
     s.byHold[h || 'none'] = (s.byHold[h || 'none'] || 0) + 1;
-    s.recent.push({ at: Date.now(), peerId: String(peerId || ''), codec: c, decoder: String(decoder || ''), hold: h, reason: String(reason || ''), detail: String(detail || '') });
+    s.recent.push({ at: Date.now(), peerId: String(peerId || ''), codec: c, decoder: String(decoder || ''), hold: h, fresh: !!fresh, reason: String(reason || ''), detail: String(detail || '') });
     if (s.recent.length > RING) s.recent.splice(0, s.recent.length - RING);
     if (counter) counter.inc({ codec: c, hold: h || 'none' });
     return s.total;

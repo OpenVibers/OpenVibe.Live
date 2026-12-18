@@ -41,6 +41,12 @@
         restartAfterMs: 8000,    // eight seconds of asking = restart the transport anyway
         rebuildAfterMs: 8000,    // a restarted transport gets eight seconds before a full rebuild
         silentMs: 20000,         // no initial frame or video packets for this long: probe startup
+        // A transport that has not shown a frame yet is starting, not frozen: its first frame needs a keyframe from
+        // the encoder, and a restart of the viewer's own making must not be fed by its own start-up (12-17: six of
+        // the week's freezes began within 15 s of a fresh transport, because its first frame had not come 1.5 s
+        // after its packets). This is how long it gets from its first video packet; a freeze that begins then is
+        // tagged, not hidden. Under the 8 s a restarted transport gets before a rebuild, so it never delays that.
+        firstFrameMs: 5000,
         telemetryMs: 5000,       // one telemetry message every five seconds
         pollMs: 1000,            // how often the decoder's numbers are read
         stuckMs: 4000,           // frames decode but none reaches the screen for this long, on screen = a stuck picture
@@ -100,6 +106,8 @@
         let hasFrame = false;
         let packetsSinceFrame = false;
         let lastPacketAt = now();
+        let firstPacketAt = null;     // when this transport's first video packet arrived (null until then)
+        let lastFreezeFresh = false;  // the last freeze began before this transport showed a frame
 
         const closeFreeze = (at) => {
             if (freezeStartedAt === null) return;
@@ -117,6 +125,8 @@
             get freezeMs() { return freezeMs + (freezeStartedAt !== null ? Math.max(0, now() - freezeStartedAt) : 0); },
             get connected() { return connected; },
             get hasFrame() { return hasFrame; },
+            /** The last freeze began on a transport that had not shown a frame yet (its first frame never came in time). */
+            get lastFreezeFresh() { return lastFreezeFresh; },
             get stalledFor() { return now() - lastFrameAt; },
             get held() { return held; },
             get holdReason() { return holdReason; },
@@ -135,14 +145,14 @@
                 stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0;
                 // A picture that was already frozen stays one freeze, and its time keeps counting while held. On release the
                 // ladder starts again from now, so a picture that comes back gets the usual grace for its first frame.
-                if (!next) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; }
+                if (!next) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; firstPacketAt = null; }
             },
             /** The transport is up (or went down): a fresh transport has not delivered a frame yet. */
             setConnected(v) {
                 const next = !!v;
                 if (next === connected) return;
                 connected = next;
-                if (connected) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; }
+                if (connected) { lastFrameAt = now(); lastPacketAt = now(); packetsSinceFrame = false; firstPacketAt = null; }
                 else { stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0; }
             },
             /**
@@ -180,6 +190,8 @@
                 hasFrame = false;
                 packetsSinceFrame = false;
                 lastPacketAt = now();
+                firstPacketAt = null;
+                lastFreezeFresh = false;
             },
             /** A new decoded frame: the picture moved. */
             markFrame(at) {
@@ -194,6 +206,7 @@
             markPackets(at) {
                 lastPacketAt = typeof at === 'number' ? at : now();
                 packetsSinceFrame = true;
+                if (firstPacketAt === null) firstPacketAt = lastPacketAt;
             },
             /** One step of the ladder. Returns what the caller should do now. */
             tick() {
@@ -203,7 +216,7 @@
                 if (held) {
                     // Waiting for the source. A picture that is still counts as a freeze (once), tagged with the reason.
                     if (stalledFor >= th.freezeMs) {
-                        if (freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; }
+                        if (freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; lastFreezeFresh = !hasFrame; }
                     } else {
                         closeFreeze(t0);
                     }
@@ -219,11 +232,17 @@
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor, reason: 'quiet' };
                 }
+                // A transport that has not shown a frame yet is starting: nothing is counted, asked, restarted or
+                // rebuilt until firstFrameMs after its first video packet.
+                if (!hasFrame && firstPacketAt !== null && t0 - firstPacketAt < th.firstFrameMs) {
+                    return { action: 'none', stage, stalledFor, reason: 'starting' };
+                }
                 // A freeze lasts from the moment the picture stopped. The 2 s threshold is the
                 // server's rule for calling it a freeze; the duration is measured from the stop.
                 if (freezeStartedAt === null) {
                     freezeStartedAt = lastFrameAt;
                     freezeCount++;
+                    lastFreezeFresh = !hasFrame;
                 }
                 if (stage === 0) {
                     stage = 1; stageAt = t0; keyframeAsks = 1; lastAskAt = t0;
@@ -324,7 +343,7 @@
     }
 
     /** A telemetry message, ready to be sent over the signaling websocket. */
-    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null }) {
+    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null, fresh = false }) {
         return {
             type: 'sfu-viewer-telemetry',
             streamId: str(streamId, 32),
@@ -338,6 +357,8 @@
                 delayMs: num(delayMs),
                 // Why the ladder is waiting for the source rather than recovering ('' when it is not).
                 hold: str(hold, 32),
+                // The last freeze began before this transport showed a frame (a start-up that never got its first frame).
+                fresh: !!fresh,
                 at: Date.now(),
             },
         };
@@ -703,6 +724,7 @@
                 decoder: lastStats ? lastStats.decoderImplementation : '',
                 hold: holdReason,
                 delayMs: lastDelayMs,
+                fresh: ladder.lastFreezeFresh,
             });
             try { opts.send(t); } catch { /* the socket is gone; the ladder still runs */ }
         };
