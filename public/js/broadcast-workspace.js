@@ -478,6 +478,10 @@ function _wsRenderPanel() {
 
                 ${_wsPreflight(browserMode)}
 
+                <!-- What went wrong when Go Live was pressed and the camera or the screen gave nothing (broadcast.js
+                     _goLiveMediaProblem): the cause, and what can be pressed. No stream was made. -->
+                <div class="gl-fix" id="gl-golive-fix" role="alert" hidden></div>
+
                 <div class="gl-go-bar" id="gl-go-bar">
                 <button class="btn btn-primary btn-lg bc-ws-golive-btn${browserMode !== 'screen' && !window._glCameraAllowed ? ' is-waiting' : ''}"
                     onclick="goLiveFromWorkspace()" id="bc-ws-golive-btn">
@@ -3971,7 +3975,23 @@ function _wsShowEl(id, show) {
 
 /* ── Go Live ─────────────────────────────────────────────────── */
 
-async function goLiveFromWorkspace() {
+let _goLiveRunning = false;
+
+/**
+ * One go-live at a time. The flag is set before anything is awaited, so a second press (or a "Try again" from the fix
+ * box) while the first is still saving or still asking for the camera starts nothing: it would open the camera twice.
+ */
+async function goLiveFromWorkspace(accept = null) {
+    if (_goLiveRunning) return;
+    _goLiveRunning = true;
+    try {
+        await startGoLiveFromWorkspace(accept);
+    } finally {
+        _goLiveRunning = false;
+    }
+}
+/** What one press of Go Live does; goLiveFromWorkspace keeps the presses apart. */
+async function startGoLiveFromWorkspace(accept = null) {
     if (!_wsState.selectedMs) {
         toast('Select a stream slot first', 'error');
         return;
@@ -4059,9 +4079,12 @@ async function goLiveFromWorkspace() {
     // Sync screen-share hidden defaults
     _wsSyncScreenShareHiddenDefaults(browserMode);
 
+    const goBtn = document.getElementById('bc-ws-golive-btn');
+    if (goBtn) goBtn.disabled = true;
     try {
-        await createNewStream();
+        await createNewStream(accept);
     } finally {
+        if (goBtn) goBtn.disabled = false;
         // Live now (the studio holds the camera: the watch stays off), or it failed and the preview may come back.
         _glPv.hold = 0;
     }

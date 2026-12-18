@@ -2011,6 +2011,37 @@ async function initWebRTC(stream) {
     }
 }
 
+async function _loadSfuViewerDevice(Device, rtpCapabilities) {
+    const options = { routerRtpCapabilities: rtpCapabilities };
+    let device;
+    try {
+        device = new Device();
+    } catch (error) {
+        // A browser can implement WebRTC even if its UA is not recognized (notably HeadlessChrome).
+        // Only recover from auto-detection, never from a normal handler's load or a signaling error.
+        const Peer = globalThis.RTCPeerConnection;
+        if (error?.name !== 'UnsupportedError' || typeof Peer !== 'function'
+            || typeof globalThis.RTCRtpTransceiver !== 'function'
+            || !['addTransceiver', 'getTransceivers', 'createOffer', 'createAnswer', 'setLocalDescription', 'setRemoteDescription']
+                .every((method) => typeof Peer.prototype[method] === 'function')) throw error;
+        for (const handlerName of ['Chrome111', 'Firefox120', 'Safari12']) {
+            // Firefox120 probes a canvas-capture track to get its native SDP extensions.
+            if (handlerName === 'Firefox120' && typeof globalThis.HTMLCanvasElement?.prototype?.captureStream !== 'function') continue;
+            try {
+                const candidate = new Device({ handlerName });
+                // The handler probes native capabilities through local offers; no SFU transport is created here.
+                await candidate.load(options);
+                return candidate;
+            } catch (unsupported) {
+                if (unsupported?.name !== 'UnsupportedError' && unsupported?.name !== 'NotSupportedError') throw unsupported;
+            }
+        }
+        throw error;
+    }
+    await device.load(options);
+    return device;
+}
+
 async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatch) {
     if (!player) return;
 
@@ -2048,6 +2079,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
     // Declared out here: the catch below closes it (a const inside the try was out of the catch's scope, so a
     // failed setup threw a ReferenceError there and never re-watched or showed an error).
     let recvTransport = null;
+    // Which step the set-up is on, for the server's log when it fails (the server only knows how far it got).
+    let setupStep = 'library';
     // The transport is asked for now, while the media library loads (12-15, a phone viewer's first frame: 11-15 s at
     // 150 ms; the library, the transport, then each track's consume came one after another, a round trip each). Its
     // answer is waited for at step 3; a setup that fails first lets the request time out quietly.
@@ -2065,8 +2098,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         if (!Device) throw new Error('mediasoup-client Device not available');
 
         // Step 2: Create and load Device with router capabilities
-        const device = new Device();
-        await device.load({ routerRtpCapabilities: rtpCapabilities });
+        setupStep = 'device';
+        const device = await _loadSfuViewerDevice(Device, rtpCapabilities);
         _mediasoupDevice = device;
 
         // Step 3: Request a recv transport from the server
@@ -2075,6 +2108,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             detail: 'Negotiating ICE and DTLS with the SFU so media can flow to this viewer.',
             hint: 'If this takes too long, TURN / firewall / ICE connectivity is the first thing to inspect.',
         });
+        setupStep = 'transport';
         const transportParams = await transportReq;
 
         // Step 4: Create the local RecvTransport
@@ -2112,6 +2146,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             if (!player || player._sfuRecvTransport !== recvTransport) return;
             if (recvTransport.connectionState === 'connected') return;
             console.warn(`[Player] SFU recv transport failed to connect within 15s (state: ${recvTransport.connectionState}) — re-watching`);
+            sendPlayerSignal({ type: 'sfu-viewer-setup', outcome: 'timeout', step: 'connect', detail: `transport ${recvTransport.connectionState} after 15 s` });
             if (player._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
             player._sfuTransportConnectTimeout = null;
             _totalIceFailures++;
@@ -2514,6 +2549,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             return;
         }
         console.error('[Player] SFU viewer setup failed:', err);
+        // The server only sees how far the set-up got: say which step failed, and why (it logs one line per report).
+        try { sendPlayerSignal({ type: 'sfu-viewer-setup', outcome: 'failed', step: setupStep, detail: String((err && err.message) || err).slice(0, 160) }); } catch { /* the re-watch below matters more */ }
         // Close the transport explicitly so the server sees it as dead on the next
         // watch — otherwise the server's re-watch guard keeps the old transport alive
         // and never sends a fresh sfu-viewer-ready (root cause of the Firefox retry loop).
