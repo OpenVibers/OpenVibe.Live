@@ -15,7 +15,8 @@ const express = require('express');
 const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
 const { requireAuth } = require('../../auth/auth');
-const { isStaff } = require('../../auth/permissions');
+const { isStaff, isOwner, requireOwner } = require('../../auth/permissions');
+const cloneAudit = require('./clone-audit');
 const budget = require('./budget');
 const roster = require('./roster');
 const { clearBrain } = require('./fold');
@@ -249,18 +250,31 @@ router.delete('/bots/:id', requireAuth, async (req, res) => {
 });
 
 // ── Clone a real chatter ──────────────────────────────────────
+router.get('/clone-audit', requireAuth, requireOwner, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const before = req.query.before === undefined ? null : Number(req.query.before);
+    if (before !== null && (!Number.isSafeInteger(before) || before < 1)) return res.status(400).json({ error: 'Invalid audit cursor' });
+    const limit = Math.max(1, Math.min(100, Number.parseInt(String(req.query.limit || ''), 10) || 50));
+    try { res.json({ items: await cloneAudit.list({ before, limit }) }); }
+    catch { res.status(503).json({ error: 'Staff clone audit unavailable' }); }
+});
+
 router.post('/clone', requireAuth, async (req, res) => {
     try {
         const { kind, ref } = req.body || {};
-        let src;
+        let src, audit = null;
         if (kind === 'user') {
-            const userId = parseInt(ref, 10);
-            const u = userId ? await db.getUserById(userId) : null;
+            const userId = /^([1-9][0-9]*)$/.test(String(ref || '')) ? Number(ref) : null;
+            const u = Number.isSafeInteger(userId) ? await db.getUserById(userId) : null;
             if (!u) return res.status(404).json({ error: 'User not found' });
             // Staff may clone anyone; a streamer only from what that person said in their own
             // channel (the site-wide history and the chatter's chat-AI insight, which OpenVibe.Chat
             // keeps, describe other channels too).
-            const wide = isStaff(req.user) || userId === req.user.id;
+            const self = String(u.id) === String(req.user.id);
+            if (!self && isStaff(req.user)) {
+                audit = { actor: { id: req.user.id, role: req.user.role, isOwner: isOwner(req.user) }, targetId: u.id };
+            }
+            const wide = self || audit !== null;
             src = {
                 kind: 'user', ref: String(userId),
                 displayName: u.display_name || u.username,
@@ -270,20 +284,18 @@ router.post('/clone', requireAuth, async (req, res) => {
             };
         } else if (kind === 'relay') {
             // ref = "platform:username"
-            const idx = String(ref || '').indexOf(':');
-            const platform = idx > 0 ? ref.slice(0, idx) : '';
-            const username = idx > 0 ? ref.slice(idx + 1) : '';
+            const relayRef = String(ref || '');
+            const idx = relayRef.indexOf(':');
+            const platform = idx > 0 ? relayRef.slice(0, idx) : '';
+            const username = idx > 0 ? relayRef.slice(idx + 1) : '';
             if (!platform || !username) return res.status(400).json({ error: 'Bad relay ref' });
-            // Chat owns relay_users and exposes no relay-identity read (only the hidden-relay
-            // moderation list and message history, both read below), so there is nothing to look up
-            // here; the clone uses the handle.
-            const wide = isStaff(req.user);
+            // A relay handle cannot establish an immutable target or a Network recipient. Even for
+            // staff, use the existing channel-only policy rather than use site-wide history by name.
             src = {
                 kind: 'relay', ref: `${platform}:${username}`,
                 displayName: username,
-                insight: wide ? await require('../../chat/insight-client').getRelay(platform, username) : null,
-                samples: wide ? ((await chatReads.relayHistory(platform, username, { limit: 30 }))?.messages || [])
-                    : (await chatReads.channelSamples(req.user.id, { relay: { platform, rawUsername: username }, limit: 30 })) || [],
+                insight: null,
+                samples: (await chatReads.channelSamples(req.user.id, { relay: { platform, rawUsername: username }, limit: 30 })) || [],
             };
         } else {
             return res.status(400).json({ error: 'kind must be user or relay' });
@@ -291,11 +303,13 @@ router.post('/clone', requireAuth, async (req, res) => {
         if (!src.samples.length && !src.insight) {
             return res.status(404).json({ error: 'That chatter has not talked in your channel yet' });
         }
-        const bot = await roster.createCloneBot(req.user.id, src);
+        const bot = await roster.createCloneBot(req.user.id, src,
+            audit ? (fields) => cloneAudit.commitClone(fields, audit) : undefined);
+        if (audit) await cloneAudit.notifyClone(bot.id);
         try { engine.applyConfigForUser(req.user.id); } catch { /* */ }
         res.status(201).json({ bot: botSummary(bot) });
-    } catch (e) {
-        console.warn('[AI-Viewers] clone failed:', e.message);
+    } catch {
+        console.warn('[AI-Viewers] clone failed');
         res.status(500).json({ error: 'Failed to clone chatter' });
     }
 });
