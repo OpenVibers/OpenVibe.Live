@@ -2615,6 +2615,7 @@ function buildChatMessageEl(msg, opts = {}) {
         : '';
 
     // Stream source badge for global chat: show the STREAM TITLE (username fallback).
+    // This renderer is Live's classic chat (`/chat?classic=1`); the default `/chat` mounts OpenVibe.Chat's own app.
     // Live → click opens the live stream; offline → opens the streamer's channel.
     let streamBadge = widget ? (opts.prefixHtml || '') : '';
     if (isGlobal && !widget) {

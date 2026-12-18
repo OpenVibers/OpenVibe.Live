@@ -15,12 +15,14 @@ if (!h.findChrome()) throw new Error('Chrome is required for chat-live-chip-real
         const page = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
         // Seed a real chat message over the app's chat WebSocket: the app renders the live chip
         // itself; the test never builds chip markup or calls hopToStreamSlot directly.
-        const seed = `(() => { const Native = window.WebSocket; function W(url) { if (!/\\/ws\\/chat/.test(String(url))) return new Native(url); const self = this; self.url = url; self.readyState = 0; setTimeout(() => { self.readyState = 1; if (self.onopen) self.onopen({}); setTimeout(() => { if (self.onmessage) self.onmessage({ data: JSON.stringify({ type: 'chat', id: 9001, user_id: 2, username: 'alex', display_name: 'Alex', message: 'hello from the channel', stream_channel: 'alex', stream_username: 'alex', source_stream_title: 'Alex · ai mission control', source_slug: 'irl', source_is_live: true }) }); }, 400); }, 20); } W.prototype.send = function () {}; W.prototype.close = function () { this.readyState = 3; if (this.onclose) this.onclose({}); }; window.WebSocket = W; })();`;
+        const seed = `(() => { const Native = window.WebSocket; function W(url) { if (!/\\/ws\\/chat/.test(String(url))) return new Native(url); const self = this; self.url = url; self.readyState = 0; setTimeout(() => { self.readyState = 1; if (self.onopen) self.onopen({}); setTimeout(() => { if (self.onmessage) self.onmessage({ data: JSON.stringify({ type: 'chat', id: 9001, user_id: 2, username: 'alex', display_name: 'Alex', message: 'hello from the channel', stream_channel: 'alex', stream_username: 'alex', source_stream_title: 'Alex · ai mission control', source_channel: 'alex', source_slug: 'irl', source_managed_id: 4242, source_is_live: true }) }); }, 400); }, 20); } W.prototype.send = function () {}; W.prototype.close = function () { this.readyState = 3; if (this.onclose) this.onclose({}); }; window.WebSocket = W; })();`;
         await page.send('Page.addScriptToEvaluateOnNewDocument', { source: seed });
-        await page.goto(srv.base + '/chat', { maxMs: 20000 });
+        await page.goto(srv.base + '/chat?classic=1', { maxMs: 20000 });
         await page.evaluate('new Promise(r=>setTimeout(r,1200))');
-        const ready = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length,handler:typeof hopToStreamSlot})`));
+        const ready = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,classic:!!document.querySelector('#page-chat .global-chat-main:not([hidden])'),frame:document.querySelectorAll('.chat-app-frame').length,navbars:document.querySelectorAll('.openvibe-navbar').length,handler:typeof hopToStreamSlot})`));
         assert.strictEqual(ready.path, '/chat');
+        assert.strictEqual(ready.classic, true, 'the explicit classic route uses Live\'s own chat');
+        assert.strictEqual(ready.frame, 0, 'classic does not mount the embedded Chat app');
         assert.strictEqual(ready.navbars, 1, 'the real /chat page has one navbar');
         assert.strictEqual(ready.handler, 'function', 'the real chat handler is loaded');
         await page.evaluate('initChat(null)');
@@ -56,7 +58,7 @@ if (!h.findChrome()) throw new Error('Chrome is required for chat-live-chip-real
         assert.ok(reached, 'Tab reaches the live chip');
         await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
         await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-        await page.evaluate('new Promise(r=>setTimeout(r,1200))');
+        await page.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const wait = () => { if (location.pathname === '/@alex/irl' && document.querySelectorAll('.openvibe-navbar').length >= 1) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('the channel page never showed its one navbar')); setTimeout(wait, 50); }; wait(); })`);
         const after = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length,main:document.querySelectorAll('main').length})`));
         assert.strictEqual(after.path, '/@alex/irl', 'the chip goes to the channel page');
         assert.strictEqual(after.navbars, 1, 'the channel page has one navbar, not a nested shell');
