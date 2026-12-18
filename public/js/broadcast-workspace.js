@@ -4335,7 +4335,9 @@ function _wsRenderRestreamList(container) {
                 <button class="btn btn-small btn-outline" onclick="_wsRetryRestreamDest(${d.id})" title="Clear the cooldown and try now"><i class="fa-solid fa-rotate-right"></i> Retry now</button>
             </div>` : '';
         const oauthSt = (_wsOAuthStatus && _wsOAuthStatus[d.platform]) || null;
-        const liveBanner = (oauthSt && oauthSt.connected && oauthSt.live_status === 'not_enabled') ? `
+        // Retry is per linked slot: only a destination this link owns and that has no key yet shows it; manual rows never do.
+        const linkedNeedsKey = !!(d.platform === 'youtube' && d.connection_id != null && !d.has_key);
+        const liveBanner = (linkedNeedsKey && oauthSt && oauthSt.connected) ? `
             <div class="bc-ws-restream-cooldown" style="background:rgba(255,193,7,0.08);border-color:rgba(255,193,7,0.35)">
                 <span><i class="fa-solid fa-triangle-exclamation"></i> ${esc(oauthSt.live_message || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry')}</span>
                 <button class="btn btn-small btn-primary" onclick="_wsRetryPlatform('${d.platform}', ${d.id})"><i class="fa-solid fa-rotate-right"></i> Retry</button>
@@ -4836,7 +4838,9 @@ function _wsRenderRestreamConnect(platform) {
         return;
     }
 
-    if (st.connected && st.live_status === 'not_enabled') {
+    const editDest = _wsRestreamEditDestId != null ? (_wsRestreamDests || []).find(d => Number(d.id) === Number(_wsRestreamEditDestId)) : null;
+    const linkedPending = !!(st.connected && platform === 'youtube' && editDest && editDest.connection_id != null && !editDest.has_key);
+    if (linkedPending) {
         box.innerHTML = `
         <div style="background:rgba(255,193,7,0.1);border:1px solid rgba(255,193,7,0.4);border-radius:8px;padding:10px 12px;margin:0 0 12px">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">

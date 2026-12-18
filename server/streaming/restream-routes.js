@@ -670,16 +670,25 @@ router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
  * description saying the redirect URI does not match) is the developer app's redirect list, not anything they did:
  * the owner tried to connect Twitch four times on 10-16 and saw only "The provided redirect_uri does not match".
  */
+function errorText(value) {
+    if (value == null) return '';
+    if (typeof value === 'object') return String(value.message || value.error || '');
+    return String(value);
+}
 function plainProviderError(text) {
-    const raw = String(text == null ? '' : text).trim();
+    const raw = errorText(text).trim();
     // getJson/postForm prefix the provider's words with the API URL and HTTP status; show the person the words.
     return raw.replace(/^https?:\/\/\S+\s+returned\s+\d{3}:\s*/i, '').replace(/^videoStreams?\.insert\s+returned\s+\d{3}:\s*/i, '').trim() || raw;
 }
 function oauthErrorText(platform, err, description) {
     const name = (platformOAuth.PLATFORMS[platform] && platformOAuth.PLATFORMS[platform].name) || String(platform).charAt(0).toUpperCase() + String(platform).slice(1);
+    // Classify the intact provider error (Google's structured reason) once, before its message is stripped to words:
+    // a stringified permission block must never be re-labelled as "live streaming not enabled".
+    if (description && typeof description === 'object' && platformOAuth.isYouTubeLiveNotEnabledError(description)) {
+        return platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE;
+    }
     const clean = plainProviderError(description || err);
-    if (platformOAuth.isYouTubeLiveNotEnabledError(clean)) return platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE;
-    if (/redirect/i.test(String(err || '')) || /redirect[_ ]?ur[il]/i.test(String(description || ''))) {
+    if (/redirect/i.test(String(err || '')) || /redirect[_ ]?ur[il]/i.test(errorText(description))) {
         return `${name} refused the sign-in because this site's address is not on its app's list. In the ${name} developer console, add ${platformOAuth.redirectUri(platform)} as an OAuth redirect URL for the app whose client ID is set in Admin, under Integrations, then connect again. Until then, paste the stream key into the destination by hand.`;
     }
     return clean;
@@ -786,7 +795,7 @@ router.get('/oauth/:platform/callback', async (req, res) => {
         });
     } catch (err) {
         console.error('[Restream OAuth] callback error:', err.message);
-        return send({ ok: false, platform, error: oauthErrorText(platform, err && err.code, err.message) });
+        return send({ ok: false, platform, error: oauthErrorText(platform, err && err.code, err) });
     }
 });
 
@@ -843,11 +852,15 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
         if (!saved || saved.stream_key !== ingest.stream_key) {
             return res.status(500).json({ error: `Could not save the ${name} destination`, live_status: conn.live_status || null });
         }
-        await db.updatePlatformConnectionLiveStatus(conn.id, null);
+        // Retry is tracked per linked slot: the connection stays marked pending while any OTHER destination created
+        // by this link still has no stream key; a success on one slot never hides Retry on another.
+        const stillMissing = await db.all(`SELECT id FROM restream_destinations WHERE user_id = ? AND platform = ? AND connection_id = ? AND (stream_key IS NULL OR stream_key = '')`,
+            [req.user.id, platform, conn.id]);
+        await db.updatePlatformConnectionLiveStatus(conn.id, stillMissing && stillMissing.length ? 'not_enabled' : null);
         return res.json({ ok: true, linked: true, live_status: null, updated: 1, destination_id: dest.id });
     } catch (err) {
         console.error(`[Restream OAuth] ${platform} retry error:`, err.message);
-        return res.status(502).json({ error: oauthErrorText(platform, err && err.code, err.message) });
+        return res.status(502).json({ error: oauthErrorText(platform, err && err.code, err) });
     }
 });
 

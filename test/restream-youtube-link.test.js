@@ -128,6 +128,7 @@ let server;
     const slot2Id = Number((await db.createManagedStream({ user_id: 901, channel_id: chan.id, slug: 's901-b', title: 'Other slot', stream_key: 'key-yt-901-b' })).lastInsertRowid);
     const manual = await db.createRestreamDestination(901, { managed_stream_id: slot2Id, platform: 'youtube', name: 'Manual YT', enabled: 1, auto_start: 0, server_url: 'rtmp://manual.example/live', stream_key: 'manual-key-xyz' });
     const otherLinked = await db.createRestreamDestination(901, { managed_stream_id: slot2Id, platform: 'youtube', name: 'Other linked YT', enabled: 1, auto_start: 0, server_url: 'rtmp://old.example/live', stream_key: 'old-key-abc', connection_id: conn.id });
+    const otherPending = await db.createRestreamDestination(901, { managed_stream_id: slot2Id, platform: 'youtube', name: 'Other pending YT', enabled: 1, auto_start: 0, server_url: null, stream_key: null, connection_id: conn.id });
 
     // 2) Status tells the destination what is happening and what to do.
     const st = await call('GET', '/api/restream/oauth/status', { user: 901 });
@@ -172,11 +173,19 @@ let server;
     assert.strictEqual(Number(r2.json.destination_id), Number(destId));
     assert.strictEqual(tokenCalls, 1, 'still just the one sign-in');
     const conn2 = await db.getPlatformConnection(901, 'youtube');
-    assert.strictEqual(conn2.live_status, null);
+    assert.strictEqual(conn2.live_status, 'not_enabled', 'another linked slot still without a key keeps the pending mark (Retry not hidden on it)');
     const dest2 = await db.getRestreamDestinationById(destId);
     assert.strictEqual(dest2.stream_key, 'yt-key-abc');
     assert.strictEqual(dest2.server_url, 'rtmp://a.rtmp.youtube.com/live2');
     assert.strictEqual(Number(dest2.connection_id), Number(conn.id));
+    // Retry on the other linked slot clears the pending mark once every linked destination has its key.
+    const rPending = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: otherPending.id } });
+    assert.strictEqual(rPending.status, 200, rPending.text);
+    assert.strictEqual(rPending.json.ok, true);
+    assert.strictEqual(rPending.json.updated, 1);
+    assert.strictEqual(Number(rPending.json.destination_id), Number(otherPending.id));
+    assert.strictEqual((await db.getRestreamDestinationById(otherPending.id)).stream_key, 'yt-key-abc');
+    assert.strictEqual((await db.getPlatformConnection(901, 'youtube')).live_status, null, 'cleared after the last linked slot has a key');
     // Manual entries and destinations on other slots (or not the selected one) are left alone.
     const manualAfter = await db.getRestreamDestinationById(manual.id);
     assert.strictEqual(manualAfter.stream_key, 'manual-key-xyz', 'manual entry untouched by a linked Retry');
@@ -220,6 +229,7 @@ let server;
     for (const src of [guide, studio]) {
         assert.match(src, /\/restream\/oauth\/\$\{(?:plat|platform)\}\/retry/, 'UI has the Retry endpoint');
         assert.match(src, /destination_id/, 'Retry names the selected destination');
+        assert.match(src, /\.connection_id != null && !\w+\.has_key/, 'Retry is tracked by the linked slot, never a manual row');
         assert.match(src, /Linked\. YouTube has not enabled live streaming on this channel yet/, 'UI shows the pending message');
         assert.match(src, /addEventListener\('storage'/, 'UI listens to the callback storage channel too');
         assert.match(src, /sign-in window closed before it finished/, 'a closed popup says why instead of just resetting');

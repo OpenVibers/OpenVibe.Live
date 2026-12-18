@@ -54,12 +54,13 @@
             await loadDests();
             const st = (D.oauth && D.oauth[platform]) || {};
             const dest = D.dests.find(x => x.platform === platform);
-            if ((payload && payload.live_status === 'not_enabled') || st.live_status === 'not_enabled') {
+            const linkedNeedsKey = !!(dest && dest.connection_id != null && !dest.has_key);
+            if ((payload && payload.live_status === 'not_enabled') || linkedNeedsKey) {
                 say((payload && payload.notice) || st.live_message || LIVE_PENDING, 'info');
                 onDone(true, true);
                 return;
             }
-            const needsKey = payload ? payload.needsManualKey : !!(dest && !dest.stream_key);
+            const needsKey = payload ? payload.needsManualKey : !!(dest && !dest.has_key && !dest.stream_key);
             say(`Connected ${(PLAT[platform] || PLAT.custom)[0]}${st.username ? ' as ' + st.username : ''}${needsKey ? ' — one key still needed' : ''}`, needsKey ? 'info' : 'success');
             onDone(true, needsKey);
         };
@@ -201,8 +202,11 @@
                     ui.pick({ id: 'robotstreamer', icon: 'fa-solid fa-robot', title: 'RobotStreamer', sub: 'log in once, pick your robot', color: '#4a9eff' }),
                     ...Object.entries(PLAT).map(([id, [name, icon, color]]) => {
                         const o = (D.oauth && D.oauth[id]) || null;
+                        const slotDest = id !== 'custom' ? (D.dests || []).find(d => d.platform === id) : null;
+                        const linkedNeedsKey = !!(id === 'youtube' && slotDest && slotDest.connection_id != null && !slotDest.has_key);
                         const sub = id === 'custom' ? 'server URL + key'
-                            : (o && o.connected) ? (o.live_status === 'not_enabled' ? 'linked — live streaming not enabled yet' : `signed in as ${esc(o.username || name)}`)
+                            : linkedNeedsKey ? 'linked — live streaming not enabled yet'
+                            : (o && o.connected) ? `signed in as ${esc(o.username || name)}`
                             : (o && o.configured) ? 'sign in — or paste a key'
                             : 'paste your stream key';
                         return ui.pick({ id, icon, title: name, sub, color });
@@ -243,7 +247,9 @@
         // Two ways in, and the reader picks. Signing in is one tap and fills the key in for them;
         // pasting a key is still here for anyone who would rather not link an account, whose
         // platform we have no OAuth app for, or who is mirroring to some other RTMP service.
-        const livePending = !!(oauth && oauth.connected && oauth.live_status === 'not_enabled');
+        // Retry belongs to a linked slot whose destination still has no key; a manual row never shows it.
+        const slotDest = (D.dests || []).find(d => d.platform === plat);
+        const livePending = !!(oauth && oauth.connected && plat === 'youtube' && slotDest && slotDest.connection_id != null && !slotDest.has_key);
         const liveNotice = (oauth && oauth.live_message) || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
         const connectBlock = !canConnect ? `<p class="muted ovg-fine ovg-nooauth"><i class="fa-solid fa-circle-info"></i> One-tap sign-in isn't set up for ${esc(name)} on this server yet — paste a key instead.</p>`
             : livePending ? `
@@ -281,7 +287,8 @@
             retryBtn.disabled = true;
             retryBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Checking ' + esc(name) + '…';
             try {
-                const linkedDest = (D.dests || []).find(d => d.platform === plat && d.connection_id != null);
+                const linkedDest = (D.dests || []).find(d => d.platform === plat && d.connection_id != null && !d.has_key)
+                    || (D.dests || []).find(d => d.platform === plat && d.connection_id != null);
                 const r = await api(`/restream/oauth/${plat}/retry`, { method: 'POST', body: linkedDest ? { destination_id: linkedDest.id } : {} });
                 if (r && r.live_status === 'not_enabled') { say(r.notice || liveNotice, 'info'); rerender(); return; }
                 await loadDests();
