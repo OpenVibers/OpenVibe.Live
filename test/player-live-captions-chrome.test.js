@@ -54,18 +54,36 @@ html,body{margin:0;height:100%;background:#0b0e14}
 #video-element{position:absolute;inset:0;width:100%;height:100%;background:#000}
 </style></head><body>
 <div id="video-container"><div id="video-element"></div></div>
-<script src="/player-prefs.js"></script>
-<script src="/ov-captions.js"></script>
+<script src="/shared/player-prefs.js"></script>
+<script src="/shared/ov-captions.js"></script>
 <script>
 var player = {};
 ${extract('_pushLiveCaption')}
 window.__ready = true;
 </script></body></html>`;
 
+// The REAL loaders carry prefs + renderer before the player (03:53): the viewer feature,
+// the embed page and the popout page -- this test used to inject both privately and pass
+// while production loaded neither.
+{
+    const features = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'public', 'features.json'), 'utf8'));
+    const playerJs = features.features.player.js;
+    const at = (src) => playerJs.indexOf(src);
+    assert.ok(at('/shared/player-prefs.js') >= 0 && at('/shared/player-prefs.js') < at('/js/stream-player.js'), 'the player feature loads player-prefs before the player');
+    assert.ok(at('/shared/ov-captions.js') >= 0 && at('/shared/ov-captions.js') < at('/js/stream-player.js'), 'the player feature loads the caption renderer before the player');
+    const embed = require('../server/streaming/channel-embed');
+    for (const [name, html] of [['embed', embed.html()], ['popout', embed.popoutHtml({ username: 'someone' })]]) {
+        const prefs = html.indexOf('/shared/player-prefs.js');
+        const renderer = html.indexOf('/shared/ov-captions.js');
+        const player = html.indexOf('/js/stream-player.js');
+        assert.ok(prefs >= 0 && renderer >= 0 && player > renderer && player > prefs, `the ${name} page loads prefs + renderer before the player`);
+    }
+}
+
 const server = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
-    if (p === '/ov-captions.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(captionsJs)); }
-    if (p === '/player-prefs.js' && prefsJs) { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(prefsJs)); }
+    if (p === '/shared/ov-captions.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(captionsJs)); }
+    if (p === '/shared/player-prefs.js' && prefsJs) { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(prefsJs)); }
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
 });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
