@@ -62,10 +62,9 @@ const callState = {
 
 // ICE servers are fetched from the server at join time to avoid
 // hardcoding credentials into client-side JS.
-let _iceServers = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-];
+// 12-18 (the owner: "Don't use peer to peer systems anywhere… it shouldn't show any IPs"): a call's media goes through
+// OpenVibe's TURN relay only (iceTransportPolicy 'relay'), so no one in a call learns another person's address; no STUN.
+let _iceServers = [];
 let _iceServersAt = 0;
 // Fetched once per five minutes (short-lived TURN credentials last longer than that), and never
 // again on every join — the list used to be a round trip on the critical path of each join.
@@ -77,12 +76,12 @@ async function _ensureIceServers() {
             const data = await res.json();
             if (Array.isArray(data.iceServers) && data.iceServers.length) {
                 // A turn: entry without credentials would make every RTCPeerConnection throw.
-                const ok = data.iceServers.filter((s) => s && s.urls && (!/^turns?:/i.test(String(s.urls)) || (s.username && s.credential)));
+                const ok = data.iceServers.filter((s) => s && s.urls && [].concat(s.urls).every((u) => /^turns?:/i.test(String(u))) && s.username && s.credential);
                 if (ok.length) { _iceServers = ok; _iceServersAt = Date.now(); }
             }
         }
     } catch (e) {
-        console.warn('[Call] Could not fetch ICE servers, using STUN-only fallback', e);
+        console.warn('[Call] Could not fetch ICE servers: calls wait for the relay', e);
     }
 }
 const CALL_WS_MAX_BUFFERED_AMOUNT = 256 * 1024;
@@ -640,6 +639,11 @@ async function joinCall() {
     // socket opens — it almost always is by now.
     await icePromise;
     if (!callState.connecting) return; // left while the microphone was being opened
+    if (!_iceServers.length) {   // 12-18: no relay, no call (it never connects people directly)
+        if (typeof showToast === 'function') showToast('The call relay is not reachable right now, so the call did not start.', 'error');
+        leaveCall();
+        return;
+    }
     _connectCallWs();
 }
 
@@ -1377,8 +1381,9 @@ function _createPeerConnection(peerId, initiator, peerInfo) {
 function _attachPeerPc(peerId, peer) {
     if (peer.pc) return peer.pc;
     let pc;
-    try { pc = new RTCPeerConnection({ iceServers: _iceServers }); }
-    catch (err) { console.warn('[Call] ICE config rejected, using STUN only:', err.message); pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }); }
+    if (!_iceServers.length) { console.warn('[Call] No relay: this connection is not made (calls never connect people directly)'); return null; }
+    try { pc = new RTCPeerConnection({ iceServers: _iceServers, iceTransportPolicy: 'relay' }); }
+    catch (err) { console.warn('[Call] ICE config rejected: no connection without the relay', err.message); return null; }
     peer.pc = pc;
 
     // Add local tracks to the connection
@@ -1510,6 +1515,7 @@ async function _handleOffer(msg) {
     const peer = callState.peers.get(peerId);
     if (!peer) return;
     if (!peer.pc) _attachPeerPc(peerId, peer);
+    if (!peer.pc) return;   // no relay: no connection
 
     try {
         // Perfect negotiation: detect offer collision (both sides sent offers simultaneously)
