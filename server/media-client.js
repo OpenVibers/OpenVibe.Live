@@ -454,6 +454,42 @@ async function transcriptAccess(objects, { authorization = null, viewer = null, 
     return body.results;
 }
 
+// A deliberately side-effect-free Media authority read, separate from getVod's
+// legacy duration/watch-ID repair path. No fallback and no app key or user token.
+async function rundownSourceAuthority(streamId, vodId, { signal = AbortSignal.timeout(3500) } = {}) {
+    if (MEDIA_APP_ID !== 'live' || ![streamId, vodId].every((id) => Number.isSafeInteger(id) && id > 0)) return null;
+    const client = serviceTokens();
+    if (!client || signal.aborted) return null;
+    let abortAuth;
+    try {
+        const token = await Promise.race([
+            client.getToken({ scope: 'media.object.read' }),
+            new Promise((resolve) => {
+                abortAuth = () => resolve(null);
+                signal.addEventListener('abort', abortAuth, { once: true });
+                if (signal.aborted) abortAuth();
+            }),
+        ]);
+        if (!token || signal.aborted) return null;
+        const res = await fetch(API_BASE + '/vods/' + vodId + '/rundown-authority?stream_id=' + streamId, {
+            headers: { Accept: 'application/json', Authorization: 'Bearer ' + token },
+            cache: 'no-store', redirect: 'error', signal,
+        });
+        if (res.status !== 200 || res.headers.get('x-ov-fresh-read') !== '1'
+            || !/(^|,)\s*no-store\s*(,|$)/i.test(res.headers.get('cache-control') || '')
+            || !/^application\/json(?:\s*;|$)/i.test(res.headers.get('content-type') || '')) {
+            if (res.body) await res.body.cancel().catch(() => {});
+            return null;
+        }
+        const proof = await res.json();
+        return signal.aborted ? null : proof;
+    } catch {
+        return null;
+    } finally {
+        if (abortAuth) signal.removeEventListener('abort', abortAuth);
+    }
+}
+
 async function getVod(vodId, opts = {}) {
     return await request('GET', `/vods/${vodId}`, opts);
 }
@@ -781,7 +817,7 @@ module.exports = {
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
-    transcriptAccess, getVod, listVods, wholeVideo, updateVod, deleteVod,
+    transcriptAccess, rundownSourceAuthority, getVod, listVods, wholeVideo, updateVod, deleteVod,
     // recordings
     putRecording, getRecording, closeRecording,
     // clips
