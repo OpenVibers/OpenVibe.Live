@@ -47,7 +47,9 @@ const webrtcEndpoint = async (id) => (id === 7 ? { roomId: 'stream-7', signaling
 
     // The contract itself, from openvibe-contracts 0.475.0 on (the pin round turns this on).
     const contracts = require('openvibe-contracts');
-    const known = Array.isArray(contracts.ids) ? contracts.ids.includes('streaming.offer@1') : false;
+    // schema() throws for a contract the pinned version does not have (contracts.ids is the id helpers, not a list).
+    let known = false;
+    try { known = !!contracts.schema('streaming.offer@1'); } catch { known = false; }
     if (known) {
         for (const d of [webrtc, doc({ id: 7, protocol: 'webrtc' }, await webrtcEndpoint(7)), jsmpeg, rtmp]) {
             const r = contracts.validate('streaming.offer@1', d);
