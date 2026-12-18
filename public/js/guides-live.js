@@ -45,28 +45,36 @@
         const popup = window.open(url, 'ov-oauth-' + platform, 'width=620,height=760');
         if (!popup) { say('Allow pop-ups for openvibe.live to connect this way, or paste a key instead.', 'error'); return; }
         const before = (D.oauth && D.oauth[platform]) || {};
+        const LIVE_PENDING = 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
         let done = false, polls = 0, timer = null, bc = null;
-        const cleanup = () => { try { window.removeEventListener('message', onMsg); } catch { /* */ } try { if (bc) bc.close(); } catch { /* */ } if (timer) clearInterval(timer); };
+        const cleanup = () => { try { window.removeEventListener('message', onMsg); } catch { /* */ } try { window.removeEventListener('storage', onStorage); } catch { /* */ } try { if (bc) bc.close(); } catch { /* */ } if (timer) clearInterval(timer); };
         const finish = async (payload) => {
             if (done) return; done = true; cleanup();
             if (payload && payload.ok === false) { say(payload.error || 'Connection failed', 'error'); onDone(false); return; }
             await loadDests();
             const st = (D.oauth && D.oauth[platform]) || {};
             const dest = D.dests.find(x => x.platform === platform);
+            if ((payload && payload.live_status === 'not_enabled') || st.live_status === 'not_enabled') {
+                say((payload && payload.notice) || st.live_message || LIVE_PENDING, 'info');
+                onDone(true, true);
+                return;
+            }
             const needsKey = payload ? payload.needsManualKey : !!(dest && !dest.stream_key);
             say(`Connected ${(PLAT[platform] || PLAT.custom)[0]}${st.username ? ' as ' + st.username : ''}${needsKey ? ' — one key still needed' : ''}`, needsKey ? 'info' : 'success');
             onDone(true, needsKey);
         };
         const onMsg = (e) => { if (e.origin !== location.origin) return; const d = e.data; if (d && d.type === 'restream-oauth' && d.platform === platform) finish(d); };
+        const onStorage = (e) => { if (e.key !== 'restream-oauth' || !e.newValue) return; try { const d = JSON.parse(e.newValue); if (d && d.type === 'restream-oauth' && d.platform === platform) finish(d); } catch { /* ignore */ } };
         window.addEventListener('message', onMsg);
+        window.addEventListener('storage', onStorage);
         try { bc = new BroadcastChannel('restream-oauth'); bc.onmessage = (e) => { const d = e.data; if (d && d.type === 'restream-oauth' && d.platform === platform) finish(d); }; } catch { bc = null; }
         timer = setInterval(async () => {
             polls++;
             await loadOAuth();
             const now = (D.oauth && D.oauth[platform]) || {};
             if (now.connected && (!before.connected || now.username !== before.username)) return finish(null);
-            if (popup.closed && polls >= 2 && !done) { cleanup(); done = true; onDone(false); return; }
-            if (polls >= 120 && !done) { cleanup(); done = true; onDone(false); }
+            if (popup.closed && polls >= 2 && !done) { cleanup(); done = true; say('The sign-in window closed before it finished — try again.', 'error'); onDone(false); return; }
+            if (polls >= 120 && !done) { cleanup(); done = true; say('The sign-in window timed out — try again.', 'error'); onDone(false); }
         }, 2000);
     }
     async function pickDefaultSlot() { await loadSlots(); const cur = (typeof _wsState !== 'undefined' && _wsState.selectedId) ? D.slots.find(s => s.id === _wsState.selectedId) : null; D.slot = cur || D.slots[0] || null; if (D.slot) { D.method = D.slot.streaming_method || 'browser'; D.mode = D.slot.browser_mode || 'camera'; await loadEndpoint(); await loadDests(); } }
@@ -194,7 +202,7 @@
                     ...Object.entries(PLAT).map(([id, [name, icon, color]]) => {
                         const o = (D.oauth && D.oauth[id]) || null;
                         const sub = id === 'custom' ? 'server URL + key'
-                            : (o && o.connected) ? `signed in as ${esc(o.username || name)}`
+                            : (o && o.connected) ? (o.live_status === 'not_enabled' ? 'linked — live streaming not enabled yet' : `signed in as ${esc(o.username || name)}`)
                             : (o && o.configured) ? 'sign in — or paste a key'
                             : 'paste your stream key';
                         return ui.pick({ id, icon, title: name, sub, color });
@@ -235,7 +243,17 @@
         // Two ways in, and the reader picks. Signing in is one tap and fills the key in for them;
         // pasting a key is still here for anyone who would rather not link an account, whose
         // platform we have no OAuth app for, or who is mirroring to some other RTMP service.
-        const connectBlock = canConnect ? `
+        const livePending = !!(oauth && oauth.connected && oauth.live_status === 'not_enabled');
+        const liveNotice = (oauth && oauth.live_message) || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
+        const connectBlock = !canConnect ? `<p class="muted ovg-fine ovg-nooauth"><i class="fa-solid fa-circle-info"></i> One-tap sign-in isn't set up for ${esc(name)} on this server yet — paste a key instead.</p>`
+            : livePending ? `
+            <div class="ovg-connect">
+                <p class="ovg-connected"><i class="fa-solid fa-circle-check"></i> Linked${oauth.username ? ` as <b>${esc(oauth.username || name)}</b>` : ''}.</p>
+                <p class="muted ovg-fine ovg-live-pending">${esc(liveNotice)}</p>
+                <button type="button" class="btn btn-primary btn-lg ovg-connect-go" id="ovg-oauth-retry"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                <div class="ovg-or"><span>or do it by hand</span></div>
+            </div>`
+            : `
             <div class="ovg-connect">
                 ${oauth.connected ? `<p class="ovg-connected"><i class="fa-solid fa-circle-check"></i> Already signed in as <b>${esc(oauth.username || name)}</b> — reconnect to refresh the key.</p>` : ''}
                 <button type="button" class="btn btn-primary btn-lg ovg-connect-go" id="ovg-oauth-go">
@@ -243,7 +261,7 @@
                 </button>
                 <p class="muted ovg-fine">Opens ${esc(name)} in a window. We read your channel and ${oauth.providesKey ? 'stream key' : 'channel details'} and fill this in — nothing to copy across.</p>
                 <div class="ovg-or"><span>or do it by hand</span></div>
-            </div>` : `<p class="muted ovg-fine ovg-nooauth"><i class="fa-solid fa-circle-info"></i> One-tap sign-in isn't set up for ${esc(name)} on this server yet — paste a key instead.</p>`;
+            </div>`;
 
         f.innerHTML = ui.box(name, `${connectBlock}<p>${manualHelp}</p>${needsUrl ? '<input class="form-input" id="ovg-p-url" placeholder="rtmps://… server URL">' : ''}<input class="form-input" id="ovg-p-key" type="password" placeholder="${name} stream key" autocomplete="off"><label class="ovg-check"><input type="checkbox" id="ovg-p-auto" checked> Start automatically whenever I go live</label><div class="ovg-row"><button type="button" class="btn btn-primary" id="ovg-p-add"><i class="fa-solid fa-plus"></i> Add ${name}</button></div>`, icon.replace('fa-brands ', '').replace('fa-solid ', ''));
         f.querySelector('.ovg-box-head i').className = icon;
@@ -255,8 +273,24 @@
                 if (ok && !needsKey) return rerender();          // done — back to the list
                 if (ok && needsKey) { rerender(); return; }       // linked, but the key still needs pasting
                 oauthBtn.disabled = false;
-                oauthBtn.innerHTML = `<i class="${icon}"></i> Sign in with ${esc(name)}`;
+                oauthBtn.innerHTML = `<i class="${icon}"></i> ${oauth.connected ? 'Reconnect' : 'Sign in with'} ${esc(name)}`;
             });
+        };
+        const retryBtn = f.querySelector('#ovg-oauth-retry');
+        if (retryBtn) retryBtn.onclick = async () => {
+            retryBtn.disabled = true;
+            retryBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Checking ' + esc(name) + '…';
+            try {
+                const r = await api(`/restream/oauth/${plat}/retry`, { method: 'POST', body: {} });
+                if (r && r.live_status === 'not_enabled') { say(r.notice || liveNotice, 'info'); rerender(); return; }
+                await loadDests();
+                say(`${name} stream key ready — destination updated`, 'success');
+                rerender();
+            } catch (e) {
+                say((e && e.message) || `Could not fetch the ${name} stream key`, 'error');
+                retryBtn.disabled = false;
+                retryBtn.innerHTML = '<i class="fa-solid fa-rotate-right"></i> Retry';
+            }
         };
         f.querySelector('#ovg-p-add').onclick = async () => {
             const key = f.querySelector('#ovg-p-key').value.trim(); const url = needsUrl ? f.querySelector('#ovg-p-url').value.trim() : '';

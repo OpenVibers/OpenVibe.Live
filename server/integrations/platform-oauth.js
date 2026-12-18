@@ -242,6 +242,26 @@ async function fetchTwitch(accessToken) {
     };
 }
 
+const YOUTUBE_LIVE_NOT_ENABLED_MESSAGE = 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
+
+/** YouTube's 403 when the channel has not turned on live streaming yet (owner, 12-18). */
+function isYouTubeLiveNotEnabledError(err) {
+    const m = String((err && (err.message || err.error || err)) || '');
+    return /not enabled for live streaming/i.test(m) || /live streaming.*not enabled/i.test(m) || (/403/.test(m) && /live streaming/i.test(m));
+}
+
+/** Fetch the account's reusable RTMP ingest/key, creating the persistent stream when none exists. */
+async function fetchYouTubeLiveIngest(accessToken) {
+    const headers = { Authorization: `Bearer ${accessToken}` };
+    const list = await getJson('https://www.googleapis.com/youtube/v3/liveStreams?part=cdn,snippet&mine=true', headers);
+    let stream = null;
+    if (list.items && list.items.length) stream = list.items.find(s => s.cdn && s.cdn.ingestionType === 'rtmp') || list.items[0];
+    if (!stream) stream = await createYouTubeStream(headers);
+    const info = stream && stream.cdn && stream.cdn.ingestionInfo;
+    if (!info || !info.streamName) throw new Error('YouTube did not return a stream key for this channel');
+    return { server_url: info.ingestionAddress || 'rtmp://a.rtmp.youtube.com/live2', stream_key: info.streamName };
+}
+
 async function fetchYouTube(accessToken) {
     const headers = { Authorization: `Bearer ${accessToken}` };
     // Channel identity
@@ -253,25 +273,24 @@ async function fetchYouTube(accessToken) {
         ? `https://youtube.com/${snippet.customUrl.startsWith('@') ? snippet.customUrl : '@' + snippet.customUrl}`
         : (channelId ? `https://youtube.com/channel/${channelId}` : 'https://youtube.com');
 
-    // Reusable ingest: list the account's live streams (the persistent "Stream key")
-    let stream = null;
-    const list = await getJson('https://www.googleapis.com/youtube/v3/liveStreams?part=cdn,snippet&mine=true', headers);
-    if (list.items && list.items.length) {
-        // Prefer a reusable RTMP stream
-        stream = list.items.find(s => s.cdn && s.cdn.ingestionType === 'rtmp') || list.items[0];
+    // Reusable ingest: list the account's live streams (the persistent "Stream key"). A channel that has not enabled
+    // live streaming yet still links: keep the channel and mark it, so the destination can say what to turn on and
+    // Retry can fetch the key later without another sign-in.
+    let ingest = null, liveStatus = null;
+    try {
+        ingest = await fetchYouTubeLiveIngest(accessToken);
+    } catch (err) {
+        if (!isYouTubeLiveNotEnabledError(err)) throw err;
+        liveStatus = 'not_enabled';
     }
-    if (!stream) {
-        // Create a reusable RTMP stream key for this channel
-        stream = await createYouTubeStream(headers);
-    }
-    const ingest = stream && stream.cdn && stream.cdn.ingestionInfo;
     return {
         platform_user_id: channelId ? String(channelId) : null,
         platform_username: snippet.title || 'YouTube',
         channel_url: channelUrl,
-        server_url: (ingest && ingest.ingestionAddress) || 'rtmp://a.rtmp.youtube.com/live2',
-        stream_key: (ingest && ingest.streamName) || null,
-        needsManualKey: !(ingest && ingest.streamName),
+        server_url: (ingest && ingest.server_url) || 'rtmp://a.rtmp.youtube.com/live2',
+        stream_key: (ingest && ingest.stream_key) || null,
+        needsManualKey: !(ingest && ingest.stream_key),
+        live_status: liveStatus,
     };
 }
 
@@ -570,6 +589,9 @@ module.exports = {
     exchangeCode,
     refreshAccessToken,
     fetchConnection,
+    fetchYouTubeLiveIngest,
+    isYouTubeLiveNotEnabledError,
+    YOUTUBE_LIVE_NOT_ENABLED_MESSAGE,
     getValidAccessToken,
     resolveIngestForConnection,
     ytQuotaNote,

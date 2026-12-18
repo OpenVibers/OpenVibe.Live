@@ -2421,15 +2421,16 @@ async function getRestreamDestinationById(id) {
 async function createRestreamDestination(userId, fields) {
     const result = await run(
         `INSERT INTO restream_destinations (user_id, managed_stream_id, platform, name, server_url, stream_key, enabled, auto_start, quality_preset,
-         custom_video_bitrate, custom_audio_bitrate, custom_fps, custom_encoder_preset, srt_latency_ms, srt_passphrase, channel_url, chat_relay, powerchat_relay, powerchat_count_views)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+         custom_video_bitrate, custom_audio_bitrate, custom_fps, custom_encoder_preset, srt_latency_ms, srt_passphrase, channel_url, chat_relay, powerchat_relay, powerchat_count_views, connection_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         [userId, fields.managed_stream_id || null, fields.platform, fields.name || null, fields.server_url || null,
          fields.stream_key || null, fields.enabled ?? 1, fields.auto_start ?? 0,
          fields.quality_preset || 'auto',
          fields.custom_video_bitrate ?? null, fields.custom_audio_bitrate ?? null,
          fields.custom_fps ?? null, fields.custom_encoder_preset || null,
          fields.srt_latency_ms ?? null, fields.srt_passphrase || null,
-         fields.channel_url || null, fields.chat_relay ? 1 : 0, fields.powerchat_relay === 0 ? 0 : 1, fields.powerchat_count_views === 0 ? 0 : 1]
+         fields.channel_url || null, fields.chat_relay ? 1 : 0, fields.powerchat_relay === 0 ? 0 : 1, fields.powerchat_count_views === 0 ? 0 : 1,
+         fields.connection_id ?? null]
     );
     return await get('SELECT * FROM restream_destinations WHERE id = ?', [result.lastInsertRowid]);
 }
@@ -2568,23 +2569,30 @@ async function getPlatformConnectionsByUserId(userId) {
 /** Insert-or-update a user's connection for a platform (UNIQUE user_id+platform). */
 async function upsertPlatformConnection(userId, platform, fields) {
     const existing = await getPlatformConnection(userId, platform);
+    const liveStatus = Object.prototype.hasOwnProperty.call(fields, 'live_status') ? (fields.live_status || null) : null;
     if (existing) {
         await run(`UPDATE platform_connections SET
                 platform_user_id = ?, platform_username = ?, channel_url = ?,
                 access_token = ?, refresh_token = COALESCE(?, refresh_token),
-                token_expires_at = ?, scope = ?, updated_at = ov_now()
+                token_expires_at = ?, scope = ?, live_status = ?, updated_at = ov_now()
              WHERE id = ?`,
             [fields.platform_user_id || null, fields.platform_username || null, fields.channel_url || null,
              fields.access_token || null, fields.refresh_token || null,
-             fields.token_expires_at || null, fields.scope || null, existing.id]);
+             fields.token_expires_at || null, fields.scope || null, liveStatus, existing.id]);
         return await getPlatformConnectionById(existing.id);
     }
     const res = await run(`INSERT INTO platform_connections
-            (user_id, platform, platform_user_id, platform_username, channel_url, access_token, refresh_token, token_expires_at, scope)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+            (user_id, platform, platform_user_id, platform_username, channel_url, access_token, refresh_token, token_expires_at, scope, live_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         [userId, platform, fields.platform_user_id || null, fields.platform_username || null, fields.channel_url || null,
-         fields.access_token || null, fields.refresh_token || null, fields.token_expires_at || null, fields.scope || null]);
+         fields.access_token || null, fields.refresh_token || null, fields.token_expires_at || null, fields.scope || null, liveStatus]);
     return await getPlatformConnectionById(res.lastInsertRowid);
+}
+
+/** Mark a linked account's live-streaming status (e.g. YouTube not enabled yet, or cleared). */
+async function updatePlatformConnectionLiveStatus(id, liveStatus) {
+    await run('UPDATE platform_connections SET live_status = ?, updated_at = ov_now() WHERE id = ?', [liveStatus || null, id]);
+    return await getPlatformConnectionById(id);
 }
 
 /** Persist refreshed tokens for a connection. */
@@ -4106,7 +4114,7 @@ module.exports = {
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
     createRestreamDestination, updateRestreamDestination, deleteRestreamDestination,
     getPlatformConnection, getPlatformConnectionById, getPlatformConnectionsByUserId,
-    upsertPlatformConnection, updatePlatformConnectionTokens, deletePlatformConnection,
+    upsertPlatformConnection, updatePlatformConnectionTokens, updatePlatformConnectionLiveStatus, deletePlatformConnection,
     // PowerChat
     getPowerchatConnection, getPowerchatConnectionByUsername, getPowerchatConnectionByPcUserId,
     upsertPowerchatConnection, updatePowerchatTokens, setPowerchatConnectionError,

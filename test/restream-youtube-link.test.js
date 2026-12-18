@@ -1,0 +1,174 @@
+'use strict';
+/**
+ * YouTube restream OAuth when the channel cannot live stream yet (owner, 12-18):
+ *   - a good sign-in against a fake Google that answers liveStreams with 403 "The user is not enabled for live
+ *     streaming" keeps the link (tokens + channel), marks live_status = 'not_enabled', and creates the linked destination;
+ *   - the destination/status says "Linked. YouTube has not enabled live streaming on this channel yet: turn it on at
+ *     youtube.com/features (it can take up to 24 hours), then press Retry";
+ *   - POST /oauth/youtube/retry re-fetches the stream key with the saved token (no new login): still pending while Google
+ *     answers 403, then fills the destination's server/key and clears the mark once live streaming is enabled.
+ *   node --import ./test/helpers/pg-preload.mjs test/restream-youtube-link.test.js
+ */
+process.env.NODE_ENV = 'test';
+const assert = require('assert');
+const http = require('http');
+const express = require('express');
+const log = console.log;
+console.log = () => {};
+console.warn = () => {};
+
+const db = require('../server/db/database');
+const auth = require('../server/auth/auth');
+auth.requireAuth = async (req, res, next) => {
+    const id = Number(req.headers['x-test-user'] || 0);
+    const u = id ? await db.getUserById(id) : null;
+    if (u) { req.user = u; req.authSource = 'network'; return next(); }
+    return res.status(401).json({ error: 'Authentication required' });
+};
+auth.optionalAuth = async (req, res, next) => { next(); };
+const platformOAuth = require('../server/integrations/platform-oauth');
+const restreamRoutes = require('../server/streaming/restream-routes');
+
+const jsonRes = (body, status = 200) => ({
+    ok: status >= 200 && status < 300, status, statusText: status === 200 ? 'OK' : 'Error',
+    text: async () => JSON.stringify(body), json: async () => body,
+});
+let ytEnabled = false, tokenCalls = 0, liveCalls = 0;
+global.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u === 'https://oauth2.googleapis.com/token') {
+        tokenCalls++;
+        return jsonRes({ access_token: 'yt-access-1', refresh_token: 'yt-refresh-1', expires_in: 3600, scope: 'https://www.googleapis.com/auth/youtube', token_type: 'Bearer' });
+    }
+    if (u.startsWith('https://www.googleapis.com/youtube/v3/channels')) {
+        return jsonRes({ items: [{ id: 'UC_TEST_1', snippet: { title: 'Test Channel', customUrl: '@testchannel' } }] });
+    }
+    if (u.startsWith('https://www.googleapis.com/youtube/v3/liveStreams')) {
+        liveCalls++;
+        if (!ytEnabled) return jsonRes({ error: { code: 403, message: 'The user is not enabled for live streaming.' } }, 403);
+        if (String(opts.method || 'GET').toUpperCase() === 'POST') {
+            return jsonRes({ id: 'yt-stream-1', cdn: { ingestionType: 'rtmp', ingestionInfo: { ingestionAddress: 'rtmp://a.rtmp.youtube.com/live2', streamKey: 'x', streamName: 'yt-key-abc' } } });
+        }
+        return jsonRes({ items: [] });
+    }
+    throw new Error(`unexpected fetch ${u}`);
+};
+
+let server;
+(async () => {
+    await db.initDb();
+    const raw = db.getDb();
+    await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (901, 'yts901', 'yt streamer', 'yts901@x', 'x', 'streamer')`).run();
+    await db.ensureChannel(901);
+    const chan = await db.getChannelByUserId(901);
+    const slotId = Number((await db.createManagedStream({ user_id: 901, channel_id: chan.id, slug: 's901', title: 'Test slot', stream_key: 'key-yt-901' })).lastInsertRowid);
+    await db.setSetting('google_client_id', 'test-google-client');
+    await db.setSetting('google_client_secret', 'test-google-secret');
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+        const jar = {};
+        for (const part of String(req.headers.cookie || '').split(';')) {
+            const i = part.indexOf('=');
+            if (i > 0) jar[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+        }
+        req.cookies = jar;
+        next();
+    });
+    app.use('/api/restream', restreamRoutes);
+    server = http.createServer(app).listen(0);
+    const port = server.address().port;
+    const call = (method, p, { user = 0, cookie = '', body = null } = {}) => new Promise((resolve, reject) => {
+        const data = body ? JSON.stringify(body) : null;
+        const req = http.request({ port, path: p, method, headers: { 'content-type': 'application/json', ...(user ? { 'x-test-user': String(user) } : {}), ...(cookie ? { cookie } : {}) } }, (res) => {
+            let text = '';
+            res.on('data', (c) => { text += c; });
+            res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* html */ } resolve({ status: res.statusCode, headers: res.headers, text, json }); });
+        });
+        req.on('error', reject);
+        if (data) req.write(data);
+        req.end();
+    });
+
+    // 1) Start + callback against fake Google answering 403 not-enabled: the link is kept, marked pending.
+    const start = await call('GET', `/api/restream/oauth/youtube/start?managed_stream_id=${slotId}`, { user: 901 });
+    assert.strictEqual(start.status, 302, start.text);
+    const authUrl = new URL(start.headers.location);
+    assert.strictEqual(authUrl.origin, 'https://accounts.google.com');
+    const state = authUrl.searchParams.get('state');
+    const cookieHeader = (start.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+    assert.match(cookieHeader, /^restream_oauth_state=/);
+    const cb = await call('GET', `/api/restream/oauth/youtube/callback?code=fake-code&state=${encodeURIComponent(state)}`, { cookie: cookieHeader });
+    assert.strictEqual(cb.status, 200, cb.text);
+    assert.match(cb.text, /live_status\\?":\\?"not_enabled/, 'callback result carries live_status not_enabled');
+    assert.match(cb.text, /Linked\. YouTube has not enabled live streaming on this channel yet/, 'callback says what to turn on');
+    assert.strictEqual(tokenCalls, 1, 'token exchanged once');
+    const conn = await db.getPlatformConnection(901, 'youtube');
+    assert.ok(conn, 'the YouTube connection is kept');
+    assert.strictEqual(conn.access_token, 'yt-access-1');
+    assert.strictEqual(conn.platform_username, 'Test Channel');
+    assert.strictEqual(conn.live_status, 'not_enabled');
+    let dests = await db.getRestreamDestinationsForSlot(901, slotId);
+    assert.strictEqual(dests.length, 1, 'the destination is provisioned and linked');
+    const destId = dests[0].id;
+    assert.strictEqual(Number(dests[0].connection_id), Number(conn.id));
+    assert.ok(!dests[0].stream_key, 'no key yet');
+
+    // 2) Status tells the destination what is happening and what to do.
+    const st = await call('GET', '/api/restream/oauth/status', { user: 901 });
+    assert.strictEqual(st.status, 200);
+    const yt = st.json.platforms.find((p) => p.platform === 'youtube');
+    assert.strictEqual(yt.connected, true);
+    assert.strictEqual(yt.live_status, 'not_enabled');
+    assert.strictEqual(yt.live_message, platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE);
+    assert.match(yt.live_message, /^Linked\. YouTube has not enabled live streaming on this channel yet: turn it on at youtube\.com\/features \(it can take up to 24 hours\), then press Retry$/);
+
+    // 3) Retry without a re-login while still disabled: stays linked, says the same message, no token exchange.
+    const callsBefore = liveCalls;
+    const r1 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: {} });
+    assert.strictEqual(r1.status, 200, r1.text);
+    assert.strictEqual(r1.json.ok, false);
+    assert.strictEqual(r1.json.linked, true);
+    assert.strictEqual(r1.json.live_status, 'not_enabled');
+    assert.strictEqual(r1.json.notice, platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE);
+    assert.ok(liveCalls > callsBefore, 'Retry asked Google for the stream key again');
+    assert.strictEqual(tokenCalls, 1, 'Retry used the saved access token, no new login');
+    assert.strictEqual((await db.getPlatformConnection(901, 'youtube')).live_status, 'not_enabled');
+    dests = await db.getRestreamDestinationsForSlot(901, slotId);
+    assert.ok(!dests[0].stream_key, 'still no key while disabled');
+
+    // 4) The channel turns live streaming on; Retry fills the destination and clears the mark, still no login.
+    ytEnabled = true;
+    const r2 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: {} });
+    assert.strictEqual(r2.status, 200, r2.text);
+    assert.strictEqual(r2.json.ok, true);
+    assert.strictEqual(r2.json.live_status, null);
+    assert.ok(r2.json.updated >= 1, 'destination updated');
+    assert.strictEqual(tokenCalls, 1, 'still just the one sign-in');
+    const conn2 = await db.getPlatformConnection(901, 'youtube');
+    assert.strictEqual(conn2.live_status, null);
+    const dest2 = await db.getRestreamDestinationById(destId);
+    assert.strictEqual(dest2.stream_key, 'yt-key-abc');
+    assert.strictEqual(dest2.server_url, 'rtmp://a.rtmp.youtube.com/live2');
+    assert.strictEqual(Number(dest2.connection_id), Number(conn.id));
+    const st2 = await call('GET', '/api/restream/oauth/status', { user: 901 });
+    const yt2 = st2.json.platforms.find((p) => p.platform === 'youtube');
+    assert.strictEqual(yt2.connected, true);
+    assert.strictEqual(yt2.live_status, null);
+    assert.strictEqual(yt2.live_message, null);
+
+    // The opener UI has the pending message, the Retry action, and surfaces callback errors on every channel.
+    const guide = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'guides-live.js'), 'utf8');
+    const studio = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
+    for (const src of [guide, studio]) {
+        assert.match(src, /\/restream\/oauth\/\$\{(?:plat|platform)\}\/retry/, 'UI has the Retry endpoint');
+        assert.match(src, /Linked\. YouTube has not enabled live streaming on this channel yet/, 'UI shows the pending message');
+        assert.match(src, /addEventListener\('storage'/, 'UI listens to the callback storage channel too');
+        assert.match(src, /sign-in window closed before it finished/, 'a closed popup says why instead of just resetting');
+    }
+    log('restream youtube link: 403 keeps the link + destination, status explains, Retry fetches the key without relogin');
+    server.close();
+    await db.close();
+    process.exit(0);
+})().catch((err) => { console.error(err); try { server && server.close(); } catch { /* */ } process.exit(1); });

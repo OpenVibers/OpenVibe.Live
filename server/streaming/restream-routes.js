@@ -611,8 +611,8 @@ function oauthResultPage(payload) {
     return `<!doctype html><html><head><meta charset="utf-8"><title>Connecting…</title>
 <style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
 .box{text-align:center}.ok{color:#53fc18}.err{color:#ff6b6b}</style></head>
-<body><div class="box"><h2 class="${payload.ok ? 'ok' : 'err'}">${payload.ok ? '✓ Connected' : '✗ Connection failed'}</h2>
-<p>${payload.ok ? (escHtml(payload.platform) + ' account linked. You can close this window.') : escHtml(payload.error || 'Something went wrong.')}</p></div>
+<body><div class="box"><h2 class="${payload.ok ? 'ok' : 'err'}">${payload.ok ? (payload.live_status === 'not_enabled' ? '✓ Linked' : '✓ Connected') : '✗ Connection failed'}</h2>
+<p>${payload.ok ? (payload.live_status === 'not_enabled' ? escHtml(payload.notice || platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE) : (escHtml(payload.platform) + ' account linked. You can close this window.')) : escHtml(payload.error || 'Something went wrong.')}</p></div>
 <script>
 (function(){
   var msg = Object.assign({ type: 'restream-oauth' }, ${data});
@@ -641,6 +641,8 @@ router.get('/oauth/status', requireAuth, async (req, res) => {
                 connected: Boolean(conn),
                 username: conn ? conn.platform_username : null,
                 channel_url: conn ? conn.channel_url : null,
+                live_status: conn ? (conn.live_status || null) : null,
+                live_message: conn && conn.live_status === 'not_enabled' ? platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE : null,
             };
         })));
         res.json({ platforms });
@@ -668,12 +670,19 @@ router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
  * description saying the redirect URI does not match) is the developer app's redirect list, not anything they did:
  * the owner tried to connect Twitch four times on 10-16 and saw only "The provided redirect_uri does not match".
  */
+function plainProviderError(text) {
+    const raw = String(text == null ? '' : text).trim();
+    // getJson/postForm prefix the provider's words with the API URL and HTTP status; show the person the words.
+    return raw.replace(/^https?:\/\/\S+\s+returned\s+\d{3}:\s*/i, '').replace(/^videoStreams?\.insert\s+returned\s+\d{3}:\s*/i, '').trim() || raw;
+}
 function oauthErrorText(platform, err, description) {
     const name = (platformOAuth.PLATFORMS[platform] && platformOAuth.PLATFORMS[platform].name) || String(platform).charAt(0).toUpperCase() + String(platform).slice(1);
+    const clean = plainProviderError(description || err);
+    if (platformOAuth.isYouTubeLiveNotEnabledError(clean)) return platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE;
     if (/redirect/i.test(String(err || '')) || /redirect[_ ]?ur[il]/i.test(String(description || ''))) {
         return `${name} refused the sign-in because this site's address is not on its app's list. In the ${name} developer console, add ${platformOAuth.redirectUri(platform)} as an OAuth redirect URL for the app whose client ID is set in Admin, under Integrations, then connect again. Until then, paste the stream key into the destination by hand.`;
     }
-    return description || err;
+    return clean;
 }
 
 // ── GET /oauth/:platform/callback — exchange code, save connection + destination
@@ -701,6 +710,7 @@ router.get('/oauth/:platform/callback', async (req, res) => {
         if (!tokens.accessToken) return send({ ok: false, platform, error: 'Failed to obtain access token' });
 
         const info = await platformOAuth.fetchConnection(platform, tokens.accessToken);
+        const liveStatus = info.live_status || null;
 
         const conn = await db.upsertPlatformConnection(userId, platform, {
             platform_user_id: info.platform_user_id,
@@ -710,6 +720,7 @@ router.get('/oauth/:platform/callback', async (req, res) => {
             refresh_token: tokens.refreshToken,
             token_expires_at: tokens.expiresAt,
             scope: tokens.scope,
+            live_status: liveStatus,
         });
 
         // Provision / update the restream destination for the target slot.
@@ -758,15 +769,69 @@ router.get('/oauth/:platform/callback', async (req, res) => {
 
         return send({
             ok: true,
+            linked: true,
             platform,
             username: info.platform_username,
             needsManualKey: info.needsManualKey,
+            live_status: liveStatus,
+            ...(liveStatus === 'not_enabled' ? { notice: platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE } : {}),
             destProvisioned,
             managedStreamId,
         });
     } catch (err) {
         console.error('[Restream OAuth] callback error:', err.message);
-        return send({ ok: false, platform, error: err.message });
+        return send({ ok: false, platform, error: oauthErrorText(platform, err && err.code, err.message) });
+    }
+});
+
+// ── POST /oauth/:platform/retry — fetch the stream key again with the saved link (no new login)
+router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
+    const { platform } = req.params;
+    if (!OAUTH_PLATFORMS.includes(platform)) return res.status(400).json({ error: 'Unknown platform' });
+    const name = platformOAuth.PLATFORMS[platform].name;
+    try {
+        const conn = await db.getPlatformConnection(req.user.id, platform);
+        if (!conn) return res.status(404).json({ error: `Sign in with ${name} first to link it` });
+        const token = await platformOAuth.getValidAccessToken(conn);
+        if (!token) return res.status(401).json({ error: `${name} sign-in expired — sign in again to relink` });
+        let ingest = null, liveStatus = null, notice = null;
+        if (platform === 'youtube') {
+            try {
+                ingest = await platformOAuth.fetchYouTubeLiveIngest(token);
+            } catch (err) {
+                if (!platformOAuth.isYouTubeLiveNotEnabledError(err)) throw err;
+                liveStatus = 'not_enabled';
+                notice = platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE;
+            }
+        } else {
+            ingest = await platformOAuth.resolveIngestForConnection(conn, { title: 'OpenVibe.Live' });
+            if (!ingest || !ingest.stream_key) return res.status(422).json({ error: `${name} did not return a stream key for this account` });
+        }
+        await db.updatePlatformConnectionLiveStatus(conn.id, liveStatus);
+        let updated = 0;
+        if (ingest && ingest.stream_key) {
+            const dests = await db.getRestreamDestinationsByUserId(req.user.id) || [];
+            for (const d of dests) {
+                if (d.platform !== platform) continue;
+                if (d.connection_id != null && Number(d.connection_id) !== Number(conn.id)) continue;
+                await db.updateRestreamDestination(d.id, {
+                    server_url: ingest.server_url || d.server_url,
+                    stream_key: ingest.stream_key,
+                    connection_id: conn.id,
+                });
+                updated++;
+            }
+        }
+        return res.json({
+            ok: liveStatus == null,
+            linked: true,
+            live_status: liveStatus,
+            ...(notice ? { notice } : {}),
+            updated,
+        });
+    } catch (err) {
+        console.error(`[Restream OAuth] ${platform} retry error:`, err.message);
+        return res.status(502).json({ error: oauthErrorText(platform, err && err.code, err.message) });
     }
 });
 

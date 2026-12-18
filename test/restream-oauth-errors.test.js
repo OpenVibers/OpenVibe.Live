@@ -19,4 +19,6 @@ assert.ok(/paste the stream key into the destination by hand/.test(twitch), 'and
 assert.ok(/YouTube refused the sign-in/.test(oauthErrorText('youtube', 'invalid_request', 'Invalid parameter value for redirect_uri: Mismatch')), 'a description about the redirect URI counts too');
 assert.strictEqual(oauthErrorText('kick', 'access_denied', 'The user denied the request'), 'The user denied the request', 'other errors pass through');
 assert.strictEqual(oauthErrorText('kick', 'access_denied', ''), 'access_denied');
+assert.strictEqual(oauthErrorText('youtube', '', 'https://www.googleapis.com/youtube/v3/channels returned 500: Internal error'), 'Internal error', 'the provider URL/status prefix is stripped to plain words');
+assert.strictEqual(oauthErrorText('youtube', '', 'https://www.googleapis.com/youtube/v3/liveStreams returned 403: The user is not enabled for live streaming.'), 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry', 'the live-streaming 403 has the plain instruction');
 console.log('restream oauth errors: all checks passed');
