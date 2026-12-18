@@ -293,6 +293,49 @@ const server = http.createServer((req, res) => {
             assert.deepStrictEqual(desc919[0].events.map((e) => e.start_sec), [50, 120], 'gap dropped, part 2 at joined time');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
+
+            // Descriptions stay owed through read failures (21:53): a timeline read failure
+            // schedules the bounded retry even though captions land; a Media outage on the
+            // retry sweep's re-read keeps it owed too; recovery publishes at joined times.
+            const joined940 = { id: 940, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000006',
+                recording: { vod_id: 940, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 940 }, { vod_id: 941 }] } };
+            recordings.presentParts = async () => ([
+                { vod_id: 940, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 941, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (940)');
+            db.getTimeline = async () => { throw new Error('timeline read down'); };
+            const before940 = calls.length;
+            await remote.analyze('vod', joined940);
+            assert.strictEqual(calls.slice(before940).filter((c) => c && Array.isArray(c.events)).length, 0, 'no descriptions while the timeline read fails');
+            const st940 = await db.getVodAiState(940);
+            assert.ok(Number(st940.caption_publish_attempts) >= 1, 'descriptions stay owed: the retry is scheduled although captions landed');
+            assert.ok(st940.caption_publish_next_at, 'the retry is due-scheduled');
+            db.getTimeline = async () => ([
+                { start_sec: 50, end_sec: 55, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 940");
+            const realGetVod940 = media.getVod;
+            media.getVod = async () => { throw new Error('Media 503'); };
+            const before940d = calls.length;
+            await remote.publishDueRetries('vod');
+            assert.strictEqual(calls.slice(before940d).filter((c) => c && Array.isArray(c.events)).length, 0, 'no descriptions attempted without the Media view');
+            const st940d = await db.getVodAiState(940);
+            assert.ok(Number(st940d.caption_publish_attempts) > Number(st940.caption_publish_attempts), 'the Media outage keeps the retry owed, captions landing notwithstanding');
+            assert.ok(st940d.caption_publish_next_at, 'still scheduled after the outage round');
+            media.getVod = async (id) => (Number(id) === 940 ? joined940 : realGetVod940(id));
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 940");
+            const before940r = calls.length;
+            await remote.publishDueRetries('vod');
+            const desc940 = calls.slice(before940r).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc940.length, 1, 'recovery publishes the descriptions');
+            assert.deepStrictEqual(desc940[0].events.map((e) => e.start_sec), [50, 120], 'joined timing on recovery (part 2 at 150-130+100)');
+            const st940r = await db.getVodAiState(940);
+            assert.strictEqual(Number(st940r.caption_publish_attempts) || 0, 0, 'success clears the owed retry');
+            media.getVod = realGetVod940;
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
         }
 
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");

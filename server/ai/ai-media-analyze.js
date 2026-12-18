@@ -94,7 +94,7 @@ const MAX_DESCRIPTION_EVENTS = 5000;   // AI's /v1/audio/descriptions events cap
 async function publishDescriptions(kind, item, lang) {
     if (kind !== 'vod' || !item || !item.stream_id || !aiService.enabled()) return 'skip';
     let events = [];
-    try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000 }) || []; } catch { return 'skip'; }
+    try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000 }) || []; } catch { return 'retry'; }
     const shaped = events
         .filter((e) => e && Number.isFinite(Number(e.start_sec)) && String(e.label || '').trim())
         .map((e) => ({ start: Number(e.start_sec), end: Number(e.end_sec ?? e.start_sec), label: String(e.label), confidence: Number(e.confidence) || 0 }));
@@ -168,15 +168,20 @@ async function publishDueRetries(kind) {
             continue;
         }
         let dueItem = { id: row.id };
+        let vodReadFailed = false;
         if (kind === 'vod') {
             try {
                 // The FULL Media view: joined-recording metadata (recording.parts) must
                 // survive the retry (Review 8) — a truncated item maps later parts wrong.
                 const v = await media.getVod(row.id);
                 if (v) dueItem = { ...v, id: row.id };
-            } catch { /* descriptions simply skip this round */ }
+                else vodReadFailed = true;
+            } catch { vodReadFailed = true; }
         }
-        const outcome = await publishTracks(kind, dueItem, segments, row.caption_publish_lang);
+        const tracksOutcome = await publishTracks(kind, dueItem, segments, row.caption_publish_lang);
+        // Descriptions were never even attempted without the full Media view (21:53): a
+        // captions success this round must not clear the owed retry.
+        const outcome = vodReadFailed ? 'retry' : tracksOutcome;
         await recordCaptionPublish(kind, row.id, outcome, row.caption_publish_lang);
         tried++;
     }
