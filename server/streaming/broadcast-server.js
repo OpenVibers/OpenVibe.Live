@@ -81,6 +81,7 @@ class BroadcastServer extends EventEmitter {
         /** @type {Map<WebSocket, { user: object|null, streamId: number, role: string, peerId: string, browser: string }>} */
         this.clients = new Map();
         this.nextPeerId = 1;
+        this.draining = false;
         this.heartbeatInterval = null;
     }
 
@@ -273,8 +274,24 @@ class BroadcastServer extends EventEmitter {
 
     }
 
+    /** Begin refusing upgrades on this draining process: a reconnecting studio must reach the new process. */
+    beginDrain() {
+        this.draining = true;
+    }
+
+    isDraining() {
+        return this.draining === true;
+    }
+
+    /** Answer a WebSocket upgrade during drain with plain HTTP 503 (nginx/ws clients retry a moment later). */
+    refuseDrainingUpgrade(socket) {
+        try { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n'); } catch { /* gone */ }
+        try { socket.destroy(); } catch { /* gone */ }
+    }
+
     handleUpgrade(req, socket, head) {
         if (req.url.startsWith('/ws/broadcast')) {
+            if (this.draining) { this.refuseDrainingUpgrade(socket); return true; }
             this.wss.handleUpgrade(req, socket, head, (ws) => {
                 this.wss.emit('connection', ws, req);
             });
@@ -295,6 +312,12 @@ class BroadcastServer extends EventEmitter {
         const token = extractWsToken(req);
         const streamId = parseInt(url.searchParams.get('streamId'));
         const role = url.searchParams.get('role') || 'viewer'; // 'broadcaster' or 'viewer'
+        const closingForRestart = () => {
+            if (!this.draining) return false;
+            try { ws.close(1013, 'Server restarting'); } catch { /* gone */ }
+            return true;
+        };
+        if (closingForRestart()) return;
 
         if (role === 'broadcaster') {
             console.log(`[Broadcast] Broadcaster WS arrived: streamId=${streamId} token=${token ? 'present' : 'missing'}`);
@@ -321,6 +344,7 @@ class BroadcastServer extends EventEmitter {
 
         // Authenticate
         const user = await authenticateWs(token);
+        if (closingForRestart()) return;
 
         // Broadcaster must be authenticated and own the stream
         if (role === 'broadcaster') {
@@ -330,6 +354,7 @@ class BroadcastServer extends EventEmitter {
                 return;
             }
             const stream = await db.getStreamById(streamId);
+            if (closingForRestart()) return;
             if (!stream || stream.user_id !== user.id) {
                 console.warn(`[Broadcast] Broadcaster ownership check failed for stream ${streamId}: user=${user.username} (${user.id}), stream.user_id=${stream?.user_id}`);
                 ws.close(4003, 'Not your stream');
@@ -347,6 +372,7 @@ class BroadcastServer extends EventEmitter {
             // Live's SFU never takes a second publisher for it. See server/openre/authority.js.
             const openre = require('../openre/authority');
             const managedStream = await openre.slotById(stream.managed_stream_id);
+            if (closingForRestart()) return;
             if (await openre.refusesLiveIngest({ managedStream, user: managedStream ? null : user, protocol: 'webrtc' })) {
                 console.warn(`[Broadcast] Broadcaster refused for stream ${streamId}: ${managedStream ? `slot ${managedStream.id}` : `personal stream of ${user.username}`} is ingested by OpenRestream`);
                 ws.close(4003, 'Stream key not recognized');
@@ -395,6 +421,8 @@ class BroadcastServer extends EventEmitter {
             }
         }
 
+        // A pending upgrade (for example one waiting on the ban/identity lookup) must not be admitted once drain began.
+        if (closingForRestart()) return;
         // Gone while it was being checked: its close came before there was a handler for it, so registering it now would
         // leave a viewer (or a broadcaster) that nothing ever removes.
         if (ws.readyState !== WebSocket.OPEN) return;
@@ -1935,6 +1963,7 @@ class BroadcastServer extends EventEmitter {
      * part of the same broadcast. Viewers keep their own reconnect path; only a broadcaster socket gets this frame.
      */
     announceRestart({ reconnectInMs = 500, graceMs = RESUME_GRACE_MS } = {}) {
+        this.beginDrain();
         const wait = Number.isFinite(Number(reconnectInMs)) ? Math.min(3000, Math.max(250, Math.round(Number(reconnectInMs)))) : 500;
         const hold = Number.isFinite(Number(graceMs)) ? Math.max(RESUME_GRACE_MS, Math.round(Number(graceMs))) : RESUME_GRACE_MS;
         const message = { type: 'server-restarting', reconnectInMs: wait, graceMs: hold };

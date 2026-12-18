@@ -185,6 +185,9 @@ const stopper = gracefulStop({
         () => {
             _shuttingDown = true;
             console.log('\n[Server] Shutting down...');
+            // Stop admitting broadcast sockets immediately (including an upgrade already waiting on the ban check):
+            // the reconnecting studio must reach the new process, not this draining one.
+            try { broadcastServer.beginDrain(); } catch { /* */ }
             // Stop advertising readiness immediately: from here on this process is draining, and anything
             // gating on /api/ready should see that before the socket actually closes.
             _bootComplete = false;
@@ -1356,11 +1359,21 @@ app.use((err, req, res, _next) => {
 
 // ── WebSocket Upgrade Handler ────────────────────────────────
 const wsPaths = require('./net/ws-paths');
+function refuseDrainingBroadcastUpgrade(socket) {
+    try { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n'); } catch { /* gone */ }
+    try { socket.destroy(); } catch { /* gone */ }
+}
 server.on('upgrade', async (req, socket, head) => {
     // A restore-drill instance has no WebSocket servers: chat, broadcast, calls and controls are live
     // traffic, and a drill only answers reads.
     if (drill.enabled) return drill.refuseUpgrade(socket);
     const url = req.url || '';
+    const broadcastPath = url.startsWith('/ws/broadcast');
+    // A deploy drain refuses a reconnecting studio before any lookup; an upgrade already in the ban check is checked
+    // again after it, so the draining process never admits a new broadcaster.
+    if (broadcastPath && (_shuttingDown || (broadcastServer.isDraining && broadcastServer.isDraining()))) {
+        return refuseDrainingBroadcastUpgrade(socket);
+    }
     // A path no server here answers (a retired one says where it went): a plain HTTP answer, before any lookup.
     const target = wsPaths.classify(url);
     if (target !== 'served') return wsPaths.refuse(socket, target);
@@ -1384,7 +1397,10 @@ server.on('upgrade', async (req, socket, head) => {
     } catch (e) { /* non-critical — allow through on DB error */ }
 
     // /ws/chat is OpenVibe.Chat's (nginx routes it to 127.0.0.1:4400); Live mounts no chat server.
-    if (url.startsWith('/ws/broadcast')) {
+    if (broadcastPath && (_shuttingDown || (broadcastServer.isDraining && broadcastServer.isDraining()))) {
+        return refuseDrainingBroadcastUpgrade(socket);
+    }
+    if (broadcastPath) {
         broadcastServer.handleUpgrade(req, socket, head);
     } else if (url.startsWith('/ws/robotstreamer-publish')) {
         robotStreamerService.handleUpgrade(req, socket, head);

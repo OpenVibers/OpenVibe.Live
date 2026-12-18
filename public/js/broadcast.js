@@ -5123,6 +5123,30 @@ function _takeGoLiveHandoff({ forceCamera, forceAudio, hasExplicitCamera, hasExp
 
 /* ── Per-Stream Signaling ────────────────────────────────────── */
 
+/** The open event of one signalling socket: ignored when that socket has already been replaced. An open is not yet
+ * a resumed broadcast either: the server's welcome clears the fast update ladder only after it authorized this socket. */
+function _bcSignalingOpened(ss, ws, streamId) {
+    if (!ss || ss.signalingWs !== ws) return false;
+    console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
+    _goLiveMarkOnce('signal', streamId);
+    ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
+    const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
+    if (_bcGap != null) ss._bcDropAt = null;
+    try {
+        if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
+    } catch { /* optional */ }
+    try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
+    // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
+    // so any old producers are invalid and would cause "already-producing" false positives.
+    if (_sfuProduceStates.has(streamId)) {
+        console.log('[SFU Produce] Clearing stale produce state on signaling reconnect for stream', streamId);
+        _cleanupSfuProduce(streamId);
+    }
+    _ensureSfuBroadcastReady(streamId, 'signaling-open');
+    if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
+    return true;
+}
+
 function connectSignaling(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.streamData || !ss.localStream) return;
@@ -5147,34 +5171,16 @@ function connectSignaling(streamId) {
     ss._reportedShape = null;   // a new socket (or a restarted server) hears the current shape again
     ss.signalingIntentionalClose = false;
 
-    ws.onopen = () => {
-        console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
-        _goLiveMarkOnce('signal', streamId);
-        ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
-        ss._serverRestartAt = 0;
-        ss._serverRestartReconnectMs = 0;
-        const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
-        if (_bcGap != null) ss._bcDropAt = null;
-        try {
-            if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
-        } catch { /* optional */ }
-        try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
-        // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
-        // so any old producers are invalid and would cause "already-producing" false positives.
-        if (_sfuProduceStates.has(streamId)) {
-            console.log('[SFU Produce] Clearing stale produce state on signaling reconnect for stream', streamId);
-            _cleanupSfuProduce(streamId);
-        }
-        _ensureSfuBroadcastReady(streamId, 'signaling-open');
-        if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
-    };
+    ws.onopen = () => { _bcSignalingOpened(ss, ws, streamId); };
 
     ws.onmessage = async (e) => {
-        try { await handleSignalingMessage(streamId, JSON.parse(e.data)); }
+        if (ss.signalingWs !== ws) return;
+        try { await handleSignalingMessage(streamId, JSON.parse(e.data), ws); }
         catch (err) { console.error('[Broadcast] Signaling message error:', err); }
     };
 
     ws.onerror = (err) => {
+        if (ss.signalingWs !== ws) return;
         console.error(`[Broadcast] Signaling error for stream ${streamId}`);
         if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('error');
     };
@@ -5870,9 +5876,11 @@ function _applyIngestHealth(streamId, ss, msg) {
     if (!nothing) ss._emptyWarned = false;
 }
 
-async function handleSignalingMessage(streamId, msg) {
+async function handleSignalingMessage(streamId, msg, sourceWs = null) {
     const ss = getStreamState(streamId);
     if (!ss) return;
+    // A delayed frame from a replaced socket must never change the active connection's retry schedule or status.
+    if (sourceWs && ss.signalingWs !== sourceWs) return;
     switch (msg.type) {
         case 'caption-cue':
             _dispatchCaptionCue(streamId, msg);
@@ -5888,6 +5896,10 @@ async function handleSignalingMessage(streamId, msg) {
         case 'welcome':
             window.__bcCaptionsEnabled = msg.captions === true;
             console.log(`[Broadcast] Stream ${streamId} welcome:`, msg);
+            // Only the server's authenticated welcome ends a deploy's fast reconnect ladder; a socket that opens but
+            // closes before this (draining instance, auth failure) keeps retrying quickly.
+            ss._serverRestartAt = 0;
+            ss._serverRestartReconnectMs = 0;
             // Store server-provided ICE servers (includes TURN if configured)
             if (msg.iceServers && Array.isArray(msg.iceServers)) {
                 ss._serverIceServers = msg.iceServers;
