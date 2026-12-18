@@ -4823,10 +4823,10 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     return true;
 }
 
-// ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 let _wsOAuthStatus = null; // { platform: { configured, connected, username, providesKey, ... } }
 let _wsRestreamEditDestId = null; // the destination the edit form is changing, for Retry
 
+// ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 async function _wsLoadOAuthStatus() {
     try {
         const data = await api('/restream/oauth/status');
