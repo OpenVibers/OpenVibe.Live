@@ -143,6 +143,19 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(r.status, 200, 'the episode still serves from the last noted visibility while Media is down');
     assert.ok(!r.headers['x-ov-fresh-read'], 'authority unavailable: the proof is omitted, never claimed (06:13)');
     vodDown = false;
+    // Canonical link audience (06:29): Media's share.v1 'link' is Link, never Public --
+    // and an unrecognized audience value earns no freshness proof at all.
+    vodBacking.audience = 'link'; vodBacking.visibility = 'unlisted'; vodBacking.is_public = 0;
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.16');
+    assert.strictEqual(r.status, 200, 'a link recording episode serves fresh');
+    assert.strictEqual(JSON.parse(r.body).episode.audience, 'link', 'the canonical link audience stays link, not public');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the recognized link answer carries the proof');
+    vodBacking.audience = 'weird';
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.17');
+    assert.strictEqual(r.status, 200, 'the episode serves from the last heard audience');
+    assert.strictEqual(JSON.parse(r.body).episode.audience, 'link', 'the unrecognized value does not overwrite the last heard audience');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'an unrecognized audience emits no freshness proof');
+    delete vodBacking.audience; vodBacking.visibility = 'public'; vodBacking.is_public = 1;
 
     server.close();
     console.log('vod-detail-fresh-read: authority reads bypass the shared cache, record no view, visibility unchanged');

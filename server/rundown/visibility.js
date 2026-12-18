@@ -23,8 +23,9 @@ const AUDIENCES = ['public', 'link', 'people', 'private'];
 const STRICTNESS = { private: 0, people: 1, link: 2, public: 3 };
 /** Nobody chose anything yet: Everyone. */
 const DEFAULT_AUDIENCE = 'public';
-/** Media's visibility vocabulary, mapped onto the four audiences. */
-const MEDIA_AUDIENCE = { public: 'public', unlisted: 'link', people: 'people', private: 'private' };
+/** Media's visibility vocabulary, mapped onto the four audiences. Media's canonical
+ *  share audience says 'link' outright (06:29) -- it must not fall through to public. */
+const MEDIA_AUDIENCE = { public: 'public', link: 'link', unlisted: 'link', people: 'people', private: 'private' };
 /** And back again: what the episode page says when it follows the recording ("Following the VOD: unlisted"). */
 const MEDIA_WORD = { public: 'public', link: 'unlisted', people: 'people', private: 'private' };
 /** The chip a streamer sees on their own non-public items. */
@@ -39,9 +40,11 @@ function stricter(a, b) {
     return x <= y ? a : b;
 }
 
-/** Media's visibility as one of the four audiences. */
+/** Media's visibility as one of the four audiences, or null when unrecognized
+ *  (06:29): an unknown value is never widened to Everyone -- callers keep the last
+ *  heard audience and claim no freshness proof from it. */
 function mediaAudience(visibility) {
-    return MEDIA_AUDIENCE[String(visibility || '').trim().toLowerCase()] || DEFAULT_AUDIENCE;
+    return MEDIA_AUDIENCE[String(visibility || '').trim().toLowerCase()] || null;
 }
 
 /** What the recording is called where the pages speak about it. */
@@ -113,6 +116,7 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null) {
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
     const audience = mediaAudience(mediaVisibility);
+    if (!audience) return null;   // unrecognized: keep the last heard audience, write nothing
     const list = audience === 'people'
         ? (Array.isArray(members) ? members : []).map((m) => ({ id: String(m && m.id ? m.id : m) })).filter((m) => m.id)
         : [];
