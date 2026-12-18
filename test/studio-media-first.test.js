@@ -75,11 +75,12 @@ function fakeElement(tag = 'div') {
 
 /** Every track a scenario opened, to check that nothing is left running. */
 const opened = [];
-function track(kind, { frames = null, framesAfterMs = null, ended = false, muted = false, deviceId = null } = {}) {
+function track(kind, { frames = null, framesAfterMs = null, decodedFrames = frames, ended = false, muted = false, deviceId = null } = {}) {
     const t0 = Date.now();
     const t = {
         kind, readyState: ended ? 'ended' : 'live', muted, enabled: true, stopped: 0,
         get stats() { return frames == null ? undefined : { totalFrames: framesAfterMs != null && Date.now() - t0 < framesAfterMs ? 0 : frames }; },
+        hasDecodedFrame: () => decodedFrames > 0 && (framesAfterMs == null || Date.now() - t0 >= framesAfterMs),
         getSettings: () => ({ deviceId }),
         stop() { t.stopped++; t.readyState = 'ended'; },
         addEventListener() {}, removeEventListener() {},
@@ -93,6 +94,18 @@ class FakeStream {
     getVideoTracks() { return this.tracks.filter((t) => t.kind === 'video'); }
     getAudioTracks() { return this.tracks.filter((t) => t.kind === 'audio'); }
     addTrack(t) { this.tracks.push(t); }
+}
+function fakeProbe() {
+    const v = fakeElement('video');
+    const decoded = () => v.srcObject?.getVideoTracks()[0]?.hasDecodedFrame();
+    Object.defineProperties(v, {
+        // Metadata (including dimensions) can be ready well before the first picture.
+        readyState: { get: () => decoded() ? 2 : 1 },
+        videoWidth: { get: () => 640 },
+        videoHeight: { get: () => 480 },
+    });
+    v.pause = () => {};
+    return v;
 }
 function fakeCanvas() {
     const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : () => {}), set: (t, k, v) => { t[k] = v; return true; } });
@@ -109,10 +122,11 @@ const OVCapture = coreCtx.OVCapture;
 // The studio: the page's own functions, with the browser and the server around them.
 const SRC = [
     devices.match(/const GL_SCREEN_INSTEAD = '[^']+';/)[0],
-    extract(state, 'createStreamState'), extract(state, '_trackFrameCount'),
+    extract(state, 'createStreamState'),
     extract(bc, '_goLiveMark'), extract(bc, '_goLiveDiag'), extract(bc, '_goLiveErrorWords'),
     extract(bc, '_cameraAnswerIsFinal'), extract(bc, '_cameraAnswerIsBusy'), extract(bc, 'buildAudioConstraints'),
     extract(bc, 'captureMediaInto'), extract(bc, 'captureScreenCameraOverlay'),
+    extract(bc, '_bcProbeHasFrame'), extract(bc, '_bcCloseFrameProbe'), extract(bc, '_bcOpenFrameProbe'),
     extract(bc, '_bcTrackHasFrames'), extract(bc, '_bcMediaVerdict'), extract(bc, '_bcVerdictAccepted'),
     extract(bc, '_releaseCapture'), extract(bc, '_goLiveCaptureMode'), extract(bc, '_goLiveAgain'), extract(bc, '_goLiveMediaProblem'),
     extract(bc, '_takeGoLiveHandoff'), extract(bc, '_bcLightOf'),
@@ -126,13 +140,13 @@ const refuse = (name, message) => () => Promise.reject(err(name, message));
 const cam = (opts) => new FakeStream([track('video', opts)]);
 const mic = (opts) => new FakeStream([track('audio', opts)]);
 const both = (v, a) => new FakeStream([track('video', v), track('audio', a)]);
-const black = async () => ({ mean: 2, p90: 4, p95: 5 });
+const black = () => ({ mean: 2, p90: 4, p95: 5 });
 const soundOnlyGum = (c) => (c.video ? Promise.reject(err('NotReadableError', 'Could not start video source')) : Promise.resolve(mic()));
 const defaultGum = (c) => Promise.resolve(c.video ? (c.audio ? both({ frames: 30 }, {}) : cam({ frames: 30 })) : mic());
 
-function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.resolve(cam({ frames: 30 })), luma = async () => ({ mean: 90, p90: 200, p95: 230 }), phone = false } = {}) {
+function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.resolve(cam({ frames: 30 })), luma = () => ({ mean: 90, p90: 200, p95: 230 }), phone = false } = {}) {
     opened.length = 0;
-    const calls = { api: [], posts: [], gum: [], display: [], toasts: [], fetches: [], wired: [], again: [], order: [], previewControl: [], otherWays: 0 };
+    const calls = { probes: [], api: [], posts: [], gum: [], display: [], toasts: [], fetches: [], wired: [], again: [], order: [], previewControl: [], otherWays: 0 };
     const els = {
         'bc-title': Object.assign(fakeElement('input'), { value: 'Boxing night' }),
         'bc-description': Object.assign(fakeElement('input'), { value: '' }),
@@ -148,7 +162,13 @@ function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.res
     const fx = {
         document: {
             getElementById: (id) => els[id] || null,
-            createElement: (tag) => (tag === 'canvas' ? fakeCanvas() : fakeElement(tag)),
+            createElement(tag) {
+                if (tag === 'canvas') return fakeCanvas();
+                if (tag !== 'video') return fakeElement(tag);
+                const probe = fakeProbe();
+                calls.probes.push(probe);
+                return probe;
+            },
             createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
             querySelectorAll: (sel) => (sel === '.bc-preflight' ? [pre] : []),
             visibilityState: 'visible',
@@ -175,7 +195,7 @@ function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.res
         },
         getStreamState: (id) => fx.broadcastState.streams.get(id),
         _getUserMediaWithTimeout: (c) => { calls.gum.push(c); calls.order.push('gum'); return gum(c); },
-        _bcCameraLuma: luma,
+        _bcVideoLuma: luma,
         MediaStream: FakeStream,
         Path2D: class { constructor() {} },
         console: { warn() {}, error() {}, log() {} },
@@ -260,7 +280,7 @@ async function check(name, fn) {
             { name: 'camera only, nothing', sc: { mode: 'camera_only', gum: () => Promise.resolve(new FakeStream([])) }, actions: CAMERA, title: 'Your camera did not start', tail: USUAL },
             { name: 'microphone only, no sound', sc: { mode: 'mic_only', gum: () => Promise.resolve(mic({ ended: true })) }, actions: ['Try again', 'Use a screen or an app instead'], title: 'Your microphone did not start', tail: USUAL },
             { name: 'microphone only, refused', sc: { mode: 'mic_only', gum: refuse('NotAllowedError', 'Permission denied') }, actions: ['Try again', 'Use a screen or an app instead'], title: 'Your browser said no to the microphone', tail: USUAL },
-            { name: 'screen, no frames', sc: { mode: 'screen', display: () => Promise.resolve(cam({ frames: 0 })) }, actions: ['Pick a screen or window again', 'Go live anyway'], tail: 'Press Go Live again to pick another window, or go live anyway.' },
+            { name: 'screen, no frames', sc: { mode: 'screen', display: () => Promise.resolve(cam({ frames: 0 })) }, actions: ['Pick a screen or window again'], tail: 'Press Go Live again to pick another window.' },
             { name: 'screen, stopped', sc: { mode: 'screen', display: () => Promise.resolve(cam({ ended: true })) }, actions: ['Pick a screen or window again'], tail: 'Press Go Live again to pick a screen or window.' },
         ];
         for (const o of offers) {
@@ -342,7 +362,7 @@ async function check(name, fn) {
         }
     });
 
-    await check('the streamer can choose sound only, or a picture that is not there yet', async () => {
+    await check('the streamer can choose sound only or accept a confirmed black picture', async () => {
         const s = studio({ gum: soundOnlyGum });
         await s.createNewStream('sound-only');
         assert.strictEqual(s.calls.posts.length, 1, 'sound only: the stream is made');
@@ -357,7 +377,10 @@ async function check(name, fn) {
         assert.strictEqual(b.calls.posts.length, 1, 'a black camera goes live when the streamer says so');
         const f = studio({ gum: () => Promise.resolve(both({ frames: 0 }, {})) });
         await f.createNewStream('no-picture');
-        assert.strictEqual(f.calls.posts.length, 1, 'and so does a camera that sends nothing yet');
+        assert.strictEqual(f.calls.posts.length, 0, 'a camera that sends nothing cannot create a live row even with the black-camera override');
+        const screen = studio({ mode: 'screen', display: () => Promise.resolve(cam({ frames: null })) });
+        await screen.createNewStream('no-picture');
+        assert.strictEqual(screen.calls.posts.length, 0, 'a screen share that sends nothing cannot create a live row either');
         const so = studio({ gum: soundOnlyGum });
         await so.createNewStream('no-picture');
         assert.strictEqual(so.calls.posts.length, 0, 'going live anyway is about the picture, not a camera that did not start');
@@ -385,19 +408,32 @@ async function check(name, fn) {
         assert.ok(ok && ok.stream_id === 77, 'the go-live is reported');
     });
 
-    await check('a frame count of zero is waited for; a browser that keeps none is taken at its word', async () => {
-        const late = studio({ gum: () => Promise.resolve(both({ frames: 5, framesAfterMs: 150 }, {})) });
-        await late.createNewStream();
-        assert.strictEqual(late.calls.posts.length, 1, 'a camera that has not delivered its first frame yet is waited for');
-        const noCount = studio({ gum: () => Promise.resolve(both({ frames: null }, {})) });
+    await check('camera and screen require a decoded picture, not track state or metadata', async () => {
+        const late = studio({ gum: () => Promise.resolve(both({ frames: null, decodedFrames: 1, framesAfterMs: 150 }, {})) });
+        const starting = late.createNewStream();
+        await new Promise(resolve => setTimeout(resolve, 40));
+        assert.strictEqual(late.calls.posts.length, 0, 'no row while the camera only has metadata');
+        await starting;
+        assert.strictEqual(late.calls.posts.length, 1, 'the first decoded camera picture allows go-live without track statistics');
+        assert.ok(late.calls.probes.every(p => !p.srcObject && !p.parent), 'success detaches the probe, not the capture track');
+
+        const noCount = studio({ gum: () => Promise.resolve(both({ frames: null }, {})), luma: () => { throw new Error('no frame to read'); } });
         await noCount.createNewStream();
-        assert.strictEqual(noCount.calls.posts.length, 1, 'a camera that is live and not muted is sending, as far as this browser can say');
-        const muted = studio({ gum: () => Promise.resolve(both({ frames: null, muted: true }, {})) });
-        await muted.createNewStream();
-        assert.strictEqual(muted.calls.posts.length, 0, 'but a muted one that never unmutes is not');
-        const cantSay = studio({ luma: async () => null });
-        await cantSay.createNewStream();
-        assert.strictEqual(cantSay.calls.posts.length, 1, 'a browser that cannot read a frame is never called black');
+        assert.strictEqual(noCount.calls.posts.length, 0, 'a live, unmuted camera with metadata but no picture is refused');
+        assert.strictEqual(fixBox(noCount.els['gl-golive-fix']).title, 'Your camera is not sending a picture');
+        assert.ok(opened.every(t => t.stopped > 0), 'failure releases the camera and microphone');
+        assert.ok(noCount.calls.probes.every(p => !p.srcObject && !p.parent), 'failure also detaches the probe');
+
+        for (const decodedFrames of [0, 1]) {
+            const screen = studio({ mode: 'screen', display: () => Promise.resolve(cam({ frames: null, decodedFrames })),
+                luma: () => { throw new Error('screen capture should not have a black-picture check'); } });
+            await screen.createNewStream();
+            assert.strictEqual(screen.calls.posts.length, decodedFrames, 'screen sharing also waits for an observed picture, without a luma check');
+        }
+
+        const cantReadPixels = studio({ luma: () => null });
+        await cantReadPixels.createNewStream();
+        assert.strictEqual(cantReadPixels.calls.posts.length, 1, 'a decoded frame with unreadable pixels is not called black');
     });
 
     await check('a camera that works with a dead microphone goes out, and says it has no sound', async () => {

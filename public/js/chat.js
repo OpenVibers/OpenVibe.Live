@@ -652,7 +652,7 @@ function _ownChannelTtsWanted() {
     return chatStreamId ? !!chatSettings.streamingTtsEnabled : !!chatSettings.channelTtsAlways;
 }
 
-// Who this tab is chatting as — set by the server's 'auth' confirmation.
+// Who this socket is chatting as, refreshed by authenticated identity updates.
 let _myChatIdentity = null;
 // Set before a same-socket surface rejoin (live↔offline swap) so the re-issued auth
 // confirmation doesn't post a second "Chatting as …" notice.
@@ -2314,6 +2314,15 @@ function handleChatMessage(msg) {
                 const oldDisplay = currentUser.display_name;
                 if (msg.user.username) currentUser.username = msg.user.username;
                 if (msg.user.display_name) currentUser.display_name = msg.user.display_name;
+                if (_myChatIdentity?.core && msg.user.username) {
+                    _myChatIdentity = {
+                        key: `user:${msg.user.username}`,
+                        core: msg.user.username,
+                        name: msg.user.display_name || msg.user.username,
+                    };
+                } else if (_myChatIdentity?.core && msg.user.display_name) {
+                    _myChatIdentity.name = msg.user.display_name;
+                }
                 if (msg.user.role) currentUser.role = msg.user.role;
                 if (msg.user.avatar_url !== undefined) currentUser.avatar_url = msg.user.avatar_url;
                 if (msg.user.profile_color) currentUser.profile_color = msg.user.profile_color;
@@ -6818,6 +6827,13 @@ function toggleMobileChat() {
     _mobileChatOpen = !_mobileChatOpen;
     sidebar.classList.toggle('mobile-chat-open', _mobileChatOpen);
     document.body.classList.toggle('mobile-chat-visible', _mobileChatOpen);
+    // A channel with a robot starts its full panel on the Robot tab. Reopening the mobile sheet is a chat action, so
+    // select Chat; Robot and Activity stay one tap away in the panel.
+    if (_mobileChatOpen) {
+        try { window._applyBotEmbed?.setTab?.('chat'); } catch { /* no robot panel on this page */ }
+    }
+    const siteFooter = document.getElementById('ov-footer');
+    if (siteFooter) siteFooter.hidden = _mobileChatOpen;
 
     if (fab) {
         // The channel's sheet button turns through its glyphs and only marks itself open (12-15); an older button swaps
