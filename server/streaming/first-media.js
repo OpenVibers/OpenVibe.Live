@@ -21,6 +21,10 @@ const db = require('../db/database');
 // Streams this process has already noted: nothing to watch for them again.
 const noted = new Set();
 const pending = new Set();
+// Pending siblings need no further packet reports after the first real payload. A slow or failed write must not leave
+// them probing forever, but never age out a stream that still hasn't supplied any first-media evidence.
+const sfuProbes = new Map();
+const RESIDUAL_PROBE_MS = 2500;
 const MAX_NOTED = 4096;
 const RETRY_MS = [250, 1000];
 
@@ -43,18 +47,24 @@ async function note(streamId) {
     const id = Number(streamId);
     if (!Number.isInteger(id) || id <= 0 || noted.has(id) || pending.has(id)) return false;
     pending.add(id);
+    const residual = [...(sfuProbes.get(id) || [])];
+    const expiry = residual.length ? setTimeout(() => {
+        for (const stop of residual) stop();
+    }, RESIDUAL_PROBE_MS).unref() : null;
     try {
         for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
             if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt - 1]).unref());
             let written;
             try { written = await db.noteStreamMedia(id); }
             catch (err) { console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message); }
-            if (written === true) {
+            if (written === true || written === 'already') {
                 noted.add(id);
                 if (noted.size > MAX_NOTED) noted.delete(noted.values().next().value);
-                return true;
+                if (expiry) clearTimeout(expiry);
+                for (const stop of sfuProbes.get(id) || []) stop();
+                return written === true;
             }
-            if (written === false) return false;   // no change, not a database error
+            if (written === false) return false;   // the row does not exist, not a database error
         }
         return false;
     } finally {
@@ -78,6 +88,8 @@ function watchSfuProducer(roomId, producer) {
     if (!id || !producer || producer.closed || noted.has(id) || pending.has(id)
         || typeof producer.on !== 'function' || typeof producer.enableTraceEvent !== 'function') return idle;
     let stopped = false;
+    if (!sfuProbes.has(id)) sfuProbes.set(id, new Set());
+    const probes = sfuProbes.get(id);
     const onTrace = (ev) => {
         if (stopped || ev?.type !== 'rtp' || ev.direction !== 'in') return;
         const packet = ev.info?.rtpPacket;
@@ -88,6 +100,8 @@ function watchSfuProducer(roomId, producer) {
     const stop = () => {
         if (stopped) return;
         stopped = true;
+        probes.delete(stop);
+        if (!probes.size) sfuProbes.delete(id);
         producer.off?.('trace', onTrace);
         producer.off?.('transportclose', stop);
         producer.observer?.off?.('close', stop);
@@ -96,6 +110,7 @@ function watchSfuProducer(roomId, producer) {
             catch { /* closed meanwhile */ }
         }
     };
+    probes.add(stop);
     producer.on('trace', onTrace);
     producer.once?.('transportclose', stop);
     producer.observer?.once?.('close', stop);

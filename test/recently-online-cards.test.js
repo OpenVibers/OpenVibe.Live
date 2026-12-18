@@ -36,6 +36,7 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
     // Ended streams whose stored picture is the deleted live capture, on one slot.
     const picOld = Number((await stream(pic, picSlot, { startedAgo: 3000, endedAgo: 2900, thumb: '/api/thumbnails/stream-9101-1.jpg' })).lastInsertRowid);
     const picNew = Number((await stream(pic, picSlot, { startedAgo: 600, endedAgo: 500, media: false, thumb: '/api/thumbnails/stream-9102-2.jpg' })).lastInsertRowid);
+    const picThird = Number((await stream(pic, picSlot, { startedAgo: 3200, endedAgo: 3194, media: false })).lastInsertRowid);
     // An ended stream with no slot and no recording anywhere.
     const novId = Number((await stream(nov, null, { startedAgo: 700, endedAgo: 650, thumb: '/api/thumbnails/stream-9103-3.jpg' })).lastInsertRowid);
     // 11-20 (RePlayer009, VOD 6632): recorded, then the streamer deleted the replay (the delete route notes it).
@@ -69,12 +70,17 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         return { thumbs: { [picSlot]: { vod_id: 9, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true } } };
     };
     const lookups = require('../server/media-proxy/lookups');
+    const loadParts = lookups.publicPartsForStreams;
     let asked = null;
-    lookups.publicPartsForStreams = async (ids) => {
-        asked = ids.slice().sort((a, b) => a - b);
+    let missThird = false;
+    lookups.publicPartsForStreams = async (ids, { budgetMs, requireFresh }) => {
+        assert.strictEqual(budgetMs, 3000);
+        assert.strictEqual(requireFresh, true, 'cards need current public authority');
+        asked = ids;
         return new Map([
             [picOld, [{ id: 7, duration_seconds: 40, thumbnail_url: null, audio_only: false }, { id: 8, duration_seconds: 20.4, thumbnail_url: '/t/vod-8.jpg', audio_only: false }]],
             [picNew, [{ id: 9, duration_seconds: 32, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true }]],
+            ...(!missThird && ids.includes(picThird) ? [[picThird, [{ id: 10, duration_seconds: 12.5 }]]] : []),
             [novId, []],
             [delId, []],
             [nopeId, []],
@@ -98,7 +104,8 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         assert.strictEqual(body.streamers.length, 6, 'the probe is counted out too');
 
         // Media is asked about the ended rows only, by their own stream ids.
-        assert.deepStrictEqual(asked, [picOld, picNew, novId, delId, nopeId, emptyId].sort((a, b) => a - b));
+        assert.deepStrictEqual([...asked].sort((a, b) => a - b), [picOld, picNew, picThird, novId, delId, nopeId, emptyId].sort((a, b) => a - b));
+        assert.strictEqual(asked.at(-1), picThird, 'lookup for a historical missing stamp follows the visible tiles');
         // A replay its streamer deleted says so; a stream never recorded says nothing of the kind.
         const d = by('deleter').recent_facts.streams[0];
         assert.deepStrictEqual([d.recorded, d.replay_removed], [false, 'streamer'], 'deleted by the streamer, not "Not recorded"');
@@ -123,7 +130,7 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         assert.deepStrictEqual([newer.vod_id, newer.recorded, newer.recorded_seconds, newer.audio_only, newer.didnt_start, newer.media_seen_at],
             [9, true, 32, true, false, null], 'verified partial audio-only replay still plays with no ingest stamp');
         assert.deepStrictEqual([p.recent_facts.streams_this_week, p.recent_facts.hours_this_week, p.recent_facts.last_stream_seconds],
-            [2, 3.3, 6000], 'the same partial replay counts as a stream in every total');
+            [3, 3.4, 6000], 'visible partial replay and verified third row count in the totals');
         // Two parts: the row opens the first and counts both; the picture is the first part that has one.
         assert.deepStrictEqual([older.vod_id, older.recorded, older.recorded_seconds, older.audio_only], [7, true, 60, false]);
         assert.ok(String(older.thumbnail_url).endsWith('/t/vod-8.jpg'), older.thumbnail_url);
@@ -152,6 +159,46 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         assert.match(p.ai_overview_short, CHANNEL_LINE_RE, p.ai_overview_short);
         assert.ok(!p.ai_overview_short.toLowerCase().startsWith('picasso'), p.ai_overview_short);
         assert.match(n.ai_overview_short, CHANNEL_LINE_RE, 'no stored overview: the fallback shape');
+
+        missThird = true;
+        const histRes = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/recently-online?limit=10`);
+        assert.strictEqual(histRes.status, 200);
+        const incomplete = (await histRes.json()).streamers.find(s => s.username === 'picasso').recent_facts;
+        assert.deepStrictEqual(KEYS.map(k => incomplete[k]), KEYS.map(() => null), 'unverified history is not advertised as exact');
+        assert.deepStrictEqual(incomplete.streams.map(h => h.vod_id), [9, 7], 'independently verified tiles remain playable');
+
+        // Over 60 historical candidates: at most 60 extra lookups across the whole request. Others remain unknown.
+        const capUsers = [await mk('historycapone'), await mk('historycaptwo')];
+        const capIds = [];
+        for (const uid of capUsers) {
+            for (let age = 1; age <= 40; age++) {
+                capIds.push(Number((await stream(uid, null, { startedAgo: age + 5, endedAgo: age + 4, media: false })).lastInsertRowid));
+            }
+        }
+        lookups.publicPartsForStreams = async (ids, { budgetMs, requireFresh }) => {
+            assert.strictEqual(budgetMs, 3000);
+            assert.strictEqual(requireFresh, true);
+            asked = ids;
+            return new Map(ids.map(id => [id, []]));
+        };
+        const capRes = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/recently-online?limit=10`);
+        assert.strictEqual(capRes.status, 200);
+        const capped = (await capRes.json()).streamers.filter(s => s.username.startsWith('historycap'));
+        assert.strictEqual(capped.length, 2);
+        assert.ok(asked.includes(capIds[0]) && asked.includes(capIds[40]), 'visible rows are never dropped for history');
+        assert.strictEqual(asked.filter(id => capIds.includes(id)).length, 63, 'four visible rows plus at most 60 additional candidates shared with the old miss');
+        for (const row of capped) {
+            assert.deepStrictEqual(KEYS.map(k => row.recent_facts[k]), KEYS.map(() => null), 'capped history is not an exact aggregate');
+        }
+
+        // The actual loader must not promote a previously public VOD after Media revokes it.
+        let upstream = { vods: [{ id: 99, duration_seconds: 20, visibility: 'public' }] };
+        media.listVods = async () => upstream;
+        assert.strictEqual((await loadParts([picThird])).get(picThird)[0].id, 99, 'seed another caller’s public cache');
+        upstream = { vods: [{ id: 99, duration_seconds: 20, visibility: 'private' }] };
+        assert.deepStrictEqual((await loadParts([picThird], { requireFresh: true })).get(picThird), [], 'fresh authority excludes a revoked part');
+        upstream = {};
+        assert.strictEqual((await loadParts([picThird], { requireFresh: true })).has(picThird), false, 'malformed response is not a confirmed empty list');
 
         console.log('recently-online cards: all checks passed');
     } finally { server.close(); }

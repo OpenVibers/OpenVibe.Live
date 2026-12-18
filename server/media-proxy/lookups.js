@@ -84,10 +84,11 @@ const _streamVod = ttlCache(5 * 60_000);
  * Every public, finished recording of each stream, oldest part first (a reconnect rolls the recording to a new part).
  * Media has no batch filter by stream id, so this asks per stream, six at a time, and remembers each answer (also "no
  * recording") for five minutes. The whole lookup gets `budgetMs`: a stream not asked about by then is left out of the
- * map this time, so a slow Media cannot hold a list for minutes. → Map(streamId → rows[]): an empty list is Media's
+ * map this time, so a slow Media cannot hold a list for minutes. requireFresh makes Media re-authorize the public
+ * parts now, rather than reuse a previous public answer. → Map(streamId → rows[]): an empty list is Media's
  * answer "none"; a stream missing from the map is not known.
  */
-async function publicPartsForStreams(streamIds, { budgetMs = 4000 } = {}) {
+async function publicPartsForStreams(streamIds, { budgetMs = 4000, requireFresh = false } = {}) {
     const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
     const out = new Map();
     const deadline = Date.now() + budgetMs;
@@ -95,15 +96,16 @@ async function publicPartsForStreams(streamIds, { budgetMs = 4000 } = {}) {
         const left = deadline - Date.now();
         if (left <= 0) return;
         try {
-            const parts = await _streamVod.get(sid, async () => {
+            const load = async () => {
                 // Every part (include_parts): Media lists only a recording's first part unless asked, so a stream recorded in
                 // two parts read as its first part's length (the owner, 2026-11-18: iZoR_One's 36:51 stream said "Replay ·
                 // 14:46 of 36:51" though 32:15 was recorded, in two parts Media had joined into one video).
                 const r = await media.listVods({ stream_id: sid, limit: 20, include_parts: 1 }, { timeoutMs: Math.min(TIMEOUT_MS, left) });
+                if (requireFresh && !Array.isArray(r?.vods) && !Array.isArray(r)) throw new Error('Missing VOD list');
                 return rowsOf(r, 'vods').filter((v) => isPublic(v) && finished(v))
                     .sort((a, b) => Number(a.id) - Number(b.id));
-            });
-            out.set(sid, parts);
+            };
+            out.set(sid, requireFresh ? await load() : await _streamVod.get(sid, load));
         } catch { /* Media down: not known this time */ }
     });
     return out;

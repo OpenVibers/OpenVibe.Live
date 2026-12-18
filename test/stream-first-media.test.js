@@ -65,7 +65,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.strictEqual(await seenAt(a), null, 'a new row has no media yet');
     assert.strictEqual(await db.noteStreamMedia(a), true);
     assert.ok(await seenAt(a), 'stamped');
-    assert.strictEqual(await db.noteStreamMedia(a), false, 'the first time only');
+    assert.strictEqual(await db.noteStreamMedia(a), 'already', 'the first time only');
     assert.strictEqual(await db.noteStreamMedia(99999999), false, 'no row: no throw');
     assert.strictEqual(await db.noteStreamMedia('x'), false);
 
@@ -152,8 +152,11 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     // The SFU, on ingress: even a producer that sends exactly one packet is seen. Real payloadSize is bigint.
     const d = await stream(u1);
     const quick = producer();
+    const sibling = producer();
     first.watchSfuProducer(`stream-${d}`, quick);
+    first.watchSfuProducer(`stream-${d}`, sibling);
     assert.deepStrictEqual(quick.asked[0], ['rtp']);
+    assert.deepStrictEqual(sibling.asked[0], ['rtp']);
     const trace = (type, direction, rtpPacket) => quick.emit('trace', { type, direction, info: { rtpPacket } });
     trace('rtp', 'in', { payloadType: 127, size: 20n, payloadSize: 0n });
     trace('rtp', 'in', { payloadType: 96, size: 20n, payloadSize: 0n });
@@ -169,6 +172,34 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.strictEqual(polls, 0, 'without polling aggregate bytes');
     assert.strictEqual(quick.listenerCount('trace'), 0);
     assert.deepStrictEqual(quick.asked[1], [], 'no further packet reports asked for');
+    assert.strictEqual(sibling.listenerCount('trace'), 0, 'a successful stamp stops the silent sibling too');
+    assert.deepStrictEqual(sibling.asked[1], [], 'the silent sibling releases native trace');
+
+    const stampedElsewhere = await stream(u1);
+    const lateMic = producer(), lateCam = producer();
+    first.watchSfuProducer(`stream-${stampedElsewhere}`, lateMic);
+    first.watchSfuProducer(`stream-${stampedElsewhere}`, lateCam);
+    assert.strictEqual(await db.noteStreamMedia(stampedElsewhere), true);
+    assert.strictEqual(await first.note(stampedElsewhere), false, 'the other process won the stamp');
+    for (const p of [lateMic, lateCam]) {
+        assert.strictEqual(p.listenerCount('trace'), 0, 'an idempotent stamp also stops both producers');
+        assert.deepStrictEqual(p.asked[1], []);
+    }
+
+    const slowStamp = await stream(u1);
+    const slowMic = producer(), slowCam = producer();
+    first.watchSfuProducer(`stream-${slowStamp}`, slowMic);
+    first.watchSfuProducer(`stream-${slowStamp}`, slowCam);
+    let finishSlow;
+    db.noteStreamMedia = () => new Promise((resolve) => { finishSlow = resolve; });
+    try {
+        slowMic.emit('trace', { type: 'rtp', direction: 'in', info: { rtpPacket: { payloadType: 111, payloadSize: 100n } } });
+        assert.strictEqual(slowCam.listenerCount('trace'), 1, 'the residual probe is initially active');
+        assert.ok(await waitFor(() => !slowCam.listenerCount('trace'), 4500), 'a hung write cannot leave a residual probe on');
+        assert.deepStrictEqual(slowCam.asked[1], []);
+        finishSlow(await realNote(slowStamp));
+        assert.ok(await seenAt(slowStamp), 'cleanup never discards the evidence already queued for writing');
+    } finally { db.noteStreamMedia = realNote; }
 
     // RTMP: the publisher's session has a codec once its first packet of that kind is in. The watch starts before the
     // stream is known and is given it with bind().

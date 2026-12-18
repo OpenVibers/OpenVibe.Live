@@ -417,14 +417,17 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
 /**
  * First picture or sound from a stream's source (streams.media_seen_at, migration 0058): stamped once, the first time
  * anything arrives (server/streaming/first-media.js says who). → true when this call is the one that stamped it.
- * false means no row was changed; null means the write failed and the caller may retry outside ingest.
+ * "already" proves a prior stamp, false is no matching row, and null means retryable database failure.
  */
 async function noteStreamMedia(streamId) {
     const id = Number(streamId);
     if (!Number.isInteger(id) || id <= 0) return false;
     try {
         const result = await run('UPDATE streams SET media_seen_at = ov_now() WHERE id = ? AND media_seen_at IS NULL', [id]);
-        return !!(result && result.changes > 0);
+        if (result?.changes > 0) return true;
+        // Another process may have stamped while the UPDATE was waiting, so check in a fresh statement.
+        const row = await get('SELECT media_seen_at FROM streams WHERE id = ?', [id]);
+        return row?.media_seen_at != null ? 'already' : false;
     } catch (err) {
         console.warn('[DB] media_seen_at for stream', id, 'not written:', err.message);
         return null;
