@@ -453,18 +453,17 @@ async function announce(stream, user, title) {
 }
 
 // ── Topic pages ──────────────────────────────────────────────
-/** Record which takes the latest prompt covered (included) and which oldest ones were intentionally skipped by the
- *  30-take bound. Re-sending the same newest takes with no new input leaves the coverage and watermark unchanged. */
-async function saveTopicCoverage(topicId, sentIds) {
-    const sent = new Set(sentIds.map(Number));
-    const live = await db.all("SELECT id FROM rundown_segments WHERE topic_id = ? AND status = 'live'", [topicId]);
+/** Record which takes the latest prompt covered (included) and which older ones were intentionally skipped by the
+ * 30-take bound, using the snapshot taken before the AI call: takes that arrive during the call stay uncovered. */
+async function saveTopicCoverage(topicId, sentIds, skippedIds = []) {
     await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [topicId]);
-    for (const row of live) {
-        const id = Number(row.id);
-        await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, ?) ON CONFLICT (topic_id, take_id) DO UPDATE SET included = excluded.included',
-            [topicId, id, sent.has(id)]);
+    for (const id of sentIds) {
+        await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, true) ON CONFLICT (topic_id, take_id) DO UPDATE SET included = true', [topicId, Number(id)]);
     }
-    return sent.size;
+    for (const id of skippedIds) {
+        await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, false) ON CONFLICT (topic_id, take_id) DO UPDATE SET included = false', [topicId, Number(id)]);
+    }
+    return sentIds.length;
 }
 
 async function refreshTopic(topicId) {
@@ -476,12 +475,16 @@ async function refreshTopic(topicId) {
         WHERE s.topic_id = ? AND s.status = 'live' ORDER BY s.said_at DESC, s.id DESC LIMIT 30`, [topicId]);
     if (!takes.length) return { called: false };
     const sentIds = takes.map((t) => Number(t.id));
+    const sentSet = new Set(sentIds);
+    // Snapshot the live takes before the AI call, so takes arriving mid-call are not marked as handled/skipped.
+    const liveIds = (await db.all("SELECT id FROM rundown_segments WHERE topic_id = ? AND status = 'live'", [topicId])).map((r) => Number(r.id));
+    const skippedIds = liveIds.filter((id) => !sentSet.has(id));
     takes.reverse();
-    // The watermark advances only for the takes actually sent (30 of 35), never for the older skipped backlog.
+    // The watermark advances only for the takes actually sent (30 of 35), never for older skipped backlog or mid-call takes.
     const watermark = sentIds.length;
     const out = await ai('live.rundown.topic', { topic: topic.title, takes: takes.map((t) => ({ streamer: t.display_name || t.username, when: String(t.said_at).slice(0, 10), what: t.what, take: t.take || null, quote: (parseJson(t.quotes_json, [])[0] || {}).text || null })) }, null);
     const source = takes.map((t) => `${t.what} ${t.take || ''} ${parseJson(t.quotes_json, []).map((q) => q.text).join(' ')}`).join('\n');
-    await saveTopicCoverage(topicId, sentIds);
+    await saveTopicCoverage(topicId, sentIds, skippedIds);
     if (!out || !out.summary || filters.addsAccusation(`${out.headline || ''} ${out.summary}`, source) || filters.privateDetail(`${out.headline || ''} ${out.summary}`)) {
         await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [watermark, topicId]);
         return { called: true, failed: true };

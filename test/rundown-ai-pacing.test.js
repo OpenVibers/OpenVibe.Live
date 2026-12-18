@@ -127,6 +127,38 @@ const aiService = require('../server/ai/ai-service');
         const staleAgain = await desk.staleTopics(10, topicNow);
         assert.ok(!staleAgain.some((r) => Number(r.id) === many), 'skipped backlog is not new input: not due two hours later');
 
+        // A take arriving while the AI call runs must stay uncovered (not marked skipped) and keep the topic due once 2 arrive.
+        const midTopic = await topic('mid-call-takes', 3, 0, null);
+        for (let i = 1; i <= 3; i++) {
+            const at = new Date(Date.parse('2026-12-17T11:00:00Z') + i * 1000).toISOString().slice(0, 19).replace('T', ' ');
+            await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 4, '[]', NULL, ?, 'live')`,
+                [streamId, user.id, midTopic, i, i + 1, `Before ${i}`, `Before ${i}`, at]);
+        }
+        const midCalls = [];
+        const oldMidStructured = aiService.structured;
+        aiService.structured = async (workflow, input) => {
+            midCalls.push({ workflow, input });
+            await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+                VALUES (?, ?, ?, 10, 11, 'Mid call take', 'Mid call take', NULL, 4, '[]', NULL, '2026-12-17 12:00:00', 'live')`, [streamId, user.id, midTopic]);
+            return { headline: 'Mid call', summary: 'Summary of the first three takes.' };
+        };
+        try { await desk.refreshTopic(midTopic); } finally { aiService.structured = oldMidStructured; }
+        assert.deepStrictEqual(midCalls[0].input.takes.map((t) => t.what), ['Before 1', 'Before 2', 'Before 3'], 'only the snapshot takes were sent');
+        const midCoverage = await db.all('SELECT take_id, included FROM rundown_topic_summary_takes WHERE topic_id = ? ORDER BY take_id', [midTopic]);
+        assert.strictEqual(midCoverage.length, 3, 'only the 3 sent takes are covered; the mid-call take is not swallowed as skipped');
+        const midTake = await db.get("SELECT id FROM rundown_segments WHERE topic_id = ? AND title = 'Mid call take'", [midTopic]);
+        assert.ok(!midCoverage.some((r) => Number(r.take_id) === Number(midTake.id)), 'mid-call take has no coverage row');
+        const afterMid = await db.get('SELECT summary_takes FROM rundown_topics WHERE id = ?', [midTopic]);
+        assert.strictEqual(Number(afterMid.summary_takes), 3, 'watermark advances only through the takes actually sent');
+        await db.run("UPDATE rundown_topics SET summary_at = '2026-12-17 09:00:00' WHERE id = ?", [midTopic]);
+        const oneNew = await desk.staleTopics(20, topicNow);
+        assert.ok(!oneNew.some((r) => Number(r.id) === midTopic), 'one mid-call take waits for a second new take');
+        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+            VALUES (?, ?, ?, 12, 13, 'After call take', 'After call take', NULL, 4, '[]', NULL, '2026-12-17 12:00:01', 'live')`, [streamId, user.id, midTopic]);
+        const twoNew = await desk.staleTopics(20, topicNow);
+        assert.ok(twoNew.some((r) => Number(r.id) === midTopic), 'two uncovered takes make the topic due');
+
         // ── 3. Known topics: 20 most relevant, this streamer's recent first then newest ──
         await db.run('DELETE FROM rundown_topics');
         const topicBase = Date.parse('2026-12-17T23:00:00Z');
