@@ -395,6 +395,38 @@ const path = require('path');
     assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 2], 'the pause lands at zero and keeps the legitimate peak');
     engine.workers.delete(9606);
 
+    // A roster refresh must not overwrite a mute/unmute command that completed while the refresh awaited its roster.
+    {
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (9607, 950, ?, 'AI viewers mute refresh race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] }; };
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        const muteW = mkWorker(9607, bots.slice(0, 2));
+        engine.workers.set(9607, muteW);
+        await engine._syncAiViewerCount(muteW);
+        const origEnsureMute = roster.ensureRoster;
+        let muteDone = false;
+        roster.ensureRoster = async () => {
+            if (!muteDone) {
+                muteDone = true;
+                await engine.onModCommand(950, 9607, ['mute', '@bot1'], {});
+            }
+            return bots.slice(0, 2);
+        };
+        await engine.applyConfigForUser(950);
+        assert.deepStrictEqual(muteW.settings.runtime.muted, ['bot1'], 'the refresh keeps the mute completed during its roster load');
+        assert.strictEqual(engine.activeViewerCount(9607), 1, 'and the active count excludes the muted slot');
+        const mrow = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9607');
+        assert.strictEqual(Number(mrow.ai_viewer_count), 1, 'the saved count follows the muted roster');
+        roster.ensureRoster = origEnsureMute;
+        engine.workers.delete(9607);
+        engine.channelControl.delete(950);
+    }
+
     // An old worker generation cannot overwrite the current worker's count or leave a bogus peak.
     const oldWorker = mkWorker(9608, bots.slice(0, 2)); oldWorker.generation = 1;
     const currentWorker = mkWorker(9608, bots.slice(0, 1)); currentWorker.generation = 2;

@@ -401,14 +401,28 @@ class AiViewersEngineV3 {
             if (this.configGenerations.get(uid) !== generation) return;
             let nextBots = w.bots;
             try { nextBots = await roster.ensureRoster(userId, settings.roster_size); } catch { /* keep current roster */ }
-            // Fence at commit: a newer refresh owns the roster/count; a pause/resume completed while the roster was
-            // loading stays the authoritative state and is never overwritten by the refresh's stale snapshot.
+            // Fence at commit: a newer refresh owns the roster/count; a pause/resume or mute/unmute command completed
+            // (or still in flight) while the roster was loading stays authoritative and is never overwritten by the
+            // refresh's stale settings snapshot.
             if (this.configGenerations.get(uid) !== generation) return;
             if (w.stopped) continue;
-            const pausedAtCommit = this._pausedNow(uid, settings);
-            const commitSettings = pausedAtCommit && !(settings.runtime && settings.runtime.paused)
-                ? { ...settings, runtime: { ...(settings.runtime || {}), paused: true } }
-                : settings;
+            let commitBase = settings;
+            const ctrlCommit = this._control(uid);
+            if (ctrlCommit.seq !== seqBefore || ctrlCommit.pending > 0 || pendingBefore > 0) {
+                let latest = null;
+                try { latest = await settingsMod.getSettings(userId); } catch { /* keep the snapshot */ }
+                if (this.configGenerations.get(uid) !== generation) return;
+                if (w.stopped) continue;
+                const source = latest || settings;
+                const workerRuntime = w.settings && w.settings.runtime;
+                commitBase = workerRuntime
+                    ? { ...source, runtime: { ...(source.runtime || {}), ...workerRuntime } }
+                    : source;
+            }
+            const pausedAtCommit = this._pausedNow(uid, commitBase);
+            const commitSettings = pausedAtCommit && !(commitBase.runtime && commitBase.runtime.paused)
+                ? { ...commitBase, runtime: { ...(commitBase.runtime || {}), paused: true } }
+                : commitBase;
             w.cfg = cfg; w.settings = commitSettings; w.paused = pausedAtCommit; w.bots = nextBots;
             await this._syncAiViewerCount(w);
             if (!current()) return;
