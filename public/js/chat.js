@@ -3169,7 +3169,7 @@ function _chatEventOf(m) {
         const title = (meta && typeof meta.title === 'string' && meta.title) || (vod && vod[2]) || 'A broadcast';
         const vodId = Number((meta && meta.vod_id) || (/\/vod\/(\d+)/.exec(url) || [])[1]) || null;
         const thumb = meta && typeof meta.thumbnail_url === 'string' && /^https:\/\/openvibe\.media\/t\/[^?#\s]+$/.test(meta.thumbnail_url) ? meta.thumbnail_url : null;
-        return { kind: 'vod', id: m.id, name: vod ? vod[1] : 'A streamer', title, length: vod && vod[3] ? vod[3] : '', seconds: Number(meta && meta.duration) || 0, vodId, thumb, url, at, key: `vod:${url}` };
+        return { kind: 'vod', id: m.id, name: vod ? vod[1] : 'A streamer', title, length: vod && vod[3] ? vod[3] : '', seconds: Number(meta && meta.duration) || 0, vodId, thumb, resumed: Math.max(0, Number(meta && meta.resumed) || 0), url, at, key: `vod:${url}` };
     }
     return null;
 }
@@ -3330,7 +3330,8 @@ function _renderVodCard(ev, container, opts = {}) {
     const line = document.createElement('div');
     line.className = 'chat-ev-line';
     const who = document.createElement('b'); who.textContent = ev.name;
-    const what = document.createElement('span'); what.className = 'chat-ev-what'; what.textContent = 'saved a broadcast';
+    const what = document.createElement('span'); what.className = 'chat-ev-what';
+    what.textContent = ev.resumed > 0 ? `saved a broadcast · resumed ${ev.resumed}×` : 'saved a broadcast';
     line.append(who, what);
     const title = document.createElement('a');
     title.className = 'chat-ev-title';
@@ -3492,7 +3493,7 @@ function renderChatEventCard(ev, opts = {}) {
         what.textContent = here ? 'went live' : 'is live';
         line.append(who, what);
     } else if (ev.kind === 'vod') {
-        what.textContent = 'saved a broadcast';
+        what.textContent = ev.resumed > 0 ? `saved a broadcast · resumed ${ev.resumed}×` : 'saved a broadcast';
         line.append(who, what);
     } else {
         what.textContent = 'on The Rundown';
