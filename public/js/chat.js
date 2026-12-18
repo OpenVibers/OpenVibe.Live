@@ -2624,6 +2624,7 @@ function buildChatMessageEl(msg, opts = {}) {
         : '';
 
     // Stream source badge for global chat: show the STREAM TITLE (username fallback).
+    // This renderer is Live's classic chat (`/chat?classic=1`); the default `/chat` mounts OpenVibe.Chat's own app.
     // Live → click opens the live stream; offline → opens the streamer's channel.
     let streamBadge = widget ? (opts.prefixHtml || '') : '';
     if (isGlobal && !widget) {
@@ -2633,7 +2634,8 @@ function buildChatMessageEl(msg, opts = {}) {
             const chEsc = esc(srcUser);
             const ref = esc(msg.source_slug || msg.source_managed_id || '');
             if (msg.source_is_live) {
-                streamBadge = `<span class="chat-stream-badge chat-stream-badge-live" title="Live: ${label} — click to watch" data-channel="${chEsc}" data-ref="${ref}" onclick="hopToStreamSlot(this)"><span class="csb-t">${label}</span></span> `;
+                const liveHref = typeof channelPath === 'function' ? channelPath(srcUser, ref || null) : `/@${encodeURIComponent(srcUser)}${ref ? '/' + encodeURIComponent(ref) : ''}`;
+                streamBadge = `<a class="chat-stream-badge chat-stream-badge-live" href="${esc(liveHref)}" title="Live: ${label} — click to watch" data-channel="${chEsc}" data-ref="${ref}" onclick="return hopToStreamSlot(this,event)"><span class="csb-t">${label}</span></a> `;
             } else {
                 streamBadge = `<span class="chat-stream-badge" title="From ${chEsc} (offline) — open channel" data-channel="${chEsc}" onclick="navigate(channelPath(this.dataset.channel))"><span class="csb-t">${label}</span></span> `;
             }
@@ -4389,15 +4391,20 @@ function _chatHopWouldEndBroadcast() {
     return false;
 }
 
-function hopToStreamSlot(el) {
+function hopToStreamSlot(el, ev) {
+    // A modified click keeps the anchor's own behaviour (new tab/window).
+    if (ev && (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey)) return true;
     if (_chatHopWouldEndBroadcast()) {
         if (typeof toast === 'function') toast("You're live in this tab — stop your broadcast before switching streams", 'info');
-        return;
+        return false;
     }
     const ch = el && el.dataset ? el.dataset.channel : '';
     const ref = el && el.dataset ? el.dataset.ref : '';
-    if (!ch || typeof navigate !== 'function' || typeof channelPath !== 'function') return;
-    navigate(channelPath(ch, ref || null));
+    if (!ch || typeof channelPath !== 'function') return true;
+    // A live chip is a page change. The SPA router mounted the channel inside /chat (two page shells), so always navigate
+    // the document to the channel URL; this also gives middle-click/back the normal page behaviour.
+    window.location.assign(channelPath(ch, ref || null));
+    return false;
 }
 
 // Render a "Also live:" hop bar above the chat when the streamer has other live slots.
