@@ -23,7 +23,8 @@
  *      frames since the previous sample, and with one cooldown for as long as the viewer stays on.
  *   L. The player keeps one monitor for as long as the viewer session lives.
  *   M. A transport that has not shown a frame yet is starting, not frozen (12-17): its first frame has its own
- *      grace, and a freeze that begins before it is tagged, on the player and in the server's line.
+ *      grace, the telemetry says so while it runs and the server's own rule does not count it, and a freeze
+ *      that begins before it is tagged, on the player and in the server's line.
  *
  *   node test/viewer-health.test.js
  */
@@ -360,6 +361,9 @@ check('C2 a browser that reports nothing still sends a usable message', () => {
     assert.equal(msg.data.fresh, false, 'a picture that never froze is not a start-up');
     assert.equal(VH.buildTelemetry({ streamId: '7', stats: {}, fresh: true }).data.fresh, true,
         'a freeze that began before the first frame says so');
+    assert.equal(msg.data.starting, false, 'a transport that is not starting does not say so');
+    assert.equal(VH.buildTelemetry({ streamId: '7', stats: {}, starting: true }).data.starting, true,
+        'a transport inside its first-frame grace says so');
 });
 
 check('C3 how far behind live: the jitter-buffer sum over the frames it was counted for', () => {
@@ -514,6 +518,9 @@ check('E6 a telemetry payload from the browser is cleaned up before it is counte
     assert.equal(s.packetsLost, 3);
     assert.equal(s.codec.length, 32, 'a long codec name is cut');
     assert.equal(s.freezeCount, null);
+    assert.equal(s.starting, false, 'only a real true says a transport is starting');
+    assert.equal(viewerHealth.normalize({ starting: 'yes' }).starting, false);
+    assert.equal(viewerHealth.normalize({ starting: true }).starting, true);
 });
 
 check('E7 the server reads the same number, and a freeze says why the player was waiting', () => {
@@ -538,6 +545,36 @@ check('E7 the server reads the same number, and a freeze says why the player was
     assert.equal(measured.delayMs, 3000);
     assert.ok(measured.detail.includes('delayMs=3000'), measured.detail);
     assert.ok(measured.detail.includes('bufferMs=20'), 'next to the average since the stream started');
+});
+
+check('E8 a transport that is starting is not frozen: not the packet-free sample, not the first RTP without a frame', () => {
+    const tracker = new viewerHealth.ViewerTracker();
+    // A viewer joins: one sample before any video packet has arrived, then its first RTP with nothing decoded yet.
+    let seen = tracker.observe({ framesDecoded: 0, packetsReceived: 0, codec: 'video/H264', starting: false }, 1000);
+    assert.equal(seen.freeze, false, 'no packets yet: nothing to judge');
+    seen = tracker.observe({ framesDecoded: 0, packetsReceived: 40, codec: 'video/H264', starting: true }, 6000);
+    assert.equal(seen.freeze, false, 'the first packet-bearing sample is a start-up, not a freeze');
+    assert.equal(seen.first, false);
+    // Five seconds later nothing has been decoded and the player says its grace is over: now it is a freeze.
+    seen = tracker.observe({ framesDecoded: 0, packetsReceived: 80, codec: 'video/H264', starting: false }, 11000);
+    assert.equal(seen.freeze, true, 'a transport that never showed a frame is frozen once the grace is over');
+    assert.equal(seen.first, true);
+    assert.ok(seen.reason.includes('no new frame'));
+    // The frame arrives: the picture moves again and the freeze is over.
+    seen = tracker.observe({ framesDecoded: 30, packetsReceived: 120, codec: 'video/H264', starting: false }, 12000);
+    assert.equal(seen.freeze, false);
+
+    // A start-up that gets its frame inside the grace is never a freeze.
+    const quick = new viewerHealth.ViewerTracker();
+    quick.observe({ framesDecoded: 0, packetsReceived: 0, starting: false }, 1000);
+    assert.equal(quick.observe({ framesDecoded: 0, packetsReceived: 40, starting: true }, 6000).freeze, false);
+    assert.equal(quick.observe({ framesDecoded: 30, packetsReceived: 90, starting: false }, 8000).freeze, false, 'the first frame arrived');
+    assert.equal(quick.observe({ framesDecoded: 60, packetsReceived: 140, starting: false }, 13000).freeze, false);
+
+    // A player whose script predates the grace says nothing, and is judged as it always was (it counts the freeze itself).
+    const old = new viewerHealth.ViewerTracker();
+    old.observe({ framesDecoded: 0, packetsReceived: 0 }, 1000);
+    assert.equal(old.observe({ framesDecoded: 0, packetsReceived: 40 }, 6000).freeze, true);
 });
 
 // ── F: the server's keyframe asks, and what it answers when there is nothing to ask ────────
@@ -778,6 +815,30 @@ const { WebSocket } = require('ws');
             assert.equal(after.length, 2);
             assert.ok(after[1].includes('— the player saw the picture freeze |'), 'a freeze after the first frame is an ordinary one');
             assert.ok(after[1].includes('fresh=0'));
+        } finally {
+            console.log = realLog;
+            viewerHealth.reset();
+        }
+    });
+
+    check('G4 a viewer whose transport is still starting is neither logged nor counted', () => {
+        viewerHealth.reset();
+        const logged = [];
+        const realLog = console.log;
+        console.log = (...args) => { logged.push(args.join(' ')); };
+        try {
+            const ws = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: () => {} };
+            const client = { role: 'viewer', peerId: 'peer-7', streamId: 2836 };
+            const data = (packetsReceived, starting) => ({ data: { framesDecoded: 0, packetsReceived, codec: 'video/H264', starting } });
+            broadcastServer._handleSfuViewerTelemetry(ws, client, data(0, false), 1000);
+            broadcastServer._handleSfuViewerTelemetry(ws, client, data(40, true), 6000);
+            broadcastServer._handleSfuViewerTelemetry(ws, client, data(80, true), 11000);
+            assert.equal(logged.filter((l) => l.includes('froze on stream 2836')).length, 0, 'a start-up is not a freeze');
+            assert.equal(viewerHealth.streamFreezes(2836), 0);
+            // The grace is over and the first frame never came: now it is logged, once.
+            broadcastServer._handleSfuViewerTelemetry(ws, client, data(120, false), 16000);
+            assert.equal(logged.filter((l) => l.includes('froze on stream 2836')).length, 1);
+            assert.equal(viewerHealth.streamFreezes(2836), 1);
         } finally {
             console.log = realLog;
             viewerHealth.reset();
@@ -1227,6 +1288,23 @@ function hiddenRig({ framesMove }) {
         }
         assert.equal(r.mon.ladder.freezeCount, 2, 'the picture stops again');
         assert.equal(r.mon.ladder.lastFreezeFresh, false, 'and a freeze after the first frame is an ordinary one');
+    });
+
+    await checkAsync('K10 the telemetry tells the server while a transport is still starting', async () => {
+        const r = sourceRig();
+        r.mon.connected();
+        r.frames = 0;
+        for (let i = 0; i < 5; i++) await r.step(1000, { packets: 0 });
+        assert.equal(r.telemetry().data.starting, false, 'no video packet yet: there is nothing to start');
+        await r.step(1000, { packets: 50 });                    // its first packets
+        for (let i = 0; i < 4; i++) await r.step(1000, { packets: 50 });
+        assert.equal(r.mon.ladder.freezeCount, 0, 'still inside the first-frame grace');
+        assert.equal(r.telemetry().data.starting, true, 'the server is told this transport has not shown a frame yet');
+        await r.step(1000, { packets: 50 });                    // five seconds after its first packet
+        assert.equal(r.mon.ladder.freezeCount, 1);
+        assert.equal(r.mon.ladder.starting, false);
+        for (let i = 0; i < 4; i++) await r.step(1000, { packets: 50 });
+        assert.equal(r.telemetry().data.starting, false, 'the grace is over: the server judges it as it always did');
     });
 
     // ── L. The player: one monitor for as long as the viewer session lives (12-17) ──

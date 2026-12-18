@@ -15,6 +15,9 @@
  *     but the media is flowing, so the fault is in the decode or the display, not in the network;
  *   • the player's own freezeCount went up — the player saw it too.
  *
+ * A transport that has not shown a frame yet is starting, not frozen: the player gives its first frame five seconds from
+ * its first video packet and says so in its samples (`starting`), and the server's own rule does not count it meanwhile.
+ *
  * A freeze is logged once (one line: the stream, the peer, the codec) and counted, per stream and
  * per codec, so /metrics can show it as live_viewer_freezes_total{codec,hold} (hold says whether the
  * source was paused, black, gone or sending nothing at the time).
@@ -92,6 +95,8 @@ function normalize(sample) {
         hold: str(s.hold, 32),
         // The player's last freeze began before its transport showed a frame (a start-up that never got a first frame).
         fresh: s.fresh === true,
+        // The player's transport has not shown a frame yet and is inside its first-frame grace.
+        starting: s.starting === true,
     };
 }
 
@@ -149,7 +154,11 @@ class ViewerTracker {
         // No new frame — but are packets still arriving? If they are, the media flows and the
         // picture is stuck in the decoder (a lost keyframe, a decode hiccup). If they are not,
         // the network is the problem and the player recovers on its own.
-        if (pk !== null && ppk !== null && pk > ppk) {
+        // A transport that has not shown a frame yet is starting, not frozen: the player gives its first frame five
+        // seconds from its first video packet and says so. This rule must not count what the player is waiting out — its
+        // silence is measured from the previous sample, which on the first packet-bearing sample is already the whole
+        // telemetry interval (12-17: a start-up that took longer than 2 s was logged and counted as a freeze).
+        if (!s.starting && pk !== null && ppk !== null && pk > ppk) {
             const silent = now - (this.lastFrameAt || prev.at);
             if (silent >= FREEZE_MS) {
                 out.freeze = true;

@@ -127,6 +127,13 @@
             get hasFrame() { return hasFrame; },
             /** The last freeze began on a transport that had not shown a frame yet (its first frame never came in time). */
             get lastFreezeFresh() { return lastFreezeFresh; },
+            /**
+             * This transport has not shown a frame yet and is inside its first-frame grace: starting, not frozen (the rule
+             * tick() waits on). The telemetry carries it, so the server does not count what the player is waiting out.
+             */
+            get starting() {
+                return connected && !held && !hasFrame && firstPacketAt !== null && now() - firstPacketAt < th.firstFrameMs;
+            },
             get stalledFor() { return now() - lastFrameAt; },
             get held() { return held; },
             get holdReason() { return holdReason; },
@@ -343,7 +350,7 @@
     }
 
     /** A telemetry message, ready to be sent over the signaling websocket. */
-    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null, fresh = false }) {
+    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null, fresh = false, starting = false }) {
         return {
             type: 'sfu-viewer-telemetry',
             streamId: str(streamId, 32),
@@ -359,6 +366,9 @@
                 hold: str(hold, 32),
                 // The last freeze began before this transport showed a frame (a start-up that never got its first frame).
                 fresh: !!fresh,
+                // This transport has not shown a frame yet and is inside its first-frame grace: the server must not count
+                // it as frozen while it waits.
+                starting: !!starting,
                 at: Date.now(),
             },
         };
@@ -725,6 +735,7 @@
                 hold: holdReason,
                 delayMs: lastDelayMs,
                 fresh: ladder.lastFreezeFresh,
+                starting: ladder.starting,
             });
             try { opts.send(t); } catch { /* the socket is gone; the ladder still runs */ }
         };
