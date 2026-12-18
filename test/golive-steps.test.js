@@ -51,7 +51,7 @@ const fn = (src, name) => {
 assert.ok(/await requestMediaPermissions\(\);\s*_goLiveMark\('perm'\);/.test(broadcast), 'permission');
 assert.ok(/const data = await api\('\/streams', \{[\s\S]{0,700}?\}\);\s*_goLiveMark\('create'\);/.test(broadcast), 'the stream on the server');
 assert.ok(/await buildBroadcastTabs\(streamData\.id\);\s*_goLiveMark\('tabs'\);/.test(broadcast), 'the tabs');
-assert.ok(/await startMediaCapture\(streamData\.id, \{ cameraId: createCamera, audioId: createAudio \}\);\s*\}\s*\/\/[^\n]*\n\s*syncBroadcastLiveButtonVisibility\(\);\s*_goLiveMark\('capture'\);/.test(broadcast), 'the camera and microphone');
+assert.ok(/await captureMediaInto\(pending, captureOpts\);\s*_goLiveMark\('capture'\);/.test(broadcast), 'the camera and microphone');
 assert.ok(/window\._goLiveStartedAt = performance\.now\(\);\s*window\._goLiveMarks = \{\};/.test(workspace), 'marks start empty on every Go live');
 
 // The server side: the line names each step, and nothing else gets in.

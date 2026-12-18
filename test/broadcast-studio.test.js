@@ -152,7 +152,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         s.tick();
         assert.strictEqual(s.calls.synced, 1, 'a stream appearing re-syncs the live buttons');
         const create = extract(bc, 'createNewStream');
-        assert.ok(/await startMediaCapture\(streamData\.id, \{ cameraId: createCamera, audioId: createAudio \}\);\s*\}\s*\/\/[^\n]*\n\s*syncBroadcastLiveButtonVisibility\(\);/.test(create), 'and again right after capture starts');
+        assert.ok(/wireMediaCapture\(streamData\.id\);\s*\/\/[^\n]*\n\s*syncBroadcastLiveButtonVisibility\(\);/.test(create), 'and again right after capture starts');
         assert.strictEqual((bc.match(/function syncBroadcastLiveButtonVisibility\(/g) || []).length, 1, 'defined once');
     });
 

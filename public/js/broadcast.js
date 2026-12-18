@@ -1539,7 +1539,11 @@ function _syncBrowserSourceUI() {
 }
 
 /* ── Create New Stream ───────────────────────────────────────── */
-async function createNewStream() {
+/**
+ * Go live. `accept` is what the streamer already chose when the camera gave nothing: 'sound-only' or 'no-picture'.
+ * A browser stream opens its camera or screen first and makes the stream only once there is a picture to send.
+ */
+async function createNewStream(accept = null) {
     const title = document.getElementById('bc-title')?.value.trim();
     const description = document.getElementById('bc-description')?.value.trim() || '';
     const method = broadcastState.selectedMethod;
@@ -1601,6 +1605,43 @@ async function createNewStream() {
     console.log('[Broadcast] Screen-share devices — mic:', screenMicEnabled ? screenAudio : 'off',
                 '| camera:', screenCamEnabled ? screenCamera : 'off');
 
+    // A browser stream: the picture comes first. The camera or the screen is opened and checked before anything
+    // is made on the server, so nobody is told a stream is live, and no viewer waits for a broadcaster, until there is
+    // something to send. A camera that gives nothing says so here, with what can be pressed.
+    let pending = null;
+    if (isBrowserStream) {
+        const soundOnly = accept === 'sound-only';
+        broadcastState.settings.screenShare = isScreenMode;
+        saveBroadcastSettings();
+        pending = createStreamState(null);
+        pending._cameraOverlayEnabled = isScreenMode && screenCamEnabled;
+        pending._soundOnly = soundOnly;   // stays with the stream when its media is opened again (a recovery)
+        const captureOpts = isScreenMode
+            ? { audioId: screenMicEnabled ? screenAudio : null, cameraId: screenCamEnabled ? screenCamera : null, skipMic: !screenMicEnabled, deferOverlay: true }
+            : { cameraId: createCamera, audioId: createAudio, soundOnly };
+        try {
+            await captureMediaInto(pending, captureOpts);
+            _goLiveMark('capture');
+        } catch (e) {
+            _releaseCapture(pending);
+            _goLiveMediaProblem({ error: e, mode: _goLiveCaptureMode(accept) });
+            return;
+        }
+        const mode = _goLiveCaptureMode(accept);   // what was really opened (a phone asked for a screen gets its camera)
+        const verdict = await _bcMediaVerdict(pending);
+        if (!_bcVerdictAccepted(verdict, accept)) {
+            const audio = pending.localStream && pending.localStream.getAudioTracks()[0];
+            const sound = !!audio && audio.readyState === 'live';
+            _releaseCapture(pending);
+            _goLiveMediaProblem({ verdict, mode, sound });
+            return;
+        }
+        // Camera and microphone were both asked for and the microphone is not there: the picture goes out, and says so.
+        const mic = pending.localStream && pending.localStream.getAudioTracks()[0];
+        if (mode === 'camera' && !(mic && mic.readyState === 'live')) toast('Your microphone did not start, so the stream goes out without sound', 'warning');
+        if (typeof _glShowFix === 'function') _glShowFix(null, { box: 'gl-golive-fix' });   // the picture is there: an old warning goes
+    }
+
     let _diagStreamId = null; // captured in catch for diagnostic logging
     try {
         const selectedManagedStream = document.getElementById('bc-managed-stream')?.value;
@@ -1628,8 +1669,9 @@ async function createNewStream() {
         }
         _diagStreamId = streamData?.id;
 
-        // Create per-stream state
-        const ss = createStreamState(streamData);
+        // Per-stream state: the camera or screen opened above is already in it
+        const ss = pending || createStreamState(streamData);
+        ss.streamData = streamData;
         ss.startedAt = new Date().toISOString();
         broadcastState.streams.set(streamData.id, ss);
         broadcastState.activeStreamId = streamData.id;
@@ -1651,34 +1693,15 @@ async function createNewStream() {
         _goLiveMark('tabs');
 
         if (isBrowserStream) {
-            // Set screen share mode before media capture
-            if (isScreenMode) {
-                broadcastState.settings.screenShare = true;
-                ss._cameraOverlayEnabled = screenCamEnabled;
-                saveBroadcastSettings();
-            } else {
-                broadcastState.settings.screenShare = false;
-                saveBroadcastSettings();
-            }
-
             showBrowserBroadcast(); _bcOptional(populateDeviceLists, populateTTSVoices, syncSettingsUI);
             _syncScreenShareUI();
             ensureBroadcastChat(streamData.id);
 
-            if (isScreenMode) {
-                // Screen share capture options
-                const captureOpts = {
-                    audioId: screenMicEnabled ? screenAudio : null,
-                    cameraId: screenCamEnabled ? screenCamera : null,
-                    skipMic: !screenMicEnabled,
-                };
-                await startMediaCapture(streamData.id, captureOpts);
-            } else {
-                await startMediaCapture(streamData.id, { cameraId: createCamera, audioId: createAudio });
-            }
+            // The camera bubble on a screen share: now that the stream's row exists, so it can be a stream of its own.
+            if (isScreenMode && ss._cameraOverlayEnabled) await captureScreenCameraOverlay(ss, { cameraId: screenCamEnabled ? screenCamera : null });
+            wireMediaCapture(streamData.id);
             // The live view showed before the camera started, which hid the camera buttons.
             syncBroadcastLiveButtonVisibility();
-            _goLiveMark('capture');
 
             connectSignaling(streamData.id);
             maybeStartRsRestream(streamData.id);
@@ -1736,6 +1759,8 @@ async function createNewStream() {
                 ..._goLiveDiag(),
             }),
         }).catch(() => {});
+        // The camera or screen opened above: the row was not made, or cleanupStream has just stopped it
+        if (pending) _releaseCapture(pending);
         // Clean up the orphaned stream state and server record if stream was created
         if (_diagStreamId) {
             cleanupStream(_diagStreamId);
@@ -2556,13 +2581,7 @@ async function _bcCameraLuma(track) {
             const so = x.srcObject;
             return so && typeof so.getVideoTracks === 'function' && so.getVideoTracks().includes(track) && x.readyState >= 2 && x.videoWidth > 0;
         });
-        if (!v) return null;
-        try {
-            const c = document.createElement('canvas'); c.width = 32; c.height = 18;
-            const g = c.getContext('2d', { willReadFrequently: true });
-            g.drawImage(v, 0, 0, 32, 18);
-            return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
-        } catch { return null; }
+        return _bcVideoLuma(v);
     }
     try {
         const grab = new ImageCapture(track).grabFrame();
@@ -2575,6 +2594,17 @@ async function _bcCameraLuma(track) {
         return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
     } catch { return null; }
 }
+/** Read pixels from the same already-decoded frame used for the readiness check. */
+function _bcVideoLuma(video) {
+    if (!_bcProbeHasFrame(video)) return null;
+    try {
+        const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+        const g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(video, 0, 0, 32, 18);
+        return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
+    } catch { return null; }
+}
+
 /** A frame's pixels (RGBA) → { mean, p90, p95 } of their brightness, 0-255. */
 function _bcLumaStats(px) {
     const v = [];
@@ -3441,16 +3471,48 @@ function _buildDisplayMediaConstraints(resolution) {
 }
 
 /**
+ * Is this the browser's final answer, whatever else is asked of the camera? A refusal, an unanswered prompt or no camera
+ * API at all: asking again three more ways only delays what the streamer is told (12-13, savita on Android: five go-lives
+ * each spent 1 m 45 s on retries while the stream was already "live" with no picture).
+ */
+function _cameraAnswerIsFinal(err) {
+    const name = err && err.name;
+    return name === 'NotAllowedError' || name === 'SecurityError' || name === 'NotSupportedError' || name === 'TimeoutError';
+}
+
+/**
+ * Is the camera busy (another app has it, or it was only just let go)? A combined request is answered the same however
+ * it is asked: only the picture and the sound on their own can still open, so those are what is tried next (12-17).
+ */
+function _cameraAnswerIsBusy(err) {
+    const name = err && err.name;
+    return name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError';
+}
+
+/**
  * Start media capture for a specific stream.
  * @param {number} streamId
  * @param {object} [opts] - Optional device overrides
  * @param {string} [opts.cameraId] - Camera device ID (overrides global setting)
  * @param {string} [opts.audioId] - Audio device ID (overrides global setting)
  */
+
 async function startMediaCapture(streamId, opts = {}) {
     const ss = getStreamState(streamId);
     if (!ss) return;
+    await captureMediaInto(ss, opts);
+    wireMediaCapture(streamId);
+}
+
+/**
+ * Open the camera or the screen into `ss` (`ss.localStream`, and what goes with it: the screen, the microphone, the
+ * mixer). Nothing here needs the stream's row on the server: going live opens the picture first and makes the stream
+ * only once there is one to send (12-17, the X8 audit: 15 streams in a week were rows with no media at all, some of
+ * them live for 1 m 48 s while viewers waited for a broadcaster who never came).
+ */
+async function captureMediaInto(ss, opts = {}) {
     const s = broadcastState.settings;
+    const soundOnly = !!opts.soundOnly || !!(ss && ss._soundOnly);   // the streamer's own choice stays with the stream
     const forceCamera = opts.cameraId || s.forceCamera;
     const forceAudio = (opts.skipMic) ? null : (opts.audioId || s.forceAudio);
     const res = BROADCAST_RES_SIZES[getBroadcastResolution()] || BROADCAST_RES_SIZES['720'];
@@ -3516,28 +3578,31 @@ async function startMediaCapture(streamId, opts = {}) {
 
         // Get mic audio separately (unless skipped). Desktop audio comes from getDisplayMedia.
         let micStream = null;
+        let relaxedMic = false;
         if (forceAudio !== null) {
             audioConstraints = buildAudioConstraints(s, forceAudio); // uses exact for explicit devices
             try {
                 micStream = await _getUserMediaWithTimeout({ audio: audioConstraints, video: false });
-                // Verify the browser attached the requested mic
-                if (forceAudio && forceAudio !== 'default') {
-                    const appliedMic = micStream.getAudioTracks()[0]?.getSettings?.().deviceId;
-                    if (appliedMic && appliedMic !== forceAudio) {
-                        console.warn('[Broadcast] Screen share mic mismatch: requested', forceAudio, 'got', appliedMic);
-                        _warnDeviceMismatch('mic');
-                    }
-                }
             } catch (micErr) {
                 // Exact constraint rejected — retry soft
                 if ((micErr.name === 'OverconstrainedError' || micErr.name === 'NotFoundError') && forceAudio && forceAudio !== 'default') {
                     try {
                         const softAudio = buildAudioConstraints(s, forceAudio, { soft: true });
                         micStream = await _getUserMediaWithTimeout({ audio: softAudio, video: false });
-                        _warnDeviceMismatch('mic');
-                    } catch { micStream = null; }
-                } else {
-                    micStream = null;
+                        relaxedMic = true;
+                    } catch { /* screen sharing can continue without a microphone */ }
+                }
+            }
+        }
+        if (micStream) {
+            // Own the newly opened mic before diagnostics or Web Audio setup can fail.
+            ss._micStream = micStream;
+            if (relaxedMic) _warnDeviceMismatch('mic');
+            else if (forceAudio && forceAudio !== 'default') {
+                const appliedMic = micStream.getAudioTracks()[0]?.getSettings?.().deviceId;
+                if (appliedMic && appliedMic !== forceAudio) {
+                    console.warn('[Broadcast] Screen share mic mismatch: requested', forceAudio, 'got', appliedMic);
+                    _warnDeviceMismatch('mic');
                 }
             }
         }
@@ -3550,58 +3615,18 @@ async function startMediaCapture(streamId, opts = {}) {
         const screenAudioTracks = screenStream.getAudioTracks();
         _ensureAudioMixer(ss);
         if (screenAudioTracks.length > 0) _mixSetSource(ss, 'desktop', new MediaStream(screenAudioTracks));
-        if (micStream) { _mixSetSource(ss, 'mic', micStream); ss._micStream = micStream; }
+        if (micStream) _mixSetSource(ss, 'mic', micStream);
         const finalAudioTrack = _mixOutputTrack(ss);
 
-        // If camera overlay is enabled, capture camera too and composite onto canvas
-        if (ss._cameraOverlayEnabled) {
-            let camStream;
-            try {
-                const camConstraints = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() } };
-                if (forceCamera && forceCamera !== 'default') camConstraints.deviceId = { exact: forceCamera };
-                camStream = await _getUserMediaWithTimeout({ video: camConstraints, audio: false });
-            } catch (err) {
-                // Exact overlay camera constraint rejected — retry soft
-                if ((err.name === 'OverconstrainedError' || err.name === 'NotFoundError') && forceCamera && forceCamera !== 'default') {
-                    try {
-                        const softCam = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() }, deviceId: forceCamera };
-                        camStream = await _getUserMediaWithTimeout({ video: softCam, audio: false });
-                        _warnDeviceMismatch('camera');
-                    } catch { camStream = null; }
-                } else {
-                    console.warn('[Broadcast] Camera overlay failed, proceeding without:', err.message);
-                    camStream = null;
-                }
-            }
-            ss._cameraOverlayStream = camStream;
-
-            if (camStream && window.OVCamPip && OVCamPip.wanted(ss) && await OVCamPip.prepare(ss)) {
-                // The camera as a stream of its own (broadcast-cam-pip.js): the screen share goes out alone, and the camera
-                // goes live on its own slot, this slot's picture-in-picture, with its own VOD. When its slot or its
-                // go-live fails (prepare), it is drawn into the screen share below, as before.
-                const combined = new MediaStream();
-                screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
-                if (finalAudioTrack) combined.addTrack(finalAudioTrack);
-                ss.localStream = combined;
-                ss._cameraOverlayStream = null;   // OVCamPip owns it now, and stops it
-                OVCamPip.start(ss, camStream);
-            } else if (camStream) {
-                _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudioTrack, res);
-            } else {
-                // Camera not available — screen-only
-                const combined = new MediaStream();
-                screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
-                if (finalAudioTrack) combined.addTrack(finalAudioTrack);
-                ss.localStream = combined;
-            }
-        } else {
-            // Screen share without camera overlay (a camera that was its own stream ends with it)
-            if (window.OVCamPip) OVCamPip.stop(streamId);
-            const combined = new MediaStream();
-            screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
-            if (finalAudioTrack) combined.addTrack(finalAudioTrack);
-            ss.localStream = combined;
-        }
+        // The screen and the sound are in. A camera bubble is added once the stream's row exists, because its own
+        // picture-in-picture stream is made from it: captureScreenCameraOverlay(ss, opts), below.
+        const combined = new MediaStream();
+        screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
+        if (finalAudioTrack) combined.addTrack(finalAudioTrack);
+        ss.localStream = combined;
+        // Without a camera overlay, a camera that was its own stream ends with this one.
+        if (!ss._cameraOverlayEnabled && window.OVCamPip) OVCamPip.stop(ss.streamData && ss.streamData.id);
+        if (ss._cameraOverlayEnabled && !opts.deferOverlay) await captureScreenCameraOverlay(ss, opts);
     } else {
         // Hoist these so post-capture verification below can see them regardless of
         // which inner branch ran (micOnly / cameraOnly / standard).
@@ -3609,10 +3634,12 @@ async function startMediaCapture(streamId, opts = {}) {
         let hasExplicitAudio  = forceAudio  && forceAudio  !== 'default' && forceAudio !== null;
         let _captureFellBack = false;
         // Mic-only and camera-only open their own: a preview handed over at Go live is let go first (12-13).
-        if ((s.micOnly || s.cameraOnly) && window._glHandoff) _takeGoLiveHandoff({ hasExplicitCamera: true, forceCamera: null });
+        if ((s.micOnly || s.cameraOnly || soundOnly) && window._glHandoff) _takeGoLiveHandoff({ hasExplicitCamera: true, forceCamera: null });
 
         // ── Mic-only mode: audio only, generate a placeholder video canvas ──
-        if (s.micOnly) {
+        // (also the streamer's own choice, "go live with sound only", when the camera could not be opened: it stays with
+        // the stream, so that a later re-capture is sound only too)
+        if (s.micOnly || soundOnly) {
             audioConstraints = buildAudioConstraints(s, forceAudio);
             try {
                 const audioStream = await _getUserMediaWithTimeout({ video: false, audio: audioConstraints });
@@ -3646,7 +3673,7 @@ async function startMediaCapture(streamId, opts = {}) {
                 ss._micOnlyCanvas = canvas;  // keep reference to prevent GC
             } catch (e) {
                 console.error('[Broadcast] Mic-only capture failed:', e.message);
-                throw new Error('Could not access microphone for audio-only mode');
+                throw e;   // the browser's own error: its name is what the streamer's words are chosen from
             }
         // ── Camera-only mode: video only, no microphone ──
         } else if (s.cameraOnly) {
@@ -3663,7 +3690,7 @@ async function startMediaCapture(streamId, opts = {}) {
                 try {
                     ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: false });
                 } catch (e2) {
-                    throw new Error('Could not access camera for video-only mode');
+                    throw e2;
                 }
             }
         // ── Standard camera + mic mode ──
@@ -3681,9 +3708,12 @@ async function startMediaCapture(streamId, opts = {}) {
         // preview had just let go of hung or failed on some phones).
         const handed = _takeGoLiveHandoff({ forceCamera, forceAudio, hasExplicitCamera, hasExplicitAudio });
         if (handed) { ss.localStream = handed; ss._cameraHandedOver = true; }
+        const tried = [];   // every answer the browser gave, for the report when nothing opens
         if (!ss.localStream) try {
             ss.localStream = await _getUserMediaWithTimeout({ video: videoConstraints, audio: audioConstraints });
         } catch (firstErr) {
+            tried.push(firstErr);
+            if (_cameraAnswerIsFinal(firstErr)) throw firstErr;
             // If exact constraint was the cause (OverconstrainedError / NotFoundError), relax and warn
             const isExactFail = firstErr.name === 'OverconstrainedError' || firstErr.name === 'NotFoundError';
             if (isExactFail && (hasExplicitCamera || hasExplicitAudio)) {
@@ -3695,38 +3725,49 @@ async function startMediaCapture(streamId, opts = {}) {
                 const softAudio = buildAudioConstraints(s, forceAudio, { soft: true });
                 try {
                     ss.localStream = await _getUserMediaWithTimeout({ video: softVideo, audio: softAudio });
-                } catch { /* fall through to facingMode fallback below */ }
-            }
-            if (!ss.localStream) {
-            // Fallback 1: drop deviceId, use facingMode (common mobile fix)
-            console.warn('[Broadcast] getUserMedia failed, trying facingMode fallback:', firstErr.message);
-            try {
-                const fallbackVideo = { facingMode: 'user', width: { ideal: res.w }, height: { ideal: res.h } };
-                const fallbackAudio = buildAudioConstraints(s, 'default', { soft: true });
-                ss.localStream = await _getUserMediaWithTimeout({ video: fallbackVideo, audio: fallbackAudio });
-            } catch (secondErr) {
-                // Fallback 2: bare minimum — just {video: true, audio: true}
-                console.warn('[Broadcast] facingMode fallback failed, trying bare minimum:', secondErr.message);
-                try {
-                    ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: true });
-                } catch (thirdErr) {
-                    // Fallback 3: video and audio separately
-                    console.warn('[Broadcast] Combined bare failed, trying separate:', thirdErr.message);
-                    let vStream, aStream, lastErr = thirdErr;
-                    try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch (e) { lastErr = e; }
-                    try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch (e) { lastErr = e; }
-                    // The browser's own reasons ride along (12-13: the report said only "Could not access any camera"),
-                    // and the words people see follow the real one (blocked, busy, not found).
-                    if (!vStream && !aStream) throw Object.assign(new Error('Could not access any camera or microphone'), {
-                        name: (lastErr && lastErr.name) || 'Error',
-                        causes: [firstErr, secondErr, thirdErr, lastErr].filter(Boolean).map((e) => `${e.name || 'Error'}: ${String(e.message || '').slice(0, 120)}`),
-                    });
-                    ss.localStream = new MediaStream();
-                    if (vStream) vStream.getTracks().forEach(t => ss.localStream.addTrack(t));
-                    if (aStream) aStream.getTracks().forEach(t => ss.localStream.addTrack(t));
+                } catch (softErr) {
+                    tried.push(softErr);
+                    if (_cameraAnswerIsFinal(softErr)) throw softErr;   // the prompt can come on the retry: that is the answer
                 }
             }
-            } // end if (!ss.localStream)
+            // A busy camera answers a combined request the same however it is asked: go straight to the picture and the
+            // sound on their own (12-17).
+            if (!ss.localStream && !_cameraAnswerIsBusy(tried[tried.length - 1])) {
+                // Fallback 1: drop deviceId, use facingMode (common mobile fix)
+                console.warn('[Broadcast] getUserMedia failed, trying facingMode fallback:', firstErr.message);
+                try {
+                    const fallbackVideo = { facingMode: 'user', width: { ideal: res.w }, height: { ideal: res.h } };
+                    const fallbackAudio = buildAudioConstraints(s, 'default', { soft: true });
+                    ss.localStream = await _getUserMediaWithTimeout({ video: fallbackVideo, audio: fallbackAudio });
+                } catch (secondErr) {
+                    tried.push(secondErr);
+                    if (_cameraAnswerIsFinal(secondErr)) throw secondErr;
+                    // Fallback 2: bare minimum — just {video: true, audio: true}
+                    console.warn('[Broadcast] facingMode fallback failed, trying bare minimum:', secondErr.message);
+                    try {
+                        ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: true });
+                    } catch (thirdErr) {
+                        tried.push(thirdErr);
+                        if (_cameraAnswerIsFinal(thirdErr)) throw thirdErr;
+                    }
+                }
+            }
+            if (!ss.localStream) {
+                // Fallback 3: video and audio separately
+                console.warn('[Broadcast] Combined capture failed, trying separate:', tried[tried.length - 1].message);
+                let vStream = null, aStream = null, lastErr = tried[tried.length - 1];
+                try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch (e) { lastErr = e; tried.push(e); }
+                try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch (e) { lastErr = e; tried.push(e); }
+                // The browser's own reasons ride along (12-13: the report said only "Could not access any camera"),
+                // and the words people see follow the real one (blocked, busy, not found).
+                if (!vStream && !aStream) throw Object.assign(new Error('Could not access any camera or microphone'), {
+                    name: (lastErr && lastErr.name) || 'Error',
+                    causes: tried.filter(Boolean).map((e) => `${e.name || 'Error'}: ${String(e.message || '').slice(0, 120)}`),
+                });
+                ss.localStream = new MediaStream();
+                if (vStream) vStream.getTracks().forEach(t => ss.localStream.addTrack(t));
+                if (aStream) aStream.getTracks().forEach(t => ss.localStream.addTrack(t));
+            }
         }
         } // end standard camera+mic mode
 
@@ -3756,7 +3797,60 @@ async function startMediaCapture(streamId, opts = {}) {
             }
         }
     }
+}
 
+/**
+ * The camera on a screen share: a stream of its own (broadcast-cam-pip.js) or drawn into the picture. The screen goes
+ * out alone when the camera cannot be opened, and the streamer is told.
+ */
+async function captureScreenCameraOverlay(ss, opts = {}) {
+    const forceCamera = opts.cameraId || broadcastState.settings.forceCamera;
+    const res = BROADCAST_RES_SIZES[getBroadcastResolution()] || BROADCAST_RES_SIZES['720'];
+    const screenStream = ss._screenStream;
+    if (!screenStream) return;
+    const screenTrack = screenStream.getVideoTracks()[0];
+    const finalAudioTrack = _mixOutputTrack(ss);
+    let camStream;
+    try {
+        const camConstraints = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() } };
+        if (forceCamera && forceCamera !== 'default') camConstraints.deviceId = { exact: forceCamera };
+        camStream = await _getUserMediaWithTimeout({ video: camConstraints, audio: false });
+    } catch (err) {
+        // Exact overlay camera constraint rejected — retry soft
+        if ((err.name === 'OverconstrainedError' || err.name === 'NotFoundError') && forceCamera && forceCamera !== 'default') {
+            try {
+                const softCam = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() }, deviceId: forceCamera };
+                camStream = await _getUserMediaWithTimeout({ video: softCam, audio: false });
+                _warnDeviceMismatch('camera');
+            } catch { camStream = null; }
+        } else {
+            console.warn('[Broadcast] Camera overlay failed, proceeding without:', err.message);
+            camStream = null;
+        }
+    }
+    ss._cameraOverlayStream = camStream;
+
+    if (camStream && window.OVCamPip && OVCamPip.wanted(ss) && await OVCamPip.prepare(ss)) {
+        // The camera as a stream of its own (broadcast-cam-pip.js): the screen share goes out alone, and the camera
+        // goes live on its own slot, this slot's picture-in-picture, with its own VOD. When its slot or its
+        // go-live fails (prepare), it is drawn into the screen share below, as before.
+        const combined = new MediaStream();
+        screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
+        if (finalAudioTrack) combined.addTrack(finalAudioTrack);
+        ss.localStream = combined;
+        ss._cameraOverlayStream = null;   // OVCamPip owns it now, and stops it
+        OVCamPip.start(ss, camStream);
+    } else if (camStream) {
+        _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudioTrack, res);
+    } else {
+        toast('Your camera could not be turned on: the screen goes out without it', 'warning');
+    }
+}
+
+/** Wire what captureMediaInto opened to the stream that now exists: gain, recovery, the frame watchdog, the preview. */
+function wireMediaCapture(streamId) {
+    const ss = getStreamState(streamId);
+    if (!ss) return;
     optimizeOutgoingStream(streamId);
     applyManualGain(streamId);
     attachLocalStreamRecoveryHandlers(streamId);
@@ -3777,6 +3871,206 @@ async function startMediaCapture(streamId, opts = {}) {
         }
     }
     updateBroadcastMobileChatFab();
+}
+
+/** A fresh video sink proves a frame reached playback; track state and metadata alone do not. */
+function _bcProbeHasFrame(probe) {
+    return !!(probe && probe.readyState >= 2 && probe.videoWidth > 0 && probe.videoHeight > 0);
+}
+
+function _bcCloseFrameProbe(probe) {
+    if (!probe) return;
+    try { probe.pause(); } catch { /* */ }
+    probe.srcObject = null;   // the capture stream owns the track; do not stop it on a successful probe
+    probe.remove();
+}
+
+function _bcOpenFrameProbe(track) {
+    let probe = null;
+    try {
+        probe = document.createElement('video');
+        probe.muted = true;
+        probe.playsInline = true;
+        probe.setAttribute('aria-hidden', 'true');
+        probe.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none';
+        // Attach the same track to a muted inline sink, not a second camera or screen capture.
+        probe.srcObject = new MediaStream([track]);
+        document.body.append(probe);
+        probe.play()?.catch(() => {});   // a refused play still takes the same bounded readiness path
+        return probe;
+    } catch {
+        _bcCloseFrameProbe(probe);
+        return null;
+    }
+}
+
+function _bcTrackHasFrames(track, probe, timeoutMs = 3000) {
+    if (!probe) return Promise.resolve(false);
+    return new Promise((resolve) => {
+        let timer, poll;
+        const finish = (result) => {
+            clearTimeout(timer); clearInterval(poll);
+            resolve(result);
+        };
+        function check() {
+            if (track.readyState !== 'live') return finish(false);
+            // HAVE_CURRENT_DATA (not HAVE_METADATA) means a frame can be read from this playback sink.
+            if (!track.muted && track.enabled !== false && _bcProbeHasFrame(probe)) finish(true);
+        }
+        poll = setInterval(check, 80);
+        timer = setTimeout(() => finish(false), timeoutMs);
+        check();
+    });
+}
+
+/**
+ * What the camera or the screen really gives, once it is open: 'ok', or why there is no picture to send.
+ *   'sound-only'  no camera track, the microphone works
+ *   'ended'       the track ended (the screen share was stopped, the camera was taken)
+ *   'no-frames'   a track, but not one frame since it opened (a busy camera, a window that is hidden)
+ *   'black'       frames, all of them black (a covered lens, a virtual camera that is off)
+ *   'no-sound'    the microphone was the one asked for (an audio-only stream), and there is none
+ * A browser that cannot say (no frame to read) is never called black.
+ */
+async function _bcMediaVerdict(ss, { framesMs = 3000 } = {}) {
+    const stream = ss && ss.localStream;
+    const video = stream && stream.getVideoTracks()[0];
+    const audio = stream && stream.getAudioTracks()[0];
+    const live = (t) => !!t && t.readyState === 'live';
+    if (broadcastState.settings.micOnly || ss._soundOnly) return live(audio) ? 'ok' : 'no-sound';
+    if (!video) return live(audio) ? 'sound-only' : 'nothing';
+    if (!live(video)) return 'ended';
+    const probe = _bcOpenFrameProbe(video);
+    try {
+        if (!await _bcTrackHasFrames(video, probe, framesMs)) return live(video) ? 'no-frames' : 'ended';
+        if (broadcastState.settings.screenShare) return 'ok';
+        // Early camera frames may be dark; only diagnose black if three samples half a second apart agree.
+        for (let i = 0; i < 3; i++) {
+            if (!live(video)) return 'ended';
+            if (video.muted || !_bcProbeHasFrame(probe)) return 'no-frames';
+            const seen = _bcVideoLuma(probe);
+            if (seen == null || _bcLightOf(seen) !== 'black') return 'ok';
+            if (i < 2) await new Promise((r) => setTimeout(r, 500));
+        }
+        return 'black';
+    } finally {
+        _bcCloseFrameProbe(probe);
+    }
+}
+
+/** Did the streamer already say what to do about it? 'no-picture' accepts a confirmed black camera frame, never a missing frame. */
+function _bcVerdictAccepted(verdict, accept) {
+    if (verdict === 'ok') return true;
+    return accept === 'no-picture' && verdict === 'black';
+}
+
+/** Let go of whatever captureMediaInto opened, with no stream to clean up: every track stopped, the mixer closed. */
+function _releaseCapture(ss) {
+    if (!ss) return;
+    ss._suppressRecovery = true;
+    try { _cleanupComposite(ss); } catch { /* */ }
+    for (const stream of [ss.localStream, ss._screenStream, ss._micStream, ss._cameraOverlayStream]) {
+        try { stream && stream.getTracks().forEach((t) => t.stop()); } catch { /* */ }
+    }
+    try { _teardownAudioMixer(ss); } catch { /* */ }
+    ss.localStream = null; ss._screenStream = null; ss._micStream = null; ss._cameraOverlayStream = null;
+}
+
+/** What going live opens: 'screen', 'camera', 'camera_only' or 'mic_only' (the streamer's own choice, "sound only"). */
+function _goLiveCaptureMode(accept = null) {
+    const s = broadcastState.settings;
+    if (s.screenShare) return 'screen';
+    if (s.micOnly || accept === 'sound-only') return 'mic_only';
+    if (s.cameraOnly) return 'camera_only';
+    return 'camera';
+}
+
+/** Press Go Live again, with the streamer's choice: nothing (try again), 'sound-only' or 'no-picture'. */
+function _goLiveAgain(accept = null) {
+    if (typeof goLiveFromWorkspace === 'function') return goLiveFromWorkspace(accept || undefined);
+    return createNewStream(accept);
+}
+
+/**
+ * The camera or the screen gave nothing at Go live: say what happened and what can be pressed, and report it. No stream
+ * was made, so there is nothing to end. The words for a browser's own refusal are OVCapture's (explain); the ones for
+ * a camera or screen that opened and gave nothing are here. `mode` is what was asked for ('screen', 'camera',
+ * 'camera_only' or 'mic_only'): a go-live that asked for no camera is never told to pick another one.
+ */
+function _goLiveMediaProblem({ error = null, verdict = null, mode = 'camera', sound = false }) {
+    const screen = mode === 'screen';
+    const camera = mode === 'camera' || mode === 'camera_only';
+    const again = (label) => ({ label, primary: true, run: () => _goLiveAgain(null) });
+    const otherCamera = { label: 'Pick another camera', run: () => { if (typeof _glPreviewControl === 'function') _glPreviewControl('lens'); } };
+    const otherWays = { label: 'Use a screen or an app instead', run: () => { if (typeof _glOtherWays === 'function') _glOtherWays(); } };
+    const soundOnly = { label: 'Go live with sound only', run: () => _goLiveAgain('sound-only') };
+    const anyway = { label: 'Go live anyway', run: () => _goLiveAgain('no-picture') };
+    let fix = null;
+    let actions = [];
+    let preflight;   // how the "nothing is ready to send yet" line ends, when it is not the usual words
+    if (error) {
+        const instead = screen ? '' : (typeof GL_SCREEN_INSTEAD === 'string' ? GL_SCREEN_INSTEAD : '');
+        fix = window.OVCapture && typeof OVCapture.explain === 'function'
+            ? OVCapture.explain(error, mode, { instead })
+            : { title: _goLiveErrorWords(error), steps: ['Then press Go Live again.'] };
+        actions = screen ? [again('Pick a screen or window again')] : camera ? [again('Try again'), otherCamera, otherWays] : [again('Try again'), otherWays];
+        if (screen) preflight = 'Press Go Live again to pick a screen or window.';
+    } else if (screen) {
+        if (verdict === 'no-frames') {
+            fix = { title: 'The screen you picked is not sending a picture', steps: ['A window that is minimised or hidden may send nothing. Pick it again and keep it open until its picture arrives.'] };
+            actions = [again('Pick a screen or window again')];
+            preflight = 'Press Go Live again to pick another window.';
+        } else {
+            fix = { title: 'Screen sharing stopped before the stream started', steps: ['Press Pick a screen or window again, choose what to share, then press Share.'] };
+            actions = [again('Pick a screen or window again')];
+            preflight = 'Press Go Live again to pick a screen or window.';
+        }
+    } else if (verdict === 'sound-only') {
+        fix = { title: 'Your camera did not start, but your microphone is on', steps: ['Close anything else that uses the camera (a call, the Camera app, another tab), or open its cover.', 'Then press Try again.', 'Or go live with sound only: viewers hear you and see an Audio Only card.'] };
+        actions = [again('Try again'), otherCamera, soundOnly, otherWays];
+        preflight = 'Press Try again above, or go live with sound only.';
+    } else if (verdict === 'ended' || verdict === 'no-frames') {
+        fix = verdict === 'ended'
+            ? { title: 'Your camera stopped before the stream started', steps: ['Close anything else that uses the camera, then press Try again.'] }
+            : { title: 'Your camera is not sending a picture', steps: ['It opened, but no picture came. Close anything else that uses the camera, or check its cover, then press Try again.'] };
+        actions = [again('Try again'), otherCamera, ...(sound ? [soundOnly] : []), otherWays];
+        if (sound) preflight = 'Press Try again above, go live with sound only, or use a screen or an app instead.';
+    } else if (verdict === 'black') {
+        fix = { title: 'Your camera shows only black', steps: ['Check that the lens is not covered and that the camera is switched on.', 'Press Check again, or go live anyway if a black picture is what you want.'] };
+        actions = [again('Check again'), otherCamera, anyway];
+        preflight = 'Press Check again above, or go live anyway if a black picture is what you want.';
+    } else if (verdict === 'no-sound') {
+        fix = { title: 'Your microphone did not start', steps: ['Check that the microphone is allowed for this site and that nothing else is using it.', 'Then press Try again.'] };
+        actions = [again('Try again'), otherWays];
+    } else if (mode === 'camera_only') {
+        fix = { title: 'Your camera did not start', steps: ['Close anything else that uses the camera (a call, the Camera app, another tab), or open its cover.', 'Then press Try again.'] };
+        actions = [again('Try again'), otherCamera, otherWays];
+    } else {
+        fix = { title: 'Your camera and microphone did not start', steps: ['Press Try again. Still stuck? Reload this page, or try Chrome or Safari.'] };
+        actions = [again('Try again'), otherCamera, otherWays];
+    }
+    try {
+        fetch('/api/streams/diag-log', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({
+                stream_id: null,
+                error_name: verdict ? 'Media' : (error && error.name) || 'Error',
+                error_message: verdict || (error && error.message) || '',
+                causes: Array.isArray(error && error.causes) ? error.causes.slice(0, 6) : undefined,
+                method: broadcastState?.selectedMethod,
+                sub: broadcastState?.selectedWebRTCSub,
+                browser_source: broadcastState?.selectedBrowserSource,
+                ua: navigator.userAgent,
+                ..._goLiveDiag(),
+            }),
+        }).catch(() => {});
+    } catch { /* a report never stops anything */ }
+    const box = typeof _glShowFix === 'function' ? _glShowFix(fix, { box: 'gl-golive-fix', actions, preflight }) : false;
+    const shown = document.getElementById('gl-golive-fix');
+    if (shown) shown.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    else if (typeof toast === 'function') toast(fix.steps && fix.steps.length ? `${fix.title}. ${fix.steps[0]}` : fix.title, 'error');
+    return box;
 }
 
 function buildAudioConstraints(s, forceAudio, { soft = false } = {}) {
