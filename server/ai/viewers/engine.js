@@ -159,6 +159,30 @@ class AiViewersEngineV3 {
         if (killed) { await this._stopOwn(w, { fold: false }); return false; }
         return true;
     }
+    /** Pause intent for a worker: the synchronous channel command intent, else the persisted runtime. */
+    async _pausedFor(w) {
+        if (!w) return true;
+        const ctrl = this.channelControl.get(Number(w.userId));
+        if (ctrl && ctrl.paused === true) return true;
+        if (ctrl && ctrl.paused === false) return false;
+        try {
+            const current = await settingsMod.getSettings(w.userId);
+            if (current) return this._pausedNow(w.userId, current);
+        } catch { /* settings unreadable: fall through to the cached state */ }
+        return !!(w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused));
+    }
+    /** A stop/Kill/Pause fence for one worker, rechecked after awaits before any AI request or write. */
+    _aiGuard(w) {
+        return async () => {
+            if (!this._isCurrent(w)) return false;
+            if (await this._killActive()) return false;
+            if (!this._isCurrent(w)) return false;
+            if (await this._pausedFor(w)) return false;
+            if (!this._isCurrent(w)) return false;
+            const ctrl = this.channelControl.get(Number(w.userId));
+            return !(ctrl && ctrl.paused === true);
+        };
+    }
 
     // ── Lifecycle ─────────────────────────────────────────────
     _rosterSig(bots) {
@@ -619,16 +643,13 @@ class AiViewersEngineV3 {
             if (!await this._stillOwned(w)) return;
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
-            const allowed = async () => {
-                if (!this._isCurrent(w)) return false;
-                if (await this._killActive()) return false;
-                return this._isCurrent(w);
-            };
+            const allowed = this._aiGuard(w);
+            if (!await allowed()) return;
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
             });
-            if (!await this._stillOwned(w)) return;
+            if (!await this._stillOwned(w) || !await allowed()) return;
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
@@ -751,12 +772,10 @@ class AiViewersEngineV3 {
             heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
             seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
         ].filter(Boolean).join('\n\n');
-        const allowed = async () => {
-            if (!this._isCurrent(w)) return false;
-            if (await this._killActive()) return false;
-            return this._isCurrent(w);
-        };
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
+        const allowed = this._aiGuard(w);
+        const provider = await this._providerFor(w);
+        if (!await allowed()) return;
+        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
         if (!r || !r.text || !await allowed()) return;
         const text = poster.clean(r.text, s.max_words);
         const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
@@ -791,9 +810,11 @@ class AiViewersEngineV3 {
         const allowed = async () => {
             if (!w || w.foldDisabled) return false;
             if (requireCurrent && !this._isCurrent(w)) return false;
+            if (await this._pausedFor(w)) return false;
             if (await this._killActive()) return false;
             if (!w || w.foldDisabled) return false;   // a no-fold stop during the Kill read wins
             if (requireCurrent && !this._isCurrent(w)) return false;
+            if (await this._pausedFor(w)) return false;   // a Pause during the Kill read wins
             return true;
         };
         try {

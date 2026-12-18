@@ -867,6 +867,62 @@ const path = require('path');
         assert.strictEqual(providerRuns, 0, 'the provider request never starts after the preflight stop');
     }
 
+    // Pause intent blocks delayed AI dispatches: guard + actual tick and fast-reply paths.
+    {
+        const director = require('../server/ai/viewers/director');
+        const context = require('../server/ai/context');
+        const budget = require('../server/ai/viewers/budget');
+        const origPlan = director.plan, origQuick = director.quickReply;
+        const origStable = context.stablePrefix, origTail = context.volatileTail, origHeard = context.heardBlock, origSeen = context.seenBlock;
+        const origStatus = budget.status, origQuiet = settingsMod.isQuietNow, origGetNow = settingsMod.getSettings, origGetStreamNow = db.getStreamById;
+        const origVision = engine._maybeVision, origProviderForNow = engine._providerFor, origKillNow = engine._killActive, origPosterLogNow = poster.log;
+        let pausedNow = false, dispatches = { plan: 0, reply: 0 }, planCalls = 0, replyCalls = 0;
+        engine.channelControl.delete(950);
+        settingsMod.getSettings = async () => ({ runtime: { paused: pausedNow, muted: [] }, slots: {}, roster_size: 1 });
+        settingsMod.isQuietNow = () => false;
+        budget.status = async () => ({ mode: 'normal', active: true, reason: null });
+        context.stablePrefix = async () => ({ text: 'stable', at: Date.now() });
+        context.volatileTail = async () => ({ text: 'volatile', hash: 'h', delta: { memoryId: null, newChat: true }, threads: [], chatMaxId: 1 });
+        context.heardBlock = async () => ({ text: '', ageMs: null, count: 0 });
+        context.seenBlock = async () => ({ text: '', ageMs: null });
+        engine._maybeVision = async () => {};
+        engine._providerFor = async () => null;
+        engine._killActive = async () => false;
+        poster.log = async () => {};
+        director.plan = async ({ guard }) => { planCalls++; pausedNow = true; if (await guard()) { dispatches.plan++; return { plan: { lines: [], skip: true, notes: 'stub' }, usage: {}, cost: 0 }; } return null; };
+        director.quickReply = async ({ guard }) => { replyCalls++; pausedNow = true; if (await guard()) { dispatches.reply++; return { text: 'hi', usage: {}, cost: 0 }; } return null; };
+        const sw = mkWorker(9641, bots.slice(0, 1));
+        sw.settings = { runtime: { paused: false, muted: [] }, lines_per_tick: 1, react_to_scene_changes: false, react_to_sounds: false,
+            director_interval_sec: 20, idle_interval_sec: 60, max_words: 18, mention_fast_path_sec: 6, vision_policy: 'off',
+            thread_idle_close_sec: 240, max_thread_turns: 6, quiet_allow_replies: true };
+        Object.assign(sw, { tickTimer: null, foldTimer: null, lastTickAt: 0, lastVolatileHash: null, lastChatId: 0, lastSeenMemoryId: null,
+            nextTickAt: Date.now() + 60000, lastSkipLogAt: Date.now(), lastRealInputAt: Date.now(),
+            intents: [{ kind: 'streamer', text: 'hello', soft: false, at: Date.now() }] });
+        sw.stream = { id: 9641, user_id: 950, is_live: 1, protocol: 'rtmp' };
+        db.getStreamById = async (id) => id === 9641 ? sw.stream : null;
+        engine.workers.set(9641, sw);
+        const guard = engine._aiGuard(sw);
+        assert.strictEqual(await guard(), true, 'guard passes while running');
+        pausedNow = true;
+        assert.strictEqual(await guard(), false, 'persisted Pause blocks the guard');
+        pausedNow = false;
+        engine.channelControl.set(950, { paused: true, seq: 1, pending: 0 });
+        assert.strictEqual(await guard(), false, 'synchronous Pause intent blocks the guard before its settings write');
+        engine.channelControl.delete(950);
+        await engine._tick(sw);
+        assert.strictEqual(planCalls, 1, 'the tick reached the delayed director caller');
+        assert.strictEqual(dispatches.plan, 0, 'a Pause during delayed director planning dispatches no AI request');
+        pausedNow = false;
+        await engine._fastPath(sw, { line: 'hi bot @bot1', bots: ['bot1'], replyTo: 'x', msgId: 1 });
+        assert.strictEqual(replyCalls, 1, 'the fast path reached the delayed quick-reply caller');
+        assert.strictEqual(dispatches.reply, 0, 'a Pause during delayed quick reply dispatches no AI request');
+        engine.workers.delete(9641);
+        director.plan = origPlan; director.quickReply = origQuick;
+        context.stablePrefix = origStable; context.volatileTail = origTail; context.heardBlock = origHeard; context.seenBlock = origSeen;
+        budget.status = origStatus; settingsMod.isQuietNow = origQuiet; settingsMod.getSettings = origGetNow; db.getStreamById = origGetStreamNow;
+        engine._maybeVision = origVision; engine._providerFor = origProviderForNow; engine._killActive = origKillNow; poster.log = origPosterLogNow;
+    }
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;
