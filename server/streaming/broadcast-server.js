@@ -33,6 +33,9 @@ const RESUME_GRACE_MS = Math.max(30000, Number(process.env.BROADCAST_RESUME_GRAC
 const AWAY_GRACE_MS = Math.max(RESUME_GRACE_MS, Number(process.env.BROADCAST_AWAY_GRACE_MS) || 30 * 60 * 1000);
 // A studio's send transport younger than this whose ICE is not up yet is connecting: its viewers wait for it.
 const SFU_CONNECTING_MS = 20000;
+// A viewer sent sfu-viewer-ready is counted as watching once its SFU transport is connected. If it has not connected
+// this long after the ready, the count is told again without it.
+const VIEWER_SETUP_GRACE_MS = 3000;
 // A studio's send transport that lost its connection: still down after this long, the viewers on it are told and the
 // studio is asked to produce again; still down after this long, it is closed with its producers, so the room holds only
 // live ones (in the week to 2026-12-17 none of the 23 such spells ever came back by itself: a median of 134 s).
@@ -305,6 +308,9 @@ class BroadcastServer extends EventEmitter {
         ws.isAlive = true;
         ws.on('pong', () => {
             ws.isAlive = true;
+            // A quiet room need not change again after this socket's send buffer drains.
+            const room = this.rooms.get(streamId);
+            if (room?._missedViewerCounts?.has(ws)) this._retryViewerCount(room, ws);
         });
         try { ws._socket?.setNoDelay(true); } catch {}
 
@@ -390,7 +396,7 @@ class BroadcastServer extends EventEmitter {
 
         const peerId = `peer-${this.nextPeerId++}`;
 
-        const clientInfo = { user, streamId, role, peerId, ip, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
+        const clientInfo = { user, streamId, role, peerId, ip, ws, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
         this.clients.set(ws, clientInfo);
 
         // Set up room
@@ -409,6 +415,7 @@ class BroadcastServer extends EventEmitter {
             // Close old broadcaster if any
             if (room.broadcaster) {
                 const oldWs = room.broadcaster;
+                room._missedViewerCounts?.delete(oldWs);
                 this.clients.delete(oldWs);
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
             }
@@ -457,18 +464,18 @@ class BroadcastServer extends EventEmitter {
             this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack, screen: !!room._pictureScreen });
         }
 
-        // Send welcome
+        // The welcome and the separate count (used by older players) must agree.
+        const viewerCount = this._watchingViewers(room);
         this.safeSend(ws, {
             type: 'welcome',
             peerId,
             role,
             streamId,
-            viewerCount: room.viewers.size,
+            viewerCount,
             iceServers: this._getIceServers(),
         });
 
-        // Broadcast viewer count
-        this.broadcastViewerCount(streamId);
+        this.broadcastViewerCount(streamId, ws, viewerCount);
 
         // Handle messages
         const onMessage = (data) => {
@@ -676,6 +683,10 @@ class BroadcastServer extends EventEmitter {
             case 'sfu-viewer-restart':
                 if (client.role === 'viewer') this._handleSfuViewerRestart(ws, client);
                 break;
+            // Why a viewer's set-up failed, as the player saw it (the server only knows how far it got).
+            case 'sfu-viewer-setup':
+                if (client.role === 'viewer') this._handleSfuViewerSetup(client, msg);
+                break;
 
             default:
                 break;
@@ -769,8 +780,20 @@ class BroadcastServer extends EventEmitter {
         const client = this.clients.get(ws);
         if (!client) return;
 
+        if (client._sfuViewerCountTimer) { clearTimeout(client._sfuViewerCountTimer); client._sfuViewerCountTimer = null; }
+        // From here its transport and consumers closing are part of leaving: the count is told once, below, not once each.
+        client._sfuViewerLeaving = true;
+        // A socket that was sent sfu-viewer-ready and never got a picture: one line, so the next pass can see how far it
+        // got (77 of 482 viewer set-ups in the week to 12-17 left 7 to 12 s after the ready, in groups of four, without
+        // ever connecting a transport or consuming).
+        if (client.role === 'viewer' && client._sfuViewerReadyAt && !client._sfuViewerEverConsumed) {
+            const age = ((Date.now() - client._sfuViewerReadyAt) / 1000).toFixed(1);
+            console.log(`[Broadcast] Viewer left without a picture: stream ${client.streamId} (${client.peerId}) — ready sent ${age} s ago, transport ${client._sfuViewerCreatedAt ? 'created' : 'not created'}, ${client._sfuViewerConnectedAt ? 'connected' : client._sfuViewerAckedAt ? 'connect accepted, never finished' : 'never connected'}, nothing consumed`);
+        }
+
         const room = this.rooms.get(client.streamId);
         if (room) {
+            room._missedViewerCounts?.delete(ws);
             if (client.role === 'broadcaster') {
                 if (room.broadcaster === ws) this._stopIngestHealth(room);
                 room.broadcaster = null;
@@ -846,44 +869,189 @@ class BroadcastServer extends EventEmitter {
         return true;
     }
 
-    broadcastViewerCount(streamId) {
+    // Several transports, consumers or setup timers can change in the same event-loop turn.
+    // Only their final room count matters. A direct join/leave recount supersedes queued work.
+    _queueViewerCount(streamId) {
+        const room = this.rooms.get(streamId);
+        if (!room || room._viewerCountPending) return;
+        room._viewerCountPending = setImmediate(() => {
+            room._viewerCountPending = null;
+            if (this.rooms.get(streamId) === room) this.broadcastViewerCount(streamId);
+        });
+    }
+
+    _sendViewerCount(room, ws, msg) {
+        if (!this.safeSend(ws, msg) && ws.readyState === WebSocket.OPEN) {
+            (room._missedViewerCounts ||= new Set()).add(ws);
+        } else {
+            room._missedViewerCounts?.delete(ws);
+        }
+    }
+
+    _retryViewerCount(room, ws) {
+        // At most one pending count per live member; intermediate counts are never replayed.
+        const peerId = this.clients.get(ws)?.peerId;
+        if (ws.readyState !== WebSocket.OPEN || (room.broadcaster !== ws && room.viewers.get(peerId) !== ws)) {
+            room._missedViewerCounts.delete(ws);
+            return;
+        }
+        if (ws.bufferedAmount <= MAX_SEND_BACKPRESSURE) {
+            this._sendViewerCount(room, ws, { type: 'viewer-count', count: room._lastViewerCount });
+        }
+    }
+
+    broadcastViewerCount(streamId, joinedWs, knownCount) {
         const room = this.rooms.get(streamId);
         if (!room) return;
-
-        const count = room.viewers.size;
+        if (room._viewerCountPending) {
+            clearImmediate(room._viewerCountPending);
+            room._viewerCountPending = null;
+        }
+        const count = knownCount ?? this._watchingViewers(room);
         const msg = { type: 'viewer-count', count };
-
-        if (room.broadcaster && room.broadcaster.readyState === WebSocket.OPEN) {
-            this.safeSend(room.broadcaster, msg);
-        }
-        for (const [, viewerWs] of room.viewers) {
-            if (viewerWs.readyState === WebSocket.OPEN) {
-                this.safeSend(viewerWs, msg);
+        if (room._lastViewerCount === count) {
+            for (const missed of room._missedViewerCounts || []) {
+                if (missed !== joinedWs) this._retryViewerCount(room, missed);
             }
+            if (joinedWs) this._sendViewerCount(room, joinedWs, msg);
+            return;
         }
+        room._lastViewerCount = count;
+        if (room.broadcaster) this._sendViewerCount(room, room.broadcaster, msg);
+        for (const [, viewerWs] of room.viewers) this._sendViewerCount(room, viewerWs, msg);
     }
 
     safeSend(ws, data) {
         try {
             if (ws.readyState !== WebSocket.OPEN) {
                 // Don't log — disconnect handlers already log this
-                return;
+                return false;
             }
             if (ws.bufferedAmount > MAX_SEND_BACKPRESSURE) {
                 const client = this.clients.get(ws);
                 console.warn(`[Broadcast] Dropping ${data?.type || 'unknown'} message — backpressure ${ws.bufferedAmount} bytes (${client?.role || '?'} ${client?.peerId || '?'} stream ${client?.streamId || '?'})`);
-                return;
+                return false;
             }
             ws.send(JSON.stringify(data));
+            return true;
         } catch (err) {
             const client = this.clients.get(ws);
             console.warn(`[Broadcast] safeSend error for ${data?.type || 'unknown'}: ${err.message} (${client?.role || '?'} ${client?.peerId || '?'})`);
+            return false;
         }
     }
 
     getViewerCount(streamId) {
         const room = this.rooms.get(streamId);
-        return room ? room.viewers.size : 0;
+        return room ? this._watchingViewers(room) : 0;
+    }
+
+    /**
+     * How many of a room's viewer sockets are watching. A socket that was sent sfu-viewer-ready is watching while its
+     * SFU transport is really up and carries an open consumer; one that never went through SFU setup is counted as
+     * before (a stream whose picture does not come through the SFU has no transport to look at, and a socket that has
+     * not asked to watch yet is not known either way). Counting every open socket made four sockets that never
+     * connected a transport look like four viewers for the 7 to 12 s they stayed (77 of 482 viewer set-ups in the week
+     * to 2026-12-17).
+     */
+    _watchingViewers(room) {
+        let n = 0;
+        for (const [, viewerWs] of room.viewers) {
+            const client = this.clients.get(viewerWs);
+            if (!client || !client._sfuViewerReadyAt) { n++; continue; }
+            if (this._sfuViewerWatching(client)) n++;
+        }
+        return n;
+    }
+
+    /**
+     * Is this viewer watching the picture? The server's own record: its SFU transport is not closed, its DTLS is
+     * connected and its ICE is connected or completed, and an open consumer sits on that transport. Answering the
+     * viewer's transport.connect() proves none of that (the handshake goes on after the answer), and a connected
+     * transport whose consume failed carries no picture.
+     */
+    _sfuViewerWatching(client) {
+        const transport = this._sfuViewerTransport(client);
+        if (!transport || transport.closed || transport.dtlsState !== 'connected') return false;
+        if (transport.iceState !== 'connected' && transport.iceState !== 'completed') return false;
+        const room = webrtcSFU.rooms?.get(client._sfuViewerRoomId);
+        // A room-wide scan per viewer makes a recount quadratic. Resolve only this viewer's IDs;
+        // a late consume after a rewatch must still match its current peer and transport.
+        for (const id of client._sfuViewerConsumerIds || []) {
+            const entry = room?.consumers?.get(id);
+            const consumer = entry?.consumer;
+            if (consumer && !consumer.closed && entry.peerId === client.peerId && entry.transportId === client._sfuViewerTransportId) return true;
+        }
+        return false;
+    }
+
+    /** This viewer's SFU transport, as the SFU room holds it (null when it has none). */
+    _sfuViewerTransport(client) {
+        if (!client._sfuViewerTransportId || !client._sfuViewerRoomId) return null;
+        return webrtcSFU.rooms?.get(client._sfuViewerRoomId)?.transports?.get(`${client.peerId}-${client._sfuViewerTransportId}`) || null;
+    }
+
+    /**
+     * Something a viewer's watching depends on changed: its transport's DTLS or ICE state, the transport closing, a
+     * consumer made or closed. Once it is watching, coalesce changes by the end of this turn. While it is still
+     * setting up, hold its last announced count so a real viewer joining does not make it dip. Reconcile when
+     * the grace ends; only a change in the announced room total goes to existing sockets.
+     */
+    _viewerCountChanged(ws, client) {
+        if (this.clients.get(ws) !== client || client._sfuViewerLeaving) return;   // it is leaving: its disconnect tells the count, once
+        const watching = this._sfuViewerWatching(client);
+        if (client._sfuViewerCountTimer) {
+            if (!watching) return;                                      // still inside its set-up grace
+            clearTimeout(client._sfuViewerCountTimer);
+            client._sfuViewerCountTimer = null;
+        }
+        if (client._sfuCountObserved === watching) return;
+        client._sfuCountObserved = watching;
+        this._queueViewerCount(client.streamId);
+    }
+
+    /** Follow what a viewer's transport really does: for the count, and for the line a set-up that never got a picture leaves. */
+    _followViewerTransport(ws, client, transport) {
+        const onState = () => {
+            if (transport.dtlsState === 'connected' && !client._sfuViewerConnectedAt) {
+                client._sfuViewerConnectedAt = Date.now();
+                const took = client._sfuViewerAckedAt ? `, ${Date.now() - client._sfuViewerAckedAt} ms after the connect was accepted` : '';
+                console.log(`[Broadcast] SFU viewer ${client.peerId} transport up for stream ${client.streamId} (ICE ${transport.iceState}, DTLS connected${took})`);
+            }
+            this._viewerCountChanged(ws, client);
+        };
+        transport.on('dtlsstatechange', onState);
+        transport.on('icestatechange', onState);
+        const onClose = () => {
+            if (transport.off) { transport.off('dtlsstatechange', onState); transport.off('icestatechange', onState); }
+            this._viewerCountChanged(ws, client);
+        };
+        // mediasoup's transport says it is gone on its observer; a plain emitter says 'transportclose'.
+        if (transport.observer?.once) transport.observer.once('close', onClose);
+        else if (transport.once) transport.once('transportclose', onClose);
+    }
+
+    /** Follow a consumer of a viewer's to its end, whichever way it ends (closed here, its transport closed, its producer closed). */
+    _followViewerConsumer(ws, client, consumer) {
+        const changed = () => this._viewerCountChanged(ws, client);
+        if (consumer.observer?.once) { consumer.observer.once('close', changed); return; }
+        for (const event of ['close', 'transportclose', 'producerclose']) if (consumer.once) consumer.once(event, changed);
+    }
+
+    /**
+     * A viewer just sent sfu-viewer-ready is still counted, so a real viewer joining does not make the number dip while
+     * its transport connects. Its transport's connect answer is not the end of that, so the count is not told then; if
+     * it is still not watching a moment later, the count is told without it.
+     */
+    _scheduleViewerCountAfterSetup(ws, client) {
+        if (client._sfuViewerCountTimer) clearTimeout(client._sfuViewerCountTimer);
+        client._sfuCountObserved = undefined;                            // fresh setup, including after a rewatch
+        const timer = setTimeout(() => {
+            client._sfuViewerCountTimer = null;
+            this._viewerCountChanged(ws, client);
+        }, VIEWER_SETUP_GRACE_MS);
+        if (timer.unref) timer.unref();
+        client._sfuViewerCountTimer = timer;
     }
 
     // ── SFU Produce Signaling (for WebRTC → RTMP restreaming) ────
@@ -1323,6 +1491,9 @@ class BroadcastServer extends EventEmitter {
             rtpCapabilities: caps,
             producers: chosen.map(p => ({ id: p.id, kind: p.kind })),
         });
+        // From here the socket is an SFU viewer: it counts once its transport is really up and carries an open consumer.
+        client._sfuViewerReadyAt = Date.now();
+        this._scheduleViewerCountAfterSetup(ws, client);
 
         console.log(`[Broadcast] SFU viewer ready sent to ${client.peerId} for stream ${client.streamId} (${chosen.length} chosen of ${liveProducers.length}/${allProducers.length} live producer(s))`);
         return true;
@@ -1340,6 +1511,10 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerRoomId = roomId;
         client._sfuViewerConsumerIds = [];
         client._sfuViewerHadConsumers = false;   // still setting up: a sweep that finds no consumer must leave it alone
+        client._sfuViewerCreatedAt = Date.now();
+        // Follow the real transport: the count follows what it really does, not what the viewer's connect answered.
+        const sfuTransport = this._sfuViewerTransport(client);
+        if (sfuTransport) this._followViewerTransport(ws, client, sfuTransport);
 
         const iceServers = this._getIceServers();
         console.log(`[Broadcast] SFU viewer transport ${transport.id} created for ${client.peerId} with ${iceServers.length} ICE server(s)`);
@@ -1359,7 +1534,10 @@ class BroadcastServer extends EventEmitter {
             roomId, client.peerId, msg.transportId, msg.dtlsParameters
         );
         this.safeSend(ws, { type: 'sfu-viewer-transport-connected', transportId: msg.transportId });
-        console.log(`[Broadcast] SFU viewer ${client.peerId} transport connected for stream ${client.streamId}`);
+        // This answer only says the SFU took the DTLS parameters: ICE and DTLS are still to finish, so nothing about
+        // the count changes here. The transport's own state changes tell the count (see _followViewerTransport).
+        client._sfuViewerAckedAt = Date.now();
+        console.log(`[Broadcast] SFU viewer ${client.peerId} connect accepted for stream ${client.streamId} — handshake pending`);
     }
 
     async _handleSfuViewerConsume(ws, client, msg) {
@@ -1371,6 +1549,11 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerConsumerIds.push(result.id);
         // From here on, consumers that all vanish are a viewer left on a dead producer, not one still setting up.
         client._sfuViewerHadConsumers = true;
+        client._sfuViewerEverConsumed = true;
+        // A consumer made or closed changes whether this viewer is watching: follow it, and tell the count.
+        const consumer = webrtcSFU.rooms?.get(roomId)?.consumers?.get(result.id)?.consumer;
+        if (consumer) this._followViewerConsumer(ws, client, consumer);
+        this._viewerCountChanged(ws, client);
         // The curtain stays up for a viewer who arrives while it is up: their new consumer starts paused.
         try { require('./curtains').applyToConsumer(client.streamId, result.id); } catch { /* not an agent stream */ }
 
@@ -1417,6 +1600,22 @@ class BroadcastServer extends EventEmitter {
         // hold= says why the player's ladder was waiting rather than recovering: the source's picture was paused, black or
         // gone (a freeze the viewer cannot fix), or it was held for a source that sends nothing.
         console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} browser=${client.browser || 'unknown'} hold=${seen.hold || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
+    }
+
+    /**
+     * The player's own account of a failed set-up (sfu-viewer-setup): which step, and what it said. The server only
+     * knows how far the set-up got, so a set-up that failed and re-watched left no trace. The words come from the
+     * browser: they are cut short, made one line, and at most three reports are logged per socket.
+     */
+    _handleSfuViewerSetup(client, msg) {
+        const n = (client._sfuViewerSetupReports || 0) + 1;
+        client._sfuViewerSetupReports = n;
+        if (n > 3) return;
+        const word = (v, max) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+        const outcome = word(msg && msg.outcome, 24) || 'unknown';
+        const step = word(msg && msg.step, 32) || 'unknown';
+        const detail = word(msg && msg.detail, 160);
+        console.log(`[Broadcast] Viewer ${client.peerId} set-up ${outcome} on stream ${client.streamId} at ${step}${detail ? ' — ' + detail : ''}`);
     }
 
     /**
