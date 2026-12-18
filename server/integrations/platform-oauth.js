@@ -193,15 +193,29 @@ function normalizeToken(tok) {
     };
 }
 
+/** A provider API error that keeps its structured reason (Google's error.errors[].reason) for callers to classify. */
+function apiError(url, status, statusText, json, text) {
+    const nested = json && json.error && typeof json.error === 'object' ? json.error : null;
+    const msg = (json && (json.message || nested?.message || (typeof json.error === 'string' ? json.error : ''))) || text || statusText;
+    const err = new Error(`${url} returned ${status}: ${msg}`);
+    err.status = status;
+    if (nested) {
+        err.error = nested;
+        if (Array.isArray(nested.errors)) err.errors = nested.errors;
+        if (nested.status) err.errorStatus = nested.status;
+    }
+    if (Array.isArray(json && json.errors)) err.errors = json.errors;
+    const first = err.errors && err.errors.find((e) => e && e.reason);
+    if (first) err.reason = String(first.reason);
+    return err;
+}
+
 async function getJson(url, headers) {
     const res = await fetch(url, { headers: { 'Accept': 'application/json', ...headers } });
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : {}; } catch { /* */ }
-    if (!res.ok) {
-        const msg = (json && (json.message || json.error?.message || json.error)) || text || res.statusText;
-        throw new Error(`${url} returned ${res.status}: ${msg}`);
-    }
+    if (!res.ok) throw apiError(url, res.status, res.statusText, json, text);
     return json || {};
 }
 
@@ -244,10 +258,24 @@ async function fetchTwitch(accessToken) {
 
 const YOUTUBE_LIVE_NOT_ENABLED_MESSAGE = 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
 
-/** YouTube's 403 when the channel has not turned on live streaming yet (owner, 12-18). */
+/** YouTube's 403 when the channel has not turned on live streaming yet (owner, 12-18). Google's structured reason
+ *  `liveStreamingNotEnabled` is the authority; a different structured reason (e.g. insufficientPermissions) is a
+ *  permission block, not this state. Only when no structured reason exists do we accept the provider's exact words. */
 function isYouTubeLiveNotEnabledError(err) {
-    const m = String((err && (err.message || err.error || err)) || '');
-    return /not enabled for live streaming/i.test(m) || /live streaming.*not enabled/i.test(m) || (/403/.test(m) && /live streaming/i.test(m));
+    const reasons = [];
+    const add = (e) => { if (e && e.reason) reasons.push(String(e.reason)); };
+    if (err && typeof err === 'object') {
+        add(err);
+        if (Array.isArray(err.errors)) for (const e of err.errors) add(e);
+        if (err.error && typeof err.error === 'object') {
+            add(err.error);
+            if (Array.isArray(err.error.errors)) for (const e of err.error.errors) add(e);
+        }
+        if (reasons.length) return reasons.includes('liveStreamingNotEnabled');
+    }
+    const raw = typeof err === 'string' ? err : (err && (err.message || err.error || '')) || '';
+    const clean = String(raw).replace(/^https?:\/\/\S+\s+returned\s+\d{3}:\s*/i, '').trim();
+    return /^The user is not enabled for live streaming\.?$/i.test(clean);
 }
 
 /** Fetch the account's reusable RTMP ingest/key, creating the persistent stream when none exists. */
@@ -304,9 +332,11 @@ async function createYouTubeStream(headers) {
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify(body),
     });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(`YouTube liveStreams.insert returned ${res.status}: ${json.error?.message || res.statusText}`);
-    return json;
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : {}; } catch { /* */ }
+    if (!res.ok) throw apiError('YouTube liveStreams.insert', res.status, res.statusText, json, text);
+    return json || {};
 }
 
 async function fetchKick(accessToken) {

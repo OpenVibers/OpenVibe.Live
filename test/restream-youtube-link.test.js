@@ -34,6 +34,8 @@ const jsonRes = (body, status = 200) => ({
     text: async () => JSON.stringify(body), json: async () => body,
 });
 let ytEnabled = false, tokenCalls = 0, liveCalls = 0;
+let ytReason = 'liveStreamingNotEnabled';
+let ytIngestUrl = 'rtmp://a.rtmp.youtube.com/live2';
 global.fetch = async (url, opts = {}) => {
     const u = String(url);
     if (u === 'https://oauth2.googleapis.com/token') {
@@ -45,9 +47,9 @@ global.fetch = async (url, opts = {}) => {
     }
     if (u.startsWith('https://www.googleapis.com/youtube/v3/liveStreams')) {
         liveCalls++;
-        if (!ytEnabled) return jsonRes({ error: { code: 403, message: 'The user is not enabled for live streaming.' } }, 403);
+        if (!ytEnabled) return jsonRes({ error: { code: 403, message: 'The user is not enabled for live streaming.', errors: [{ message: 'The user is not enabled for live streaming.', domain: 'youtube.liveBroadcast', reason: ytReason }] } }, 403);
         if (String(opts.method || 'GET').toUpperCase() === 'POST') {
-            return jsonRes({ id: 'yt-stream-1', cdn: { ingestionType: 'rtmp', ingestionInfo: { ingestionAddress: 'rtmp://a.rtmp.youtube.com/live2', streamKey: 'x', streamName: 'yt-key-abc' } } });
+            return jsonRes({ id: 'yt-stream-1', cdn: { ingestionType: 'rtmp', ingestionInfo: { ingestionAddress: ytIngestUrl, streamKey: 'x', streamName: 'yt-key-abc' } } });
         }
         return jsonRes({ items: [] });
     }
@@ -90,6 +92,13 @@ let server;
         if (data) req.write(data);
         req.end();
     });
+
+    // Structured reason: liveStreamingNotEnabled is the pending state; insufficientPermissions is a refusal, not a link.
+    assert.strictEqual(platformOAuth.isYouTubeLiveNotEnabledError({ message: '403 live streaming', errors: [{ reason: 'liveStreamingNotEnabled' }] }), true);
+    assert.strictEqual(platformOAuth.isYouTubeLiveNotEnabledError({ message: 'The user is not enabled for live streaming.', errors: [{ reason: 'insufficientPermissions' }] }), false, 'a permission block is not live-streaming-disabled');
+    ytReason = 'insufficientPermissions';
+    await assert.rejects(() => platformOAuth.fetchConnection('youtube', 'tok'), /not enabled for live streaming/, 'a permission block is thrown, not kept as pending');
+    ytReason = 'liveStreamingNotEnabled';
 
     // 1) Start + callback against fake Google answering 403 not-enabled: the link is kept, marked pending.
     const start = await call('GET', `/api/restream/oauth/youtube/start?managed_stream_id=${slotId}`, { user: 901 });
@@ -143,8 +152,18 @@ let server;
     dests = await db.getRestreamDestinationsForSlot(901, slotId);
     assert.ok(!dests[0].stream_key, 'still no key while disabled');
 
-    // 4) The channel turns live streaming on; Retry fills the destination and clears the mark, still no login.
+    // 4) The channel turns live streaming on, but pending stays until the selected linked destination validates and saves.
     ytEnabled = true;
+    const rNoDest = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: {} });
+    assert.strictEqual(rNoDest.status, 422, rNoDest.text);
+    assert.strictEqual((await db.getPlatformConnection(901, 'youtube')).live_status, 'not_enabled', 'no chosen destination leaves the pending mark');
+    assert.ok(!(await db.getRestreamDestinationById(destId)).stream_key, 'and the destination unfilled');
+    ytIngestUrl = 'http://not-an-ingest.example/live';
+    const rBadUrl = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: destId } });
+    assert.strictEqual(rBadUrl.status, 422, rBadUrl.text);
+    assert.strictEqual((await db.getPlatformConnection(901, 'youtube')).live_status, 'not_enabled', 'an ingest URL that fails validation keeps the pending mark');
+    assert.ok(!(await db.getRestreamDestinationById(destId)).stream_key, 'nothing saved with a bad URL');
+    ytIngestUrl = 'rtmp://a.rtmp.youtube.com/live2';
     const r2 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: destId } });
     assert.strictEqual(r2.status, 200, r2.text);
     assert.strictEqual(r2.json.ok, true);
@@ -168,8 +187,7 @@ let server;
     assert.strictEqual(otherAfter.server_url, 'rtmp://old.example/live');
     // Even when a manual destination id is passed, the manual entry is never rewritten.
     const r3 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: manual.id } });
-    assert.strictEqual(r3.status, 200, r3.text);
-    assert.strictEqual(r3.json.updated, 0);
+    assert.strictEqual(r3.status, 422, r3.text);
     assert.strictEqual((await db.getRestreamDestinationById(manual.id)).stream_key, 'manual-key-xyz');
     const st2 = await call('GET', '/api/restream/oauth/status', { user: 901 });
     const yt2 = st2.json.platforms.find((p) => p.platform === 'youtube');
