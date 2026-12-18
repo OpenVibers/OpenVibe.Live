@@ -87,13 +87,13 @@ let probes = 0;
 vm.runInContext('function _probeDvrPlaylist() { return Promise.resolve(); }', ctx);
 ctx.__probe = () => { probes++; };
 vm.runInContext('function _probeDvrPlaylist() { __probe(); return Promise.resolve(); }', ctx);
-vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrLinkSeekTarget', '_dvrApplyLinkSeek', '_dvrMomentMs', '_dvrShareMoment', '_dvrCopyText', '_dvrLegacyCopy'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrLinkSeekTarget', '_dvrApplyLinkSeek', '_dvrMomentMs', '_dvrSyncShareButton', '_dvrShareMoment', '_dvrCopyText', '_dvrLegacyCopy'].map(extract).join('\n'), ctx);
 const part1 = { vodId: 6025, at: 2, end: 30, src: 'https://media.test/o/med_1/master.m3u8', hls: true };
 const baseState = {
     active: true, isLive: true, streamId: 3413, streamStartTime: start, duration: 400, seekable: true,
     clockChecked: true, clockUnavailable: false, momentUnavailable: null,
     hlsUrl: 'https://media.test/v/6026/dvr.m3u8', vodFile: null, earlier: [part1], activeAt: 31, playingPart: null,
-    recorded: 100, partEnds: {}, serverNow: 200, serverNowAt: Date.now() + 1e12, linkSeek: null, linkSeekDone: false, linkSeekProbeAt: 0,
+    recorded: 100, partEnds: {}, serverNow: 200, serverNowAt: Date.now() + 1e12, linkSeek: null, linkSeekTarget: null, linkSeekDone: false, linkSeekProbeAt: 0,
     linkSeekClockProbeAt: 0, linkSeekUnavailable: false,
 };
 const set = (extra = {}) => vm.runInContext('var dvrState = ' + JSON.stringify({ ...baseState, ...extra }) + ';', ctx);
@@ -127,6 +127,18 @@ assert.deepStrictEqual(calls.pop(), [10, 6025], 'a moment in the earlier part pl
 set({ linkSeek: new Date(start - 60 * 1000).toISOString() });
 vm.runInContext('_dvrApplyLinkSeek()', ctx);
 assert.deepStrictEqual(calls.pop(), [0, 6025], 'a moment before the stream clamps to the bar start');
+
+// A relative moment freezes its target on the first authoritative clock: the live edge moving on while the recording
+// catches up cannot drag the target ahead forever.
+set({ linkSeek: '-90s', recorded: 50 });   // live 200 -> target 110; recording only has through 81
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.strictEqual(calls.length, 0, 'the frozen relative target is not yet in the recording');
+assert.strictEqual(vm.runInContext('dvrState.linkSeekTarget', ctx), 110, 'the target froze on the first authoritative clock');
+vm.runInContext('dvrState.recorded = 70; dvrState.serverNow = 300; _dvrApplyLinkSeek()', ctx);   // live moved to 300; recalculating would target 210
+assert.strictEqual(calls.length, 0, 'the frozen 110 target is still ahead of the recording (through 101)');
+vm.runInContext('dvrState.recorded = 100; _dvrApplyLinkSeek()', ctx);
+assert.deepStrictEqual(calls.pop(), [79, 'rec'], 'once the recording reaches the frozen target it lands there');
+probes = 0;
 
 // A moment the recording has not reached yet waits and re-reads the playlist instead of landing earlier.
 set({ linkSeek: '2026-12-17T09:03:10Z' });   // stream 190, recording only has through 131
@@ -174,10 +186,22 @@ const btn = (() => {
     const cls = new Set();
     const icon = { className: 'fa-solid fa-link' };
     return {
-        title: '', attrs: {}, classList: { toggle(c, on) { if (on) cls.add(c); else cls.delete(c); }, remove(c) { cls.delete(c); }, has(c) { return cls.has(c); } },
+        title: '', attrs: {}, disabled: false, classList: {
+            toggle(c, on) { if (on) cls.add(c); else cls.delete(c); }, add(c) { cls.add(c); }, remove(c) { cls.delete(c); },
+            has(c) { return cls.has(c); }, contains(c) { return cls.has(c); },
+        },
         setAttribute(k, v) { this.attrs[k] = v; }, querySelector: () => icon, icon,
     };
 })();
+els['dvr-share-btn'] = btn;
+set({ streamStartTime: 0 });
+vm.runInContext('_dvrSyncShareButton()', ctx);
+assert.strictEqual(btn.title, 'Moment link unavailable: the stream start time is unknown.');
+set({ streamStartTime: start });
+vm.runInContext('_dvrSyncShareButton()', ctx);
+assert.strictEqual(btn.disabled, false, 'Share re-enables once the verified clock arrives');
+assert.strictEqual(btn.title, 'Copy link to this moment', 'and restores its normal accessible name');
+assert.strictEqual(btn.attrs['aria-label'], 'Copy link to this moment');
 set({});
 assert.strictEqual(vm.runInContext('_dvrMomentMs()', ctx), start + 200000, 'while live the shared moment is the live edge');
 (async () => {

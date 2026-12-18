@@ -729,6 +729,7 @@ let dvrState = {
     serverNowAt: 0,
     seekSeq: 0,          // the newest seek asked for: an older one still waiting for the playlist gives up
     linkSeek: null,      // the ?t=<ISO|relative> deep link to land on once the bar is ready
+    linkSeekTarget: null, // the stream-second target frozen on the first authoritative clock (a relative moment cannot chase live)
     linkSeekDone: false,
     linkSeekUnavailable: false, // a wall-clock deep link could not be resolved (stream start unknown)
     linkSeekProbeAt: 0,  // when the playlist was last re-read while waiting for a shared moment the recording has not reached
@@ -3126,7 +3127,7 @@ async function initDVR(stream) {
 
     // A wall-clock moment in the page's own address (plan-dvr §1): ?t=2026-12-17T07:40:12Z or ?t=-90s. Applied when the
     // bar has readings to land in (pollDVR/updateDVRUI call _dvrApplyLinkSeek).
-    dvrState.linkSeek = null; dvrState.linkSeekDone = false; dvrState.linkSeekProbeAt = 0; dvrState.linkSeekClockProbeAt = 0; dvrState.linkSeekUnavailable = false;
+    dvrState.linkSeek = null; dvrState.linkSeekTarget = null; dvrState.linkSeekDone = false; dvrState.linkSeekProbeAt = 0; dvrState.linkSeekClockProbeAt = 0; dvrState.linkSeekUnavailable = false;
     try {
         const t = typeof location !== 'undefined' && new URLSearchParams(location.search).get('t');
         if (t) dvrState.linkSeek = t;
@@ -3409,8 +3410,14 @@ function _dvrApplyLinkSeek() {
         if (typeof toast === 'function') toast(dvrState.momentUnavailable, 'info');
         return;
     }
-    const target = _dvrLinkSeekTarget(dvrState.linkSeek);
-    if (target == null) { dvrState.linkSeekDone = true; return; }
+    // Freeze the target on the first authoritative clock: a relative moment must not keep moving with the live edge
+    // while the recording catches up.
+    if (dvrState.linkSeekTarget == null) {
+        const resolved = _dvrLinkSeekTarget(dvrState.linkSeek);
+        if (resolved == null) { dvrState.linkSeekDone = true; return; }
+        dvrState.linkSeekTarget = resolved;
+    }
+    const target = Number(dvrState.linkSeekTarget);
     const m = _dvrModel();
     const at = Math.max(m.start, Math.min(m.live, target));
     if (at > m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK) {
@@ -3464,14 +3471,11 @@ function _dvrSyncShareButton() {
     const btn = document.getElementById('dvr-share-btn');
     if (!btn) return;
     if (Number(dvrState.streamStartTime) > 0) {
+        const copied = !!(btn.classList && typeof btn.classList.contains === 'function' && btn.classList.contains('is-copied'));
         btn.disabled = false;
         if (btn.classList && typeof btn.classList.remove === 'function') btn.classList.remove('is-unavailable');
-        if (dvrState.momentUnavailable) {
-            dvrState.momentUnavailable = null;
-            if (!(btn.classList && btn.classList.contains('is-copied'))) {
-                btn.title = 'Copy link to this moment'; btn.setAttribute('aria-label', 'Copy link to this moment');
-            }
-        }
+        dvrState.momentUnavailable = null;
+        if (!copied) { btn.title = 'Copy link to this moment'; btn.setAttribute('aria-label', 'Copy link to this moment'); }
     } else {
         const why = 'Moment link unavailable: the stream start time is unknown.';
         dvrState.momentUnavailable = why;
@@ -4248,6 +4252,7 @@ function destroyDVR() {
     dvrState.savedLivePlayer = null;
     dvrState.seeking = false;
     dvrState.linkSeek = null;
+    dvrState.linkSeekTarget = null;
     dvrState.linkSeekDone = false;
     dvrState.linkSeekUnavailable = false;
     dvrState.linkSeekProbeAt = 0;
