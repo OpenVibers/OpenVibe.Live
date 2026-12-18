@@ -619,9 +619,14 @@ class AiViewersEngineV3 {
             if (!await this._stillOwned(w)) return;
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
+            const allowed = async () => {
+                if (!this._isCurrent(w)) return false;
+                if (await this._killActive()) return false;
+                return this._isCurrent(w);
+            };
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
-                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`,
+                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
             });
             if (!await this._stillOwned(w)) return;
             w.lastTickAt = Date.now();
@@ -746,8 +751,13 @@ class AiViewersEngineV3 {
             heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
             seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
         ].filter(Boolean).join('\n\n');
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}` });
-        if (!r || !r.text) return;
+        const allowed = async () => {
+            if (!this._isCurrent(w)) return false;
+            if (await this._killActive()) return false;
+            return this._isCurrent(w);
+        };
+        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
+        if (!r || !r.text || !await allowed()) return;
         const text = poster.clean(r.text, s.max_words);
         const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
         if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
