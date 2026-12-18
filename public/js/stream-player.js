@@ -734,6 +734,7 @@ let dvrState = {
     linkSeekUnavailable: false, // a wall-clock deep link could not be resolved (stream start unknown)
     linkSeekProbeAt: 0,  // when the playlist was last re-read while waiting for a shared moment the recording has not reached
     linkSeekClockProbeAt: 0, // when history was last re-read while waiting for the verified stream start
+    linkSeekLiveProbeAt: 0, // when history was last re-read while waiting for a future shared moment to enter the stream
 };
 
 function loadExternalScriptOnce(src) {
@@ -3127,7 +3128,7 @@ async function initDVR(stream) {
 
     // A wall-clock moment in the page's own address (plan-dvr §1): ?t=2026-12-17T07:40:12Z or ?t=-90s. Applied when the
     // bar has readings to land in (pollDVR/updateDVRUI call _dvrApplyLinkSeek).
-    dvrState.linkSeek = null; dvrState.linkSeekTarget = null; dvrState.linkSeekDone = false; dvrState.linkSeekProbeAt = 0; dvrState.linkSeekClockProbeAt = 0; dvrState.linkSeekUnavailable = false;
+    dvrState.linkSeek = null; dvrState.linkSeekTarget = null; dvrState.linkSeekDone = false; dvrState.linkSeekProbeAt = 0; dvrState.linkSeekClockProbeAt = 0; dvrState.linkSeekLiveProbeAt = 0; dvrState.linkSeekUnavailable = false;
     try {
         const t = typeof location !== 'undefined' && new URLSearchParams(location.search).get('t');
         if (t) dvrState.linkSeek = t;
@@ -3387,12 +3388,20 @@ function _dvrApplyLinkSeek() {
     if (!dvrState.active || dvrState.linkSeek == null || dvrState.linkSeekDone) return;
     const raw = String(dvrState.linkSeek).trim();
     const needsClock = /^\d{4}-\d{2}-\d{2}T/.test(raw);
-    const needsLiveClock = /^-(\d+(?:\.\d+)?)([smh])$/i.test(raw)
-        && !(dvrState.serverNow != null || Number(dvrState.streamStartTime) > 0);
-    if ((needsClock && !(Number(dvrState.streamStartTime) > 0)) || needsLiveClock) {
-        // An ISO moment needs the verified server stream start, and a relative moment needs the server's live edge:
-        // wait for stream history instead of guessing from the browser clock or the short clip fallback. Only when the
-        // server says the clock is unavailable is the moment explicitly unavailable.
+    const needsLiveClock = /^-(\d+(?:\.\d+)?)([smh])$/i.test(raw) && dvrState.serverNow == null;
+    if (needsLiveClock) {
+        // A relative moment needs the server's own live edge (now_sec), never the viewer's skewed clock or the short
+        // clip fallback: stay pending until the stream history provides it.
+        dvrState.linkSeekClockProbeAt = dvrState.linkSeekClockProbeAt || 0;
+        if (typeof _pollDvrParts === 'function' && dvrState.streamId && Date.now() - dvrState.linkSeekClockProbeAt > 1500) {
+            dvrState.linkSeekClockProbeAt = Date.now();
+            _pollDvrParts(dvrState.streamId).then(() => { if (dvrState.active && !dvrState.linkSeekDone) _dvrApplyLinkSeek(); }).catch(() => {});
+        }
+        return;
+    }
+    if (needsClock && !(Number(dvrState.streamStartTime) > 0)) {
+        // An ISO moment needs the verified server stream start: wait for stream history instead of guessing from the
+        // browser clock; only when the server says there is no start is the moment explicitly unavailable.
         if (!dvrState.clockChecked && !dvrState.clockUnavailable) {
             dvrState.linkSeekClockProbeAt = dvrState.linkSeekClockProbeAt || 0;
             if (typeof _pollDvrParts === 'function' && dvrState.streamId && Date.now() - dvrState.linkSeekClockProbeAt > 1500) {
@@ -3403,9 +3412,7 @@ function _dvrApplyLinkSeek() {
         }
         dvrState.linkSeekDone = true;
         dvrState.linkSeekUnavailable = true;
-        dvrState.momentUnavailable = needsClock
-            ? 'This shared moment is unavailable: the stream start time is unknown.'
-            : 'This moment is unavailable: the stream clock is unknown.';
+        dvrState.momentUnavailable = 'This shared moment is unavailable: the stream start time is unknown.';
         if (typeof _dvrSyncShareButton === 'function') _dvrSyncShareButton();
         if (typeof toast === 'function') toast(dvrState.momentUnavailable, 'info');
         return;
@@ -3419,8 +3426,18 @@ function _dvrApplyLinkSeek() {
     }
     const target = Number(dvrState.linkSeekTarget);
     const m = _dvrModel();
-    const at = Math.max(m.start, Math.min(m.live, target));
-    if (at > m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK) {
+    if (target > m.live) {
+        // A future ISO moment is not in the stream yet: keep it pending until the server's live edge reaches it
+        // (never turn an unavailable future timestamp into Go Live).
+        dvrState.linkSeekLiveProbeAt = dvrState.linkSeekLiveProbeAt || 0;
+        if (typeof _pollDvrParts === 'function' && dvrState.streamId && Date.now() - dvrState.linkSeekLiveProbeAt > 1500) {
+            dvrState.linkSeekLiveProbeAt = Date.now();
+            _pollDvrParts(dvrState.streamId).then(() => { if (dvrState.active && !dvrState.linkSeekDone) _dvrApplyLinkSeek(); }).catch(() => {});
+        }
+        return;
+    }
+    if (target > m.dvrEnd) {
+        // The stream has reached the moment, but the recording has not yet: wait for it to enter the playable window.
         dvrState.linkSeekProbeAt = dvrState.linkSeekProbeAt || 0;
         if (dvrState.hlsUrl && Date.now() - dvrState.linkSeekProbeAt > 1500) {
             dvrState.linkSeekProbeAt = Date.now();
@@ -3428,6 +3445,7 @@ function _dvrApplyLinkSeek() {
         }
         return;
     }
+    const at = Math.max(m.start, Math.min(m.live, target));
     dvrState.linkSeekDone = true;
     _dvrSeekBar(at - m.start);
 }
@@ -4257,6 +4275,7 @@ function destroyDVR() {
     dvrState.linkSeekUnavailable = false;
     dvrState.linkSeekProbeAt = 0;
     dvrState.linkSeekClockProbeAt = 0;
+    dvrState.linkSeekLiveProbeAt = 0;
 
     // Hide DVR UI elements
     const wrap = document.getElementById('dvr-progress-wrap');

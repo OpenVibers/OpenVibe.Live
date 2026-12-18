@@ -94,7 +94,7 @@ const baseState = {
     clockChecked: true, clockUnavailable: false, momentUnavailable: null,
     hlsUrl: 'https://media.test/v/6026/dvr.m3u8', vodFile: null, earlier: [part1], activeAt: 31, playingPart: null,
     recorded: 100, partEnds: {}, serverNow: 200, serverNowAt: Date.now() + 1e12, linkSeek: null, linkSeekTarget: null, linkSeekDone: false, linkSeekProbeAt: 0,
-    linkSeekClockProbeAt: 0, linkSeekUnavailable: false,
+    linkSeekClockProbeAt: 0, linkSeekLiveProbeAt: 0, linkSeekUnavailable: false,
 };
 const set = (extra = {}) => vm.runInContext('var dvrState = ' + JSON.stringify({ ...baseState, ...extra }) + ';', ctx);
 
@@ -116,9 +116,26 @@ set({ linkSeek: '-90s', streamStartTime: 0, serverNow: null, clockChecked: false
 vm.runInContext('_dvrApplyLinkSeek()', ctx);
 assert.strictEqual(calls.length, 0, 'a relative moment is not resolved against the fallback clock');
 assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), false, 'it stays pending until the server clock is known');
+// Even with the server's stream start known, a relative moment waits for the server's own now_sec; the viewer's
+// skewed browser clock must not produce a target.
+set({ linkSeek: '-90s', streamStartTime: start, serverNow: null, clockChecked: true });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.strictEqual(calls.length, 0, 'a relative moment does not use the viewer clock when server now_sec is missing');
+assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), false);
 set({ linkSeek: '-90s', serverNow: 200, clockChecked: true });
 vm.runInContext('_dvrApplyLinkSeek()', ctx);
-assert.deepStrictEqual(calls.pop(), [79, 'rec'], 'the verified clock resolves the waited relative moment');
+assert.deepStrictEqual(calls.pop(), [79, 'rec'], 'the verified server clock resolves the waited relative moment');
+
+// A future ISO moment waits for the stream to reach it and the recording to contain it, instead of going live.
+set({ linkSeek: new Date(start + 260 * 1000).toISOString(), serverNow: 200, clockChecked: true });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.strictEqual(calls.length, 0, 'a future timestamp is not consumed as Go Live');
+assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), false);
+vm.runInContext('dvrState.serverNow = 300; _dvrApplyLinkSeek()', ctx);   // stream reached it, recording (through 131) has not
+assert.strictEqual(calls.length, 0, 'a timestamp the recording has not yet is kept pending');
+vm.runInContext('dvrState.recorded = 240; _dvrApplyLinkSeek()', ctx);   // recording now through 271
+assert.deepStrictEqual(calls.pop(), [229, 'rec'], 'once it enters the playable window the future moment lands exactly');
+probes = 0;
 
 // A moment in the first earlier part plays that part at its own time; before the earliest moment clamps to the start.
 set({ linkSeek: new Date(start + 12 * 1000).toISOString() });
