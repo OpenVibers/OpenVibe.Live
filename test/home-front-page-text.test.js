@@ -38,8 +38,8 @@ const selected = selectTopics([
     row(7, 'Starters', 'Grape soda forever'),
     row(8, 'Fourth topic', 'The fourth safe take'),
 ]);
-assert.deepStrictEqual(selected.map((r) => r.id), [4, 6, 7], 'filter unsafe and unlabelled takes, keep the best three distinct topics');
+assert.deepStrictEqual(selected.map((r) => r.id), [4, 6, 7, 8], 'filter unsafe and unlabelled takes, keep distinct topics (the page caps each person at three cards + N more)');
 assert.strictEqual(selected[0].text, 'We finally beat the boss on hard mode', 'use the streamer’s quote when safe');
 assert.strictEqual(selected[1].text, 'The sound is right', 'fall back to the headline when there is no quote');
-console.log('  ✓ the home digest filters before taking three distinct topics');
+console.log('  ✓ the home digest filters before keeping distinct topics');
 console.log('home front-page text: all passed');

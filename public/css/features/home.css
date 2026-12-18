@@ -322,18 +322,14 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 #page-home .digest-avatar--initial { display: inline-grid; place-items: center; font-size: .75rem; font-weight: 800; color: var(--text-primary); }
 #page-home .digest-section { margin-top: 11px; padding-top: 9px; border-top: 1px solid var(--border); }
 #page-home .digest-section h3 { margin: 0 0 6px; font-size: .76rem; font-weight: 800; color: var(--text-secondary); }
-/* 12-11 (the owner: "improve the layout … how it's even listed, and avoid those dots at the end … show a little more
-   info"): a row is the person, then the topic and when, the take's headline and their own words, all wrapped whole. */
-#page-home .digest-topic-row { min-height: 49px; display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: start; gap: 10px; padding: 9px 6px; margin: 0 -6px; color: var(--text-primary); text-decoration: none; border-radius: 10px; transition: background-color .16s ease; }
-#page-home .digest-topic-row + .digest-topic-row { border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent); border-radius: 0 0 10px 10px; }
-#page-home .digest-topic-row:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
-#page-home .digest-topic-row > .digest-avatar { width: 32px; height: 32px; margin-top: 1px; }
-#page-home .digest-topic-body { min-width: 0; display: grid; gap: 4px; }
-#page-home .digest-topic-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-#page-home .digest-topic-top small { color: var(--text-muted); font-size: .75rem; }
-#page-home .digest-topic-body strong { font-size: .86rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
-#page-home .digest-topic-body q { display: block; color: var(--text-secondary); font-size: .8rem; font-style: italic; line-height: 1.45; overflow-wrap: anywhere; quotes: '\201C' '\201D'; }
-#page-home .digest-topic-row:hover, #page-home .digest-person-actions a:hover { color: var(--accent); }
+/* 12-18 H2 (the owner: the takes were a tall indented column): each person's row stays compact (face, name, line,
+   play + Rundown), with their takes as small cards in one horizontal row under it: topic chip, headline (two lines),
+   when. No indented rule line; 12 px inside and between cards, 16 px between people. */
+#page-home .digest-take-card { min-height: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 12px; margin: 0; color: var(--text-primary); text-decoration: none; border: 1px solid var(--border); border-radius: 12px; background: color-mix(in srgb, var(--bg-tertiary, var(--bg-secondary)) 55%, transparent); transition: background-color .16s ease, border-color .16s ease; }
+#page-home .digest-take-card:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 6%, var(--bg-tertiary, var(--bg-secondary))); }
+#page-home .digest-take-card strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .82rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
+#page-home .digest-take-card small { margin-top: auto; color: var(--text-muted); font-size: .72rem; line-height: 1.2; }
+#page-home .digest-take-card:hover, #page-home .digest-person-actions a:hover { color: var(--accent); }
 #page-home .digest-topic-chip { max-width: 100%; flex: 0 1 auto; padding: 2px 8px; border-radius: 999px; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; font-size: .75rem; font-weight: 700; background: color-mix(in srgb, var(--accent) 15%, var(--bg-tertiary)); color: var(--accent); }
 #page-home .digest-topic-chip--games, #page-home .digest-topic-chip--gaming { background: color-mix(in srgb, #aa79fa 16%, var(--bg-tertiary)); color: #aa79fa; }
 #page-home .digest-topic-chip--tech { background: color-mix(in srgb, #48bcb4 16%, var(--bg-tertiary)); color: #238e88; }
@@ -376,7 +372,8 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 }
 @media (min-width: 521px) { #page-home .digest-new-more.is-narrow { display: none; } }
 @media (pointer: coarse) {
-    #page-home .digest-topic-row, #page-home .digest-person { min-height: 44px; }
+    #page-home .digest-take-card, #page-home .digest-person { min-height: 44px; }
+    #page-home .digest-take-more { min-height: 44px; }
     #page-home .digest-person-actions a { width: 44px; height: 44px; }
     #page-home .digest-new-faces a { min-width: 32px; min-height: 32px; display: grid; place-items: center; }
 }
@@ -1889,15 +1886,15 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 #page-home .digest-summary > a.digest-bit:hover, #page-home .digest-summary > a.digest-bit:focus-visible { background: color-mix(in srgb, var(--accent) 18%, var(--bg-tertiary, var(--bg-secondary))); border-color: var(--accent); translate: 0 -1px; }
 @media (pointer: coarse) { #page-home .digest-summary > a.digest-bit { min-height: 36px; } }
 
-/* Who was on, each with what they talked about under them (12-15, the owner: "seems like we could refine and combine
-   these sections": the talk and the people were two lists side by side, the same faces in both). One block a person;
-   their takes indented under their line, no second face. Wide: the blocks two a row where they fit. */
+/* Who was on, each compact row with their takes in one horizontal row of small cards under it (12-18 H2). The
+   streamer list is one or more columns on a wide screen; 16 px between people, 12 px between small cards, no indent. */
 #page-home .digest-on { grid-column: 1 / -1; }
-#page-home .digest-on-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 4px 22px; align-items: start; }
+#page-home .digest-on-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 16px; align-items: start; }
 #page-home .digest-who { min-width: 0; }
-#page-home .digest-takes { margin: 0 0 6px 38px; display: grid; gap: 2px; }
-#page-home .digest-takes .digest-topic-row { grid-template-columns: minmax(0, 1fr); min-height: 0; padding: 7px 8px; margin: 0 -8px; border-left: 2px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: 0 10px 10px 0; }
-#page-home .digest-takes .digest-topic-row + .digest-topic-row { border-top: 0; border-radius: 0 10px 10px 0; }
+#page-home .digest-takes { margin: 12px 0 0; display: grid; gap: 12px; }
+#page-home .digest-take-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+#page-home .digest-take-more { justify-self: start; display: inline-flex; align-items: center; min-height: 30px; padding: 0 12px; border-radius: 999px; font-size: .78rem; font-weight: 750; color: var(--accent); text-decoration: none; background: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary)); border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); }
+#page-home .digest-take-more:hover { background: color-mix(in srgb, var(--accent) 20%, var(--bg-tertiary)); }
 
 /* A section header's sentence on a phone (12-11, the owner on Star of OpenVibe: "who actua showed up … missing letter"):
    it took the whole width plus its 34 px indent, so each line's last 34 px were outside the section and cut. It takes
