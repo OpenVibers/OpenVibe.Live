@@ -6,7 +6,7 @@
  * timeline, per-USER chat analysis for the most active chatters (running jokes, personalities),
  * recent streamer AI overviews, and recent VOD AI overviews — plus active usernames, and asks
  * the shared LLM for ~20 rotating audience words and ~20 slogans that reference the real vibe,
- * people, and memes of the site. Stored as a fresh daily batch in site_settings, with a static
+ * people, and memes of the site. Stored as a fresh daily batch in app_state, with a static
  * fallback only for the cold-start / AI-off case.
  */
 'use strict';
@@ -14,6 +14,7 @@ const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
 const aiService = require('./ai-service');
 const ai = require('./ai-analysis');
+const sloganStore = require('../home/hero-slogans').createSloganStore(db);
 
 // Slogans are driven together with the hero background moments (ai-moments-job triggers a
 // regen every 6h). This is only a FALLBACK cadence — slightly longer than the moments' 6h so
@@ -42,7 +43,8 @@ function _cleanList(arr, maxLen, max) {
     if (!Array.isArray(arr)) return [];
     const seen = new Set(); const out = [];
     for (const raw of arr) {
-        let s = String(raw == null ? '' : raw).trim().replace(/^["'‘’“”\-•\s]+|["'‘’“”\s]+$/g, '').replace(/[.,;:]+$/, '');
+        if (typeof raw !== 'string') continue;
+        let s = raw.trim().replace(/^["'‘’“”\-•\s]+|["'‘’“”\s]+$/g, '').replace(/[.,;:]+$/, '');
         if (!s || s.length > maxLen || !publicOk(s)) continue;
         const k = s.toLowerCase();
         if (seen.has(k)) continue;
@@ -57,11 +59,6 @@ function _topUp(fresh, old, cap) {
     return out.slice(0, cap);
 }
 const SLOGAN_FORMAT = 4; // bump to force a one-time regen after a prompt/format change (4: no copy about looks)
-async function _loadPool() {
-    try { const cur = await db.getState('home_hero_slogans'); const o = typeof cur === 'string' ? JSON.parse(cur) : cur; if (o) return { audiences: o.audiences || [], quips: o.quips || [], updated_at: o.updated_at || 0, v: o.v || 1 }; } catch { /* */ }
-    return { audiences: [], quips: [], updated_at: 0, v: 0 };
-}
-
 // A due batch that cannot run (AI off or the daily cap reached) says why, at most once an hour: the job polls
 // every 5 min and a silent return left the hero stuck on "brewing fresh slogans…" with nothing in the logs (12-17).
 function _logSkip(reason) {
@@ -72,11 +69,19 @@ function _logSkip(reason) {
 }
 
 async function tick() {
-    if (_busy) return;
-    if (!await ai.isEnabled()) { _logSkip('AI is off'); return; }
-    if (!await ai.withinBudget()) { _logSkip('the daily AI budget is used up'); return; }
+    if (_busy || (_failedAt && Date.now() - _failedAt < RETRY_AFTER_FAIL_MS)) return;
+    // Both the moments job and the safety poll can call tick(). Take the lock before the first await.
     _busy = true;
     try {
+        if (!await ai.isEnabled()) { _logSkip('AI is off'); return; }
+        if (!await ai.withinBudget()) { _logSkip('the daily AI budget is used up or could not be verified'); return; }
+        // Capture the exact cell before dispatch. A known reset or another process publishing
+        // while the run is in flight must not be undone by this answer.
+        const expected = await sloganStore.read();
+        if (expected.versioned != null && (expected.record.revision == null || expected.record.revision >= Number.MAX_SAFE_INTEGER)) {
+            _logSkip('the saved slogan revision could not be advanced');
+            return;
+        }
         // ── Global chat AI: overview + running memory + timeline ──
         // The global chat-AI summary is OpenVibe.Chat's (roadmap T3), read through its public API.
         const insights = require('../chat/insight-client');
@@ -135,15 +140,21 @@ async function tick() {
             usernames: usernames.map(u => String(u).slice(0, 64)).slice(0, 40), count: TARGET,
         }, { meter: { kind: 'hero_slogans', role: 'legacy' } });
         if (!parsed) { _failedAt = Date.now(); console.warn('[Slogans] the AI answered nothing usable; trying again in an hour'); return; }
-        let audiences = _cleanList((parsed.audiences || []).map(_stripAudiencePrefix).filter(a => a && !_BAD_AUDIENCE.test(a) && !/^for\b/i.test(a)), 60, TARGET);
-        let quips = _cleanList(parsed.quips || [], 110, TARGET);
-        if (audiences.length < 6 && quips.length < 6) { _failedAt = Date.now(); console.warn('[Slogans] a thin batch; keeping the last one, trying again in an hour'); return; } // bad batch — keep yesterday's
+        const cleanAudiences = (list) => _cleanList(Array.isArray(list) ? list.filter(s => typeof s === 'string').map(_stripAudiencePrefix)
+            .filter(a => a && !_BAD_AUDIENCE.test(a) && !/^for\b/i.test(a)) : [], 60, TARGET);
+        let audiences = cleanAudiences(parsed.audiences);
+        let quips = _cleanList(parsed.quips, 110, TARGET);
+        if (audiences.length < 6 && quips.length < 6) { _failedAt = Date.now(); console.warn('[Slogans] a thin batch; keeping the last one, trying again in an hour'); return; }
 
-        // Fresh daily batch; top up from the previous batch only if the model returned few.
-        const old = await _loadPool();
-        audiences = _topUp(audiences, old.audiences.map(_stripAudiencePrefix).filter(a => a && !_BAD_AUDIENCE.test(a)), TARGET);
-        quips = _topUp(quips, old.quips, TARGET);
-        await db.setState('home_hero_slogans', JSON.stringify({ v: SLOGAN_FORMAT, audiences, quips, updated_at: Date.now() }));
+        // A usable batch has both categories. Top up a short category only with valid last-good copy.
+        // Never overwrite durable state with empty copy or retry another provider from Live: a null,
+        // rejected or invalid answer does not tell us whether AI settled a provider charge.
+        const old = expected.record;
+        audiences = _topUp(audiences, cleanAudiences(old.audiences), TARGET);
+        quips = _topUp(quips, _cleanList(old.quips, 110, TARGET), TARGET);
+        if (audiences.length < 6 || quips.length < 6) { _failedAt = Date.now(); console.warn('[Slogans] an incomplete batch; keeping the last one, trying again in an hour'); return; }
+        const revision = await sloganStore.publish(expected, { v: SLOGAN_FORMAT, audiences, quips, updated_at: Date.now() });
+        if (revision === null) { _failedAt = Date.now(); console.warn('[Slogans] saved copy changed during generation; discarded the superseded result'); return; }
         console.log(`[Slogans] Fresh daily batch: ${audiences.length} words, ${quips.length} slogans (from full AI context)`);
     } catch (e) {
         _failedAt = Date.now();
@@ -162,11 +173,12 @@ let _failedAt = 0;
 
 async function _dueForRegen() {
     if (_failedAt && Date.now() - _failedAt < RETRY_AFTER_FAIL_MS) return false;
-    const pool = await _loadPool();
+    const { versioned, record: pool } = await sloganStore.read();
+    if (pool.state !== 'ready') return pool.state !== 'unavailable' || versioned == null;
     if (pool.v !== SLOGAN_FORMAT) return true;                 // new prompt/format
-    if (pool.audiences.length < 8) return true;                // empty / too small
+    if (!Array.isArray(pool.audiences) || !Array.isArray(pool.quips) || pool.audiences.length < 6 || pool.quips.length < 6) return true;
     if (pool.audiences.some(a => _BAD_AUDIENCE.test(String(a)))) return true; // old buggy shapes ("… live streaming")
-    if (!pool.updated_at || (Date.now() - pool.updated_at) >= INTERVAL_MS) return true; // 12h elapsed
+    if (!pool.updated_at || (Date.now() - pool.updated_at) >= INTERVAL_MS) return true;
     return false;
 }
 

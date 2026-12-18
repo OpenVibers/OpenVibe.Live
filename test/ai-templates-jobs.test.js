@@ -69,7 +69,7 @@ const last = (wf) => runs.filter((r) => r.workflow === wf).pop();
         assert.deepStrictEqual(Object.keys(sl.input).sort(), ['count', 'global', 'streamers', 'usernames', 'users', 'vods']);
         assert.strictEqual(sl.input.count, 20);
         assert.ok(!JSON.stringify(sl.input).includes('TASK'), 'no prompt is sent');
-        const pool = JSON.parse(await db.getState('home_hero_slogans'));
+        const pool = (await require('../server/home/hero-slogans').createSloganStore(db).read()).record;
         assert.ok(pool.audiences.includes('crouton fans 0') && !pool.audiences.some((a) => /free/.test(a)), 'the no-free rule still applies');
         assert.ok(pool.audiences.includes('coders'), '"live streaming for" is stripped');
         // The chat-AI job and its live.chat.global / live.chat.profile data shaping moved to

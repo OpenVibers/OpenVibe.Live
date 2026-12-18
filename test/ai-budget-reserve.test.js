@@ -80,7 +80,7 @@ const aiService = require('../server/ai/ai-service');
         const sloganJob = require('../server/ai/slogan-job');
         await sloganJob.tick();
         assert.ok(calls.some((c) => c.workflow === 'live.hero.slogans'), 'the slogan job still runs below the cap');
-        const pool = JSON.parse(await db.getState('home_hero_slogans'));
+        const pool = (await require('../server/home/hero-slogans').createSloganStore(db).read()).record;
         assert.ok(pool.audiences.includes('budget nerds 0'), 'the slogan batch was refreshed');
 
         // At the cap the slogan job skips and logs once an hour (budget or AI off), not silently.

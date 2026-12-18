@@ -46,7 +46,10 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000 } = {}) {
+function _swrRemember(key, data) {
+    try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: data })); _swrTrim(); } catch { /* quota or private mode */ }
+}
+async function apiSWR(path, onData, { ttl = 120000, cacheData } = {}) {
     const key = _swrKey(path);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
@@ -56,7 +59,8 @@ async function apiSWR(path, onData, { ttl = 120000 } = {}) {
     try {
         const live = await api(path);
         const same = cached && JSON.stringify(cached.d) === JSON.stringify(live);
-        try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: live })); _swrTrim(); } catch { /* quota or private mode */ }
+        const write = cacheData ? cacheData(live) : live;
+        if (write != null) _swrRemember(key, write);
         if (!fresh || !same) onData(live, false);
         return live;
     } catch (err) {
@@ -159,9 +163,10 @@ function startHeroRotation(words) {
     if (el.textContent !== list[0]) el.textContent = list[0];
     el.classList.add('visible');
     if (_heroRotateTimer) clearInterval(_heroRotateTimer);
-    _heroRotateTimer = setInterval(() => {
+    const timer = _heroRotateTimer = setInterval(() => {
         el.classList.remove('visible');
         setTimeout(() => {
+            if (_heroRotateTimer !== timer) return;
             _heroRotateIdx = (_heroRotateIdx + 1) % list.length;
             el.textContent = list[_heroRotateIdx];
             el.classList.add('visible');
@@ -187,9 +192,10 @@ function startHeroQuips(quips) {
     el.textContent = list[0];
     el.classList.add('visible');
     if (_heroQuipTimer) clearInterval(_heroQuipTimer);
-    _heroQuipTimer = setInterval(() => {
+    const timer = _heroQuipTimer = setInterval(() => {
         el.classList.remove('visible');
         setTimeout(() => {
+            if (_heroQuipTimer !== timer) return;
             _heroQuipIdx = (_heroQuipIdx + 1) % list.length;
             el.textContent = list[_heroQuipIdx];
             el.classList.add('visible');
@@ -847,33 +853,62 @@ function _heroParallaxInit() {
     hero.addEventListener('pointerleave', () => { lastE = null; nx = 0; ny = 0; if (!raf) raf = requestAnimationFrame(apply); });
 }
 
-// ── Hero data: stats + collage + AI slogans (falls back gracefully) ──
-function _cleanAudiences(arr) {
-    if (!Array.isArray(arr)) return arr;
-    return arr
-        .map(s => String(s == null ? '' : s)
-            .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
-            .replace(/^\s*for\s+/i, '')
-            .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
-            .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
-            .replace(/[.!,;:]+$/, ''))
-        .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
+// Hero stats and collage never wait for the optional slogan feature to download.
+let _heroView = null;
+function _heroViewCurrent(view) {
+    return _heroView === view && view.page.classList.contains('active')
+        && document.getElementById('page-home') === view.page
+        && document.getElementById('hero-slogan-timer') === view.timer;
 }
 async function loadHeroData() {
-    // Last visit's hero (stats, collage, slogans) paints at once; the fresh numbers then roll in
-    // through the odometer instead of the board appearing empty and filling after the request.
+    _heroView?.copy?.stop();
+    const page = document.getElementById('page-home');
+    const timer = document.getElementById('hero-slogan-timer');
+    _heroView = null;
+    if (!page || !timer) return;
+    const view = _heroView = { page, timer, copy: null };
+    window.ov?.scope?.().onDispose(() => {
+        view.copy?.stop();
+        if (_heroView === view) {
+            _heroView = null;
+            clearInterval(_heroRotateTimer);
+            clearInterval(_heroQuipTimer);
+            _heroRotateTimer = _heroQuipTimer = null;
+        }
+    });
+    const connect = () => {
+        if (_heroViewCurrent(view) && typeof mountHomeSlogans === 'function') view.copy = mountHomeSlogans(view);
+        return view.copy;
+    };
+    // Start the feature and the hero fetch together. Until the revision reader is ready, the
+    // server's static copy remains visible, never AI text from the generic stats/media cache.
+    const copyReady = typeof mountHomeSlogans === 'function'
+        ? Promise.resolve(connect())
+        : Promise.resolve(window.ov?.load?.('homeSlogans')).then(connect, () => null);
+    const apply = (data, fromCache) => {
+        _renderHeroData(view, data);
+        const draw = (copy) => copy?.apply(data?.slogans, fromCache);
+        if (view.copy) draw(view.copy);
+        else void copyReady.then(draw);
+    };
     try {
-        await apiSWR('/home/hero', (data) => _renderHeroData(data), { ttl: 15 * 60 * 1000 });
-    } catch { _renderHeroData(null); }
+        await apiSWR('/home/hero', apply, {
+            ttl: 15 * 60 * 1000,
+            cacheData: (data) => {
+                if (!_heroViewCurrent(view) || !data) return null;
+                const { slogans, ...statsAndMedia } = data;
+                return statsAndMedia;
+            },
+        });
+    } catch { apply(null, false); }
+    await copyReady;
 }
 // The hero is drawn from last visit's copy, then again when the fresh one lands (apiSWR). The collage places its cards
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
-function _renderHeroData(data) {
-    startHeroRotation(_cleanAudiences(data && data.slogans && data.slogans.audiences));
-    startHeroQuips(data && data.slogans && data.slogans.quips);
-    startSloganCountdown(data && data.slogans && data.slogans.next_at);
+function _renderHeroData(view, data) {
+    if (!_heroViewCurrent(view)) return;
     if (data && data.stats) renderHeroStats(data.stats);
     if (data && data.media) {
         let key = '';
@@ -881,78 +916,6 @@ function _renderHeroData(data) {
         const drawn = document.querySelector('#hero-collage > *');   // a rebuilt page has an empty collage: draw it
         if (key !== _heroMediaKey || !drawn) { _heroMediaKey = key; renderHeroBackground(data.media, data.moments); renderHeroCollage(data.media); }
     }
-}
-
-// Playful countdown to the next AI slogan/label batch.
-let _sloganCountdownTimer = null;
-let _sloganRefreshTimer = null;
-let _sloganOverdueTimer = null;
-// 12-17: a batch more than 10 minutes overdue is not "brewing" any more. Hide the timer line and keep the old
-// slogans rotating while the background poll waits for a new batch.
-const SLOGAN_OVERDUE_HIDE_MS = 10 * 60 * 1000;
-// After the countdown hits 0, poll the hero endpoint until the new batch lands, then swap the
-// slogans in + restart the countdown — so it never gets stuck on "brewing…".
-async function _refreshSlogansIfReady(prevNextAt) {
-    try {
-        const data = await api('/home/hero');
-        const sl = data && data.slogans;
-        if (sl && sl.next_at && (!prevNextAt || sl.next_at > prevNextAt)) {
-            startHeroRotation(_cleanAudiences(sl.audiences));
-            startHeroQuips(sl.quips);
-            startSloganCountdown(sl.next_at);
-            return true;
-        }
-    } catch { /* keep polling */ }
-    return false;
-}
-function startSloganCountdown(nextAt) {
-    const el = document.getElementById('hero-slogan-timer');
-    if (!el) return;
-    if (_sloganCountdownTimer) { clearInterval(_sloganCountdownTimer); _sloganCountdownTimer = null; }
-    if (_sloganRefreshTimer) { clearInterval(_sloganRefreshTimer); _sloganRefreshTimer = null; }
-    if (_sloganOverdueTimer) { clearTimeout(_sloganOverdueTimer); _sloganOverdueTimer = null; }
-    if (!nextAt) { el.hidden = true; return; }
-    const ensureRefreshPoll = () => {
-        if (_sloganRefreshTimer) return;
-        _sloganRefreshTimer = setInterval(async () => {
-            if (await _refreshSlogansIfReady(nextAt)) {
-                if (_sloganRefreshTimer) { clearInterval(_sloganRefreshTimer); _sloganRefreshTimer = null; }
-            }
-        }, 60000);
-    };
-    const pad = (n) => String(n).padStart(2, '0');
-    const tick = () => {
-        const now = Date.now();
-        const ms = nextAt - now;
-        if (ms <= 0) {
-            if (_sloganCountdownTimer) { clearInterval(_sloganCountdownTimer); _sloganCountdownTimer = null; }
-            ensureRefreshPoll();
-            if (now - nextAt > SLOGAN_OVERDUE_HIDE_MS) {
-                el.hidden = true;
-                el.textContent = '';
-                if (_sloganOverdueTimer) { clearTimeout(_sloganOverdueTimer); _sloganOverdueTimer = null; }
-                return;
-            }
-            el.hidden = false;
-            el.innerHTML = `<i class="fa-solid fa-fire"></i> brewing fresh slogans…`;
-            if (!_sloganOverdueTimer) {
-                _sloganOverdueTimer = setTimeout(tick, Math.max(1000, nextAt + SLOGAN_OVERDUE_HIDE_MS - now + 50));
-            }
-            return;
-        }
-        el.hidden = false;
-        const s = Math.floor(ms / 1000) % 60, m = Math.floor(ms / 60000) % 60, h = Math.floor(ms / 3600000);
-        const clock = `${pad(h)}:${pad(m)}:${pad(s)}`;
-        // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
-        // second re-created the icon element and was the largest remaining source of idle DOM churn
-        // on the home page (20 of 82 mutations in a 20s idle sample).
-        let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire"></i> next fresh batch of memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
-        if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
-        else b.textContent = clock;
-    };
-    tick();
-    if (nextAt > Date.now()) _sloganCountdownTimer = setInterval(tick, 1000);
 }
 
 // The "Streaming the way it should be" About block is collapsed by default — but expanded for

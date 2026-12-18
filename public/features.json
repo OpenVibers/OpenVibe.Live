@@ -71,6 +71,10 @@
         "openHomeFeed"
       ]
     },
+    "homeSlogans": {
+      "ready": "mountHomeSlogans",
+      "js": ["/js/home-slogans.js"]
+    },
     "feeds": {
       "css": [
         "/css/features/content.css"
