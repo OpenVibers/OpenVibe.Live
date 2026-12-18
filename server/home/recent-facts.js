@@ -13,12 +13,13 @@ function duration(row, now) {
     const end = row.is_live ? now : moment(row.ended_at);
     return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.round((end - start) / 1000)) : 0;
 }
-function summarizeHistory(rows, now = Date.now()) {
+function summarizeHistory(rows, now = Date.now(), recordedIds) {
     const sorted = (rows || []).filter((r) => Number.isFinite(moment(r.started_at)))
         .sort((a, b) => moment(b.started_at) - moment(a.started_at));
-    // A stream that never sent picture or sound is not a stream (streams.media_seen_at IS NULL, migration 0055): it is
-    // listed as "Didn't start" and left out of the numbers. A row that does not carry the column counts as before.
-    const started = sorted.filter((r) => !('media_seen_at' in r) || r.media_seen_at !== null);
+    // A stream that never sent picture or sound is not a stream (streams.media_seen_at IS NULL, migration 0058): it is
+    // listed as "Didn't start" and left out of the numbers, unless Media verifies it got a playable public part.
+    // A row that does not carry the column counts as before.
+    const started = sorted.filter((r) => r.media_seen_at !== null || recordedIds?.has(Number(r.id)));
     const week = started.filter((r) => moment(r.started_at) >= now - 7 * 86400000 && moment(r.started_at) <= now);
     const hours = Math.round(week.reduce((n, r) => n + duration(r, now), 0) / 360) / 10;
     const starts = week.map((r) => new Date(moment(r.started_at)).getUTCHours());

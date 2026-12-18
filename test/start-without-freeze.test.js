@@ -67,8 +67,11 @@ const server = require('../server/streaming/broadcast-server');
     const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
     const s = read('server/streaming/webrtc-sfu.js');
     assert.ok(/transport\.appData\.createdAt = Date\.now\(\)/.test(s), 'each transport knows its age');
-    assert.ok(/String\(peerId\)\.startsWith\('sfu-'\)\) \{\s*this\.emit\('sfu-ice-connected', \{ roomId \}\);/.test(s), "a studio transport's ICE up is announced");
-    assert.ok(/return \{ id, peerId, kind: producer\.kind, paused: producer\.paused, dtlsState, iceState, ageMs \};/.test(s), 'producers carry their age');
+    assert.ok(/if \(!String\(peerId\)\.startsWith\('sfu-'\)\) return;/.test(s)
+        && /this\.emit\('sfu-ice-connected', \{ roomId, peerId, transportId: transport\.id \}\);/.test(s)
+        && /this\.emit\('sfu-ice-down', \{ roomId, peerId, transportId: transport\.id, iceState \}\);/.test(s),
+        "a studio transport's ICE up, and down, is announced (sfu-send-transport-down.test.js proves it with a transport)");
+    assert.ok(/return \{ id, peerId, kind: producer\.kind, paused: producer\.paused, dtlsState, iceState, ageMs, transportId \};/.test(s), 'producers carry their age and their transport');
 
     console.log('start-without-freeze: ok');
     process.exit(0);

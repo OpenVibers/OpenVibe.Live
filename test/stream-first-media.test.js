@@ -1,5 +1,5 @@
 'use strict';
-// First media (streams.media_seen_at, migration 0055; server/streaming/first-media.js): every ingest path says once,
+// First media (streams.media_seen_at, migration 0058; server/streaming/first-media.js): every ingest path says once,
 // the moment picture or sound arrives, that a stream is a stream. A row nothing ever reached reads "Didn't start" on
 // the home, not "Not recorded", and is left out of the card's numbers.
 //   node --import ./test/helpers/pg-preload.mjs test/stream-first-media.test.js
@@ -18,6 +18,7 @@ const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
 const { summarizeHistory } = require('../server/home/recent-facts');
 const http = require('http');
 const net = require('net');
+const { EventEmitter } = require('events');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 1000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(10); } };
 // An encoder request to the JSMPEG relay: a first chunk, then either a proper end or an abort (the socket is dropped).
@@ -68,67 +69,106 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.strictEqual(await db.noteStreamMedia(99999999), false, 'no row: no throw');
     assert.strictEqual(await db.noteStreamMedia('x'), false);
 
-    // The SFU: a producer that sends nothing is not media; one that sends bytes is, once, and the watch ends there.
+    // A real database write failure is a retryable result (distinct from an already-stamped row).
     const b = await stream(u1);
+    await globalThis.__ovLiveDdl(`
+        CREATE FUNCTION test_first_media_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.id = ${b} AND OLD.media_seen_at IS NULL AND NEW.media_seen_at IS NOT NULL THEN
+                RAISE EXCEPTION 'fixture: media stamp write failed';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER test_first_media_failure BEFORE UPDATE ON streams
+        FOR EACH ROW EXECUTE PROCEDURE test_first_media_failure();
+    `);
+    assert.strictEqual(await db.noteStreamMedia(b), null, 'failure cannot look like no change');
+    assert.strictEqual(await seenAt(b), null, 'the failed write was not persisted');
+    const realNote = db.noteStreamMedia;
     let calls = 0;
-    const silent = { id: 'p1', kind: 'video', closed: false, getStats: async () => { calls++; return [{ byteCount: 0 }]; }, once() {} };
-    first.watchSfuProducer(`stream-${b}`, silent, { everyMs: 10 });
-    await sleep(60);
-    assert.strictEqual(await seenAt(b), null, 'a producer that sends nothing is not media');
-    silent.closed = true;
-    await sleep(40);
-    const closedAt = calls;
-    await sleep(40);
-    assert.strictEqual(calls, closedAt, 'the watch ends when the producer closes');
-    const c = await stream(u1);
-    let n = 0;
-    const sending = { id: 'p2', kind: 'audio', closed: false, getStats: async () => { n++; return [{ byteCount: n > 2 ? 4800 : 0 }]; }, once() {} };
-    first.watchSfuProducer(`stream-${c}`, sending, { everyMs: 10 });
-    await sleep(80);
-    assert.ok(await seenAt(c), 'bytes from the producer: the stream is a stream');
-    const sentAt = n;
-    await sleep(40);
-    assert.strictEqual(n, sentAt, 'and the watch ends there');
-    const handlers = {};
-    let k = 0;
-    const closing = { id: 'p3', kind: 'video', closed: false, getStats: async () => { k++; return []; }, once: (ev, fn) => { handlers[ev] = fn; } };
-    first.watchSfuProducer(`stream-${b}`, closing, { everyMs: 10 });
-    handlers.transportclose();
-    await sleep(40);
-    const goneAt = k;
-    await sleep(40);
-    assert.strictEqual(k, goneAt, 'a closed transport ends the watch');
-    first.watchSfuProducer('call-12', { getStats: async () => { throw new Error('never asked'); } });
-    first.watchSfuProducer(`stream-${b}`, { getStats: async () => { throw new Error('never asked'); } });
-    await sleep(40);
-
-    // The SFU, on ingress: a producer that sends one packet and leaves before the first byte-count poll is still seen.
-    const d = await stream(u1);
-    const heard = {};
-    const asked = [];
-    let polls = 0;
-    const quick = {
-        id: 'p4', kind: 'video', closed: false,
-        getStats: async () => { polls++; return [{ byteCount: 0 }]; },
-        on: (ev, fn) => { heard[ev] = fn; },
-        off: (ev, fn) => { if (heard[ev] === fn) delete heard[ev]; },
-        once() {},
-        enableTraceEvent: async (types) => { asked.push(types); },
+    let release;
+    const firstFailure = new Promise((resolve) => { release = resolve; });
+    db.noteStreamMedia = async (id) => {
+        calls++;
+        const result = await realNote(id);
+        if (calls === 1) release(result);
+        return result;
     };
-    first.watchSfuProducer('stream-' + d, quick, { everyMs: 5000 });
-    assert.deepStrictEqual(asked[0], ['rtp'], 'the producer is asked to report each packet it receives');
-    heard.trace({ type: 'rtp', direction: 'in', info: { rtpPacket: { payloadType: 127, size: 20, payloadSize: 0 }, isRtx: false } });
-    heard.trace({ type: 'keyframe', direction: 'in', info: {} });
-    heard.trace({ type: 'rtp', direction: 'out', info: { rtpPacket: { payloadType: 96, payloadSize: 100 } } });
-    heard.trace({ type: 'rtp', direction: 'in', info: null });
+    try {
+        const note = first.note(b);
+        assert.strictEqual(await firstFailure, null);
+        assert.strictEqual(await first.note(b), false, 'one retry ladder per stream');
+        await globalThis.__ovLiveDdl('DROP TRIGGER test_first_media_failure ON streams; DROP FUNCTION test_first_media_failure();');
+        assert.ok(await waitFor(() => seenAt(b), 2000), 'the original evidence survives a transient failure');
+        assert.strictEqual(await note, true);
+        assert.strictEqual(await first.note(b), false, 'no duplicate stamp once persisted');
+        assert.strictEqual(calls, 2);
+    } finally {
+        db.noteStreamMedia = realNote;
+    }
+    const exhausted = await stream(u1);
+    let failedCalls = 0;
+    db.noteStreamMedia = async () => { failedCalls++; return null; };
+    try {
+        const attempts = first.note(exhausted);
+        assert.ok(await waitFor(() => failedCalls === 3, 4000), 'two delayed attempts after the initial failure');
+        assert.strictEqual(await attempts, false, 'retry is bounded');
+        assert.strictEqual(await seenAt(exhausted), null, 'failed attempts do not claim data was stored');
+    } finally {
+        db.noteStreamMedia = realNote;
+    }
+    assert.strictEqual(await first.note(exhausted), true, 'new evidence can try again once the earlier ladder is exhausted');
+
+    // A producer registered with the real event shape. No payload trace means no media, even if stats show bytes.
+    let polls = 0;
+    const producer = () => Object.assign(new EventEmitter(), {
+        observer: new EventEmitter(), asked: [],
+        async getStats() { polls++; return [{ packetCount: 200, byteCount: 4800 }]; },
+        async enableTraceEvent(types) { this.asked.push(types); },
+    });
+    const c = await stream(u1);
+    const silent = producer();
+    first.watchSfuProducer(`stream-${c}`, silent);
+    await sleep(30);
+    assert.strictEqual(await seenAt(c), null, 'transport bytes cannot prove media');
+    silent.emit('transportclose');
+    assert.strictEqual(silent.listenerCount('trace'), 0, 'transport close removes the listener');
+    assert.strictEqual(silent.observer.listenerCount('close'), 0);
+    const directlyClosed = producer();
+    first.watchSfuProducer(`stream-${c}`, directlyClosed);
+    directlyClosed.closed = true;
+    directlyClosed.observer.emit('close');
+    assert.strictEqual(directlyClosed.listenerCount('trace'), 0, 'producer close also removes the listener');
+    const denied = producer();
+    denied.enableTraceEvent = async () => { throw new Error('trace unavailable'); };
+    first.watchSfuProducer(`stream-${c}`, denied);
+    await sleep(30);
+    assert.strictEqual(denied.listenerCount('trace'), 0);
+    assert.strictEqual(await seenAt(c), null, 'an unavailable trace cannot fall back to a padding-inclusive byte count');
+    const unrelated = producer();
+    first.watchSfuProducer('call-12', unrelated);
+    assert.strictEqual(unrelated.listenerCount('trace'), 0, 'not a stream room');
+
+    // The SFU, on ingress: even a producer that sends exactly one packet is seen. Real payloadSize is bigint.
+    const d = await stream(u1);
+    const quick = producer();
+    first.watchSfuProducer(`stream-${d}`, quick);
+    assert.deepStrictEqual(quick.asked[0], ['rtp']);
+    const trace = (type, direction, rtpPacket) => quick.emit('trace', { type, direction, info: { rtpPacket } });
+    trace('rtp', 'in', { payloadType: 127, size: 20n, payloadSize: 0n });
+    trace('rtp', 'in', { payloadType: 96, size: 20n, payloadSize: 0n });
+    trace('rtp', 'in', { payloadType: 96, size: 20n });
+    trace('keyframe', 'in', undefined);
+    trace('rtp', 'out', { payloadType: 96, payloadSize: 100n });
     await sleep(20);
-    assert.strictEqual(await seenAt(d), null, 'padding only, another event, a sent packet and no packet are not media');
-    quick.closed = true;   // the source leaves before the first poll
-    heard.trace({ type: 'rtp', direction: 'in', info: { rtpPacket: { payloadType: 96, size: 1200, payloadSize: 1180 }, isRtx: false } });
-    assert.ok(await waitFor(() => seenAt(d)), 'the first real packet: the stream is a stream');
-    assert.strictEqual(polls, 0, 'seen on ingress, with no poll');
-    assert.strictEqual(heard.trace, undefined, 'the listener is removed');
-    assert.deepStrictEqual(asked[1], [], 'and no packet report is asked for any more');
+    assert.strictEqual(await seenAt(d), null, 'empty ordinary RTP, padding, missing payload and outbound traces are not media');
+    trace('rtp', 'in', { payloadType: 96, size: 1200n, payloadSize: 1180n });
+    quick.closed = true;
+    quick.observer.emit('close');
+    assert.ok(await waitFor(() => seenAt(d)), 'the first packet containing media is seen before a quick disconnect');
+    assert.strictEqual(polls, 0, 'without polling aggregate bytes');
+    assert.strictEqual(quick.listenerCount('trace'), 0);
+    assert.deepStrictEqual(quick.asked[1], [], 'no further packet reports asked for');
 
     // RTMP: the publisher's session has a codec once its first packet of that kind is in. The watch starts before the
     // stream is known and is given it with bind().
@@ -348,7 +388,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
 
     // Every ingest path is wired, and the tile says it.
     const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
-    assert.match(read('migrations/0055_stream_media_seen.sql'), /^-- phase: expand$/m);
+    assert.match(read('migrations/0058_stream_media_seen.sql'), /^-- phase: expand$/m);
     assert.ok(read('server/streaming/broadcast-server.js').includes("require('./first-media').watchSfuProducer(roomId, made.producer);"));
     assert.ok(read('server/streaming/whip-handler.js').includes("require('./first-media').watchSfuProducer(roomId, producer);"));
     const rtmpSrc = read('server/streaming/rtmp-server.js');
@@ -361,8 +401,10 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
     assert.ok(doneSrc.indexOf('noteRtmpSession(id)') >= 0 && doneSrc.indexOf('noteRtmpSession(id)') < doneSrc.indexOf('if (info)'), 'the last look is made for every publisher, with or without an entry for its key');
     assert.ok(read('server/streaming/first-media.js').includes("producer.enableTraceEvent(['rtp'])"), 'the SFU watch asks for each packet');
-    assert.ok(read('server/openre/mirror.js').includes('await db.noteStreamMedia(streamId);'));
-    assert.ok(read('server/openre/recording-link.js').includes('db.noteStreamMedia(streamId)'));
+    const mirrorSrc = read('server/openre/mirror.js');
+    const mirrorStart = mirrorSrc.slice(mirrorSrc.indexOf("ON CONFLICT(session_id) DO UPDATE SET stream_id"));
+    assert.ok(mirrorStart.indexOf("require('../streaming/first-media').note(streamId)") > mirrorStart.indexOf('after: async () => {'), 'only stamp after commit');
+    assert.ok(read('server/openre/recording-link.js').includes("require('../streaming/first-media').note(streamId)"));
     const home = read('public/js/app-home.js');
     assert.ok(home.includes('const replay = !h.is_live && h.vod_id && !didntStart;'), 'a stream that never started is not a replay');
     assert.ok(home.includes(': didntStart ? "Didn\'t start"'), 'it says so');

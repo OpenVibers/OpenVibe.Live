@@ -35,7 +35,7 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         (() => { const args = [uid, ms, live ? 'LIVE NOW' : 'old', live ? 1 : 0, startedAgo]; if (!live) args.push(endedAgo); args.push(thumb); if (media) args.push(startedAgo); return args; })());
     // Ended streams whose stored picture is the deleted live capture, on one slot.
     const picOld = Number((await stream(pic, picSlot, { startedAgo: 3000, endedAgo: 2900, thumb: '/api/thumbnails/stream-9101-1.jpg' })).lastInsertRowid);
-    const picNew = Number((await stream(pic, picSlot, { startedAgo: 600, endedAgo: 500, thumb: '/api/thumbnails/stream-9102-2.jpg' })).lastInsertRowid);
+    const picNew = Number((await stream(pic, picSlot, { startedAgo: 600, endedAgo: 500, media: false, thumb: '/api/thumbnails/stream-9102-2.jpg' })).lastInsertRowid);
     // An ended stream with no slot and no recording anywhere.
     const novId = Number((await stream(nov, null, { startedAgo: 700, endedAgo: 650, thumb: '/api/thumbnails/stream-9103-3.jpg' })).lastInsertRowid);
     // 11-20 (RePlayer009, VOD 6632): recorded, then the streamer deleted the replay (the delete route notes it).
@@ -120,7 +120,10 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         const [newer, older] = p.recent_facts.streams;
         assert.deepStrictEqual([newer.id, older.id], [picNew, picOld]);
         assert.ok(String(newer.thumbnail_url).endsWith('/t/vod-9-new.jpg'), newer.thumbnail_url);
-        assert.deepStrictEqual([newer.vod_id, newer.recorded, newer.recorded_seconds, newer.audio_only], [9, true, 32, true], 'audio-only says so with a field');
+        assert.deepStrictEqual([newer.vod_id, newer.recorded, newer.recorded_seconds, newer.audio_only, newer.didnt_start, newer.media_seen_at],
+            [9, true, 32, true, false, null], 'verified partial audio-only replay still plays with no ingest stamp');
+        assert.deepStrictEqual([p.recent_facts.streams_this_week, p.recent_facts.hours_this_week, p.recent_facts.last_stream_seconds],
+            [2, 3.3, 6000], 'the same partial replay counts as a stream in every total');
         // Two parts: the row opens the first and counts both; the picture is the first part that has one.
         assert.deepStrictEqual([older.vod_id, older.recorded, older.recorded_seconds, older.audio_only], [7, true, 60, false]);
         assert.ok(String(older.thumbnail_url).endsWith('/t/vod-8.jpg'), older.thumbnail_url);

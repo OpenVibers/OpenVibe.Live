@@ -1567,8 +1567,14 @@ router.get('/recently-online', async (req, res) => {
                 FROM streams WHERE user_id IN (${ids.map(() => '?').join(',')}) AND started_at IS NOT NULL AND COALESCE(is_nsfw,0)=0
             ) history WHERE history_rank <= 40`, ids);
             const summarize = require('../home/recent-facts').summarizeHistory;
+            const history = new Map();
+            for (const r of rows) {
+                if (!history.has(r.user_id)) history.set(r.user_id, []);
+                history.get(r.user_id).push(r);
+            }
+            const now = Date.now();
             for (const s of streamers) {
-                s.recent_facts = summarize(rows.filter(r => r.user_id === s.user_id));
+                s.recent_facts = summarize(history.get(s.user_id), now);
                 for (const k of RECENT_FACT_KEYS) if (s.recent_facts[k] === undefined) s.recent_facts[k] = null;
             }
             // Each row is its own stream's recording, asked of Media by stream id. Rows used to take their slot's
@@ -1584,6 +1590,7 @@ router.get('/recently-online', async (req, res) => {
             }
             const media = require('../media-client');
             for (const s of streamers) {
+                const recordedIds = new Set();
                 for (const h of s.recent_facts.streams) {
                     h.vod_id = null;
                     h.audio_only = null;
@@ -1600,18 +1607,26 @@ router.get('/recently-online', async (req, res) => {
                     h.recorded = list.length > 0;
                     // Recorded, then the replay deleted (migration 0044): the card says so instead of "Not recorded".
                     if (!list.length && h.replay_removed_by) h.replay_removed = h.replay_removed_by;
-                    h.recorded_seconds = Math.round(list.reduce((n, v) => n + (Number(v.duration_seconds) || 0), 0));
-                    // A stream nothing ever reached (streams.media_seen_at IS NULL, migration 0055) is not one that was
-                    // not recorded: it never started, even when Media holds an empty file for it. A recording with
-                    // seconds in it wins: the signal missed something, and a replay is never hidden.
-                    h.didnt_start = h.media_seen_at === null && !(list.length && h.recorded_seconds > 0);
-                    if (!list.length) continue;
-                    h.vod_id = list[0].id;
+                    const seconds = (v) => {
+                        const n = Number(v.duration_seconds ?? v.duration);
+                        return Number.isFinite(n) && n > 0 ? n : 0;
+                    };
+                    h.recorded_seconds = Math.round(list.reduce((n, v) => n + seconds(v), 0));
+                    // A positive-length finished public part disproves a missing ingest stamp, even if it rounds to
+                    // 0 seconds on the card. Use that same evidence for the replay and the history totals.
+                    const playable = list.find(v => seconds(v) > 0);
+                    if (h.media_seen_at === null && playable) recordedIds.add(Number(h.id));
+                    h.didnt_start = h.media_seen_at === null && !playable;
+                    if (!list.length || h.didnt_start) continue;
+                    const vod = h.media_seen_at === null ? playable : list[0];
+                    h.vod_id = vod.id;
                     const pic = list.find(v => v.thumbnail_url);
                     h.thumbnail_url = pic ? media.publicUrl(pic.thumbnail_url) : null;
-                    h.audio_only = list[0].audio_only != null ? !!list[0].audio_only : null;
-                    // An empty file is not a replay: a stream that never started opens nothing and shows no picture.
-                    if (h.didnt_start) { h.vod_id = null; h.thumbnail_url = null; h.audio_only = null; }
+                    h.audio_only = vod.audio_only != null ? !!vod.audio_only : null;
+                }
+                if (recordedIds.size) {
+                    const corrected = summarize(history.get(s.user_id), now, recordedIds);
+                    for (const k of RECENT_FACT_KEYS) s.recent_facts[k] = corrected[k] ?? null;
                 }
             }
         }

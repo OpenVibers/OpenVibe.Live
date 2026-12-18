@@ -33,6 +33,11 @@ const RESUME_GRACE_MS = Math.max(30000, Number(process.env.BROADCAST_RESUME_GRAC
 const AWAY_GRACE_MS = Math.max(RESUME_GRACE_MS, Number(process.env.BROADCAST_AWAY_GRACE_MS) || 30 * 60 * 1000);
 // A studio's send transport younger than this whose ICE is not up yet is connecting: its viewers wait for it.
 const SFU_CONNECTING_MS = 20000;
+// A studio's send transport that lost its connection: still down after this long, the viewers on it are told and the
+// studio is asked to produce again; still down after this long, it is closed with its producers, so the room holds only
+// live ones (in the week to 2026-12-17 none of the 23 such spells ever came back by itself: a median of 134 s).
+const SFU_SEND_DOWN_TELL_MS = 2000;
+const SFU_SEND_DOWN_CLOSE_MS = 30000;
 const { turnEntries } = require('../net/turn');
 const whipHandler = require('./whip-handler');
 const viewerHealth = require('./viewer-health');
@@ -66,7 +71,7 @@ class BroadcastServer extends EventEmitter {
         this.wss = null;
         /** @type {Map<number, { broadcaster: WebSocket, viewers: Map<string, WebSocket> }>} streamId → room */
         this.rooms = new Map();
-        /** @type {Map<WebSocket, { user: object|null, streamId: number, role: string, peerId: string }>} */
+        /** @type {Map<WebSocket, { user: object|null, streamId: number, role: string, peerId: string, browser: string }>} */
         this.clients = new Map();
         this.nextPeerId = 1;
         this.heartbeatInterval = null;
@@ -209,9 +214,19 @@ class BroadcastServer extends EventEmitter {
             this._notifyPendingWatchers(streamId);
         });
         // The same for a studio's send transport (going live, or producing again after a lost connection).
-        webrtcSFU.on('sfu-ice-connected', ({ roomId }) => {
+        webrtcSFU.on('sfu-ice-connected', ({ roomId, peerId, transportId }) => {
             const m = String(roomId || '').match(/^stream-(\d+)$/);
-            if (m) this._notifyPendingWatchers(parseInt(m[1], 10));
+            if (!m) return;
+            const streamId = parseInt(m[1], 10);
+            this._cancelStudioSendTransportDown(streamId, peerId, transportId);
+            this._notifyPendingWatchers(streamId);
+        });
+        // A studio's send transport went down (ICE disconnected or failed) and the server said nothing: it reacted only
+        // when a viewer's next "watch" found the dead producers, so on stream 3408 (2026-12-17) four viewers sat on a
+        // dead picture for 3 min 27 s. Tell the viewers on it, ask the studio to produce again, close it if it stays down.
+        webrtcSFU.on('sfu-ice-down', ({ roomId, peerId, transportId, iceState }) => {
+            const m = String(roomId || '').match(/^stream-(\d+)$/);
+            if (m) this._onStudioSendTransportDown(parseInt(m[1], 10), peerId, transportId, iceState);
         });
 
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
@@ -375,7 +390,7 @@ class BroadcastServer extends EventEmitter {
 
         const peerId = `peer-${this.nextPeerId++}`;
 
-        const clientInfo = { user, streamId, role, peerId, ip };
+        const clientInfo = { user, streamId, role, peerId, ip, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
         this.clients.set(ws, clientInfo);
 
         // Set up room
@@ -439,7 +454,7 @@ class BroadcastServer extends EventEmitter {
             // stream 3321 kept "shows only black" over a picture until he refreshed: his socket had missed "back", and a
             // join only ever said "paused" or "black", never that they had ended).
             this.safeSend(ws, { type: 'video-paused', paused: !!room._videoPaused });
-            this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack });
+            this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack, screen: !!room._pictureScreen });
         }
 
         // Send welcome
@@ -521,7 +536,7 @@ class BroadcastServer extends EventEmitter {
                                 ws,
                                 client,
                                 'awaiting_broadcaster',
-                                'The stream exists, but no active broadcaster session is connected right now.'
+                                'This stream shows as live, but nobody is sending to it right now. It starts playing as soon as the streamer does.'
                             );
                             console.log(`[Broadcast] Viewer ${client.peerId} wants to watch stream ${client.streamId} but no broadcaster or SFU source is ready — queued as pending`);
                         }
@@ -551,7 +566,7 @@ class BroadcastServer extends EventEmitter {
             case 'picture':
                 // The broadcaster's studio says how much its camera sees (12-12, OVCapture.light; VOD 6908 was five
                 // minutes of black and nobody was told). Viewers hear when the picture is all black, and when it is back.
-                if (client.role === 'broadcaster') this._notePictureLight(client.streamId, room, msg.state);
+                if (client.role === 'broadcaster') this._notePictureLight(client.streamId, room, msg.state, msg.screen);
                 break;
 
             case 'shape':
@@ -717,15 +732,22 @@ class BroadcastServer extends EventEmitter {
         room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'video-paused', paused }));
     }
 
-    /** The camera shows only black (the studio's OVCapture.light): players say so, and say when it is back. */
-    _notePictureLight(streamId, room, state) {
+    /**
+     * The camera or the screen share shows only black (the studio's OVCapture.light): players say so, and say when it is
+     * back. `screen` says which of the two it is; a studio from before that field sends none, and what the room heard last
+     * stands (12-18: a black screen share was announced to viewers as a camera).
+     */
+    _notePictureLight(streamId, room, state, screen) {
         if (!['black', 'dark', 'ok'].includes(state)) return;
         room._pictureAt = Date.now();
         const black = state === 'black';
-        if (black === !!room._pictureBlack) return;
+        const scr = screen === undefined ? !!room._pictureScreen : screen === true;
+        // Nothing new to say, unless what is black changed under a standing black (a camera swapped for a screen share).
+        if (black === !!room._pictureBlack && !(black && scr !== !!room._pictureScreen)) return;
         room._pictureBlack = black;
-        console.log(`[Broadcast] stream ${streamId}: the camera ${black ? 'shows only black' : 'shows a picture again'}`);
-        room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'picture-dark', black }));
+        room._pictureScreen = scr;
+        console.log(`[Broadcast] stream ${streamId}: the ${scr ? 'screen share' : 'camera'} ${black ? 'shows only black' : 'shows a picture again'}`);
+        room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'picture-dark', black, screen: scr }));
     }
 
     /**
@@ -735,7 +757,7 @@ class BroadcastServer extends EventEmitter {
      */
     _expirePictureLight(streamId, room, now = Date.now()) {
         if (!room || !room._pictureBlack || !room._pictureAt || now - room._pictureAt <= PICTURE_STALE_MS) return;
-        console.log(`[Broadcast] stream ${streamId}: no word on the camera's light for ${Math.round((now - room._pictureAt) / 1000)} s, so not black any more`);
+        console.log(`[Broadcast] stream ${streamId}: no word on the picture's light for ${Math.round((now - room._pictureAt) / 1000)} s, so not black any more`);
         this._notePictureLight(streamId, room, 'ok');
     }
 
@@ -932,10 +954,10 @@ class BroadcastServer extends EventEmitter {
             const result = await webrtcSFU.produce(
                 roomId, `sfu-${client.peerId}`, msg.transportId, msg.kind, msg.rtpParameters
             );
-            this.safeSend(ws, { type: 'sfu-produced', id: result.id, kind: msg.kind });
-            // First picture or sound from this producer: the stream is a stream (streams.media_seen_at, migration 0055).
+            // First picture or sound from this producer: the stream is a stream (streams.media_seen_at, migration 0058).
             const made = webrtcSFU.rooms.get(roomId)?.producers.get(result.id);
             if (made) require('./first-media').watchSfuProducer(roomId, made.producer);
+            this.safeSend(ws, { type: 'sfu-produced', id: result.id, kind: msg.kind });
             client._sfuReproduceTries = 0;   // producing again: the next loss starts its backoff from 3 s
             // Record from the first picture or sound (recorder.startOnProduce), not from the next 45 s reconcile.
             require('./recorder').startOnProduce(client.streamId).catch(() => {});
@@ -1042,8 +1064,89 @@ class BroadcastServer extends EventEmitter {
         this._scheduleSfuReproduce(bws, b);
     }
 
-    // ── SFU Viewer Path (mediasoup-client signaling) ──────────
+    /**
+     * A studio's send transport lost its connection (ICE disconnected or failed). A short grace first — a phone
+     * changing networks is "disconnected" for a moment — then, while it is still down: the viewers watching its
+     * producers are told (their picture cannot move), the studio is asked to produce again, and the transport is
+     * closed after a longer grace so the room holds only live producers. Coming back up cancels all of it.
+     */
+    _onStudioSendTransportDown(streamId, peerId, transportId, iceState) {
+        if (!this._sendTransportDowns) this._sendTransportDowns = new Map();
+        const key = `${streamId}:${peerId}:${transportId}`;
+        if (this._sendTransportDowns.has(key)) return;
+        const entry = { tell: null, close: null };
+        this._sendTransportDowns.set(key, entry);
+        // "failed" never comes back by itself: nothing to wait for.
+        const tellMs = iceState === 'failed' ? 0 : SFU_SEND_DOWN_TELL_MS;
+        entry.tell = setTimeout(() => {
+            entry.tell = null;
+            const state = webrtcSFU.transportState(`stream-${streamId}`, peerId, transportId);
+            if (!state || state.closed || state.iceState === 'connected' || state.iceState === 'completed') {
+                this._cancelStudioSendTransportDown(streamId, peerId, transportId);
+                return;
+            }
+            const told = this._tellViewersSendTransportDown(streamId, peerId, transportId);
+            this._askStaleBroadcaster(streamId);
+            console.log(`[Broadcast] Stream ${streamId}: the studio's send transport is ${state.iceState} — ${told} viewer(s) on it told, asking the studio to produce again, closing it in ${Math.round((SFU_SEND_DOWN_CLOSE_MS - tellMs) / 1000)} s if it stays down`);
+        }, tellMs);
+        entry.close = setTimeout(() => {
+            this._sendTransportDowns.delete(key);
+            const state = webrtcSFU.transportState(`stream-${streamId}`, peerId, transportId);
+            if (!state || state.closed || state.iceState === 'connected' || state.iceState === 'completed') return;
+            const closed = webrtcSFU.closeTransport(`stream-${streamId}`, peerId, transportId);
+            if (closed >= 0) console.log(`[Broadcast] Stream ${streamId}: a studio send transport stayed down for ${SFU_SEND_DOWN_CLOSE_MS / 1000} s — closed it and its ${closed} producer(s)`);
+        }, SFU_SEND_DOWN_CLOSE_MS);
+        if (entry.tell.unref) entry.tell.unref();
+        if (entry.close.unref) entry.close.unref();
+    }
 
+    /** A send transport that was down came back up (or is gone): nothing left to tell, ask or close. */
+    _cancelStudioSendTransportDown(streamId, peerId, transportId) {
+        const key = `${streamId}:${peerId}:${transportId}`;
+        const entry = this._sendTransportDowns && this._sendTransportDowns.get(key);
+        if (!entry) return;
+        if (entry.tell) clearTimeout(entry.tell);
+        if (entry.close) clearTimeout(entry.close);
+        this._sendTransportDowns.delete(key);
+    }
+
+    /**
+     * Tell the viewers watching a studio send transport's producers that it went down. A viewer with a healthy
+     * producer of the kind it lost is asked to watch again (sfu-source-moved); one whose picture has none is told the
+     * source is gone (sfu-source-unavailable) instead of sitting on a frozen frame until its own timers run — a page
+     * behind another app runs none. A viewer that lost only its sound, with no sound to move to, is not told: "source
+     * unavailable" over a moving picture would be a lie (the sweep when a producer is added moves it). Returns how
+     * many were told.
+     */
+    _tellViewersSendTransportDown(streamId, peerId, transportId) {
+        const roomId = `stream-${streamId}`;
+        const room = webrtcSFU.rooms?.get(roomId);
+        if (!room) return 0;
+        const all = webrtcSFU.getProducers(roomId);
+        const onIt = new Set(all.filter((p) => p.peerId === peerId && p.transportId === transportId).map((p) => p.id));
+        if (!onIt.size) return 0;
+        const up = (p) => !p.paused && p.dtlsState === 'connected' && (p.iceState === 'connected' || p.iceState === 'completed');
+        const healthy = (kind) => all.some((p) => p.kind === kind && !onIt.has(p.id) && up(p));
+        const now = Date.now();
+        let told = 0;
+        for (const [viewerWs, client] of this.clients) {
+            if (client.role !== 'viewer' || client.streamId !== streamId || !client._sfuViewerTransportId || client._sfuViewerRoomId !== roomId) continue;
+            const kinds = (client._sfuViewerConsumerIds || []).map((cid) => room.consumers.get(cid)?.consumer)
+                .filter((c) => c && !c.closed && onIt.has(c.producerId)).map((c) => c.kind);
+            if (!kinds.length) continue;
+            // Two transports going down seconds apart (stream 3408) are one event for the viewer.
+            if (client._lastSendDownToldAt && now - client._lastSendDownToldAt < 3000) continue;
+            const kind = kinds.includes('video') ? 'video' : 'audio';
+            if (kind === 'audio' && !healthy('audio')) continue;
+            client._lastSendDownToldAt = now;
+            if (healthy(kind)) this.safeSend(viewerWs, { type: 'sfu-source-moved' });
+            else this.safeSend(viewerWs, { type: 'sfu-source-unavailable', reason: 'ingest_down' });
+            told++;
+        }
+        return told;
+    }
+
+    // ── SFU Viewer Path (mediasoup-client signaling) ──────────
     /**
      * Is this viewer consuming something other than the stream's current producers (findProducerByKind: the newest
      * transport whose ICE is up)? True when a consumer's producer is not the current one of its kind, a kind the
@@ -1187,13 +1290,18 @@ class BroadcastServer extends EventEmitter {
                 const connecting = allProducers.every((p) => p.ageMs != null && p.ageMs < SFU_CONNECTING_MS
                     && p.iceState !== 'disconnected' && p.iceState !== 'closed');
                 if (recentWhipSession || connecting) {
-                    const room = this.rooms.get(client.streamId);
-                    if (room) {
-                        if (!room._pendingWatchers) room._pendingWatchers = new Set();
-                        room._pendingWatchers.add(client.peerId);
-                    }
+                    // The queue message says why, like the other two queue paths (12-17: this one said nothing, and the
+                    // viewer read the generic "warming up" line while the source was still connecting).
+                    this._queueViewerForSfu(
+                        this.rooms.get(client.streamId),
+                        ws,
+                        client,
+                        'connecting',
+                        recentWhipSession
+                            ? 'The live source is still connecting to the server. This viewer gets the picture as soon as it is.'
+                            : 'The studio is still connecting to the server. This viewer gets the picture as soon as it is.'
+                    );
                     console.log(`[Broadcast] ${recentWhipSession ? 'WHIP' : 'Studio'} ICE establishing for stream ${client.streamId} — queueing viewer ${client.peerId} as pending`);
-                    this.safeSend(ws, { type: 'watch-queued' });
                     return true;
                 }
                 // True stale: ICE never connected or has definitively failed.
@@ -1284,7 +1392,7 @@ class BroadcastServer extends EventEmitter {
      *
      * The freeze test lives in server/streaming/viewer-health.js: no new decoded frame for 2 s
      * while packets keep arriving, or the player's own freezeCount went up. A freeze is logged
-     * once — the stream, the peer, the codec — and counted for the metric.
+     * once — the stream, the peer, the codec, the browser — and counted for the metric.
      */
     _handleSfuViewerTelemetry(ws, client, msg, now = Date.now()) {
         const payload = msg && typeof msg.data === 'object' && msg.data ? msg.data : {};
@@ -1310,7 +1418,7 @@ class BroadcastServer extends EventEmitter {
         });
         // hold= says why the player's ladder was waiting rather than recovering: the source's picture was paused, black or
         // gone (a freeze the viewer cannot fix), or it was held for a source that sends nothing.
-        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} hold=${seen.hold || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
+        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} browser=${client.browser || 'unknown'} hold=${seen.hold || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
     }
 
     /**

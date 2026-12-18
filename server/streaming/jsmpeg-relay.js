@@ -75,7 +75,7 @@ class JSMPEGRelay {
             req.socket.setNoDelay(true);
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
                 // This encoder request's first data: the stream of the key has media (streams.media_seen_at, migration
-                // 0055). One notifier per request, so an encoder that aborts can never leave the next one unobserved.
+                // 0058). One notifier per request, so an encoder that aborts can never leave the next one unobserved.
                 const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
                 req.on('data', (chunk) => {
                     noteMedia();

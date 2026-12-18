@@ -1,13 +1,13 @@
 'use strict';
 /**
- * First media (streams.media_seen_at, migration 0055): when a stream's source first sends picture or sound.
+ * First media (streams.media_seen_at, migration 0058): when a stream's source first sends picture or sound.
  *
  * A stream row is made by a "Go live" press, before any camera reaches the server, and sometimes none ever does
  * (the X8 audit, 12-10..17: 15 of 140 streams). The home said "Not recorded" for those, like a lost recording.
  * Each ingest path says here, once, the moment media arrives, that the stream is a stream:
  *   - the SFU (browser studio, WHIP, agent streams): mediasoup reports every RTP packet a producer receives
  *     (Producer 'trace' events, asked for until the first one), so a source that sends and leaves within a second is
- *     seen; the producer's byte count is still read once a second as a second way;
+ *     seen. Aggregate stats cannot prove media: their transport bytes include padding-only packets;
  *   - RTMP: the publisher's session has its audio or video codec set (node-media-server does that on the first
  *     packet); watched from the moment it connects, before its stream is known, read every 200 ms, and once more as
  *     the publisher leaves;
@@ -20,6 +20,9 @@ const db = require('../db/database');
 
 // Streams this process has already noted: nothing to watch for them again.
 const noted = new Set();
+const pending = new Set();
+const MAX_NOTED = 4096;
+const RETRY_MS = [250, 1000];
 
 // Padding-only RTP packets (bandwidth probing, keep-alive) carry this payload type (libwebrtc and most encoders):
 // they are not picture or sound.
@@ -38,14 +41,24 @@ const RTMP_EVIDENCE_WAIT_MS = 5 * 60 * 1000;
  */
 async function note(streamId) {
     const id = Number(streamId);
-    if (!Number.isInteger(id) || id <= 0 || noted.has(id)) return false;
-    noted.add(id);
+    if (!Number.isInteger(id) || id <= 0 || noted.has(id) || pending.has(id)) return false;
+    pending.add(id);
     try {
-        return await db.noteStreamMedia(id);
-    } catch (err) {
-        noted.delete(id);
-        console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message);
+        for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
+            if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt - 1]).unref());
+            let written;
+            try { written = await db.noteStreamMedia(id); }
+            catch (err) { console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message); }
+            if (written === true) {
+                noted.add(id);
+                if (noted.size > MAX_NOTED) noted.delete(noted.values().next().value);
+                return true;
+            }
+            if (written === false) return false;   // no change, not a database error
+        }
         return false;
+    } finally {
+        pending.delete(id);
     }
 }
 
@@ -56,58 +69,38 @@ function streamIdOfRoom(roomId) {
 }
 
 /**
- * Watch a new SFU producer until it sends something, and note the stream then. Ingress first: mediasoup reports each
- * RTP packet the producer receives (Producer 'trace', type 'rtp', asked for with enableTraceEvent), and the first one
- * that is not padding-only ends the watch. The byte count (Producer.getStats) is read every `everyMs` as a second way.
- * The watch ends by itself, and when the producer closes. → a function that ends it now (nothing needs to call it).
+ * Watch inbound SFU RTP until it carries a nonempty media payload. Stats' byteCount includes RTP framing and padding
+ * (mediasoup RtpStreamRecv::FillBufferStats), so it must never replace a payload-level observation.
  */
-function watchSfuProducer(roomId, producer, { everyMs = 1000 } = {}) {
+function watchSfuProducer(roomId, producer) {
     const id = streamIdOfRoom(roomId);
     const idle = () => {};
-    if (!id || !producer || typeof producer.getStats !== 'function' || noted.has(id)) return idle;
+    if (!id || !producer || producer.closed || noted.has(id) || pending.has(id)
+        || typeof producer.on !== 'function' || typeof producer.enableTraceEvent !== 'function') return idle;
     let stopped = false;
-    let timer = null;
-    function onTrace(ev) {
-        if (stopped || !ev || ev.type !== 'rtp' || ev.direction === 'out') return;
-        const packet = ev.info && ev.info.rtpPacket;
-        // No packet in the event, or padding only: nothing that proves picture or sound.
-        if (!packet || packet.payloadType === PADDING_PAYLOAD_TYPE) return;
+    const onTrace = (ev) => {
+        if (stopped || ev?.type !== 'rtp' || ev.direction !== 'in') return;
+        const packet = ev.info?.rtpPacket;
+        if (!packet || packet.payloadType === PADDING_PAYLOAD_TYPE || !(Number(packet.payloadSize) > 0)) return;
         stop();
-        note(id);
-    }
+        void note(id);
+    };
     const stop = () => {
         if (stopped) return;
         stopped = true;
-        if (timer) { clearInterval(timer); timer = null; }
-        if (typeof producer.off === 'function') producer.off('trace', onTrace);
-        // A trace event is a message per packet: none more for this producer.
-        if (typeof producer.enableTraceEvent === 'function') {
-            try {
-                const off = producer.enableTraceEvent([]);
-                if (off && typeof off.catch === 'function') off.catch(() => {});
-            } catch { /* closed meanwhile */ }
+        producer.off?.('trace', onTrace);
+        producer.off?.('transportclose', stop);
+        producer.observer?.off?.('close', stop);
+        if (!producer.closed) {
+            try { Promise.resolve(producer.enableTraceEvent([])).catch(() => {}); }
+            catch { /* closed meanwhile */ }
         }
     };
-    const tick = async () => {
-        if (stopped) return;
-        if (producer.closed) return stop();
-        let bytes = 0;
-        try {
-            for (const st of await producer.getStats()) bytes += Number(st && st.byteCount) || 0;
-        } catch { return stop(); }
-        if (stopped) return;
-        if (bytes > 0) { stop(); note(id); }
-    };
-    if (typeof producer.on === 'function' && typeof producer.enableTraceEvent === 'function') {
-        producer.on('trace', onTrace);
-        try {
-            const on = producer.enableTraceEvent(['rtp']);
-            if (on && typeof on.catch === 'function') on.catch(() => {});
-        } catch { /* the byte count still sees it */ }
-    }
-    timer = setInterval(() => { tick().catch(() => {}); }, everyMs);
-    if (timer.unref) timer.unref();
-    if (typeof producer.once === 'function') producer.once('transportclose', stop);
+    producer.on('trace', onTrace);
+    producer.once?.('transportclose', stop);
+    producer.observer?.once?.('close', stop);
+    try { Promise.resolve(producer.enableTraceEvent(['rtp'])).catch(stop); }
+    catch { stop(); }
     return stop;
 }
 

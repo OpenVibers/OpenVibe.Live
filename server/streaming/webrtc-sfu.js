@@ -157,9 +157,15 @@ class WebRTCSFU extends EventEmitter {
 
         transport.on('icestatechange', (iceState) => {
             console.log(`[WebRTC] Transport ${transport.id} (${peerId}) ICE: ${iceState}`);
+            if (!String(peerId).startsWith('sfu-')) return;
             // A studio's send transport (sfu-peer-N) is up: viewers queued while it connected can watch now.
-            if ((iceState === 'connected' || iceState === 'completed') && String(peerId).startsWith('sfu-')) {
-                this.emit('sfu-ice-connected', { roomId });
+            if (iceState === 'connected' || iceState === 'completed') {
+                this.emit('sfu-ice-connected', { roomId, peerId, transportId: transport.id });
+            // …and down. In the week to 2026-12-17 none of the 23 such spells ever came back by itself (a median of
+            // 134 s; stream 3408: four viewers sat on its dead picture for 3 min 27 s while the server said nothing).
+            // The broadcast server acts on this (broadcast-server.js `_onStudioSendTransportDown`).
+            } else if (iceState === 'disconnected' || iceState === 'failed') {
+                this.emit('sfu-ice-down', { roomId, peerId, transportId: transport.id, iceState });
             }
         });
 
@@ -660,7 +666,7 @@ class WebRTCSFU extends EventEmitter {
                 const iceState = transport ? transport.iceState : 'no-transport';
                 const createdAt = transport && transport.appData && transport.appData.createdAt;
                 const ageMs = createdAt ? Date.now() - createdAt : null;
-                return { id, peerId, kind: producer.kind, paused: producer.paused, dtlsState, iceState, ageMs };
+                return { id, peerId, kind: producer.kind, paused: producer.paused, dtlsState, iceState, ageMs, transportId };
             });
     }
 
@@ -737,6 +743,32 @@ class WebRTCSFU extends EventEmitter {
         const peers = new Set();
         room.consumers.forEach(({ peerId }) => peers.add(peerId));
         return peers.size;
+    }
+
+    /** One WebRTC transport's state, or null when the room or the transport is gone. */
+    transportState(roomId, peerId, transportId) {
+        const transport = this.rooms.get(roomId)?.transports.get(`${peerId}-${transportId}`);
+        if (!transport) return null;
+        return { closed: !!transport.closed, iceState: transport.iceState, dtlsState: transport.dtlsState };
+    }
+
+    /**
+     * Close one WebRTC transport and forget it. Its producers and consumers close with it (their 'transportclose'
+     * handlers remove them and tell the broadcast server). Returns how many producers it carried, or -1 when there is
+     * no such open transport.
+     */
+    closeTransport(roomId, peerId, transportId) {
+        const room = this.rooms.get(roomId);
+        const key = `${peerId}-${transportId}`;
+        const transport = room && room.transports.get(key);
+        if (!transport || transport.closed) return -1;
+        let producers = 0;
+        for (const entry of room.producers.values()) {
+            if (entry.peerId === peerId && entry.transportId === transportId) producers++;
+        }
+        try { transport.close(); } catch { /* already closing */ }
+        room.transports.delete(key);
+        return producers;
     }
 
     /**

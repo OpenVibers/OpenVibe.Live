@@ -94,12 +94,12 @@ async function apply(event) {
             VALUES (?, ?, ?, 'live', ?, ?, ov_now(), ov_now())
             ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, confirmed_at = ov_now(), updated_at = ov_now()`,
         [sessionId, slot.id, streamId, revision, toSqlTime(p.started_at)]);
-        // OpenRestream has the session live, so the mirrored stream has media (streams.media_seen_at, migration 0055).
-        await db.noteStreamMedia(streamId);
         const ended = await db.endOtherLiveStreamsForSlot(slot.id, streamId);
         return {
             outcome: created ? 'created' : 'attached',
             after: async () => {
+                // Only remember committed rows, and retry independently of the inbox transaction.
+                void require('../streaming/first-media').note(streamId);
                 for (const sid of ended) { try { require('../streaming/broadcast-server').endStream(sid); } catch { /* */ } }
                 const stream = await db.getStreamById(streamId) || { id: streamId };
                 try { require('../streaming/live-events').announceGoLive(stream, user); } catch { /* */ }
