@@ -53,6 +53,10 @@ sfu.producerLiveness = async (roomId, kind) => {
         .filter(([, e]) => e.producer.kind === kind && !e.producer.closed)
         .map(([id]) => ({ id, state: 'sending' }));
 };
+sfu.producerEvidenceCurrent = (roomId, candidate) => {
+    const producer = candidate && sfu.rooms.get(roomId)?.producers.get(candidate.id)?.producer;
+    return !!producer && !producer.closed;
+};
 sfu.createPlainConsumer = async (roomId, producerId, ip, port) => { sfu.consumers.push({ roomId, producerId, port }); return { transportId: `plain-${producerId}`, payloadType: producerId.startsWith('video') ? 96 : 111 }; };
 sfu.closePlainConsumer = () => {};
 require.cache[path.resolve(__dirname, '../server/streaming/webrtc-sfu.js')] = { id: 'sfu', filename: 'sfu', loaded: true, exports: sfu };

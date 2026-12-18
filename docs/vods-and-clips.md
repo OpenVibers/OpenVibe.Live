@@ -45,7 +45,9 @@ that comes later, or a new one after the recorded one stopped, rolls the recordi
 
 Before each WebRTC recording part, the recorder waits for the SFU's received RTP byte count to advance while
 ICE and DTLS are connected. A frozen nonzero counter is not enough. Reconnecting resets the baseline; one new packet
-during the wait is enough even for an infrequently changing screen share. RTMP recording uses its own ingest path.
+during the wait is enough even for an infrequently changing screen share. A camera or microphone that starts later
+is wired into its next part before the recording of the other track is stopped. Until Media ingest has started,
+Live does not tell the player it can clip the recording server-side. RTMP recording uses its own ingest path.
 In the week to 2026-12-17, 8 streams had a zero-byte part because the recorder started on a producer whose transport
 had dropped or never connected, and Media deleted the empty recording. A roll whose new producer never sends makes no
 part, and the next start continues its numbering. A camera or microphone that starts sending later, on a producer that

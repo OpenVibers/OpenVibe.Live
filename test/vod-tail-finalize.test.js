@@ -24,6 +24,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-vod-tail-'));
 process.env.DATA_DIR = tmp;
 process.env.NODE_ENV = 'test';
 process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+global.fetch = async () => { throw new Error('No external fetch in the VOD tail test'); };
 const quiet = console.log;
 console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 console.warn = () => {};
@@ -91,6 +92,10 @@ const recorder = require('../server/streaming/recorder');
 const express = require('express');
 const app = express();
 app.use(express.json());
+// Neither public channel endpoint should ask a real service in the clip-readiness checks.
+media.viewCounts = async () => ({});
+require('../server/social/network-follows').followerCount = async () => 0;
+app.use('/api/streams', require('../server/streaming/routes'));
 app.use('/api/vods', require('../server/media-proxy/vods'));
 const server = http.createServer(app).listen(0);
 
@@ -143,6 +148,27 @@ async function check(name, fn) {
         assert.deepStrictEqual(calls.find((c) => c[0] === 'ingestRtmp').slice(1), [rtmpVod, `rtmp://127.0.0.1:${config.rtmp.port}/live/slotkey123`]);
         assert.ok(recorder.isRecording(rtmpSid));
         assert.strictEqual(recorder.getActiveRecording(rtmpSid).vodId, rtmpVod);
+    });
+
+    await check('public server_clip waits for a Media VOD with a started ingest', async () => {
+        const rec = recorder.getActiveRecording(rtmpSid);
+        const vodId = rec.vodId, mediaStartedAt = rec.mediaStartedAt;
+        const assertBoth = async (ready) => {
+            for (const suffix of ['?pollOnly=1', '/live']) {
+                const result = await call('GET', '/api/streams/channel/alice' + suffix);
+                assert.strictEqual(result.status, 200, JSON.stringify(result.json));
+                const live = result.json.streams.find((s) => Number(s.id) === rtmpSid);
+                assert.strictEqual(live?.server_clip, ready, suffix);
+            }
+        };
+        try {
+            rec.vodId = null; rec.mediaStartedAt = null;
+            await assertBoth(false);
+            rec.vodId = vodId;
+            await assertBoth(false);
+            rec.mediaStartedAt = mediaStartedAt;
+            await assertBoth(true);
+        } finally { rec.vodId = vodId; rec.mediaStartedAt = mediaStartedAt; }
     });
 
     await check('live tail: the stream\'s recording is found while it records', async () => {

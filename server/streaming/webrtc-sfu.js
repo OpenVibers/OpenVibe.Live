@@ -26,7 +26,8 @@ class WebRTCSFU extends EventEmitter {
         /** @type {Map<string, { router: any, producers: Map, consumers: Map, transports: Map }>} */
         this.rooms = new Map();
         this._recorderTransportEpoch = new WeakMap();   // invalidate pre-disconnect RTP observations
-        this._producerSamples = new WeakMap();
+        this._recorderProducerEpoch = new WeakMap();
+        this._recorderEvidence = new WeakMap();
         this.worker = null;
         this.ready = false;
     }
@@ -217,6 +218,9 @@ class WebRTCSFU extends EventEmitter {
         const producer = await transport.produce({ kind, rtpParameters, ...(kind === 'video' ? { keyFrameRequestDelay: 2000 } : {}) });
 
         room.producers.set(producer.id, { producer, peerId, transportId });
+        producer.observer?.on('pause', () => {
+            this._recorderProducerEpoch.set(producer, (this._recorderProducerEpoch.get(producer) || 0) + 1);
+        });
         console.log(`[WebRTC] Producer created: ${producer.id} (${kind}) in room ${roomId} on transport ${transportId}`);
 
         producer.on('transportclose', () => {
@@ -628,6 +632,23 @@ class WebRTCSFU extends EventEmitter {
         this._recorderTransportEpoch.set(transport, (this._recorderTransportEpoch.get(transport) || 0) + 1);
     }
 
+    _recorderTransportUp(transport) {
+        return transport && !transport.closed && transport.dtlsState === 'connected'
+            && (transport.iceState === 'connected' || transport.iceState === 'completed');
+    }
+
+    /** A selection remains usable only while this exact producer and its observed transport epoch are healthy. */
+    producerEvidenceCurrent(roomId, candidate) {
+        const evidence = candidate && this._recorderEvidence.get(candidate);
+        if (!evidence) return false;
+        const { producer, transport, epoch, producerEpoch } = evidence;
+        const room = this.rooms.get(roomId);
+        return room?.producers.get(candidate.id)?.producer === producer && !producer.closed && !producer.paused
+            && room.transports.get(`${candidate.peerId}-${candidate.transportId}`) === transport
+            && this._recorderTransportUp(transport) && this._recorderTransportEpoch.get(transport) === epoch
+            && this._recorderProducerEpoch.get(producer) === producerEpoch;
+    }
+
     /**
      * What a room's producers of one kind are doing, newest first, for a caller that must not start anything on a
      * producer that sends nothing (the recorder):
@@ -640,9 +661,10 @@ class WebRTCSFU extends EventEmitter {
      * connected, records nothing and ends as a zero-byte VOD (8 streams in the week to 2026-12-17).
      * @param {string} roomId
      * @param {string} kind - 'audio' or 'video'
+     * @param {WeakMap} samples - private to one wait; progress from earlier polls in that wait also counts.
      * @returns {Promise<Array<{ id: string, peerId: string, transportId: string, state: 'sending'|'waiting'|'dead' }>>}
      */
-    async producerLiveness(roomId, kind, samples = this._producerSamples) {
+    async producerLiveness(roomId, kind, samples) {
         const room = this.rooms.get(roomId);
         if (!room) return [];
         const list = [];
@@ -653,24 +675,33 @@ class WebRTCSFU extends EventEmitter {
             const transport = room.transports.get(key);
             const dead = () => !transport || transport.closed || ['failed', 'closed'].includes(transport.dtlsState)
                 || ['failed', 'closed'].includes(transport.iceState);
-            const up = () => !dead() && !producer.paused && transport.dtlsState === 'connected'
-                && ['connected', 'completed'].includes(transport.iceState);
+            const up = () => !producer.paused && this._recorderTransportUp(transport);
+            const candidate = { id, peerId, transportId, state: 'waiting' };
             let state = 'waiting';
             if (up()) {
                 const epoch = this._recorderTransportEpoch.get(transport);
+                const producerEpoch = this._recorderProducerEpoch.get(producer);
                 let bytes = null;
                 try {
                     const stats = await producer.getStats();
                     if (stats.length) bytes = stats.reduce((n, st) => n + Number(st.byteCount || 0), 0);
                 } catch { /* producer closed or stats unavailable */ }
                 if (room.producers.get(id) !== entry || producer.closed || room.transports.get(key) !== transport) continue;
-                if (Number.isFinite(bytes) && up() && this._recorderTransportEpoch.get(transport) === epoch) {
+                if (Number.isFinite(bytes) && up() && this._recorderTransportEpoch.get(transport) === epoch
+                    && this._recorderProducerEpoch.get(producer) === producerEpoch) {
                     const prev = samples.get(producer);
-                    if (prev && prev.transport === transport && prev.epoch === epoch && bytes > prev.bytes) state = 'sending';
-                    samples.set(producer, { transport, epoch, bytes });
+                    const progress = !!(prev && prev.transport === transport && prev.epoch === epoch
+                        && prev.producerEpoch === producerEpoch && (bytes > prev.bytes || (bytes === prev.bytes && prev.progress)));
+                    const sample = { producer, transport, epoch, producerEpoch, bytes, progress };
+                    samples.set(producer, sample);
+                    if (progress) {
+                        state = 'sending';
+                        this._recorderEvidence.set(candidate, sample);
+                    }
                 } else samples.delete(producer);
             } else samples.delete(producer);
-            list.push({ id, peerId, transportId, state: dead() ? 'dead' : state });
+            candidate.state = dead() ? 'dead' : state;
+            list.push(candidate);
         }
         return list.reverse();   // newest first (a Map keeps insertion order)
     }

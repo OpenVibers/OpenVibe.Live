@@ -129,17 +129,37 @@ class StreamRecorder {
                 for (const kind of missing) {
                     let list = [];
                     try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind, samples); } catch { continue; }
-                    if (!list.some((p) => p.state === 'sending')) continue;
-                    this._stopWatching(rec);
-                    this._rollRecording(streamId, rec, kind === 'video'
-                        ? 'a camera started sending while the recording had only sound'
-                        : 'a microphone started sending while the recording had no live one');
+                    const target = list.find((p) => p.state !== 'dead');
+                    if (target?.state !== 'sending') continue;
+                    await this._replaceWithRecoveredTrack(streamId, rec, kind, target);
                     return;
                 }
             } finally { busy = false; }
         }, StreamRecorder.SENDING_WATCH_MS);
         if (timer.unref) timer.unref();
         rec._sendingWatch = timer;
+    }
+
+    /** Keep already-recorded media flowing until a late microphone or camera is wired into its new part. */
+    async _replaceWithRecoveredTrack(streamId, rec, kind, target) {
+        const webrtcSFU = require('./webrtc-sfu');
+        const roomId = `stream-${streamId}`;
+        const stream = await db.getStreamById(streamId).catch(() => null);
+        if (this.activeRecordings.get(streamId) !== rec || rec._rolling || !stream?.is_live ||
+            !webrtcSFU.producerEvidenceCurrent(roomId, target)) return;
+        const next = {
+            vodId: null, protocol: rec.protocol, endpoint: rec.endpoint, mode: rec.mode, clipsOnly: rec.clipsOnly,
+            startedAt: Date.now(), part: (rec.part || 1) + 1, baseTitle: rec.baseTitle, type: 'rtp', webrtcState: null,
+            why: kind === 'video' ? 'a camera started sending while the recording had only sound'
+                : 'a microphone started sending while the recording had no live one',
+        };
+        try {
+            await this._startRtpRecording(streamId, stream, next, { old: rec, kind, target });
+        } catch (err) {
+            if (next.vodId) await media.ingestRtpStop(next.vodId).catch(() => {});
+            await this._abort(streamId, next);
+            console.warn(`[VOD] Could not prepare a replacement recording for stream ${streamId}:`, err.message);
+        }
     }
 
     _stopWatching(rec) {
@@ -211,7 +231,7 @@ class StreamRecorder {
 
         const run = protocol === 'rtmp'
             ? this._startRtmpRecording(streamId, stream, rec, endpoint, opts)
-            : this._startRtpRecording(streamId, stream, rec, opts);
+            : this._startRtpRecording(streamId, stream, rec);
 
         run.catch((err) => {
             console.error(`[VOD] Recording start failed for stream ${streamId} (${protocol}):`, err.message);
@@ -325,21 +345,23 @@ class StreamRecorder {
     async _waitForSendingProducer(roomId, kind, timeoutMs, rec, streamId, stopIfAbsent = false) {
         // Each start/roll must see new media of its own. One packet within the wait suffices even on a static screen.
         const samples = new WeakMap();
+        const webrtcSFU = require('./webrtc-sfu');
         const deadline = Date.now() + timeoutMs;
         for (;;) {
             if (rec._cancel || !this.activeRecordings.has(streamId)) return null;
             let list = [];
-            try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind, samples); } catch { list = []; }   // newest first
+            try { list = await webrtcSFU.producerLiveness(roomId, kind, samples); } catch { list = []; }   // newest first
             const newest = list.find((p) => p.state !== 'dead');
             if (!newest && (list.length || stopIfAbsent)) return null;
-            if (newest && newest.state === 'sending') return newest;
-            const older = list.find((p) => p.state === 'sending') || null;
+            const stillSending = (p) => p.state === 'sending' && webrtcSFU.producerEvidenceCurrent(roomId, p);
+            if (newest && stillSending(newest)) return newest;
+            const older = list.find(stillSending) || null;
             if (Date.now() >= deadline) return older;
             await new Promise((resolve) => { const t = setTimeout(resolve, 150); if (t.unref) t.unref(); });
         }
     }
 
-    async _startRtpRecording(streamId, stream, rec) {
+    async _startRtpRecording(streamId, stream, rec, replacement = null) {
         const webrtcSFU = require('./webrtc-sfu');
         const roomId = `stream-${streamId}`;
 
@@ -349,26 +371,30 @@ class StreamRecorder {
         // in the week to 2026-12-17, 3400 and 3309 for their whole length). Without a picture, a stream that has sound
         // records its sound (stream 2827, 2026-10-30, had no VOD at all: the camera never reached the server, and this
         // gave up), and the recording rolls to a part with the picture when a camera arrives (_installProducerWatch).
-        const videoProducer = await this._waitForSendingProducer(roomId, 'video', StreamRecorder.VIDEO_WAIT_MS, rec, streamId);
-        if (rec._cancel || !this.activeRecordings.has(streamId)) return;
-        let audioProducer = null;
-        if (!videoProducer) {
-            audioProducer = await this._waitForSendingProducer(roomId, 'audio', StreamRecorder.AUDIO_WAIT_MS, rec, streamId, true);
-            if (rec._cancel || !this.activeRecordings.has(streamId)) return;
-            if (!audioProducer) {
-                console.warn(`[VOD] No producer is sending for stream ${streamId} within timeout: recording not started`);
-                this.activeRecordings.delete(streamId);
-                return;
-            }
-            console.warn(`[VOD] No video producer is sending for stream ${streamId} within timeout: recording its sound alone until a camera arrives`);
-            rec.audioOnly = true;
+        const ownsStart = () => !rec._cancel && this.activeRecordings.get(streamId) === (replacement?.old || rec)
+            && !replacement?.old._rolling;
+        const current = (p) => webrtcSFU.producerEvidenceCurrent(roomId, p);
+        let videoProducer, audioProducer;
+        if (replacement) {
+            ({ video: videoProducer, audio: audioProducer } = replacement.old.sources);
+            if (replacement.kind === 'video') videoProducer = replacement.target;
+            else audioProducer = replacement.target;
         } else {
-            // A browser produces its audio a moment after its video. Asked once, the instant the video arrived, the answer
-            // was "no audio" and the whole recording was silent (VOD 5986, 2026-10-25: both producers in the same second).
-            // So wait a few seconds for it: a stream with no microphone then records video only, and a microphone that
-            // comes later rolls the recording to a part with sound (_installProducerWatch).
-            audioProducer = await this._waitForSendingProducer(roomId, 'audio', StreamRecorder.AUDIO_WAIT_MS, rec, streamId);
-            if (rec._cancel || !this.activeRecordings.has(streamId)) return;
+            videoProducer = await this._waitForSendingProducer(roomId, 'video', StreamRecorder.VIDEO_WAIT_MS, rec, streamId);
+            if (!ownsStart()) return;
+            // Audio can show up a few seconds after video. If there is no video, wait only on audio that exists.
+            audioProducer = await this._waitForSendingProducer(roomId, 'audio', StreamRecorder.AUDIO_WAIT_MS, rec, streamId, !videoProducer);
+        }
+        if (!ownsStart() || (replacement && !current(replacement.target))) return;
+        if (!current(videoProducer)) videoProducer = null;
+        if (!current(audioProducer)) audioProducer = null;
+        if (!videoProducer && !audioProducer) {
+            console.warn(`[VOD] No producer is sending for stream ${streamId}: recording not started`);
+            return this._abort(streamId, rec);
+        }
+        if (!videoProducer) {
+            console.warn(`[VOD] No video producer is sending for stream ${streamId}: recording its sound alone until a camera arrives`);
+            rec.audioOnly = true;
         }
         rec.videoProducerId = videoProducer ? videoProducer.id : null;
         rec.audioProducerId = audioProducer ? audioProducer.id : null;
@@ -397,23 +423,27 @@ class StreamRecorder {
         const audio = codecInfo(audioProducer, 'audio');
         if (videoProducer && !video) {
             console.warn(`[VOD] Could not resolve video codec info for stream ${streamId} — recording not started`);
-            this.activeRecordings.delete(streamId);
-            return;
+            return this._abort(streamId, rec);
         }
-        if (!video && !audio) {
-            console.warn(`[VOD] Stream ${streamId} has neither a picture nor sound to record — recording not started`);
-            this.activeRecordings.delete(streamId);
-            return;
+        if (!audio) {
+            if (!video || replacement?.kind === 'audio') {
+                console.warn(`[VOD] Could not resolve audio codec info for stream ${streamId} — recording not started`);
+                return this._abort(streamId, rec);
+            }
+            audioProducer = null;
+            rec.audioProducerId = null;
         }
 
+        const sourcesCurrent = () => ownsStart() && (!videoProducer || current(videoProducer))
+            && (!audioProducer || current(audioProducer));
         await this._createVod(streamId, stream, rec, rec);
-        if (rec._cancel) return this._abort(streamId, rec);
+        if (!sourcesCurrent()) return this._abort(streamId, rec);
 
         const { videoPort, audioPort } = await media.ingestRtpStart(rec.vodId, { video: video || undefined, audio: audio || undefined });
-        if (rec._cancel) return this._abort(streamId, rec);
 
         const webrtcState = { roomId, videoTransportId: null, audioTransportId: null };
         try {
+            if (!sourcesCurrent() || (video && !videoPort) || (audio && !audioPort)) throw new Error('recording sources or ingest ports unavailable');
             // Media listens on 127.0.0.1:<port> (RTCP on port+1 — Media allocates its
             // ingest pool in rtp/rtcp pairs, mirroring the inherited recorder).
             if (videoProducer && videoPort) {
@@ -427,19 +457,25 @@ class StreamRecorder {
                 }
             }
             if (audio && audioPort) {
+                if (!sourcesCurrent()) throw new Error('recording sources changed during video wiring');
                 const audioConsumer = await webrtcSFU.createPlainConsumer(
                     roomId, audioProducer.id, '127.0.0.1', audioPort, audioPort + 1
                 );
                 webrtcState.audioTransportId = audioConsumer.transportId;
             }
+            if (!sourcesCurrent()) throw new Error('recording sources changed during ingest wiring');
         } catch (err) {
             console.error(`[VOD] PlainRTP wiring to Media failed for stream ${streamId}:`, err.message);
             this._closePlainConsumers(webrtcState);
             await media.ingestRtpStop(rec.vodId).catch(() => {});
-            this.activeRecordings.delete(streamId);
-            return;
+            return this._abort(streamId, rec);
         }
 
+        if (replacement) {
+            this.stopRecording(streamId);
+            this.activeRecordings.set(streamId, rec);
+        }
+        rec.sources = { video: videoProducer, audio: audioProducer };
         rec.webrtcState = webrtcState;
         this._partStarted(stream, rec);
         this._watchForSending(streamId, rec);
@@ -470,7 +506,7 @@ class StreamRecorder {
 
     async _abort(streamId, rec) {
         this._stopWatching(rec);
-        this.activeRecordings.delete(streamId);
+        if (this.activeRecordings.get(streamId) === rec) this.activeRecordings.delete(streamId);
         if (rec.vodId) {
             // Recording never really started — drop the empty VOD shell in Media.
             await media.deleteVod(rec.vodId).catch(() => {});
@@ -523,6 +559,11 @@ class StreamRecorder {
 
     getActiveRecording(streamId) {
         return this.activeRecordings.get(streamId) || null;
+    }
+
+    canServerClip(streamId) {
+        const rec = this.getActiveRecording(streamId);
+        return !!(rec?.vodId && rec.mediaStartedAt && !rec._cancel);
     }
 
     isRecording(streamId) { return this.activeRecordings.has(streamId); }
