@@ -64,10 +64,20 @@ class AiViewersEngineV3 {
     }
 
     hasWorker(streamId) { return this.workers.has(streamId); }
+    /** The roster slots actually active in a worker: running, not paused, and not muted (the same rule the director uses). */
+    activeBots(w) {
+        if (!w || w.stopped || w.paused || !Array.isArray(w.bots)) return [];
+        const muted = new Set(((w.settings && w.settings.runtime && w.settings.runtime.muted) || []).map((x) => String(x).toLowerCase()));
+        return w.bots.filter((b) => !muted.has(String((b && b.username) || '').toLowerCase()));
+    }
     /** Active roster slots in this live stream's running AI viewer worker (Task CO: counted as `ai`). */
     activeViewerCount(streamId) {
-        const w = this.workers.get(Number(streamId));
-        return w && !w.stopped && Array.isArray(w.bots) ? w.bots.length : 0;
+        return this.activeBots(this.workers.get(Number(streamId))).length;
+    }
+    /** Keep the saved live AI count and its human-separate peak in step with the one active rule. */
+    _syncAiViewerCount(w) {
+        if (!w) return Promise.resolve();
+        return db.updateAiViewerCount(w.streamId, this.activeViewerCount(w.streamId)).catch(() => {});
     }
     workerForUser(userId) { for (const w of this.workers.values()) if (w.userId === userId) return w; return null; }
 
@@ -116,7 +126,7 @@ class AiViewersEngineV3 {
                 dropped: async (line, why) => await poster.log(worker, { event: 'skip', bot_username: line.bot, text: line.text, reason: why }),
             });
             this.workers.set(stream.id, worker);
-            db.updateAiViewerCount(stream.id, bots.length).catch(() => {});
+            await this._syncAiViewerCount(worker);
             // The peek above may have answered Live's mirror while Chat's cache was cold; refresh the
             // cursor from Chat before the first tick (4 s away) so it cannot replay lines from earlier.
             chatReads.channelMaxId(stream.user_id).then((id) => { if (!worker.stopped) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
@@ -137,7 +147,7 @@ class AiViewersEngineV3 {
         if (w.foldTimer) clearInterval(w.foldTimer);
         w.scheduler.stop();
         this.workers.delete(streamId);
-        db.updateAiViewerCount(streamId, 0).catch(() => {});
+        await db.updateAiViewerCount(streamId, 0).catch(() => {});
         try { await db.closeAllAiViewerThreads(w.userId); } catch { /* */ }
         this._fold(w).catch(() => {});
         await poster.log(w, { event: 'info', reason: `stopped — ${w.stats.lines} line(s), ${w.stats.ticks} pass(es), $${w.stats.cost.toFixed(4)}` });
@@ -155,7 +165,7 @@ class AiViewersEngineV3 {
             if (!cfg.enabled || (await this._killSwitch()) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) { this.stopForStream(sid); continue; }
             w.cfg = cfg; w.settings = settings; w.paused = !!(settings.runtime && settings.runtime.paused);
             try { w.bots = await roster.ensureRoster(userId, settings.roster_size); } catch { /* */ }
-            db.updateAiViewerCount(w.streamId, w.bots.length).catch(() => {});
+            await this._syncAiViewerCount(w);
             w.stable = null;  // prefix inputs may have changed
             if (w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = setInterval(() => this._fold(w).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000); }
             await poster.log(w, { event: 'info', reason: 'settings applied' });
@@ -212,7 +222,7 @@ class AiViewersEngineV3 {
         const w = this.workerForUser(channelUserId);
         const settings = await settingsMod.getSettings(channelUserId);
         const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
-        const save = async () => { await settingsMod.updateSettings(channelUserId, { runtime }); if (w) { w.settings = await settingsMod.getSettings(channelUserId); w.paused = runtime.paused; w.stable = null; } };
+        const save = async () => { await settingsMod.updateSettings(channelUserId, { runtime }); if (w) { w.settings = await settingsMod.getSettings(channelUserId); w.paused = runtime.paused; w.stable = null; await this._syncAiViewerCount(w); } };
         switch ((cmd || 'status').toLowerCase()) {
             case 'pause': runtime.paused = true; await save(); if (w) { w.scheduler.clear(); await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` }); } return 'AI viewers paused.';
             case 'resume': runtime.paused = false; await save(); if (w) { await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` }); this._scheduleTick(w, 3000); } return 'AI viewers resumed.';
@@ -221,7 +231,7 @@ class AiViewersEngineV3 {
             case 'nudge': if (w) { this._scheduleTick(w, 500); return 'Nudged the director.'; } return 'AI viewers are not running right now.';
             default: {
                 if (!w) return `AI viewers: ${runtime.paused ? 'paused' : 'not running for a live stream'}${runtime.muted.length ? `, muted: ${runtime.muted.join(', ')}` : ''}.`;
-                return `AI viewers: ${w.paused ? 'paused' : 'running'} · ${w.bots.length} viewers · mode ${w.mode} · ${w.stats.lines} lines this stream${runtime.muted.length ? ` · muted: ${runtime.muted.join(', ')}` : ''}. Commands: pause, resume, mute <name>, unmute <name>, nudge.`;
+                return `AI viewers: ${w.paused ? 'paused' : 'running'} · ${this.activeViewerCount(w.streamId)} viewers · mode ${w.mode} · ${w.stats.lines} lines this stream${runtime.muted.length ? ` · muted: ${runtime.muted.join(', ')}` : ''}. Commands: pause, resume, mute <name>, unmute <name>, nudge.`;
             }
         }
     }
@@ -269,7 +279,7 @@ class AiViewersEngineV3 {
             // Vision: look at the screen through the shared memory pipeline when it is stale.
             await this._maybeVision(w, hardIntents.length > 0);
 
-            const bots = w.bots.filter(b => !((s.runtime && s.runtime.muted) || []).includes(b.username.toLowerCase()));
+            const bots = this.activeBots(w);
             if (!bots.length) { this._logSkip(w, 'all viewers muted'); return; }
             const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
             const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));

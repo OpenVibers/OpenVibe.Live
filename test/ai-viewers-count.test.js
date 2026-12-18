@@ -125,6 +125,56 @@ const path = require('path');
     assert.match(read('server/menu-card.js'), /ai_viewer_count/, 'menu card shows watching · N AI');
     assert.match(read('server/home/digest.js'), /ai_viewer_count/, 'digest shows · N AI');
 
-    console.log('ai-viewers-count: totals, label surfaces, separate storage, API and embed all carry AI viewers');
+    assert.ok(!/activeViewerCount/.test(read('server/integrations/powerchat-platform.js')), 'PowerChat keeps its single unlabeled count without AI until the receiver shows the breakdown');
+
+    // One active-count rule, active → paused → resumed → stopped (and muted slots are not active): the live count and
+    // the saved count/peak follow it together.
+    delete engine.activeViewerCount;
+    const settingsMod = require('../server/ai/viewers/settings');
+    const poster = require('../server/ai/viewers/poster');
+    const origSettings = { get: settingsMod.getSettings, update: settingsMod.updateSettings };
+    const origLog = poster.log;
+    const origSchedule = engine._scheduleTick;
+    const origFold = engine._fold;
+    let runtime = { paused: false, muted: [] };
+    settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] } });
+    settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] }; };
+    poster.log = async () => {};
+    engine._scheduleTick = () => {};
+    engine._fold = async () => {};
+    const bots = Array.from({ length: 13 }, (_, i) => ({ username: `bot${i + 1}` }));
+    const worker = {
+        streamId: 9500, userId: 950, stream: { id: 9500, is_live: 1 }, bots,
+        settings: { runtime: { paused: false, muted: [] } }, paused: false, stopped: false, stable: null, mode: 'normal',
+        scheduler: { clear() {}, stop() {}, pending() { return 0; }, botShare() { return 0; }, linesLastMinute() { return 0; } },
+        stats: { lines: 0, ticks: 0, skips: 0, cost: 0 }, foldTimer: null, tickTimer: null, intents: [],
+    };
+    engine.workers.set(9500, worker);
+    await engine._syncAiViewerCount(worker);
+    assert.strictEqual(engine.activeViewerCount(9500), 13, 'active: every roster slot counts');
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [13, 13], 'active count saved and peak recorded');
+    await engine.onModCommand(950, 9500, ['pause'], {});
+    assert.strictEqual(engine.activeViewerCount(9500), 0, 'paused: roster slots are not active');
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 13], 'paused clears the live AI count, keeping its peak');
+    await engine.onModCommand(950, 9500, ['resume'], {});
+    assert.strictEqual(engine.activeViewerCount(9500), 13, 'resumed: all active again');
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [13, 13], 'resumed count saved again');
+    await engine.onModCommand(950, 9500, ['mute', '@bot1'], {});
+    assert.strictEqual(engine.activeViewerCount(9500), 12, 'a muted roster slot is not active');
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9500');
+    assert.strictEqual(Number(row.ai_viewer_count), 12, 'muted slot updates the saved count');
+    await engine.onModCommand(950, 9500, ['unmute', '@bot1'], {});
+    assert.strictEqual(engine.activeViewerCount(9500), 13);
+    await engine.stopForStream(9500);
+    assert.strictEqual(engine.activeViewerCount(9500), 0, 'stopped: no worker, no active AI viewers');
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 13], 'stopped clears the live count and keeps the AI peak');
+    settingsMod.getSettings = origSettings.get; settingsMod.updateSettings = origSettings.update;
+    poster.log = origLog; engine._scheduleTick = origSchedule; engine._fold = origFold;
+
+    console.log('ai-viewers-count: totals, label surfaces, separate storage, API, embed and active-count rule all carry AI viewers');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
