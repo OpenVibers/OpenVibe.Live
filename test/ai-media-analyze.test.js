@@ -323,6 +323,21 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(desc993.length, 0, 'no finite positive bound: no descriptions publish');
             db.getTimeline = realGetTimeline;
 
+            // Read failure is not verified-empty (04:36): with the timeline table
+            // unreadable, the strict read throws and a caption run keeps the
+            // descriptions retry owed instead of clearing it as completed-empty.
+            await db.run('ALTER TABLE stream_timeline_events RENAME TO stream_timeline_events_hidden');
+            try {
+                await assert.rejects(() => db.getTimeline(55, { kind: 'sound', strict: true }), 'the strict read surfaces the SQL failure');
+                assert.deepStrictEqual(await db.getTimeline(55, { kind: 'sound' }), [], 'the legacy read still answers empty');
+                await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (995)');
+                await remote.analyze('vod', { id: 995, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 55, object_id: 'med_desc000000000000000014' });
+                const st995 = await db.get('SELECT caption_publish_attempts, caption_publish_next_at FROM vod_ai_state WHERE vod_id = 995');
+                assert.ok(Number(st995.caption_publish_attempts) >= 1 && st995.caption_publish_next_at, 'a failed timeline read keeps the retry owed');
+            } finally {
+                await db.run('ALTER TABLE stream_timeline_events_hidden RENAME TO stream_timeline_events');
+            }
+
             // Joined recording with a gap (Review 8): part1 event keeps its time, the gap
             // event drops, the part2 event lands at joined time (100 + elapsed in part 2).
             const recordings = require('../server/streaming/recordings');

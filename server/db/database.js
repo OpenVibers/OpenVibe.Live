@@ -980,7 +980,7 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
 }
 
 /** Read a stream's timeline, optionally filtered by kind and time window. */
-async function getTimeline(streamId, { kind = null, from = null, to = null, limit = 5000 } = {}) {
+async function getTimeline(streamId, { kind = null, from = null, to = null, limit = 5000, strict = false } = {}) {
     let sql = 'SELECT kind, start_sec, end_sec, text, label, confidence FROM stream_timeline_events WHERE stream_id = ?';
     const params = [streamId];
     if (kind) { sql += ' AND kind = ?'; params.push(kind); }
@@ -988,7 +988,10 @@ async function getTimeline(streamId, { kind = null, from = null, to = null, limi
     if (to != null) { sql += ' AND start_sec <= ?'; params.push(Number(to)); }
     sql += ' ORDER BY start_sec ASC LIMIT ?';
     params.push(Math.max(1, Math.min(20000, limit)));
-    try { return await all(sql, params); } catch { return []; }
+    // strict (04:36): a failed SQL read THROWS instead of answering [] -- a caller
+    // whose retry bookkeeping reads [] as verified-empty (descriptions publish)
+    // must keep its retry owed on failure, never clear it as a completed empty.
+    try { return await all(sql, params); } catch (e) { if (strict) throw e; return []; }
 }
 
 /** Flat transcript text for a stream, speech rows only, in time order. */

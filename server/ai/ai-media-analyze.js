@@ -94,7 +94,7 @@ const MAX_DESCRIPTION_EVENTS = 5000;   // AI's /v1/audio/descriptions events cap
 async function publishDescriptions(kind, item, lang) {
     if (kind !== 'vod' || !item || !item.stream_id || !aiService.enabled()) return 'skip';
     let events = [];
-    try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000 }) || []; } catch { return 'retry'; }
+    try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000, strict: true }) || []; } catch { return 'retry'; }
     const shaped = events
         .filter((e) => e && Number.isFinite(Number(e.start_sec)) && String(e.label || '').trim())
         .map((e) => ({ start: Number(e.start_sec), end: Number(e.end_sec ?? e.start_sec), label: String(e.label), confidence: Number(e.confidence) || 0 }));
