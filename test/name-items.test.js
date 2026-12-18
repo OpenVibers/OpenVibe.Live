@@ -30,6 +30,7 @@ assert.ok(home.includes('const nameAttr = _ovNameAttr(s);') && home.includes('<s
 assert.ok(read('server/home/routes.js').includes('attachSubjects([data.star])'), 'the Star API answers with their subject');
 assert.ok(home.includes('<span${_ovNameAttr(ch)}>'), 'trending cards mark the creator');
 assert.ok(home.includes('<span${_ovNameAttr(v)}>') && home.includes('<span${_ovNameAttr(c)}>'), 'recent VODs and clips mark the creator');
-assert.ok(home.includes('@<span${_ovNameAttr(s)}>'), 'stream cards mark the username');
+// 12-18 (the owner: "the @ is dumb here"): no bare @ before the decorated name (its badge landed between them).
+assert.ok(home.includes('<span${_ovNameAttr(s)}${s.username ?') && !home.includes('@<span${_ovNameAttr(s)}>'), 'stream cards mark the name, no stray @');
 assert.ok(feed.includes('function nameAttrs(person, username)') && feed.includes('nameAttrs(it.channel)') && feed.includes('nameAttrs(it.by)'), 'the content feed marks creators and clippers');
 console.log('names wear items: chat, who\'s here, channel header, Star card, home cards and the content feed');
