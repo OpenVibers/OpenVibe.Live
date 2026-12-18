@@ -273,6 +273,27 @@ const segments = (from, to, file, t0, stream, notify) => {
         await flush();
         assert.strictEqual(settleAttempts, 2, 'a landed settle leaves the queue');
     }
+    // Restart-idle (05:46): a fresh process (module reloaded, memory empty) drains
+    // the persisted queue on the periodic tick alone -- no new stream, no note.
+    {
+        health._reset();
+        let settleAttempts = 0;
+        const falseResolve = async () => { settleAttempts++; return false; };
+        await silentRun({ id: 9350, user_id: 784, protocol: 'rtmp' }, { upsert: async () => true, resolve: falseResolve }, t0);
+        assert.strictEqual(health.streamEnded(9350, { resolve: falseResolve }), true, 'end issues the settle');
+        await flush();
+        assert.strictEqual(settleAttempts, 1, 'the failed settle parked');
+        const audioPath = require.resolve('../server/streaming/audio-health');
+        delete require.cache[audioPath];
+        const restarted = require('../server/streaming/audio-health');
+        const okResolve = async () => { settleAttempts++; return true; };
+        restarted.drainPendingSettles({ resolve: okResolve });
+        await flush();
+        assert.strictEqual(settleAttempts, 2, 'the idle restarted process hydrated and drained the persisted settle');
+        restarted.drainPendingSettles({ resolve: okResolve });
+        await flush();
+        assert.strictEqual(settleAttempts, 2, 'the landed settle leaves the restarted queue');
+    }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles
     // from the persisted warned map.

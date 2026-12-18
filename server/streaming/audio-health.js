@@ -102,6 +102,10 @@ function forgetPendingSettle(userId) {
     if (box.pending[userId] !== undefined) { delete box.pending[userId]; persistSent(); }
 }
 function retryPendingSettles(resolveFn) {
+    // Hydrate before draining (05:46): after a restart the in-memory map is empty
+    // and only loadSent() reloads the persisted queue -- an idle process must not
+    // drain an empty map while warnings stand in the store file.
+    loadSent();
     for (const [userId, p] of [..._pendingSettles]) {
         if (_settleInFlight.has(userId)) continue;
         if (otherToldStream(userId, null)) continue;   // a sibling still carries the warning
