@@ -23,7 +23,7 @@ const { _chatEventOf } = new Function('window', `${src.slice(start, end)}; retur
 const live = _chatEventOf({ id: 7, message_type: 'system', message: '\u{1F534} moosely is live. Share the stream: https://openvibe.live/@moosely',
     metadata: JSON.stringify({ kind: 'live_link', url: 'https://openvibe.live/@moosely' }), timestamp: '2026-11-07T09:03:00Z' });
 assert.deepStrictEqual({ kind: live.kind, name: live.name, url: live.url, key: live.key },
-    { kind: 'live', name: 'moosely', url: 'https://openvibe.live/@moosely', key: 'live:moosely' });
+    { kind: 'live', name: 'moosely', url: 'https://openvibe.live/@moosely', key: 'live-row:7' });
 
 // The stream's picture for the card's preview (register #812): Live's own /api/thumbnails/<name> only.
 const pic = (thumb) => _chatEventOf({ message_type: 'system', message: 'x', metadata: { kind: 'live_link', url: 'https://openvibe.live/@moosely', thumb } }).thumb;
@@ -39,9 +39,25 @@ assert.strictEqual(old.kind, 'live'); assert.strictEqual(old.name, 'AmberFieraGa
 const fromMeta = _chatEventOf({ message_type: 'system', message: 'something else', metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One' } });
 assert.strictEqual(fromMeta.name, 'Someone', 'a person is never read back out of the link (audit D)');
 const SUBJ = 'usr_0123456789ABCDEFGHJKMNPQRS';
-const fromFields = _chatEventOf({ message_type: 'system', message: 'something else', display_name: 'Izo R', username: 'iZoR_One', sender_subject_id: SUBJ, metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One' } });
-assert.strictEqual(fromFields.name, 'Izo R', 'the name comes from the message fields');
-assert.strictEqual(fromFields.subject, SUBJ, 'the subject rides on the event for the avatar');
+// The two real producer payloads (02:37): Live posts as OpenVibe.Live and stamps the
+// STREAMER in metadata. The sender's own subject/name must never be read as the streamer's.
+const SYS_SUBJ = 'usr_0123456789ABCDEFGHJKMNPQRT';
+const producerPayload = (extra) => ({ message_type: 'system', username: 'OpenVibe.Live', sender_subject_id: SYS_SUBJ,
+    message: '\u{1F534} Izo R is live. Share the stream: https://openvibe.live/@iZoR_One',
+    metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One', name: 'Izo R', username: 'iZoR_One', streamer_subject: SUBJ, ...extra } });
+const fromChannel = _chatEventOf(producerPayload({}));       // live-events.js postLiveLink
+const fromGlobal = _chatEventOf(producerPayload({ is_global: true })); // live-global.js post
+for (const [label, ev] of [['channel producer', fromChannel], ['global producer', fromGlobal]]) {
+    assert.strictEqual(ev.name, 'Izo R', `${label}: the name is the streamer's`);
+    assert.strictEqual(ev.username, 'iZoR_One', `${label}: the username is the streamer's`);
+    assert.strictEqual(ev.subject, SUBJ, `${label}: the subject is the STREAMER's, not the sender's`);
+    assert.strictEqual(ev.key, `live-subj:${SUBJ}`, `${label}: cards fold by verified streamer identity`);
+}
+const sameNameOther = _chatEventOf({ ...producerPayload({}), metadata: { kind: 'live_link', url: 'https://openvibe.live/@other', name: 'Izo R', username: 'other_one', streamer_subject: SYS_SUBJ } });
+assert.notStrictEqual(sameNameOther.key, fromChannel.key, 'two people with the same display name keep separate cards');
+const legacyMeta = _chatEventOf({ message_type: 'system', username: 'OpenVibe.Live', message: 'x', metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One', name: 'Izo R', username: 'iZoR_One' } });
+assert.strictEqual(legacyMeta.key, 'live-user:izor_one', 'a pre-subject producer row folds by its stamped username');
+assert.strictEqual(legacyMeta.subject, null, 'no subject is invented for a legacy row');
 
 const rd = _chatEventOf({ message_type: 'system', message: '\u{1F4F0} goosely: “Second McDoanld\'s Run: Bug Fix Later” at https://openvibe.live/rundown/e/2891',
     metadata: { rundown_episode: 2891, url: 'https://openvibe.live/rundown/e/2891' } });
@@ -68,7 +84,7 @@ assert.ok(/_CHAT_EV_FOLD_MS/.test(card) && /\$\{when\.text\} · again/.test(card
 // One row a card (the owner, 2026-11-10: the cards took more room than the messages around them).
 assert.ok(/line\.appendChild\(meta\)/.test(card), 'the time is on the line, not under it');
 assert.ok(/\/avatar\/u\/\$\{ev\.subject\}\?s=64/.test(card), "the streamer's picture by subject first (audit B)");
-assert.ok(/avatar\/\$\{encodeURIComponent\(ev\.name\)\}\?s=64/.test(card) && /face\.onerror = \(\) => face\.remove\(\)/.test(card), "the streamer's picture (by name as fallback), and the live dot where there is none");
+assert.ok(/avatar\/\$\{encodeURIComponent\(ev\.username \|\| ev\.name\)\}\?s=64/.test(card) && /face\.onerror = \(\) => face\.remove\(\)/.test(card), "the streamer's picture (by stamped username as fallback), and the live dot where there is none");
 assert.ok(!/chat-ev-copy/.test(src), 'no copy button: the link has its own menu');
 const evCss = src.slice(src.indexOf('function _chatEvCss('), src.indexOf('function _chatEvTime('));
 assert.ok(/\.chat-ev\{[^}]*flex-shrink:0;[^}]*min-height:36px;margin:6px 0;/.test(evCss), 'a row the height of a message, 6 px from its neighbours, never squeezed by the flex list');

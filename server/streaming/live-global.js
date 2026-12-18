@@ -27,7 +27,8 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
     /** The stream as it is now: live, 18+, banned, an agent slot. */
     async function current(streamId) {
         return await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, COALESCE(ms.kind, 'normal') AS slot_kind,
-                u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw
+                u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw,
+                (SELECT min(la.subject_id) FROM linked_accounts la WHERE la.service = 'network' AND la.user_id = u.id HAVING count(*) = 1) AS subject_id
             FROM streams s
             JOIN users u ON u.id = s.user_id
             LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
@@ -62,7 +63,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
                 user_id: null, username: 'OpenVibe.Live', message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480),
                 // 12-16 (the owner: "it just says 'openvibe.live is live' incorrectly"): the line is posted by OpenVibe.Live, so
                 // the card reads the streamer's name and the stream's title from here.
-                message_type: 'system', metadata: { kind: 'live_link', url, thumb, name, username: s.username, ...(s.title ? { title: String(s.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, is_global: true, key: `live:link:${id}:global`,
+                message_type: 'system', metadata: { kind: 'live_link', url, thumb, name, username: s.username, streamer_subject: /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(s.subject_id || '')) ? s.subject_id : null, ...(s.title ? { title: String(s.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, is_global: true, key: `live:link:${id}:global`,
             });
             return { posted: true };
         } catch (e) {

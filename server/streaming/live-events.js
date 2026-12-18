@@ -87,10 +87,16 @@ function announceGoLive(stream, streamer) {
  * quick reconnect within the hour (the repeat above), and once per stream (Chat keeps the key). Global chat hears the same line a
  * minute later, when the stream is still live and not 18+ (live-global.js).
  */
-function postLiveLink(stream, streamer) {
+async function postLiveLink(stream, streamer) {
     const username = (streamer && streamer.username) || stream.username;
     const channelUserId = stream.user_id || (streamer && streamer.id);
     if (!username || !channelUserId || !stream.id) return;
+    // The STREAMER's subject rides in the metadata (02:37): the line is posted by
+    // OpenVibe.Live, so readers must never take identity from the sender.
+    let streamerSubject = [streamer && streamer.subject_id, stream.subject_id].find((v) => typeof v === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(v)) || null;
+    if (!streamerSubject) {
+        try { const ident = await require('../db/database').getChannelIdentity(channelUserId); if (ident && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(ident.subject_id || ''))) streamerSubject = ident.subject_id; } catch { /* legacy fold by username */ }
+    }
     let base = 'https://openvibe.live';
     try { base = String(require('../config').baseUrl || base).replace(/\/$/, ''); } catch { /* the public address */ }
     const url = `${base}/@${encodeURIComponent(username)}`;
@@ -101,7 +107,7 @@ function postLiveLink(stream, streamer) {
             stream_id: stream.id, channel_user_id: channelUserId, user_id: null, username: 'OpenVibe.Live',
             message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480), message_type: 'system',
             // 12-16: the streamer's name, title and first frame, for the card (the poster is OpenVibe.Live).
-            metadata: { kind: 'live_link', url, name, username, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${stream.id}`,
+            metadata: { kind: 'live_link', url, name, username, streamer_subject: streamerSubject, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${stream.id}`,
         }), () => {});
     } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
     // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).
