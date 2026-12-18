@@ -106,6 +106,10 @@ assert.deepStrictEqual({ kind: vod.kind, name: vod.name, title: vod.title, lengt
     { kind: 'vod', name: 'Maticus', title: 'Robot rally: the final', length: '1h 02m', url: 'https://openvibe.live/vod/501' });
 const vodWords = _chatEventOf({ message_type: 'system', message: '\u{1F4FC} ana saved a broadcast: “Cooking” (12 min) at https://openvibe.live/vod/77' });
 assert.deepStrictEqual([vodWords.kind, vodWords.title, vodWords.length], ['vod', 'Cooking', '12 min']);
+const vodResumed = _chatEventOf({ id: 10, message_type: 'system', message: '\u{1F4FC} Maticus saved a broadcast: “Robots” (1h 30m) at https://openvibe.live/vod/801',
+    metadata: { kind: 'vod_link', url: 'https://openvibe.live/vod/801', vod_id: 801, title: 'Robots', duration: 5400, recording_id: 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W', parts: 3, resumed: 2 } });
+assert.deepStrictEqual([vodResumed.resumed, vodResumed.seconds, vodResumed.vodId], [2, 5400, 801]);
+assert.ok(/saved a broadcast · resumed \$\{ev\.resumed\}×/.test(src), 'the saved-broadcast card names how many times the stream resumed');
 assert.strictEqual(_chatEventOf({ message_type: 'system', message: '\u{1F4FC} x saved a broadcast: “y” (2 min) at https://evil.example/vod/1' }), null, 'another site is never a card link');
 
 console.log('chat event cards: ok');
