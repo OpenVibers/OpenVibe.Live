@@ -3135,9 +3135,15 @@ function _chatEventOf(m) {
     if ((meta && meta.kind === 'live_link') || live) {
         const url = _chatEvSafeUrl((meta && meta.url) || (live && live[2]));
         if (!url) return null;
-        const handle = (url.match(/\/@([^/?#]+)/) || [])[1];
-        const name = (live && live[1]) || (handle ? decodeURIComponent(handle) : 'Someone');
-        return { kind: 'live', id: m.id, name, url, at, key: `live:${name.toLowerCase()}`, thumb: _chatEvThumb(meta && meta.thumb) };
+        // The streamer, never the sender (02:37): both Live producers post as
+        // OpenVibe.Live and stamp the streamer's name, username and subject in the
+        // metadata. Identity folds by verified subject (then stamped username);
+        // an ambiguous legacy row never folds with another.
+        const subject = meta && typeof meta.streamer_subject === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(meta.streamer_subject) ? meta.streamer_subject : null;
+        const streamerUsername = meta && typeof meta.username === 'string' && meta.username ? meta.username : null;
+        const name = (live && live[1]) || (meta && meta.name) || streamerUsername || 'Someone';
+        const key = subject ? `live-subj:${subject}` : streamerUsername ? `live-user:${streamerUsername.toLowerCase()}` : `live-row:${m.id}`;
+        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb: _chatEvThumb(meta && meta.thumb) };
     }
     const rd = text.match(_CHAT_EV_RUNDOWN_RE);
     if ((meta && meta.rundown_episode) || rd) {
@@ -3383,12 +3389,49 @@ function renderChatEventCard(ev, opts = {}) {
     // The same person going live again within 15 minutes: the card they already have is brought up to date.
     if (ev.kind === 'live') {
         const recent = [...container.children].slice(-12).reverse().find((c) => c.dataset && c.dataset.evKey === ev.key);
+        // A delayed pre-rename row arriving AFTER the rename fold must not rewrite the card
+        // back to the old identity (03:10): older same-subject rows are ignored wholesale.
+        // Timestamp ties break by message id -- the stable event order (03:27): at the same
+        // instant a lower-id copy is stale and a higher-id row is a legitimate newer
+        // announcement; with no comparable ids the order is ambiguous and the known
+        // identity stands (03:18), the fold then only freshens the time.
+        const prevAt = recent ? Number(recent.dataset.evAt || 0) : 0;
+        const prevId = recent ? Number(recent.dataset.evId || 0) : 0;
+        const curId = ev.id != null ? Number(ev.id) : null;
+        const atMs = when.date.getTime();
+        if (recent && prevAt > atMs) return;
+        if (recent && prevAt === atMs && curId != null && prevId && curId < prevId) return;
         if (recent && Math.abs(when.date - Number(recent.dataset.evAt || 0)) < _CHAT_EV_FOLD_MS) {
             if (!recent.classList.contains('chat-ev--here')) _chatEvFreshen(recent, when.date.getTime());
-            recent.dataset.evAt = String(when.date.getTime());
+            recent.dataset.evAt = String(atMs);
+            if (curId != null) recent.dataset.evId = String(curId);
             let meta = recent.querySelector('.chat-ev-meta');
             if (!meta) { meta = document.createElement('span'); meta.className = 'chat-ev-meta'; recent.querySelector('.chat-ev-line').appendChild(meta); }
             meta.textContent = showTime ? `${when.text} · again` : 'again';
+            // A rename between the two announcements: the folded card takes the new identity's
+            // name, Watch address and picture, not the first announcement's (02:51). Identity
+            // moves only forward in the stable (time, id) order.
+            if (atMs > prevAt || (atMs === prevAt && curId != null && prevId && curId > prevId)) {
+            const whoEl = recent.querySelector('.chat-ev-line b');
+            if (whoEl) whoEl.textContent = ev.name;
+            const ctaEl = recent.querySelector('.chat-ev-cta');
+            if (ctaEl) { ctaEl.href = ev.url; ctaEl.setAttribute('aria-label', `Watch ${ev.name} live`); }
+            if (ev.thumb) {
+                let pic = recent.querySelector('.chat-ev-thumb');
+                if (!pic) {
+                    pic = document.createElement('img');
+                    pic.className = 'chat-ev-thumb';
+                    pic.alt = ''; pic.loading = 'lazy'; pic.decoding = 'async';
+                    pic.setAttribute('aria-hidden', 'true');
+                    pic.onerror = () => pic.remove();
+                    const actsEl = recent.querySelector('.chat-ev-acts');
+                    if (actsEl) actsEl.insertBefore(pic, ctaEl);
+                }
+                pic.src = ev.thumb;
+            }
+            const faceEl = recent.querySelector('.chat-ev-face');
+            if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
+            }
             return;
         }
     }
@@ -3402,6 +3445,7 @@ function renderChatEventCard(ev, opts = {}) {
     if (ev.id != null) el.dataset.msgId = String(ev.id);
     el.dataset.evKey = ev.key;
     el.dataset.evAt = String(when.date.getTime());
+    if (ev.id != null) el.dataset.evId = String(ev.id);
     el.setAttribute('role', 'article');
     if (ev.kind === 'live' && !here) _chatEvFreshen(el, when.date.getTime());
 
@@ -3410,12 +3454,14 @@ function renderChatEventCard(ev, opts = {}) {
     icon.setAttribute('aria-hidden', 'true');
     if (ev.kind === 'rundown') icon.innerHTML = '<i class="fa-solid fa-newspaper"></i>';
     if (ev.kind === 'vod') icon.innerHTML = '<i class="fa-solid fa-film"></i>';
-    // The streamer's own picture (the network's address for it, by name); the live dot stays where there is none.
-    if (ev.kind === 'live' && /^[A-Za-z0-9_]{2,32}$/.test(String(ev.name || ''))) {
+    // The streamer's own picture: by verified subject, else by the producer-stamped
+    // username. A legacy row with neither keeps the live dot -- a display name is not
+    // a username and must never look up some other person's picture (02:51).
+    if (ev.kind === 'live' && (ev.subject || (ev.username && /^[A-Za-z0-9_]{2,32}$/.test(String(ev.username))))) {
         const face = document.createElement('img');
         face.className = 'chat-ev-face';
         face.alt = ''; face.loading = 'lazy'; face.decoding = 'async';
-        face.src = `https://openvibe.network/avatar/${encodeURIComponent(ev.name)}?s=64`;
+        face.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
         face.onerror = () => face.remove();
         icon.appendChild(face);
     }
@@ -3469,7 +3515,9 @@ function renderChatEventCard(ev, opts = {}) {
     cta.setAttribute('aria-label', ev.kind === 'live' ? `Watch ${ev.name} live` : ev.kind === 'vod' ? `Watch ${ev.name}'s broadcast` : `Read ${ev.name}'s Rundown episode`);
     cta.addEventListener('click', (e) => {
         try {
-            const u = new URL(ev.url);
+            // The anchor's CURRENT href (02:58): a folded rename rewrites it, and a
+            // handler closing over the first announcement's URL would open the old handle.
+            const u = new URL(cta.href);
             if (u.origin === window.location.origin && typeof handleLinkClick === 'function') handleLinkClick(e, u.pathname + u.search + u.hash);
         } catch { /* a normal link */ }
     });
