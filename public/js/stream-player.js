@@ -2127,7 +2127,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // Step 4: Create the local RecvTransport
         let iceServers = sanitizeIceServers(transportParams.iceServers);
         if (!iceServers.length) {
-            iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+            iceServers = [];   // no public STUN (12-18): the media server is reachable directly
             console.warn('[Player] Falling back to default STUN-only ICE servers for mediasoup transport');
         }
         console.log('[Player] Using SFU ICE servers:', iceServers.map((s) => (Array.isArray(s.urls) ? s.urls.join(',') : s.urls)).join(' | '));
