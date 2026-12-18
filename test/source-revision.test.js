@@ -1,17 +1,19 @@
 'use strict';
 /**
- * The VOD source revision (MediaHub #692 contract): a hash over Media's content revision
- * for the primary file and every joined part, plus the presented timeline and part
- * mapping. Stable for the same presented source; moves on any content replacement --
- * including at the same path -- and on timeline/part changes; no stamp at all without
- * complete proof. Title, visibility and counters never move it.
+ * The VOD source revision (MediaHub #692 contract): a hash over Media's issued
+ * content_revision for the primary file and every joined part, plus the presented
+ * timeline and part mapping. Stable for the same presented source; moves on any content
+ * replacement -- including at the same path -- and on timeline/part changes; no stamp at
+ * all without complete proof. Title, visibility and counters never move it.
  */
 const assert = require('assert');
 const { sourceRevisionOf } = require('../server/media-proxy/source-revision');
 
+const A = 'a'.repeat(64);
+const B = 'b'.repeat(64);
 const base = () => ({
     id: 6025, title: 'BIRD DRAMA', visibility: 'public', view_count: 10,
-    updated_at: '2026-10-26T21:30:00.000Z',
+    content_revision: A,
     duration_seconds: 1221, part_duration_seconds: 1221,
     stream_started_at: '2026-10-26 20:53:39', stream_ended_at: '2026-10-26 21:26:00',
     stream_offset_sec: 28, file_path: 'vod_6025.mp4', file_url: 'https://openvibe.media/v/6025',
@@ -24,8 +26,8 @@ const base = () => ({
     },
 });
 const stamps = () => new Map([
-    [6025, { updated_at: '2026-10-26T21:30:00.000Z', file_path: 'vod_6025.mp4' }],
-    [6026, { updated_at: '2026-10-26T21:31:00.000Z', file_path: 'vod_6026.mp4' }],
+    [6025, { content_revision: A }],
+    [6026, { content_revision: B }],
 ]);
 
 const rev = sourceRevisionOf(base(), stamps());
@@ -51,15 +53,14 @@ same((v) => { v.title = 'A new title'; }, 'a title edit keeps the revision');
 same((v) => { v.visibility = 'private'; }, 'a visibility flip keeps the revision (access is checked separately)');
 same((v) => { v.view_count = 999; }, 'a view-count change keeps the revision');
 same((v) => { v.recording.parts.reverse(); }, 'part list order alone keeps the revision (sorted by start)');
+same((v) => { v.file_path = 'renamed.mp4'; }, 'a same-bytes rename keeps the revision (bytes facts bind, not the name)');
 
 // Content replacements -- the primary file and every joined part -- move it, even at the
-// same path, because the binding is Media's content revision, not the URL.
-changed((v) => { v.updated_at = '2026-10-26T22:00:00.000Z'; }, 'primary replacement at the same path moves the revision (row revision bound)',
-    (st) => st.set(6025, { updated_at: '2026-10-26T22:00:00.000Z', file_path: 'vod_6025.mp4' }));
+// same path, because the binding is Media's issued revision over the recorded bytes.
+changed((v) => { v.content_revision = 'c'.repeat(64); }, 'primary replacement at the same path moves the revision',
+    (st) => st.set(6025, { content_revision: 'c'.repeat(64) }));
 changed(() => {}, 'a joined-part replacement moves the revision',
-    (st) => st.set(6026, { updated_at: '2026-10-26T22:05:00.000Z', file_path: 'vod_6026.mp4' }));
-changed(() => {}, 'a joined-part file change moves the revision',
-    (st) => st.set(6026, { updated_at: '2026-10-26T21:31:00.000Z', file_path: 'vod_6026-v2.mp4' }));
+    (st) => st.set(6026, { content_revision: 'd'.repeat(64) }));
 
 // Timeline and mapping changes move it too.
 changed((v) => { v.duration_seconds += 1; }, 'a duration change moves the revision');
@@ -74,14 +75,16 @@ changed((v) => { v.stream_offset_sec = 29; }, 'this part\'s stream offset moves 
 const noStamp = (label, v, st) => assert.strictEqual(sourceRevisionOf(v, st || stamps()), null, label);
 noStamp('no VOD, no revision', null);
 noStamp('no id, no revision', {});
-noStamp('missing primary row revision: no stamp', { ...base(), updated_at: undefined });
+noStamp('missing primary content_revision: no stamp', { ...base(), content_revision: undefined });
+noStamp('malformed primary content_revision: no stamp', { ...base(), content_revision: 'v1-abc' });
 noStamp('missing timeline base: no stamp', { ...base(), stream_started_at: undefined });
-noStamp('missing duration: no stamp', { ...base(), duration_seconds: undefined });
-noStamp('missing file identity: no stamp', { ...base(), file_path: undefined, file_url: undefined });
-noStamp('a joined part without its Media stamp: no stamp', base(), new Map([[6025, stamps().get(6025)]]));
-noStamp('a part stamp without a row revision: no stamp', base(), new Map([...stamps(), [6026, { file_path: 'vod_6026.mp4' }]]));
-noStamp('a part stamp without a file: no stamp', base(), new Map([...stamps(), [6026, { updated_at: '2026-10-26T21:31:00.000Z' }]]));
+noStamp('unknown duration: no stamp', { ...base(), duration_seconds: undefined });
+noStamp('zero duration: no stamp', { ...base(), duration_seconds: 0 });
+noStamp('a joined part without its fresh stamp: no stamp', base(), new Map([[6025, stamps().get(6025)]]));
+noStamp('a part stamp that is not a Media revision: no stamp', base(), new Map([...stamps(), [6026, { content_revision: '2026-10-26' }]]));
+noStamp('a part with unknown stream offset: no stamp', { ...base(), recording: { ...base().recording, parts: [base().recording.parts[0], { ...base().recording.parts[1], stream_offset_sec: null }] } });
+noStamp('a part with invalid geometry: no stamp', { ...base(), recording: { ...base().recording, parts: [base().recording.parts[0], { ...base().recording.parts[1], start_sec: -1 }] } });
 noStamp('a recording with no parts: no stamp', { ...base(), recording: { id: 'med_REC', vod_id: 6025, joined: true, duration_seconds: 1899, start_sec: 0, parts: [] } });
-assert.match(sourceRevisionOf({ id: 7, updated_at: '2026-01-01T00:00:00Z', duration_seconds: 10, stream_started_at: '2026-01-01 00:00:00', file_path: 'v.mp4' }), /^[0-9a-f]{64}$/, 'a complete bare VOD still stamps');
+assert.match(sourceRevisionOf({ id: 7, content_revision: A, duration_seconds: 10, stream_started_at: '2026-01-01 00:00:00' }), /^[0-9a-f]{64}$/, 'a complete bare VOD still stamps');
 
-console.log('source-revision: bound to Media content revisions, omitted without complete proof');
+console.log('source-revision: bound to Media-issued content revisions, omitted without complete proof');

@@ -704,7 +704,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
                     const pid = Number(pt && pt.vod_id);
                     if (!Number.isSafeInteger(pid) || partStamps.has(pid)) return;
                     if (pid === Number(vod.id)) { partStamps.set(pid, vod); return; }
-                    const pv = await media.getVod(pid).catch(() => null);
+                    const pv = await media.getVod(pid, { headers: { 'x-ov-fresh-read': '1' } }).catch(() => null);   // part stamps are always fresh reads: a cached part revision is stale proof
                     if (pv) partStamps.set(pid, pv);
                 }));
             }
