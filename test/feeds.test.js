@@ -67,9 +67,14 @@ lookups.userPastes = async () => ({ pastes: PASTES.filter((p) => p.visibility ==
 
 const seo = require('../server/seo');
 const pageStatus = require('../server/web/page-status');
+const usernames = require('../server/auth/usernames');
 const app = express();
-// The channel identity guard mounts before SEO in server/index.js: it sets no-store on /@ paths and resolves the
-// channel into req.liveIdentity. Test both the header-only and resolved-identity shapes.
+// The channel identity guard mounts before SEO in server/index.js. Exercise the real guard on channel feeds (with
+// LIVE_NETWORK_HANDLES off, its subpath path) plus the resolved-identity shape used when handles are on.
+app.use((req, res, next) => {
+    if (/^\/@[A-Za-z0-9_]{3,24}\/(?:feed\.xml|feed\.atom)\/?$/.test(req.path)) return usernames.channelGuard(req, res, next);
+    return next();
+});
 app.use((req, res, next) => {
     if (req.headers['x-test-guard'] === '1' && /^\/@/.test(req.path)) {
         res.set('Cache-Control', 'no-store');
@@ -171,6 +176,15 @@ async function check(name, fn) {
         });
 
         await check('channel feeds keep the identity guard no-store and use its resolved identity', async () => {
+            const prevHandles = process.env.LIVE_NETWORK_HANDLES;
+            delete process.env.LIVE_NETWORK_HANDLES;
+            try {
+                const flagsOff = await get('/@alice/feed.xml');
+                assert.strictEqual(flagsOff.status, 200, flagsOff.body);
+                assert.strictEqual(flagsOff.headers['cache-control'], 'no-store', 'the real guard (flags off) still sees a no-store channel feed');
+            } finally {
+                if (prevHandles === undefined) delete process.env.LIVE_NETWORK_HANDLES; else process.env.LIVE_NETWORK_HANDLES = prevHandles;
+            }
             const guarded = await get('/@alice/feed.xml', { 'x-test-guard': '1', 'x-test-identity': 'alice' });
             assert.strictEqual(guarded.status, 200, guarded.body);
             assert.strictEqual(guarded.headers['cache-control'], 'no-store', 'identity-guarded channel feed stays uncached');
@@ -185,7 +199,7 @@ async function check(name, fn) {
         });
 
         await check('an incomplete or failing upstream is a retryable uncached 503, never a valid empty feed', async () => {
-            const origVods = media.listVods, origClips = media.listClips;
+            const origVods = media.listVods, origClips = media.listClips, origRequest = pastesClient.request;
             const contentFeed = require('../server/content/feed');
             try {
                 contentFeed._reset();
@@ -215,8 +229,26 @@ async function check(name, fn) {
                 const chanPastesDown = await get('/@alice/feed.xml?section=pastes');
                 assert.strictEqual(chanPastesDown.status, 503, 'channel paste outage is not an empty feed');
                 assert.strictEqual(chanPastesDown.headers['cache-control'], 'no-store');
+                media.listVods = async () => ({});
+                contentFeed._reset();
+                const malformedFeed = await get('/feed.xml');
+                assert.strictEqual(malformedFeed.status, 503, 'a malformed VOD list is not a cacheable empty content feed');
+                assert.strictEqual(malformedFeed.headers['cache-control'], 'no-store');
+                media.listVods = origVods;
+                media.listClips = async () => ({});
+                contentFeed._reset();
+                const malformedClips = await get('/feed.xml');
+                assert.strictEqual(malformedClips.status, 503, 'a malformed clip list is not a cacheable empty content feed');
+                assert.strictEqual(malformedClips.headers['cache-control'], 'no-store');
+                media.listClips = origClips;
+                pastesClient.request = async () => ({});
+                contentFeed._reset();
+                const malformedPastes = await get('/feed.xml');
+                assert.strictEqual(malformedPastes.status, 503, 'a malformed paste list is not a cacheable empty content feed');
+                assert.strictEqual(malformedPastes.headers['cache-control'], 'no-store');
+                pastesClient.request = origRequest;
             } finally {
-                media.listVods = origVods; media.listClips = origClips; pastesOutage = false;
+                media.listVods = origVods; media.listClips = origClips; pastesClient.request = origRequest; pastesOutage = false;
                 contentFeed._reset();
             }
         });

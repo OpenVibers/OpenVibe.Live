@@ -111,7 +111,11 @@ function person(u) {
 // Each: load(offset, n, { sort, since }) → { rows, total|null }, and item(row) → feed item or null
 // (null = not shown, still consumed). `score` must follow the upstream order for Top.
 
-const mediaRows = (r, key) => (r && Array.isArray(r[key]) ? r[key] : []);
+/** An upstream list payload must carry its array; a malformed or missing list is a source error, never an empty page. */
+function mediaRows(r, key) {
+    if (!r || !Array.isArray(r[key])) throw new Error(`Malformed ${key} list`);
+    return r[key];
+}
 const mediaTotal = (r) => (r && Number.isFinite(Number(r.total)) ? Number(r.total) : null);
 
 /** A VOD row that is not worth a card: unfinished (no finished file yet), still recording, or clips-only. */

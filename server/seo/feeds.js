@@ -12,7 +12,7 @@
  * Public, ready, finished items only: current share audience must be public (not just legacy visibility), and
  * pending/failed VODs never enter (the content feed requires ready too). AI clips/moments stay out of these
  * people-first listings (they have /moments). Each response carries an ETag (If-None-Match → 304); listing feeds
- * are public, max-age=300, while channel feeds keep the identity guard's no-store (revocation-safe). An incomplete
+ * are public, max-age=300, while channel feeds are always no-store (revocation-safe). An incomplete
  * upstream answer is a retryable 503 (Retry-After) with no-store, never a cached empty feed. The matching
  * <link rel="alternate"> tags are emitted on the listing pages by server/seo/pages.js.
  */
@@ -167,13 +167,10 @@ function handler(kind, format) {
                 res.set('Cache-Control', 'no-store');
                 return res.status(404).type('text/plain').send('Not found');
             }
-            // Channel paths run through the identity guard (server/auth/usernames.js channelGuard), which sets no-store
-            // for revocation/rename safety; never replace that with public caching.
-            const guarded = kind === 'channel' && (!!(req.liveIdentity || req.liveLocalProfile)
-                || /no-store/i.test(String(res.getHeader('Cache-Control') || '')));
+            // Channel feeds are always no-store (revocation/rename safety, including the guard's flags-off path).
             const etag = `"${crypto.createHash('sha256').update(out.xml).digest('hex').slice(0, 32)}"`;
             res.type(format === 'atom' ? 'application/atom+xml; charset=utf-8' : 'application/rss+xml; charset=utf-8');
-            res.set('Cache-Control', guarded ? 'no-store' : 'public, max-age=300');
+            res.set('Cache-Control', kind === 'channel' ? 'no-store' : 'public, max-age=300');
             res.set('ETag', etag);
             const inm = req.headers && req.headers['if-none-match'];
             if (inm && String(inm).split(',').some((t) => t.trim() === etag || t.trim() === `W/${etag}`)) return res.status(304).end();
