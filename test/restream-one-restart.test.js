@@ -30,6 +30,10 @@ console.warn = (...a) => logs.push(a.join(' '));
 console.error = () => {};
 
 const manager = require('../server/streaming/restream-manager');
+// The source-change restart is a 300 ms timer, and this test looks at it after two turns of the event loop. On a
+// loaded runner those two turns can take longer than that, the timer fires first, and the restart is no longer
+// pending (12-17: run 50152525800, and three runs on main that day). Keep it pending for the length of the test.
+manager.timings.sourceRestartMs = 60_000;
 const scheduled = () => logs.filter((l) => l.includes('Scheduling restart for 7:1')).length;
 const tick = () => new Promise((r) => setImmediate(r));
 
