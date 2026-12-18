@@ -365,7 +365,7 @@ async function artLater(row, attempt, why, retry) {
 
 /** AI's own master switch and daily budget: when AI is off, the frames still make the picture. */
 async function aiReady() {
-    try { const llm = require('../ai/llm'); return !!(await llm.isEnabled()) && !!(await llm.withinBudget()); } catch { return false; }
+    try { const llm = require('../ai/llm'); return !!(await llm.isEnabled()) && !!(await llm.bulkWithinBudget()); } catch { return false; }
 }
 
 function artBackoffMs(attempts) { return Math.min(ART_MAX_BACKOFF_MS, ART_RETRY_MS * Math.pow(2, Math.max(0, attempts - 1))); }

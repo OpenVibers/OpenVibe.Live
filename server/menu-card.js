@@ -53,10 +53,11 @@ function cardFrom(rows, at = Date.now()) {
         .filter((s) => s && s.username && !contentLabels.labelsOf(s).labels.includes('18+'))
         .slice(0, 6)
         .map((s) => {
-            const viewers = Number(s.viewer_count);
+            const total = Number(s.total_viewer_count != null ? s.total_viewer_count : s.viewer_count);
+            const ai = Number(s.ai_viewer_count) || 0;
             const item = {
                 title: plain(s.display_name, 80) || plain(s.username, 80) || 'Live',
-                meta: `${Number.isFinite(viewers) && viewers > 0 ? Math.round(viewers) : 0} watching`,
+                meta: `${Number.isFinite(total) && total > 0 ? Math.round(total) : 0} watching${ai > 0 ? ` · ${ai} AI` : ''}`,
                 url: `${BASE}/@${encodeURIComponent(String(s.username))}`,
             };
             const image = imageOf(s);
@@ -80,7 +81,11 @@ function cardFrom(rows, at = Date.now()) {
  * A card cache with the 30 s ttl. `load` and `now` are injectable so the test can run the whole file without a
  * database; the running server uses the defaults.
  */
-function createMenuCard({ load = async () => require('./streaming/media-seen').withMedia(await db.getLiveStreams()), now = Date.now } = {}) {
+function createMenuCard({ load = async () => {
+    const rows = require('./streaming/media-seen').withMedia(await db.getLiveStreams());
+    await require('./streaming/viewer-totals').attach(rows).catch(() => {});
+    return rows;
+}, now = Date.now } = {}) {
     let cached = null;
     let cachedAt = 0;
     let pending = null;

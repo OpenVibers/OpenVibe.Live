@@ -135,7 +135,7 @@ async function siteOn() {
     try { const v = await db.getSetting('rundown_enabled'); return v === null || v === undefined || v === true || v === 'true' || v === 1 || v === '1'; } catch { return true; }
 }
 async function aiOn() {
-    try { const llm = require('../ai/llm'); return await llm.isEnabled() && await llm.withinBudget(); } catch { return false; }
+    try { const llm = require('../ai/llm'); return await llm.isEnabled() && await llm.bulkWithinBudget(); } catch { return false; }
 }
 
 /** A card from today's takes themselves, used only when the AI answers nothing usable: honest, if plainer. */

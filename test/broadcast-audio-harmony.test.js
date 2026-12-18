@@ -68,8 +68,8 @@ assert.ok(/webrtcSFU\.on\('producer-added'/.test(restream),
     'the restream manager must watch for producers being ADDED, not only removed');
 assert.ok(/_handleAudioProducerAdded\(roomId\)/.test(restream), 'audio arriving late needs a handler');
 const handler = restream.slice(restream.indexOf('_handleAudioProducerAdded(roomId) {'));
-assert.ok(/webrtcState\?\.hasAudio\) continue/.test(handler),
-    'sessions that already carry audio must be left alone — restarting them drops frames for nothing');
+assert.ok(/if \(state\.hasAudio\) \{[\s\S]{0,500}?this\._checkRoomSoon\(roomId\);\s*continue;\s*\}/.test(handler),
+    'a session that already carries audio must not be restarted on the spot — that drops frames for nothing; it is looked at again once the new producer has had a moment to send (the behaviour itself: test/restream-reconnect.test.js)');
 assert.ok(/hasAudio: !!audioConsumer/.test(restream),
     'the session must record whether its ffmpeg was built with an audio mapping');
 console.log('OK F: Twitch/Kick restreams restart to pick up a microphone enabled after going live');

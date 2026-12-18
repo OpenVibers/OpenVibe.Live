@@ -11,6 +11,7 @@ const db = require('../db/database');
 const { can } = require('../auth/permissions');
 const { requireAuth } = require('../auth/auth');
 const restreamManager = require('./restream-manager');
+const restreamIssues = require('./restream-issues');
 const restreamPlaces = require('./restream-places');
 const chatRelayService = require('../integrations/chat-relay-service');
 
@@ -81,6 +82,10 @@ const PLATFORM_PRESETS = {
  */
 function sanitizeDest(d) {
     if (!d) return d;
+    let cooldownMs = 0;
+    try { cooldownMs = db.restreamDestinationCooldownMs(d); } catch { /* no cooldown */ }
+    const diagnostic = d.last_error ? restreamIssues.fromStored(d.last_error, d.platform) : null;
+    const issue = cooldownMs > 0 ? restreamIssues.forStatus(restreamIssues.issue('paused', d.platform), { status: 'cooldown' }) : null;
     return {
         ...d,
         stream_key: d.stream_key ? '****' + d.stream_key.slice(-4) : '',
@@ -95,10 +100,11 @@ function sanitizeDest(d) {
         powerchat_relay: d.powerchat_relay !== 0,
         powerchat_count_views: d.powerchat_count_views !== 0,
         // Circuit-breaker status — non-zero when the destination is paused after repeated failures.
-        cooldown_ms: (() => { try { return db.restreamDestinationCooldownMs(d); } catch { return 0; } })(),
+        cooldown_ms: cooldownMs,
         cooldown_until: d.cooldown_until || null,
         consecutive_failures: d.consecutive_failures || 0,
-        last_error: d.last_error || null,
+        last_error: restreamIssues.safeText(diagnostic),
+        issue,
     };
 }
 
@@ -462,7 +468,7 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
         res.json({ ok: true, status: session?.status || 'starting' });
     } catch (err) {
         console.error('[Restream] Start restream error:', err.message);
-        res.status(500).json({ error: err.message || 'Failed to start restream' });
+        res.status(500).json({ error: 'Could not start the restream. Try again or check the destination settings.' });
     }
 });
 
@@ -611,8 +617,8 @@ function oauthResultPage(payload) {
     return `<!doctype html><html><head><meta charset="utf-8"><title>Connecting…</title>
 <style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
 .box{text-align:center}.ok{color:#53fc18}.err{color:#ff6b6b}</style></head>
-<body><div class="box"><h2 class="${payload.ok ? 'ok' : 'err'}">${payload.ok ? '✓ Connected' : '✗ Connection failed'}</h2>
-<p>${payload.ok ? (escHtml(payload.platform) + ' account linked. You can close this window.') : escHtml(payload.error || 'Something went wrong.')}</p></div>
+<body><div class="box"><h2 class="${payload.ok ? 'ok' : 'err'}">${payload.ok ? (payload.live_status === 'not_enabled' ? '✓ Linked' : '✓ Connected') : '✗ Connection failed'}</h2>
+<p>${payload.ok ? (payload.live_status === 'not_enabled' ? escHtml(payload.notice || platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE) : (escHtml(payload.platform) + ' account linked. You can close this window.')) : escHtml(payload.error || 'Something went wrong.')}</p></div>
 <script>
 (function(){
   var msg = Object.assign({ type: 'restream-oauth' }, ${data});
@@ -641,6 +647,8 @@ router.get('/oauth/status', requireAuth, async (req, res) => {
                 connected: Boolean(conn),
                 username: conn ? conn.platform_username : null,
                 channel_url: conn ? conn.channel_url : null,
+                live_status: conn ? (conn.live_status || null) : null,
+                live_message: conn && conn.live_status === 'not_enabled' ? platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE : null,
             };
         })));
         res.json({ platforms });
@@ -668,12 +676,28 @@ router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
  * description saying the redirect URI does not match) is the developer app's redirect list, not anything they did:
  * the owner tried to connect Twitch four times on 10-16 and saw only "The provided redirect_uri does not match".
  */
+function errorText(value) {
+    if (value == null) return '';
+    if (typeof value === 'object') return String(value.message || value.error || '');
+    return String(value);
+}
+function plainProviderError(text) {
+    const raw = errorText(text).trim();
+    // getJson/postForm prefix the provider's words with the API URL and HTTP status; show the person the words.
+    return raw.replace(/^https?:\/\/\S+\s+returned\s+\d{3}:\s*/i, '').replace(/^videoStreams?\.insert\s+returned\s+\d{3}:\s*/i, '').trim() || raw;
+}
 function oauthErrorText(platform, err, description) {
     const name = (platformOAuth.PLATFORMS[platform] && platformOAuth.PLATFORMS[platform].name) || String(platform).charAt(0).toUpperCase() + String(platform).slice(1);
-    if (/redirect/i.test(String(err || '')) || /redirect[_ ]?ur[il]/i.test(String(description || ''))) {
+    // Classify the intact provider error (Google's structured reason) once, before its message is stripped to words:
+    // a stringified permission block must never be re-labelled as "live streaming not enabled".
+    if (description && typeof description === 'object' && platformOAuth.isYouTubeLiveNotEnabledError(description)) {
+        return platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE;
+    }
+    const clean = plainProviderError(description || err);
+    if (/redirect/i.test(String(err || '')) || /redirect[_ ]?ur[il]/i.test(errorText(description))) {
         return `${name} refused the sign-in because this site's address is not on its app's list. In the ${name} developer console, add ${platformOAuth.redirectUri(platform)} as an OAuth redirect URL for the app whose client ID is set in Admin, under Integrations, then connect again. Until then, paste the stream key into the destination by hand.`;
     }
-    return description || err;
+    return clean;
 }
 
 // ── GET /oauth/:platform/callback — exchange code, save connection + destination
@@ -701,6 +725,7 @@ router.get('/oauth/:platform/callback', async (req, res) => {
         if (!tokens.accessToken) return send({ ok: false, platform, error: 'Failed to obtain access token' });
 
         const info = await platformOAuth.fetchConnection(platform, tokens.accessToken);
+        const liveStatus = info.live_status || null;
 
         const conn = await db.upsertPlatformConnection(userId, platform, {
             platform_user_id: info.platform_user_id,
@@ -710,6 +735,7 @@ router.get('/oauth/:platform/callback', async (req, res) => {
             refresh_token: tokens.refreshToken,
             token_expires_at: tokens.expiresAt,
             scope: tokens.scope,
+            live_status: liveStatus,
         });
 
         // Provision / update the restream destination for the target slot.
@@ -729,44 +755,151 @@ router.get('/oauth/:platform/callback', async (req, res) => {
         if (managedStreamId) {
             const existing = (await db.getRestreamDestinationsByManagedStream(managedStreamId))
                 .find((d) => d.platform === platform);
-            const destFields = {
-                name: info.platform_username || platformOAuth.PLATFORMS[platform].name,
-                channel_url: info.channel_url || null,
-                connection_id: conn.id,
-            };
-            // Only overwrite ingest fields when the platform actually provides them
-            if (info.server_url) {
-                const v = validateIngestUrl(info.server_url);
-                if (v.ok) destFields.server_url = v.value;
-                else console.warn(`[Restream OAuth] ${platform} returned an ingest URL we will not use: ${v.error}`);
+            // A destination the person entered by hand belongs to them: linking an account never pairs its key
+            // with the platform's default ingest URL or takes it over. Only destinations this link owns change.
+            const manual = existing && existing.connection_id == null;
+            if (!manual) {
+                const destFields = {
+                    name: info.platform_username || platformOAuth.PLATFORMS[platform].name,
+                    channel_url: info.channel_url || null,
+                    connection_id: conn.id,
+                };
+                // A pending account (no stream key yet) keeps its old/linked ingest fields; only a key fills the URL.
+                if (info.stream_key) {
+                    if (info.server_url) {
+                        const v = validateIngestUrl(info.server_url);
+                        if (v.ok) destFields.server_url = v.value;
+                        else console.warn(`[Restream OAuth] ${platform} returned an ingest URL we will not use: ${v.error}`);
+                    }
+                    destFields.stream_key = info.stream_key;
+                }
+                if (existing) {
+                    await db.updateRestreamDestination(existing.id, destFields);
+                } else {
+                    await db.createRestreamDestination(userId, {
+                        managed_stream_id: managedStreamId,
+                        platform,
+                        enabled: 1,
+                        auto_start: 0,
+                        ...destFields,
+                    });
+                }
+                destProvisioned = true;
             }
-            if (info.stream_key) destFields.stream_key = info.stream_key;
-
-            if (existing) {
-                await db.updateRestreamDestination(existing.id, destFields);
-            } else {
-                await db.createRestreamDestination(userId, {
-                    managed_stream_id: managedStreamId,
-                    platform,
-                    enabled: 1,
-                    auto_start: 0,
-                    ...destFields,
-                });
-            }
-            destProvisioned = true;
         }
 
         return send({
             ok: true,
+            linked: true,
             platform,
             username: info.platform_username,
             needsManualKey: info.needsManualKey,
+            live_status: liveStatus,
+            ...(liveStatus === 'not_enabled' ? { notice: platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE } : {}),
             destProvisioned,
             managedStreamId,
         });
     } catch (err) {
         console.error('[Restream OAuth] callback error:', err.message);
-        return send({ ok: false, platform, error: err.message });
+        return send({ ok: false, platform, error: oauthErrorText(platform, err && err.code, err) });
+    }
+});
+
+// ── POST /oauth/:platform/retry — fetch the stream key again with the saved link (no new login)
+router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
+    const { platform } = req.params;
+    if (!OAUTH_PLATFORMS.includes(platform)) return res.status(400).json({ error: 'Unknown platform' });
+    const name = platformOAuth.PLATFORMS[platform].name;
+    try {
+        const conn = await db.getPlatformConnection(req.user.id, platform);
+        if (!conn) return res.status(404).json({ error: `Sign in with ${name} first to link it` });
+        // Validate the chosen linked destination before asking the provider: a manual/other-slot row never causes
+        // a Google request (or toggles channel eligibility).
+        const requestedDest = (req.body && (req.body.destination_id ?? req.body.destId))
+            ?? (req.query && req.query.destination_id) ?? null;
+        const destId = requestedDest != null && requestedDest !== '' ? Number(requestedDest) : null;
+        if (destId == null || !Number.isFinite(destId)) {
+            return res.status(422).json({ error: `Pick the linked ${name} destination to update`, live_status: conn.live_status || null });
+        }
+        const dest = await db.getRestreamDestinationById(destId);
+        if (!dest || Number(dest.user_id) !== Number(req.user.id) || dest.platform !== platform
+            || dest.connection_id == null || Number(dest.connection_id) !== Number(conn.id)) {
+            return res.status(422).json({ error: `That destination is not linked to this ${name} account`, live_status: conn.live_status || null });
+        }
+        const token = await platformOAuth.getValidAccessToken(conn);
+        if (!token) {
+            const fresh = await db.getPlatformConnection(req.user.id, platform);
+            if (!fresh || Number(fresh.generation) !== Number(conn.generation)) {
+                return res.status(409).json({ error: `The ${name} account was reconnected while fetching the key — press Retry again`, code: 'restream.oauth.changed' });
+            }
+            return res.status(401).json({ error: `${name} sign-in expired — sign in again to relink` });
+        }
+        let ingest = null, liveStatus = null, notice = null;
+        if (platform === 'youtube') {
+            try {
+                ingest = await platformOAuth.fetchYouTubeLiveIngest(token, {
+                    beforeWrite: async () => {
+                        const current = await db.getPlatformConnection(req.user.id, platform);
+                        if (!current || Number(current.id) !== Number(conn.id)
+                            || Number(current.generation) !== Number(conn.generation)
+                            || String(current.platform_user_id || '') !== String(conn.platform_user_id || '')) {
+                            const e = new Error(`The ${name} account or destination changed while fetching the key — press Retry again`);
+                            e.code = 'restream_changed';
+                            throw e;
+                        }
+                    },
+                });
+            } catch (err) {
+                if (!platformOAuth.isYouTubeLiveNotEnabledError(err)) throw err;
+                liveStatus = 'not_enabled';
+                notice = platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE;
+            }
+        } else {
+            ingest = await platformOAuth.resolveIngestForConnection(conn, { title: 'OpenVibe.Live' });
+            if (!ingest || !ingest.stream_key) return res.status(422).json({ error: `${name} did not return a stream key for this account` });
+        }
+        if (!ingest || !ingest.stream_key) {
+            const marked = await db.updatePlatformConnectionLiveStatusIfChannel(conn.id, 'not_enabled', conn.platform_user_id, conn.generation);
+            if (!marked) return res.status(409).json({ error: `The ${name} account was reconnected while fetching the key — press Retry again`, code: 'restream.oauth.changed' });
+            return res.json({ ok: false, linked: true, live_status: 'not_enabled', notice, updated: 0, destination_id: dest.id });
+        }
+        // Only the destination the person chose (the linked one on that slot) is refreshed. Manual entries,
+        // destinations on other slots and other accounts' rows are never touched. The pending mark stays until
+        // the chosen destination passes the normal ingest validation and is actually saved.
+        const checkedUrl = ingest.server_url ? validateIngestUrl(ingest.server_url) : { ok: false, error: 'missing ingest URL' };
+        if (!checkedUrl.ok) {
+            return res.status(422).json({ error: `${name} returned an ingest URL we will not use: ${checkedUrl.error}`, live_status: conn.live_status || null });
+        }
+        // The channel and the destination both have to be the ones captured before asking the provider: a reconnect
+        // to another channel (same connection row id) or an edit of the destination while the request was in flight
+        // must not receive the old channel's key or lose its state. Both writes commit together or neither does.
+        try {
+            await db.tx(async () => {
+                const stillSameChannel = await db.updatePlatformConnectionLiveStatusIfChannel(conn.id, null, conn.platform_user_id, conn.generation);
+                if (!stillSameChannel) { const e = new Error('channel changed'); e.code = 'restream_changed'; throw e; }
+                const saved = await db.updateRestreamDestination(dest.id, {
+                    server_url: checkedUrl.value,
+                    stream_key: ingest.stream_key,
+                    connection_id: conn.id,
+                }, dest.revision != null ? Number(dest.revision) : 1);
+                if (!saved || saved.stream_key !== ingest.stream_key) { const e = new Error('destination changed'); e.code = 'restream_changed'; throw e; }
+            });
+        } catch (err) {
+            if (err && err.code === 'restream_changed') {
+                return res.status(409).json({ error: `The ${name} account or destination changed while fetching the key — press Retry again`, code: 'restream.oauth.changed' });
+            }
+            throw err;
+        }
+        // Channel eligibility is one thing (Google answered with a key: the channel is enabled) and each linked
+        // slot's key state is another (destination.has_key); another slot still missing its key never keeps
+        // "live streaming isn't enabled" showing for an enabled channel.
+        return res.json({ ok: true, linked: true, live_status: null, updated: 1, destination_id: dest.id });
+    } catch (err) {
+        if (err && err.code === 'restream_changed') {
+            return res.status(409).json({ error: err.message || `The ${name} account or destination changed while fetching the key — press Retry again`, code: 'restream.oauth.changed' });
+        }
+        console.error(`[Restream OAuth] ${platform} retry error:`, err.message);
+        return res.status(502).json({ error: oauthErrorText(platform, err && err.code, err) });
     }
 });
 

@@ -46,7 +46,7 @@ const CARD_RE = /^\s*\u{1F534}\s*(.+?) is live\. Share the stream:\s*(https?:\/\
         assert.ok(CARD_RE.test(l.message), 'chat.js reads it as the go-live card');
         // 12-16: the card's picture is the stream's first frame (Live answers with the frame now until one is kept), and the
         // card names the streamer and the title (the poster is OpenVibe.Live: "it just says 'openvibe.live is live'").
-        assert.deepStrictEqual(l.metadata, { kind: 'live_link', url: 'https://openvibe.live/@maticus', thumb: 'https://openvibe.live/api/thumbnails/first-100.jpg', name: 'Maticus', username: 'maticus', title: 'Stream 100' });
+        assert.deepStrictEqual(l.metadata, { kind: 'live_link', url: 'https://openvibe.live/@maticus', thumb: 'https://openvibe.live/api/thumbnails/first-100.jpg', name: 'Maticus', username: 'maticus', streamer_subject: null, title: 'Stream 100' });
         assert.deepStrictEqual([l.is_global, l.user_id, l.username, l.message_type, l.key], [true, null, 'OpenVibe.Live', 'system', 'live:link:100:global']);
         assert.strictEqual(l.stream_id, undefined, 'global, not the channel\'s chat');
     });

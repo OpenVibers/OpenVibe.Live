@@ -26,15 +26,30 @@ assert.match(embed.LOADER_CSS, /\.player-loader-steps[^{]*\.player-loader-kicker
 const clientSource = fs.readFileSync(require('path').join(__dirname, '../public/js/channel-embed.js'), 'utf8');
 assert.match(clientSource, /if \(!stream\)/, 'offline channels render an offline state');
 assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate');
-const scripts = ['public/js/dvr-time.js', 'public/js/stream-player.js', 'public/js/channel-embed.js'];
-const bytes = scripts.reduce((n, f) => n + zlib.brotliCompressSync(fs.readFileSync(require('path').join(__dirname, '..', f))).length, 0);
-assert.ok(bytes < 60 * 1024, `embed scripts are ${bytes} bytes brotli`);
+// Budget what the route ACTUALLY serves eagerly (04:08): every script tag in the embed
+// page, resolved to its file -- a future eager tag cannot slip past a hand-kept list.
+// The DVR bar's wall-clock/share/seek code added to the player and dvr-time.js takes the
+// shared embed scripts past the old 60 KB line (measured 65,084 bytes brotli by this scan);
+// keep main's tight 65 KiB ceiling so unrelated growth fails (07:41).
+{
+    const html = embed.html();
+    const srcs = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(srcs.length >= 3, `the embed page serves its player scripts (${srcs.join(', ')})`);
+    let bytes = 0;
+    for (const src of srcs) {
+        const file = src.startsWith('/shared/')
+            ? require('path').join(__dirname, '..', 'node_modules', 'openvibe-shared', src.slice('/shared/'.length))
+            : require('path').join(__dirname, '..', 'public', src);
+        bytes += zlib.brotliCompressSync(fs.readFileSync(file)).length;
+    }
+    assert.ok(bytes < 65 * 1024, `embed scripts are ${bytes} bytes brotli (cap 66560)`);
+}
 
 let onMessage;
 const video = { muted: true, paused: true, play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; }, addEventListener() {} };
 const context = {
-    window: { __OV_EMBED_ORIGINS: ['https://openvibe.live'] }, parent: { postMessage() {} }, location: { pathname: '/embed/alice' },
-    document: { getElementById(id) { return id === 'video-element' ? video : { addEventListener() {}, click() {}, style: {}, set textContent(v) {}, set innerHTML(v) {} }; } },
+    window: {}, parent: { postMessage() {} }, location: { pathname: '/embed/alice' },
+    document: { getElementById(id) { return id === 'video-element' ? video : { getAttribute() { return '["https://openvibe.live"]'; }, addEventListener() {}, click() {}, style: {}, set textContent(v) {}, set innerHTML(v) {} }; } },
     addEventListener(type, fn) { if (type === 'message') onMessage = fn; }, setInterval() {}, fetch: async () => ({ ok: false }),
 };
 vm.runInNewContext(clientSource, context);
@@ -53,7 +68,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
     } };
     require.cache[egressPath] = { id: egressPath, filename: egressPath, loaded: true, exports: { fetchText: async () => ({ status: 200, text: JSON.stringify({ nav: [{ url: 'https://openvibe.live/' }, { url: 'https://openvibe.network/' }] }) }) } };
     const previousFetch = global.fetch;
-    const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers[k] = v; return this; }, status(n) { this.statusCode = n; return this; }, sendStatus(n) { this.statusCode = n; return this; }, type() { return this; }, send(body) { this.body = body; return this; } });
+    const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers[k] = v; return this; }, status(n) { this.statusCode = n; return this; }, sendStatus(n) { this.statusCode = n; return this; }, getHeader(k) { return this.headers[k]; }, setHeader(k, v) { this.headers[k] = v; }, type() { return this; }, send(body) { this.body = body; return this; } });
     const known = response();
     await embed.page({ params: { username: '@embedcheck' } }, known);
     assert.strictEqual(known.statusCode, 200, 'known channel route is served');
@@ -76,6 +91,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
         const elements = Object.fromEntries(['video-element', 'live', 'offline', 'gate', 'continue', 'video-container', 'btn-volume', 'btn-play-pause'].map((id) => [id, { hidden: false, style: {}, addEventListener() {}, click() {} }]));
         const listeners = {};
         const timers = [];
+        elements['video-container'].getAttribute = () => '["https://openvibe.live"]';
         Object.assign(elements['video-element'], {
             paused: true, readyState: 0,
             play() { this.paused = false; return Promise.resolve(); },
@@ -85,7 +101,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
         const sent = [];
         let message;
         const browser = {
-            window: { __OV_EMBED_ORIGINS: ['https://openvibe.live'] },
+            window: {},
             parent: { postMessage(data, target) { sent.push({ data, target }); } }, location: { pathname: '/embed/alice' },
             document: { getElementById(id) { return elements[id]; } }, addEventListener(type, fn) { if (type === 'message') message = fn; }, setInterval() {},
             fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedForceMuted }); },
@@ -97,9 +113,11 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
         await new Promise((resolve) => setImmediate(resolve));
         return { elements, playerCalls, sent, listeners, timers, message, browser };
     };
-    const liveResult = await simulate({ channel: { username: 'alice', display_name: 'Alice' }, streams: [{ id: 2, is_live: true, title: 'Public show' }] });
+    const liveResult = await simulate({ channel: { username: 'alice', display_name: 'Alice' }, streams: [{ id: 2, is_live: true, title: 'Public show', viewer_count: 10, external_viewer_count: 2, ai_viewer_count: 5, total_viewer_count: 17 }] });
     assert.strictEqual(liveResult.playerCalls.length, 1, 'live channel starts the shared player');
     assert.strictEqual(liveResult.sent.at(-1).data.live, true, 'live state is announced to the parent');
+    assert.strictEqual(liveResult.sent.at(-1).data.viewers, 17, 'the embed state gives the parent the total including AI');
+    assert.strictEqual(liveResult.sent.at(-1).data.aiViewers, 5, 'and the AI viewers beside it');
     const carried = await simulate({ channel: { username: 'alice' }, streams: [{ id: 4, is_live: true }] }, true);
     assert.strictEqual(carried.playerCalls[0].forceMuted, false, 'sound intent received before the new stream starts is preserved');
     assert.strictEqual(carried.playerCalls[0].muted, false, 'the carried stream starts with sound when allowed');

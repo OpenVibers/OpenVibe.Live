@@ -11,10 +11,12 @@ const backfill = require('../server/ai/backfill-job');
 process.env.LIVE_MEDIA_ANALYSIS = 'ai';
 let calls = [];
 let refuse = false;
+let refuseTranslate = false;
 let stillRunning = false;
 function answer(body) {
     calls.push(body);
     if (refuse) return { status: 503, body: { code: 'media.no_space', detail: 'disk is full' } };
+    if (refuseTranslate && body && Array.isArray(body.segments)) return { status: 503, body: { code: 'track.store_failed', detail: 'store down' } };
     if (stillRunning) return { status: 202, body: { run: { id: `run_${calls.length}`, status: 'running' } } };
     return { status: 201, body: { run: {
         id: `run_${calls.length}`, status: 'succeeded', synthetic: false,
@@ -65,6 +67,8 @@ const server = http.createServer((req, res) => {
     media.signedMediaUrl = async (kind, id) => ({ url: `https://openvibe.media/${kind}/${id}?signature=test` });
     media.getVod = async id => ({ id, status: 'ready', user_id: 7, duration_seconds: 30 });
     media.getClip = async id => ({ id, status: 'ready', user_id: 7, duration_seconds: 30 });
+    const objectRefs = [];
+    media.getObjectV2 = async (ref) => { objectRefs.push(ref); return { id: 'med_resolved000000000000808' }; };
     let localCalls = 0;
     local.transcriptionEnabled = async () => { localCalls++; return true; };
     local.generateVodTranscript = async () => { localCalls++; throw new Error('local VOD transcription started'); };
@@ -77,11 +81,14 @@ const server = http.createServer((req, res) => {
         await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (801)');
         await db.run('INSERT INTO clip_ai_state (clip_id, clip_notified) VALUES (901, 1)');
         await backfill.tick();
-        assert.deepStrictEqual(calls.map(c => c.workflow), ['media.analyze', 'media.analyze']);
-        assert.deepStrictEqual(calls.map(c => c.input.media_url), [
+        assert.deepStrictEqual(calls.map(c => c.workflow).filter(Boolean), ['media.analyze', 'media.analyze']);
+        const backfillPubs = calls.filter(c => c && Array.isArray(c.segments));
+        assert.strictEqual(backfillPubs.length, 2, 'both backfilled items publish their source track (Review 7 resolution)');
+        assert.ok(backfillPubs.every(c => c.object_id === 'med_resolved000000000000808'), 'resolved authoritatively, though Media items carry no object_id');
+        assert.deepStrictEqual(calls.filter(c => c.workflow === 'media.analyze').map(c => c.input.media_url), [
             'https://openvibe.media/vod/801?signature=test', 'https://openvibe.media/clip/901?signature=test',
         ]);
-        assert.ok(calls.every(c => c.input.allow_paid === false && c.input.language === 'en'));
+        assert.ok(calls.filter(c => c.workflow === 'media.analyze').every(c => c.input.allow_paid === false && c.input.language === 'en'));
         const vod = await db.getVodAiState(801);
         const clip = await db.getClipAiState(901);
         assert.strictEqual(clip.clip_notified, 1, 'unmapped clip state survives analysis');
@@ -118,7 +125,7 @@ const server = http.createServer((req, res) => {
         const kept = await db.getVodAiState(803);
         assert.strictEqual(kept.ai_overview, 'A model overview', 'never replaced by AI\'s');
         assert.ok(kept.ai_transcript_json && JSON.parse(kept.ai_transcript_json).length === 2, 'the transcript landed');
-        assert.strictEqual(calls[calls.length - 1].idempotency_key, 'live.media.analyze:vod:803:0', 'one AI run per attempt');
+        assert.strictEqual(calls.filter(c => c.workflow === 'media.analyze').pop().idempotency_key, 'live.media.analyze:vod:803:0', 'one AI run per attempt');
 
         // A run still going when the poll budget ends is re-joined later by the same key, not counted as a failure.
         stillRunning = true;
@@ -133,9 +140,453 @@ const server = http.createServer((req, res) => {
         assert.strictEqual(remote.stats().failures, failuresBefore, 'not a failure');
         stillRunning = false;
         await remote.analyze('vod', vod804);
-        assert.strictEqual(calls[calls.length - 1].idempotency_key, calls[calls.length - 2].idempotency_key, 'the same key re-joins the run');
+        const runKeys804 = calls.filter(c => c.workflow === 'media.analyze').map(c => c.idempotency_key);
+        assert.strictEqual(runKeys804[runKeys804.length - 1], runKeys804[runKeys804.length - 2], 'the same key re-joins the run');
         assert.strictEqual((await db.getVodAiState(804)).transcript_status, 'done');
         delete process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS;
+
+        // Source captions registration (M33): a stored transcript with an object id publishes
+        // to AI's track store; a refused store never fails the analysis it rode along with.
+        {
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (805)');
+            const item805 = { id: 805, status: 'ready', user_id: 7, duration_seconds: 30, object_id: 'med_01M33TESTOBJECT000000001' };
+            const before805 = calls.length;
+            await remote.analyze('vod', item805);
+            assert.strictEqual((await db.getVodAiState(805)).transcript_status, 'done', 'the analysis landed');
+            const published = calls.slice(before805).filter((c) => c && c.object_id === item805.object_id);
+            assert.strictEqual(published.length, 1, 'one source-track registration for the object');
+            assert.strictEqual(published[0].lang, 'en');
+            assert.strictEqual(published[0].source_lang, 'en');
+            assert.deepStrictEqual(published[0].segments, [{ from: 1.25, to: 2.8, text: 'Welcome' }, { from: 2.9, to: 4.1, text: 'everyone.' }], 'segments map start/end to from/to');
+
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (806)');
+            refuseTranslate = true;
+            const item806 = { ...item805, id: 806, object_id: 'med_01M33TESTOBJECT000000002' };
+            await remote.analyze('vod', item806);
+            refuseTranslate = false;
+            const state806 = await db.getVodAiState(806);
+            assert.strictEqual(state806.transcript_status, 'done', 'a refused track store does not fail the analysis');
+            assert.ok(JSON.parse(state806.ai_transcript_json).length === 2, 'the transcript itself still landed locally');
+
+            const callsBeforeUnits = calls.length;
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807 }, [{ start: 0, end: 1, text: 'x' }], 'auto'), 'skip', 'an unnameable language registers nothing');
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { id: 807, object_id: 'med_x' }, [{ start: 0, end: 1, text: 'x'.repeat(200001) }], 'en'), 'skip', 'an over-cap transcript is skipped, not sent to fail');
+            assert.strictEqual(calls.length, callsBeforeUnits, 'the skipped registrations made no AI call');
+
+            // Real Media shape (Review 7): the item carries NO object_id (Media's vod view
+            // never sends one); the publisher resolves it authoritatively by legacy ref.
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (808)');
+            objectRefs.length = 0;
+            const before808 = calls.length;
+            await remote.analyze('vod', { id: 808, status: 'ready', user_id: 7, duration_seconds: 30 });
+            assert.deepStrictEqual(objectRefs, ['legacy:live:vod:808'], 'the object id resolves by legacy ref through Media');
+            const pub808 = calls.slice(before808).filter((c) => c && c.object_id === 'med_resolved000000000000808');
+            assert.strictEqual(pub808.length, 1, 'the resolved id is what registers');
+            assert.strictEqual((await db.getVodAiState(808)).transcript_status, 'done');
+
+            // Outcome classification (transient vs permanent) drives the persisted retry.
+            const aiService = require('../server/ai/ai-service');
+            const realPost = aiService.postAudioRoute;
+            const unitSegs = [{ start: 0, end: 1, text: 'x' }];
+            const unitItem = { id: 900, object_id: 'med_unit000000000000000009' };
+            aiService.postAudioRoute = async () => ({ status: 200, body: {} });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'done');
+            aiService.postAudioRoute = async () => ({ status: 503, body: {} });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'retry', 'a 503 is transient');
+            aiService.postAudioRoute = async () => ({ status: 0, body: null });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'retry', 'unreachable is transient');
+            aiService.postAudioRoute = async () => ({ status: 403, body: {} });
+            assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'skip', 'a 403 is permanent');
+            aiService.postAudioRoute = realPost;
+
+            // Persisted retry (806 refused earlier): attempts+next_at recorded, then the
+            // due sweep re-registers from the stored transcript — no re-transcription.
+            const st806 = await db.getVodAiState(806);
+            assert.strictEqual(Number(st806.caption_publish_attempts) || 0, 1, 'the refused registration persisted one attempt');
+            assert.ok(st806.caption_publish_next_at, 'a retry is scheduled');
+            assert.strictEqual(st806.caption_publish_lang, 'en');
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 806");
+            objectRefs.length = 0;
+            const beforeDue = calls.length;
+            assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the due retry runs once');
+            const duePub = calls.slice(beforeDue).filter((c) => c && Array.isArray(c.segments));
+            assert.strictEqual(duePub.length, 1, 'the retry re-registers the stored segments');
+            assert.strictEqual(duePub[0].object_id, 'med_resolved000000000000808', 'the retry resolves the object authoritatively');
+            const cleared806 = await db.getVodAiState(806);
+            assert.strictEqual(Number(cleared806.caption_publish_attempts) || 0, 0, 'success clears the retry');
+            assert.strictEqual(cleared806.caption_publish_next_at, null);
+        }
+
+        // Sound descriptions registration (M34): a streamed VOD's timeline sound events
+        // register as its descriptions track; clips register none (v1).
+        {
+            const realGetTimeline = db.getTimeline;
+            db.getTimeline = async () => ([
+                { start_sec: 5, end_sec: 7, label: 'Laughter', confidence: 0.95 },
+                { start_sec: 9, end_sec: 10, label: 'Speech', confidence: 0.99 },
+                { start_sec: 12, end_sec: 13, label: 'Applause', confidence: 0.8 },
+            ]);
+            const histUser = (await db.get("INSERT INTO users (username, password_hash) VALUES ('histowner', 'x') RETURNING id")).id;
+            const histStream = (await db.get('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [histUser])).id;
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, 30, 910, '{"part":1}', '2026-01-01 00:00:00')`);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (910)');
+            const before910 = calls.length;
+            await remote.analyze('vod', { id: 910, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: histStream, object_id: 'med_desc000000000000000001' });
+            const descCalls = calls.slice(before910).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(descCalls.length, 1, 'one descriptions registration');
+            assert.strictEqual(descCalls[0].object_id, 'med_desc000000000000000001');
+            assert.strictEqual(descCalls[0].lang, 'en');
+            assert.strictEqual(descCalls[0].duration, 30);
+            assert.deepStrictEqual(descCalls[0].events.map((e) => e.label), ['Laughter', 'Speech', 'Applause'], 'events publish in time order');
+            assert.deepStrictEqual([descCalls[0].events[0].start_sec, descCalls[0].events[0].end_sec], [5, 7], 'event times ride along');
+            await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (911)');
+            const before911 = calls.length;
+            await remote.analyze('clip', { id: 911, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 55, object_id: 'med_desc000000000000000002' });
+            assert.strictEqual(calls.slice(before911).filter((c) => c && Array.isArray(c.events)).length, 0, 'clips skip descriptions v1');
+            db.getTimeline = realGetTimeline;
+
+            // Unverified mapping (Review 8): no recording, no history part — publish
+            // NOTHING (never raw stream times); the persisted retry owns it from here.
+            db.getTimeline = async () => ([{ start_sec: 5, end_sec: 7, label: 'Laughter', confidence: 0.95 }]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (930)');
+            const before930 = calls.length;
+            await remote.analyze('vod', { id: 930, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 99, object_id: 'med_desc000000000000000003' });
+            assert.strictEqual(calls.slice(before930).filter((c) => c && Array.isArray(c.events)).length, 0, 'no descriptions published without a verified mapping');
+            const st930 = await db.getVodAiState(930);
+            assert.ok(Number(st930.caption_publish_attempts) >= 1, 'the unverified mapping rides the bounded retry');
+
+            // Later part (Review 8): history part at stream 100s maps 150→50; the event
+            // outside the part (250, higher confidence) is dropped BEFORE any cap.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 100, 200, 920, '{"part":2}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 250, end_sec: 260, label: 'Applause', confidence: 0.99 },
+                { start_sec: 150, end_sec: 160, label: 'Laughter', confidence: 0.5 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (920)');
+            const before920 = calls.length;
+            await remote.analyze('vod', { id: 920, status: 'ready', user_id: 7, duration_seconds: 100, stream_id: histStream, object_id: 'med_desc000000000000000004' });
+            const desc920 = calls.slice(before920).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc920.length, 1, 'the later part publishes its in-window event');
+            assert.deepStrictEqual(desc920[0].events.map((e) => [e.start_sec, e.label]), [[50, 'Laughter']], 'mapped by part offset; outside event dropped');
+
+            // Direct part bounds (03:27): a 60 s part (stream 0-60) drops a cue starting
+            // AT its end instant and clamps a straddling end to the part end -- never a
+            // start at 60 or an end beyond the part.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, 60, 990, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 60, end_sec: 70, label: 'AtEnd', confidence: 0.99 },
+                { start_sec: 50, end_sec: 80, label: 'Straddle', confidence: 0.9 },
+                { start_sec: 0, end_sec: 5, label: 'Start', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (990)');
+            const before990 = calls.length;
+            await remote.analyze('vod', { id: 990, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: histStream, object_id: 'med_desc000000000000000011' });
+            const desc990 = calls.slice(before990).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc990.length, 1, 'the direct-part fixture publishes');
+            assert.deepStrictEqual(desc990[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[0, 5, 'Start'], [50, 60, 'Straddle']],
+                'direct part: end-instant start drops, straddle clamps to the part end');
+            db.getTimeline = realGetTimeline;
+
+            // Open history row (03:51): no part end, but the finalized VOD is 60 s -- the
+            // VOD duration is the bound. Cues past 60 s drop; a straddle clamps to 60.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, NULL, 991, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 70, end_sec: 80, label: 'Beyond', confidence: 0.99 },
+                { start_sec: 50, end_sec: 80, label: 'Straddle', confidence: 0.9 },
+                { start_sec: 60, end_sec: 65, label: 'AtEnd', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (991)');
+            const before991 = calls.length;
+            await remote.analyze('vod', { id: 991, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: histStream, object_id: 'med_desc000000000000000012' });
+            const desc991 = calls.slice(before991).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc991.length, 1, 'the open-row fixture publishes');
+            assert.deepStrictEqual(desc991[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[50, 60, 'Straddle']],
+                'open history row: the finalized VOD duration caps the part (past-60 cues drop)');
+
+            // No finite bound at all (04:08): open history row AND a durationless VOD --
+            // Infinity must not pass as verified timing; nothing publishes.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 500, NULL, 993, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 550, end_sec: 560, label: 'Unbounded', confidence: 0.99 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (993)');
+            const before993 = calls.length;
+            await remote.analyze('vod', { id: 993, status: 'ready', user_id: 7, stream_id: histStream, object_id: 'med_desc000000000000000013' });
+            const desc993 = calls.slice(before993).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc993.length, 0, 'no finite positive bound: no descriptions publish');
+            db.getTimeline = realGetTimeline;
+
+            // Read failure is not verified-empty (04:36): with the timeline table
+            // unreadable, the strict read throws and a caption run keeps the
+            // descriptions retry owed instead of clearing it as completed-empty.
+            await db.run('ALTER TABLE stream_timeline_events RENAME TO stream_timeline_events_hidden');
+            try {
+                await assert.rejects(() => db.getTimeline(55, { kind: 'sound', strict: true }), 'the strict read surfaces the SQL failure');
+                assert.deepStrictEqual(await db.getTimeline(55, { kind: 'sound' }), [], 'the legacy read still answers empty');
+                await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (995)');
+                await remote.analyze('vod', { id: 995, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 55, object_id: 'med_desc000000000000000014' });
+                const st995 = await db.get('SELECT caption_publish_attempts, caption_publish_next_at FROM vod_ai_state WHERE vod_id = 995');
+                assert.ok(Number(st995.caption_publish_attempts) >= 1 && st995.caption_publish_next_at, 'a failed timeline read keeps the retry owed');
+            } finally {
+                await db.run('ALTER TABLE stream_timeline_events_hidden RENAME TO stream_timeline_events');
+            }
+
+            // Another stream's history part is not this VOD's mapping (04:46): the
+            // part row names a different stream, so nothing publishes.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, 60, 997, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 5, end_sec: 7, label: 'OtherStream', confidence: 0.99 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (997)');
+            const before997 = calls.length;
+            await remote.analyze('vod', { id: 997, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 424242, object_id: 'med_desc000000000000000015' });
+            const desc997 = calls.slice(before997).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc997.length, 0, 'a history part from another stream supplies no mapping');
+            db.getTimeline = realGetTimeline;
+
+            // Joined recording with a gap (Review 8): part1 event keeps its time, the gap
+            // event drops, the part2 event lands at joined time (100 + elapsed in part 2).
+            const recordings = require('../server/streaming/recordings');
+            const realPresent = recordings.presentParts;
+            recordings.presentParts = async () => ([
+                { vod_id: 919, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 50, end_sec: 55, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 115, end_sec: 118, label: 'Applause', confidence: 0.95 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (919)');
+            const before919 = calls.length;
+            await remote.analyze('vod', { id: 919, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000005',
+                recording: { vod_id: 919, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 919 }, { vod_id: 921 }] } });
+            const desc919 = calls.slice(before919).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc919.length, 1, 'the joined recording publishes');
+            assert.deepStrictEqual(desc919[0].events.map((e) => e.start_sec), [50, 120], 'gap dropped, part 2 at joined time');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Rounding revalidation (04:46): a short cue at a part join must not round
+            // into a zero-length cue on the boundary; a cue surviving rounding keeps
+            // its place.
+            recordings.presentParts = async () => ([
+                { vod_id: 923, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 99.996, end_sec: 99.999, label: 'Edge', confidence: 0.99 },
+                { start_sec: 98.2, end_sec: 99.4, label: 'NearEdge', confidence: 0.9 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (923)');
+            const before923 = calls.length;
+            await remote.analyze('vod', { id: 923, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000016',
+                recording: { vod_id: 923, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 923 }, { vod_id: 921 }] } });
+            const desc923 = calls.slice(before923).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc923.length, 1, 'the join-rounding fixture publishes');
+            assert.deepStrictEqual(desc923[0].events.map((e) => [e.start_sec, e.end_sec, e.label]), [[98.2, 99.4, 'NearEdge']],
+                'the edge cue rounds to zero-length on the boundary and drops; the near-edge cue keeps its place');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Rounded endpoints validated against their source part (05:06): a cue at
+            // a fractional part start must not round into the previous part, and an
+            // end rounding past the part exclusive end drops instead of extending.
+            {
+                const { inVodTime } = require('../server/media-proxy/vod-time');
+                const jvod = { id: 960, duration_seconds: 300, recording: { vod_id: 960, hls_url: 'https://x/hls.m3u8', parts: [{ vod_id: 960 }, { vod_id: 961 }] } };
+                const jparts = [
+                    { vod_id: 960, start_sec: 100.4, duration_sec: 100, stream_offset_sec: 130 },
+                    { vod_id: 961, start_sec: 200.4, duration_sec: 100.2, stream_offset_sec: 230 },
+                ];
+                const mapped = await inVodTime(jvod, [
+                    { start: 130, end: 131, label: 'BoundaryStart' },
+                    { start: 320, end: 330.1, label: 'EndBeyond' },
+                    { start: 230.5, end: 231.5, label: 'Kept' },
+                ], 'start', { mapping: { parts: jparts } });
+                assert.deepStrictEqual(mapped.map((e) => [e.start, e.end, e.label]), [[201, 202, 'Kept']],
+                    'boundary-start and past-end rounded cues drop; the in-part cue keeps its place');
+            }
+
+            // Exact part boundaries (23:51): both endpoints resolve against the SAME part.
+            // Gap fixture (parts 0-100, 130-230 stream): a cue starting at 100 (part 1's
+            // last instant, the gap's edge) drops instead of drawing over part 2; one
+            // straddling the gap clamps to its part's end; part 2's tail clamps to 200.
+            recordings.presentParts = async () => ([
+                { vod_id: 919, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 100, end_sec: 110, label: 'BoundaryGap', confidence: 0.99 },
+                { start_sec: 95, end_sec: 140, label: 'Straddle', confidence: 0.9 },
+                { start_sec: 229, end_sec: 240, label: 'Part2Tail', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (929)');
+            const before919b = calls.length;
+            await remote.analyze('vod', { id: 929, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000010',
+                recording: { vod_id: 929, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 919 }, { vod_id: 921 }] } });
+            const desc919b = calls.slice(before919b).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc919b.length, 1, 'the boundary fixture publishes');
+            assert.deepStrictEqual(desc919b[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[95, 100, 'Straddle'], [199, 200, 'Part2Tail']],
+                'gap-edge cue dropped (never drawn over part 2); straddles clamp to their own part');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Contiguous parts (0-100, 100-200): the boundary instant belongs to the part
+            // STARTING there -- kept at joined 100, clamped inside part 2; the cue ending
+            // across the seam clamps to part 1's end.
+            recordings.presentParts = async () => ([
+                { vod_id: 980, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 981, start_sec: 100, duration_sec: 100, stream_offset_sec: 100 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 100, end_sec: 110, label: 'Boundary', confidence: 0.99 },
+                { start_sec: 95, end_sec: 105, label: 'PreBoundary', confidence: 0.9 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (980)');
+            const before970b = calls.length;
+            await remote.analyze('vod', { id: 980, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000009',
+                recording: { vod_id: 980, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 980 }, { vod_id: 981 }] } });
+            const desc970b = calls.slice(before970b).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc970b.length, 1, 'the contiguous fixture publishes');
+            assert.deepStrictEqual(desc970b[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[95, 100, 'PreBoundary'], [100, 110, 'Boundary']],
+                'contiguous boundary cue sits in the part starting there, seam straddle clamped to part 1');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Descriptions stay owed through read failures (21:53): a timeline read failure
+            // schedules the bounded retry even though captions land; a Media outage on the
+            // retry sweep's re-read keeps it owed too; recovery publishes at joined times.
+            const joined940 = { id: 940, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000006',
+                recording: { vod_id: 940, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 940 }, { vod_id: 941 }] } };
+            recordings.presentParts = async () => ([
+                { vod_id: 940, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 941, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (940)');
+            db.getTimeline = async () => { throw new Error('timeline read down'); };
+            const before940 = calls.length;
+            await remote.analyze('vod', joined940);
+            assert.strictEqual(calls.slice(before940).filter((c) => c && Array.isArray(c.events)).length, 0, 'no descriptions while the timeline read fails');
+            const st940 = await db.getVodAiState(940);
+            assert.ok(Number(st940.caption_publish_attempts) >= 1, 'descriptions stay owed: the retry is scheduled although captions landed');
+            assert.ok(st940.caption_publish_next_at, 'the retry is due-scheduled');
+            db.getTimeline = async () => ([
+                { start_sec: 50, end_sec: 55, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 940");
+            const realGetVod940 = media.getVod;
+            media.getVod = async () => { throw new Error('Media 503'); };
+            const before940d = calls.length;
+            await remote.publishDueRetries('vod');
+            assert.strictEqual(calls.slice(before940d).filter((c) => c && Array.isArray(c.events)).length, 0, 'no descriptions attempted without the Media view');
+            const st940d = await db.getVodAiState(940);
+            assert.ok(Number(st940d.caption_publish_attempts) > Number(st940.caption_publish_attempts), 'the Media outage keeps the retry owed, captions landing notwithstanding');
+            assert.ok(st940d.caption_publish_next_at, 'still scheduled after the outage round');
+            media.getVod = async (id) => (Number(id) === 940 ? joined940 : realGetVod940(id));
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 940");
+            const before940r = calls.length;
+            await remote.publishDueRetries('vod');
+            const desc940 = calls.slice(before940r).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc940.length, 1, 'recovery publishes the descriptions');
+            assert.deepStrictEqual(desc940[0].events.map((e) => e.start_sec), [50, 120], 'joined timing on recovery (part 2 at 150-130+100)');
+            const st940r = await db.getVodAiState(940);
+            assert.strictEqual(Number(st940r.caption_publish_attempts) || 0, 0, 'success clears the owed retry');
+            media.getVod = realGetVod940;
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Empty speech does not lose descriptions (22:21): a due retry whose stored
+            // transcript is empty still attempts the descriptions track independently.
+            recordings.presentParts = async () => ([
+                { vod_id: 950, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 951, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            const joined950 = { id: 950, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000007',
+                recording: { vod_id: 950, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 950 }, { vod_id: 951 }] } };
+            await db.run("INSERT INTO vod_ai_state (vod_id, transcript_status, ai_overview, ai_transcript_json, caption_publish_attempts, caption_publish_next_at, caption_publish_lang) VALUES (950, 'done', 'A silent recording.', '[]', 1, '2000-01-01 00:00:00', 'en')");
+            db.getTimeline = async () => ([{ start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 }]);
+            const realGetVod950 = media.getVod;
+            media.getVod = async (id) => (Number(id) === 950 ? joined950 : realGetVod950(id));
+            const before950 = calls.length;
+            assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the empty-speech due retry runs');
+            const desc950 = calls.slice(before950).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc950.length, 1, 'descriptions publish despite empty stored speech');
+            assert.deepStrictEqual(desc950[0].events.map((e) => e.start_sec), [120], 'joined timing on the empty-speech retry');
+            assert.strictEqual(calls.slice(before950).filter((c) => c && Array.isArray(c.segments)).length, 0, 'no captions registration for empty speech');
+            const st950 = await db.getVodAiState(950);
+            assert.strictEqual(Number(st950.caption_publish_attempts) || 0, 0, 'success clears the retry');
+            media.getVod = realGetVod950;
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Incomplete joined mapping is retryable, never a silent partial (23:01): part 2
+            // has no verified offset yet, so descriptions publish nothing and stay owed;
+            // once the offset lands, recovery publishes at joined times.
+            const joined960 = { id: 960, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000008',
+                recording: { vod_id: 960, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 960 }, { vod_id: 961 }] } };
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (960)');
+            recordings.presentParts = async () => ([
+                { vod_id: 960, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 961, start_sec: 100, duration_sec: 100, stream_offset_sec: null },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 50, end_sec: 55, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            const before960 = calls.length;
+            await remote.analyze('vod', joined960);
+            assert.strictEqual(calls.slice(before960).filter((c) => c && Array.isArray(c.events)).length, 0, 'no partial descriptions from an incomplete mapping');
+            const st960 = await db.getVodAiState(960);
+            assert.ok(Number(st960.caption_publish_attempts) >= 1, 'the incomplete mapping rides the bounded retry');
+            recordings.presentParts = async () => ([
+                { vod_id: 960, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 961, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            const realGetVod960 = media.getVod;
+            media.getVod = async (id) => (Number(id) === 960 ? joined960 : realGetVod960(id));
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 960");
+            const before960r = calls.length;
+            await remote.publishDueRetries('vod');
+            const desc960 = calls.slice(before960r).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc960.length, 1, 'recovery publishes the descriptions once the offset lands');
+            assert.deepStrictEqual(desc960[0].events.map((e) => e.start_sec), [50, 120], 'joined timing on recovery');
+            media.getVod = realGetVod960;
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Clipped at the gap (23:21): a cue starting before the part boundary ends where
+            // its part ends -- never displayed or played across the recording gap.
+            const joined970 = { id: 970, status: 'ready', user_id: 7, duration_seconds: 203, stream_id: 55, object_id: 'med_desc000000000000000009',
+                recording: { vod_id: 970, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 970 }, { vod_id: 971 }] } };
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (970)');
+            recordings.presentParts = async () => ([
+                { vod_id: 970, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 971, start_sec: 103, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 98, end_sec: 105, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            const before970 = calls.length;
+            await remote.analyze('vod', joined970);
+            const desc970 = calls.slice(before970).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc970.length, 1, 'descriptions publish for the gapped recording');
+            assert.deepStrictEqual(desc970[0].events.map((e) => [e.start_sec, e.end_sec]), [[98, 100], [123, 128]], 'the pre-gap cue clips at its part boundary (100), never across the gap');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+        }
 
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");
         global.fetch = async () => { throw new Error('AI connection refused'); };
@@ -150,7 +601,7 @@ const server = http.createServer((req, res) => {
 
         delete process.env.LIVE_MEDIA_ANALYSIS;
         assert.strictEqual(remote.enabled(), false, 'default remains local');
-        console.log('AI media analyze: VOD, clip, retry, and default mode passed');
+        console.log('AI media analyze: VOD, clip, retry, default mode, source captions + descriptions registration passed');
     } finally {
         global.fetch = originalFetch;
         if (listening) server.close();

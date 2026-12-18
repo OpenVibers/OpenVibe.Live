@@ -49,6 +49,7 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     const listeners = {};
     const timers = [];
     const calls = { initChat: 0, ai: 0 };
+    const navs = [];
     const frameWin = { postMessage: (msg, origin) => posted.push({ msg, origin }) };
     const document = {
         querySelector: (sel) => (sel === '#page-chat .chat-voice-layout' ? layout : null),
@@ -58,11 +59,13 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
             return n;
         },
     };
+    const location = { search, assign: (p) => navs.push(p) };
     const window = {
         addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
+        location,
     };
     const ctx = vm.createContext({
-        window, document, location: { search }, console: { info() {}, log() {}, warn() {}, error() {} },
+        window, document, location, URL, console: { info() {}, log() {}, warn() {}, error() {} },
         getStoredAuthToken: () => token,
         withChatUi: (fn) => fn(),
         initChat: () => { calls.initChat++; },
@@ -74,7 +77,7 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     vm.runInContext(src, ctx);
     // The AI strip's poll is not what this test is about.
     ctx.loadGlobalChatAi = () => { calls.ai++; };
-    return { ctx, layout, main, posted, listeners, timers, calls, frameWin, fire: (type, e) => (listeners[type] || []).forEach((fn) => fn(e)) };
+    return { ctx, layout, main, posted, listeners, timers, calls, frameWin, navs, fire: (type, e) => (listeners[type] || []).forEach((fn) => fn(e)) };
 }
 
 // The frame opens Chat's app; Live's chat stays hidden and unconnected.
@@ -99,7 +102,12 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     t.fire('message', { origin: 'https://openvibe.chat', source: {}, data: { type: 'ov-chat-hello' } });
     assert.strictEqual(t.posted.length, 0, 'another site, or another window, gets nothing');
     t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
-    assert.strictEqual(JSON.stringify(t.posted), JSON.stringify([{ msg: { type: 'ov-chat-token', token: 'tok.en.1' }, origin: 'https://openvibe.chat' }]));
+    const tokenMsg = t.posted.find((m) => m.msg.type === 'ov-chat-token');
+    assert.strictEqual(JSON.stringify(tokenMsg), JSON.stringify({ msg: { type: 'ov-chat-token', token: 'tok.en.1' }, origin: 'https://openvibe.chat' }));
+    const capMsg = t.posted.find((m) => m.msg.type === 'ov-chat-capabilities');
+    assert.strictEqual(JSON.stringify(capMsg), JSON.stringify({ msg: { type: 'ov-chat-capabilities', navigate: true }, origin: 'https://openvibe.chat' }));
+    assert.strictEqual(t.posted.length, 2, 'the token and the navigation capability, nothing else');
+    assert.ok(t.posted.every((m) => m.origin === 'https://openvibe.chat'), 'only to Chat’s origin');
     t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: true } });
     assert.ok(!wrap.classList.contains('is-ready'), 'the sign-in step stays out of sight');
     t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello', path: '/' } });
@@ -118,7 +126,7 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     t.ctx.getComputedStyle = () => ({ colorScheme: 'dark', getPropertyValue: (k) => values[k] || '' });
     t.ctx.loadChatPage();
     t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello', path: '/embed/app' } });
-    assert.strictEqual(t.posted.length, 2);
+    assert.strictEqual(t.posted.length, 3);
     const look = t.posted[0];
     assert.strictEqual(look.origin, 'https://openvibe.chat');
     assert.strictEqual(look.msg.type, 'ov-chat-theme', 'the look first');
@@ -126,6 +134,7 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     assert.strictEqual(look.msg.scheme, 'dark');
     assert.strictEqual(look.msg.blend, true, "this page's background shows through");
     assert.strictEqual(t.posted[1].msg.type, 'ov-chat-token');
+    assert.strictEqual(JSON.stringify(t.posted[2].msg), JSON.stringify({ type: 'ov-chat-capabilities', navigate: true }), 'then the navigation capability');
     const wrap = t.layout.children.find((c) => c.classList.contains('chat-app-frame'));
     assert.ok(!wrap.classList.contains('is-ready'), 'the sign-in step is not shown');
     assert.match(css, /\.chat-app-frame \{[^}]*border: 0; border-radius: 0; background: none; \}/, 'no box');
@@ -134,6 +143,32 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     const wait = wrap.children.find((c) => c.classList.contains('chat-app-wait'));
     assert.ok(wait.children.some((c) => c.classList.contains('ov-mark')), 'the mark waits');
     console.log("✅ the frame takes this page's look and has no box of its own");
+}
+
+// An embedded link to a Live channel changes the top-level page, unless this tab is broadcasting.
+{
+    const t = setup();
+    t.ctx.loadChatPage();
+    const toasts = [];
+    t.ctx.toast = (m) => toasts.push(m);
+    const link = (href) => ({ origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-navigate', href } });
+    t.fire('message', { origin: 'https://evil.example', source: t.frameWin, data: { type: 'ov-chat-navigate', href: 'https://openvibe.live/@alex/irl' } });
+    t.fire('message', { origin: 'https://openvibe.chat', source: {}, data: { type: 'ov-chat-navigate', href: 'https://openvibe.live/@alex/irl' } });
+    assert.deepStrictEqual(t.navs, [], 'another site, or another window, cannot navigate');
+    t.fire('message', link('https://openvibe.live/@alex/irl'));
+    assert.deepStrictEqual(t.navs, ['/@alex/irl'], 'the channel path is navigated at the top level');
+    t.fire('message', link('https://openvibe.live/@alex/irl?stream=42'));
+    t.fire('message', link('https://openvibe.live/@alex/irl#about'));
+    assert.deepStrictEqual(t.navs, ['/@alex/irl', '/@alex/irl?stream=42', '/@alex/irl#about'], 'the query and fragment are kept');
+    const beforeBlocked = t.navs.slice();
+    t.fire('message', link('https://evil.example/@alex'));
+    t.fire('message', link('https://openvibe.live/not-a-channel'));
+    assert.deepStrictEqual(t.navs, beforeBlocked, 'only a plain Live channel path navigates');
+    t.ctx._chatHopWouldEndBroadcast = () => true;
+    t.fire('message', link('https://openvibe.live/@alex/irl'));
+    assert.deepStrictEqual(t.navs, beforeBlocked, 'a live broadcast is not ended by an embedded link');
+    assert.strictEqual(toasts.length, 1, 'the reason is shown');
+    console.log('✅ an embedded Live link changes the top-level page, and never during a broadcast');
 }
 
 // "Sign in" inside Chat is Live's own sign-in.

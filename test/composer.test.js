@@ -18,7 +18,10 @@ const server = http.createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'text/html' });
         return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Live chat</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"></head><body style="margin:0;padding:12px;background:#0b1220;color:#e6edf7;font-family:sans-serif"><div id="chat-input-area">${row}</div><script>window.sent=[]; window.sendChat=function(t){ if(!t||!t.value.trim()) return; window.sent.push(t.value.trim()); t.value=''; t.dispatchEvent(new Event('input',{bubbles:true})); };</script><script src="/ov-composer.js"></script><script src="/composer.js"></script></body></html>`);
     }
+    const pathname = String(req.url || '').split('?')[0];
     if (req.url === '/ov-composer.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(path.join(SHARED, 'ov-composer.js'))); }
+    // openvibe-shared 4.466.0 (Shared #813): a component links its sibling stylesheet instead of injecting a <style>.
+    if (pathname === '/ov-composer.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(SHARED, 'ov-composer.css'))); }
     // Live's own stylesheet too: its old .chat-textarea rules are what broke the box's one row (11-16).
     if (req.url === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(SITE, 'public/css/style.css'))); }
     if (req.url === '/composer.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(path.join(SITE, 'public/js/composer.js'))); }

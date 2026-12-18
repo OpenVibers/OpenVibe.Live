@@ -98,11 +98,14 @@
 }
 /* 2026-11-16: the star is our glyph, not an emoji (the owner: icons as emoji look cheap). */
 .star-badge i, .star-badge svg { width: 1em; height: 1em; vertical-align: -0.12em; margin-right: 2px; }
-.star-live-pill {
-    position: absolute; top: -4px; right: -6px; padding: 2px 8px; border-radius: 999px;
+/* 12-18 (the owner: "the live is in the way here"): the pill sits in the card's corner, off the face, and the avatar's
+   ring turns live red instead. */
+.star-card > .star-live-pill {
+    position: absolute; top: 14px; right: 14px; z-index: 2; padding: 3px 10px; border-radius: 999px;
     background: var(--live-red-fill); color: #fff; font-size: .75rem; font-weight: 900; letter-spacing: 0.08em;
     animation: i18nBlink 1.4s var(--ov-ease-in-out, ease-in-out) infinite;
 }
+.star-card.is-live .star-avatar-ring { background: conic-gradient(from 0deg, var(--live-red-fill, #ef4444), #fb7185, #f97316, var(--live-red-fill, #ef4444)); }
 .star-kicker i { animation: starTwinkle 1.8s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes starTwinkle { 0%,100% { transform: scale(1) rotate(0); opacity: 1; } 50% { transform: scale(1.35) rotate(20deg); opacity: 0.7; } }
 .star-btn-watch {

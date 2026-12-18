@@ -70,33 +70,17 @@ const paths = require('./paths');
 
 const express = require('express');
 const http = require('http');
-const cors = require('cors');
 const helmet = require('helmet');
 const cookieParser = require('cookie-parser');
 // A restore drill has one loopback client and answers reads only: no limiter (and so no limiter timers).
 const rateLimit = drill.enabled ? () => (req, res, next) => next() : require('express-rate-limit');
 const config = require('./config');
 const assets = require('./web/assets');
+const { sendDocument } = require('./web/document-response');
+const { applyStandaloneCsp, documentProfile } = require('./web/standalone-csp');
 const cache = require('openvibe-shared/cache-policy');
 // Starts the event-loop delay histogram at boot so the first diagnostics window is complete.
 require('./diagnostics');
-
-/**
- * Send an HTML document from public/ with its asset URLs content-versioned. Returns false when the
- * file does not exist so a caller can fall through. Documents are never cached (they name the asset
- * versions), unless the route already chose a stricter policy.
- */
-function sendDocument(res, relPath, urlPath) {
-    let doc = null;
-    try { doc = assets.document(relPath); } catch { doc = null; }
-    if (!doc) return false;
-    if (!res.getHeader('Cache-Control')) assets.setNoCache(res);
-    // The SPA shell carries only the assets of the route being opened (see public/features.json).
-    const html = relPath === 'index.html' ? assets.renderRoute(doc.html, urlPath || '/') : doc.html;
-    try { res.setHeader('Content-Security-Policy-Report-Only', assets.cspReportOnly(html)); } catch { /* */ }
-    res.type('html').send(html);
-    return true;
-}
 
 // Database
 const db = require('./db/database');
@@ -467,6 +451,18 @@ function isAllowedOrigin(origin) {
 
 // The WHIP host answers WHIP only; its other paths go to the site (server/web/whip-host.js).
 app.use(require('./web/whip-host').createWhipHostRedirect({ whipUrl: () => (config.whip?.enabled ? config.whip.publicUrl : null), siteUrl: () => config.baseUrl }));
+// Shared public discovery takes no session and must not inherit the credentialed CORS allowlist.
+require('./streaming/capabilities').mountPublicCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 // WHIP ingest is keyed by the stream key, not by a cookie, so it is open to every origin —
 // that is what lets a static, backend-less site publish from the browser (docs/whip.md).
 // It must therefore bypass the credentialed allowlist below, which would 403 the preflight.
@@ -486,25 +482,38 @@ app.use('/api/rum', rum.router);
 // A refused origin is logged once an hour each: "null" (sandboxed frames, file:// pages, privacy redirects) arrived
 // ~400 times a day and said nothing new after the first.
 const _corsLogged = new Map();   // origin -> last logged at
-const allowlistedCors = cors({
-    origin(origin, callback) {
-        if (!origin) return callback(null, true);
-        if (isAllowedOrigin(origin)) return callback(null, true);
+app.use(require('./web/cors-allowlist').createAllowlistedCors({
+    isAllowedOrigin,
+    onRejected(origin) {
         const now = Date.now();
         if (!(now - (_corsLogged.get(origin) || 0) < 3600_000)) {
             if (_corsLogged.size > 500) _corsLogged.clear();
             _corsLogged.set(origin, now);
             console.warn(`[CORS] Rejected origin: "${origin}" | allowed: ${[...allowedOrigins].join(', ')} (+ *.openvibe.tools); repeats are not logged for an hour`);
         }
-        return callback(new Error('Origin not allowed by CORS'));
     },
-    credentials: true,
+}));
+// ── CSP violation reports (from the report-only policy on HTML documents) ──
+// Counted per directive + blocked origin and logged at most once a minute per key, so a noisy page
+// cannot fill the journal. Counts are visible in /api/admin/diagnostics.
+const _cspCounts = new Map();
+const cspReportLimiter = rateLimit({ windowMs: 60_000, max: 120, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many CSP reports' } });
+app.post('/api/csp-report', cspReportLimiter, express.json({ type: ['application/csp-report', 'application/reports+json', 'application/json'], limit: '16kb' }), (req, res) => {
+    try {
+        const r = (req.body && (req.body['csp-report'] || (Array.isArray(req.body) && req.body[0] && req.body[0].body))) || {};
+        const directive = String(r['violated-directive'] || r.effectiveDirective || 'unknown').split(' ')[0].slice(0, 40);
+        let blocked = String(r['blocked-uri'] || r.blockedURL || 'inline');
+        try { blocked = new URL(blocked).origin; } catch { blocked = blocked.slice(0, 40); }
+        const key = `${directive} ${blocked}`;
+        const e = _cspCounts.get(key) || { n: 0, loggedAt: 0 };
+        e.n++;
+        if (Date.now() - e.loggedAt > 60000) { e.loggedAt = Date.now(); console.warn(`[CSP report-only] ${key} (${e.n} so far)`); }
+        _cspCounts.set(key, e);
+        if (_cspCounts.size > 500) _cspCounts.delete(_cspCounts.keys().next().value);
+    } catch { /* malformed report */ }
+    res.status(204).end();
 });
-app.use((req, res, next) => {
-    if (req.path === '/whip' || req.path.startsWith('/whip/')) return next();
-    if (req.path === '/whep' || req.path.startsWith('/whep/')) return next();
-    return allowlistedCors(req, res, next);
-});
+app.locals.cspCounts = _cspCounts;
 app.use(express.json({ limit: '1mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: '256kb' }));
 app.use(cookieParser());
@@ -735,7 +744,10 @@ app.use((req, res, next) => {
 // a change still reaches every site within minutes.
 const LIVE_NOTIFY_CACHE = 'public, max-age=300, stale-while-revalidate=86400';
 app.use(express.static(assets.PUBLIC_DIR, { index: false, setHeaders: (res, filePath) => {
-    if (filePath.endsWith('.html')) noCacheHeaders(res);
+    if (filePath.endsWith('.html')) {
+        noCacheHeaders(res);
+        applyStandaloneCsp(res, documentProfile(path.relative(assets.PUBLIC_DIR, filePath)));
+    }
     else if (path.basename(filePath) === 'live-notify.js') res.setHeader('Cache-Control', LIVE_NOTIFY_CACHE);
 } }));
 
@@ -1138,26 +1150,7 @@ app.post('/api/admin/broadcast', requireAuth, permissions.requireAdmin, async (r
     }
 });
 
-// ── CSP violation reports (from the report-only policy on HTML documents) ──
-// Counted per directive + blocked origin and logged at most once a minute per key, so a noisy page
-// cannot fill the journal. Counts are visible in /api/admin/diagnostics.
-const _cspCounts = new Map();
-app.post('/api/csp-report', express.json({ type: ['application/csp-report', 'application/reports+json', 'application/json'], limit: '16kb' }), (req, res) => {
-    try {
-        const r = (req.body && (req.body['csp-report'] || (Array.isArray(req.body) && req.body[0] && req.body[0].body))) || {};
-        const directive = String(r['violated-directive'] || r.effectiveDirective || 'unknown').split(' ')[0].slice(0, 40);
-        let blocked = String(r['blocked-uri'] || r.blockedURL || 'inline');
-        try { blocked = new URL(blocked).origin; } catch { blocked = blocked.slice(0, 40); }
-        const key = `${directive} ${blocked}`;
-        const e = _cspCounts.get(key) || { n: 0, loggedAt: 0 };
-        e.n++;
-        if (Date.now() - e.loggedAt > 60000) { e.loggedAt = Date.now(); console.warn(`[CSP report-only] ${key} (${e.n} so far)`); }
-        _cspCounts.set(key, e);
-        if (_cspCounts.size > 500) _cspCounts.delete(_cspCounts.keys().next().value);
-    } catch { /* malformed report */ }
-    res.status(204).end();
-});
-app.locals.cspCounts = _cspCounts;
+
 
 // ── Docs ─────────────────────────────────────────────────────
 // docs/*.md rendered as HTML at /docs/<name> (+ /docs/<name>.md) with GitHub-compatible

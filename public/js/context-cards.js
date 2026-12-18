@@ -48,7 +48,7 @@
         if ((d.live || []).length) {
             sections.push(`<section class="dsc-sec dsc-sec--live"><h4><i class="fa-solid fa-circle live-dot"></i> Live right now</h4><div class="dsc-live">${d.live.slice(0, 3).map(s => `
                 <a class="dsc-live-card" ${go(`/@${s.username}`)}>
-                    <span class="dsc-live-thumb">${s.thumbnail_url ? `<img src="${esc(s.thumbnail_url)}" alt="" loading="lazy">` : '<span class="cc-clip-ph"><i class="fa-solid fa-tower-broadcast"></i></span>'}<span class="dsc-live-pill">LIVE</span><span class="dsc-live-viewers"><i class="fa-solid fa-eye"></i> ${n(s.viewer_count)}</span></span>
+                    <span class="dsc-live-thumb">${s.thumbnail_url ? `<img src="${esc(s.thumbnail_url)}" alt="" loading="lazy">` : '<span class="cc-clip-ph"><i class="fa-solid fa-tower-broadcast"></i></span>'}<span class="dsc-live-pill">LIVE</span><span class="dsc-live-viewers"><i class="fa-solid fa-eye"></i> ${n(s.total_viewer_count != null ? s.total_viewer_count : s.viewer_count)}${Number(s.ai_viewer_count) > 0 ? ` · ${n(s.ai_viewer_count)} AI` : ''}</span></span>
                     <span class="dsc-live-body">${av(s, 26)}<span><b>${nameTag(s)}</b><small>${esc(s.title || '')}</small></span></span>
                 </a>`).join('')}</div></section>`);
         }

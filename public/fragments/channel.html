@@ -29,12 +29,17 @@
                         <div class="video-overlay" id="video-overlay">
                             <!-- DVR Progress Bar (hidden until live VOD available) -->
                             <div class="dvr-progress-wrap" id="dvr-progress-wrap" style="display:none">
+                                <div class="dvr-preview" id="dvr-preview" hidden aria-hidden="true">
+                                    <div class="dvr-preview-thumb is-empty"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9.5h18M3 14.5h18M7.5 5v14M16.5 5v14"/></svg></div>
+                                    <div class="dvr-preview-t"><b></b><span></span></div>
+                                </div>
                                 <div class="dvr-progress-bar" id="dvr-progress-bar">
                                     <div class="dvr-progress-buffer" id="dvr-progress-buffer"></div>
                                     <div class="dvr-progress-fill" id="dvr-progress-fill"></div>
                                     <div class="dvr-progress-pending" id="dvr-progress-pending" hidden></div>
                                     <div class="dvr-progress-missing" id="dvr-progress-missing" hidden></div>
                                 </div>
+                                <button type="button" class="dvr-share-btn" id="dvr-share-btn" title="Copy link to this moment" aria-label="Copy link to this moment" hidden><i class="fa-solid fa-link" aria-hidden="true"></i></button>
                             </div>
                             <div class="video-controls">
                                 <button class="vc-btn" id="btn-play-pause" title="Play/Pause">
@@ -50,7 +55,7 @@
                                 <div class="vc-spacer"></div>
                                 <button class="vc-btn dvr-live-btn" id="dvr-live-btn" title="Jump to live" style="display:none"><span class="live-dot"></span>LIVE</button>
                                 <button type="button" class="viewer-badge" id="viewer-count-badge" aria-haspopup="dialog" aria-expanded="false" title="Watching now: tap to see where">
-                                    <i class="fa-solid fa-eye" aria-hidden="true"></i> <span id="vc-viewers">0</span>
+                                    <i class="fa-solid fa-eye" aria-hidden="true"></i> <span id="vc-viewers">0</span> <span class="viewer-ai" id="vc-ai" hidden></span>
                                 </button>
                                 <span class="uptime-badge" id="uptime-badge">
                                     <i class="fa-solid fa-clock"></i> <span id="vc-uptime">0:00:00</span>

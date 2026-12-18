@@ -173,7 +173,13 @@ async function loadMediaPage() {
     document.getElementById('mp-start-next').addEventListener('click', () => ownerAction('/api/media/start', 'POST'));
     document.getElementById('mp-mark-played').addEventListener('click', () => ownerAction('/api/media/advance', 'POST', { status: 'played' }));
     document.getElementById('mp-skip-current').addEventListener('click', () => ownerAction('/api/media/advance', 'POST', { status: 'skipped' }));
-    document.getElementById('mp-settings-form').addEventListener('submit', saveSettings);
+    const settings = document.getElementById('mp-settings-form');
+    settings.addEventListener('submit', saveSettings);
+    settings.currency.addEventListener('change', refreshPricingNote);
+    settings.cost_mode.addEventListener('change', refreshPricingNote);
+    settings.request_cost.addEventListener('input', refreshPricingNote);
+    settings.cost_per_minute.addEventListener('input', refreshPricingNote);
+    document.getElementById('mp-queue-list').addEventListener('click', queueAction);
     document.getElementById('mp-retry-btn').addEventListener('click', retryPlayback);
 
     // Custom control wiring
@@ -706,14 +712,29 @@ function renderQueue() {
                 </div>
             </div>
             ${mpOwner ? `<div class="mp-item-actions">
-                <button class="mp-icon-btn" onclick="playRequest(${item.id})" title="Play now"><i class="fa-solid fa-play"></i></button>
-                <button class="mp-icon-btn" onclick="moveRequest(${item.id}, 'up')" title="Move up"><i class="fa-solid fa-arrow-up"></i></button>
-                <button class="mp-icon-btn" onclick="moveRequest(${item.id}, 'down')" title="Move down"><i class="fa-solid fa-arrow-down"></i></button>
-                <button class="mp-icon-btn" onclick="refundRequest(${item.id})" title="Refund & remove"><i class="fa-solid fa-rotate-left"></i></button>
-                <button class="mp-icon-btn mp-icon-danger" onclick="removeRequest(${item.id})" title="Remove"><i class="fa-solid fa-xmark"></i></button>
+                <button class="mp-icon-btn" type="button" data-queue-action="play" data-request-id="${esc(item.id)}" title="Play now"><i class="fa-solid fa-play"></i></button>
+                <button class="mp-icon-btn" type="button" data-queue-action="up" data-request-id="${esc(item.id)}" title="Move up"><i class="fa-solid fa-arrow-up"></i></button>
+                <button class="mp-icon-btn" type="button" data-queue-action="down" data-request-id="${esc(item.id)}" title="Move down"><i class="fa-solid fa-arrow-down"></i></button>
+                <button class="mp-icon-btn" type="button" data-queue-action="refund" data-request-id="${esc(item.id)}" title="Refund & remove"><i class="fa-solid fa-rotate-left"></i></button>
+                <button class="mp-icon-btn mp-icon-danger" type="button" data-queue-action="remove" data-request-id="${esc(item.id)}" title="Remove"><i class="fa-solid fa-xmark"></i></button>
             </div>` : ''}
         </article>`;
     }).join('');
+}
+
+// Delegate once to the list; polling replaces rows, not the handler. The action and request id are
+// data only, and the same server-side owner checks still apply to each request.
+function queueAction(event) {
+    const button = event.target.closest('button[data-queue-action]');
+    const id = button?.dataset.requestId;
+    if (!mpOwner || !id || !/^[1-9][0-9]*$/.test(id)) return;
+    switch (button.dataset.queueAction) {
+    case 'play': return playRequest(id);
+    case 'up': return moveRequest(id, 'up');
+    case 'down': return moveRequest(id, 'down');
+    case 'refund': return refundRequest(id);
+    case 'remove': return removeRequest(id);
+    }
 }
 
 function renderHistory() {
@@ -820,17 +841,14 @@ async function ownerAction(path, method, body, silent = false) {
 async function playRequest(id) {
     await ownerAction(`/api/media/queue/${id}/play`, 'POST');
 }
-window.playRequest = playRequest;
 
 async function moveRequest(id, direction) {
     await ownerAction(`/api/media/queue/${id}/move`, 'POST', { direction });
 }
-window.moveRequest = moveRequest;
 
 async function removeRequest(id) {
     await ownerAction(`/api/media/queue/${id}`, 'DELETE');
 }
-window.removeRequest = removeRequest;
 
 async function refundRequest(id) {
     if (!confirm('Refund coins and remove this request?')) return;
@@ -842,7 +860,6 @@ async function refundRequest(id) {
         alert(err.message || 'Refund failed');
     }
 }
-window.refundRequest = refundRequest;
 
 // ── Auto-start ──────────────────────────────────────────────
 function maybeAutoStart() {
