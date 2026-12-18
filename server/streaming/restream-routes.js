@@ -11,6 +11,7 @@ const db = require('../db/database');
 const { can } = require('../auth/permissions');
 const { requireAuth } = require('../auth/auth');
 const restreamManager = require('./restream-manager');
+const restreamIssues = require('./restream-issues');
 const restreamPlaces = require('./restream-places');
 const chatRelayService = require('../integrations/chat-relay-service');
 
@@ -81,6 +82,10 @@ const PLATFORM_PRESETS = {
  */
 function sanitizeDest(d) {
     if (!d) return d;
+    let cooldownMs = 0;
+    try { cooldownMs = db.restreamDestinationCooldownMs(d); } catch { /* no cooldown */ }
+    const diagnostic = d.last_error ? restreamIssues.fromStored(d.last_error, d.platform) : null;
+    const issue = cooldownMs > 0 ? restreamIssues.forStatus(restreamIssues.issue('paused', d.platform), { status: 'cooldown' }) : null;
     return {
         ...d,
         stream_key: d.stream_key ? '****' + d.stream_key.slice(-4) : '',
@@ -95,10 +100,11 @@ function sanitizeDest(d) {
         powerchat_relay: d.powerchat_relay !== 0,
         powerchat_count_views: d.powerchat_count_views !== 0,
         // Circuit-breaker status — non-zero when the destination is paused after repeated failures.
-        cooldown_ms: (() => { try { return db.restreamDestinationCooldownMs(d); } catch { return 0; } })(),
+        cooldown_ms: cooldownMs,
         cooldown_until: d.cooldown_until || null,
         consecutive_failures: d.consecutive_failures || 0,
-        last_error: d.last_error || null,
+        last_error: restreamIssues.safeText(diagnostic),
+        issue,
     };
 }
 
@@ -462,7 +468,7 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
         res.json({ ok: true, status: session?.status || 'starting' });
     } catch (err) {
         console.error('[Restream] Start restream error:', err.message);
-        res.status(500).json({ error: err.message || 'Failed to start restream' });
+        res.status(500).json({ error: 'Could not start the restream. Try again or check the destination settings.' });
     }
 });
 

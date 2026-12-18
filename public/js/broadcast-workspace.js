@@ -4328,12 +4328,13 @@ function _wsRenderRestreamList(container) {
         const plat = _wsRestreamPlatforms[d.platform] || _wsRestreamPlatforms.custom;
         const statusClass = d.enabled ? '' : ' disabled';
         const coolMs = Number(d.cooldown_ms) || 0;
-        const coolMins = coolMs > 0 ? Math.max(1, Math.ceil(coolMs / 60000)) : 0;
-        const coolBanner = coolMs > 0 ? `
-            <div class="bc-ws-restream-cooldown">
-                <span><i class="fa-solid fa-triangle-exclamation"></i> Paused after ${d.consecutive_failures || 'repeated'} failed attempt(s)${d.last_error ? ' — ' + esc(String(d.last_error).slice(0, 80)) : ''}. Retrying in ~${coolMins}m.</span>
-                <button class="btn btn-small btn-outline" onclick="_wsRetryRestreamDest(${d.id})" title="Clear the cooldown and try now"><i class="fa-solid fa-rotate-right"></i> Retry now</button>
-            </div>` : '';
+        // A durable cooldown permits a future retry; it does not schedule one for this stream.
+        const coolBanner = coolMs > 0 ? (d.issue && window.ovRestreamIssue
+            ? window.ovRestreamIssue.html(d.issue, { destId: d.id })
+            : `<div class="bc-ws-restream-cooldown">
+                <span>Paused after repeated failures.</span>
+                <button class="btn btn-small btn-outline" onclick="_wsRetryRestreamDest(${d.id})">Try now</button>
+            </div>`) : '';
         const oauthSt = (_wsOAuthStatus && _wsOAuthStatus[d.platform]) || null;
         // Retry is per linked slot: only a destination this link owns and that has no key yet shows it; manual rows never do.
         const linkedNeedsKey = !!(d.platform === 'youtube' && d.connection_id != null && !d.has_key);
@@ -4380,8 +4381,8 @@ async function _wsRetryRestreamDest(id) {
         await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
         toast('Retrying restream…', 'success');
     } catch (err) {
-        // Even if start fails (e.g. the slot isn't live yet), the cooldown was cleared on the attempt.
-        toast(err?.message || 'Retry queued — cooldown cleared', 'info');
+        // A failed request may not even have reached the server. Never promise a queued retry.
+        toast(err?.message || 'Could not start the restream. Try again or check the destination settings.', 'error');
     }
     try { await _wsLoadRestreamDests(_wsState.selectedId); } catch { /* */ }
 }
@@ -4509,10 +4510,16 @@ async function _wsValidateSlotRs() {
     }
 }
 
-function _wsEditRestreamDest(destId) {
-    const dest = _wsRestreamDests.find(d => d.id === destId);
-    if (!dest) return;
-    _wsShowRestreamForm(dest);
+function _wsCanRelinkRestreamDest(destId) {
+    const dest = window.restreamIssueDestination?.(destId);
+    return !!dest && !!dest.managed_stream_id && Number(dest.managed_stream_id) === Number(_wsState.selectedId);
+}
+
+function _wsEditRestreamDest(destId, { live = false } = {}) {
+    // Go Live and Studio can be looking at different slots. Never fall through to a
+    // different destination or silently treat a cache miss as an opened editor.
+    const dest = live ? window.restreamIssueDestination?.(destId) : _wsRestreamDests.find(d => Number(d.id) === Number(destId));
+    return dest ? _wsShowRestreamForm(dest, { recovery: live }) : false;
 }
 
 async function _wsDeleteRestreamDest(destId) {
@@ -4543,7 +4550,8 @@ function _wsSyncRestreamTransport() {
         : (/^rtmps:\/\//i.test(url) ? 'RTMPS: RTMP over TLS.' : (url ? 'RTMP (FLV).' : ''));
 }
 
-function _wsShowRestreamForm(existing) {
+function _wsShowRestreamForm(existing, { recovery = false } = {}) {
+    if (document.getElementById('ws-rs-platform')) return false;
     const isRsEdit = !!existing?.__rs;
     if (isRsEdit) existing = null; // RS config comes from _wsSlotRsIntegration, not a destination row
     _wsRestreamEditDestId = existing ? existing.id : null;
@@ -4552,7 +4560,9 @@ function _wsShowRestreamForm(existing) {
     overlay.className = 'bc-ws-confirm-overlay';
 
     const selPlatform = isRsEdit ? 'robotstreamer' : (existing?.platform || '');
-    const plats = Object.entries(_wsRestreamPlatforms).map(([id, p]) =>
+    // The Go Live recovery editor edits this RTMP/SRT destination, never another slot's
+    // RobotStreamer integration or OAuth connection.
+    const plats = Object.entries(_wsRestreamPlatforms).filter(([, p]) => !recovery || !p.isRobotStreamer).map(([id, p]) =>
         `<option value="${id}" ${selPlatform === id ? 'selected' : ''}>${esc(p.name)}</option>`
     ).join('');
 
@@ -4614,7 +4624,7 @@ function _wsShowRestreamForm(existing) {
             <p id="ws-rs-rs-status" class="muted" style="font-size:0.8rem;margin:8px 0 0"></p>
         </div>
         <div id="ws-rs-rtmp-fields">
-            <div id="ws-rs-connect" style="display:none"></div>
+            ${recovery ? '' : '<div id="ws-rs-connect" style="display:none"></div>'}
             <div class="form-group">
                 <label>Name</label>
                 <input type="text" id="ws-rs-name" class="form-input form-input-sm" value="${esc(existing?.name || '')}" placeholder="e.g. My Twitch" maxlength="50">
@@ -4626,7 +4636,7 @@ function _wsShowRestreamForm(existing) {
             </div>
             <div class="form-group">
                 <label id="ws-rs-stream-key-label">Stream Key</label>
-                <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="${esc(existing?.stream_key || '')}" placeholder="Paste stream key" autocomplete="off">
+                <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : 'Paste stream key'}" autocomplete="off">
             </div>
             <div id="ws-rs-srt-fields" class="bc-ws-row" style="display:none;gap:8px">
                 <div class="form-group" style="flex:1;margin:0">
@@ -4717,7 +4727,7 @@ function _wsShowRestreamForm(existing) {
     // Apply platform-specific UI on open
     _wsRestreamPlatformChanged();
     // Load OAuth connection status, then render the per-platform Connect UI
-    _wsLoadOAuthStatus().then(() => {
+    if (!recovery) _wsLoadOAuthStatus().then(() => {
         _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
     });
 
@@ -4770,8 +4780,8 @@ function _wsShowRestreamForm(existing) {
             custom_fps: parseInt(document.getElementById('ws-rs-fps').value) || null,
             custom_encoder_preset: document.getElementById('ws-rs-encoder-preset')?.value || null,
             srt_latency_ms: parseInt(document.getElementById('ws-rs-srt-latency')?.value) || null,
-            managed_stream_id: _wsState.selectedId,
         };
+        if (!isEdit) body.managed_stream_id = _wsState.selectedId;
         // Passphrase: blank keeps the saved one; the checkbox removes it; text replaces it.
         const passEl = document.getElementById('ws-rs-srt-passphrase');
         if (document.getElementById('ws-rs-srt-clear-pass')?.checked) body.srt_passphrase = '';
@@ -4782,8 +4792,11 @@ function _wsShowRestreamForm(existing) {
         }
 
         if (!body.stream_key) {
-            toast('Stream key is required', 'error');
-            return;
+            if (!isEdit || !(existing.has_key || existing.stream_key)) {
+                toast('Stream key is required', 'error');
+                return;
+            }
+            delete body.stream_key;  // keep the saved key; never send the masked display string back
         }
 
         try {
@@ -4798,10 +4811,16 @@ function _wsShowRestreamForm(existing) {
             _wsRenderRestreamList();
             overlay.remove();
             toast(isEdit ? 'Destination updated' : 'Destination added', 'success');
+            if (recovery && typeof loadRestreamDestinations === 'function') {
+                await loadRestreamDestinations();
+                if (typeof pollRestreamStatus === 'function') await pollRestreamStatus();
+            }
         } catch (err) {
             toast(err?.message || 'Failed to save', 'error');
         }
     };
+    if (recovery) overlay.querySelector('#ws-rs-name')?.focus({ preventScroll: true });
+    return true;
 }
 
 // ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
