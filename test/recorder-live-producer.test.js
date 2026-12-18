@@ -633,6 +633,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.deepStrictEqual(recorded(stream23), ['v1', 'a1', 'v2'], 'only the sending replacement was bound');
     assert.strictEqual(recorder.activeRecordings.get(223).audioProducerId, null);
 
+
     // Both replacement events arrive, but only the second queued track sends one packet.
     for (const [id, firstKind, superseded] of [[224, 'video', false], [225, 'audio', false], [227, 'video', true]]) {
         const roomId = 'stream-' + id;
@@ -692,6 +693,88 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     await recorder.finalizeStream(226);
     live.delete(226);
 
+
+    // Both replacements send once, but a newer silent primary arrives while the proven first
+    // one is awaiting I/O. Preserve the exact sibling evidence through preflight or rollback.
+    for (const [id, firstKind, phase] of [[228, 'video', 'preflight'], [229, 'audio', 'preflight'], [230, 'video', 'cutover']]) {
+        const roomId = 'stream-' + id;
+        const room = makeRoom();
+        sfu.rooms.set(roomId, room);
+        const oldTransport = addTransport(room, 'old');
+        const freshTransport = addTransport(room, 'new');
+        addProducer(room, 'v1', 'video', 'old', { flowing: true });
+        addProducer(room, 'a1', 'audio', 'old', { flowing: true });
+        start(id);
+        await until(() => recorder.activeRecordings.get(id)?.mediaStartedAt);
+        const old = recorder.activeRecordings.get(id);
+        oldTransport.dtlsState = 'failed';
+        const startedBefore = parts.length;
+        const camera = addProducer(room, 'v2', 'video', 'new', { detached: true });
+        const mic = addProducer(room, 'a2', 'audio', 'new', { detached: true });
+        const byKind = { video: camera, audio: mic };
+        const secondKind = firstKind === 'video' ? 'audio' : 'video';
+        const proven = byKind[secondKind];
+        const originalGet = db.getStreamById;
+        const originalPause = sfu.setPlainConsumerPaused;
+        let release;
+        let rolledBack = false;
+        const gate = new Promise((resolve) => { release = resolve; });
+        let blocked = false;
+        db.getStreamById = async (streamId) => {
+            if (streamId === id && phase === 'preflight' && !blocked) {
+                blocked = true;
+                await gate;
+            }
+            return originalGet(streamId);
+        };
+        sfu.setPlainConsumerPaused = async (room, transportId, paused) => {
+            await originalPause(room, transportId, paused);
+            if (room !== roomId || transportId !== old.webrtcState.videoTransportId || phase !== 'cutover') return;
+            if (!paused && blocked) rolledBack = true;
+            if (paused && !blocked) {
+                blocked = true;
+                await gate;
+            }
+        };
+        try {
+            freshTransport.produce = async ({ kind }) => byKind[kind].producer;
+            for (const kind of [firstKind, secondKind]) {
+                await sfu.produce(roomId, 'b', 'new', kind, byKind[kind].producer.rtpParameters);
+            }
+            await until(() => camera.producer.listenerCount('trace') === 1 && mic.producer.listenerCount('trace') === 1, 800);
+            proven.bytes += 60;
+            byKind[firstKind].bytes += 120;
+            await until(() => blocked, 1400);
+            assert.strictEqual(recorder.activeRecordings.get(id), old, 'the provisional part does not own the stream');
+            assert.strictEqual(parts.length, startedBefore, 'no provisional recording is announced');
+            const staged = consumers.filter((c) => c.roomId === roomId).slice(2);
+            const later = addProducer(room, firstKind[0] + '3', firstKind, 'new', { detached: true });
+            freshTransport.produce = async () => later.producer;
+            await sfu.produce(roomId, 'b', 'new', firstKind, later.producer.rtpParameters);
+            release();
+            await until(() => !old._replacementWorker, 2700);
+            const successor = recorder.activeRecordings.get(id);
+            assert.strictEqual(successor?.part, 2, firstKind + ' staged first: keep the proven sibling after ' + phase);
+            assert.strictEqual(successor.sources[secondKind].id, proven.producer.id);
+            assert.strictEqual(successor.sources[firstKind], null, 'neither superseded nor silent primary is attached');
+            assert.strictEqual(parts.length, startedBefore + 1, 'only one committed successor');
+            if (phase === 'cutover') {
+                assert.ok(rolledBack && staged.length === 2, 'failed cutover resumed the incumbent and staged both tracks');
+                assert.ok(staged.every((c) => !forwarding.has(c.transportId)), 'rolled-back consumers are closed');
+            } else assert.deepStrictEqual(recorded(roomId), ['v1', 'a1', proven.producer.id]);
+            await until(() => [camera, mic].every((p) => p.producer.listenerCount('trace') === 0), 400);
+            // The successor may still watch the new silent track; stopping it releases that lease too.
+            await recorder.finalizeStream(id);
+            await until(() => !later.producer.listenerCount('trace'), 400);
+        } finally {
+            release();
+            db.getStreamById = originalGet;
+            sfu.setPlainConsumerPaused = originalPause;
+            await recorder.finalizeStream(id);
+            live.delete(id);
+            sfu.rooms.delete(roomId);
+        }
+    }
 
     // A finite startup observation must cover its whole window, including the old 5–6s blind spot.
     const r16 = makeRoom();

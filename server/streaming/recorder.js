@@ -249,8 +249,10 @@ class StreamRecorder {
                     if (target) {
                         await this._replaceWithRecoveredTrack(streamId, rec, req.kind, target, req.why,
                             () => !requests.has(req.kind), siblingSamples);
-                    // Pass only this exact sibling's probe to the next wait, even if a silent
-                    // primary was superseded; a different candidate must prove its own RTP.
+                        // A preflight or staged cutover can lose ownership while awaiting I/O.
+                        // If the old part still owns the stream, retry its exact queued sibling
+                        // without forgetting an RTP payload that may never be repeated.
+                        if (!rec._cancel && !rec._rolling && this.activeRecordings.get(streamId) === rec) carrySibling();
                     } else if (!carrySibling() && !requests.size && !rec._handoff && !Object.values(rec.sources || {}).some(
                         (p) => webrtcSFU.producerMayRecover(roomId, p))) {
                         // A temporarily disconnected or paused source still owns this part.
