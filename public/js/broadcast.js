@@ -341,6 +341,10 @@ window.OVLiveCaptionsSendCue = function (streamId, cue) {
 };
 window.OVLiveCaptionsTransport = function (streamId) {
     return {
+        isOpen() {
+            const ss = getStreamState(streamId);
+            return !!(ss && ss.signalingWs && ss.signalingWs.readyState === WebSocket.OPEN);
+        },
         sendSegment(pcm16, t0_ms) {
             const ss = getStreamState(streamId);
             if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;

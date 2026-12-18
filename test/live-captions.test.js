@@ -39,6 +39,14 @@ function makeCtx(extra) {
     const tail = seg.flush();
     assert.deepEqual([tail.pcm.length, tail.t0_ms, tail.t1_ms], [10, 200, 201], 'flush emits the partial tail stamped');
 
+    // A 48 kHz context (the option ignored) still yields 16 kHz segments on the output timeline.
+    const seg48 = api.makeSegmenter({ sampleRate: 48000, segmentMs: 100 });
+    const out48 = seg48.push(new Float32Array(48000));
+    assert.strictEqual(out48.length, 10, '48 kHz input cuts at the 16 kHz framing rate (1 s = 10 x 100 ms)');
+    assert.ok(out48.every((x) => x.pcm.length === 1600), 'every 48 kHz segment is 1600 samples at 16 kHz');
+    assert.deepEqual([out48[9].t0_ms, out48[9].t1_ms], [900, 1000], '48 kHz stamps run on the output timeline');
+    assert.deepEqual([...api.resampleLinear(new Float32Array([0, 1, 0, -1]), 4, 2)], [0, 0], 'resample interpolates at output positions');
+
     // Capability detection over a fake global.
     const caps = api.detectCapabilities({ navigator: { gpu: {}, mediaDevices: { getUserMedia() {} } }, webkitSpeechRecognition: function () {}, AudioContext: function () {} });
     assert.deepEqual([caps.webgpu, caps.speechRecognition, caps.audioContext, caps.mediaStream], [true, true, true, true], 'capabilities from the fake global');
@@ -85,6 +93,37 @@ function makeCtx(extra) {
     rec.onend();   // a stopped recogniser ending must not resurrect itself
     assert.strictEqual(rec.started, true, 'no restart after stop (started flag unchanged from the one start)');
     assert.strictEqual(recs.length, 1, 'no second recogniser after stop');
+    rec.onresult({ resultIndex: 0, results: [r1] });   // a result queued before Off fires after it
+    assert.strictEqual(cues.length, 2, 'no cue relays after Off');
+    assert.strictEqual(ws2.stats().cues, 2, 'the session count does not move after Off');
+
+    // Server engine: a closed socket is unavailable, and cues stop at Off (session generation guard).
+    const srvCaps = { webgpu: false, wasm: false, speechRecognition: false, audioContext: true, mediaStream: true };
+    let socketOpen = false;
+    let cueCb = null;
+    const transport = {
+        sendSegment() { return socketOpen; },
+        isOpen: () => socketOpen,
+        onCue(cb) { cueCb = cb; return () => { cueCb = null; }; },
+    };
+    const srvClosed = api.engineList(srvCaps, { transport }).find((e) => e.id === 'server');
+    assert.strictEqual(srvClosed.available, false, 'a closed caption socket is not available');
+    assert.ok(/not connected/.test(srvClosed.reason), `the reason names the closed socket (${srvClosed.reason})`);
+    socketOpen = true;
+    const srvOpen = api.engineList(srvCaps, { transport }).find((e) => e.id === 'server');
+    assert.strictEqual(srvOpen.available, true, 'an open caption socket is available');
+    const srvCues = [];
+    const srv = api.createSession({ engineId: 'server', caps: srvCaps, transport, onCue: (c) => srvCues.push(c) });
+    assert.strictEqual(await srv.start(), 'server');
+    cueCb({ text: 'live words', t0_ms: 100, t1_ms: 420 });
+    assert.strictEqual(srvCues.length, 1, 'a server cue relays while running');
+    srv.stop();
+    if (cueCb) cueCb({ text: 'too late', t0_ms: 500, t1_ms: 600 });
+    assert.strictEqual(srvCues.length, 1, 'a server cue queued past Off never relays');
+    assert.strictEqual(await srv.start(), 'server', 'the session restarts after Off');
+    cueCb({ text: 'back again', t0_ms: 0, t1_ms: 10 });
+    assert.strictEqual(srvCues.length, 2, 'cues relay again on the new run');
+    srv.stop();
 
     // On-device: fake AudioContext + fake model; segments in order, latency measured, stop clean.
     const procs = [];

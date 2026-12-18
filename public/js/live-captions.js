@@ -28,26 +28,48 @@
         return out;
     }
 
-    /** Buffers mono float samples and cuts PCM16 segments of segmentMs, each stamped with its span. */
+    /** Linear-interpolation resample. Some browsers accept a 16 kHz AudioContext request
+     *  but still run at 48 kHz; the server framing is 16 kHz, so capture resamples rather
+     *  than sending 48 kHz samples the server would decode at the wrong rate. */
+    function resampleLinear(input, inRate, outRate) {
+        if (inRate === outRate) return input;
+        const n = Math.max(1, Math.round(input.length * outRate / inRate));
+        const out = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+            const at = i * inRate / outRate;
+            const j = Math.floor(at);
+            const frac = at - j;
+            const a = input[j] || 0;
+            const b = j + 1 < input.length ? input[j + 1] : a;
+            out[i] = a + (b - a) * frac;
+        }
+        return out;
+    }
+
+    /** Buffers mono float samples and cuts PCM16 segments of segmentMs, each stamped with its span.
+     *  Input may arrive at the context rate (often 48 kHz); segments are always cut and
+     *  stamped at targetRate (default 16000, the server framing rate). */
     function makeSegmenter(opts) {
         const o = opts || {};
         const sampleRate = o.sampleRate > 0 ? o.sampleRate : 16000;
-        const per = Math.max(160, Math.round(sampleRate * (o.segmentMs > 0 ? o.segmentMs : 320) / 1000));
+        const targetRate = o.targetRate > 0 ? o.targetRate : 16000;
+        const per = Math.max(160, Math.round(targetRate * (o.segmentMs > 0 ? o.segmentMs : 320) / 1000));
         let buf = new Float32Array(per * 4);
         let len = 0;
         let pos = 0;   // absolute samples already emitted
         const cut = (n) => {
             const seg = {
                 pcm: floatToPcm16(buf.subarray(0, n)),
-                t0_ms: Math.round(pos * 1000 / sampleRate),
-                t1_ms: Math.round((pos + n) * 1000 / sampleRate),
+                t0_ms: Math.round(pos * 1000 / targetRate),
+                t1_ms: Math.round((pos + n) * 1000 / targetRate),
             };
             pos += n;
             len = 0;
             return seg;
         };
         return {
-            push(input) {
+            push(raw) {
+                const input = sampleRate === targetRate ? raw : resampleLinear(raw, sampleRate, targetRate);
                 const out = [];
                 let off = 0;
                 while (off < input.length) {
@@ -202,6 +224,7 @@
         available(caps, opts) {
             if (!caps.audioContext) return { ok: false, reason: 'This browser cannot capture audio for server captions.' };
             if (!opts || !opts.transport || typeof opts.transport.sendSegment !== 'function') return { ok: false, reason: 'No caption channel to our servers is available here.' };
+            if (typeof opts.transport.isOpen === 'function' && !opts.transport.isOpen()) return { ok: false, reason: 'The caption channel to our servers is not connected.' };
             return { ok: true };
         },
         start(opts) {
@@ -241,6 +264,7 @@
             const began = Date.now();
             let stopped = false;
             rec.onresult = (ev) => {
+                if (stopped) return;
                 for (let i = ev.resultIndex; i < ev.results.length; i++) {
                     const r = ev.results[i];
                     const text = r && r[0] ? String(r[0].transcript || '').trim() : '';
@@ -265,6 +289,7 @@
         let startedId = null;
         let cues = 0;
         let lastLatencyMs = null;
+        let gen = 0;   // bumped on stop: queued cues/segments from the old run never relay
         const session = {
             get engineId() { return startedId; },
             get running() { return !!handle; },
@@ -289,7 +314,10 @@
                     id = choice.id;
                     def = engineById(id);
                 }
+                gen++;
+                const runGen = gen;
                 const onCue = (cue) => {
+                    if (runGen !== gen) return;
                     cues++;
                     if (cue && typeof cue.engineMs === 'number' && Number.isFinite(cue.engineMs)) lastLatencyMs = cue.engineMs;
                     if (typeof o.onCue === 'function') o.onCue(cue);
@@ -308,13 +336,14 @@
                     capture = capturePcm16(o.stream, {
                         segmentMs: o.segmentMs,
                         AudioContextCtor: o.AudioContextCtor,
-                        onSegment: (pcm, t0_ms, t1_ms) => { if (segmentHandler) segmentHandler(pcm, t0_ms, t1_ms); },
+                        onSegment: (pcm, t0_ms, t1_ms) => { if (runGen === gen && segmentHandler) segmentHandler(pcm, t0_ms, t1_ms); },
                     });
                     if (capture) engineStartOpts.sampleRate = capture.sampleRate;
                 }
                 return startedId;
             },
             stop() {
+                gen++;
                 if (capture) { try { capture.stop(); } catch { /* already gone */ } capture = null; }
                 if (handle) { try { handle.stop(); } catch { /* already gone */ } handle = null; }
                 startedId = null;
@@ -325,6 +354,7 @@
 
     global.OpenVibeLiveCaptions = {
         floatToPcm16,
+        resampleLinear,
         makeSegmenter,
         detectCapabilities,
         capturePcm16,
