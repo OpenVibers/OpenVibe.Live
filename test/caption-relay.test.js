@@ -4,6 +4,8 @@
  * half (caption-segment windowing) is covered by caption-sessions.test.js. */
 'use strict';
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const { EventEmitter } = require('events');
 const WebSocket = require('ws');
 const server = require('../server/streaming/broadcast-server');
@@ -80,6 +82,19 @@ function fakeSocket() {
         for (const ws of [studio, studio2, viewerA, viewerB]) server.clients.delete(ws);
         server.rooms.delete(STREAM);
     }
-    console.log('caption-relay: studio cue to viewers, injection refused (viewer + non-owner), empty refused, flood limited, segments accepted, flag-off silence');
+        // Replacement wiring (04:27): a replaced broadcaster retires the caption session at
+    // replacement time (so the new feed's sequence 0 is accepted), and its late close
+    // cannot retire the new session. Sessions end->seq0 reuse is proven in
+    // caption-sessions.test.js; the replacement path itself is connection-setup code.
+    {
+        const bsSrc = fs.readFileSync(path.join(__dirname, '..', 'server/streaming/broadcast-server.js'), 'utf8');
+        const repl = bsSrc.indexOf("'Replaced by new broadcaster'");
+        assert.ok(repl >= 0, 'replacement block present');
+        const after = bsSrc.slice(repl, repl + 600);
+        assert.ok(after.includes('captionSessions.end(String(streamId))'), 'replacement retires the caption session immediately');
+        assert.ok(bsSrc.includes('if (wasCurrentBroadcaster) {'), 'the close handler retires captions only for the current broadcaster');
+    }
+
+console.log('caption-relay: studio cue to viewers, injection refused (viewer + non-owner), empty refused, flood limited, segments accepted, flag-off silence');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

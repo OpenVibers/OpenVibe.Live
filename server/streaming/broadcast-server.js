@@ -423,6 +423,11 @@ class BroadcastServer extends EventEmitter {
                 room._missedViewerCounts?.delete(oldWs);
                 this.clients.delete(oldWs);
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
+                // Retire the old caption session NOW (04:27): the new broadcaster's feed
+                // restarts its sequence at 0, and a still-active session would drop every
+                // segment at or below the old feed's last sequence.
+                captionSessions.end(String(streamId));
+                captionCueRate.forget(String(streamId));
             }
             room.broadcaster = ws;
             console.log(`[Broadcast] Broadcaster connected: stream ${streamId} (${user.username})`);
@@ -834,13 +839,18 @@ class BroadcastServer extends EventEmitter {
         if (room) {
             room._missedViewerCounts?.delete(ws);
             if (client.role === 'broadcaster') {
-                if (room.broadcaster === ws) this._stopIngestHealth(room);
+                const wasCurrentBroadcaster = room.broadcaster === ws;
+                if (wasCurrentBroadcaster) this._stopIngestHealth(room);
                 room.broadcaster = null;
                 room._sfuProduceRequestedAt = 0;
                 console.log(`[Broadcast] Broadcaster disconnected: stream ${client.streamId}`);
                 require('./stream-history').broadcasterLeft(client.streamId);
-                captionSessions.end(String(client.streamId));
-                captionCueRate.forget(String(client.streamId));
+                // Only the CURRENT broadcaster's close retires the caption session: a
+                // replaced socket's late close must not end the new feed's session.
+                if (wasCurrentBroadcaster) {
+                    captionSessions.end(String(client.streamId));
+                    captionCueRate.forget(String(client.streamId));
+                }
 
                 // Start a grace timer — if the broadcaster doesn't come back, end the stream cleanly. A studio that said
                 // it went to the background gets AWAY_GRACE_MS, any other drop RESUME_GRACE_MS.
