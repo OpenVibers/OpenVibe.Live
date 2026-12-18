@@ -523,6 +523,67 @@ const path = require('path');
     engine.workers.delete(9620); engine.workers.delete(9621);
     engine.channelControl.delete(950);
 
+    // Stopping while startup awaits the initial stream lookup leaves no producer waiter; the ended stream and a late
+    // producer event register nothing and write no AI count.
+    const sfu = require('../server/streaming/webrtc-sfu');
+    const origFindProducer = sfu.findProducerByKind;
+    sfu.findProducerByKind = () => null;
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9624, 950, ?, 'AI viewers media wait stop', 'irl', 'webrtc', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    roster.ensureRoster = async () => bots.slice(0, 1);
+    let releaseLookup = null, live9624 = 1, lookups9624 = 0;
+    db.getStreamById = async (id) => {
+        if (id === 9624) {
+            lookups9624++;
+            if (lookups9624 === 1) await new Promise((r) => { releaseLookup = r; });
+            return { id, user_id: 950, protocol: 'webrtc', managed_stream_id: null, is_live: live9624 };
+        }
+        return { id, user_id: 950, protocol: 'rtmp', managed_stream_id: null, is_live: 1 };
+    };
+    const waitingMediaStart = engine.startForStream({ id: 9624, user_id: 950, protocol: 'webrtc', managed_stream_id: null });
+    for (let i = 0; i < 50 && !releaseLookup; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseLookup, 'startup is awaiting its initial stream lookup');
+    live9624 = 0;
+    await engine.stopForStream(9624);
+    releaseLookup();
+    await waitingMediaStart;
+    assert.strictEqual(engine.waiting.has(9624), false, 'no producer waiter is installed after the stop');
+    assert.strictEqual(sfu.listenerCount('producer-added'), 0, 'and no producer listener is left');
+    sfu.emit('producer-added', { roomId: 'stream-9624', producerId: 'v1', kind: 'video' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(engine.workers.has(9624), false, 'a late producer does not register a worker');
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9624');
+    assert.strictEqual(Number(row.ai_viewer_count), 0, 'and never writes a nonzero AI count');
+    sfu.findProducerByKind = origFindProducer;
+
+    // A stream that is no longer live when the final roster confirmation settles does not register a worker.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9625, 950, ?, 'AI viewers ended startup', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    let live9625 = 1;
+    db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    let releaseEndedRoster = null, endedRosterCalls = 0;
+    roster.ensureRoster = async () => {
+        endedRosterCalls++;
+        if (endedRosterCalls === 2) {
+            live9625 = 0;
+            return await new Promise((resolve) => { releaseEndedRoster = () => resolve(bots.slice(0, 1)); });
+        }
+        return bots.slice(0, 1);
+    };
+    db.getStreamById = async (id) => id === 9625
+        ? { id, user_id: 950, protocol: 'rtmp', managed_stream_id: null, is_live: live9625 }
+        : { id, user_id: 950, protocol: 'rtmp', managed_stream_id: null, is_live: 1 };
+    const endedStart = engine.startForStream({ id: 9625, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    for (let i = 0; i < 50 && !releaseEndedRoster; i++) await new Promise((r) => setImmediate(r));
+    releaseEndedRoster();
+    await endedStart;
+    assert.strictEqual(engine.workers.has(9625), false, 'a stream that ended during startup registers no worker');
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9625');
+    assert.strictEqual(Number(row.ai_viewer_count), 0, 'and writes no AI count');
+
     // Ending the stream while startup awaits its final roster invalidates the pending start: no worker, no AI count.
     await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
         OVERRIDING SYSTEM VALUE VALUES (9623, 950, ?, 'AI viewers stop race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);

@@ -50,6 +50,18 @@ function fakeSfu(producers = {}) {
         assert.strictEqual(sfu2.listenerCount('producer-added'), 0);
         sfu2.emit('producer-added', { roomId: 'stream-4', kind: 'video' });
         assert.deepStrictEqual(started, [3], 'a stopped stream never starts');
+
+        // A stopped/disabled start installs no waiter, and a waiter whose stream later stops fires nothing.
+        const sfu3 = fakeSfu();
+        assert.strictEqual(engine._waitsForMedia({ id: 6, protocol: 'webrtc' }, sfu3, false, () => false), false);
+        assert.strictEqual(sfu3.listenerCount('producer-added'), 0, 'no waiter listener is installed when the fence is stale');
+        assert.strictEqual(engine.waiting.has(6), false);
+        let alive = true;
+        assert.strictEqual(engine._waitsForMedia({ id: 6, protocol: 'webrtc' }, sfu3, false, () => alive), true);
+        alive = false;
+        sfu3.emit('producer-added', { roomId: 'stream-6', kind: 'video' });
+        assert.deepStrictEqual(started, [3], 'a late producer after the stop does not fire the waiter');
+        assert.strictEqual(sfu3.listenerCount('producer-added'), 0);
     } finally {
         engine.startForStream = realStart;
     }

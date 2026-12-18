@@ -53,7 +53,7 @@ class AiViewersEngineV3 {
      * stream with no producer yet waits for its first picture or sound (the SFU's producer-added), then starts; the wait
      * ends with the stream (stopForStream) or after 30 minutes. → true when it is waiting (the caller does not start).
      */
-    _waitsForMedia(stream, sfu = null, openreLive = false) {
+    _waitsForMedia(stream, sfu = null, openreLive = false, alive = null) {
         if (String((stream && stream.protocol) || '') !== 'webrtc') return false;
         // A WebRTC session OpenRestream holds (a robot's camera; Live #1114 made it a 'webrtc' row) never reaches this
         // SFU: its media is OpenRestream's, and a live session there has it (12-01: the owner's robot stream never got
@@ -61,6 +61,7 @@ class AiViewersEngineV3 {
         if (openreLive) return false;
         if (!sfu) { try { sfu = require('../../streaming/webrtc-sfu'); } catch { return false; } }
         if (!sfu || typeof sfu.findProducerByKind !== 'function' || typeof sfu.on !== 'function') return false;
+        if (alive && !alive()) return false;   // stopped/disabled while the stream row was being read: install no waiter
         const room = `stream-${stream.id}`;
         if (sfu.findProducerByKind(room, 'video') || sfu.findProducerByKind(room, 'audio')) return false;
         if (this.waiting.has(stream.id)) return true;
@@ -68,6 +69,7 @@ class AiViewersEngineV3 {
         const onProducer = (ev) => {
             if (!ev || ev.roomId !== room) return;
             cleanup();
+            if (alive && !alive()) return;     // a stopped stream's late producer never starts a worker
             this.startForStream(stream).catch(() => {});
         };
         const cleanup = () => { sfu.removeListener('producer-added', onProducer); if (timer) clearTimeout(timer); this.waiting.delete(stream.id); };
@@ -183,13 +185,18 @@ class AiViewersEngineV3 {
             const startFence = this.startFences.get(sid) || 0;
             const startCurrent = () => (this.startFences.get(sid) || 0) === startFence;
             if (await this._killSwitch()) return;
-            let full = stream;
-            try { full = await db.getStreamById(stream.id) || stream; } catch { /* */ }
+            // Require a current live row before waiting or registering: an ended/missing stream must never get a
+            // producer waiter or a worker from a stale stream object. A stop during this lookup invalidates the fence.
+            let full = null;
+            try { full = await db.getStreamById(stream.id); } catch { return; }
+            if (!full || !(full.is_live === true || Number(full.is_live) === 1) || full.ended_at) return;
+            if (!configCurrent() || !startCurrent()) return;
             let openreLive = false;
             if (String(full.protocol || '') === 'webrtc') {
                 try { openreLive = await require('../../openre/mirror').hasLiveSession(full.id); } catch { openreLive = false; }
             }
-            if (this._waitsForMedia(full, null, openreLive)) return;
+            if (!configCurrent() || !startCurrent()) return;
+            if (this._waitsForMedia(full, null, openreLive, () => configCurrent() && startCurrent())) return;
             const lastChatId = await chatReads.channelMaxIdPeek(stream.user_id);   // Chat's cursor, so the first tick does not replay old lines
             for (let attempt = 0; attempt < 3; attempt++) {
                 if (this.workers.has(stream.id)) return;
@@ -225,6 +232,11 @@ class AiViewersEngineV3 {
                 if (!confirmBots || !confirmBots.length) return;
                 if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
                 if (this._rosterSig(confirmBots) !== this._rosterSig(freshBots)) continue;
+                let liveNow;
+                try { liveNow = await db.getStreamById(stream.id); } catch { return; }
+                if (!liveNow || !(liveNow.is_live === true || Number(liveNow.is_live) === 1) || liveNow.ended_at) return;
+                if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
+                full = liveNow;
                 const pausedNow = this._pausedNow(stream.user_id, confirmSettings);
                 const { cfg } = snap;
                 const bots = confirmBots;
