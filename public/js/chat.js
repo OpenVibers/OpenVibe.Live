@@ -3599,7 +3599,7 @@ function renderStreamEventCard(ev, opts = {}) {
     }
     if (!_loadingHistory) {
         if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
-        if (typeof queueFullscreenChatEntry === 'function') queueFullscreenChatEntry({ kind: 'system', html: `<div class="fullscreen-chat-text">${esc(view.text)}</div>` });
+        if (chatSettings.showStreamEvents !== false && typeof queueFullscreenChatEntry === 'function') queueFullscreenChatEntry({ kind: 'system', html: `<div class="fullscreen-chat-text">${esc(view.text)}</div>` });
     }
     if (chatSettings.autoScroll) {
         if (_loadingHistory) scrollChatToBottom(); else { scrollChat(); if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp(); }

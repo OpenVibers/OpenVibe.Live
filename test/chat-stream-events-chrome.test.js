@@ -38,7 +38,8 @@ window.ovDateText = (d) => d.toISOString().slice(11, 16);
 window.scrollChat = () => {};
 window.scrollChatToBottom = () => {};
 window._onNewChatMessageWhileScrolledUp = () => {};
-window.queueFullscreenChatEntry = () => {};
+window.__fsEntries = [];
+window.queueFullscreenChatEntry = (e) => window.__fsEntries.push(e);
 window._chatTrim = () => {};
 window.MAIN_CHAT_MAX_MESSAGES = 500;
 window.getChatEl = () => ({ messages: document.getElementById('chat-messages') });
@@ -95,15 +96,24 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(out.imgTags, 0, `${width}: user-ish name never becomes markup`);
             assert.strictEqual(out.xss, 0, `${width}: no script ran`);
             assert.ok(out.overflow <= 1, `${width}: no horizontal overflow (${out.overflow})`);
-            // Hide setting hides existing cards; turning it back on shows them.
+            // Hide setting hides existing cards; turning it back on shows them; fullscreen gets no stream-event entries while off.
             const hidden = await p.evaluate(`(() => {
                 document.documentElement.classList.add('chat-hide-stream-events');
                 const hiddenDisplay = getComputedStyle(document.querySelector('.chat-stream-ev')).display;
                 document.documentElement.classList.remove('chat-hide-stream-events');
-                return { hiddenDisplay, shown: getComputedStyle(document.querySelector('.chat-stream-ev')).display };
+                const shown = getComputedStyle(document.querySelector('.chat-stream-ev')).display;
+                const before = window.__fsEntries.length;
+                window.chatSettings.showStreamEvents = false;
+                renderStreamEventCard({ id: 7, kind: 'device', device: 'phone', timestamp: '2026-12-17T10:09:00.000Z' });
+                const whileHidden = window.__fsEntries.length;
+                window.chatSettings.showStreamEvents = true;
+                renderStreamEventCard({ id: 8, kind: 'device', device: 'desktop', timestamp: '2026-12-17T10:10:00.000Z' });
+                return { hiddenDisplay, shown, before, whileHidden, after: window.__fsEntries.length };
             })()`);
             assert.strictEqual(hidden.hiddenDisplay, 'none', `${width}: Show stream events off hides the cards`);
             assert.notStrictEqual(hidden.shown, 'none', `${width}: on shows them`);
+            assert.strictEqual(hidden.whileHidden, hidden.before, `${width}: Show stream events off also keeps stream events out of fullscreen chat`);
+            assert.strictEqual(hidden.after, hidden.before + 1, `${width}: turning it on lets fullscreen receive stream events again`);
             await p.close(); await context.dispose();
         }
         console.log('chat-stream-events-chrome: device/orientation/source/reconnect cards, one-minute grouping, text-only names, Show stream events at 1280/390');
