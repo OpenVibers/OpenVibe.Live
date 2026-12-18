@@ -152,15 +152,6 @@ let playerLoadState = null;
 let _playerSlowTimer = null;
 let _playerPlaceholderHideTimer = null;
 
-function _escapePlayerHtml(value) {
-    return String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
 function _getPlayerProtocolLabel(protocol) {
     switch (protocol) {
         case 'webrtc': return 'WebRTC SFU';
@@ -696,7 +687,13 @@ let dvrState = {
     seekable: false,     // Seekable copy available
     pollTimer: null,     // Interval for polling live-info
     updateTimer: null,   // Interval for UI updates
-    streamStartTime: 0,  // Stream start timestamp (ms)
+    streamId: null,      // the stream whose DVR this is
+    epoch: 0,            // increments on every init/destroy: a delayed response from an old stream/player is ignored
+    playerGen: null,     // _playerGen of this DVR session
+    streamStartTime: 0,  // verified server stream start timestamp (ms); never a browser-clock estimate
+    clockChecked: false, // the server history answered (its started_at is verified, or absent)
+    clockUnavailable: false, // history answered without a stream start: wall-clock moments cannot be resolved
+    momentUnavailable: null, // why sharing/opening a wall-clock moment is unavailable
     savedSrcObject: null, // WebRTC MediaStream saved when switching to DVR
     savedLivePlayer: null, // HLS/FLV player saved when switching to DVR
     seeking: false,      // User is dragging the DVR progress bar
@@ -704,7 +701,6 @@ let dvrState = {
     dvrHls: null,        // the hls.js instance playing it while rewound
     dvrNative: false,    // or the browser's own HLS (Safari) playing it
     dvrSrc: null,        // the source the rewound video is playing (the recording's playlist or file, or an earlier part's)
-    pollEpoch: 0,        // cancelled when DVR is re-initialized or left
     framesPartAt: null,  // only the history start of the matching physical VOD
     framesExpiresAt: 0,  // monotonic local deadline, at most one DVR poll
     framesExpiryTimer: null,
@@ -729,6 +725,13 @@ let dvrState = {
     serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
     serverNowAt: 0,
     seekSeq: 0,          // the newest seek asked for: an older one still waiting for the playlist gives up
+    linkSeek: null,      // the ?t=<ISO|relative> deep link to land on once the bar is ready
+    linkSeekTarget: null, // the stream-second target frozen on the first authoritative clock (a relative moment cannot chase live)
+    linkSeekDone: false,
+    linkSeekUnavailable: false, // a wall-clock deep link could not be resolved (stream start unknown)
+    linkSeekProbeAt: 0,  // when the playlist was last re-read while waiting for a shared moment the recording has not reached
+    linkSeekClockProbeAt: 0, // when history was last re-read while waiting for the verified stream start
+    linkSeekLiveProbeAt: 0, // when history was last re-read while waiting for a future shared moment to enter the stream
 };
 
 function loadExternalScriptOnce(src) {
@@ -842,12 +845,9 @@ function _hideCameraPausedNote() {
     document.getElementById('camera-paused-note')?.remove();
 }
 
-/* ── The source, not this viewer (12-16) ──
-   Two days of freeze reports showed most of them were the source's doing: the streamer's camera paused or black, the
-   producer under the viewer dead, the ingest stalled. Nothing the viewer does brings that picture back, so the health
-   monitor waits for the source instead of restarting transports and rebuilding the session (stream 3363: 27 s frozen
-   while the camera was paused, all of it spent on the ladder). The server says so in its own messages; these flags
-   remember it for as long as this viewer session lives (the server repeats both states to every new session). */
+/* ── The source, not this viewer (12-16): most freeze reports were the source (camera paused/black,
+   producer dead, ingest stalled). The health monitor waits for the source instead of restarting
+   transports (stream 3363 burned 27 s on the ladder); the server's own messages set these flags. */
 function _setSourceFlag(flag, on) {
     if (!player) return;
     player[flag] = !!on;
@@ -886,13 +886,10 @@ function _noteViewerRestart(streamId) {
 }
 
 /**
- * The viewer-health monitor for a transport (12-17): one for as long as this viewer session lives. The first
- * transport gets a new one; every fresh transport after it is pointed out to the monitor that is already watching, so
- * a catch-up cannot forget its cooldown by restarting — a new monitor began with a fresh one, and a viewer that stayed
- * far behind live was given a fresh transport again and again.
- *
- * `make()` returns the options for this transport (what createMonitor takes). Returns the monitor, or null when this
- * transport is not the one to watch (or is already watched).
+ * The viewer-health monitor for a transport (12-17): one per viewer session. Later transports join the
+ * monitor already watching, so a catch-up cannot forget its cooldown by restarting (a fresh monitor
+ * restarted a far-behind viewer again and again). `make()` returns this transport's monitor options;
+ * null when this transport is not the one to watch (or already is).
  */
 function _monitorForTransport(transport, make) {
     if (!window.OVViewerHealth || !player || player._sfuRecvTransport !== transport) return null;
@@ -1450,11 +1447,9 @@ function _jsmpegAudible(jp) {
     return Number(out.volume) > 0;
 }
 /**
- * JSMpeg behind another app (12-10, the owner: background play for every method). It decodes from
- * requestAnimationFrame, which a hidden page never runs, so its sound stopped the moment the viewer switched apps. With
- * sound on, a timer drives the same update while hidden (each tick's animation request is cancelled so none pile up for
- * the return); without sound it rests, as JSMpeg did itself, and its source keeps only the newest media, so the return
- * is at the live edge. Back in front the animation loop takes over again.
+ * JSMpeg behind another app (12-10): it decodes from requestAnimationFrame, which a hidden page never
+ * runs, so sound died on app-switch. Audible: a timer drives the same update while hidden (each tick
+ * cancels its animation request). Silent: it rests and returns at the live edge.
  */
 function _attachJsmpegLife(jp) {
     if (!window.OVPlaybackLife || !jp) return;
@@ -1727,6 +1722,9 @@ async function initWebRTC(stream) {
             try {
                 const msg = JSON.parse(e.data);
                 switch (msg.type) {
+                    case 'caption-cue':
+                        _pushLiveCaption(msg);
+                        break;
                     case 'welcome':
                         player.myPeerId = msg.peerId;
                         // Store server-provided ICE servers (includes TURN if configured)
@@ -2121,7 +2119,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // Step 4: Create the local RecvTransport
         let iceServers = sanitizeIceServers(transportParams.iceServers);
         if (!iceServers.length) {
-            iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+            iceServers = [];   // no public STUN (12-18): the media server is reachable directly
             console.warn('[Player] Falling back to default STUN-only ICE servers for mediasoup transport');
         }
         console.log('[Player] Using SFU ICE servers:', iceServers.map((s) => (Array.isArray(s.urls) ? s.urls.join(',') : s.urls)).join(' | '));
@@ -2317,24 +2315,10 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             });
             _rtcMark('track');
 
-            // Playout buffering. This used to force BOTH receivers to 0, which removed the
-            // very slack playback depends on:
-            //
-            //  • A/V sync. The browser aligns audio to video from RTCP sender reports, and
-            //    that means holding audio back until the matching video frame has decoded.
-            //    A 0 target on the AUDIO receiver leaves nowhere to hold it, so audio renders
-            //    the instant it arrives and runs ahead of video — the "audio plays early"
-            //    desync, which is why it showed up on openvibe.live and not just on restreams.
-            //  • Freezes. A 0 target on video leaves no buffer to absorb ordinary network
-            //    jitter, so a slightly late frame is simply late — visible as a frozen frame.
-            //
-            // The old comment claimed the receiver still grows the buffer adaptively; a hard 0
-            // target fights that adaptation rather than cooperating with it.
-            //
-            // So we now set NEITHER and let the browser manage both buffers. Its adaptive
-            // jitter buffer already targets the minimum delay the network allows and grows
-            // only when it has to — that is strictly better than any constant we could pick
-            // here, and unlike a hardcoded target it costs no latency on a clean connection.
+            // Playout buffering: set NEITHER receiver's target. Forcing both to 0 removed the
+            // slack A/V sync needs (audio held for its video frame via RTCP reports; at 0 it
+            // renders instantly and runs ahead) and left no jitter buffer (late frame = frozen
+            // frame). The browser's adaptive buffer targets the minimum workable delay itself.
 
             // Keep a handle on the VIDEO receiver so the freeze watchdog can read framesDecoded
             // when requestVideoFrameCallback isn't available.
@@ -3103,15 +3087,30 @@ function _attachMediaElementLife(kind, video, extra = {}) {
 async function initDVR(stream) {
     destroyDVR();
     const streamId = stream.id;
-
-    // Parse stream start time for elapsed calculation
-    let startedAt = stream.started_at || stream.created_at;
+    dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
+    dvrState.playerGen = typeof _playerGen === 'number' ? _playerGen : null;
+    dvrState.streamId = streamId;
+    // The stream start is a server fact, never the browser clock: when the stream object has none, ?t=<ISO> and the
+    // share link wait for the stream history's verified started_at (see _pollDvrParts).
+    let startedAt = stream.started_at;
+    let startMs = 0;
     if (startedAt) {
         if (typeof startedAt === 'string' && !startedAt.includes('T')) startedAt = startedAt.replace(' ', 'T') + 'Z';
-        dvrState.streamStartTime = new Date(startedAt).getTime();
-    } else {
-        dvrState.streamStartTime = Date.now();
+        const ms = new Date(startedAt).getTime();
+        if (Number.isFinite(ms) && ms > 0) startMs = ms;
     }
+    dvrState.streamStartTime = startMs;
+    dvrState.clockChecked = startMs > 0;
+    dvrState.clockUnavailable = false;
+    dvrState.momentUnavailable = null;
+
+    // A wall-clock moment in the page's own address (plan-dvr §1): ?t=2026-12-17T07:40:12Z or ?t=-90s. Applied when the
+    // bar has readings to land in (pollDVR/updateDVRUI call _dvrApplyLinkSeek).
+    dvrState.linkSeek = null; dvrState.linkSeekTarget = null; dvrState.linkSeekDone = false; dvrState.linkSeekProbeAt = 0; dvrState.linkSeekClockProbeAt = 0; dvrState.linkSeekLiveProbeAt = 0; dvrState.linkSeekUnavailable = false;
+    try {
+        const t = typeof location !== 'undefined' && new URLSearchParams(location.search).get('t');
+        if (t) dvrState.linkSeek = t;
+    } catch { /* */ }
 
     // Delay first check — give the broadcaster time to upload initial chunks
     dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 5000);
@@ -3121,11 +3120,15 @@ async function initDVR(stream) {
  * Poll the server for live VOD info and update DVR state.
  */
 async function pollDVR(streamId) {
-    const epoch = dvrState.pollEpoch;
+    const epoch = dvrState.epoch;
+    const gen = typeof _playerGen === 'number' ? _playerGen : null;
+    const alive = () => (dvrState.streamId === undefined || dvrState.streamId === streamId)
+        && (dvrState.epoch === undefined || dvrState.epoch === epoch)
+        && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     let recording = false;
     try {
         const data = await api(`/vods/stream/${streamId}/live`);
-        if (dvrState.pollEpoch !== epoch) return;
+        if (!alive()) return;
         if (data && data.vod) {
             recording = true;
             const vod = data.vod;
@@ -3141,7 +3144,7 @@ async function pollDVR(streamId) {
             // Fetch live-info for seekable status and duration
             try {
                 const info = await api(`/vods/${vod.id}/live-info`);
-                if (dvrState.pollEpoch !== epoch || dvrState.vodId !== vod.id) return;
+                if (!alive() || dvrState.vodId !== vod.id) return;
                 dvrState.duration = info.duration || 0;
                 dvrState.seekable = info.seekable || false;
                 const hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
@@ -3155,28 +3158,29 @@ async function pollDVR(streamId) {
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
             } catch (err) {
-                if (dvrState.pollEpoch !== epoch || dvrState.vodId !== vod.id) return;
+                if (!alive() || dvrState.vodId !== vod.id) return;
                 if (dvrState.framesUrl && [401, 403, 404].includes(err?.status)) _setDvrFramesUrl(null);
             }
         } else if (dvrState.framesUrl) _setDvrFramesUrl(null);
     } catch (err) {
-        if (dvrState.pollEpoch !== epoch) return;
+        if (!alive()) return;
         // No live VOD yet — normal for first ~30-60s; a once-visible one can be withdrawn.
         if (dvrState.framesUrl && [401, 403, 404].includes(err?.status)) _setDvrFramesUrl(null);
     }
-    if (dvrState.pollEpoch !== epoch) return;
+    if (!alive()) return;
     if (recording) await _pollDvrParts(streamId);   // an ended stream (its live recording a 404) asks nothing more
-    if (dvrState.pollEpoch !== epoch) return;
+    if (!alive()) return;
     // Show DVR controls when we have a seekable copy (or the recording's own playlist), or earlier parts to rewind into
     if ((dvrState.seekable && (dvrState.vodFile || dvrState.hlsUrl)) || dvrState.earlier.length) {
         dvrState.active = true;
         showDVRControls();
+        if (dvrState.linkSeek != null) _dvrApplyLinkSeek();
         // The stream's recording is playing: the Share button now shares that recording's page.
         try { window.dispatchEvent(new CustomEvent('ov-live:dvr-ready')); } catch (_) { /* the page may be gone */ }
     }
 
     // Continue polling every 20s
-    dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 20000);
+    if (alive()) dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 20000);
 }
 
 /**
@@ -3186,14 +3190,35 @@ async function pollDVR(streamId) {
  * cannot be verified, is on the bar with nothing to play.
  */
 async function _pollDvrParts(streamId) {
-    const epoch = dvrState.pollEpoch;
+    const epoch = dvrState.epoch;
+    const gen = typeof _playerGen === 'number' ? _playerGen : null;
+    const alive = () => (dvrState.streamId === undefined || dvrState.streamId === streamId)
+        && (dvrState.epoch === undefined || dvrState.epoch === epoch)
+        && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     let h = null;
     try { h = await api(`/streams/${streamId}/history`); } catch {
-        if (dvrState.pollEpoch === epoch) { dvrState.framesPartAt = null; if (dvrState.framesUrl) _dvrPreviewHide(true); }
+        if (alive()) { dvrState.framesPartAt = null; if (dvrState.framesUrl) _dvrPreviewHide(true); }
         return;
     }
-    if (dvrState.pollEpoch !== epoch) return;
+    if (!alive()) return;
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
+    // The server's stream start (its verified wall clock) and elapsed clock; never the browser's start estimate.
+    if (h) {
+        const rawStart = h.started_at;
+        let serverStart = 0;
+        if (rawStart) {
+            const s = String(rawStart);
+            const ms = Date.parse(/^\d{4}-\d{2}-\d{2} /.test(s) ? `${s.replace(' ', 'T')}Z` : s);
+            if (Number.isFinite(ms) && ms > 0) serverStart = ms;
+        }
+        if (serverStart) {
+            dvrState.streamStartTime = serverStart;
+            dvrState.clockUnavailable = false;
+            if (!dvrState.linkSeekUnavailable) dvrState.momentUnavailable = null;
+        }
+        dvrState.clockChecked = true;
+        if (!(Number(dvrState.streamStartTime) > 0)) dvrState.clockUnavailable = true;
+    }
     // The stream's own clock (seconds since it started), so the bar's live edge does not rest on the viewer's.
     if (h && Number.isFinite(h.now_sec)) { dvrState.serverNow = h.now_sec; dvrState.serverNowAt = Date.now(); }
     const rec = parts.find((p) => p.recording) || null;
@@ -3207,11 +3232,13 @@ async function _pollDvrParts(streamId) {
         let end = Number.isFinite(p.end) && p.end > p.at + 1 ? Math.min(p.end, rec.at) : null;
         if (src && end == null) {
             end = dvrState.partEnds[p.vod_id] ?? await _dvrPartEnd(p.vod_id, p.at, rec.at);
-            if (end != null && dvrState.pollEpoch === epoch) dvrState.partEnds[p.vod_id] = end;
+            if (!alive()) return null;
+            if (end != null) dvrState.partEnds[p.vod_id] = end;
         }
         return { vodId: p.vod_id || null, at: p.at, end, src, hls: !!(src && p.hls), playable: !!(src && end != null) };
     }));
-    if (dvrState.pollEpoch === epoch) dvrState.earlier = earlier;
+    if (!alive()) return;
+    dvrState.earlier = earlier.filter(Boolean);
 }
 
 /**
@@ -3249,14 +3276,20 @@ function _dvrRecorded() {
 
 /** Read the recording's DVR playlist for its own total (Media serves it CORS-open and never cached). */
 async function _probeDvrPlaylist() {
-    const epoch = dvrState.pollEpoch;
     const url = dvrState.hlsUrl;
     if (!url) return;
+    const epoch = dvrState.epoch;
+    const streamId = dvrState.streamId;
+    const gen = typeof _playerGen === 'number' ? _playerGen : null;
+    const alive = () => dvrState.hlsUrl === url
+        && (streamId === undefined || dvrState.streamId === streamId)
+        && (dvrState.epoch === undefined || dvrState.epoch === epoch)
+        && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     try {
         const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok || dvrState.hlsUrl !== url || dvrState.pollEpoch !== epoch) return;   // the recording rolled to another part meanwhile
+        if (!res.ok || !alive()) return;   // the recording rolled to another part or the page moved to another stream
         const p = OVDvrTime.playlist(await res.text());
-        if (p.total > 0 && dvrState.hlsUrl === url && dvrState.pollEpoch === epoch) dvrState.recorded = p.total;
+        if (p.total > 0 && alive()) dvrState.recorded = p.total;
     } catch { /* the last measurement stands */ }
 }
 
@@ -3326,6 +3359,178 @@ function _dvrSeekBar(barTime) {
     _dvrGo(m, m.resolve(m.start + Math.max(0, Math.min(barTime, m.total))));
 }
 
+/** Stream seconds a ?t= deep link names, or null when malformed/unusable. */
+function _dvrLinkSeekTarget(raw) {
+    if (raw == null) return null;
+    return OVDvrTime.parseSeek(raw, { streamStartMs: dvrState.streamStartTime, liveSec: _dvrLiveEdge() });
+}
+
+/**
+ * Land on the moment the page was opened with (?t=<ISO> or ?t=-90s), once the bar has readings. A moment the recording
+ * has not reached yet waits (its playlist is re-read at most every 1.5 s) instead of landing somewhere earlier.
+ */
+function _dvrApplyLinkSeek() {
+    if (!dvrState.active || dvrState.linkSeek == null || dvrState.linkSeekDone) return;
+    const raw = String(dvrState.linkSeek).trim();
+    const needsClock = /^\d{4}-\d{2}-\d{2}T/.test(raw);
+    const needsLiveClock = /^-(\d+(?:\.\d+)?)([smh])$/i.test(raw) && dvrState.serverNow == null;
+    if (needsLiveClock) {
+        // A relative moment needs the server's own live edge (now_sec), never the viewer's skewed clock or the short
+        // clip fallback: stay pending until the stream history provides it.
+        dvrState.linkSeekClockProbeAt = dvrState.linkSeekClockProbeAt || 0;
+        if (typeof _pollDvrParts === 'function' && dvrState.streamId && Date.now() - dvrState.linkSeekClockProbeAt > 1500) {
+            dvrState.linkSeekClockProbeAt = Date.now();
+            _pollDvrParts(dvrState.streamId).then(() => { if (dvrState.active && !dvrState.linkSeekDone) _dvrApplyLinkSeek(); }).catch(() => {});
+        }
+        return;
+    }
+    if (needsClock && !(Number(dvrState.streamStartTime) > 0)) {
+        // An ISO moment needs the verified server stream start: wait for stream history instead of guessing from the
+        // browser clock; only when the server says there is no start is the moment explicitly unavailable.
+        if (!dvrState.clockChecked && !dvrState.clockUnavailable) {
+            dvrState.linkSeekClockProbeAt = dvrState.linkSeekClockProbeAt || 0;
+            if (typeof _pollDvrParts === 'function' && dvrState.streamId && Date.now() - dvrState.linkSeekClockProbeAt > 1500) {
+                dvrState.linkSeekClockProbeAt = Date.now();
+                _pollDvrParts(dvrState.streamId).then(() => { if (dvrState.active && !dvrState.linkSeekDone) _dvrApplyLinkSeek(); }).catch(() => {});
+            }
+            return;
+        }
+        dvrState.linkSeekDone = true;
+        dvrState.linkSeekUnavailable = true;
+        dvrState.momentUnavailable = 'This shared moment is unavailable: the stream start time is unknown.';
+        if (typeof _dvrSyncShareButton === 'function') _dvrSyncShareButton();
+        if (typeof toast === 'function') toast(dvrState.momentUnavailable, 'info');
+        return;
+    }
+    // Freeze the target on the first authoritative clock: a relative moment must not keep moving with the live edge
+    // while the recording catches up.
+    if (dvrState.linkSeekTarget == null) {
+        const resolved = _dvrLinkSeekTarget(dvrState.linkSeek);
+        if (resolved == null) { dvrState.linkSeekDone = true; return; }
+        dvrState.linkSeekTarget = resolved;
+    }
+    const target = Number(dvrState.linkSeekTarget);
+    const m = _dvrModel();
+    if (target > m.live) {
+        // A future ISO moment is not in the stream yet: keep it pending until the server's live edge reaches it
+        // (never turn an unavailable future timestamp into Go Live).
+        dvrState.linkSeekLiveProbeAt = dvrState.linkSeekLiveProbeAt || 0;
+        if (typeof _pollDvrParts === 'function' && dvrState.streamId && Date.now() - dvrState.linkSeekLiveProbeAt > 1500) {
+            dvrState.linkSeekLiveProbeAt = Date.now();
+            _pollDvrParts(dvrState.streamId).then(() => { if (dvrState.active && !dvrState.linkSeekDone) _dvrApplyLinkSeek(); }).catch(() => {});
+        }
+        return;
+    }
+    if (target >= m.dvrEnd) {
+        // The stream has reached the moment, but the recording has not yet: wait for it to enter the playable window
+        // (dvrEnd is exclusive, so a timestamp exactly there still has to wait instead of resolving as Go Live).
+        dvrState.linkSeekProbeAt = dvrState.linkSeekProbeAt || 0;
+        if (dvrState.hlsUrl && Date.now() - dvrState.linkSeekProbeAt > 1500) {
+            dvrState.linkSeekProbeAt = Date.now();
+            _probeDvrPlaylist().then(() => { if (dvrState.active && !dvrState.linkSeekDone) _dvrApplyLinkSeek(); }).catch(() => {});
+        }
+        return;
+    }
+    const at = Math.max(m.start, Math.min(m.live, target));
+    dvrState.linkSeekDone = true;
+    _dvrSeekBar(at - m.start);
+}
+
+/** The wall-clock moment (epoch ms) the picture is showing: the live edge while live, the rewound stream time otherwise. */
+function _dvrMomentMs() {
+    const start = Number(dvrState.streamStartTime) || 0;
+    if (!start || dvrState.serverNow == null) return null;   // wait for the server's verified clock, never the browser's
+    let streamSec;
+    if (dvrState.isLive) streamSec = _dvrLiveEdge();
+    else {
+        const video = document.getElementById('video-element');
+        if (!video) return null;
+        streamSec = _dvrModel().at(dvrState.playingPart, video.currentTime);
+    }
+    return start + Math.max(0, Number(streamSec) || 0) * 1000;
+}
+
+function _dvrLegacyCopy(text) {
+    try {
+        if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') return false;
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+        document.body.appendChild(ta); ta.select();
+        const ok = !!(document.execCommand && document.execCommand('copy'));
+        if (ta.remove) ta.remove();
+        return ok;
+    } catch { return false; }
+}
+
+function _dvrCopyText(text) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(text).then(() => true, () => _dvrLegacyCopy(text));
+    }
+    return Promise.resolve(_dvrLegacyCopy(text));
+}
+
+/** Keep the share button explicit while the verified stream start (and so a wall-clock link) is unavailable. */
+function _dvrSyncShareButton() {
+    const btn = document.getElementById('dvr-share-btn');
+    if (!btn) return;
+    if (Number(dvrState.streamStartTime) > 0 && dvrState.serverNow != null) {
+        const copied = !!(btn.classList && typeof btn.classList.contains === 'function' && btn.classList.contains('is-copied'));
+        btn.disabled = false;
+        if (btn.classList && typeof btn.classList.remove === 'function') btn.classList.remove('is-unavailable');
+        dvrState.momentUnavailable = null;
+        if (!copied) { btn.title = 'Copy link to this moment'; btn.setAttribute('aria-label', 'Copy link to this moment'); }
+    } else {
+        const why = Number(dvrState.streamStartTime) > 0
+            ? 'Moment link unavailable: the stream clock is not verified yet.'
+            : 'Moment link unavailable: the stream start time is unknown.';
+        dvrState.momentUnavailable = why;
+        btn.disabled = true;
+        if (btn.classList && typeof btn.classList.add === 'function') btn.classList.add('is-unavailable');
+        btn.title = why; btn.setAttribute('aria-label', why);
+    }
+}
+
+/** Share at this moment: copy the channel page URL with this moment's wall-clock ?t=<ISO> (plan-dvr §1 & §4). */
+function _dvrShareMoment(btn) {
+    const ms = _dvrMomentMs();
+    const href = (typeof location !== 'undefined' && location.href) ? location.href : '';
+    const link = ms == null ? null : OVDvrTime.momentLink(href, ms);
+    if (!link) {
+        const why = Number(dvrState.streamStartTime) > 0
+            ? 'Moment link unavailable: the stream clock is not verified yet.'
+            : 'Moment link unavailable: the stream start time is unknown.';
+        dvrState.momentUnavailable = why;
+        if (btn) {
+            btn.disabled = true;
+            if (btn.classList && typeof btn.classList.add === 'function') btn.classList.add('is-unavailable');
+            btn.title = why; btn.setAttribute('aria-label', why);
+        }
+        if (typeof toast === 'function') toast(why, 'info');
+        return Promise.resolve(null);
+    }
+    dvrState.momentUnavailable = null;
+    if (btn) { btn.disabled = false; if (btn.classList && typeof btn.classList.remove === 'function') btn.classList.remove('is-unavailable'); }
+    const icon = btn && typeof btn.querySelector === 'function' ? btn.querySelector('i') : null;
+    const reset = () => {
+        if (!btn) return;
+        btn.classList.remove('is-copied');
+        if (icon) icon.className = 'fa-solid fa-link';
+        btn.title = 'Copy link to this moment'; btn.setAttribute('aria-label', 'Copy link to this moment');
+    };
+    return _dvrCopyText(link).then((ok) => {
+        if (btn) {
+            btn.classList.toggle('is-copied', !!ok);
+            if (icon) icon.className = ok ? 'fa-solid fa-check' : 'fa-solid fa-link';
+            const label = ok ? 'Link copied' : 'Could not copy link';
+            btn.title = label; btn.setAttribute('aria-label', ok ? 'Link copied' : 'Copy link to this moment');
+            clearTimeout(btn._dvrShareTimer);
+            btn._dvrShareTimer = setTimeout(reset, 1800);
+        }
+        return ok ? link : null;
+    });
+}
+
 /** Move the rewound video by `delta` seconds: within what it is playing, or on to the part that holds the new time. */
 function _dvrNudge(video, delta) {
     const m = _dvrModel();
@@ -3350,10 +3555,12 @@ function showDVRControls() {
     const wrap = document.getElementById('dvr-progress-wrap');
     const timeEl = document.getElementById('dvr-time-display');
     const liveBtn = document.getElementById('dvr-live-btn');
+    const shareBtn = document.getElementById('dvr-share-btn');
 
     if (wrap) wrap.style.display = '';
     if (timeEl) timeEl.style.display = '';
     if (liveBtn) liveBtn.style.display = '';
+    if (shareBtn) { shareBtn.hidden = false; if (typeof _dvrSyncShareButton === 'function') _dvrSyncShareButton(); }
 
     // Start UI update loop
     if (!dvrState.updateTimer) {
@@ -3380,6 +3587,8 @@ function _dvrFmtTime(s) {
  */
 function updateDVRUI() {
     if (!dvrState.active) return;
+    if (dvrState.linkSeek != null && !dvrState.linkSeekDone) _dvrApplyLinkSeek();
+    if (typeof _dvrSyncShareButton === 'function') _dvrSyncShareButton();
 
     const fill = document.getElementById('dvr-progress-fill');
     const pending = document.getElementById('dvr-progress-pending');
@@ -3739,7 +3948,9 @@ function _dvrPreviewPaint(clientX) {
     if (!wrap || !prev || !dvrState.active) return;
     const span = _dvrSpan();
     if (!(span.total > 0)) { _dvrPreviewHide(); return; }
-    const rect = wrap.getBoundingClientRect();
+    const wrapRect = wrap.getBoundingClientRect();
+    const bar = document.getElementById('dvr-progress-bar');
+    const rect = (bar || wrap).getBoundingClientRect();
     if (!rect.width) return;
     const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const barSec = pct * span.total;
@@ -3791,7 +4002,7 @@ function _dvrPreviewPaint(clientX) {
             sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
         }
     }
-    const x = Math.max(92, Math.min(clientX - rect.left, Math.max(92, rect.width - 92)));
+    const x = Math.max(92, Math.min(clientX - wrapRect.left, Math.max(92, wrapRect.width - 92)));
     prev.style.left = `${x}px`;
     prev.hidden = false;
 }
@@ -3809,6 +4020,15 @@ function setupDVRSeek() {
     if (wrap._dvrListenersAttached) return;
     wrap._dvrListenersAttached = true;
 
+    // The wrap also holds the share button (a flex row): only pointer events on the bar track map to a position.
+    const shareBtn = document.getElementById('dvr-share-btn');
+    const onShareControl = (e) => !!(shareBtn && e && e.target && typeof e.target.closest === 'function' && e.target.closest('#dvr-share-btn'));
+    if (shareBtn) {
+        shareBtn.onclick = (e) => {
+            if (e) { e.preventDefault(); e.stopPropagation(); }
+            _dvrShareMoment(shareBtn);
+        };
+    }
     // The wrap's padding makes the bar easy to hit; where on the bar a press is, is measured on the bar itself (on the
     // wrap, a click at the drawn end of the bar was 12 px short of it: about 24 s on a 33-minute stream).
     const bar = document.getElementById('dvr-progress-bar');
@@ -3837,6 +4057,7 @@ function setupDVRSeek() {
     };
 
     wrap.addEventListener('click', (e) => {
+        if (onShareControl(e)) return;
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
         const pct = pctAt(e.clientX);
         seekToPercent(pct).catch(() => {});
@@ -3844,6 +4065,7 @@ function setupDVRSeek() {
 
     // Drag to seek
     wrap.addEventListener('mousedown', (e) => {
+        if (onShareControl(e)) return;
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
         dvrState.seeking = true;
         const pct = pctAt(e.clientX);
@@ -3868,6 +4090,7 @@ function setupDVRSeek() {
 
     // Touch seek (scoped to the bar so it works on mobile without a hover).
     wrap.addEventListener('touchstart', (e) => {
+        if (onShareControl(e)) return;
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length) || !e.touches[0]) return;
         dvrState.seeking = true;
         const pct = pctAt(e.touches[0].clientX);
@@ -3898,7 +4121,7 @@ function setupDVRSeek() {
     // Hover preview (M24): a mouse hover paints the frame at that moment; scrubbing paints via
     // the existing move handlers above. Leaving the bar hides it unless scrubbing.
     wrap.addEventListener('pointermove', (e) => {
-        if (e.pointerType !== 'mouse' || dvrState.seeking) return;
+        if (onShareControl(e) || e.pointerType !== 'mouse' || dvrState.seeking) return;
         _dvrPreviewPaint(e.clientX);
     });
     wrap.addEventListener('mouseleave', () => { if (!dvrState.seeking) _dvrPreviewHide(); });
@@ -4122,7 +4345,8 @@ function jumpToLive() {
  * Clean up DVR state and timers.
  */
 function destroyDVR() {
-    dvrState.pollEpoch++;
+    dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
+    dvrState.playerGen = null;
     dvrState.framesPartAt = null;
     if (dvrState.framesUrl) _setDvrFramesUrl(null);
     if (dvrState.pollTimer) { clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; }
@@ -4143,18 +4367,31 @@ function destroyDVR() {
     dvrState.vodFile = null;
     dvrState.duration = 0;
     dvrState.seekable = false;
+    dvrState.streamId = null;
     dvrState.streamStartTime = 0;
+    dvrState.clockChecked = false;
+    dvrState.clockUnavailable = false;
+    dvrState.momentUnavailable = null;
     dvrState.savedSrcObject = null;
     dvrState.savedLivePlayer = null;
     dvrState.seeking = false;
+    dvrState.linkSeek = null;
+    dvrState.linkSeekTarget = null;
+    dvrState.linkSeekDone = false;
+    dvrState.linkSeekUnavailable = false;
+    dvrState.linkSeekProbeAt = 0;
+    dvrState.linkSeekClockProbeAt = 0;
+    dvrState.linkSeekLiveProbeAt = 0;
 
     // Hide DVR UI elements
     const wrap = document.getElementById('dvr-progress-wrap');
     const timeEl = document.getElementById('dvr-time-display');
     const liveBtn = document.getElementById('dvr-live-btn');
+    const shareBtn = document.getElementById('dvr-share-btn');
     if (wrap) { wrap.style.display = 'none'; wrap._dvrListenersAttached = false; }
     if (timeEl) timeEl.style.display = 'none';
     if (liveBtn) liveBtn.style.display = 'none';
+    if (shareBtn) shareBtn.hidden = true;
 }
 
 /* ── Player controls ──────────────────────────────────────────── */
@@ -4891,10 +5128,20 @@ function setVolume(v) {
     try {
         if (options.persistLevel !== false) localStorage.setItem(PLAYER_VOLUME_KEY, String(Math.round(volume * 100)));
         localStorage.setItem(PLAYER_MUTED_KEY, muted ? '1' : '0');
+        // The shared player choices (M25): the same volume/mute, synced to the account when signed in.
+        const P = window.OVPlayerPrefs;
+        if (P && options.persistLevel !== false) {
+            if (Math.abs(P.get('volume') - volume) > 0.005) P.set('volume', volume);
+            if (P.get('mute') !== muted) P.set('mute', muted);
+        }
     } catch {}
 }
 
 function getSavedVolume() {
+    // A choice synced through OVPlayerPrefs (M25) beats this site's older per-site copy; the
+    // per-site keys stay the fallback until the shared pin carries player-prefs.
+    const P = window.OVPlayerPrefs;
+    if (P && P._state && 'volume' in P._state().v) return Math.round(Math.max(0, Math.min(1, P.get('volume'))) * 100);
     try {
         const v = parseInt(localStorage.getItem(PLAYER_VOLUME_KEY), 10);
         return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 75;
@@ -4903,12 +5150,49 @@ function getSavedVolume() {
 
 function getSavedMuted() {
     if (window.OVChannelEmbedForceMuted) return true;
+    const P = window.OVPlayerPrefs;
+    if (P && P._state && 'mute' in P._state().v) return !!P.get('mute');
     try {
         return localStorage.getItem(PLAYER_MUTED_KEY) === '1';
     } catch {
         return false;
     }
 }
+
+/* ── Shared player preferences (M25): OVPlayerPrefs rides in lazily (the pin carries it from the
+ * next shared release); until then the per-site saved volume above is the only store and nothing
+ * here runs. When it lands, a synced volume/mute applies mid-session and follows later changes. */
+function _prefsAudioApply() {
+    const P = window.OVPlayerPrefs;
+    if (!P) return;
+    const st = P._state ? P._state() : { v: {} };
+    const volume = 'volume' in st.v ? P.get('volume') : getSavedVolume() / 100;
+    // An embed's forced mute is authoritative (22:21): applying a synced unmuted choice
+    // must never unmute an embed without a user gesture -- getSavedMuted enforces it.
+    const muted = 'mute' in st.v && !window.OVChannelEmbedForceMuted ? P.get('mute') : getSavedMuted();
+    setVolume(volume, { muted, persistLevel: false });
+    const slider = document.getElementById('volume-slider');
+    if (slider) slider.value = Math.round(volume * 100);
+    const volBtn = document.getElementById('btn-volume');
+    if (volBtn) volBtn.innerHTML = (muted || volume === 0) ? '<i class="fa-solid fa-volume-xmark"></i>' : '<i class="fa-solid fa-volume-high"></i>';
+}
+function _ensurePlayerPrefs() {
+    if (window.OVPlayerPrefs || _ensurePlayerPrefs._loading) return;
+    _ensurePlayerPrefs._loading = true;
+    const sc = document.createElement('script');
+    sc.src = (window.ov && ov.url) ? ov.url('/shared/player-prefs.js') : '/shared/player-prefs.js';
+    sc.onload = () => {
+        _ensurePlayerPrefs._loading = false;
+        const P = window.OVPlayerPrefs;
+        if (!P) return;
+        const st = P._state ? P._state() : { v: {} };
+        if ('volume' in st.v || 'mute' in st.v) _prefsAudioApply();
+        if (P.on) P.on((k) => { if (k === 'volume' || k === 'mute') _prefsAudioApply(); });
+    };
+    sc.onerror = () => { _ensurePlayerPrefs._loading = false; };
+    document.head.appendChild(sc);
+}
+_ensurePlayerPrefs();
 
 function getSavedPlayerAudioState() {
     return {
@@ -4918,7 +5202,59 @@ function getSavedPlayerAudioState() {
 }
 
 /* ── Cleanup ──────────────────────────────────────────────────── */
+// M30 step 4: live captions via the shared OVCaptions renderer (M25), lazy-loaded
+// on the first cue (04:08) so viewer/embed/popout pages do not pay for it eagerly.
+let _captionAssetsPromise = null;
+function _ensureCaptionAssets() {
+    if (window.OVCaptions && window.OVPlayerPrefs) return Promise.resolve(true);
+    if (_captionAssetsPromise) return _captionAssetsPromise;
+    _captionAssetsPromise = new Promise((resolve) => {
+        let settled = false;
+        const done = (ok) => { if (!settled) { settled = true; if (!ok) _captionAssetsPromise = null; resolve(ok); } };   // failed loads retry next cue (04:46)
+        const load = (src, next) => {
+            const el = document.createElement('script');
+            el.src = src; el.async = true;
+            el.onload = next; el.onerror = () => done(false);
+            document.head.appendChild(el);
+        };
+        load('/shared/player-prefs.js', () => load('/shared/ov-captions.js', () => done(!!(window.OVCaptions && window.OVPlayerPrefs))));
+        setTimeout(() => done(false), 8000);
+    });
+    return _captionAssetsPromise;
+}
+function _pushLiveCaption(msg) {
+    const text = String((msg && msg.text) || '').trim();
+    if (!text || !player) return;
+    if (!window.OVCaptions || !window.OVPlayerPrefs) {
+        // Queued cue is bound to its player generation (04:19): drop it on switch.
+        const pl = player;
+        const gen = (typeof _playerGen === 'number') ? _playerGen : 0;
+        _ensureCaptionAssets().then((ok) => {
+            if (!ok || player !== pl) return;
+            if (gen !== ((typeof _playerGen === 'number') ? _playerGen : gen)) return;
+            _renderLiveCaption(msg);
+        });
+        return;
+    }
+    _renderLiveCaption(msg);
+}
+function _renderLiveCaption(msg) {
+    const text = String((msg && msg.text) || '').trim();
+    if (!text || !player) return;
+    const OC = window.OVCaptions;
+    if (!OC || typeof OC.attach !== 'function') return;
+    if (!player._ovCaptions) {
+        const container = document.getElementById('video-container');
+        if (!container) return;
+        try { player._ovCaptions = OC.attach(container, { live: true }); } catch { player._ovCaptions = null; return; }
+        if (!player._ovCaptions) return;
+    }
+    const span = (+msg.t1_ms || 0) - (+msg.t0_ms || 0);
+    try { player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 }); } catch { /* captions never break playback */ }
+}
+
 function destroyPlayer() {
+    if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
     { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }
     _playerGen++; // invalidate any in-flight WebRTC reconnect/rewatch closures from the old session
@@ -5047,12 +5383,9 @@ function _clearStreamError() {
     }
 }
 
-/* ── Sound, on with the first touch (the owner, 2026-10-26) ───────────────────────────────────
-   A browser lets a page play sound only after the person has touched it, so a stream that should be heard starts
-   muted (so it starts at all). People had to find the "Tap for sound" pill on the picture, and many refreshed instead.
-   Now the first tap, click or key ANYWHERE on the page turns the sound on, and from then on every reconnect comes back
-   with sound by itself (the page has been touched). The pill stays as the visible hint until then. A mute the person
-   chose (the volume button, the slider at 0) is kept: only sound the browser held back is turned on. */
+/* ── Sound, on with the first touch (2026-10-26): browsers hold sound until a touch, hiding it behind a
+   pill people missed. The first tap/click/key anywhere turns held-back sound on (a chosen mute is kept),
+   so reconnects come back audible by themselves; the pill stays as the hint until then. */
 let _soundHeldBack = false;
 
 /** Turn on sound the browser held back. Returns whether there was any. */

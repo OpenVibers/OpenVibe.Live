@@ -28,7 +28,8 @@ const seenOpts = { vod: [], clip: [] };
 
     const media = require('../server/media-client');
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
-    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (Number(id) !== 300) throw notFound('VOD'); return { ...vodBacking }; };
+    let vodDown = false;
+    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) !== 300) throw notFound('VOD'); return { ...vodBacking }; };
     media.getClip = async (id, opts) => { seenOpts.clip.push(opts); if (Number(id) !== 400) throw notFound('Clip'); return { ...clipBacking }; };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
@@ -43,6 +44,7 @@ const seenOpts = { vod: [], clip: [] };
     const app = express();
     app.use('/api/vods', require('../server/media-proxy/vods'));
     app.use('/api/clips', require('../server/media-proxy/clips'));
+    app.use('/api/rundown', require('../server/rundown/routes'));
     const server = http.createServer(app).listen(0);
     await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
     const get = (path, ip) => new Promise((resolve, reject) => {
@@ -92,6 +94,87 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(await views('clip', 400), 1, 'the clip authority read recorded no view');
     assert.strictEqual(commentCalls, 2, 'the clip authority read resolved no comment count');
     assert.deepStrictEqual(seenOpts.clip.at(-1) && seenOpts.clip.at(-1).headers, { 'x-ov-fresh-read': '1' });
+
+    // The chapter producers carry the same proof (06:06): MediaHub's sweep gates its
+    // fresh memories / agent-steps / Rundown reads on x-ov-fresh-read, so each route
+    // must actually send it -- on the 200 and on the gated 404 alike.
+    r = await get('/api/vods/300/memories', '203.0.113.6');
+    assert.strictEqual(r.status, 200, 'the normal memories read serves');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'the normal memories read carries no proof');
+    r = await get('/api/vods/300/memories?fresh=1', '203.0.113.7');
+    assert.strictEqual(r.status, 200, 'the fresh memories read serves');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh memories read is never stored');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh memories read carries the proof');
+    assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh memories read bypasses the shared Media read');
+    assert.strictEqual(await views('vod', 300), 1, 'the fresh memories read records no view');
+    r = await get('/api/vods/300/agent-steps?fresh=1', '203.0.113.8');
+    assert.strictEqual(r.status, 404, 'no agent steps for this recording');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh agent-steps 404 is never stored');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh agent-steps 404 carries the proof');
+    assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh agent-steps read bypasses the shared Media read');
+    r = await get('/api/rundown/e/424242', '203.0.113.9');
+    assert.strictEqual(r.status, 404, 'no such episode');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'the normal Rundown read carries no proof');
+    r = await get('/api/rundown/e/424242?fresh=1', '203.0.113.10');
+    assert.strictEqual(r.status, 404, 'no such episode, fresh');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'no episode, no authority answer: the fresh Rundown 404 claims no proof (06:13)');
+    // Revocation after warming the 60 s recording cache (06:13): the normal read still
+    // serves the warmed answer, the fresh read bypasses the cache and sees private.
+    const epStream = Number((await db.createStream({ user_id: 3, title: 'Fresh episode', category: 'Science', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, logline, vod_id, minutes, aired_at) VALUES (?, ?, 'Fresh episode', 'x', 300, 5, '2026-10-26 11:00:00')", [epStream, 3]);
+    r = await get(`/api/rundown/e/${epStream}`, '203.0.113.11');
+    assert.strictEqual(r.status, 200, 'the episode serves and warms the recording cache');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'the normal episode read carries no proof');
+    vodBacking.visibility = 'private'; vodBacking.is_public = 0;
+    r = await get(`/api/rundown/e/${epStream}`, '203.0.113.12');
+    assert.strictEqual(r.status, 200, 'the warmed normal read still serves from the 60 s cache');
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.13');
+    assert.strictEqual(r.status, 404, 'the fresh read bypasses the cache and sees the revocation');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'a gated fresh 404 claims no proof');
+    vodBacking.visibility = 'public'; vodBacking.is_public = 1;
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.14');
+    assert.strictEqual(r.status, 200, 'the fresh read serves the public episode again');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh episode 200 is never stored');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh episode 200 carries the proof');
+    assert.strictEqual(JSON.parse(r.body).episode.audience, 'public', 'the fresh decision and the proof come from the same read (06:26)');
+    assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh episode read bypasses the shared Media read');
+    vodDown = true;
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.15');
+    assert.strictEqual(r.status, 200, 'the episode still serves from the last noted visibility while Media is down');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'authority unavailable: the proof is omitted, never claimed (06:13)');
+    vodDown = false;
+    // Canonical link audience (06:29): Media's share.v1 'link' is Link, never Public --
+    // and an unrecognized audience value earns no freshness proof at all.
+    vodBacking.audience = 'link'; vodBacking.visibility = 'unlisted'; vodBacking.is_public = 0;
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.16');
+    assert.strictEqual(r.status, 200, 'a link recording episode serves fresh');
+    assert.strictEqual(JSON.parse(r.body).episode.audience, 'link', 'the canonical link audience stays link, not public');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the recognized link answer carries the proof');
+    vodBacking.audience = 'weird';
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.17');
+    assert.strictEqual(r.status, 200, 'the episode serves from the last heard audience');
+    assert.strictEqual(JSON.parse(r.body).episode.audience, 'link', 'the unrecognized value does not overwrite the last heard audience');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'an unrecognized audience emits no freshness proof');
+    delete vodBacking.audience; vodBacking.visibility = 'public'; vodBacking.is_public = 1;
+    // The episode's own audience rule applies to the fresh snapshot (06:36):
+    // ownAudience is a string, and own Private must win over a public recording.
+    await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(epStream)]);
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.18');
+    assert.strictEqual(r.status, 404, 'own Private wins over the fresh public recording for a guest');
+    await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(epStream)]);
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.19');
+    assert.strictEqual(r.status, 200, 'without the own share row the fresh public episode serves again');
+    // Failed local lookup (06:42): with the noted-visibility table gone, the normal
+    // read fails closed to private for a guest instead of widening to public.
+    await db.run('ALTER TABLE rundown_visibility RENAME TO rundown_visibility_bak');
+    try {
+        r = await get(`/api/rundown/e/${epStream}`, '203.0.113.20');
+        assert.ok(r.status !== 200 && !r.headers['x-ov-fresh-read'], `a failed local visibility lookup never certifies public (got ${r.status})`);
+    } finally {
+        await db.run('ALTER TABLE rundown_visibility_bak RENAME TO rundown_visibility');
+    }
+    r = await get(`/api/rundown/e/${epStream}`, '203.0.113.21');
+    assert.strictEqual(r.status, 200, 'the episode serves again once the lookup works');
 
     server.close();
     console.log('vod-detail-fresh-read: authority reads bypass the shared cache, record no view, visibility unchanged');

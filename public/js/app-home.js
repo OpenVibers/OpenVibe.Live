@@ -140,39 +140,6 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
-let _heroRotateTimer = null;
-function startHeroRotation(words) {
-    const el = document.getElementById('hero-rotate');
-    const generated = document.getElementById('hero-tagline-generated');
-    const authored = document.getElementById('hero-tagline-static');
-    clearInterval(_heroRotateTimer);
-    _heroRotateTimer = null;
-    if (!el || !generated || !authored) return;
-    if (!words?.length) {
-        generated.hidden = true;
-        el.textContent = '';
-        authored.classList.remove('is-standby');
-        authored.removeAttribute('aria-hidden');
-        return;
-    }
-    let i = 0;
-    el.textContent = words[i];
-    el.classList.add('visible');
-    authored.classList.add('is-standby');
-    authored.setAttribute('aria-hidden', 'true');
-    generated.hidden = false;
-    if (words.length < 2) return;
-    const timer = _heroRotateTimer = setInterval(function rotateHeroAudience() {
-        el.classList.remove('visible');
-        setTimeout(() => {
-            if (_heroRotateTimer !== timer) return;
-            i = (i + 1) % words.length;
-            el.textContent = words[i];
-            el.classList.add('visible');
-        }, 400);
-    }, 3000);
-}
-
 // ── Hero quip rotator (funny AI-generated slogans) ──────────────
 const HERO_FALLBACK_QUIPS = [
     'No investors. No suits. Just vibes.',
@@ -338,7 +305,7 @@ function _renderHeroStats(stats) {
     // anon name) shown twice, so they are one chip; the weekly figures say only how they compare with the week before.
     const now = [
         { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
-        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', title: 'Viewers watching right now' },
+        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: Number(stats.aiViewersNow) > 0 ? `Viewers watching right now · includes ${stats.aiViewersNow} AI viewers` : 'Viewers watching right now' },
         { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anonymous chatters and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
@@ -347,18 +314,21 @@ function _renderHeroStats(stats) {
     const trend = Array.isArray(stats.viewerTrend) ? stats.viewerTrend : [];
     if (trend.length >= 2 && trend.some(t => (t.viewers || 0) > 0)) {
         const max = Math.max(...trend.map(t => t.viewers || 0), 1);
+        const aiPeak = Math.max(0, ...trend.map(t => Number(t.ai_viewers) || 0));
+        const aiNow = Math.max(0, Number(trend[trend.length - 1].ai_viewers) || 0);
+        const aiNote = aiPeak > 0 ? ` · includes up to ${aiPeak} AI viewers` : '';
         const W = 220, H = 34;
         const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
         const line = xy.map(p => p.join(',')).join(' ');
         const area = `M0,${H} L${xy.map(p => p.join(',')).join(' L')} L${W},${H} Z`;
-        const tip = { label: 'Viewers, last 24 hours', title: `People watching over the last 24 hours, sampled every 5 minutes · peak ${max}`, metric: 'viewersNow' };
+        const tip = { label: 'Viewers, last 24 hours', title: `Viewers watching over the last 24 hours, sampled every 5 minutes · peak ${max}${aiNote}`, metric: 'viewersNow' };
         now.push({
             spark: true,
-            html: `<div class="hero-stat hero-stat--spark hero-stat--clickable" data-metric="viewersNow" data-days="1" data-tip="${esc(JSON.stringify(tip))}" role="button" tabindex="0" aria-label="Viewers over the last 24 hours, peak ${max} — show over time">
+            html: `<div class="hero-stat hero-stat--spark hero-stat--clickable" data-metric="viewersNow" data-days="1" data-tip="${esc(JSON.stringify(tip))}" role="button" tabindex="0" aria-label="Viewers over the last 24 hours, peak ${max}${aiPeak > 0 ? `, includes up to ${aiPeak} AI viewers` : ''} — show over time">
                 <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
                     <path d="${area}" class="hero-spark-area"/>
                     <polyline points="${line}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-                </svg><span class="hero-stat-label">Viewers · 24h · peak ${max}</span></div>`,
+                </svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`,
         });
     }
     groups.push({ kicker: 'Right now', icon: 'fa-bolt', rows: now });
@@ -458,7 +428,10 @@ function _renderHeroStats(stats) {
             metric: r.metric || null,
         };
         const clickable = !!r.metric;
-        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(r.label)} — show over time"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">0</span><span class="hero-stat-label">${r.label}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
+        const aiNow = Number(r.ai) || 0;
+        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
+        const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
+        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">0</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
     // The full board is four groups and two dozen chips. Shown by default it pushed every live
     // stream on the site below the fold, and because it only arrives once the stats request lands
@@ -472,7 +445,7 @@ function _renderHeroStats(stats) {
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', title: 'Viewers watching right now', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: Number(stats.aiViewersNow) > 0 ? `Viewers watching right now · includes ${stats.aiViewersNow} AI viewers` : 'Viewers watching right now', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -637,10 +610,21 @@ function _startHeroStatsLive() {
                     el.dataset.n = String(value);
                 });
             }
-            // The "Live" chip glows when anyone is on air.
+            // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
+            // disclosure follow the same poll, not just the first render.
+            const aiNow = Number(d.aiViewersNow) || 0;
             wrap.querySelectorAll('[data-stat="liveNow"], [data-stat="viewersNow"]').forEach(chip => {
                 const n = Number(chip.querySelector('.hero-stat-num')?.dataset.n || 0);
                 chip.classList.toggle('hero-stat--live', n > 0);
+                if (chip.dataset.stat !== 'viewersNow') return;
+                const ai = chip.querySelector('.hero-stat-ai');
+                if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.hidden = !(aiNow > 0); }
+                let tip = null; try { tip = JSON.parse(chip.dataset.tip || 'null'); } catch { tip = null; }
+                if (tip) {
+                    tip.title = `Viewers watching right now${aiNow > 0 ? ` · includes ${aiNow} AI viewers` : ''}`;
+                    chip.dataset.tip = JSON.stringify(tip);
+                }
+                chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
             });
             schedule(BASE);
         } catch {
@@ -853,17 +837,6 @@ function _heroParallaxInit() {
 }
 
 // ── Hero data: stats + collage + AI slogans (falls back gracefully) ──
-function _cleanAudiences(arr) {
-    if (!Array.isArray(arr)) return [];
-    return arr.filter(s => typeof s === 'string')
-        .map(s => s
-            .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
-            .replace(/^\s*for\s+/i, '')
-            .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
-            .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
-            .replace(/[.!,;:]+$/, ''))
-        .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
-}
 let _heroSloganView = null;
 function _heroSlogansCurrent(view) {
     return _heroSloganView === view && view.page.classList.contains('active')
@@ -877,7 +850,6 @@ function _stopHeroSlogans(view) {
     clearTimeout(view.overdue);
     clearInterval(_heroQuipTimer);
     _heroQuipTimer = null;
-    startHeroRotation();
     const quip = view.page.querySelector('#hero-quip');
     if (quip) {
         if (quip.textContent !== HERO_FALLBACK_QUIPS[0]) quip.textContent = HERO_FALLBACK_QUIPS[0];
@@ -889,11 +861,12 @@ function _applyHeroSlogans(view, batch) {
     if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
         || batch.updated_at <= view.updatedAt || !Number.isSafeInteger(batch.next_at) || batch.next_at <= batch.updated_at) return false;
     // The API also sends authored arrays on ai:false. Only a real, dated batch can replace either line.
-    const words = _cleanAudiences(batch.audiences);
+    // 12-18: the hero no longer shows "Live streaming for {audience}" (the owner: "expand beyond Live"); only the quips change.
     const quips = Array.isArray(batch.quips) ? batch.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
-    if (!words.length && !quips.length) return false;
+    // A batch still counts (and dates the countdown) when it carries a usable audience, though the hero no longer shows it.
+    const audiences = Array.isArray(batch.audiences) && batch.audiences.some(a => typeof a === 'string' && a.trim() && a.length <= 60);
+    if (!audiences && !quips.length) return false;
     view.updatedAt = batch.updated_at;
-    if (words.length) startHeroRotation(words);
     if (quips.length) startHeroQuips(quips);
     startSloganCountdown(view, batch.next_at);
     return true;
@@ -1544,76 +1517,165 @@ async function loadHome() {
     startHomeRefresh(); // live grid + sections auto-update in real time
 }
 
-/* ── A glimpse of the feed (plan §V.1, the owner's #800) ──
-   The start of the network's public feed under Live Now, drawn by openvibe-shared's ov-home.js (OpenVibeHome.feed with
-   glimpse: four cards, no chips or endless loading). The script is asked for only when the section comes within 800 px
-   of the screen, so the first paint carries none of it. Show more opens the menu's Feed; a feed that does not answer
-   takes the section away.
-   11-23 (the owner: "should fade out really early and bring people to the actual feed menu rather than taking up a lot
-   of space on the home page"): a peek of two cards (four side by side on a wide screen) that fades out after about one
-   card; the button over the fade and a tap on the faded part open the menu's Feed (one button: the header's went, 11-23
-   night, so nothing says it twice). */
+/* ── A glimpse of the feed (plan §V.1, the owner's #800; 12-18 H1) ──
+   The newest few items of the network's public feed under Live Now, fetched as the section comes within 800 px of the
+   screen: 3 cards on a phone and 6 in two columns on a computer, newest first, each its own card from its own site. The
+   feed API pages are time stretches, so we follow a few pages until the cards are filled and never drop a card for
+   variety; the last item is the way into the menu's Feed. A feed that does not answer takes the section away. */
 let _feedGlimpseOn = false;
+const HOME_FEED_TIMEOUT_MS = 8000;
 function openHomeFeed() {
     if (window.OpenVibeNavbar && typeof OpenVibeNavbar.openSearch === 'function') { OpenVibeNavbar.openSearch('', 'feed'); return; }
     location.href = 'https://openvibe.network/feed';
+}
+function _homeFgUrl(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    try { const u = new URL(raw, 'https://openvibe.network'); return /^https?:$/.test(u.protocol) ? u.href : ''; } catch { return ''; }
+}
+function _homeFgHue(value) {
+    let h = 0; for (const ch of String(value || 'openvibe')) h = (h * 31 + ch.codePointAt(0)) % 360;
+    return h;
+}
+function _homeFgWhen(value) {
+    if (!value) return '';
+    if (typeof timeAgo === 'function') { try { const s = timeAgo(value); if (s) return s; } catch { /* fall back */ } }
+    const t = Date.parse(String(value)); if (!Number.isFinite(t)) return '';
+    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+    if (m < 60) return m <= 1 ? 'just now' : `${m} min ago`;
+    const h = Math.round(m / 60); if (h < 24) return `${h} h ago`;
+    const d = Math.round(h / 24); return d === 1 ? 'yesterday' : `${d} d ago`;
+}
+function _homeFgCard(item) {
+    const url = _homeFgUrl(item && item.url);
+    if (!url) return null;
+    const site = String((item && (item.site_name || item.label || item.site)) || 'OpenVibe').trim() || 'OpenVibe';
+    const kind = String((item && item.kind) || '').toLowerCase();
+    const title = String((item && item.title) || '').trim();
+    const body = String((item && item.text) || '').trim();
+    const card = document.createElement('a');
+    card.className = 'home-fg-card';
+    card.href = url;
+    const head = document.createElement('span'); head.className = 'home-fg-head';
+    const siteBox = document.createElement('span'); siteBox.className = 'home-fg-site';
+    const mark = document.createElement('span'); mark.className = 'home-fg-mark';
+    mark.style.setProperty('--h', String(_homeFgHue((item && item.site) || site)));
+    mark.setAttribute('aria-hidden', 'true');
+    const markName = site.replace(/^OpenVibe\.?\s*/i, '').trim() || site;
+    mark.textContent = markName.charAt(0).toUpperCase();
+    const name = document.createElement('span'); name.className = 'home-fg-site-name'; name.textContent = site;
+    siteBox.append(mark, name);
+    if (kind === 'live' && item && item.live_now) { const live = document.createElement('span'); live.className = 'home-fg-live'; live.textContent = 'LIVE'; siteBox.append(live); }
+    const when = _homeFgWhen(item && item.at);
+    head.append(siteBox);
+    if (when) { const time = document.createElement('span'); time.className = 'home-fg-time'; time.textContent = when; head.append(time); }
+    card.append(head);
+    const thumb = _homeFgUrl(item && item.media && item.media.thumb);
+    if (thumb && /^https:/i.test(thumb)) {
+        const media = document.createElement('span'); media.className = 'home-fg-media';
+        const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = thumb;
+        img.addEventListener('error', () => media.remove());
+        media.append(img); card.append(media);
+    }
+    const heading = document.createElement('strong'); heading.className = 'home-fg-title';
+    heading.textContent = title || body || `${site} on OpenVibe`;
+    card.append(heading);
+    if (title && body && body !== title) { const p = document.createElement('span'); p.className = 'home-fg-text'; p.textContent = body; card.append(p); }
+    const actor = item && item.actor && item.actor.name && !/^system$/i.test(String(item.actor.name)) ? String(item.actor.name) : '';
+    if (actor && actor.toLowerCase() !== site.toLowerCase()) { const by = document.createElement('span'); by.className = 'home-fg-by'; by.textContent = actor; card.append(by); }
+    return card;
+}
+async function _homeFgFetchJson(url, timeout) {
+    const ms = Math.max(250, Number(timeout) || HOME_FEED_TIMEOUT_MS);
+    const init = { credentials: 'omit', headers: { Accept: 'application/json' } };
+    let ctrl = null, timer = null;
+    if (typeof AbortController === 'function') { ctrl = new AbortController(); init.signal = ctrl.signal; }
+    const work = (async () => {
+        const r = await fetch(url, init);
+        if (!r || !r.ok) throw new Error('feed unavailable');
+        return await r.json();
+    })();
+    try {
+        return await Promise.race([
+            work,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => { try { if (ctrl) ctrl.abort(); } catch { /* */ } reject(new Error('feed timed out')); }, ms);
+            }),
+        ]);
+    } finally { if (timer) clearTimeout(timer); }
 }
 function loadHomeFeedGlimpse() {
     const section = document.getElementById('home-feed-glimpse');
     const list = document.getElementById('home-feed-glimpse-list');
     if (!section || !list || _feedGlimpseOn) return;
-    // The faded end of the peek is part of the way in: a tap below the clear cards opens the Feed, not the card under it.
-    if (!list.dataset.bound) {
-        list.dataset.bound = '1';
-        list.addEventListener('click', (e) => {
-            const cards = list.querySelector('.ovfd-list');
-            if (!cards || e.target.closest('.ovfd-more')) return;
-            const box = cards.getBoundingClientRect();
-            if (e.clientY > box.top + box.height * 0.55) { e.preventDefault(); e.stopPropagation(); openHomeFeed(); }
-        }, true);
-    }
-    const draw = () => {
-        if (_feedGlimpseOn || !window.OpenVibeHome || typeof OpenVibeHome.feed !== 'function') return;
-        _feedGlimpseOn = true;
-        // openvibe-shared 4.329.0 and later say they draw a glimpse; an older copy would draw the whole endless feed here.
-        if (OpenVibeHome.glimpse !== true) { section.hidden = true; return; }
+    _feedGlimpseOn = true;
+    const feedBase = 'https://openvibe.network/api/frame/feed';
+    const wideQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 700px)') : null;
+    const wanted = () => (wideQuery && wideQuery.matches) ? 6 : 3;
+    const seen = new Set(), got = [];
+    let cursor = null, pages = 0, done = false, loading = false, started = false;
+
+    const render = () => {
+        const want = wanted();
+        got.sort((a, b) => {
+            const ta = Date.parse(String((a && a.at) || '')), tb = Date.parse(String((b && b.at) || ''));
+            const fa = Number.isFinite(ta), fb = Number.isFinite(tb);
+            if (fa && fb) return tb - ta;
+            if (fa !== fb) return fa ? -1 : 1;
+            return 0;
+        });
+        const grid = document.createElement('div'); grid.className = 'home-fg-list';
+        for (const x of got.slice(0, want)) { const c = _homeFgCard(x); if (c) grid.append(c); }
+        if (!grid.children.length) { if (!got.length) section.hidden = true; return; }
+        const more = document.createElement('button'); more.type = 'button'; more.className = 'home-fg-more'; more.textContent = 'Open the feed';
+        more.addEventListener('click', openHomeFeed);
+        list.textContent = '';
+        list.classList.add('is-ready');
+        list.append(grid, more);
+        if (window.OpenVibeIcons) { try { OpenVibeIcons.mount(list); } catch { /* the marks stay letters */ } }
+    };
+
+    const loadMore = async () => {
+        if (loading || done || !started) return;
+        loading = true;
+        const deadline = Date.now() + HOME_FEED_TIMEOUT_MS;
         try {
-            OpenVibeHome.feed(list, {
-                // The cards stack in columns (home.css, 12-15): about two a column, 12 from 1500 px, 8 from 1100 px, 6 from
-                // 700 px; 2 stacked on a phone, where the peek fades early.
-                glimpse: (() => { const mq = (q) => !!(window.matchMedia && window.matchMedia(q).matches); return mq('(min-width: 1500px)') ? 12 : mq('(min-width: 1100px)') ? 8 : mq('(min-width: 700px)') ? 6 : 2; })(),
-                // 12-16 (the owner: "a better grid"): on a wide screen the cards pack like bricks (openvibe-shared 4.456.0
-                // o.masonry), the newest along the top row from left to right. CSS columns filled downwards, so the top row
-                // showed every other card and the newest sat stacked in the first column. Columns are 280 px or wider
-                // (a feed card under about 300 px drops its site badge, openvibe-shared's container rule); a
-                // phone keeps its two-card peek in one column.
-                masonry: !!(window.matchMedia && window.matchMedia('(min-width: 700px)').matches) && 280,
-                moreLabel: 'Open the feed',
-                onMore: openHomeFeed,
-                mountIcons: (scope) => { try { if (window.OpenVibeIcons) OpenVibeIcons.mount(scope); } catch { /* the marks stay letters */ } },
-                feedMissing: () => { section.hidden = true; },
-            });
-            // Cards taller than the peek's 380 px are cut there with a fade (home.css .is-cut), on a wide screen, as they come.
-            let marking = 0;
-            const markTall = () => {
-                marking = 0;
-                if (!(window.matchMedia && window.matchMedia('(min-width: 700px)').matches)) return;
-                list.querySelectorAll('.ovfd-list > :not(.is-cut)').forEach((c) => { if (c.scrollHeight > 400) c.classList.add('is-cut'); });
-            };
-            const soon = () => { if (!marking) marking = requestAnimationFrame(markTall); };
-            if (typeof MutationObserver === 'function') new MutationObserver(soon).observe(list, { childList: true, subtree: true });
-            list.addEventListener('load', soon, true);   // a picture that arrives makes its card taller without a DOM change
-        } catch { section.hidden = true; }
+            while (!done && pages < 4 && got.length < wanted()) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) { done = true; break; }
+                const url = `${feedBase}?limit=12${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+                let j = null;
+                try { j = await _homeFgFetchJson(url, Math.min(6000, remaining)); }
+                catch (err) { done = true; break; }
+                pages++;
+                const items = j && Array.isArray(j.items) ? j.items : [];
+                for (const x of items) {
+                    if (!x || !_homeFgUrl(x.url)) continue;
+                    const key = x.id != null ? `id:${x.id}` : `u:${x.url}|${x.at || ''}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key); got.push(x);
+                }
+                cursor = j && j.next_cursor != null && j.next_cursor !== '' ? String(j.next_cursor) : null;
+                if (!cursor) done = true;
+            }
+        } finally { loading = false; }
+        render();
     };
-    const load = () => {
-        if (window.OpenVibeHome) { draw(); return; }
-        let sc = document.querySelector('script[data-ov-home]');
-        if (!sc) { sc = document.createElement('script'); sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-home.js') : '/shared/ov-home.js'; sc.async = true; sc.dataset.ovHome = '1'; document.head.appendChild(sc); }
-        sc.addEventListener('load', draw, { once: true });
-        sc.addEventListener('error', () => { section.hidden = true; }, { once: true });
+
+    const onWidthChange = () => {
+        if (!started || !got.length) return;
+        if (got.length >= wanted() || done) render();
+        else loadMore();
     };
-    if (typeof IntersectionObserver !== 'function') { load(); return; }
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); load(); } }, { rootMargin: '800px 0px' });
+    const start = () => {
+        if (started) return;
+        started = true;
+        if (wideQuery && typeof wideQuery.addEventListener === 'function') wideQuery.addEventListener('change', onWidthChange);
+        else if (wideQuery && typeof wideQuery.addListener === 'function') wideQuery.addListener(onWidthChange);
+        loadMore();
+    };
+    if (typeof IntersectionObserver !== 'function') { start(); return; }
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); } }, { rootMargin: '800px 0px' });
     io.observe(section);
 }
 
@@ -1680,7 +1742,7 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, 'viewers watching', '/@' + encodeURIComponent(p.liveNow.username));
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2452,10 +2514,12 @@ function _homeTopicsApply() {
  * Live now"): the beating live dot and how many are watching; the words are for a screen reader.
  */
 function _liveWatching(s) { return Math.max(0, Number(s.total_viewer_count || s.viewer_count || 0) || 0); }
+function _liveAi(s) { return Math.max(0, Number(s.ai_viewer_count) || 0); }
 function _livePill(s) {
     const n = _liveWatching(s);
-    const words = `Live, ${n} watching`;
-    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b></span>`;
+    const ai = _liveAi(s);
+    const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
+    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
 }
 
 /**
@@ -2501,7 +2565,7 @@ function streamCardHTML(s, isLive) {
                 ${ovLabelChips(s)}
                 <div class="stream-card-streamer">
                     ${_avatarSpan(s.avatar_url, s.username, s.profile_color)}
-                    ${s.username || s.display_name ? `@<span${_ovNameAttr(s)}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
+                    ${s.username || s.display_name ? `<span${_ovNameAttr(s)}${s.username ? ` title="@${esc(s.username)}"` : ''}>${esc(s.display_name || s.username)}</span>` : 'Anonymous'}
                     ${endedAgo}
                 </div>
                 ${(isLive && s.description) ? `<div class="stream-card-desc" title="Click to expand" onclick="event.preventDefault();event.stopPropagation();this.classList.toggle('expanded')">${esc(s.description)}</div>` : ''}
@@ -2603,11 +2667,18 @@ function _updateLiveCard(card, s) {
     const pill = card.querySelector('.stream-card-live');
     if (pill) {
         const n = _liveWatching(s);
-        const words = `Live, ${n} watching`;
+        const ai = _liveAi(s);
+        const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
         pill.setAttribute('aria-label', words);
         pill.title = words;
         const vc = pill.querySelector('.stream-card-vcount');
         if (vc) vc.textContent = ovNumber(n);
+        let aiEl = pill.querySelector('.stream-card-ai');
+        if (ai > 0) {
+            if (!aiEl) { aiEl = document.createElement('span'); aiEl.className = 'stream-card-ai'; pill.appendChild(aiEl); }
+            const aiText = `· ${ovNumber(ai)} AI`;
+            if (aiEl.textContent !== aiText) aiEl.textContent = aiText;
+        } else if (aiEl) aiEl.remove();
     }
     const up = card.querySelector('.stream-card-uptime');
     if (up && s.started_at) { up.innerHTML = `<i class="fa-solid fa-clock"></i> ${formatUptime(s.started_at)}`; up.dataset.since = s.started_at; }
@@ -3116,12 +3187,12 @@ function _renderHomeStar(data) {
         </div>
         <div class="star-card-border">
             <div class="star-card${isLive ? ' is-live' : ''}">
+                ${isLive ? '<span class="star-live-pill">LIVE</span>' : ''}
                 <div class="star-petals" aria-hidden="true"><span>🌸</span><span>🌸</span><span>✨</span><span>🌸</span><span>✨</span><span>🌸</span></div>
                 <div class="star-avatar-wrap">
                     <div class="star-avatar-glow" aria-hidden="true"></div>
                     <div class="star-avatar-ring" aria-hidden="true"></div>
                     <a class="star-avatar" href="${esc(path)}" onclick="return handleLinkClick(event, '${esc(path)}')" style="${s.profile_color ? `background:${esc(s.profile_color)}` : ''}">${avatar}</a>
-                    ${isLive ? '<span class="star-live-pill">LIVE</span>' : ''}
                     <span class="star-badge"><i class="fa-solid fa-star" aria-hidden="true"></i> Star</span>
                 </div>
                 <div class="star-body">

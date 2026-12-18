@@ -26,10 +26,10 @@ const html = render({
 assert.ok(!html.includes('…') && !html.includes('...'), 'no dots at the end of anything');
 assert.ok(html.includes('Spending time with the people you love'), 'the whole topic');
 assert.ok(html.includes('<strong>You choose how long you stay</strong>'), "the take's headline");
-assert.ok(html.includes('<q>You want to choose how long you spend with someone.</q>'), 'their own words');
-const shrimp = /<q>([^<]*)<\/q>/g;
-const quotes = [...html.matchAll(shrimp)].map((m) => m[1]);
-assert.ok(quotes[1].length <= 240 && long.startsWith(quotes[1]) && /^[,.;!?]/.test(long.slice(quotes[1].length)), 'a long quote ends where a clause ends: ' + quotes[1]);
+assert.ok(!html.includes('<q>'), 'the small take card shows the headline, not a quote paragraph');
+const cardHeads = [...html.matchAll(/<a class="digest-topic-row digest-take-card" href="[^"]*"><span class="digest-topic-chip[^>]*>[^<]*<\/span><strong>([^<]*)<\/strong><small>[^<]*<\/small><\/a>/g)].map((m) => m[1]);
+assert.strictEqual(cardHeads.length, 2, 'one small card a take');
+assert.ok(cardHeads[1].length <= 140 && long.startsWith(cardHeads[1]) && /^[,.;!?]/.test(long.slice(cardHeads[1].length)), 'a long headline falls back to their words, ending where a clause ends: ' + cardHeads[1]);
 assert.ok(/class="digest-new-more is-wide"[^>]*>\+4</.test(html), 'three faces and +4 for the rest');
 assert.ok(!/is-narrow/.test(html), 'three faces need no phone count');
 // Five faces (12-11): a phone shows three and the count of the rest for its width; the wide count stays for a computer.

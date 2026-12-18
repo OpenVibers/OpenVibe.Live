@@ -68,6 +68,11 @@ class RTMPServer extends EventEmitter {
         });
     }
 
+    // node-media-server 2.7.4 can construct its objects before the TCP bind succeeds. Check the listener.
+    hasIngestListener() {
+        return this.nms?.nrs?.tcpServer?.listening === true;
+    }
+
     start() {
         if (!NodeMediaServer) {
             console.warn('[RTMP] node-media-server not available, RTMP disabled');

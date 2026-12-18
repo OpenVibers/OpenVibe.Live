@@ -58,7 +58,7 @@ for (const f of fs.readdirSync(jsDir).filter((x) => x.endsWith('.js'))) {
 }
 assert.deepStrictEqual(bare, [], `a Shared script set bare (use ov.url): ${bare.join(', ')}`);
 for (const u of used) assert.ok(listed.has(u), `${u} is loaded by public/js but not in SHARED_LOADED (server/web/assets.js)`);
-assert.ok(used.has('/shared/ov-home.js'), 'the home feed glimpse loads ov-home.js through ov.url');
+assert.ok(!used.has('/shared/ov-home.js'), 'the home feed glimpse fetches the feed itself now, no Shared ov-home loader');
 
 fs.rmSync(base, { recursive: true, force: true });
 console.log('shared urls: the Shared files public/js loads carry their hash (manifest + ov.url), none bare');

@@ -23,7 +23,7 @@ const { _chatEventOf } = new Function('window', `${src.slice(start, end)}; retur
 const live = _chatEventOf({ id: 7, message_type: 'system', message: '\u{1F534} moosely is live. Share the stream: https://openvibe.live/@moosely',
     metadata: JSON.stringify({ kind: 'live_link', url: 'https://openvibe.live/@moosely' }), timestamp: '2026-11-07T09:03:00Z' });
 assert.deepStrictEqual({ kind: live.kind, name: live.name, url: live.url, key: live.key },
-    { kind: 'live', name: 'moosely', url: 'https://openvibe.live/@moosely', key: 'live:moosely' });
+    { kind: 'live', name: 'moosely', url: 'https://openvibe.live/@moosely', key: 'live-row:7' });
 
 // The stream's picture for the card's preview (register #812): Live's own /api/thumbnails/<name> only.
 const pic = (thumb) => _chatEventOf({ message_type: 'system', message: 'x', metadata: { kind: 'live_link', url: 'https://openvibe.live/@moosely', thumb } }).thumb;
@@ -37,7 +37,27 @@ const old = _chatEventOf({ message_type: 'system', message: '\u{1F534} AmberFier
 assert.strictEqual(old.kind, 'live'); assert.strictEqual(old.name, 'AmberFieraGames37');
 
 const fromMeta = _chatEventOf({ message_type: 'system', message: 'something else', metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One' } });
-assert.strictEqual(fromMeta.name, 'iZoR_One', 'the name comes from the link when the text is not the usual one');
+assert.strictEqual(fromMeta.name, 'Someone', 'a person is never read back out of the link (audit D)');
+const SUBJ = 'usr_0123456789ABCDEFGHJKMNPQRS';
+// The two real producer payloads (02:37): Live posts as OpenVibe.Live and stamps the
+// STREAMER in metadata. The sender's own subject/name must never be read as the streamer's.
+const SYS_SUBJ = 'usr_0123456789ABCDEFGHJKMNPQRT';
+const producerPayload = (extra) => ({ message_type: 'system', username: 'OpenVibe.Live', sender_subject_id: SYS_SUBJ,
+    message: '\u{1F534} Izo R is live. Share the stream: https://openvibe.live/@iZoR_One',
+    metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One', name: 'Izo R', username: 'iZoR_One', streamer_subject: SUBJ, ...extra } });
+const fromChannel = _chatEventOf(producerPayload({}));       // live-events.js postLiveLink
+const fromGlobal = _chatEventOf(producerPayload({ is_global: true })); // live-global.js post
+for (const [label, ev] of [['channel producer', fromChannel], ['global producer', fromGlobal]]) {
+    assert.strictEqual(ev.name, 'Izo R', `${label}: the name is the streamer's`);
+    assert.strictEqual(ev.username, 'iZoR_One', `${label}: the username is the streamer's`);
+    assert.strictEqual(ev.subject, SUBJ, `${label}: the subject is the STREAMER's, not the sender's`);
+    assert.strictEqual(ev.key, `live-subj:${SUBJ}`, `${label}: cards fold by verified streamer identity`);
+}
+const sameNameOther = _chatEventOf({ ...producerPayload({}), metadata: { kind: 'live_link', url: 'https://openvibe.live/@other', name: 'Izo R', username: 'other_one', streamer_subject: SYS_SUBJ } });
+assert.notStrictEqual(sameNameOther.key, fromChannel.key, 'two people with the same display name keep separate cards');
+const legacyMeta = _chatEventOf({ message_type: 'system', username: 'OpenVibe.Live', message: 'x', metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One', name: 'Izo R', username: 'iZoR_One' } });
+assert.strictEqual(legacyMeta.key, 'live-user:izor_one', 'a pre-subject producer row folds by its stamped username');
+assert.strictEqual(legacyMeta.subject, null, 'no subject is invented for a legacy row');
 
 const rd = _chatEventOf({ message_type: 'system', message: '\u{1F4F0} goosely: “Second McDoanld\'s Run: Bug Fix Later” at https://openvibe.live/rundown/e/2891',
     metadata: { rundown_episode: 2891, url: 'https://openvibe.live/rundown/e/2891' } });
@@ -63,7 +83,10 @@ assert.ok(/showTime = !!opts\.isGlobal \|\| !!chatSettings\.showTimestamps/.test
 assert.ok(/_CHAT_EV_FOLD_MS/.test(card) && /\$\{when\.text\} · again/.test(card), 'the same person within 15 minutes updates the card');
 // One row a card (the owner, 2026-11-10: the cards took more room than the messages around them).
 assert.ok(/line\.appendChild\(meta\)/.test(card), 'the time is on the line, not under it');
-assert.ok(/face\.src = `https:\/\/openvibe\.network\/avatar\/\$\{encodeURIComponent\(ev\.name\)\}\?s=64`/.test(card) && /face\.onerror = \(\) => face\.remove\(\)/.test(card), "the streamer's picture, and the live dot where there is none");
+assert.ok(/\/avatar\/u\/\$\{ev\.subject\}\?s=64/.test(card), "the streamer's picture by subject first (audit B)");
+assert.ok(!/encodeURIComponent\(ev\.username \|\| ev\.name\)/.test(card), 'a display name never looks up an avatar (02:51)');
+assert.ok(/ev\.username && \/\^\[A-Za-z0-9_\]\{2,32\}\$/.test(card), 'the username fallback needs the stamped username; legacy rows keep the live dot');
+assert.ok(/whoEl\.textContent = ev\.name/.test(src) && /ctaEl\.href = ev\.url/.test(src) && /pic\.src = ev\.thumb/.test(src), 'folding by stable subject refreshes name, Watch link and thumbnail after a rename');
 assert.ok(!/chat-ev-copy/.test(src), 'no copy button: the link has its own menu');
 const evCss = src.slice(src.indexOf('function _chatEvCss('), src.indexOf('function _chatEvTime('));
 assert.ok(/\.chat-ev\{[^}]*flex-shrink:0;[^}]*min-height:36px;margin:6px 0;/.test(evCss), 'a row the height of a message, 6 px from its neighbours, never squeezed by the flex list');
@@ -83,6 +106,10 @@ assert.deepStrictEqual({ kind: vod.kind, name: vod.name, title: vod.title, lengt
     { kind: 'vod', name: 'Maticus', title: 'Robot rally: the final', length: '1h 02m', url: 'https://openvibe.live/vod/501' });
 const vodWords = _chatEventOf({ message_type: 'system', message: '\u{1F4FC} ana saved a broadcast: “Cooking” (12 min) at https://openvibe.live/vod/77' });
 assert.deepStrictEqual([vodWords.kind, vodWords.title, vodWords.length], ['vod', 'Cooking', '12 min']);
+const vodResumed = _chatEventOf({ id: 10, message_type: 'system', message: '\u{1F4FC} Maticus saved a broadcast: “Robots” (1h 30m) at https://openvibe.live/vod/801',
+    metadata: { kind: 'vod_link', url: 'https://openvibe.live/vod/801', vod_id: 801, title: 'Robots', duration: 5400, recording_id: 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W', parts: 3, resumed: 2 } });
+assert.deepStrictEqual([vodResumed.resumed, vodResumed.seconds, vodResumed.vodId], [2, 5400, 801]);
+assert.ok(/saved a broadcast · resumed \$\{ev\.resumed\}×/.test(src), 'the saved-broadcast card names how many times the stream resumed');
 assert.strictEqual(_chatEventOf({ message_type: 'system', message: '\u{1F4FC} x saved a broadcast: “y” (2 min) at https://evil.example/vod/1' }), null, 'another site is never a card link');
 
 console.log('chat event cards: ok');

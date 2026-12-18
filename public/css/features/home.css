@@ -173,15 +173,6 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .streamer-group-stream.is-live .streamer-group-stream-thumb { box-shadow: 0 0 0 2px #ef4444; border-radius: 8px; }
 .streamer-group-stream-title { font-size: 0.88rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .streamer-group-stream-time { font-size: 0.75rem; }
-.hero-rotate {
-    display: inline-block;
-    opacity: 0;
-    transform: translateY(6px);
-    transition: opacity var(--ov-dur-3, 0.35s) var(--ov-ease-out, ease), transform var(--ov-dur-3, 0.35s) var(--ov-ease-out, ease);
-    color: var(--accent);
-    font-weight: 650;
-    white-space: nowrap;
-}
 .hero-float-title { font-size: .75rem; font-weight: 650; color: #fff; line-height: 1.2; overflow: hidden;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; text-shadow: 0 1px 3px rgba(0,0,0,0.8); }
 .hero-float-badge {
@@ -322,18 +313,14 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 #page-home .digest-avatar--initial { display: inline-grid; place-items: center; font-size: .75rem; font-weight: 800; color: var(--text-primary); }
 #page-home .digest-section { margin-top: 11px; padding-top: 9px; border-top: 1px solid var(--border); }
 #page-home .digest-section h3 { margin: 0 0 6px; font-size: .76rem; font-weight: 800; color: var(--text-secondary); }
-/* 12-11 (the owner: "improve the layout … how it's even listed, and avoid those dots at the end … show a little more
-   info"): a row is the person, then the topic and when, the take's headline and their own words, all wrapped whole. */
-#page-home .digest-topic-row { min-height: 49px; display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: start; gap: 10px; padding: 9px 6px; margin: 0 -6px; color: var(--text-primary); text-decoration: none; border-radius: 10px; transition: background-color .16s ease; }
-#page-home .digest-topic-row + .digest-topic-row { border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent); border-radius: 0 0 10px 10px; }
-#page-home .digest-topic-row:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
-#page-home .digest-topic-row > .digest-avatar { width: 32px; height: 32px; margin-top: 1px; }
-#page-home .digest-topic-body { min-width: 0; display: grid; gap: 4px; }
-#page-home .digest-topic-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-#page-home .digest-topic-top small { color: var(--text-muted); font-size: .75rem; }
-#page-home .digest-topic-body strong { font-size: .86rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
-#page-home .digest-topic-body q { display: block; color: var(--text-secondary); font-size: .8rem; font-style: italic; line-height: 1.45; overflow-wrap: anywhere; quotes: '\201C' '\201D'; }
-#page-home .digest-topic-row:hover, #page-home .digest-person-actions a:hover { color: var(--accent); }
+/* 12-18 H2 (the owner: the takes were a tall indented column): each person's row stays compact (face, name, line,
+   play + Rundown), with their takes as small cards in one horizontal row under it: topic chip, headline (two lines),
+   when. No indented rule line; 12 px inside and between cards, 16 px between people. */
+#page-home .digest-take-card { min-height: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 12px; margin: 0; color: var(--text-primary); text-decoration: none; border: 1px solid var(--border); border-radius: 12px; background: color-mix(in srgb, var(--bg-tertiary, var(--bg-secondary)) 55%, transparent); transition: background-color .16s ease, border-color .16s ease; }
+#page-home .digest-take-card:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 6%, var(--bg-tertiary, var(--bg-secondary))); }
+#page-home .digest-take-card strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .82rem; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
+#page-home .digest-take-card small { margin-top: auto; color: var(--text-muted); font-size: .72rem; line-height: 1.2; }
+#page-home .digest-take-card:hover, #page-home .digest-person-actions a:hover { color: var(--accent); }
 #page-home .digest-topic-chip { max-width: 100%; flex: 0 1 auto; padding: 2px 8px; border-radius: 999px; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; font-size: .75rem; font-weight: 700; background: color-mix(in srgb, var(--accent) 15%, var(--bg-tertiary)); color: var(--accent); }
 #page-home .digest-topic-chip--games, #page-home .digest-topic-chip--gaming { background: color-mix(in srgb, #aa79fa 16%, var(--bg-tertiary)); color: #aa79fa; }
 #page-home .digest-topic-chip--tech { background: color-mix(in srgb, #48bcb4 16%, var(--bg-tertiary)); color: #238e88; }
@@ -376,7 +363,8 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 }
 @media (min-width: 521px) { #page-home .digest-new-more.is-narrow { display: none; } }
 @media (pointer: coarse) {
-    #page-home .digest-topic-row, #page-home .digest-person { min-height: 44px; }
+    #page-home .digest-take-card, #page-home .digest-person { min-height: 44px; }
+    #page-home .digest-take-more { min-height: 44px; }
     #page-home .digest-person-actions a { width: 44px; height: 44px; }
     #page-home .digest-new-faces a { min-width: 32px; min-height: 32px; display: grid; place-items: center; }
 }
@@ -662,14 +650,36 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 @media (max-width: 640px) {
     .hero-stats { min-height: 182px; }
 }
-.hero-rotate-wrap { display: inline; }
 .hero-tagline { text-wrap: balance; overflow-wrap: break-word; }
+/* 12-18 (the owner: "Update and expand beyond Live"): what else OpenVibe is, under the go-live promise. Each word is its
+   own site in its own colour (the network home's words, the same order); Live is marked as the one you are on. */
+.hero-net {
+    display: flex; flex-wrap: wrap; justify-content: center; align-items: baseline; gap: 2px 13px;
+    margin: 8px auto 2px; max-width: 660px;
+    font-size: clamp(0.98rem, 1.6vw, 1.1rem); font-weight: 760; letter-spacing: .01em; line-height: 1.55;
+}
+.hero-net a, .hero-net b {
+    color: color-mix(in oklab, var(--c) 78%, #fff); text-decoration: none; border-radius: 6px; padding: 2px 1px;
+    background: none;   /* not the site's gradient link underline: only Live, the page you are on, is underlined */
+    text-shadow: 0 1px 12px rgba(0, 0, 0, .55);
+    transition: color var(--ov-dur-2, .2s) var(--ov-ease-out, ease), transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease);
+}
+.hero-net a:hover { color: var(--c); transform: translateY(calc(-1px * var(--ov-move, 1))); }
+.hero-net a:focus-visible { outline: 2px solid var(--c); outline-offset: 2px; }
+.hero-net .hn-here { position: relative; color: var(--c); }
+.hero-net .hn-here::before {
+    content: ""; position: absolute; left: 1px; right: 6px; bottom: 0; height: 2px; border-radius: 2px;
+    background: var(--c); box-shadow: 0 0 10px var(--c);
+}
+.hero-net .hn-more {
+    padding: 1px 11px; border-radius: 999px; color: #fff; text-shadow: none; font-weight: 800;
+    background: linear-gradient(90deg, #8b5cf6, #ff4d6d);
+    box-shadow: 0 4px 16px -6px #ff4d6d;
+}
+@media (pointer: coarse) { .hero-net a, .hero-net b { padding: 7px 1px; } }
+@media (max-width: 760px) { .hero-net { gap: 0 11px; max-width: 23rem; font-size: 1rem; margin-top: 10px; } }
 @media (max-width: 760px) {
     .hero-tagline { font-size: clamp(1.15rem, 6vw, 1.7rem); line-height: 1.25; }
-    /* Its own box on phones too, wrapping inside the line (2026-11-19): as display:inline every new word was a new paint
-       of the tagline's text, and with the glow's shadow it outgrew the first paint, so the browser called the 3rd or
-       6th second the largest paint (lab: LCP 4.6 s at 390, 0.8 s as its own box; field p95 4.9 s on phones). */
-    .hero-rotate { display: inline-block; white-space: normal; max-width: 100%; }
 }
 .hero-stats { margin-bottom: 8px; }
 @media (max-width: 380px) { .hero-stats { min-height: 224px; } }
@@ -1722,69 +1732,49 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* Since you were here on a wide screen: the people fill the row in columns instead of leaving the right half empty
    (2026-11-11); since 12-15 there is one section, Who was on, and its list does that (.digest-on-list). */
 
-/* A glimpse of the feed (plan §V.1; app-home.js loadHomeFeedGlimpse, openvibe-shared OpenVibeHome.feed glimpse): its
-   height is held while ov-home.js comes, so nothing below it jumps; on a wide screen the cards sit side by side. */
+/* A glimpse of the feed on the home (plan §V.1; app-home.js loadHomeFeedGlimpse, 12-18 H1): 3 cards on a phone and
+   6 in two columns on a computer, newest first, each its own site card, then the way into the menu's Feed. Its height is
+   held while the feed comes so nothing below it jumps. */
 .home-feed-glimpse { margin: 4px 0 28px; }
 .home-feed-glimpse[hidden] { display: none; }
 .home-feed-glimpse-list { min-height: 240px; }
-.home-feed-glimpse-list.ovfd { min-height: 0; }
-/* 11-23 (the owner: "fade out really early and bring people to the actual feed menu"): a peek, not a page. The cards fade
-   out after about one card's top and one "Open the feed" sits on the fade (the menu's Feed holds the rest).
-   11-23 night (the owner, desktop: "this looks retarded"): the menu's feed is a 720 px column (ov-home.js .ovfd), which
-   squeezed four cards into the middle of the home's row and clipped the last; its empty filter row drew a grey bar.
-   Here the peek takes the row's whole width, a column per card (4 from 1100 px, 3 from 700 px, app-home.js), no bar. */
-.home-feed-glimpse-list.ovfd { max-width: none; margin-inline: 0; }
-.home-feed-glimpse-list .ovfd-chips { display: none; }
-.home-feed-glimpse-list .ovfd-list {
-    max-height: 340px; overflow: hidden; cursor: default;
-    -webkit-mask-image: linear-gradient(to bottom, #000 38%, transparent 94%);
-    mask-image: linear-gradient(to bottom, #000 38%, transparent 94%);
+.home-feed-glimpse-list.is-ready { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+.home-fg-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.home-fg-list > * { min-width: 0; }
+.home-fg-card {
+    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+    padding: 12px; border-radius: 14px; border: 1px solid var(--border);
+    background: var(--bg-card); color: var(--text-primary); text-decoration: none;
+    transition: border-color .15s, background-color .15s;
 }
-.home-feed-glimpse-list .ovfd-list > * { min-width: 0; }
-.home-feed-glimpse-list .ovfd-post > .ovfd-card { min-width: 0; width: auto; }
-.home-feed-glimpse-list .ovfd-more { position: relative; z-index: 1; margin: -64px auto 0; display: flex; justify-content: center; }
-/* 12-12 (the owner's shot: the pill covered the middle cards): on a wide screen the peek is one whole row, so nothing fades
-   and the pill sits under the row, never on it. */
-.home-feed-glimpse-list .ovfd-glimpse-more {
-    width: auto; min-width: 0; padding-inline: 22px; border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 20%, var(--bg-primary));
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-primary) 70%, transparent);
+.home-fg-card:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: var(--bg-hover, var(--bg-card)); }
+.home-fg-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.home-fg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.home-fg-site { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.home-fg-mark {
+    flex: none; width: 24px; height: 24px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: hsl(var(--h, 215) 62% 45%); color: #fff; font-size: .72rem; font-weight: 800;
 }
-.home-feed-glimpse-list .ovfd-glimpse-more:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-primary)); }
-/* 12-15 (the owner, a 1550 px screen: "WASTED EMPTY SPACE", "more content within the feed if enough space for it and
-   consider stackability and maybe allow a lil bigger height"): cards of 83 to 427 px in one row left holes under the short
-   ones. The cards stack now, each under the one above in its column (CSS columns), twice as many of them, and the
-   peek may run taller before it fades into "Open the feed". */
+.home-fg-site-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .82rem; font-weight: 700; color: var(--text-primary); }
+.home-fg-live { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--live-red-fill); color: #fff; font-size: .62rem; font-weight: 800; letter-spacing: .04em; }
+.home-fg-time { flex: none; font-size: .75rem; color: var(--text-muted); }
+.home-fg-media { display: block; overflow: hidden; border-radius: 10px; background: var(--bg-tertiary); aspect-ratio: 16 / 9; }
+.home-fg-media img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.home-fg-title { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; font-size: .95rem; line-height: 1.35; font-weight: 700; color: var(--text-primary); }
+.home-fg-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .83rem; line-height: 1.45; color: var(--text-secondary); }
+.home-fg-by { font-size: .76rem; color: var(--text-secondary); }
+.home-fg-more {
+    align-self: center; display: inline-flex; align-items: center; justify-content: center;
+    min-height: 44px; padding: 0 22px; border-radius: 999px; cursor: pointer; font: inherit; font-size: .87rem; font-weight: 700;
+    color: var(--text-primary); background: color-mix(in srgb, var(--accent) 20%, var(--bg-primary));
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.home-fg-more:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-primary)); }
+.home-fg-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (min-width: 700px) {
-    .home-feed-glimpse-list .ovfd-list {
-        display: block; columns: 3 220px; column-gap: 14px;
-        max-height: 600px; overflow: hidden;
-        -webkit-mask-image: linear-gradient(to bottom, #000 80%, transparent 100%);
-        mask-image: linear-gradient(to bottom, #000 80%, transparent 100%);
-    }
-    .home-feed-glimpse-list .ovfd-list > * { break-inside: avoid; margin: 0 0 14px; }
-    .home-feed-glimpse-list .ovfd-more { margin: 8px 0 0; justify-content: flex-end; }
+    .home-fg-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
 }
-@media (min-width: 1100px) { .home-feed-glimpse-list .ovfd-list { columns: 4 220px; } }
-/* 12-15 (the owner: "utilize this space better by letting taller items fade out and get cut off so theres more content
-   in this feed and its nicer looking and better preview"; "Open the feed: improve button design, adjust positioning and
-   make it more content aware so it fits"): a card taller than 380 px stops there and fades (app-home.js marks it
-   is-cut), so the columns hold more cards; the way in is the header's action, like every section's See all, and the pill
-   under the columns goes. A phone keeps its two-card peek with the pill on the fade. */
-.home-feed-open { display: none; }
-@media (min-width: 700px) {
-    .home-feed-open { display: inline-flex; }
-    .home-feed-glimpse-list .ovfd-more { display: none; }
-    .home-feed-glimpse-list .ovfd-list > .is-cut { max-height: 380px; overflow: hidden;
-        -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent); mask-image: linear-gradient(to bottom, #000 72%, transparent); }
-}
-@media (min-width: 1500px) { .home-feed-glimpse-list .ovfd-list { columns: 5 220px; max-height: 640px; } }
-/* 12-16 (the owner: "a better grid"): with openvibe-shared's packed grid (app-home.js masonry: 280) the cards sit like
-   bricks, the newest along the top row, and the columns above stay only as the fallback for a browser without
-   ResizeObserver. Shared's grid rules win over the columns by specificity; here the peek only keeps its height and fade,
-   and a card cut at 380 px (is-cut) is measured after its cut, so the next card sits right under it. Shared's
-   14 px gaps run both ways (its row spans count them), so nothing here overrides them. */
 
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
    one is live (server/seo/pages.js _liveGrid), and home-tour.css, which styles the pill, loads without blocking: without
@@ -1889,15 +1879,15 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 #page-home .digest-summary > a.digest-bit:hover, #page-home .digest-summary > a.digest-bit:focus-visible { background: color-mix(in srgb, var(--accent) 18%, var(--bg-tertiary, var(--bg-secondary))); border-color: var(--accent); translate: 0 -1px; }
 @media (pointer: coarse) { #page-home .digest-summary > a.digest-bit { min-height: 36px; } }
 
-/* Who was on, each with what they talked about under them (12-15, the owner: "seems like we could refine and combine
-   these sections": the talk and the people were two lists side by side, the same faces in both). One block a person;
-   their takes indented under their line, no second face. Wide: the blocks two a row where they fit. */
+/* Who was on, each compact row with their takes in one horizontal row of small cards under it (12-18 H2). The
+   streamer list is one or more columns on a wide screen; 16 px between people, 12 px between small cards, no indent. */
 #page-home .digest-on { grid-column: 1 / -1; }
-#page-home .digest-on-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 4px 22px; align-items: start; }
+#page-home .digest-on-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 16px; align-items: start; }
 #page-home .digest-who { min-width: 0; }
-#page-home .digest-takes { margin: 0 0 6px 38px; display: grid; gap: 2px; }
-#page-home .digest-takes .digest-topic-row { grid-template-columns: minmax(0, 1fr); min-height: 0; padding: 7px 8px; margin: 0 -8px; border-left: 2px solid color-mix(in srgb, var(--accent) 30%, transparent); border-radius: 0 10px 10px 0; }
-#page-home .digest-takes .digest-topic-row + .digest-topic-row { border-top: 0; border-radius: 0 10px 10px 0; }
+#page-home .digest-takes { margin: 12px 0 0; display: grid; gap: 12px; }
+#page-home .digest-take-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+#page-home .digest-take-more { justify-self: start; display: inline-flex; align-items: center; min-height: 30px; padding: 0 12px; border-radius: 999px; font-size: .78rem; font-weight: 750; color: var(--accent); text-decoration: none; background: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary)); border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent); }
+#page-home .digest-take-more:hover { background: color-mix(in srgb, var(--accent) 20%, var(--bg-tertiary)); }
 
 /* A section header's sentence on a phone (12-11, the owner on Star of OpenVibe: "who actua showed up … missing letter"):
    it took the whole width plus its 34 px indent, so each line's last 34 px were outside the section and cut. It takes

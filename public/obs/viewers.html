@@ -43,6 +43,8 @@ body.font-mono .n { font-weight: 700; letter-spacing: -.02em; }
 body.no-outline .vc { text-shadow: none; }
 .n { font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
 .word { font-size: .5em; font-weight: 600; opacity: .9; letter-spacing: .02em; }
+.ai { font-size: .42em; font-weight: 700; opacity: .9; letter-spacing: .02em; white-space: nowrap; }
+.ai[hidden] { display: none; }
 .name { font-size: .5em; font-weight: 600; opacity: .9; }
 .live { font-size: .42em; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; opacity: .9; }
 /* A place's logo on a tile in the brand's colour, like an app icon. */
@@ -90,6 +92,7 @@ body.no-outline .vc { text-shadow: none; }
         twitch: { bg: '#9146ff', ink: '#fff', brand: 'twitch' },
         kick: { bg: '#53fc19', ink: '#000', brand: 'kick' },
         youtube: { bg: '#ff0000', ink: '#fff', brand: 'youtube' },
+        ai: { bg: '#6d28d9', ink: '#fff', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 14h.01M15 14h.01M9 17.5h6"/></svg>' },
         robotstreamer: { bg: '#1f2a44', ink: '#fff', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 14h.01M15 14h.01M9 17.5h6"/></svg>' },
         custom: { bg: '#334155', ink: '#fff', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2.5"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/></svg>' },
     };
@@ -142,12 +145,15 @@ body.no-outline .vc { text-shadow: none; }
         root.classList.toggle('is-off', !live);
         const places = live ? (data.places || []) : [];
         const total = live ? Number(data.total) || 0 : 0;
+        const ai = places.reduce((n, p) => n + (p.key === 'ai' ? (Number(p.count) || 0) : 0), 0);
         const next = JSON.stringify([live, show, places.map((p) => [p.key, p.name, p.count == null])]);
         if (next === shape) {
             setNumber('total', total);
             for (const p of places) if (p.count != null) setNumber(`p:${p.key}:${p.name}`, Number(p.count) || 0);
             const w = root.querySelector('.word[data-total]');
             if (w) w.textContent = words(total, show === 'platforms');
+            const a = root.querySelector('.ai[data-ai]');
+            if (a) { a.textContent = ai > 0 ? `· ${fmt(ai)} AI` : ''; a.hidden = !(ai > 0); }
             return;
         }
         shape = next;
@@ -164,6 +170,8 @@ body.no-outline .vc { text-shadow: none; }
             if (logos) { const m = document.createElement('span'); m.className = 'ov-mark mark-only'; m.dataset.size = String(Math.round(size * 0.95)); r.appendChild(m); }
             r.appendChild(number('total', total));
             if (label) { const w = text('word', words(total, false)); w.dataset.total = '1'; r.appendChild(w); }
+            if (ai > 0) { const a = text('ai', `· ${fmt(ai)} AI`); a.dataset.ai = '1'; r.appendChild(a); }
+            else { const a = text('ai', ''); a.dataset.ai = '1'; a.hidden = true; r.appendChild(a); }
             root.appendChild(r);
         } else {
             root.classList.add('platforms');
@@ -179,6 +187,8 @@ body.no-outline .vc { text-shadow: none; }
             t.className = 'row total';
             t.appendChild(number('total', total));
             if (label) { const w = text('word', words(total, true)); w.dataset.total = '1'; t.appendChild(w); }
+            if (ai > 0) { const a = text('ai', `· ${fmt(ai)} AI`); a.dataset.ai = '1'; t.appendChild(a); }
+            else { const a = text('ai', ''); a.dataset.ai = '1'; a.hidden = true; t.appendChild(a); }
             root.appendChild(t);
         }
         if (window.OVMark && typeof window.OVMark.mount === 'function') { try { window.OVMark.mount(root); } catch (_) { /* its observer draws it */ } }

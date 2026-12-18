@@ -284,6 +284,7 @@ async function _channelSectionMeta(username, section, page, identity) {
         title: `${name} — ${title}, page ${page} | ${SITE_NAME}`, description: `Browse ${name}'s ${title.toLowerCase()} on ${SITE_NAME}.`,
         canonicalPath, robots: page > 1 && !rows.length ? 'noindex,follow' : 'index,follow',
         jsonLd: ld, snapshot, standalone: true, cacheTtlMs: CHANNEL_CACHE_MS,
+        feeds: channelFeedLinks(acct.username, section, name),
     };
 }
 const CHANNEL_MAX_PAGE = 500;
@@ -442,6 +443,7 @@ async function _channelMeta(username, page = 1, identity) {
         // The live picture's shape (streaming/live-shape.js): the player box starts in it, so a portrait stream does not
         // lay the page out again a few seconds in (2026-11-28: the chat moved 238 px on phones).
         playerShape: page === 1 && liveNow && !acct.banned ? require('../streaming/live-shape').liveShape(liveNow.thumbnail_url) : null,
+        feeds: acct.banned ? null : channelFeedLinks(acct.username, 'videos', name),
         // The channel's own data starts with the page too (CHANNEL_EARLY), and an offline channel's picture with it.
         channelEarly: page === 1 && !acct.banned,
         channelSubject: identity?.subject,
@@ -765,7 +767,23 @@ async function _listMeta(slug, label, description, itemsFn, { page = 1 } = {}) {
         image: shareCard(LIST_CARDS[slug] || 'live'), ogType: 'website', robots: 'index,follow',
         jsonLd: [list, _breadcrumb([{ name: 'Home', url: '/' }, { name: label, url: basePath }, ...(page > 1 ? [{ name: `Page ${page}`, url: selfPath }] : [])])],
         snapshot,
+        ...(LIST_FEEDS.has(slug) ? { feeds: listFeedLinks(slug, label) } : {}),
     };
+}
+
+// RSS/Atom discovery links for the public listings (server/seo/feeds.js serves the matching XML).
+const LIST_FEED_PATHS = { content: ['/feed.xml', '/feed.atom'], vods: ['/vods/feed.xml', '/vods/feed.atom'], clips: ['/clips/feed.xml', '/clips/feed.atom'], pastes: ['/pastes/feed.xml', '/pastes/feed.atom'] };
+const LIST_FEEDS = new Set(Object.keys(LIST_FEED_PATHS));
+function listFeedLinks(slug, label) {
+    const b = baseUrl();
+    const paths = LIST_FEED_PATHS[slug] || LIST_FEED_PATHS.content;
+    return { rss: b + paths[0], atom: b + paths[1], title: `${SITE_NAME} — ${label}` };
+}
+function channelFeedLinks(username, section, name) {
+    const b = baseUrl();
+    const q = section && section !== 'videos' ? `?section=${encodeURIComponent(section)}` : '';
+    const label = { videos: 'Videos', clips: 'Clips', 'clips-taken': 'Clips taken', pastes: 'Pastes' }[section || 'videos'] || 'Videos';
+    return { rss: `${b}/@${encodeURIComponent(username)}/feed.xml${q}`, atom: `${b}/@${encodeURIComponent(username)}/feed.atom${q}`, title: `${name} — ${label}` };
 }
 
 function _authorLd(name) { return name ? { '@type': 'Person', name: clean(name, 80) } : undefined; }
@@ -986,6 +1004,7 @@ function _headBlock(meta) {
         parts.push(`<meta property="og:video:duration" content="${meta.video.duration}">`);
         parts.push(`<meta property="video:duration" content="${meta.video.duration}">`);
     }
+    if (meta.feeds) parts.push(seo.feedLinkTags(meta.feeds));
     if (meta.snapshot) parts.push(NOJS_STYLE);
     if (meta.channelSubject) parts.push(`<meta name="ov-channel-subject" content="${esc(meta.channelSubject)}" data-channel="${esc(meta.channelUsername)}">`);
     if (meta.channelEarly) parts.push(CHANNEL_EARLY);
@@ -1256,4 +1275,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

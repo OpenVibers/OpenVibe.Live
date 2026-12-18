@@ -90,7 +90,7 @@
         send({ type: 'sfu-create-transport' });
         const tp = await waitFor(ws, 'sfu-transport-created');
         const transport = device.createSendTransport({ id: tp.id, iceParameters: tp.iceParameters, iceCandidates: tp.iceCandidates,
-            dtlsParameters: tp.dtlsParameters, iceServers: tp.iceServers || [{ urls: 'stun:stun.l.google.com:19302' }] });
+            dtlsParameters: tp.dtlsParameters, iceServers: tp.iceServers || [] });
         sess.transport = transport;
         transport.on('connect', ({ dtlsParameters }, cb, errb) => { send({ type: 'sfu-connect-transport', transportId: transport.id, dtlsParameters }); waitFor(ws, 'sfu-transport-connected').then(() => cb()).catch(errb); });
         transport.on('produce', ({ kind, rtpParameters }, cb, errb) => { send({ type: 'sfu-produce', transportId: transport.id, kind, rtpParameters }); waitFor(ws, 'sfu-produced').then((m) => cb({ id: m.id })).catch(errb); });
@@ -146,7 +146,7 @@
     }
 
     /** Publish the camera into its stream (prepared first if it was not), or swap its track when it already goes out. */
-    async function start(ss, camStream) {
+    async function start(ss, camStream, { reportFailure = true } = {}) {
         const mainId = ss && ss.streamData && ss.streamData.id;
         if (!mainId || !camStream) return false;
         let sess = sessions.get(mainId);
@@ -170,7 +170,7 @@
             return true;
         } catch (err) {
             console.warn('[Camera PiP] the camera could not go out on its own:', err.message);
-            if (typeof toast === 'function') toast(`Your camera could not go live as its own stream (${err.message}). The screen share carries on.`, 'error');
+            if (reportFailure && typeof toast === 'function') toast('Your camera could not go live as its own stream. The screen share carries on.', 'error');
             stop(mainId);
             return false;
         }

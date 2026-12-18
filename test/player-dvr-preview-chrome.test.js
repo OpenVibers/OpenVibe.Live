@@ -109,7 +109,7 @@ ${DVR_FNS}
 setupDVRSeek();
 window.__ready = true;
 window.__hoverFrac = (frac) => {
-    const w = document.getElementById('dvr-progress-wrap'); const r = w.getBoundingClientRect();
+    const w = document.getElementById('dvr-progress-bar') || document.getElementById('dvr-progress-wrap'); const r = w.getBoundingClientRect();
     w.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * frac, clientY: r.top + 5, pointerType: 'mouse', bubbles: true }));
 };
 window.__thumb = () => {
