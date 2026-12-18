@@ -694,7 +694,10 @@
                     // cues are already relayed by the server that recognised them. Always to the
                     // stream this session STARTED on (Review 5), never to whatever slot is
                     // current when the cue lands.
-                    if (cue && cue.final && cue.engine !== 'server' && typeof window.OVLiveCaptionsSendCue === 'function') {
+                    // Fenced after unmount (05:16): a cue landing when the studio is
+                    // gone (or this session was stopped/replaced) never sends.
+                    if (cue && cue.final && cue.engine !== 'server' && typeof window.OVLiveCaptionsSendCue === 'function'
+                        && bound.session && st.captionsSession === bound.session) {
                         window.OVLiveCaptionsSendCue(sessionStreamId, cue);
                     }
                     const stats = $('bcs-cap-stats');

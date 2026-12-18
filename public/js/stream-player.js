@@ -4749,22 +4749,15 @@ function getSavedPlayerAudioState() {
 }
 
 /* ── Cleanup ──────────────────────────────────────────────────── */
-// M30 step 4: live captions in the player through the shared OVCaptions renderer (M25),
-// gated by the player-prefs captions preference inside it. The prefs + renderer are
-// LAZY-loaded on the first cue (04:08): eager tags on every viewer/embed/popout page
-// blew the embed budget for a feature most sessions never use. Playback never waits on
-// captions; a cue arriving during the load renders when it lands.
+// M30 step 4: live captions via the shared OVCaptions renderer (M25), lazy-loaded
+// on the first cue (04:08) so viewer/embed/popout pages do not pay for it eagerly.
 let _captionAssetsPromise = null;
 function _ensureCaptionAssets() {
     if (window.OVCaptions && window.OVPlayerPrefs) return Promise.resolve(true);
     if (_captionAssetsPromise) return _captionAssetsPromise;
     _captionAssetsPromise = new Promise((resolve) => {
         let settled = false;
-        const done = (ok) => {
-            if (settled) return; settled = true;
-            if (!ok) _captionAssetsPromise = null;   // a failed load retries on the next cue (04:46), never cached dark
-            resolve(ok);
-        };
+        const done = (ok) => { if (!settled) { settled = true; if (!ok) _captionAssetsPromise = null; resolve(ok); } };   // failed loads retry next cue (04:46)
         const load = (src, next) => {
             const el = document.createElement('script');
             el.src = src; el.async = true;
@@ -4780,9 +4773,7 @@ function _pushLiveCaption(msg) {
     const text = String((msg && msg.text) || '').trim();
     if (!text || !player) return;
     if (!window.OVCaptions || !window.OVPlayerPrefs) {
-        // Bind the queued cue to the player it arrived for (04:19): if the viewer
-        // switches streams while the assets load, the old stream's words must not
-        // render on the new player when the load lands.
+        // Queued cue is bound to its player generation (04:19): drop it on switch.
         const pl = player;
         const gen = (typeof _playerGen === 'number') ? _playerGen : 0;
         _ensureCaptionAssets().then((ok) => {
