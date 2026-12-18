@@ -1,4 +1,5 @@
 'use strict';
+require('./helpers/no-db-guard.js');
 // Live's RUM (12-11, UI note #478): "loadHome is not defined": the home route drew against a script that never ran, and
 // Try again did the same. openvibe-shared 4.395.0's web runtime (#722) fetches a feature's scripts once more when the
 // global it names as `ready` is missing after they "loaded"; the home feature names loadHome, which app-home.js defines.
