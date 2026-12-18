@@ -239,7 +239,7 @@ function forgetOld(now, resolveFn) {
         // slot must not resolve the shared warning while a sibling is still told,
         // and a failed resolve keeps its marker for a later retry.
         if (s.told && resolveFn && !otherToldStream(s.user_id, id)) {
-            settleKeyedRow(s.user_id, keyOf(null, s), (payload) => resolveFn(payload), { user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(now + 24 * 3600 * 1000).toISOString() });
+            settleKeyedRow(s.user_id, keyOf(null, s), resolveFn, { user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(now + 24 * 3600 * 1000).toISOString() });
         }
         state.delete(id);
     }
@@ -252,9 +252,8 @@ function forgetOld(now, resolveFn) {
 function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, resolve = null, legacyNotify = null } = {}) {
     if (!stream || stream.id == null || peakDb == null) return null;
     const sendUpsert = (payload) => chained(payload && payload.key, upsert || notify || defaultUpsert, payload);
-    const sendResolve = (payload) => chained(payload && payload.key, resolve || defaultResolve, payload);
     retryPendingSettles(resolve || defaultResolve);
-    forgetOld(at, sendResolve);
+    forgetOld(at, resolve || defaultResolve);   // raw fn: settleKeyedRow chains it once (07:42)
     const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, told: false, user_id: stream.user_id, username: stream.username || null };
     if (stream.username) s.username = stream.username;
     s.peakDb = peakDb; s.at = at;
@@ -367,6 +366,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         // AMBIGUOUS (07:26): the write may land late, so the stamp stays and the
         // outcome stays pending until the in-flight window ages out.
         Promise.resolve(attempt).then((r) => {
+            if (r === 'unknown') { legacyAttempt(true); return; }   // adapter timeout: ambiguous (07:42)
             if (r === false) { legacyAttempt(false); return; }
             clearSendPending(stream.user_id);
             noteWarned(stream.id, stream.user_id, at);

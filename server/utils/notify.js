@@ -96,10 +96,15 @@ async function _upsertNotification(payload) {
     try {
         const r = await _post('/internal/notifications/upsert', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' });
         if (r && !r.ok) console.warn(`[Notify] Upsert failed: ${r.status}`);
-        return Boolean(r && r.ok);   // false = Network did not take it (callers may fall back / retry)
-    } catch (err) { console.warn('[Notify] Upsert error:', err.message); return false; }
+        return Boolean(r && r.ok);   // false = Network answered and refused (definite)
+    } catch (err) {
+        // No answer at all (timeout/abort/network): the write may still land server-side.
+        // 'unknown' is NOT a refusal (07:42) -- callers must keep the outcome pending
+        // until a late write is ruled out, not fall back as if refused.
+        console.warn('[Notify] Upsert error:', err.message); return 'unknown';
+    }
 }
-function upsertNotification(payload) { return _upsertNotification(payload).catch(err => { console.warn('[Notify] Upsert error:', err.message); return false; }); }
+function upsertNotification(payload) { return _upsertNotification(payload).catch(err => { console.warn('[Notify] Upsert error:', err.message); return 'unknown'; }); }
 
 /** Settle one keyed row for a (LIVE) user: { user_id | network_user_id, key, expires_at? }. A row that
  *  was never created answers 404 on Network — that is fine here, not a failure. */

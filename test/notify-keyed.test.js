@@ -15,6 +15,7 @@ process.env.DATA_DIR = require('fs').mkdtempSync(require('path').join(require('o
 const posts = [];
 let failPush = false;
 let resolveStatus = 200;
+let upsertMode = 'ok';   // ok | refuse | throw (07:42: the real adapter's three outcomes)
 let releaseUpsert;
 const held = new Promise((r) => { releaseUpsert = r; });
 const realFetch = global.fetch;
@@ -22,7 +23,11 @@ global.fetch = async (url, opts = {}) => {
     const u = String(url);
     if (u.includes('/oauth/token')) return { ok: true, status: 200, json: async () => ({ access_token: 'tok', token_type: 'Bearer', expires_in: 3600 }) };
     posts.push(u);
-    if (u.includes('/internal/notifications/upsert')) await held;
+    if (u.includes('/internal/notifications/upsert')) {
+        if (upsertMode === 'throw') throw new Error('request timed out');
+        if (upsertMode === 'refuse') return { ok: false, status: 500, json: async () => ({}) };
+        await held;
+    }
     if (u.includes('/internal/notifications/push') && failPush) return { ok: false, status: 500, json: async () => ({}) };
     if (u.includes('/internal/notifications/resolve')) return { ok: resolveStatus >= 200 && resolveStatus < 300, status: resolveStatus, json: async () => ({}) };
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -55,6 +60,14 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
     assert.strictEqual(await notify.resolveNotification({ network_user_id: 5, key: 'stream-no-sound:alice' }), true, 'a 404 resolve (never created) reports true');
     resolveStatus = 500;
     assert.strictEqual(await notify.resolveNotification({ network_user_id: 5, key: 'stream-no-sound:alice' }), false, 'a refused resolve reports false');
+    // Tri-state outcome (07:42): landed=true, answered-refusal=false, timeout='unknown' --
+    // never collapsed, or audio-health treats a late-landing write as refused.
+    upsertMode = 'throw';
+    assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), 'unknown', 'a timed-out upsert reports unknown, not refused');
+    upsertMode = 'refuse';
+    assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), false, 'an answered refusal reports false');
+    upsertMode = 'ok';
+    assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), true, 'a taken upsert reports true');
     global.fetch = realFetch;
     console.log('notify-keyed: helpers return the write promise; a held upsert blocks its resolve');
 })().catch((e) => { console.error(e); process.exit(1); });
