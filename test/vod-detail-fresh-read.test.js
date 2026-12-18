@@ -188,12 +188,13 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(r.status, 200, 'without the own share row the fresh public episode serves again');
     // Failed local lookup (06:42): with the noted-visibility table gone, the normal
     // read fails closed to private for a guest instead of widening to public.
-    await db.run('ALTER TABLE rundown_visibility RENAME TO rundown_visibility_bak');
+    // DDL fault injection uses the owner helper, not the real PG runtime role.
+    await globalThis.__ovLiveDdl('ALTER TABLE rundown_visibility RENAME TO rundown_visibility_bak');
     try {
         r = await get(`/api/rundown/e/${epStream}`, '203.0.113.20');
         assert.ok(r.status !== 200 && !r.headers['x-ov-fresh-read'], `a failed local visibility lookup never certifies public (got ${r.status})`);
     } finally {
-        await db.run('ALTER TABLE rundown_visibility_bak RENAME TO rundown_visibility');
+        await globalThis.__ovLiveDdl('ALTER TABLE rundown_visibility_bak RENAME TO rundown_visibility');
     }
     r = await get(`/api/rundown/e/${epStream}`, '203.0.113.21');
     assert.strictEqual(r.status, 200, 'the episode serves again once the lookup works');
