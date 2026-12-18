@@ -140,6 +140,49 @@ for (const t of ['document:pointerover', 'document:pointerout', 'document:focusi
     assert.strictEqual(stopped, 1, 'leaving the card stops the preview view');
 }
 
+// A timeupdate before playback (e.g. the browser showing a frame) creates no preview beacon, and leaving before
+// playback never stops a beacon that was never opened.
+{
+    const events = {};
+    const makeVideo = () => ({
+        className: '', muted: false, defaultMuted: false, playsInline: false, preload: '', disablePictureInPicture: false,
+        tabIndex: 0, duration: 6, currentTime: 0, style: { setProperty() {} },
+        setAttribute() {}, appendChild() {}, removeAttribute() {}, replaceChildren() {}, remove() {},
+        pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+        addEventListener(t, f) { (events[t] = events[t] || []).push(f); },
+    });
+    const fakeDoc = {
+        documentElement: { getAttribute: () => null },
+        addEventListener() {}, querySelectorAll: () => [], head: { appendChild() {} },
+        createElement: () => { const v = makeVideo(); (fakeDoc.created = fakeDoc.created || []).push(v); return v; },
+        body: { classList: { contains: () => false }, style: {} },
+    };
+    const calls = []; let stopped = 0;
+    const fakeWin = {
+        matchMedia: () => ({ matches: true }), addEventListener() {}, innerHeight: 800,
+        OpenVibeViews: { preview(ref) { calls.push(ref); return { tick() {}, stop() { stopped++; } }; } },
+    };
+    fakeWin.window = fakeWin;
+    const box = { window: fakeWin, document: fakeDoc, navigator: {}, setTimeout, clearTimeout };
+    vm.createContext(box);
+    vm.runInContext(src, box);
+    const thumb = { querySelector: () => null, insertBefore() {}, appendChild() {} };
+    const card = {
+        isConnected: true, dataset: { preview: 'https://openvibe.media/t/vod-9.mp4' },
+        classList: { add() {}, remove() {} },
+        getAttribute: (n) => (n === 'data-ov-view' ? 'media:vod:9' : null),
+        hasAttribute: () => false,
+        querySelector: (sel) => (sel === '.stream-card-thumb' ? thumb : null),
+    };
+    fakeWin.cardPreview.start(card);
+    const v = (fakeDoc.created || [])[0];
+    v.currentTime = 0.3; for (const f of events.timeupdate || []) f();
+    assert.strictEqual(calls.length, 0, 'a pre-play timeupdate opens no preview view');
+    fakeWin.cardPreview.stop();
+    assert.strictEqual(calls.length, 0, 'leaving before playback creates no preview view');
+    assert.strictEqual(stopped, 0, 'nothing to stop when no preview view was opened');
+}
+
 // The shared view client loads lazily: if it arrives after the preview started playing, the next timeupdate
 // attaches the counter instead of missing the whole preview.
 {
@@ -172,13 +215,15 @@ for (const t of ['document:pointerover', 'document:pointerout', 'document:focusi
         querySelector: (sel) => (sel === '.stream-card-thumb' ? thumb : null),
     };
     fakeWin.cardPreview.start(card);
-    for (const f of events.playing || []) f();
-    assert.strictEqual(calls.length, 0, 'no view client yet');
     const v = (fakeDoc.created || [])[0];
     assert.ok(v, 'video was created');
+    v.currentTime = 0.4; for (const f of events.timeupdate || []) f();
+    assert.strictEqual(calls.length, 0, 'a pre-play timeupdate never opens a preview view');
+    for (const f of events.playing || []) f();
+    assert.strictEqual(calls.length, 0, 'no view client yet when playback starts');
     fakeWin.OpenVibeViews = { preview(ref, of) { calls.push([ref, of]); return { tick(s) { ticks.push(s); }, stop() { stopped++; } }; } };
     v.currentTime = 0.5; for (const f of events.timeupdate || []) f();
-    assert.strictEqual(calls.length, 1, 'preview attaches when the lazy client arrives');
+    assert.strictEqual(calls.length, 1, 'preview attaches when the lazy client arrives after playback started');
     assert.strictEqual(calls[0][1], 6, 'duration goes with the late attach');
     assert.strictEqual(ticks.length, 0, 'the seconds before attaching are not replayed');
     v.currentTime = 1.5; for (const f of events.timeupdate || []) f();

@@ -135,10 +135,11 @@
                 if (video.duration) bar.style.setProperty('--p', String(Math.min(1, video.currentTime / video.duration)));
             });
         }
-        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0, seeking: false };
+        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0, seeking: false, played: false };
         current = entry;
         video.addEventListener('playing', () => {
             if (current !== entry) return;
+            entry.played = true;
             card.classList.add('is-previewing');
             startPreviewViews(entry, video);
         });
@@ -159,7 +160,7 @@
             seekReset();
         });
         video.addEventListener('timeupdate', () => {
-            if (current !== entry) return;
+            if (current !== entry || !entry.played) return;   // a pre-play timeupdate never opens a preview view
             if (!entry.ov) { startPreviewViews(entry, video); if (!entry.ov) return; }
             const t = Number(video.currentTime) || 0;
             if (video.seeking || entry.seeking) { entry.ovLast = t; return; }
