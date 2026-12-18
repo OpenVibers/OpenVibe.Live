@@ -85,6 +85,21 @@ noStamp('a part stamp that is not a Media revision: no stamp', base(), new Map([
 noStamp('a part with unknown stream offset: no stamp', { ...base(), recording: { ...base().recording, parts: [base().recording.parts[0], { ...base().recording.parts[1], stream_offset_sec: null }] } });
 noStamp('a part with invalid geometry: no stamp', { ...base(), recording: { ...base().recording, parts: [base().recording.parts[0], { ...base().recording.parts[1], start_sec: -1 }] } });
 noStamp('a recording with no parts: no stamp', { ...base(), recording: { id: 'med_REC', vod_id: 6025, joined: true, duration_seconds: 1899, start_sec: 0, parts: [] } });
+// Timeline fields validate before coercion (13:30): a missing/blank/boolean part start is
+// unknown, never a real zero; a malformed timestamp never reaches the hash.
+noStamp('a joined part with a missing start_sec: no stamp (never hashes as zero)', { ...base(), recording: { ...base().recording, parts: [base().recording.parts[0], { ...base().recording.parts[1], start_sec: null }] } });
+noStamp('a joined part with a blank start_sec: no stamp', { ...base(), recording: { ...base().recording, parts: [base().recording.parts[0], { ...base().recording.parts[1], start_sec: '' }] } });
+noStamp('a joined part with a boolean start_sec: no stamp', { ...base(), recording: { ...base().recording, parts: [base().recording.parts[0], { ...base().recording.parts[1], start_sec: true }] } });
+noStamp('a recording with a missing start_sec: no stamp', { ...base(), recording: { ...base().recording, start_sec: null } });
+noStamp('a malformed stream_started_at: no stamp', { ...base(), stream_started_at: 'banana' });
+noStamp('an impossible stream_started_at (month 13, hour 99): no stamp', { ...base(), stream_started_at: '2026-13-40 99:99:99' });
+noStamp('a malformed stream_ended_at: no stamp', { ...base(), stream_ended_at: 'whenever' });
+noStamp('a blank stream offset on the presented part: no stamp', { ...base(), stream_offset_sec: '' });
+same((v) => { v.stream_started_at = '2026-10-26T20:53:39.000Z'; }, 'the same start instant in ISO form keeps the revision (canonical instant)');
+// Against the corrected Media producer (#693): an unverified copy carries no
+// content_revision (null), so the joined source stamps nothing until it verifies.
+noStamp('a part whose Media revision is null (unverified copy): no stamp', base(), new Map([...stamps(), [6026, { content_revision: null }]]));
+noStamp('a primary whose Media revision is null (unverified copy): no stamp', { ...base(), content_revision: null });
 assert.match(sourceRevisionOf({ id: 7, content_revision: A, duration_seconds: 10, stream_started_at: '2026-01-01 00:00:00' }), /^[0-9a-f]{64}$/, 'a complete bare VOD still stamps');
 
 console.log('source-revision: bound to Media-issued content revisions, omitted without complete proof');
