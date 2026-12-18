@@ -4544,6 +4544,7 @@ function _wsSyncRestreamTransport() {
 function _wsShowRestreamForm(existing) {
     const isRsEdit = !!existing?.__rs;
     if (isRsEdit) existing = null; // RS config comes from _wsSlotRsIntegration, not a destination row
+    _wsRestreamEditDestId = existing ? existing.id : null;
     const isEdit = !!existing;
     const overlay = document.createElement('div');
     overlay.className = 'bc-ws-confirm-overlay';
@@ -4803,6 +4804,7 @@ function _wsShowRestreamForm(existing) {
 
 // ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 let _wsOAuthStatus = null; // { platform: { configured, connected, username, providesKey, ... } }
+let _wsRestreamEditDestId = null; // the destination the edit form is changing, for Retry
 
 async function _wsLoadOAuthStatus() {
     try {
@@ -4840,7 +4842,7 @@ function _wsRenderRestreamConnect(platform) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Linked${st.username ? ' as ' + esc(st.username) : ''}</span>
                 <span style="flex:1"></span>
-                <button class="btn btn-small btn-primary" type="button" onclick="_wsRetryPlatform('${platform}')" title="Fetch the stream key again"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                <button class="btn btn-small btn-primary" type="button" onclick="_wsRetryPlatform('${platform}', ${Number(_wsRestreamEditDestId) || 'null'})" title="Fetch the stream key again"><i class="fa-solid fa-rotate-right"></i> Retry</button>
                 <button class="btn btn-small btn-outline" type="button" style="color:var(--danger-text, var(--danger))" onclick="_wsDisconnectPlatform('${platform}')"><i class="fa-solid fa-link-slash"></i> Disconnect</button>
             </div>
             <p class="muted" style="font-size:0.78rem;margin:6px 0 0">${esc(st.live_message || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry')}</p>
@@ -4999,7 +5001,7 @@ function _wsConnectPlatform(platform) {
 /** Re-run the linked account's stream-key fetch without a new login (e.g. after enabling YouTube live streaming). */
 async function _wsRetryPlatform(platform, destId = null) {
     try {
-        const r = await api(`/restream/oauth/${platform}/retry`, { method: 'POST', body: {} });
+        const r = await api(`/restream/oauth/${platform}/retry`, { method: 'POST', body: destId != null ? { destination_id: destId } : {} });
         await _wsLoadOAuthStatus();
         await _wsLoadRestreamDests(_wsState.selectedId);
         const sel = document.getElementById('ws-rs-platform')?.value;

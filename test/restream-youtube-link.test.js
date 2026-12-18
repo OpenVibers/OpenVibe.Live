@@ -113,7 +113,12 @@ let server;
     assert.strictEqual(dests.length, 1, 'the destination is provisioned and linked');
     const destId = dests[0].id;
     assert.strictEqual(Number(dests[0].connection_id), Number(conn.id));
+    assert.strictEqual(dests[0].server_url, null, 'a pending link gets no default ingest URL');
     assert.ok(!dests[0].stream_key, 'no key yet');
+    // Other destinations the owner has: a hand-entered one and another linked one on another slot.
+    const slot2Id = Number((await db.createManagedStream({ user_id: 901, channel_id: chan.id, slug: 's901-b', title: 'Other slot', stream_key: 'key-yt-901-b' })).lastInsertRowid);
+    const manual = await db.createRestreamDestination(901, { managed_stream_id: slot2Id, platform: 'youtube', name: 'Manual YT', enabled: 1, auto_start: 0, server_url: 'rtmp://manual.example/live', stream_key: 'manual-key-xyz' });
+    const otherLinked = await db.createRestreamDestination(901, { managed_stream_id: slot2Id, platform: 'youtube', name: 'Other linked YT', enabled: 1, auto_start: 0, server_url: 'rtmp://old.example/live', stream_key: 'old-key-abc', connection_id: conn.id });
 
     // 2) Status tells the destination what is happening and what to do.
     const st = await call('GET', '/api/restream/oauth/status', { user: 901 });
@@ -126,7 +131,7 @@ let server;
 
     // 3) Retry without a re-login while still disabled: stays linked, says the same message, no token exchange.
     const callsBefore = liveCalls;
-    const r1 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: {} });
+    const r1 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: destId } });
     assert.strictEqual(r1.status, 200, r1.text);
     assert.strictEqual(r1.json.ok, false);
     assert.strictEqual(r1.json.linked, true);
@@ -140,11 +145,12 @@ let server;
 
     // 4) The channel turns live streaming on; Retry fills the destination and clears the mark, still no login.
     ytEnabled = true;
-    const r2 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: {} });
+    const r2 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: destId } });
     assert.strictEqual(r2.status, 200, r2.text);
     assert.strictEqual(r2.json.ok, true);
     assert.strictEqual(r2.json.live_status, null);
-    assert.ok(r2.json.updated >= 1, 'destination updated');
+    assert.strictEqual(r2.json.updated, 1, 'only the selected destination updated');
+    assert.strictEqual(Number(r2.json.destination_id), Number(destId));
     assert.strictEqual(tokenCalls, 1, 'still just the one sign-in');
     const conn2 = await db.getPlatformConnection(901, 'youtube');
     assert.strictEqual(conn2.live_status, null);
@@ -152,17 +158,50 @@ let server;
     assert.strictEqual(dest2.stream_key, 'yt-key-abc');
     assert.strictEqual(dest2.server_url, 'rtmp://a.rtmp.youtube.com/live2');
     assert.strictEqual(Number(dest2.connection_id), Number(conn.id));
+    // Manual entries and destinations on other slots (or not the selected one) are left alone.
+    const manualAfter = await db.getRestreamDestinationById(manual.id);
+    assert.strictEqual(manualAfter.stream_key, 'manual-key-xyz', 'manual entry untouched by a linked Retry');
+    assert.strictEqual(manualAfter.server_url, 'rtmp://manual.example/live');
+    assert.strictEqual(manualAfter.connection_id, null, 'manual entry stays unlinked');
+    const otherAfter = await db.getRestreamDestinationById(otherLinked.id);
+    assert.strictEqual(otherAfter.stream_key, 'old-key-abc', 'another slot\'s linked destination is not rewritten');
+    assert.strictEqual(otherAfter.server_url, 'rtmp://old.example/live');
+    // Even when a manual destination id is passed, the manual entry is never rewritten.
+    const r3 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: manual.id } });
+    assert.strictEqual(r3.status, 200, r3.text);
+    assert.strictEqual(r3.json.updated, 0);
+    assert.strictEqual((await db.getRestreamDestinationById(manual.id)).stream_key, 'manual-key-xyz');
     const st2 = await call('GET', '/api/restream/oauth/status', { user: 901 });
     const yt2 = st2.json.platforms.find((p) => p.platform === 'youtube');
     assert.strictEqual(yt2.connected, true);
     assert.strictEqual(yt2.live_status, null);
     assert.strictEqual(yt2.live_message, null);
 
+    // A pending callback onto a slot that already has a manual destination leaves that manual key and URL alone.
+    await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (902, 'yts902', 'yt manual', 'yts902@x', 'x', 'streamer')`).run();
+    await db.ensureChannel(902);
+    const chan2 = await db.getChannelByUserId(902);
+    const slot3Id = Number((await db.createManagedStream({ user_id: 902, channel_id: chan2.id, slug: 's902', title: 'Manual slot', stream_key: 'key-yt-902' })).lastInsertRowid);
+    const manualKeep = await db.createRestreamDestination(902, { managed_stream_id: slot3Id, platform: 'youtube', name: 'Manual Keep', enabled: 1, auto_start: 0, server_url: 'rtmp://manual-keep.example/live', stream_key: 'manual-keep-key' });
+    ytEnabled = false;
+    const start2 = await call('GET', `/api/restream/oauth/youtube/start?managed_stream_id=${slot3Id}`, { user: 902 });
+    const state2 = new URL(start2.headers.location).searchParams.get('state');
+    const cookie2 = (start2.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+    const cb2 = await call('GET', `/api/restream/oauth/youtube/callback?code=fake-code&state=${encodeURIComponent(state2)}`, { user: 902, cookie: cookie2 });
+    assert.strictEqual(cb2.status, 200, cb2.text);
+    assert.match(cb2.text, /live_status\\?":\\?"not_enabled/, 'the second link is kept too');
+    const manualKept = await db.getRestreamDestinationById(manualKeep.id);
+    assert.strictEqual(manualKept.stream_key, 'manual-keep-key', 'the manual key is kept');
+    assert.strictEqual(manualKept.server_url, 'rtmp://manual-keep.example/live', 'and never paired with the default URL');
+    assert.strictEqual(manualKept.connection_id, null, 'the callback does not take over a manual destination');
+    assert.ok(await db.getPlatformConnection(902, 'youtube'), 'the account link itself is saved');
+
     // The opener UI has the pending message, the Retry action, and surfaces callback errors on every channel.
     const guide = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'guides-live.js'), 'utf8');
     const studio = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
     for (const src of [guide, studio]) {
         assert.match(src, /\/restream\/oauth\/\$\{(?:plat|platform)\}\/retry/, 'UI has the Retry endpoint');
+        assert.match(src, /destination_id/, 'Retry names the selected destination');
         assert.match(src, /Linked\. YouTube has not enabled live streaming on this channel yet/, 'UI shows the pending message');
         assert.match(src, /addEventListener\('storage'/, 'UI listens to the callback storage channel too');
         assert.match(src, /sign-in window closed before it finished/, 'a closed popup says why instead of just resetting');

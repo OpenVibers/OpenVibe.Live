@@ -740,31 +740,37 @@ router.get('/oauth/:platform/callback', async (req, res) => {
         if (managedStreamId) {
             const existing = (await db.getRestreamDestinationsByManagedStream(managedStreamId))
                 .find((d) => d.platform === platform);
-            const destFields = {
-                name: info.platform_username || platformOAuth.PLATFORMS[platform].name,
-                channel_url: info.channel_url || null,
-                connection_id: conn.id,
-            };
-            // Only overwrite ingest fields when the platform actually provides them
-            if (info.server_url) {
-                const v = validateIngestUrl(info.server_url);
-                if (v.ok) destFields.server_url = v.value;
-                else console.warn(`[Restream OAuth] ${platform} returned an ingest URL we will not use: ${v.error}`);
+            // A destination the person entered by hand belongs to them: linking an account never pairs its key
+            // with the platform's default ingest URL or takes it over. Only destinations this link owns change.
+            const manual = existing && existing.connection_id == null;
+            if (!manual) {
+                const destFields = {
+                    name: info.platform_username || platformOAuth.PLATFORMS[platform].name,
+                    channel_url: info.channel_url || null,
+                    connection_id: conn.id,
+                };
+                // A pending account (no stream key yet) keeps its old/linked ingest fields; only a key fills the URL.
+                if (info.stream_key) {
+                    if (info.server_url) {
+                        const v = validateIngestUrl(info.server_url);
+                        if (v.ok) destFields.server_url = v.value;
+                        else console.warn(`[Restream OAuth] ${platform} returned an ingest URL we will not use: ${v.error}`);
+                    }
+                    destFields.stream_key = info.stream_key;
+                }
+                if (existing) {
+                    await db.updateRestreamDestination(existing.id, destFields);
+                } else {
+                    await db.createRestreamDestination(userId, {
+                        managed_stream_id: managedStreamId,
+                        platform,
+                        enabled: 1,
+                        auto_start: 0,
+                        ...destFields,
+                    });
+                }
+                destProvisioned = true;
             }
-            if (info.stream_key) destFields.stream_key = info.stream_key;
-
-            if (existing) {
-                await db.updateRestreamDestination(existing.id, destFields);
-            } else {
-                await db.createRestreamDestination(userId, {
-                    managed_stream_id: managedStreamId,
-                    platform,
-                    enabled: 1,
-                    auto_start: 0,
-                    ...destFields,
-                });
-            }
-            destProvisioned = true;
         }
 
         return send({
@@ -808,18 +814,23 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
             if (!ingest || !ingest.stream_key) return res.status(422).json({ error: `${name} did not return a stream key for this account` });
         }
         await db.updatePlatformConnectionLiveStatus(conn.id, liveStatus);
-        let updated = 0;
-        if (ingest && ingest.stream_key) {
-            const dests = await db.getRestreamDestinationsByUserId(req.user.id) || [];
-            for (const d of dests) {
-                if (d.platform !== platform) continue;
-                if (d.connection_id != null && Number(d.connection_id) !== Number(conn.id)) continue;
-                await db.updateRestreamDestination(d.id, {
-                    server_url: ingest.server_url || d.server_url,
+        // Only the destination the person chose (the linked one on that slot) is refreshed. Manual entries,
+        // destinations on other slots and other accounts' rows are never touched.
+        const requestedDest = (req.body && (req.body.destination_id ?? req.body.destId))
+            ?? (req.query && req.query.destination_id) ?? null;
+        const destId = requestedDest != null && requestedDest !== '' ? Number(requestedDest) : null;
+        let updated = 0, destinationId = null;
+        if (ingest && ingest.stream_key && destId != null && Number.isFinite(destId)) {
+            const dest = await db.getRestreamDestinationById(destId);
+            if (dest && Number(dest.user_id) === Number(req.user.id) && dest.platform === platform
+                && dest.connection_id != null && Number(dest.connection_id) === Number(conn.id)) {
+                await db.updateRestreamDestination(dest.id, {
+                    server_url: ingest.server_url || dest.server_url,
                     stream_key: ingest.stream_key,
                     connection_id: conn.id,
                 });
-                updated++;
+                updated = 1;
+                destinationId = dest.id;
             }
         }
         return res.json({
@@ -828,6 +839,7 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
             live_status: liveStatus,
             ...(notice ? { notice } : {}),
             updated,
+            destination_id: destinationId,
         });
     } catch (err) {
         console.error(`[Restream OAuth] ${platform} retry error:`, err.message);

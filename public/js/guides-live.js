@@ -281,10 +281,11 @@
             retryBtn.disabled = true;
             retryBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Checking ' + esc(name) + '…';
             try {
-                const r = await api(`/restream/oauth/${plat}/retry`, { method: 'POST', body: {} });
+                const linkedDest = (D.dests || []).find(d => d.platform === plat && d.connection_id != null);
+                const r = await api(`/restream/oauth/${plat}/retry`, { method: 'POST', body: linkedDest ? { destination_id: linkedDest.id } : {} });
                 if (r && r.live_status === 'not_enabled') { say(r.notice || liveNotice, 'info'); rerender(); return; }
                 await loadDests();
-                say(`${name} stream key ready — destination updated`, 'success');
+                say(r && r.updated ? `${name} stream key ready — destination updated` : `${name} stream key ready`, 'success');
                 rerender();
             } catch (e) {
                 say((e && e.message) || `Could not fetch the ${name} stream key`, 'error');

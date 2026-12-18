@@ -287,7 +287,7 @@ async function fetchYouTube(accessToken) {
         platform_user_id: channelId ? String(channelId) : null,
         platform_username: snippet.title || 'YouTube',
         channel_url: channelUrl,
-        server_url: (ingest && ingest.server_url) || 'rtmp://a.rtmp.youtube.com/live2',
+        server_url: ingest && ingest.server_url ? ingest.server_url : null,
         stream_key: (ingest && ingest.stream_key) || null,
         needsManualKey: !(ingest && ingest.stream_key),
         live_status: liveStatus,
