@@ -854,7 +854,9 @@ class BroadcastServer extends EventEmitter {
             if (client.role === 'broadcaster') {
                 const wasCurrentBroadcaster = room.broadcaster === ws;
                 if (wasCurrentBroadcaster) this._stopIngestHealth(room);
-                room.broadcaster = null;
+                // Only the current broadcaster's leave clears the slot: a replaced
+                // socket's late close must not null the new feed's pointer.
+                if (wasCurrentBroadcaster) room.broadcaster = null;
                 room._sfuProduceRequestedAt = 0;
                 console.log(`[Broadcast] Broadcaster disconnected: stream ${client.streamId}`);
                 require('./stream-history').broadcasterLeft(client.streamId);
