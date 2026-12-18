@@ -722,6 +722,9 @@ let dvrState = {
     serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
     serverNowAt: 0,
     seekSeq: 0,          // the newest seek asked for: an older one still waiting for the playlist gives up
+    linkSeek: null,      // the ?t=<ISO|relative> deep link to land on once the bar is ready
+    linkSeekDone: false,
+    linkSeekProbeAt: 0,  // when the playlist was last re-read while waiting for a shared moment the recording has not reached
 };
 
 function loadExternalScriptOnce(src) {
@@ -3106,6 +3109,14 @@ async function initDVR(stream) {
         dvrState.streamStartTime = Date.now();
     }
 
+    // A wall-clock moment in the page's own address (plan-dvr §1): ?t=2026-12-17T07:40:12Z or ?t=-90s. Applied when the
+    // bar has readings to land in (pollDVR/updateDVRUI call _dvrApplyLinkSeek).
+    dvrState.linkSeek = null; dvrState.linkSeekDone = false; dvrState.linkSeekProbeAt = 0;
+    try {
+        const t = typeof location !== 'undefined' && new URLSearchParams(location.search).get('t');
+        if (t) dvrState.linkSeek = t;
+    } catch { /* */ }
+
     // Delay first check — give the broadcaster time to upload initial chunks
     dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 5000);
 }
@@ -3157,6 +3168,7 @@ async function pollDVR(streamId) {
     if ((dvrState.seekable && (dvrState.vodFile || dvrState.hlsUrl)) || dvrState.earlier.length) {
         dvrState.active = true;
         showDVRControls();
+        if (dvrState.linkSeek != null) _dvrApplyLinkSeek();
         // The stream's recording is playing: the Share button now shares that recording's page.
         try { window.dispatchEvent(new CustomEvent('ov-live:dvr-ready')); } catch (_) { /* the page may be gone */ }
     }
@@ -3302,6 +3314,94 @@ function _dvrSeekBar(barTime) {
     _dvrGo(m, m.resolve(m.start + Math.max(0, Math.min(barTime, m.total))));
 }
 
+/** Stream seconds a ?t= deep link names, or null when malformed/unusable. */
+function _dvrLinkSeekTarget(raw) {
+    if (raw == null) return null;
+    return OVDvrTime.parseSeek(raw, { streamStartMs: dvrState.streamStartTime, liveSec: _dvrLiveEdge() });
+}
+
+/**
+ * Land on the moment the page was opened with (?t=<ISO> or ?t=-90s), once the bar has readings. A moment the recording
+ * has not reached yet waits (its playlist is re-read at most every 1.5 s) instead of landing somewhere earlier.
+ */
+function _dvrApplyLinkSeek() {
+    if (!dvrState.active || dvrState.linkSeek == null || dvrState.linkSeekDone) return;
+    const target = _dvrLinkSeekTarget(dvrState.linkSeek);
+    if (target == null) { dvrState.linkSeekDone = true; return; }
+    const m = _dvrModel();
+    const at = Math.max(m.start, Math.min(m.live, target));
+    if (at > m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK) {
+        dvrState.linkSeekProbeAt = dvrState.linkSeekProbeAt || 0;
+        if (dvrState.hlsUrl && Date.now() - dvrState.linkSeekProbeAt > 1500) {
+            dvrState.linkSeekProbeAt = Date.now();
+            _probeDvrPlaylist().then(() => { if (dvrState.active && !dvrState.linkSeekDone) _dvrApplyLinkSeek(); }).catch(() => {});
+        }
+        return;
+    }
+    dvrState.linkSeekDone = true;
+    _dvrSeekBar(at - m.start);
+}
+
+/** The wall-clock moment (epoch ms) the picture is showing: the live edge while live, the rewound stream time otherwise. */
+function _dvrMomentMs() {
+    const start = Number(dvrState.streamStartTime) || 0;
+    if (!start) return null;
+    let streamSec;
+    if (dvrState.isLive) streamSec = _dvrLiveEdge();
+    else {
+        const video = document.getElementById('video-element');
+        if (!video) return null;
+        streamSec = _dvrModel().at(dvrState.playingPart, video.currentTime);
+    }
+    return start + Math.max(0, Number(streamSec) || 0) * 1000;
+}
+
+function _dvrLegacyCopy(text) {
+    try {
+        if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') return false;
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+        document.body.appendChild(ta); ta.select();
+        const ok = !!(document.execCommand && document.execCommand('copy'));
+        if (ta.remove) ta.remove();
+        return ok;
+    } catch { return false; }
+}
+
+function _dvrCopyText(text) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(text).then(() => true, () => _dvrLegacyCopy(text));
+    }
+    return Promise.resolve(_dvrLegacyCopy(text));
+}
+
+/** Share at this moment: copy the channel page URL with this moment's wall-clock ?t=<ISO> (plan-dvr §1 & §4). */
+function _dvrShareMoment(btn) {
+    const ms = _dvrMomentMs();
+    const href = (typeof location !== 'undefined' && location.href) ? location.href : '';
+    const link = ms == null ? null : OVDvrTime.momentLink(href, ms);
+    if (!link) return Promise.resolve(null);
+    const icon = btn && typeof btn.querySelector === 'function' ? btn.querySelector('i') : null;
+    const reset = () => {
+        if (!btn) return;
+        btn.classList.remove('is-copied');
+        if (icon) icon.className = 'fa-solid fa-link';
+        btn.title = 'Copy link to this moment'; btn.setAttribute('aria-label', 'Copy link to this moment');
+    };
+    return _dvrCopyText(link).then((ok) => {
+        if (btn) {
+            btn.classList.toggle('is-copied', !!ok);
+            if (icon) icon.className = ok ? 'fa-solid fa-check' : 'fa-solid fa-link';
+            const label = ok ? 'Link copied' : 'Could not copy link';
+            btn.title = label; btn.setAttribute('aria-label', ok ? 'Link copied' : 'Copy link to this moment');
+            clearTimeout(btn._dvrShareTimer);
+            btn._dvrShareTimer = setTimeout(reset, 1800);
+        }
+        return ok ? link : null;
+    });
+}
+
 /** Move the rewound video by `delta` seconds: within what it is playing, or on to the part that holds the new time. */
 function _dvrNudge(video, delta) {
     const m = _dvrModel();
@@ -3326,10 +3426,12 @@ function showDVRControls() {
     const wrap = document.getElementById('dvr-progress-wrap');
     const timeEl = document.getElementById('dvr-time-display');
     const liveBtn = document.getElementById('dvr-live-btn');
+    const shareBtn = document.getElementById('dvr-share-btn');
 
     if (wrap) wrap.style.display = '';
     if (timeEl) timeEl.style.display = '';
     if (liveBtn) liveBtn.style.display = '';
+    if (shareBtn) shareBtn.hidden = false;
 
     // Start UI update loop
     if (!dvrState.updateTimer) {
@@ -3356,6 +3458,7 @@ function _dvrFmtTime(s) {
  */
 function updateDVRUI() {
     if (!dvrState.active) return;
+    if (dvrState.linkSeek != null && !dvrState.linkSeekDone) _dvrApplyLinkSeek();
 
     const fill = document.getElementById('dvr-progress-fill');
     const pending = document.getElementById('dvr-progress-pending');
@@ -3601,7 +3704,9 @@ function _dvrPreviewPaint(clientX) {
     if (!wrap || !prev || !dvrState.active) return;
     const span = _dvrSpan();
     if (!(span.total > 0)) { _dvrPreviewHide(); return; }
-    const rect = wrap.getBoundingClientRect();
+    const wrapRect = wrap.getBoundingClientRect();
+    const bar = document.getElementById('dvr-progress-bar');
+    const rect = (bar || wrap).getBoundingClientRect();
     if (!rect.width) return;
     const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const barSec = pct * span.total;
@@ -3653,7 +3758,7 @@ function _dvrPreviewPaint(clientX) {
             sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
         }
     }
-    const x = Math.max(92, Math.min(clientX - rect.left, Math.max(92, rect.width - 92)));
+    const x = Math.max(92, Math.min(clientX - wrapRect.left, Math.max(92, wrapRect.width - 92)));
     prev.style.left = `${x}px`;
     prev.hidden = false;
 }
@@ -3671,6 +3776,15 @@ function setupDVRSeek() {
     if (wrap._dvrListenersAttached) return;
     wrap._dvrListenersAttached = true;
 
+    // The wrap also holds the share button (a flex row): only pointer events on the bar track map to a position.
+    const shareBtn = document.getElementById('dvr-share-btn');
+    const onShareControl = (e) => !!(shareBtn && e && e.target && typeof e.target.closest === 'function' && e.target.closest('#dvr-share-btn'));
+    if (shareBtn) {
+        shareBtn.onclick = (e) => {
+            if (e) { e.preventDefault(); e.stopPropagation(); }
+            _dvrShareMoment(shareBtn);
+        };
+    }
     // The wrap's padding makes the bar easy to hit; where on the bar a press is, is measured on the bar itself (on the
     // wrap, a click at the drawn end of the bar was 12 px short of it: about 24 s on a 33-minute stream).
     const bar = document.getElementById('dvr-progress-bar');
@@ -3699,6 +3813,7 @@ function setupDVRSeek() {
     };
 
     wrap.addEventListener('click', (e) => {
+        if (onShareControl(e)) return;
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
         const pct = pctAt(e.clientX);
         seekToPercent(pct).catch(() => {});
@@ -3706,6 +3821,7 @@ function setupDVRSeek() {
 
     // Drag to seek
     wrap.addEventListener('mousedown', (e) => {
+        if (onShareControl(e)) return;
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
         dvrState.seeking = true;
         const pct = pctAt(e.clientX);
@@ -3730,6 +3846,7 @@ function setupDVRSeek() {
 
     // Touch seek (scoped to the bar so it works on mobile without a hover).
     wrap.addEventListener('touchstart', (e) => {
+        if (onShareControl(e)) return;
         if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length) || !e.touches[0]) return;
         dvrState.seeking = true;
         const pct = pctAt(e.touches[0].clientX);
@@ -3760,7 +3877,7 @@ function setupDVRSeek() {
     // Hover preview (M24): a mouse hover paints the frame at that moment; scrubbing paints via
     // the existing move handlers above. Leaving the bar hides it unless scrubbing.
     wrap.addEventListener('pointermove', (e) => {
-        if (e.pointerType !== 'mouse' || dvrState.seeking) return;
+        if (onShareControl(e) || e.pointerType !== 'mouse' || dvrState.seeking) return;
         _dvrPreviewPaint(e.clientX);
     });
     wrap.addEventListener('mouseleave', () => { if (!dvrState.seeking) _dvrPreviewHide(); });
@@ -4006,14 +4123,19 @@ function destroyDVR() {
     dvrState.savedSrcObject = null;
     dvrState.savedLivePlayer = null;
     dvrState.seeking = false;
+    dvrState.linkSeek = null;
+    dvrState.linkSeekDone = false;
+    dvrState.linkSeekProbeAt = 0;
 
     // Hide DVR UI elements
     const wrap = document.getElementById('dvr-progress-wrap');
     const timeEl = document.getElementById('dvr-time-display');
     const liveBtn = document.getElementById('dvr-live-btn');
+    const shareBtn = document.getElementById('dvr-share-btn');
     if (wrap) { wrap.style.display = 'none'; wrap._dvrListenersAttached = false; }
     if (timeEl) timeEl.style.display = 'none';
     if (liveBtn) liveBtn.style.display = 'none';
+    if (shareBtn) shareBtn.hidden = true;
 }
 
 /* ── Player controls ──────────────────────────────────────────── */
