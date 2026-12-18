@@ -2435,7 +2435,7 @@ async function createRestreamDestination(userId, fields) {
     return await get('SELECT * FROM restream_destinations WHERE id = ?', [result.lastInsertRowid]);
 }
 
-async function updateRestreamDestination(id, fields) {
+async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const allowed = new Set(['name', 'server_url', 'stream_key', 'enabled', 'auto_start', 'quality_preset',
         'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps', 'custom_encoder_preset', 'srt_latency_ms', 'srt_passphrase',
         'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id']);
@@ -2443,10 +2443,16 @@ async function updateRestreamDestination(id, fields) {
     if (!filtered.length) return await getRestreamDestinationById(id);
 
     const updates = filtered.map(([key]) => `${key} = ?`);
-    updates.push('updated_at = ov_now()');
+    updates.push('updated_at = ov_now()', 'revision = revision + 1');
     const params = [...filtered.map(([, val]) => val), id];
+    let where = 'id = ?';
+    if (expectedRevision != null) {
+        where += ' AND revision = ?';
+        params.push(Number(expectedRevision));
+    }
 
-    await run(`UPDATE restream_destinations SET ${updates.join(', ')} WHERE id = ?`, params);
+    const res = await run(`UPDATE restream_destinations SET ${updates.join(', ')} WHERE ${where}`, params);
+    if (expectedRevision != null && !res.changes) return null;
     return await getRestreamDestinationById(id);
 }
 
@@ -2592,6 +2598,13 @@ async function upsertPlatformConnection(userId, platform, fields) {
 /** Mark a linked account's live-streaming status (e.g. YouTube not enabled yet, or cleared). */
 async function updatePlatformConnectionLiveStatus(id, liveStatus) {
     await run('UPDATE platform_connections SET live_status = ?, updated_at = ov_now() WHERE id = ?', [liveStatus || null, id]);
+    return await getPlatformConnectionById(id);
+}
+/** The same write only while the connection still belongs to the captured channel (never an old channel's retry). */
+async function updatePlatformConnectionLiveStatusIfChannel(id, liveStatus, channelId) {
+    const res = await run("UPDATE platform_connections SET live_status = ?, updated_at = ov_now() WHERE id = ? AND COALESCE(platform_user_id, '') = ?",
+        [liveStatus || null, id, channelId || '']);
+    if (!res.changes) return null;
     return await getPlatformConnectionById(id);
 }
 
@@ -4114,7 +4127,7 @@ module.exports = {
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
     createRestreamDestination, updateRestreamDestination, deleteRestreamDestination,
     getPlatformConnection, getPlatformConnectionById, getPlatformConnectionsByUserId,
-    upsertPlatformConnection, updatePlatformConnectionTokens, updatePlatformConnectionLiveStatus, deletePlatformConnection,
+    upsertPlatformConnection, updatePlatformConnectionTokens, updatePlatformConnectionLiveStatus, updatePlatformConnectionLiveStatusIfChannel, deletePlatformConnection,
     // PowerChat
     getPowerchatConnection, getPowerchatConnectionByUsername, getPowerchatConnectionByPcUserId,
     upsertPowerchatConnection, updatePowerchatTokens, setPowerchatConnectionError,

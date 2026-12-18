@@ -34,6 +34,7 @@ const jsonRes = (body, status = 200) => ({
     text: async () => JSON.stringify(body), json: async () => body,
 });
 let ytEnabled = false, tokenCalls = 0, liveCalls = 0;
+let onLiveFetch = null;
 let ytReason = 'liveStreamingNotEnabled';
 let ytIngestUrl = 'rtmp://a.rtmp.youtube.com/live2';
 global.fetch = async (url, opts = {}) => {
@@ -48,6 +49,7 @@ global.fetch = async (url, opts = {}) => {
     if (u.startsWith('https://www.googleapis.com/youtube/v3/liveStreams')) {
         liveCalls++;
         if (!ytEnabled) return jsonRes({ error: { code: 403, message: 'The user is not enabled for live streaming.', errors: [{ message: 'The user is not enabled for live streaming.', domain: 'youtube.liveBroadcast', reason: ytReason }] } }, 403);
+        if (onLiveFetch) { const hook = onLiveFetch; onLiveFetch = null; await hook(); }
         if (String(opts.method || 'GET').toUpperCase() === 'POST') {
             return jsonRes({ id: 'yt-stream-1', cdn: { ingestionType: 'rtmp', ingestionInfo: { ingestionAddress: ytIngestUrl, streamKey: 'x', streamName: 'yt-key-abc' } } });
         }
@@ -232,6 +234,50 @@ let server;
     assert.strictEqual(manualKept.server_url, 'rtmp://manual-keep.example/live', 'and never paired with the default URL');
     assert.strictEqual(manualKept.connection_id, null, 'the callback does not take over a manual destination');
     assert.ok(await db.getPlatformConnection(902, 'youtube'), 'the account link itself is saved');
+
+    // A retry that finishes after a reconnect to another channel (same connection row) or a destination edit must
+    // not save the old channel's key or clear the new state: captured channel and destination revision must match.
+    {
+        await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (903, 'yts903', 'yt race', 'yts903@x', 'x', 'streamer')`).run();
+        await db.ensureChannel(903);
+        const chan3 = await db.getChannelByUserId(903);
+        const slot4Id = Number((await db.createManagedStream({ user_id: 903, channel_id: chan3.id, slug: 's903', title: 'Race slot', stream_key: 'key-yt-903' })).lastInsertRowid);
+        ytEnabled = false;
+        const start3 = await call('GET', `/api/restream/oauth/youtube/start?managed_stream_id=${slot4Id}`, { user: 903 });
+        const state3 = new URL(start3.headers.location).searchParams.get('state');
+        const cookie3 = (start3.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+        const cb3 = await call('GET', `/api/restream/oauth/youtube/callback?code=fake-code&state=${encodeURIComponent(state3)}`, { user: 903, cookie: cookie3 });
+        assert.strictEqual(cb3.status, 200, cb3.text);
+        const conn3 = await db.getPlatformConnection(903, 'youtube');
+        const dest3 = (await db.getRestreamDestinationsForSlot(903, slot4Id))[0];
+        assert.ok(conn3 && dest3 && !dest3.stream_key);
+
+        // 1) Reconnect to a different YouTube channel while Retry is waiting on Google.
+        ytEnabled = true;
+        onLiveFetch = async () => {
+            await db.upsertPlatformConnection(903, 'youtube', {
+                platform_user_id: 'UC_RECONNECTED', platform_username: 'Reconnected Channel', channel_url: null,
+                access_token: 'yt-access-2', refresh_token: 'yt-refresh-2', token_expires_at: Date.now() + 3600000,
+                scope: 'https://www.googleapis.com/auth/youtube', live_status: 'not_enabled',
+            });
+        };
+        const race1 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 903, body: { destination_id: dest3.id } });
+        assert.strictEqual(race1.status, 409, race1.text);
+        assert.match(race1.json.error, /changed while fetching the key/);
+        const conn3After = await db.getPlatformConnection(903, 'youtube');
+        assert.strictEqual(conn3After.platform_user_id, 'UC_RECONNECTED', 'the new channel stays on the connection');
+        assert.strictEqual(conn3After.live_status, 'not_enabled', 'the old retry did not clear the new channel state');
+        assert.ok(!(await db.getRestreamDestinationById(dest3.id)).stream_key, 'the old channel key was not written');
+
+        // 2) Edit the destination while Retry is waiting on Google (same channel): revision guard rolls back both writes.
+        onLiveFetch = async () => {
+            await db.updateRestreamDestination(dest3.id, { stream_key: 'typed-by-owner' });
+        };
+        const race2 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 903, body: { destination_id: dest3.id } });
+        assert.strictEqual(race2.status, 409, race2.text);
+        assert.strictEqual((await db.getRestreamDestinationById(dest3.id)).stream_key, 'typed-by-owner', 'the edited destination keeps its key');
+        assert.strictEqual((await db.getPlatformConnection(903, 'youtube')).live_status, 'not_enabled', 'channel state rolled back with the destination');
+    }
 
     // The opener UI has the pending message, the Retry action, and surfaces callback errors on every channel.
     const guide = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'guides-live.js'), 'utf8');
