@@ -18,6 +18,9 @@
  * A freeze is logged once (one line: the stream, the peer, the codec, the browser) and counted, per stream and
  * per codec, so /metrics can show it as live_viewer_freezes_total{codec,hold} (hold says whether the
  * source was paused, black, gone or sending nothing at the time).
+ *
+ * A transport that has not shown a frame yet is starting, not frozen: the player gives its first frame five seconds from
+ * its first video packet and says so in its samples (`starting`), and the server's own rule does not count it meanwhile.
  */
 const { browserOf } = require('../web/rum');
 
@@ -107,6 +110,10 @@ function normalize(sample) {
         // Why the player's ladder was waiting instead of recovering: 'source-paused', 'source-black', 'source-gone',
         // 'source-silent', or '' for a freeze the viewer itself can do something about.
         hold: str(s.hold, 32),
+        // The player's last freeze began before its transport showed a frame (a start-up that never got a first frame).
+        fresh: s.fresh === true,
+        // The player's transport has not shown a frame yet and is inside its first-frame grace.
+        starting: s.starting === true,
     };
 }
 
@@ -130,7 +137,7 @@ class ViewerTracker {
      */
     observe(sample, now = Date.now()) {
         const s = normalize(sample);
-        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, bufferMs: bufferMs(s), delayMs: s.delayMs };
+        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, fresh: false, bufferMs: bufferMs(s), delayMs: s.delayMs };
         const prev = this.last;
         this.last = { ...s, at: now };
         // What tells a decoder waiting for a keyframe (no keyframe decoded) from one that cannot keep up (keyframes
@@ -143,8 +150,12 @@ class ViewerTracker {
             this.clientFreezeCount = cf;
             out.freeze = true;
             out.first = true;
-            out.reason = 'the player saw the picture freeze';
-            out.detail = `freezeCount=${cf} freezeMs=${s.freezeMs ?? '?'} framesDecoded=${s.framesDecoded ?? '?'} framesDropped=${s.framesDropped ?? '?'} packetsLost=${s.packetsLost ?? '?'} jitter=${s.jitter ?? '?'} jitterBufferDelay=${s.jitterBufferDelay ?? '?'} ${more}`;
+            // This marker describes the client's most recent freeze, not a newly inferred stall.
+            out.fresh = s.fresh;
+            // A freeze that began before the transport showed a frame is a start-up that never got its first frame, not
+            // a picture that stopped (12-17: six of the week's freezes began within 15 s of a fresh transport).
+            out.reason = s.fresh ? 'the player saw the picture freeze before this transport showed a frame' : 'the player saw the picture freeze';
+            out.detail = `freezeCount=${cf} freezeMs=${s.freezeMs ?? '?'} fresh=${s.fresh ? 1 : 0} framesDecoded=${s.framesDecoded ?? '?'} framesDropped=${s.framesDropped ?? '?'} packetsLost=${s.packetsLost ?? '?'} jitter=${s.jitter ?? '?'} jitterBufferDelay=${s.jitterBufferDelay ?? '?'} ${more}`;
             this.inFreeze = true;
             return out;
         }
@@ -162,7 +173,11 @@ class ViewerTracker {
         // No new frame — but are packets still arriving? If they are, the media flows and the
         // picture is stuck in the decoder (a lost keyframe, a decode hiccup). If they are not,
         // the network is the problem and the player recovers on its own.
-        if (pk !== null && ppk !== null && pk > ppk) {
+        // A transport that has not shown a frame yet is starting, not frozen: the player gives its first frame five
+        // seconds from its first video packet and says so. This rule must not count what the player is waiting out — its
+        // silence is measured from the previous sample, which on the first packet-bearing sample is already the whole
+        // telemetry interval (12-17: a start-up that took longer than 2 s was logged and counted as a freeze).
+        if (!s.starting && pk !== null && ppk !== null && pk > ppk) {
             const silent = now - (this.lastFrameAt || prev.at);
             if (silent >= FREEZE_MS) {
                 out.freeze = true;
@@ -176,7 +191,7 @@ class ViewerTracker {
 }
 
 /** Count a freeze for a stream (and for the metric). */
-function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold }) {
+function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold, fresh = false }) {
     const key = String(streamId || 'unknown');
     const c = String(codec || 'unknown').slice(0, 32) || 'unknown';
     const h = String(hold || '').slice(0, 32);
@@ -185,7 +200,7 @@ function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold }) 
     s.total++;
     s.byCodec[c] = (s.byCodec[c] || 0) + 1;
     s.byHold[h || 'none'] = (s.byHold[h || 'none'] || 0) + 1;
-    s.recent.push({ at: Date.now(), peerId: String(peerId || ''), codec: c, decoder: String(decoder || ''), hold: h, reason: String(reason || ''), detail: String(detail || '') });
+    s.recent.push({ at: Date.now(), peerId: String(peerId || ''), codec: c, decoder: String(decoder || ''), hold: h, fresh: !!fresh, reason: String(reason || ''), detail: String(detail || '') });
     if (s.recent.length > RING) s.recent.splice(0, s.recent.length - RING);
     if (counter) counter.inc({ codec: c, hold: h || 'none' });
     return s.total;
