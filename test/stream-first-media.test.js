@@ -272,10 +272,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
         await rtmp.nms.handlers.prePublish('sess-bad', '/live/x', {});
         assert.strictEqual(bad.rejected, true);
         assert.strictEqual(first._watching.size, 0, 'a refused publisher is not watched');
-        // The publisher left during the setup, so nothing will ever clear its heartbeat (as before this change).
-        const left = rtmp.activeStreams.get(key);
-        if (left && left.heartbeatTimer) clearInterval(left.heartbeatTimer);
-        rtmp.activeStreams.delete(key);
+        assert.strictEqual(rtmp.activeStreams.has(key), false, 'the departed publisher leaves no live recording slot or heartbeat');
     }
 
     // JSMPEG: the newest stream of the key with proven media, live or not: an encoder that sends its first picture and drops at once is still a stream that had media.
@@ -343,13 +340,15 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.ok(read('server/streaming/whip-handler.js').includes("require('./first-media').watchSfuProducer(roomId, producer);"));
     const rtmpSrc = read('server/streaming/rtmp-server.js');
     const preSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('prePublish'"), rtmpSrc.indexOf("this.nms.on('donePublish'"));
-    assert.ok(preSrc.indexOf('watchRtmpSession(this.nms, id)') >= 0 && preSrc.indexOf('watchRtmpSession(this.nms, id)') < preSrc.indexOf('await '), 'the publisher is watched before anything is awaited');
+    const watch = preSrc.indexOf('watchRtmpSession(this.nms, id,');
+    assert.ok(watch >= 0 && watch < preSrc.indexOf('await '), 'the publisher is watched before anything is awaited');
     assert.ok(preSrc.indexOf('publisher.bind(streamId)') > preSrc.indexOf('await '), 'and its evidence is attached to the stream once it is known');
     const relaySrc = read('server/streaming/jsmpeg-relay.js');
     assert.strictEqual(relaySrc.split("require('./first-media').jsmpegRequestNotifier(streamKey)").length - 1, 2, 'each encoder request, picture or sound, has its own notifier');
     assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
-    assert.ok(doneSrc.indexOf('endRtmpSession(id, streamPath)') >= 0 && doneSrc.indexOf('endRtmpSession(id, streamPath)') < doneSrc.indexOf('if (info)'), 'the receiver watch ends for every publisher, with or without an entry for its key');
+    const end = doneSrc.indexOf('endRtmpSession(id, streamPath)');
+    assert.ok(end >= 0 && end < doneSrc.indexOf('if (info?.sessionId === id)'), 'the receiver watch ends for every publisher, with or without an entry for its key');
     assert.ok(read('server/streaming/first-media.js').includes('subscribeInboundMediaPayload(producer,'), 'the SFU watch uses the shared native subscription');
     const mirrorSrc = read('server/openre/mirror.js');
     const mirrorStart = mirrorSrc.slice(mirrorSrc.indexOf("ON CONFLICT(session_id) DO UPDATE SET stream_id"));
