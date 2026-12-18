@@ -192,10 +192,10 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         }
 
         // The actual loader must not promote a previously public VOD after Media revokes it.
-        let upstream = { vods: [{ id: 99, duration_seconds: 20, visibility: 'public' }] };
+        let upstream = { vods: [{ id: 99, stream_id: picThird, duration_seconds: 20, visibility: 'public' }] };
         media.listVods = async () => upstream;
         assert.strictEqual((await loadParts([picThird])).get(picThird)[0].id, 99, 'seed another caller’s public cache');
-        upstream = { vods: [{ id: 99, duration_seconds: 20, visibility: 'private' }] };
+        upstream = { vods: [{ id: 99, stream_id: picThird, duration_seconds: 20, visibility: 'private' }] };
         assert.deepStrictEqual((await loadParts([picThird], { requireFresh: true })).get(picThird), [], 'fresh authority excludes a revoked part');
         upstream = {};
         assert.strictEqual((await loadParts([picThird], { requireFresh: true })).has(picThird), false, 'malformed response is not a confirmed empty list');

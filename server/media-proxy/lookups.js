@@ -89,25 +89,34 @@ const _streamVod = ttlCache(5 * 60_000);
  * answer "none"; a stream missing from the map is not known.
  */
 async function publicPartsForStreams(streamIds, { budgetMs = 4000, requireFresh = false } = {}) {
-    const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
+    const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
     const out = new Map();
     const deadline = Date.now() + budgetMs;
-    await pool(ids, 6, async (sid) => {
+    const ctrl = requireFresh ? new AbortController() : null;
+    let timer;
+    const read = () => pool(ids, 6, async (sid) => {
         const left = deadline - Date.now();
-        if (left <= 0) return;
+        if (left <= 0 || ctrl?.signal.aborted) return;
         try {
             const load = async () => {
-                // Every part (include_parts): Media lists only a recording's first part unless asked, so a stream recorded in
-                // two parts read as its first part's length (the owner, 2026-11-18: iZoR_One's 36:51 stream said "Replay ·
-                // 14:46 of 36:51" though 32:15 was recorded, in two parts Media had joined into one video).
-                const r = await media.listVods({ stream_id: sid, limit: 20, include_parts: 1 }, { timeoutMs: Math.min(TIMEOUT_MS, left) });
-                if (requireFresh && !Array.isArray(r?.vods) && !Array.isArray(r)) throw new Error('Missing VOD list');
-                return rowsOf(r, 'vods').filter((v) => isPublic(v) && finished(v))
+                // Every part (include_parts) and oldest first: Media normally lists only a recording's first part,
+                // and its first part must be on the page even for a stream with more than 20.
+                const opts = { timeoutMs: Math.min(TIMEOUT_MS, left), ...(ctrl ? { signal: ctrl.signal } : {}) };
+                const list = await media.listVods({ stream_id: sid, limit: 20, order: 'oldest', include_parts: 1 }, opts);
+                if (requireFresh && !Array.isArray(list?.vods) && !Array.isArray(list)) throw new Error('Missing VOD list');
+                return rowsOf(list, 'vods').filter((v) => isPublic(v) && finished(v)
+                    && (!requireFresh || (Number(v.stream_id) === sid && (v.audience == null || v.audience === 'public'))))
                     .sort((a, b) => Number(a.id) - Number(b.id));
             };
-            out.set(sid, requireFresh ? await load() : await _streamVod.get(sid, load));
+            const parts = requireFresh ? await load() : await _streamVod.get(sid, load);
+            // In addition to cancellation, ignore late results from an upstream that doesn't honor it.
+            if (!ctrl || (!ctrl.signal.aborted && Date.now() < deadline)) out.set(sid, parts);
         } catch { /* Media down: not known this time */ }
     });
+    if (ctrl) {
+        const budget = new Promise((resolve) => { timer = setTimeout(() => { ctrl.abort(); resolve(); }, budgetMs); });
+        try { await Promise.race([budget, read()]); } finally { clearTimeout(timer); }
+    } else await read();
     return out;
 }
 /**
