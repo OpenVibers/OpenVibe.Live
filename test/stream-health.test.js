@@ -120,6 +120,15 @@ s = health.summarize(stream, {
 });
 assert.deepStrictEqual(s.interruptions.breaks.map((b) => [b.from_s, b.to_s, b.cause]), [[200, 205, 'unknown'], [300, 307, 'unknown']]);
 
+// An unrelated server reconnect does not hide browser evidence for a real gap: drop totals stay deduplicated to the
+// server baseline, while gap attribution sees both evidence sources.
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 100 }, { at: 120, end: 200 }],
+    reconnects: [{ at: 20, gap_s: 5 }],
+    events: [{ kind: 'reconnect', gap_s: 20, network: 'mobile', timestamp: isoAt(20, 2) }],
+});
+assert.strictEqual(s.drops.count, 1, 'the server baseline still owns the drop totals');
+assert.deepStrictEqual(s.interruptions.breaks, [{ from_s: 100, to_s: 120, gap_s: 20, cause: 'network', network: 'mobile' }]);
 // Persisted stream clock and raw duration decide overlap: a rounded duration hides a real overlap (missed reconnect),
 // and a duration rounded up turns a boundary touch into a false network cause. The browser timestamp is ignored when
 // the persisted stream clock (`at`) is present.

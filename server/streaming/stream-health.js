@@ -184,7 +184,10 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
             if (gap_s > 0) {
                 const whyCause = causeFromWhy(part.why);
                 let cause = whyCause !== 'unknown' ? whyCause : null, network = 'unknown';
-                const hit = cause ? null : drops.find((d) => {
+                // Gap attribution uses every evidence source independently: server reconnect rows and browser
+                // observations, not only the deduplicated drop totals (an unrelated server drop would otherwise hide
+                // a browser-reported reconnect spanning this gap).
+                const hit = cause ? null : [...serverDrops, ...clientDrops].find((d) => {
                     const back = dropBack(d);
                     if (back == null) return false;
                     const left = back - Math.max(0, Number(d.gap_s) || 0);
