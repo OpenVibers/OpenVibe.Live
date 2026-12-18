@@ -6818,6 +6818,13 @@ function toggleMobileChat() {
     _mobileChatOpen = !_mobileChatOpen;
     sidebar.classList.toggle('mobile-chat-open', _mobileChatOpen);
     document.body.classList.toggle('mobile-chat-visible', _mobileChatOpen);
+    // A channel with a robot starts its full panel on the Robot tab. Reopening the mobile sheet is a chat action, so
+    // select Chat; Robot and Activity stay one tap away in the panel.
+    if (_mobileChatOpen) {
+        try { window._applyBotEmbed?.setTab?.('chat'); } catch { /* no robot panel on this page */ }
+    }
+    const siteFooter = document.getElementById('ov-footer');
+    if (siteFooter) siteFooter.hidden = _mobileChatOpen;
 
     if (fab) {
         // The channel's sheet button turns through its glyphs and only marks itself open (12-15); an older button swaps
