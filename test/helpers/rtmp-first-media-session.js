@@ -11,16 +11,26 @@ const video = {
     frame: '17010000000000000c6588843a2628000902c9d75e',
 };
 
-function createPublisher() {
+function createPublisher({ active = true } = {}) {
     const socket = new EventEmitter();
+    socket.write = () => true;
     const session = new RtmpSession({ rtmp: { gop_cache: true } }, socket);
-    session.isPublishing = true;
-    session.publishStreamId = 1;
-    session.publishStreamPath = '/live/test-publisher';
+    session.appname = 'live';
+    if (active) {
+        session.isPublishing = true;
+        session.publishStreamId = 1;
+        session.publishStreamPath = '/live/test-publisher';
+    }
     session.videoFps = 30; // Avoid the real parser's five-second startup measurement timer.
     return {
         session,
         nms: { getSession: (id) => context.sessions.get(id) },
+        publish(streamId, streamName) {
+            session.isStarting = true;
+            session.parserPacket = { header: { stream_id: streamId } };
+            session.onPublish({ streamName });
+        },
+        unpublish() { session.onDeleteStream({ streamId: session.publishStreamId }); },
         send(type, hex, streamId = 1) {
             const data = Buffer.from(hex, 'hex');
             const chunk = Buffer.alloc(12 + data.length);
@@ -32,7 +42,7 @@ function createPublisher() {
             session.rtmpChunkRead(chunk, 0, chunk.length);
         },
         close({ donePublish = true } = {}) {
-            if (donePublish) session.onDeleteStream({ streamId: session.publishStreamId });
+            if (donePublish && session.isPublishing) this.unpublish();
             context.sessions.delete(session.id);
             socket.emit('close');
         },

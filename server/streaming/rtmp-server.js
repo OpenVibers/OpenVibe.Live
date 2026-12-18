@@ -277,7 +277,7 @@ class RTMPServer extends EventEmitter {
             const streamKey = parts[parts.length - 1];
             // End the packet watch even if this publisher's stream setup hasn't finished. Evidence already received
             // is kept for binding. Use the session id: the stream key may point to a newer publisher.
-            require('./first-media').noteRtmpSession(id).catch(() => {});
+            require('./first-media').endRtmpSession(id, streamPath);
 
             const info = this.activeStreams.get(streamKey);
 

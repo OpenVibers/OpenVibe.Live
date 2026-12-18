@@ -29,7 +29,8 @@ const RESIDUAL_PROBE_MS = 2500;
 const MAX_NOTED = 4096;
 const RETRY_MS = [250, 1000];
 
-// Keep evidence by publisher session id until its stream is resolved. An abandoned setup must not retain a session.
+// Only the active publication occupies the socket's slot. Sealed evidence stays with its own prePublish callback
+// until it binds or expires, even if the socket has already started another publication.
 const watching = new Map();
 const RTMP_EVIDENCE_WAIT_MS = 5 * 60 * 1000;
 
@@ -107,57 +108,69 @@ function watchSfuProducer(roomId, producer) {
 function watchRtmpSession(nms, sessionId) {
     const idle = { bind() {}, forget() {} };
     const key = String(sessionId);
-    const existing = watching.get(key);
-    if (existing) return existing;
+    if (watching.has(key)) return idle; // NMS does not accept another publish until the current one unpublishes.
     const session = nms?.getSession?.(sessionId);
     if (!session) return idle;
 
     let id = 0;
     let sent = false;
-    const stop = () => {
-        unwatch();
-        session.socket?.removeListener('close', end);
+    let closedEvidence = false;
+    let socket = session.socket;
+    let release;
+    const unwatch = () => {
+        release?.();
+        release = null;
     };
-    const forget = () => {
-        stop();
-        clearTimeout(expiry);
+    const detach = () => {
+        unwatch();
+        socket?.removeListener('close', end);
+        socket = null;
         if (watching.get(key) === entry) watching.delete(key);
     };
+    const closeEvidence = () => {
+        closedEvidence = true;
+        unwatch();
+        clearTimeout(expiry);
+    };
+    const forget = () => {
+        closeEvidence();
+        detach();
+    };
     const stamp = () => {
-        forget();
+        // The socket is still publishing. Retain its slot until it really unpublishes, but stop probing.
+        closeEvidence();
         return note(id);
     };
     const end = () => {
-        stop();
-        if (sent && id) return stamp();
-        if (!sent) forget();
-        return Promise.resolve(false);
+        if (sent) detach(); // A later bind may use this closure, not the socket's new active publication.
+        else forget();
     };
-    const unwatch = watchRtmpMediaPayload(session, () => {
+    release = watchRtmpMediaPayload(session, () => {
         sent = true;
-        stop();
+        unwatch();
         if (id) void stamp();
     });
     const entry = {
         bind(streamId) {
-            if (watching.get(key) !== entry || id) return;
+            if (closedEvidence || id) return;
             id = Number(streamId);
-            if (!Number.isInteger(id) || id <= 0 || noted.has(id)) return forget();
+            if (!Number.isInteger(id) || id <= 0 || noted.has(id)) return closeEvidence();
             clearTimeout(expiry);
             return sent ? stamp() : undefined;
         },
         forget,
         end,
+        streamPath: session.publishStreamPath,
     };
-    const expiry = setTimeout(forget, RTMP_EVIDENCE_WAIT_MS).unref();
+    const expiry = setTimeout(closeEvidence, RTMP_EVIDENCE_WAIT_MS).unref();
     watching.set(key, entry);
-    session.socket?.once('close', end); // Also covers a disconnect with no donePublish event.
+    socket?.once('close', end); // Also covers a disconnect with no donePublish event.
     return entry;
 }
 
-async function noteRtmpSession(sessionId) {
+function endRtmpSession(sessionId, streamPath) {
     const entry = watching.get(String(sessionId));
-    return entry ? await entry.end() : false;
+    if (entry && entry.streamPath === streamPath) entry.end();
 }
 
 /**
@@ -194,4 +207,4 @@ function jsmpegRequestNotifier(streamKey) {
     };
 }
 
-module.exports = { note, watchSfuProducer, watchRtmpSession, noteRtmpSession, noteJsmpegKey, jsmpegRequestNotifier, streamIdOfRoom, _noted: noted, _watching: watching };
+module.exports = { note, watchSfuProducer, watchRtmpSession, endRtmpSession, noteJsmpegKey, jsmpegRequestNotifier, streamIdOfRoom, _noted: noted, _watching: watching };

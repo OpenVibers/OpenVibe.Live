@@ -236,6 +236,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
         const u3 = await mk('firstmedia3');
         const key = 'firstmedia3'.padEnd(32, '0');
         const publisher = createPublisher();
+        publisher.session.publishStreamPath = `/live/${key}`;
         const id = publisher.session.id;
         rtmp.nms.sessions.set(id, publisher.session);
         const realLookup = db.getUserByStreamKey;
@@ -338,7 +339,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.strictEqual(relaySrc.split("require('./first-media').jsmpegRequestNotifier(streamKey)").length - 1, 2, 'each encoder request, picture or sound, has its own notifier');
     assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
-    assert.ok(doneSrc.indexOf('noteRtmpSession(id)') >= 0 && doneSrc.indexOf('noteRtmpSession(id)') < doneSrc.indexOf('if (info)'), 'the receiver watch ends for every publisher, with or without an entry for its key');
+    assert.ok(doneSrc.indexOf('endRtmpSession(id, streamPath)') >= 0 && doneSrc.indexOf('endRtmpSession(id, streamPath)') < doneSrc.indexOf('if (info)'), 'the receiver watch ends for every publisher, with or without an entry for its key');
     assert.ok(read('server/streaming/first-media.js').includes('subscribeInboundMediaPayload(producer,'), 'the SFU watch uses the shared native subscription');
     const mirrorSrc = read('server/openre/mirror.js');
     const mirrorStart = mirrorSrc.slice(mirrorSrc.indexOf("ON CONFLICT(session_id) DO UPDATE SET stream_id"));
