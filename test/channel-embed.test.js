@@ -29,8 +29,8 @@ assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate'
 const scripts = ['public/js/dvr-time.js', 'public/js/stream-player.js', 'public/js/channel-embed.js'];
 const bytes = scripts.reduce((n, f) => n + zlib.brotliCompressSync(fs.readFileSync(require('path').join(__dirname, '..', f))).length, 0);
 // The DVR bar's wall-clock/share/seek code added to the player and dvr-time.js takes the shared embed scripts past
-// the old 60 KB line (just under it before); keep a modest ceiling so the embed stays light.
-assert.ok(bytes < 68 * 1024, `embed scripts are ${bytes} bytes brotli`);
+// the old 60 KB line (measured 65,143 bytes / 63.6 KiB brotli); keep a tight 65 KiB ceiling so unrelated growth fails.
+assert.ok(bytes < 65 * 1024, `embed scripts are ${bytes} bytes brotli`);
 
 let onMessage;
 const video = { muted: true, paused: true, play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; }, addEventListener() {} };
