@@ -5216,7 +5216,7 @@ async function _handleSfuProduceRequest(streamId) {
             iceParameters: transportMsg.iceParameters,
             iceCandidates: transportMsg.iceCandidates,
             dtlsParameters: transportMsg.dtlsParameters,
-            iceServers: transportMsg.iceServers || [{ urls: 'stun:stun.l.google.com:19302' }],
+            iceServers: transportMsg.iceServers || [],   // no public STUN (12-18): the media server is reachable directly
         });
         state.transport = transport;
 

@@ -5,7 +5,8 @@
 //     chat colour, badges and the message below; every rendered name is uncut (no "…") and the newest long username
 //     stays fully inside the visible chat list even when its message wraps;
 //   - a message typed as markup (<img src=x onerror=alert(1)>) is text, never an element or script;
-//   - a stream with no chat yet shows "Say hi first" instead of an empty box;
+//   - a stream with no chat yet shows "No messages yet." instead of an empty box, and what is happening is
+//     said once (the Right now line), never again over the chat (12-18);
 //   - polling every 5 s brings a new message in, sliding in (is-new), only while the card is visible;
 //   - no username is cut with "…", each name sits on its own line above its message with a chat dot, the oldest
 //     messages fade at the top of the chat text only (never the video), and nothing overflows sideways.
@@ -89,12 +90,14 @@ const SEED = `(async () => {
             await p.evaluate("document.getElementById('home-featured').scrollIntoView({ block: 'center' })");
             await new Promise((ok) => setTimeout(ok, 400));
 
-            // 1. No chat yet: "Say hi first", never an empty box.
+            // 1. No chat yet: a truthful empty state and a link, not a promise that guests can send.
             await h.eventually(async () => {
                 const text = await p.evaluate("(document.querySelector('.hf-chat-empty') || {}).textContent || ''");
-                assert.ok(/Say hi first/.test(text), `${width}: empty state (${JSON.stringify(text)})`);
+                assert.ok(/No messages yet/.test(text), `${width}: empty state (${JSON.stringify(text)})`);
             }, { timeout: 6000 });
-            assert.strictEqual(await p.evaluate("!!document.querySelector('.hf-livechat-now-v') && document.querySelector('.hf-livechat-now-v').textContent"), 'Building a small robot and answering questions from chat.', `${width}: Now line over the chat`);
+            // 12-18 (the owner: "duped text"): what is happening is said once, in the Right now line, never again over the chat.
+            const lead = JSON.parse(await p.evaluate(`JSON.stringify({ n: document.querySelectorAll('#home-featured .hf-now').length, text: (document.querySelector('#home-featured .hf-now-v') || {}).textContent || '', old: document.querySelectorAll('.hf-livechat-now').length, say: (document.querySelector('.hf-say-text') || {}).textContent || '', anyone: /Anyone can chat|No account needed/.test(document.getElementById('home-featured').textContent) })`));
+            assert.deepStrictEqual(lead, { n: 1, text: 'Building a small robot and answering questions from chat.', old: 0, say: 'Open chat with @featcarol', anyone: false }, `${width}: one Right now line, a neutral chat link, no second Now line`);
 
             // 2. The next poll brings the last lines from the stubbed source.
             chatPhase = 1;
@@ -107,7 +110,6 @@ const SEED = `(async () => {
                 const lines = [...document.querySelectorAll('.hf-chat-line')];
                 const visible = lines.filter((li) => getComputedStyle(li).display !== 'none');
                 const names = lines.map((li) => li.querySelector('.hf-chat-name').textContent);
-                const colors = lines.slice(0, 3).map((li) => li.querySelector('.hf-chat-name').style.color);
                 const badges = lines.map((li) => [...li.querySelectorAll('.hf-chat-badge')].map((b) => b.getAttribute('aria-label')));
                 const mal = lines[1];
                 const list = document.querySelector('.hf-livechat-list');
@@ -115,7 +117,7 @@ const SEED = `(async () => {
                 return {
                     visible: visible.length,
                     visibleNames: visible.map((li) => li.querySelector('.hf-chat-name').textContent),
-                    names, colors, badges,
+                    names, badges,
                     malText: mal.querySelector('.hf-chat-text').textContent,
                     malImages: mal.querySelectorAll('img').length,
                     junk: document.querySelectorAll('.hf-livechat img[src="x"]').length,
@@ -135,15 +137,15 @@ const SEED = `(async () => {
                 };
             })()`);
             assert.deepStrictEqual(state.names, ['Alice', 'Mallory', 'Bob', 'Cara', 'Dan', LONG_NAME]);
-            assert.deepStrictEqual(state.colors, ['rgb(139, 92, 246)', 'rgb(255, 0, 0)', 'rgb(34, 197, 94)'], `${width}: names wear their chat colours`);
             assert.deepStrictEqual(state.badges.slice(0, 3), [['Streamer'], [], ['Moderator']], `${width}: badges`);
             assert.ok(state.badges[3].includes('Subscriber') && state.badges[4].includes('Twitch'), `${width}: subscriber and relay badges`);
             assert.strictEqual(state.malText, '<img src=x onerror=alert(1)>', `${width}: markup is text`);
             assert.strictEqual(state.malImages, 0, `${width}: no element was injected`);
             assert.strictEqual(state.junk, 0);
             assert.strictEqual(state.href, '/@featcarol', `${width}: the preview opens the channel`);
-            assert.strictEqual(state.visible, width <= 860 ? 3 : 6, `${width}: 6 lines desktop / 3 on a phone`);
+            assert.strictEqual(state.visible, 3, `${width}: the newest 3 lines (12-18: desktop too, so the panel stays the height of the picture)`);
             if (width <= 860) assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a phone shows the newest three');
+            else assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a computer shows the newest three too (12-18)');
             // Owner task BS: no username is ever cut with "…"; each name sits on its own line above its message; a
             // chat-dot leads each line; the oldest messages fade at the top of the chat text only; no sideways overflow.
             assert.ok(state.nameLayout.every((l) => !l.text.includes('…')), `${width}: no … in any rendered username`);
@@ -152,6 +154,48 @@ const SEED = `(async () => {
             assert.match(state.fade, /linear-gradient/, `${width}: older chat lines fade at the top`);
             assert.strictEqual(state.videoMask, 'none', `${width}: the fade stays off the video`);
             assert.ok(!state.overflow && !state.listOverflow, `${width}: no horizontal overflow`);
+            // Exercise an immediate live theme swap on the same DOM nodes. Paint synthetic swatches into a
+            // one-pixel canvas so ratios use the browser's actual sRGB conversion, not CSS serialization.
+            const ink = await p.evaluate(`(() => {
+                const sample = document.createElement('canvas');
+                sample.width = sample.height = 1;
+                const canvas = sample.getContext('2d', { willReadFrequently: true });
+                const light = (...colors) => {
+                    canvas.clearRect(0, 0, 1, 1);
+                    for (const value of colors) {
+                        canvas.fillStyle = value;
+                        canvas.fillRect(0, 0, 1, 1);
+                    }
+                    const [r, g, b] = Array.from(canvas.getImageData(0, 0, 1, 1).data, (n) => n / 255)
+                        .map((n) => n <= .04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4);
+                    return .2126 * r + .7152 * g + .0722 * b;
+                };
+                const style = (el, name) => getComputedStyle(el)[name];
+                const ratio = (a, b) => (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+                const card = document.querySelector('#home-featured .hf');
+                const chat = card.querySelector('.hf-livechat');
+                const cases = [
+                    ['#fff', '#f1f5f9', '#172033', '#374151'],
+                    ['#0d1320', '#172033', '#f1f5f9', '#cbd5e1'],
+                ];
+                return cases.map(([body, bg, primary, secondary]) => {
+                    for (const [name, color] of Object.entries({ '--bg-primary': body, '--bg-card': bg, '--text-primary': primary, '--text-secondary': secondary })) card.style.setProperty(name, color);
+                    window.dispatchEvent(new Event('ov:theme'));
+                    const cardBg = [body, style(card, 'backgroundColor')];
+                    const chatBg = [...cardBg, style(chat, 'backgroundColor')];
+                    const surface = light(...chatBg);
+                    const label = light(...cardBg, style(card.querySelector('.hf-now-head'), 'color'));
+                    const lines = [...chat.querySelectorAll('.hf-chat-line')].map((row) => {
+                        const name = row.querySelector('.hf-chat-name');
+                        const dot = row.querySelector('.hf-chat-dot');
+                        const dotBg = [...chatBg, style(dot, 'backgroundColor')];
+                        return [ratio(light(...chatBg, style(name, 'color')), surface), ratio(light(...dotBg, style(dot, 'color')), light(...dotBg))];
+                    });
+                    return { background: chatBg.at(-1), ratios: [ratio(label, light(...cardBg)), ...lines.flat()] };
+                });
+            })()`);
+            assert.ok(ink.every(({ ratios }) => ratios.every((ratio) => ratio >= 4.49)), `${width}: heading, names and initials contrast on both painted themes: ${JSON.stringify(ink)}`);
+
 
             // 3. A new message with the long newest username arrives on a later poll, keeps the list at the last 6,
             // slides in (is-new), and the full newest username stays inside the visible chat list despite wrapped text.
@@ -191,7 +235,7 @@ const SEED = `(async () => {
                 };
             })()`);
             assert.deepStrictEqual(after.ids, ['102', '103', '104', '105', '106', '107'], `${width}: the oldest line rolled off, the new one is last`);
-            assert.strictEqual(after.visible.length, width <= 860 ? 3 : 6, `${width}: visible count after the new line`);
+            assert.strictEqual(after.visible.length, 3, `${width}: visible count after the new line`);
             if (width <= 860) assert.strictEqual(after.visible[2], NEWEST_NAME, 'the phone sees the newest line');
             assert.strictEqual(after.newestName.text, NEWEST_NAME, `${width}: full newest username rendered`);
             assert.ok(!after.newestName.text.includes('…') && after.newestName.ellipsis !== 'ellipsis' && !after.newestName.clipped, `${width}: newest username is not truncated or clipped`);
