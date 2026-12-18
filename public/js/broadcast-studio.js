@@ -20,12 +20,13 @@
     'use strict';
     // A phone held upright, or turned sideways (wide but short, with a touch screen).
     const NARROW = window.matchMedia('(max-width: 760px), (pointer: coarse) and (max-height: 520px)');
+    let studioMountGen = 0;   // bumped at unmount: a captions start still in flight then is abandoned (04:46)
     const st = {
         root: null, micOff: false, camOff: false, torch: false, chatHidden: false, busy: false, viewer: null, viewerMute: 0,
         dismissedFor: null, hadLocal: false, sheet: null, confirm: null, parked: [], cameras: 0, lastFocus: null,
         choices: [], startingSince: 0, healthOpen: false, side: 'chat', usersTimer: 0,
         // Full screen (12-13, Maticus): only the picture, the chat and who is watching; forced: asked for on a bigger screen.
-        clean: false, forced: false, noMicSince: 0,
+        clean: false, forced: false, noMicSince: 0, captionsSession: null, captionsBusy: false,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -564,12 +565,170 @@
             railButton('light', 'fa-bolt', 'Light', toggleLight),
             railButton('chat', 'fa-comment', 'Chat', () => { st.chatHidden = !st.chatHidden; refresh(); }),
             railButton('clip', 'fa-scissors', 'Clip', () => quickClip(30)),
+            railButton('captions', 'fa-align-left', 'Captions', toggleCaptionsPanel),
             railButton('more', 'fa-ellipsis', 'More', () => openSheet()));
         // While the camera starts or a recovery reopens it, the picture says so instead of freezing on its last frame.
         const stateCard = el('div', { class: 'bcs-state', id: 'bcs-state', hidden: true, role: 'status' },
             el('span', { class: 'bcs-state-spin', 'aria-hidden': 'true' }), el('b', { class: 'bcs-state-t' }), el('small', { class: 'bcs-state-d' }));
         return el('div', { class: 'bcs', id: 'bc-studio' }, top, el('div', { class: 'bcs-flags', id: 'bcs-flags', 'aria-live': 'polite' }), rail,
-            el('div', { class: 'bcs-zoom', id: 'bcs-zoom', hidden: true, 'aria-live': 'polite' }), stateCard);
+            el('div', { class: 'bcs-zoom', id: 'bcs-zoom', hidden: true, 'aria-live': 'polite' }), captionsPanel(), stateCard);
+    }
+
+    // ── Live captions (M30): engines behind one interface (live-captions.js, /v1/audio/stream's
+    // sibling client). The words preview here on the studio; travelling them to viewers is step 4.
+    // Web Speech is offered only with its note on screen, and pressing "Turn captions on" while it
+    // shows is the opt-in for that engine — it never starts by itself. ──
+    const CAPTIONS_KEY = 'ov_bc_captions';
+    function captionsApi() { return window.OpenVibeLiveCaptions || null; }
+    // ONE options builder for the picker and for start (Review 4): the server engine tests
+    // available only WITH a transport, so testing it without one disabled the fallback in
+    // the real UI. The transport rides the signaling socket (broadcast.js) and is built the
+    // same way here as at start; an explicit OV_LIVE_CAPTIONS_CONFIG.transport still wins.
+    function captionsOptions() {
+        const cfg = window.OV_LIVE_CAPTIONS_CONFIG || {};
+        const transport = cfg.transport || (typeof window.OVLiveCaptionsTransport === 'function' ? window.OVLiveCaptionsTransport(activeId()) : null);
+        return { ...cfg, transport };
+    }
+    function captionsEnabled() { return window.__bcCaptionsEnabled === true; }
+    function captionsPanel() {
+        const sel = el('select', { id: 'bcs-cap-engine', class: 'bcs-cap-sel', 'aria-label': 'Captions engine' });
+        sel.addEventListener('change', () => refreshCaptionsPanel(true));
+        return el('div', { class: 'bcs-captions', id: 'bcs-captions', hidden: true, role: 'group', 'aria-label': 'Live captions' },
+            el('div', { class: 'bcs-cap-row' },
+                el('label', { class: 'bcs-cap-lbl', for: 'bcs-cap-engine' }, 'Captions engine'), sel),
+            el('p', { class: 'bcs-cap-note', id: 'bcs-cap-note' }),
+            el('p', { class: 'bcs-cap-preview', id: 'bcs-cap-preview', 'aria-live': 'polite' }, 'Your words will preview here.'),
+            el('div', { class: 'bcs-cap-row' },
+                el('button', { type: 'button', class: 'bcs-cap-btn', id: 'bcs-cap-toggle', onclick: toggleCaptions }, 'Turn captions on'),
+                el('small', { class: 'bcs-cap-stats', id: 'bcs-cap-stats' })));
+    }
+    function refreshCaptionsPanel(keepChoice) {
+        const api = captionsApi();
+        const sel = $('bcs-cap-engine');
+        const note = $('bcs-cap-note');
+        if (!api || !sel) return;
+        const current = keepChoice ? sel.value : '';
+        let saved = '';
+        try { saved = (JSON.parse(localStorage.getItem(CAPTIONS_KEY) || '{}') || {}).engine || ''; } catch { saved = ''; }
+        const list = api.engineList(api.detectCapabilities(), captionsOptions());
+        sel.replaceChildren(...list.map((e) => {
+            const o = document.createElement('option');
+            o.value = e.id;
+            o.textContent = e.available ? e.label : `${e.label} — unavailable`;
+            o.disabled = !e.available;
+            return o;
+        }));
+        const hit = list.find((e) => e.id === (current || saved) && e.available) || list.find((e) => e.available);
+        if (hit) sel.value = hit.id;
+        const shown = list.find((e) => e.id === sel.value) || list[0];
+        if (note) note.textContent = shown ? (shown.available ? shown.note : shown.reason) : '';
+        const btn = $('bcs-cap-toggle');
+        if (btn) btn.disabled = !list.some((e) => e.available);
+    }
+    function toggleCaptionsPanel() {
+        const panel = $('bcs-captions');
+        if (!panel) return;
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) refreshCaptionsPanel(false);
+    }
+    function captionStatsText() {
+        const s = st.captionsSession && st.captionsSession.stats();
+        if (!s || !s.engineId) return '';
+        const bits = [`${s.cues} caption${s.cues === 1 ? '' : 's'}`];
+        if (typeof s.lastLatencyMs === 'number') bits.push(`last took ${Math.round(s.lastLatencyMs)} ms`);
+        return bits.join(' · ');
+    }
+    function stopCaptions(note) {
+        if (st.captionsSession) { try { st.captionsSession.stop(); } catch { /* already gone */ } st.captionsSession = null; }
+        const btn = $('bcs-cap-toggle');
+        if (btn) btn.textContent = 'Turn captions on';
+        const stats = $('bcs-cap-stats');
+        if (stats) stats.textContent = '';
+        if (note) { const n = $('bcs-cap-note'); if (n) n.textContent = note; }
+        refresh();
+    }
+    /** Is this captions session still the visible slot's live one (Review 6)? Delayed cues,
+     *  stats and errors from a session whose slot was switched away from — or which a newer
+     *  session replaced — must not paint over the current slot's preview. The SEND path is
+     *  deliberately not gated by this: cues always travel to the stream their session
+     *  started on, whichever slot is visible when they land. */
+    function captionSessionCurrent(session, sessionStreamId) {
+        return Boolean(session) && st.captionsSession === session && activeId() === sessionStreamId;
+    }
+    async function toggleCaptions() {
+        if (st.captionsSession) { stopCaptions(); return; }
+        if (st.captionsBusy) return;
+        const api = captionsApi();
+        const note = $('bcs-cap-note');
+        const btn = $('bcs-cap-toggle');
+        if (!api) { if (note) note.textContent = 'Captions are not available on this page.'; return; }
+        if (!captionsEnabled()) { if (note) note.textContent = 'Captions are not enabled on this server.'; return; }
+        const cfg = captionsOptions();
+        const engineId = ($('bcs-cap-engine') || {}).value || '';
+        const entry = api.engineList(api.detectCapabilities(), cfg).find((e) => e.id === engineId);
+        if (!entry || !entry.available) {
+            if (note) note.textContent = (entry && entry.reason) || 'That caption engine cannot run here.';
+            return;
+        }
+        const stream = localStream();
+        const def = api.engineById(engineId);
+        if (def && def.needsAudio && (!stream || !stream.getAudioTracks().length)) {
+            if (note) note.textContent = 'No microphone track in this stream. Add a mic above, or use browser built-in voices.';
+            return;
+        }
+        const gen0 = studioMountGen;
+        const sessionStreamId = activeId();   // bound for the session's life (Review 5)
+        const bound = {};                      // the session object, once createSession returns it
+        st.captionsBusy = true;
+        if (btn) btn.textContent = 'Starting…';
+        try {
+            const session = api.createSession({
+                stream, engineId, lang: (navigator.language || 'en'),
+                optIn: entry.id === 'webspeech',   // the note is on screen; pressing the button is the go-ahead
+                transport: cfg.transport,
+                modelUrl: cfg.modelUrl, loadModel: cfg.loadModel,
+                onCue: (cue) => {
+                    const pv = $('bcs-cap-preview');
+                    if (pv && cue && cue.text && captionSessionCurrent(bound.session, sessionStreamId)) pv.textContent = cue.text;
+                    // Travel with the stream (step 4): browser-engine words go out now; server
+                    // cues are already relayed by the server that recognised them. Always to the
+                    // stream this session STARTED on (Review 5), never to whatever slot is
+                    // current when the cue lands.
+                    // Fenced after unmount (05:16): a cue landing when the studio is
+                    // gone (or this session was stopped/replaced) never sends.
+                    if (cue && cue.final && cue.engine !== 'server' && typeof window.OVLiveCaptionsSendCue === 'function'
+                        && bound.session && st.captionsSession === bound.session) {
+                        window.OVLiveCaptionsSendCue(sessionStreamId, cue);
+                    }
+                    const stats = $('bcs-cap-stats');
+                    if (stats && captionSessionCurrent(bound.session, sessionStreamId)) stats.textContent = captionStatsText();
+                },
+                onError: (e) => {
+                    if (!captionSessionCurrent(bound.session, sessionStreamId)) return;
+                    const n = $('bcs-cap-note');
+                    if (n) n.textContent = `Captions: ${(e && e.message) || e}`;
+                },
+            });
+            bound.session = session;
+            await session.start();
+            if (gen0 !== studioMountGen) {   // unmounted while starting (04:46): stop, never assign
+                try { session.stop(); } catch { /* already gone */ }
+                return;
+            }
+            st.captionsSession = session;
+            try { localStorage.setItem(CAPTIONS_KEY, JSON.stringify({ engine: session.engineId })); } catch { /* a private window keeps nothing */ }
+            if (captionSessionCurrent(session, sessionStreamId)) {
+                if (btn) btn.textContent = 'Turn captions off';
+                refresh();
+            }
+        } catch (e) {
+            if (activeId() === sessionStreamId) {
+                if (note) note.textContent = (e && e.message) || 'Captions could not start.';
+                if (btn) btn.textContent = 'Turn captions on';
+            }
+        } finally {
+            st.captionsBusy = false;
+        }
     }
 
     function mount() {
@@ -594,6 +753,8 @@
         refresh();
     }
     function unmount() {
+        studioMountGen++;
+        stopCaptions();
         sideTabsGone();
         if (window.OVViewerPlaces) OVViewerPlaces.close();
         closeHealth();
@@ -729,6 +890,9 @@
         set('cam', { on: st.camOff, ico: st.camOff ? 'fa-video-slash' : 'fa-video', label: st.camOff ? 'Camera on' : 'Camera' });
         set('light', { hidden: !torchCapable(), on: st.torch, label: st.torch ? 'Light off' : 'Light' });
         set('chat', { on: !st.chatHidden, ico: st.chatHidden ? 'fa-comment-slash' : 'fa-comment', label: st.chatHidden ? 'Show chat' : 'Chat' });
+        set('captions', { on: !!st.captionsSession, hidden: !captionsEnabled(), label: st.captionsSession ? 'Captions on' : 'Captions' });
+        if (st.captionsSession && !captionsEnabled()) stopCaptions('Captions stopped: they are not enabled on this server.');
+        if (st.captionsSession && !localStream()) stopCaptions('Captions stopped: the microphone stream ended.');
 
         const flags = [];
         // No microphone at all (a robot's phone streams without one): said for a few seconds when it starts, then the Mic
