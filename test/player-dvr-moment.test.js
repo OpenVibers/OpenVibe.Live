@@ -90,9 +90,11 @@ vm.runInContext('function _probeDvrPlaylist() { __probe(); return Promise.resolv
 vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrLinkSeekTarget', '_dvrApplyLinkSeek', '_dvrMomentMs', '_dvrShareMoment', '_dvrCopyText', '_dvrLegacyCopy'].map(extract).join('\n'), ctx);
 const part1 = { vodId: 6025, at: 2, end: 30, src: 'https://media.test/o/med_1/master.m3u8', hls: true };
 const baseState = {
-    active: true, isLive: true, streamStartTime: start, duration: 400, seekable: true,
+    active: true, isLive: true, streamId: 3413, streamStartTime: start, duration: 400, seekable: true,
+    clockChecked: true, clockUnavailable: false, momentUnavailable: null,
     hlsUrl: 'https://media.test/v/6026/dvr.m3u8', vodFile: null, earlier: [part1], activeAt: 31, playingPart: null,
     recorded: 100, partEnds: {}, serverNow: 200, serverNowAt: Date.now() + 1e12, linkSeek: null, linkSeekDone: false, linkSeekProbeAt: 0,
+    linkSeekClockProbeAt: 0, linkSeekUnavailable: false,
 };
 const set = (extra = {}) => vm.runInContext('var dvrState = ' + JSON.stringify({ ...baseState, ...extra }) + ';', ctx);
 
@@ -128,6 +130,26 @@ assert.strictEqual(probes, 2, 'the waited probe retries only after its interval'
 vm.runInContext('dvrState.recorded = 190; _dvrApplyLinkSeek()', ctx);
 assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), true);
 assert.deepStrictEqual(calls.pop(), [159, 'rec'], 'once the recording reaches it, the shared moment lands there');
+
+// Without a verified stream start, an ISO ?t= waits for the server clock (never the browser clock); once history gives
+// it, the same link lands on the exact moment.
+set({ linkSeek: '2026-12-17T09:01:00Z', streamStartTime: 0, clockChecked: false });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.strictEqual(calls.length, 0, 'an ISO moment waits for the verified clock instead of using the browser clock');
+assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), false, 'the waiting link is kept, not consumed as invalid');
+set({ linkSeek: '2026-12-17T09:01:00Z', streamStartTime: start, clockChecked: true });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.deepStrictEqual(calls.pop(), [29, 'rec'], 'the verified clock resolves the waiting ISO moment');
+
+// When the server history has no stream start, the unavailable moment is explicit (not a silent clamp or fake link).
+set({ linkSeek: '2026-12-17T09:01:00Z', streamStartTime: 0, clockChecked: true, clockUnavailable: true });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.strictEqual(calls.length, 0);
+assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), true);
+assert.strictEqual(vm.runInContext('dvrState.linkSeekUnavailable', ctx), true, 'the unavailable shared moment is flagged');
+assert.match(vm.runInContext('dvrState.momentUnavailable', ctx), /stream start time is unknown/i);
+assert.ok(/dvrState\.streamStartTime = startMs/.test(src) && !/dvrState\.streamStartTime = Date\.now\(\)/.test(src), 'the player never substitutes the browser clock for the stream start');
+assert.ok(/h\.started_at[\s\S]{0,400}serverStart/.test(src), 'stream history supplies the verified stream start');
 
 // Invalid t= is consumed without a seek; an absent t= does nothing.
 set({ linkSeek: 'yesterday' });
@@ -169,6 +191,16 @@ assert.strictEqual(vm.runInContext('_dvrMomentMs()', ctx), start + 200000, 'whil
     assert.strictEqual(vm.runInContext('_dvrMomentMs()', ctx), start + 12000, 'while rewound the shared moment is where the picture is');
     const rewound = await vm.runInContext(`_dvrShareMoment(__btn)`, Object.assign(ctx, { __btn: btn }));
     assert.ok(rewound.includes('t=2026-12-17T09:00:12Z'), 'the rewound share link names 09:00:12Z: ' + rewound);
+
+    // No verified stream clock: sharing is explicitly unavailable (never a browser-clock link).
+    set({ streamStartTime: 0, clockChecked: false });
+    const copiedBefore = copied.length;
+    const unavailable = await vm.runInContext(`_dvrShareMoment(__btn)`, Object.assign(ctx, { __btn: btn }));
+    assert.strictEqual(unavailable, null, 'no fake link is copied without a verified stream start');
+    assert.strictEqual(copied.length, copiedBefore);
+    assert.strictEqual(btn.disabled, true, 'the share control is disabled while the moment is unavailable');
+    assert.match(btn.title, /unavailable/i, 'the unavailable state is named on the control');
+    assert.match(btn.attrs['aria-label'], /unavailable/i);
 
     // The fragment/CSS carry the share control; the bar tracks ignore presses on it.
     const frag = fs.readFileSync(path.join(root, 'public', 'fragments', 'channel.html'), 'utf8');
