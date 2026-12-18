@@ -2577,10 +2577,14 @@ async function upsertPlatformConnection(userId, platform, fields) {
     const existing = await getPlatformConnection(userId, platform);
     const liveStatus = Object.prototype.hasOwnProperty.call(fields, 'live_status') ? (fields.live_status || null) : null;
     if (existing) {
+        // A relink to another channel must never keep the previous channel's refresh token, and every relink is a new
+        // generation so an in-flight token refresh for the old link cannot overwrite the new credentials.
+        const channelChanged = String(existing.platform_user_id || '') !== String(fields.platform_user_id || '');
+        const refreshSql = channelChanged ? 'refresh_token = ?' : 'refresh_token = COALESCE(?, refresh_token)';
         await run(`UPDATE platform_connections SET
                 platform_user_id = ?, platform_username = ?, channel_url = ?,
-                access_token = ?, refresh_token = COALESCE(?, refresh_token),
-                token_expires_at = ?, scope = ?, live_status = ?, updated_at = ov_now()
+                access_token = ?, ${refreshSql},
+                token_expires_at = ?, scope = ?, live_status = ?, generation = generation + 1, updated_at = ov_now()
              WHERE id = ?`,
             [fields.platform_user_id || null, fields.platform_username || null, fields.channel_url || null,
              fields.access_token || null, fields.refresh_token || null,
@@ -2601,20 +2605,25 @@ async function updatePlatformConnectionLiveStatus(id, liveStatus) {
     return await getPlatformConnectionById(id);
 }
 /** The same write only while the connection still belongs to the captured channel (never an old channel's retry). */
-async function updatePlatformConnectionLiveStatusIfChannel(id, liveStatus, channelId) {
-    const res = await run("UPDATE platform_connections SET live_status = ?, updated_at = ov_now() WHERE id = ? AND COALESCE(platform_user_id, '') = ?",
-        [liveStatus || null, id, channelId || '']);
+async function updatePlatformConnectionLiveStatusIfChannel(id, liveStatus, channelId, expectedGeneration = null) {
+    const params = [liveStatus || null, id, channelId || ''];
+    let where = "id = ? AND COALESCE(platform_user_id, '') = ?";
+    if (expectedGeneration != null) { where += ' AND generation = ?'; params.push(Number(expectedGeneration)); }
+    const res = await run(`UPDATE platform_connections SET live_status = ?, updated_at = ov_now() WHERE ${where}`, params);
     if (!res.changes) return null;
     return await getPlatformConnectionById(id);
 }
 
-/** Persist refreshed tokens for a connection. */
-async function updatePlatformConnectionTokens(id, { access_token, refresh_token, token_expires_at, scope }) {
-    await run(`UPDATE platform_connections SET
+/** Persist refreshed tokens for a connection, only while it is still the captured generation (never after a relink). */
+async function updatePlatformConnectionTokens(id, { access_token, refresh_token, token_expires_at, scope }, expectedGeneration = null) {
+    const params = [access_token || null, refresh_token || null, token_expires_at || null, scope || null, id];
+    let where = 'id = ?';
+    if (expectedGeneration != null) { where += ' AND generation = ?'; params.push(Number(expectedGeneration)); }
+    const res = await run(`UPDATE platform_connections SET
             access_token = ?, refresh_token = COALESCE(?, refresh_token),
             token_expires_at = ?, scope = COALESCE(?, scope), updated_at = ov_now()
-         WHERE id = ?`,
-        [access_token || null, refresh_token || null, token_expires_at || null, scope || null, id]);
+         WHERE ${where}`, params);
+    if (expectedGeneration != null && !res.changes) return null;
     return await getPlatformConnectionById(id);
 }
 

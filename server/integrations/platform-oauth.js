@@ -386,12 +386,15 @@ async function getValidAccessToken(connection) {
         return connection.access_token;
     }
     if (!connection.refresh_token) return connection.access_token || null; // may be non-expiring
+    const expectedGeneration = connection.generation != null ? Number(connection.generation) : null;
     try {
         const tok = await refreshAccessToken(connection.platform, connection.refresh_token);
-        await db.updatePlatformConnectionTokens(connection.id, {
+        const saved = await db.updatePlatformConnectionTokens(connection.id, {
             access_token: tok.accessToken, refresh_token: tok.refreshToken,
             token_expires_at: tok.expiresAt, scope: tok.scope,
-        });
+        }, expectedGeneration);
+        // The connection was relinked while refreshing: do not write or hand back the old channel's refreshed token.
+        if (!saved) return null;
         return tok.accessToken;
     } catch (e) {
         console.warn('[PlatformOAuth] token refresh failed for', connection.platform, e.message);

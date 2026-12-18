@@ -821,7 +821,13 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
             return res.status(422).json({ error: `That destination is not linked to this ${name} account`, live_status: conn.live_status || null });
         }
         const token = await platformOAuth.getValidAccessToken(conn);
-        if (!token) return res.status(401).json({ error: `${name} sign-in expired — sign in again to relink` });
+        if (!token) {
+            const fresh = await db.getPlatformConnection(req.user.id, platform);
+            if (!fresh || Number(fresh.generation) !== Number(conn.generation)) {
+                return res.status(409).json({ error: `The ${name} account was reconnected while fetching the key — press Retry again`, code: 'restream.oauth.changed' });
+            }
+            return res.status(401).json({ error: `${name} sign-in expired — sign in again to relink` });
+        }
         let ingest = null, liveStatus = null, notice = null;
         if (platform === 'youtube') {
             try {
@@ -836,7 +842,7 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
             if (!ingest || !ingest.stream_key) return res.status(422).json({ error: `${name} did not return a stream key for this account` });
         }
         if (!ingest || !ingest.stream_key) {
-            const marked = await db.updatePlatformConnectionLiveStatusIfChannel(conn.id, 'not_enabled', conn.platform_user_id);
+            const marked = await db.updatePlatformConnectionLiveStatusIfChannel(conn.id, 'not_enabled', conn.platform_user_id, conn.generation);
             if (!marked) return res.status(409).json({ error: `The ${name} account was reconnected while fetching the key — press Retry again`, code: 'restream.oauth.changed' });
             return res.json({ ok: false, linked: true, live_status: 'not_enabled', notice, updated: 0, destination_id: dest.id });
         }
@@ -852,7 +858,7 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
         // must not receive the old channel's key or lose its state. Both writes commit together or neither does.
         try {
             await db.tx(async () => {
-                const stillSameChannel = await db.updatePlatformConnectionLiveStatusIfChannel(conn.id, null, conn.platform_user_id);
+                const stillSameChannel = await db.updatePlatformConnectionLiveStatusIfChannel(conn.id, null, conn.platform_user_id, conn.generation);
                 if (!stillSameChannel) { const e = new Error('channel changed'); e.code = 'restream_changed'; throw e; }
                 const saved = await db.updateRestreamDestination(dest.id, {
                     server_url: checkedUrl.value,

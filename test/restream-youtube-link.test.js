@@ -35,12 +35,14 @@ const jsonRes = (body, status = 200) => ({
 });
 let ytEnabled = false, tokenCalls = 0, liveCalls = 0;
 let onLiveFetch = null;
+let onTokenFetch = null;
 let ytReason = 'liveStreamingNotEnabled';
 let ytIngestUrl = 'rtmp://a.rtmp.youtube.com/live2';
 global.fetch = async (url, opts = {}) => {
     const u = String(url);
     if (u === 'https://oauth2.googleapis.com/token') {
         tokenCalls++;
+        if (onTokenFetch) { const hook = onTokenFetch; onTokenFetch = null; await hook(); }
         return jsonRes({ access_token: 'yt-access-1', refresh_token: 'yt-refresh-1', expires_in: 3600, scope: 'https://www.googleapis.com/auth/youtube', token_type: 'Bearer' });
     }
     if (u.startsWith('https://www.googleapis.com/youtube/v3/channels')) {
@@ -277,6 +279,52 @@ let server;
         assert.strictEqual(race2.status, 409, race2.text);
         assert.strictEqual((await db.getRestreamDestinationById(dest3.id)).stream_key, 'typed-by-owner', 'the edited destination keeps its key');
         assert.strictEqual((await db.getPlatformConnection(903, 'youtube')).live_status, 'not_enabled', 'channel state rolled back with the destination');
+    }
+
+    // A relink while an in-flight token refresh is waiting must not overwrite the new channel's credentials (the
+    // refresh write is bound to the captured connection generation), and a relink to another channel clears the old
+    // channel's refresh token instead of carrying it over.
+    {
+        await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (904, 'yts904', 'yt refresh race', 'yts904@x', 'x', 'streamer')`).run();
+        await db.ensureChannel(904);
+        const chan4 = await db.getChannelByUserId(904);
+        const slot5Id = Number((await db.createManagedStream({ user_id: 904, channel_id: chan4.id, slug: 's904', title: 'Refresh slot', stream_key: 'key-yt-904' })).lastInsertRowid);
+        ytEnabled = false;
+        const start4 = await call('GET', `/api/restream/oauth/youtube/start?managed_stream_id=${slot5Id}`, { user: 904 });
+        const state4 = new URL(start4.headers.location).searchParams.get('state');
+        const cookie4 = (start4.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+        const cb4 = await call('GET', `/api/restream/oauth/youtube/callback?code=fake-code&state=${encodeURIComponent(state4)}`, { user: 904, cookie: cookie4 });
+        assert.strictEqual(cb4.status, 200, cb4.text);
+        const conn4 = await db.getPlatformConnection(904, 'youtube');
+        const dest4 = (await db.getRestreamDestinationsForSlot(904, slot5Id))[0];
+        await db.run('UPDATE platform_connections SET token_expires_at = ? WHERE id = ?', [Date.now() - 1000, conn4.id]);
+        ytEnabled = true;
+        onTokenFetch = async () => {
+            await db.upsertPlatformConnection(904, 'youtube', {
+                platform_user_id: 'UC_NEW_DURING_REFRESH', platform_username: 'New During Refresh', channel_url: null,
+                access_token: 'new-access-2', refresh_token: 'new-refresh-2', token_expires_at: Date.now() + 3600000,
+                scope: 'https://www.googleapis.com/auth/youtube', live_status: 'not_enabled',
+            });
+        };
+        const refreshRace = await call('POST', '/api/restream/oauth/youtube/retry', { user: 904, body: { destination_id: dest4.id } });
+        assert.strictEqual(refreshRace.status, 409, refreshRace.text);
+        const conn4After = await db.getPlatformConnection(904, 'youtube');
+        assert.strictEqual(conn4After.platform_user_id, 'UC_NEW_DURING_REFRESH');
+        assert.strictEqual(conn4After.access_token, 'new-access-2', 'the old refresh did not write its access token');
+        assert.strictEqual(conn4After.refresh_token, 'new-refresh-2', 'the old refresh did not write the previous channel refresh token');
+        assert.strictEqual(conn4After.live_status, 'not_enabled');
+        assert.ok(!(await db.getRestreamDestinationById(dest4.id)).stream_key);
+        // Same-channel reconnect keeps a missing refresh token; switching channels clears the old channel's refresh token.
+        const same = await db.upsertPlatformConnection(904, 'youtube', {
+            platform_user_id: 'UC_NEW_DURING_REFRESH', platform_username: 'New During Refresh', channel_url: null,
+            access_token: 'new-access-3', refresh_token: null, token_expires_at: Date.now() + 3600000, scope: 'youtube', live_status: null,
+        });
+        assert.strictEqual(same.refresh_token, 'new-refresh-2', 'same channel reconnect can keep the refresh token');
+        const switched = await db.upsertPlatformConnection(904, 'youtube', {
+            platform_user_id: 'UC_SWITCHED_AGAIN', platform_username: 'Switched', channel_url: null,
+            access_token: 'new-access-4', refresh_token: null, token_expires_at: Date.now() + 3600000, scope: 'youtube', live_status: null,
+        });
+        assert.strictEqual(switched.refresh_token, null, 'switching channels clears the old channel refresh token');
     }
 
     // The opener UI has the pending message, the Retry action, and surfaces callback errors on every channel.
