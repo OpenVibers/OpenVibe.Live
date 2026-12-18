@@ -674,6 +674,8 @@ const { WebSocket } = require('ws');
         assert.equal(socketBrowser('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1'), 'safari-ios/26');
         assert.equal(socketBrowser('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15'), 'safari/17');
         assert.equal(socketBrowser('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0'), 'edge/157');
+        assert.equal(socketBrowser('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36 EdgA/157.0.3810.82'), 'edge-android/157', 'Edge on Android is not Chrome');
+        assert.equal(socketBrowser('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 EdgiOS/157.0.3810.82 Mobile/15E148 Safari/605.1.15'), 'edge-ios/157', 'Edge on iOS is not Safari');
         assert.equal(socketBrowser('node'), 'other', 'a client that is not a browser');
         assert.equal(socketBrowser(''), 'none');
         assert.equal(socketBrowser('   '), 'none');
