@@ -9,6 +9,7 @@
  */
 const EventEmitter = require('events');
 const config = require('../config');
+const { subscribeInboundMediaPayload } = require('./rtp-trace');
 
 // Bound probing rather than tracing a padding-only producer for a whole broadcast. A persistent watch (late
 // track) may retry after a quiet interval; ordinary start waits close every probe as soon as they finish.
@@ -33,7 +34,6 @@ class WebRTCSFU extends EventEmitter {
         this._recorderTransportEpoch = new WeakMap();   // invalidate pre-disconnect RTP observations
         this._recorderProducerEpoch = new WeakMap();
         this._recorderEvidence = new WeakMap();
-        this._payloadObservers = new WeakMap();
         this.worker = null;
         this.ready = false;
     }
@@ -670,51 +670,13 @@ class WebRTCSFU extends EventEmitter {
             && this._recorderProducerEpoch.get(producer) === producerEpoch;
     }
 
-    /** Fan out one native RTP trace per producer; each listener owns a bounded observation window. */
+    /** Bound this recorder's observation; the Producer can also be watched by Live's first-media timer. */
     observeInboundMediaPayload(producer, onPayload, timeoutMs = RTP_PROBE_MS) {
-        if (typeof producer.on !== 'function' || typeof producer.enableTraceEvent !== 'function') return () => {};
-        let observer = this._payloadObservers.get(producer);
-        if (!observer) {
-            const listeners = new Set();
-            const onTrace = (ev) => {
-                if (ev?.type !== 'rtp' || ev.direction !== 'in') return;
-                const packet = ev.info?.rtpPacket;
-                if (!(Number(packet?.payloadSize) > 0)) return;
-                // PT 127 conventionally marks WebRTC probation. Do not reject a real negotiated media codec at 127.
-                if (packet.payloadType === 127 && !producer.rtpParameters?.codecs?.some((c) =>
-                    c.payloadType === 127 && !/\/(rtx|ulpfec|flexfec[^/]*)$/i.test(c.mimeType))) return;
-                for (const listener of [...listeners]) listener.onPayload();
-            };
-            const stop = () => {
-                if (this._payloadObservers.get(producer)?.stop !== stop) return;
-                this._payloadObservers.delete(producer);
-                for (const listener of listeners) clearTimeout(listener.timer);
-                listeners.clear();
-                producer.off?.('trace', onTrace);
-                producer.off?.('transportclose', stop);
-                producer.observer?.off?.('close', stop);
-                if (!producer.closed) {
-                    try { Promise.resolve(producer.enableTraceEvent([])).catch(() => {}); }
-                    catch { /* gone */ }
-                }
-            };
-            observer = { listeners, stop };
-            this._payloadObservers.set(producer, observer);
-            producer.on('trace', onTrace);
-            producer.once?.('transportclose', stop);
-            producer.observer?.once?.('close', stop);
-            try { Promise.resolve(producer.enableTraceEvent(['rtp'])).catch(stop); }
-            catch { stop(); }
-        }
-        const listener = { onPayload, timer: null };
-        const release = () => {
-            clearTimeout(listener.timer);
-            observer.listeners.delete(listener);
-            if (!observer.listeners.size) observer.stop();
-        };
-        listener.timer = setTimeout(release, timeoutMs).unref();
-        observer.listeners.add(listener);
-        return release;
+        if (!producer || producer.closed || typeof producer.on !== 'function' || typeof producer.enableTraceEvent !== 'function') return () => {};
+        let release;
+        const timer = setTimeout(() => release?.(), timeoutMs).unref();
+        release = subscribeInboundMediaPayload(producer, onPayload, { onStop: () => clearTimeout(timer) });
+        return () => { clearTimeout(timer); release(); };
     }
 
     closeProducerProbes(samples) {

@@ -38,6 +38,7 @@ class StreamRecorder {
         this._finalizing = new Map();   // streamId → set of exact older recordings still closing in Media
         this._healAttempts = new Map();
         this._produceStarts = new Set();   // streams whose start on produce is under way (startOnProduce)
+        this._startClaims = new Map();    // streamId → exact start awaiting the DB/OpenRestream preflight
         // streamId → timer for a recording start that Media refused for lack of disk;
         // retried while the stream stays live so the drain freeing space still yields
         // a (partial) recording instead of none at all.
@@ -224,24 +225,30 @@ class StreamRecorder {
     }
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
-        this._installProducerWatch();
-        // A roll that found nothing to record yet left its next part here: this start continues its numbering (and
-        // keeps the rolled recording's title) instead of starting over at part 1.
+        if (this.activeRecordings.has(streamId) || this._startClaims.has(streamId)) return;
+        // All callers (produce, reconcile, WHIP/RTMP, disk retry) claim the same slot before either await.
+        const claim = {};
+        this._startClaims.set(streamId, claim);
+        let stream;
+        try {
+            this._installProducerWatch();
+            stream = await db.getStreamById(streamId);
+            if (!stream) {
+                console.error(`[VOD] Cannot record — stream ${streamId} not found`);
+                return;
+            }
+            if (this._startClaims.get(streamId) !== claim) return;
+            // OpenRestream records its own ingest (including robot and WHIP slots). Live adopts that recording.
+            if (await this._recordedElsewhere(streamId)) return;
+            // A stop can cancel this claim, and an external or chunk recording can claim the active slot meanwhile.
+            if (this._startClaims.get(streamId) !== claim || this.activeRecordings.has(streamId)) return;
+        } finally {
+            // A canceled caller must not clear a replacement caller's claim.
+            if (this._startClaims.get(streamId) === claim) this._startClaims.delete(streamId);
+        }
+        // There is no await between handing off the claim and installing the active recording below.
         const pending = this._pendingParts.get(streamId);
         if (pending && opts.part == null) opts = { mode: pending.mode, baseTitle: pending.baseTitle, ...opts, part: pending.part, why: pending.why };
-        if (this.activeRecordings.has(streamId)) {
-            console.log(`[VOD] Already recording stream ${streamId}`);
-            return;
-        }
-        const stream = await db.getStreamById(streamId);
-        if (!stream) {
-            console.error(`[VOD] Cannot record — stream ${streamId} not found`);
-            return;
-        }
-        // OpenRestream ingests and records this stream itself (a robot's camera, a WHIP encoder on an OpenRestream slot):
-        // Live's SFU never sees its media, so a start here only failed every 90 s ("No video or audio producer", 12-04,
-        // a whole 2:22 robot stream). Its recording is adopted instead (server/openre/recording-link.js).
-        if (await this._recordedElsewhere(streamId)) return;
         if (protocol === 'jsmpeg') {
             // TODO(contract): Media API v1 has no mpeg-ts/jsmpeg ingest — jsmpeg streams
             // are not server-recorded after the media split.
@@ -665,6 +672,7 @@ class StreamRecorder {
      * Stop (and finalize) the recording for a stream. Safe to call repeatedly.
      */
     stopRecording(streamId, stoppedAt = Date.now()) {
+        this._startClaims.delete(streamId);
         this._clearDiskRetry(streamId); // stream ending cancels any pending disk-space retry
         const rec = this.activeRecordings.get(streamId);
         // A part a roll is still waiting to start goes on with the stream (the roll's own stop keeps it). Any other
@@ -708,6 +716,7 @@ class StreamRecorder {
      * whatever recording (server ingest or chunk session) is active for the stream.
      */
     async finalizeStream(streamId) {
+        this._startClaims.delete(streamId); // ending while preflight is pending still cancels the start
         const rec = this.activeRecordings.get(streamId);
         if (!rec) return null;
         this.stopRecording(streamId);
@@ -802,6 +811,7 @@ class StreamRecorder {
     }
 
     stopAll() {
+        this._startClaims.clear();
         for (const [streamId] of this.activeRecordings) {
             this.stopRecording(streamId);
         }

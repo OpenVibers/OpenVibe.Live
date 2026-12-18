@@ -160,9 +160,11 @@ A stream is recorded by OpenVibe.Media (RTMP pulled by Media's ffmpeg; browser a
 SFU). When that recording stops while the stream goes on (a Media restart ends every ingest), Live's recorder notices
 within 15 s (`checkActiveRecordings`, asking Media's `GET /vods/:id/ingest`), finishes the broken part at once and
 goes on in a new part; Media joins a stream's parts into one video, which its first part plays. Before 2026-11-18 the
-recorder waited for Media's orphan sweep (about four minutes) and those minutes were lost. Recently-online cards and
-the recently-ended list count every part (`include_parts`), so "Replay · 32:15 of 36:51" means 32:15 of the stream is
-in the replay. A stream that ends for a lost heartbeat ends at its last heartbeat, not five minutes later.
+recorder waited for Media's orphan sweep (about four minutes) and those minutes were lost. Both the recently-online
+cards and the recently-ended list ask Media for every part (`include_parts`): a card adds the parts up, so "Replay ·
+32:15 of 36:51" means 32:15 of the stream is in the replay, while the recently-ended list shows the length its video
+really plays — the joined recording's once Media has joined the parts, the first part's own until then. A stream that
+ends for a lost heartbeat ends at its last heartbeat, not five minutes later.
 
 An RTMP encoder that drops and comes back within 90 s (`RTMP_RESUME_GRACE_MS`) carries on the same stream
 (`server/streaming/resume-grace.js`): one broadcast is one stream and one replay, its parts joined, instead of two
@@ -281,7 +283,7 @@ What used to read them, and what answers now (most of it in `server/media-proxy/
 
 | Page or job | Now asks | Hidden items |
 |---|---|---|
-| Recently ended streams (`/api/streams/recent`): VOD id, thumbnail, duration | Media, per stream (cached 5 min) | never: public VODs only |
+| Recently ended streams (`/api/streams/recent`): VOD id, thumbnail, duration | Media, per stream (cached 5 min); a recording of several parts is asked for its own length each time | never: public VODs only |
 | Recently online cards: slot thumbnail | Media `GET /vods/latest-thumbs` (the route already did) | never |
 | Channel page badges: pastes, clips taken | Community (pastes), Media (clips, `hide_self`) | owner and staff only |
 | Channel offline screen: top VOD and clip per week, month, all time | Media, newest 100 plus most-viewed | never |
