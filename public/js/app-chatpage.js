@@ -114,6 +114,15 @@ function _chatAppOnMessage(e) {
         if (e.data.path && !/^\/embed\//.test(String(e.data.path))) _chatApp.wrap.classList.add('is-ready');
         return;
     }
+    // A link inside the embedded Chat that belongs to Live (a live chip, a channel): the host changes the top-level page,
+    // so the frame never becomes a second site inside Live. Chat sends the absolute href.
+    if (e.data.type === 'ov-chat-navigate') {
+        try {
+            const u = new URL(String(e.data.href || ''), 'https://openvibe.live');
+            if (u.origin === 'https://openvibe.live') window.location.assign(u.pathname + u.search + u.hash);
+        } catch { /* a malformed href stays in the frame */ }
+        return;
+    }
     // "Sign in" inside Chat: Live's own sign-in, then the frame gets the token (12-11, never a sign-in inside the frame).
     if (e.data.type === 'ov-chat-signin') {
         if (typeof doLogin === 'function') doLogin();
