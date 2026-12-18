@@ -92,6 +92,48 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     r = await late.announce({ id: 942, stream_id: 42, visibility: 'public', duration_seconds: 4000 });
     assert.ok(r.posted.includes('channel'), 'a part ready while the stream is live: said');
 
+    // Continuity plan: one saved-broadcast card per broadcast recording, not one per part; the card waits for the
+    // last part and carries the whole recording's length, first part's URL and the resumed count.
+    {
+        streams[50] = { id: 50, user_id: 1, title: 'Robot stream', is_live: 1 };
+        const recId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W';
+        const detail = (seq, parts = 3, durationMs = 5_400_000) => ({ id: 801 + seq, recording: {
+            id: recId, key: 'stream:50', state: 'open', vod_id: 801, duration_ms: durationMs,
+            parts: Array.from({ length: parts }, (_, i) => ({ seq: i + 1, vod_id: 801 + i, start_ms: i * 1000, duration_ms: 1000 })),
+            this_part: { seq, vod_id: 801 + seq - 1, start_ms: seq * 1000, duration_ms: 1000 },
+        } });
+        const recSent = [];
+        const recKeys = new Set();
+        const recDeliver = async (b) => { if (recKeys.has(b.key)) return null; recKeys.add(b.key); recSent.push(b); return recSent.length; };
+        const recNotify = createVodNotify({ db, deliver: recDeliver, recordingOf: async (id) => {
+            const part = Number(String(id).replace(/\./g, '').slice(-1)) || 1;
+            return detail(part);
+        }, now: () => t, log: { warn() {} } });
+        r = await recNotify.announce({ id: 801, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'recording part not last yet'], 'an earlier part does not post its own card');
+        assert.strictEqual(recSent.length, 0);
+        r = await recNotify.announce({ id: 802, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'recording part not last yet']);
+        r = await recNotify.announce({ id: 803, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
+        assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the last part posts the one broadcast card');
+        assert.strictEqual(recSent.length, 2, 'one channel line and one global line, not one per part');
+        const ch = recSent[0];
+        assert.strictEqual(ch.key, `vod:link:rec:${recId}`);
+        assert.strictEqual(ch.message, '\u{1F4FC} Maticus saved a broadcast: “Robot stream” (1h 30m) at https://openvibe.live/vod/801');
+        assert.deepStrictEqual([ch.metadata.url, ch.metadata.vod_id, ch.metadata.duration, ch.metadata.recording_id, ch.metadata.parts, ch.metadata.resumed],
+            ['https://openvibe.live/vod/801', 801, 5400, recId, 3, 2]);
+        assert.strictEqual(recSent[1].key, `vod:link:rec:${recId}:global`);
+        r = await recNotify.announce({ id: 803, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
+        assert.deepStrictEqual(r.posted, [], 'the same recording keys dedupe a repeat (Chat keeps the key)');
+        assert.strictEqual(recSent.length, 2);
+        // A single-part recording still uses its recording key and length; a recording object on data avoids a lookup.
+        const direct = createVodNotify({ db, deliver: recDeliver, now: () => t, log: { warn() {} } });
+        r = await direct.announce({ id: 901, stream_id: 50, visibility: 'public', title: 'Solo', duration_seconds: 300,
+            recording: { id: 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7X', vod_id: 901, duration_ms: 300_000, parts: [{ seq: 1, vod_id: 901, start_ms: 0, duration_ms: 300_000 }] } });
+        assert.strictEqual(r.posted[0], 'channel');
+        assert.strictEqual(recSent[recSent.length - (r.posted.includes('global') ? 2 : 1)].key, 'vod:link:rec:med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7X');
+    }
+
     assert.deepStrictEqual([length(125), length(3600), length(59)], ['2 min', '1h 00m', '1 min']);
     console.log('vod-notify: channel and global lines once per recording; private, short, non-stream and 18+ (global) held back; 30-minute gap and 6 an hour');
 })().catch((e) => { console.error(e); process.exit(1); });

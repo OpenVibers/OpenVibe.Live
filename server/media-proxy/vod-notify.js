@@ -34,9 +34,19 @@ function length(seconds) {
     return `${Math.max(1, m)} min`;
 }
 
-function createVodNotify({ db, deliver, base = 'https://openvibe.live', now = () => Date.now(), log = console } = {}) {
+function createVodNotify({ db, deliver, recordingOf = null, base = 'https://openvibe.live', now = () => Date.now(), log = console } = {}) {
     const lastGlobalByChannel = new Map();   // channel user id → when its last recording went to global chat
     let globalTimes = [];                    // when each recording of the last hour went to global chat
+
+    /** The joined recording a part belongs to, from Media's VOD detail ({ id, parts, duration_ms, vod_id, this_part }). */
+    async function recordingFor(vodId, data) {
+        if (data && data.recording && typeof data.recording === 'object') return data.recording;
+        if (!recordingOf) return null;
+        try {
+            const vod = await recordingOf(vodId);
+            return vod && vod.recording && typeof vod.recording === 'object' ? vod.recording : null;
+        } catch { return null; }
+    }
 
     /** → { posted: ['channel', 'global'?], why? } */
     async function announce(data) {
@@ -45,28 +55,39 @@ function createVodNotify({ db, deliver, base = 'https://openvibe.live', now = ()
         if (!data.stream_id) return { posted: [], why: 'not a Live stream\'s recording' };
         const isPublic = data.is_public === true || data.visibility === 'public' || data.audience === 'public';
         if (!isPublic) return { posted: [], why: 'not public' };
-        const seconds = Number(data.duration_seconds || data.duration || 0);
-        if (!(seconds >= MIN_SECONDS)) return { posted: [], why: 'too short' };
         const stream = await db.getStreamById(data.stream_id);
         if (!stream || !stream.user_id) return { posted: [], why: 'no stream' };
         const endedAt = stream.ended_at ? Date.parse(String(stream.ended_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(stream.ended_at)) ? '' : 'Z')) : NaN;
         if (!stream.is_live && Number.isFinite(endedAt) && now() - endedAt > ANNOUNCE_WITHIN_MS) {
             return { posted: [], why: `late: the stream ended ${Math.round((now() - endedAt) / 3600000)} h before it was ready` };
         }
+        // One card per broadcast recording, not per recording part (continuity plan: one chat card). Wait for the last
+        // part so the card carries the whole video's length; earlier parts are the same broadcast and post nothing.
+        const rec = await recordingFor(vodId, data);
+        const parts = rec && Array.isArray(rec.parts) ? rec.parts : [];
+        const thisPart = rec && rec.this_part && typeof rec.this_part === 'object' ? rec.this_part : null;
+        if (thisPart && parts.length > 1 && Number(thisPart.seq) < parts.length) return { posted: [], why: 'recording part not last yet' };
+        const recordingId = rec && typeof rec.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(rec.id) && parts.length > 0 ? rec.id : null;
+        const wholeVodId = recordingId && Number(rec.vod_id) > 0 ? Number(rec.vod_id) : vodId;
+        const seconds = Number(recordingId && Number(rec.duration_ms) > 0 ? Math.round(Number(rec.duration_ms) / 1000) : Number(data.duration_seconds || data.duration || 0));
+        if (!(seconds >= MIN_SECONDS)) return { posted: [], why: 'too short' };
         const user = await db.getUserById(stream.user_id);
         const name = (user && (user.display_name || user.username)) || stream.username || 'A streamer';
         const title = String(data.title || stream.title || 'Untitled broadcast').replace(/\s+/g, ' ').trim().slice(0, 140) || 'Untitled broadcast';
-        const url = `${String(base).replace(/\/+$/, '')}/vod/${vodId}`;
+        const url = `${String(base).replace(/\/+$/, '')}/vod/${wholeVodId}`;
+        const resumes = recordingId ? Math.max(0, parts.length - 1) : 0;
         const message = `\u{1F4FC} ${name} saved a broadcast: “${title}” (${length(seconds)}) at ${url}`.slice(0, 480);
         // The recording's picture for the chat card (12-15: the cards had none); only Media's own thumbnail address.
         const thumb = typeof data.thumbnail_url === 'string' && /^https:\/\/openvibe\.media\/t\/[^?#\s]+$/.test(data.thumbnail_url) ? data.thumbnail_url : undefined;
         // 12-16: the streamer's name for the card (the poster is OpenVibe.Live).
-        const metadata = { kind: 'vod_link', url, vod_id: vodId, title, name, duration: Math.round(seconds), ...(thumb ? { thumbnail_url: thumb } : {}) };
+        const metadata = { kind: 'vod_link', url, vod_id: wholeVodId, title, name, duration: Math.round(seconds),
+            ...(recordingId ? { recording_id: recordingId, parts: parts.length, resumed: resumes } : {}),
+            ...(thumb ? { thumbnail_url: thumb } : {}) };
+        const keyBase = recordingId ? `vod:link:rec:${recordingId}` : `vod:link:${vodId}`;
         const line = { user_id: null, username: 'OpenVibe.Live', message, message_type: 'system', metadata };
         const posted = [];
         try {
-            await deliver({ ...line, stream_id: stream.id, channel_user_id: stream.user_id, key: `vod:link:${vodId}` });
-            posted.push('channel');
+            if (await deliver({ ...line, stream_id: stream.id, channel_user_id: stream.user_id, key: keyBase }) !== null) posted.push('channel');
         } catch (e) { if (log && log.warn) log.warn(`[VodNotify] channel line for VOD ${vodId} failed: ${e.message}`); }
 
         const t = now();
@@ -75,10 +96,11 @@ function createVodNotify({ db, deliver, base = 'https://openvibe.live', now = ()
         const quiet = t - (lastGlobalByChannel.get(stream.user_id) || 0) < GLOBAL_GAP_MS;
         if (!nsfw && !quiet && globalTimes.length < GLOBAL_PER_HOUR) {
             try {
-                await deliver({ ...line, is_global: true, key: `vod:link:${vodId}:global` });
-                lastGlobalByChannel.set(stream.user_id, t);
-                globalTimes.push(t);
-                posted.push('global');
+                if (await deliver({ ...line, is_global: true, key: `${keyBase}:global` }) !== null) {
+                    lastGlobalByChannel.set(stream.user_id, t);
+                    globalTimes.push(t);
+                    posted.push('global');
+                }
             } catch (e) { if (log && log.warn) log.warn(`[VodNotify] global line for VOD ${vodId} failed: ${e.message}`); }
         }
         return { posted };
@@ -88,12 +110,17 @@ function createVodNotify({ db, deliver, base = 'https://openvibe.live', now = ()
 }
 
 let _default = null;
-/** The service's own instance: the database, Chat's delivery and the public address. */
+/** The service's own instance: the database, Chat's delivery, Media's recording detail and the public address. */
 function announce(data) {
     if (!_default) {
         let base = 'https://openvibe.live';
         try { base = String(require('../config').baseUrl || base); } catch { /* the public address */ }
-        _default = createVodNotify({ db: require('../db/database'), deliver: (b) => require('../chat/chat-delivery').message(b), base });
+        _default = createVodNotify({
+            db: require('../db/database'),
+            deliver: (b) => require('../chat/chat-delivery').message(b),
+            recordingOf: async (vodId) => { try { return await require('../media-client').getVod(vodId); } catch { return null; } },
+            base,
+        });
     }
     return _default.announce(data);
 }
