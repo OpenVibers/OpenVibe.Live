@@ -1122,6 +1122,8 @@ async function runWhipOffer(req, res, { stream, userId, agent = null, ticket = n
             logWhipStage('producer_creation', streamId, { kind: media.type, success: true, producerId: producer.id });
 
             room.producers.set(producer.id, { producer, peerId, transportId: transportInfo.id });
+            // First picture or sound from this producer: the stream is a stream (streams.media_seen_at, migration 0058).
+            require('./first-media').watchSfuProducer(roomId, producer);
             producersByKind[media.type] = producer;
             session.producerIds.push(producer.id);
 
