@@ -19,8 +19,7 @@ const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
 const { fixture: jsmpegSample, TS_SIZE } = require('./helpers/jsmpeg-first-media-fixtures');
 const { summarizeHistory } = require('../server/home/recent-facts');
 const http = require('http');
-const net = require('net');
-const { EventEmitter } = require('events');
+const { EventEmitter, once } = require('events');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 1000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(10); } };
 // Send real transport chunks to the HTTP relay; optionally disconnect before the declared request ends.
@@ -37,24 +36,15 @@ const post = (port, key, data, { abort = false } = {}) => new Promise((resolve) 
         else req.end();
     }, 10);
 });
-const freePort = () => new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.once('error', reject);
-    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
-});
-const freePair = async () => {
-    for (let i = 0; i < 20; i++) {
-        const port = await freePort();
-        const next = await new Promise((resolve) => {
-            const s = net.createServer();
-            s.once('error', () => resolve(false));
-            s.listen(port + 1, '127.0.0.1', () => s.close(() => resolve(true)));
-        });
-        if (next) return port;
-    }
-    throw new Error('no free port pair');
+// This fixture exercises real HTTP ingest, not the production port numbering. Bind each listener at port 0
+// so the kernel assigns and holds the port in one operation (no find-free/rebind race across test processes).
+const openRelayChannel = async (relay, key) => {
+    relay.nextVideoPort = relay.nextAudioPort = 0;
+    relay.createChannel(key);
+    const { videoServer, audioServer } = relay.channels.get(key);
+    await Promise.all([videoServer, audioServer].map(s => s.listening ? null : once(s, 'listening')));
+    return { videoPort: videoServer.address().port, audioPort: audioServer.address().port };
 };
-const listening = (server) => (server.listening ? null : new Promise((resolve) => server.once('listening', resolve)));
 
 (async () => {
     await db.initDb();
@@ -300,27 +290,27 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     // The relay itself: an encoder that aborts can never leave the next request unobserved.
     const js4 = await slot(u1, 'js4');
     const key4 = 'js4-key-' + u1;
-    const relay = new JSMPEGRelay({ basePort: await freePair() });
-    const ports = relay.createChannel(key4);
-    await listening(relay.channels.get(key4).videoServer);
-    await listening(relay.channels.get(key4).audioServer);
-    const n1 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
-    await post(ports.videoPort, key4, Buffer.alloc(16, 1));
-    await post(ports.videoPort, key4, jsmpegSample('video').subarray(0, TS_SIZE * 3), { abort: true });
-    assert.strictEqual(await seenAt(n1), null, 'arbitrary bytes and actual FFmpeg transport headers do not prove media');
-    await post(ports.videoPort, key4, jsmpegSample('video'), { abort: true });
-    assert.ok(await waitFor(() => seenAt(n1)), 'a real encoded picture counts even if the HTTP request aborts');
-    const n2 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
-    await post(ports.videoPort, key4, jsmpegSample('mixed'));
-    assert.ok(await waitFor(() => seenAt(n2)), 'the next encoder request is watched on its own');
-    const js5 = await slot(u1, 'js5');
-    const key5 = 'js5-key-' + u1;
-    const ports5 = relay.createChannel(key5);
-    await listening(relay.channels.get(key5).audioServer);
-    const n3 = await stream(u1, { protocol: 'jsmpeg', ms: js5 });
-    await post(ports5.audioPort, key5, jsmpegSample('audio'));
-    assert.ok(await waitFor(() => seenAt(n3)), 'sound alone is media too');
-    relay.closeAll();
+    const relay = new JSMPEGRelay();
+    try {
+        const ports = await openRelayChannel(relay, key4);
+        const n1 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
+        await post(ports.videoPort, key4, Buffer.alloc(16, 1));
+        await post(ports.videoPort, key4, jsmpegSample('video').subarray(0, TS_SIZE * 3), { abort: true });
+        assert.strictEqual(await seenAt(n1), null, 'arbitrary bytes and actual FFmpeg transport headers do not prove media');
+        await post(ports.videoPort, key4, jsmpegSample('video'), { abort: true });
+        assert.ok(await waitFor(() => seenAt(n1)), 'a real encoded picture counts even if the HTTP request aborts');
+        const n2 = await stream(u1, { protocol: 'jsmpeg', ms: js4 });
+        await post(ports.videoPort, key4, jsmpegSample('mixed'));
+        assert.ok(await waitFor(() => seenAt(n2)), 'the next encoder request is watched on its own');
+        const js5 = await slot(u1, 'js5');
+        const key5 = 'js5-key-' + u1;
+        const ports5 = await openRelayChannel(relay, key5);
+        const boundPorts = [ports.videoPort, ports.audioPort, ports5.videoPort, ports5.audioPort];
+        assert.ok(boundPorts.every(port => port > 0) && new Set(boundPorts).size === 4, 'each real listener owns its assigned port');
+        const n3 = await stream(u1, { protocol: 'jsmpeg', ms: js5 });
+        await post(ports5.audioPort, key5, jsmpegSample('audio'));
+        assert.ok(await waitFor(() => seenAt(n3)), 'sound alone is media too');
+    } finally { relay.closeAll(); }
 
     // The card's numbers leave a stream that never started out; its row stays, marked.
     const now = Date.parse('2026-12-17T12:00:00Z');
