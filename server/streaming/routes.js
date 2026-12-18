@@ -38,6 +38,7 @@ const recorder = require('./recorder');
 const utcTimeline = require('../media-proxy/utc-timeline');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
+const broadcastEvents = require('./broadcast-events');
 const streamHealth = require('./stream-health');
 
 /** A live WebRTC stream's playback: Live's own room, or the OpenRestream session it mirrors (its viewer signaling). */
@@ -2478,6 +2479,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // The one view store's numbers (views, engaged viewers, peak concurrent) for the stream page.
         try { stream.counts = (await require('../media-client').viewCounts([{ service: 'live', kind: 'stream', id: String(stream.id) }]))[`live:stream:${stream.id}`] || null; } catch { stream.counts = null; }
 
+        // The owner's fresh studio session needs the last device to emit a switch card on another device.
+        if (req.user && Number(req.user.id) === Number(stream.user_id)) await attachBroadcastDevice(stream);
         res.json({ stream });
     } catch (err) {
         console.error('[Streams] Get error:', err.message);
@@ -2548,7 +2551,7 @@ router.post('/', requireAuth, async (req, res) => {
         const recent = await db.get('SELECT * FROM streams WHERE managed_stream_id = ? AND is_live = 1 ORDER BY id DESC LIMIT 1', [managedStream.id]);
         const recentAt = recent && recent.started_at ? Date.parse(String(recent.started_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(recent.started_at)) ? '' : 'Z')) : NaN;
         if (recent && recent.user_id === req.user.id && Date.now() - recentAt < GO_LIVE_REPEAT_MS) {
-            const stream = await db.getStreamById(recent.id);
+            const stream = await attachBroadcastDevice(await db.getStreamById(recent.id));
             return res.status(200).json({ stream, endpoint: goLiveEndpoint(stream, managedStream), reused: true });
         }
         const creating = createGoLive(req, managedStream, { title, description, category, protocol, tags, callMode, placeName, placeUrl });
@@ -2611,7 +2614,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
         [streamId, streamProtocol]
     );
 
-    const stream = await db.getStreamById(streamId);
+    const stream = await attachBroadcastDevice(await db.getStreamById(streamId));
     robotStreamerService.startForStream(stream).catch((rsErr) => {
         console.warn(`[RS] Failed to start integration for stream ${streamId}:`, rsErr.message);
     });
@@ -2885,6 +2888,62 @@ router.post('/diag-log', optionalAuth, (req, res) => {
     res.json({ ok: true });
     const streamerNetwork = require('./streamer-network');
     streamerNetwork.networkOf(streamerNetwork.addressOf(req)).then((n) => console.warn(line(streamerNetwork.describe(n))), () => console.warn(line('')));
+});
+
+// Broadcast timeline events (Task AA): the broadcaster's studio reports device/orientation/source/
+// reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
+// scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
+// persisted by logical broadcast so a fresh studio on another device emits the switch card.
+async function attachBroadcastDevice(stream) {
+    if (!stream) return stream;
+    stream.broadcast_device = await db.getBroadcastDevice(broadcastEvents.broadcastKey(stream)).catch(() => null);
+    return stream;
+}
+router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
+        const device = req.body && req.body.device;
+        if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
+        await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), device);
+        res.json({ ok: true, device });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not save broadcast device' });
+    }
+});
+router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
+        const event = broadcastEvents.normalize(req.body || {});
+        if (!event) return res.status(400).json({ error: 'Invalid broadcast event' });
+        // Attribution is the verified stream owner, never a browser-supplied name.
+        const owner = await db.getUserById(stream.user_id).catch(() => null);
+        const ownerName = owner && (owner.display_name || owner.username);
+        if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
+        else delete event.name;
+        if (event.kind === 'device' && event.device) {
+            await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), event.device).catch(() => {});
+        }
+        if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
+        // The switch record's time is the server's, never the browser's clock.
+        const at = Date.now();
+        event.timestamp = new Date(at).toISOString();
+        const sent = await require('../chat/chat-client').event({
+            key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
+            target: { kind: 'stream', id: stream.id },
+            frame: { type: 'stream-event', ...event },
+        });
+        res.json({ ok: true, sent: !!sent });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not record broadcast event' });
+    }
 });
 
 router.post('/:id/heartbeat', requireAuth, async (req, res) => {
