@@ -47,9 +47,19 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
     const part = mapping && 'part' in mapping ? mapping.part : await require('../streaming/stream-history').partForVod(vod.id);
     if (!part) return rows;
     const len = part.end != null ? part.end - part.at : Infinity;
-    return rows
-        .filter((r) => Number(r[key]) >= part.at && Number(r[key]) - part.at <= len)
-        .map((r) => ({ ...r, [key]: fix(Number(r[key]) - part.at), ...(r.end != null ? { end: fix(Number(r.end) - part.at) } : {}) }));
+    // Same half-open bounds as the joined branch (03:27): a start at the part's exact
+    // end instant is outside it, and an end past the part clamps to the part end --
+    // a direct 60 s part must not accept a 60 s start or return a 70 s end.
+    return rows.map((r) => {
+        const rel = Number(r[key]) - part.at;
+        if (!(rel >= 0 && rel < len)) return null;
+        let end = null;
+        if (r.end != null) {
+            end = Math.min(Number(r.end) - part.at, len);
+            if (!(end > rel)) return null;
+        }
+        return { ...r, [key]: fix(rel), ...(end != null ? { end: fix(end) } : {}) };
+    }).filter(Boolean);
 }
 
 /**

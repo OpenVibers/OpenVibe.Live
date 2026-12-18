@@ -271,6 +271,26 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(desc920.length, 1, 'the later part publishes its in-window event');
             assert.deepStrictEqual(desc920[0].events.map((e) => [e.start_sec, e.label]), [[50, 'Laughter']], 'mapped by part offset; outside event dropped');
 
+            // Direct part bounds (03:27): a 60 s part (stream 0-60) drops a cue starting
+            // AT its end instant and clamps a straddling end to the part end -- never a
+            // start at 60 or an end beyond the part.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, 60, 990, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 60, end_sec: 70, label: 'AtEnd', confidence: 0.99 },
+                { start_sec: 50, end_sec: 80, label: 'Straddle', confidence: 0.9 },
+                { start_sec: 0, end_sec: 5, label: 'Start', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (990)');
+            const before990 = calls.length;
+            await remote.analyze('vod', { id: 990, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 55, object_id: 'med_desc000000000000000011' });
+            const desc990 = calls.slice(before990).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc990.length, 1, 'the direct-part fixture publishes');
+            assert.deepStrictEqual(desc990[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[0, 5, 'Start'], [50, 60, 'Straddle']],
+                'direct part: end-instant start drops, straddle clamps to the part end');
+            db.getTimeline = realGetTimeline;
+
             // Joined recording with a gap (Review 8): part1 event keeps its time, the gap
             // event drops, the part2 event lands at joined time (100 + elapsed in part 2).
             const recordings = require('../server/streaming/recordings');
