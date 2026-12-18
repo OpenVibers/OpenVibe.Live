@@ -87,6 +87,14 @@
         const slack = Math.min(1, Math.max(0.25, dur * 0.2));
         return prev >= dur - slack && t <= slack;
     }
+    /** Chromium's real loop emits seek events and resets currentTime to 0: that is a wrap, not a user seek. */
+    function isLoopReset(video, prev, t) {
+        if (!video.loop) return false;
+        const dur = Number(video.duration);
+        if (!Number.isFinite(dur) || dur <= 0) return false;
+        const slack = Math.min(1, Math.max(0.25, dur * 0.2));
+        return prev >= dur - slack && t <= 0.05;
+    }
 
     function stop() {
         clearTimeout(restTimer);
@@ -145,14 +153,21 @@
         });
         // A seek (including a short forward jump or a seek from near the end to near the start) moves the playhead
         // without playing: reset the baseline on the element's seek events and never count time while seeking.
+        // A real Chromium loop also fires seeking/seeked while resetting to zero: count the remaining tail of the
+        // loop (up to the video's end) before resetting, so a full loop still ticks its whole played duration.
         const seekReset = () => {
             if (current !== entry) return;
             entry.ovLast = Number(video.currentTime) || 0;
         };
         video.addEventListener('seeking', () => {
             if (current !== entry) return;
+            const t = Number(video.currentTime) || 0;
+            if (entry.played && entry.ov && isLoopReset(video, entry.ovLast, t)) {
+                const tail = Math.max(0, (Number(video.duration) || 0) - entry.ovLast);
+                if (tail > 0) { try { entry.ov.tick(tail); } catch { /* counting is optional */ } }
+            }
             entry.seeking = true;
-            seekReset();
+            entry.ovLast = t;
         });
         video.addEventListener('seeked', () => {
             if (current !== entry) return;
