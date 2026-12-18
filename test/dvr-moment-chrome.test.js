@@ -30,6 +30,10 @@ const files = {
     '/css/features/channel.css': 'public/css/features/channel.css',
     '/js/dvr-time.js': 'public/js/dvr-time.js',
     '/js/stream-player.js': 'public/js/stream-player.js',
+    // stream-player.js lazy-loads these from the shared pin; serve them or the
+    // load-cleanly assert below sees the stub's 404s.
+    '/shared/ov-timeline.js': 'node_modules/openvibe-shared/ov-timeline.js',
+    '/shared/player-prefs.js': 'node_modules/openvibe-shared/player-prefs.js',
 };
 const server = http.createServer((req, res) => {
     const u = req.url.split('?')[0];

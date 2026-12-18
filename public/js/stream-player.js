@@ -4999,10 +4999,20 @@ function setVolume(v) {
     try {
         if (options.persistLevel !== false) localStorage.setItem(PLAYER_VOLUME_KEY, String(Math.round(volume * 100)));
         localStorage.setItem(PLAYER_MUTED_KEY, muted ? '1' : '0');
+        // The shared player choices (M25): the same volume/mute, synced to the account when signed in.
+        const P = window.OVPlayerPrefs;
+        if (P && options.persistLevel !== false) {
+            if (Math.abs(P.get('volume') - volume) > 0.005) P.set('volume', volume);
+            if (P.get('mute') !== muted) P.set('mute', muted);
+        }
     } catch {}
 }
 
 function getSavedVolume() {
+    // A choice synced through OVPlayerPrefs (M25) beats this site's older per-site copy; the
+    // per-site keys stay the fallback until the shared pin carries player-prefs.
+    const P = window.OVPlayerPrefs;
+    if (P && P._state && 'volume' in P._state().v) return Math.round(Math.max(0, Math.min(1, P.get('volume'))) * 100);
     try {
         const v = parseInt(localStorage.getItem(PLAYER_VOLUME_KEY), 10);
         return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 75;
@@ -5011,12 +5021,49 @@ function getSavedVolume() {
 
 function getSavedMuted() {
     if (window.OVChannelEmbedForceMuted) return true;
+    const P = window.OVPlayerPrefs;
+    if (P && P._state && 'mute' in P._state().v) return !!P.get('mute');
     try {
         return localStorage.getItem(PLAYER_MUTED_KEY) === '1';
     } catch {
         return false;
     }
 }
+
+/* ── Shared player preferences (M25): OVPlayerPrefs rides in lazily (the pin carries it from the
+ * next shared release); until then the per-site saved volume above is the only store and nothing
+ * here runs. When it lands, a synced volume/mute applies mid-session and follows later changes. */
+function _prefsAudioApply() {
+    const P = window.OVPlayerPrefs;
+    if (!P) return;
+    const st = P._state ? P._state() : { v: {} };
+    const volume = 'volume' in st.v ? P.get('volume') : getSavedVolume() / 100;
+    // An embed's forced mute is authoritative (22:21): applying a synced unmuted choice
+    // must never unmute an embed without a user gesture -- getSavedMuted enforces it.
+    const muted = 'mute' in st.v && !window.OVChannelEmbedForceMuted ? P.get('mute') : getSavedMuted();
+    setVolume(volume, { muted, persistLevel: false });
+    const slider = document.getElementById('volume-slider');
+    if (slider) slider.value = Math.round(volume * 100);
+    const volBtn = document.getElementById('btn-volume');
+    if (volBtn) volBtn.innerHTML = (muted || volume === 0) ? '<i class="fa-solid fa-volume-xmark"></i>' : '<i class="fa-solid fa-volume-high"></i>';
+}
+function _ensurePlayerPrefs() {
+    if (window.OVPlayerPrefs || _ensurePlayerPrefs._loading) return;
+    _ensurePlayerPrefs._loading = true;
+    const sc = document.createElement('script');
+    sc.src = (window.ov && ov.url) ? ov.url('/shared/player-prefs.js') : '/shared/player-prefs.js';
+    sc.onload = () => {
+        _ensurePlayerPrefs._loading = false;
+        const P = window.OVPlayerPrefs;
+        if (!P) return;
+        const st = P._state ? P._state() : { v: {} };
+        if ('volume' in st.v || 'mute' in st.v) _prefsAudioApply();
+        if (P.on) P.on((k) => { if (k === 'volume' || k === 'mute') _prefsAudioApply(); });
+    };
+    sc.onerror = () => { _ensurePlayerPrefs._loading = false; };
+    document.head.appendChild(sc);
+}
+_ensurePlayerPrefs();
 
 function getSavedPlayerAudioState() {
     return {
