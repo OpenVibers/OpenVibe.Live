@@ -658,6 +658,20 @@ class WebRTCSFU extends EventEmitter {
             && (transport.iceState === 'connected' || transport.iceState === 'completed');
     }
 
+    _recorderTransportDead(transport) {
+        return !transport || transport.closed || ['failed', 'closed'].includes(transport.dtlsState)
+            || ['failed', 'closed'].includes(transport.iceState);
+    }
+
+    /** Before dropping an incumbent, distinguish a stale observation from a terminal producer/transport. */
+    producerMayRecover(roomId, candidate) {
+        const evidence = candidate && this._recorderEvidence.get(candidate);
+        const room = this.rooms.get(roomId);
+        const entry = evidence && room?.producers.get(candidate.id);
+        return !!entry && entry.producer === evidence.producer && !entry.producer.closed &&
+            !this._recorderTransportDead(room.transports.get(`${entry.peerId}-${entry.transportId}`));
+    }
+
     /** A selection remains usable only while this exact producer and its observed transport epoch are healthy. */
     producerEvidenceCurrent(roomId, candidate) {
         const evidence = candidate && this._recorderEvidence.get(candidate);
@@ -710,8 +724,7 @@ class WebRTCSFU extends EventEmitter {
             if ((targetId && id !== targetId) || !producer || producer.kind !== kind || producer.closed) continue;
             present.add(producer);
             const transport = room.transports.get(`${peerId}-${transportId}`);
-            const dead = !transport || transport.closed || ['failed', 'closed'].includes(transport.dtlsState)
-                || ['failed', 'closed'].includes(transport.iceState);
+            const dead = this._recorderTransportDead(transport);
             const candidate = { id, peerId, transportId, state: dead ? 'dead' : 'waiting' };
             let sample = samples.get(producer);
             const epoch = transport && this._recorderTransportEpoch.get(transport);

@@ -57,6 +57,8 @@ sfu.producerEvidenceCurrent = (roomId, candidate) => {
     const producer = candidate && sfu.rooms.get(roomId)?.producers.get(candidate.id)?.producer;
     return !!producer && !producer.closed;
 };
+// This fixture has no transport reconnect epochs: any open producer is already sending.
+sfu.producerMayRecover = sfu.producerEvidenceCurrent;
 sfu.createPlainConsumer = async (roomId, producerId, ip, port) => { sfu.consumers.push({ roomId, producerId, port }); return { transportId: `plain-${producerId}`, payloadType: producerId.startsWith('video') ? 96 : 111 }; };
 sfu.closePlainConsumer = () => {};
 sfu.setPlainConsumerPaused = async () => {};

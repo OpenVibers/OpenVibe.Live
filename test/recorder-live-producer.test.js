@@ -585,6 +585,54 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.strictEqual(recorder.activeRecordings.get(219).videoProducerId, 'v1');
     assert.strictEqual(recorder.activeRecordings.get(219).audioProducerId, 'a2');
 
+    // Both old tracks disappeared. See one packet on each new track even when the sibling sends first.
+    const r22 = makeRoom();
+    const stream22 = 'stream-222';
+    sfu.rooms.set(stream22, r22);
+    addTransport(r22, 'old');
+    const next22 = addTransport(r22, 'new');
+    addProducer(r22, 'v1', 'video', 'old', { flowing: true });
+    const oldAudio22 = addProducer(r22, 'a1', 'audio', 'old', { flowing: true });
+    start(222);
+    await nextIngest();
+    const before22 = parts.length;
+    r22.producers.delete('v1');
+    oldAudio22.closed = true;
+    const cam22 = addProducer(r22, 'v2', 'video', 'new', { detached: true });
+    const mic22 = addProducer(r22, 'a2', 'audio', 'new', { detached: true });
+    next22.produce = async ({ kind }) => (kind === 'audio' ? mic22 : cam22).producer;
+    await sfu.produce(stream22, 'b', 'new', 'video', cam22.producer.rtpParameters);
+    await sfu.produce(stream22, 'b', 'new', 'audio', mic22.producer.rtpParameters);
+    await wait(200); // both candidates are now being inspected; neither had sent at admission
+    assert.strictEqual(recorder.activeRecordings.get(222).part, 1, 'a reconnect cannot announce a part without RTP');
+    mic22.bytes += 60;
+    await wait(25);
+    cam22.bytes += 120;
+    await until(() => recorder.activeRecordings.get(222)?.part === 2, 1600);
+    assert.deepStrictEqual(recorded(stream22), ['v1', 'a1', 'v2', 'a2'], 'both replacements were staged into one part');
+    assert.strictEqual(parts.length, before22 + 1, 'both produce events cause a single new part');
+    assert.strictEqual(parts.at(-1).part, 2);
+
+    // One sibling really is gone and has no replacement. Do not get stuck on the old part.
+    const r23 = makeRoom();
+    const stream23 = 'stream-223';
+    sfu.rooms.set(stream23, r23);
+    const old23 = addTransport(r23, 'old');
+    const next23 = addTransport(r23, 'new');
+    addProducer(r23, 'v1', 'video', 'old', { flowing: true });
+    addProducer(r23, 'a1', 'audio', 'old', { flowing: true });
+    start(223);
+    await nextIngest();
+    old23.dtlsState = 'failed'; // the opposite producer remains in the map, with permanently failed transport
+    const cam23 = addProducer(r23, 'v2', 'video', 'new', { detached: true });
+    next23.produce = async () => cam23.producer;
+    await sfu.produce(stream23, 'b', 'new', 'video', cam23.producer.rtpParameters);
+    await wait(45);
+    cam23.bytes += 120;
+    await until(() => recorder.activeRecordings.get(223)?.part === 2, 1500);
+    assert.deepStrictEqual(recorded(stream23), ['v1', 'a1', 'v2'], 'only the sending replacement was bound');
+    assert.strictEqual(recorder.activeRecordings.get(223).audioProducerId, null);
+
     // A finite startup observation must cover its whole window, including the old 5–6s blind spot.
     const r16 = makeRoom();
     sfu.rooms.set('stream-220', r16);
@@ -637,8 +685,8 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.strictEqual(ingests.length, before9b, 'no part for a recording Media reported finished');
     console.log('✅ nor does one Media reported finished');
 
-    for (const id of [202, 203, 204, 205, 206, 207, 208, 210, 211, 214, 217, 218, 219, 220, 221]) recorder.stopRecording(id);
-    for (const id of [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 213, 214, 215, 216, 217, 218, 219, 220, 221]) sfu.rooms.delete('stream-' + id);
+    for (const id of [202, 203, 204, 205, 206, 207, 208, 210, 211, 214, 217, 218, 219, 220, 221, 222, 223]) recorder.stopRecording(id);
+    for (const id of [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]) sfu.rooms.delete('stream-' + id);
     sfu.removeListener('producer-added', recorder._producerWatch);
     console.log('\n✅ recorder live producer: a part starts only on a producer that is really sending');
     process.exit(0);

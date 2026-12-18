@@ -145,14 +145,14 @@ class StreamRecorder {
     }
 
     /** Keep already-recorded media flowing until a late microphone or camera is wired into its new part. */
-    async _replaceWithRecoveredTrack(streamId, rec, kind, target, why = null, stillWanted = () => true) {
+    async _replaceWithRecoveredTrack(streamId, rec, kind, target, why = null, stillWanted = () => true, siblingSamples = null) {
         if (rec._handoff) return;
         rec._handoff = true;
-        try { await this._prepareReplacement(streamId, rec, kind, target, why, stillWanted); }
+        try { await this._prepareReplacement(streamId, rec, kind, target, why, stillWanted, siblingSamples); }
         finally { rec._handoff = false; }
     }
 
-    async _prepareReplacement(streamId, rec, kind, target, why, stillWanted) {
+    async _prepareReplacement(streamId, rec, kind, target, why, stillWanted, siblingSamples) {
         const webrtcSFU = require('./webrtc-sfu');
         const roomId = `stream-${streamId}`;
         const stream = await db.getStreamById(streamId).catch(() => null);
@@ -165,7 +165,7 @@ class StreamRecorder {
                 : 'a microphone started sending while the recording had no live one'),
         };
         try {
-            await this._startRtpRecording(streamId, stream, next, { old: rec, kind, target, stillWanted });
+            await this._startRtpRecording(streamId, stream, next, { old: rec, kind, target, stillWanted, siblingSamples });
         } catch (err) {
             if (next.vodId) await media.ingestRtpStop(next.vodId).catch(() => {});
             await this._abort(streamId, next);
@@ -206,20 +206,37 @@ class StreamRecorder {
         while (!rec._cancel && this.activeRecordings.get(streamId) === rec && requests.size) {
             const req = requests.values().next().value;
             const timeoutMs = req.kind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS;
-            const target = await this._waitForSendingProducer(roomId, req.kind, timeoutMs, rec, streamId, {
-                targetId: req.producerId, stillWanted: () => requests.get(req.kind) === req,
-            });
-            if (requests.get(req.kind) !== req) continue;
-            requests.delete(req.kind);
-            if (rec._cancel || this.activeRecordings.get(streamId) !== rec) return;
-            if (target) {
-                await this._replaceWithRecoveredTrack(streamId, rec, req.kind, target, req.why, () => !requests.has(req.kind));
-            } else if (!requests.size && !rec._handoff && !Object.values(rec.sources || {}).some(
-                (p) => webrtcSFU.producerEvidenceCurrent(roomId, p))) {
-                // There is no good old track to preserve. End only that part, retaining its next number for retry.
-                rec._rolling = true;
-                this._pendingParts.set(streamId, { mode: rec.mode, part: (rec.part || 1) + 1, baseTitle: rec.baseTitle, why: req.why });
-                this.stopRecording(streamId);
+            const siblingKind = req.kind === 'video' ? 'audio' : 'video';
+            const incumbent = rec.sources?.[siblingKind];
+            const siblingSamples = new Map();
+            const deadline = Date.now() + timeoutMs +
+                (siblingKind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS);
+            try {
+                const target = await this._waitForSendingProducer(roomId, req.kind, timeoutMs, rec, streamId, {
+                    targetId: req.producerId, stillWanted: () => requests.get(req.kind) === req,
+                    // A reconnect can replace BOTH tracks. Observe the missing sibling now, not only after
+                    // this track wins: a static camera may send its sole payload before the microphone.
+                    onPoll: async () => {
+                        if (incumbent && !webrtcSFU.producerMayRecover(roomId, incumbent)) {
+                            await webrtcSFU.producerLiveness(roomId, siblingKind, siblingSamples, { deadline }).catch(() => {});
+                        }
+                    },
+                });
+                if (requests.get(req.kind) !== req) continue;
+                requests.delete(req.kind);
+                if (rec._cancel || this.activeRecordings.get(streamId) !== rec) return;
+                if (target) {
+                    await this._replaceWithRecoveredTrack(streamId, rec, req.kind, target, req.why,
+                        () => !requests.has(req.kind), siblingSamples);
+                } else if (!requests.size && !rec._handoff && !Object.values(rec.sources || {}).some(
+                    (p) => webrtcSFU.producerEvidenceCurrent(roomId, p))) {
+                    // There is no good old track to preserve. End only that part, retaining its next number for retry.
+                    rec._rolling = true;
+                    this._pendingParts.set(streamId, { mode: rec.mode, part: (rec.part || 1) + 1, baseTitle: rec.baseTitle, why: req.why });
+                    this.stopRecording(streamId);
+                }
+            } finally {
+                webrtcSFU.closeProducerProbes(siblingSamples);
             }
         }
     }
@@ -387,14 +404,15 @@ class StreamRecorder {
      * one that still sends is not taken; a newest producer that is dead does not hold the start up. Null on timeout
      * (or when the recording was stopped meanwhile) with nothing sending.
      */
-    async _waitForSendingProducer(roomId, kind, timeoutMs, rec, streamId, { stopIfAbsent = false, targetId, stillWanted } = {}) {
+    async _waitForSendingProducer(roomId, kind, timeoutMs, rec, streamId, { stopIfAbsent = false, targetId, stillWanted, onPoll, sharedSamples } = {}) {
         // Each start/roll must see new media of its own. One packet within the wait suffices even on a static screen.
-        const samples = new Map();
+        const samples = sharedSamples || new Map();
         const webrtcSFU = require('./webrtc-sfu');
         const deadline = Date.now() + timeoutMs;
         try {
             for (;;) {
                 if (rec._cancel || this.activeRecordings.get(streamId) !== rec || (stillWanted && !stillWanted())) return null;
+                if (onPoll) await onPoll();
                 let list = [];
                 try { list = await webrtcSFU.producerLiveness(roomId, kind, samples, { deadline, targetId }); } catch { list = []; }   // newest first
                 if (targetId) list = list.filter((p) => p.id === targetId);
@@ -407,7 +425,7 @@ class StreamRecorder {
                 await new Promise((resolve) => { const t = setTimeout(resolve, 150); if (t.unref) t.unref(); });
             }
         } finally {
-            webrtcSFU.closeProducerProbes(samples);
+            if (!sharedSamples) webrtcSFU.closeProducerProbes(samples);
         }
     }
 
@@ -429,14 +447,24 @@ class StreamRecorder {
             const retainedKind = replacement.kind === 'video' ? 'audio' : 'video';
             let retained = replacement.old.sources[retainedKind];
             if (retained && !current(retained)) {
-                // A resumed incumbent's older RTP proof is invalid, not proof that its track is gone.
-                // Re-probe that exact producer while the old part stays on; never cut to a part that drops it.
+                const incumbent = retained;
+                const mayRecover = () => webrtcSFU.producerMayRecover(roomId, incumbent);
                 const timeoutMs = retainedKind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS;
-                retained = await this._waitForSendingProducer(roomId, retainedKind, timeoutMs, replacement.old, streamId, {
-                    targetId: retained.id, stopIfAbsent: true,
-                    stillWanted: () => replacement.stillWanted() && current(replacement.target),
-                });
-                if (!current(retained)) return;
+                const stillWanted = () => replacement.stillWanted() && current(replacement.target);
+                // A stale epoch is not a dead track. If it can still recover, protect that exact
+                // producer while the old part stays on, even when it doesn't send before timeout.
+                retained = mayRecover() ? await this._waitForSendingProducer(roomId, retainedKind, timeoutMs, replacement.old, streamId, {
+                    targetId: incumbent.id, stopIfAbsent: true, stillWanted,
+                }) : null;
+                if (!current(retained)) {
+                    if (mayRecover()) return;
+                    // The former sibling is definitively gone. Prefer a newly proven sibling, but
+                    // permit a single-track part when there is none rather than strand the good track.
+                    retained = await this._waitForSendingProducer(roomId, retainedKind, timeoutMs, replacement.old, streamId, {
+                        stopIfAbsent: true, stillWanted, sharedSamples: replacement.siblingSamples,
+                    });
+                    if (!current(retained) && mayRecover()) return;
+                }
             }
             videoProducer = replacement.kind === 'video' ? replacement.target : retained;
             audioProducer = replacement.kind === 'audio' ? replacement.target : retained;
