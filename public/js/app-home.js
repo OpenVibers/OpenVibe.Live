@@ -878,6 +878,12 @@ function _stopHeroSlogans(view) {
     clearInterval(_heroQuipTimer);
     _heroQuipTimer = null;
     startHeroRotation();
+    const quip = view.page.querySelector('#hero-quip');
+    if (quip) {
+        if (quip.textContent !== HERO_FALLBACK_QUIPS[0]) quip.textContent = HERO_FALLBACK_QUIPS[0];
+        quip.classList.add('visible');
+    }
+    _showSloganTimer(view.timer, false);
 }
 function _applyHeroSlogans(view, batch) {
     if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
@@ -924,6 +930,16 @@ function _renderHeroData(data) {
 
 // Playful countdown and one bounded recovery loop for the current home view.
 const SLOGAN_OVERDUE_HIDE_MS = 10 * 60 * 1000;
+// Keep the first-paint slot the same size without announcing or drawing stale timer copy.
+function _showSloganTimer(el, visible) {
+    if (!el) return;
+    if (visible) {
+        if (el.hasAttribute('aria-hidden')) el.removeAttribute('aria-hidden');
+    } else {
+        if (el.getAttribute('aria-hidden') !== 'true') el.setAttribute('aria-hidden', 'true');
+        if (el.firstChild) el.textContent = '';
+    }
+}
 function startSloganCountdown(view, nextAt) {
     const el = view.timer;
     if (!el) return;
@@ -944,7 +960,7 @@ function startSloganCountdown(view, nextAt) {
             if (view.updatedAt === previous) ensureRefreshPoll(Math.min(delay * 2, 300_000));
         }, delay);
     };
-    if (!nextAt) { el.hidden = true; ensureRefreshPoll(); return; }
+    if (!nextAt) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
     const pad = (n) => String(n).padStart(2, '0');
     const tick = () => {
         if (!_heroSlogansCurrent(view)) { _stopHeroSlogans(view); return; }
@@ -954,26 +970,25 @@ function startSloganCountdown(view, nextAt) {
             if (view.clock !== null) { clearInterval(view.clock); view.clock = null; }
             ensureRefreshPoll();
             if (now - nextAt > SLOGAN_OVERDUE_HIDE_MS) {
-                el.hidden = true;
-                el.textContent = '';
+                _showSloganTimer(el, false);
                 if (view.overdue !== null) { clearTimeout(view.overdue); view.overdue = null; }
                 return;
             }
-            el.hidden = false;
-            el.innerHTML = `<i class="fa-solid fa-fire"></i> brewing fresh slogans…`;
+            _showSloganTimer(el, true);
+            el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> brewing fresh slogans…`;
             if (view.overdue === null) {
                 view.overdue = setTimeout(tick, Math.max(1000, nextAt + SLOGAN_OVERDUE_HIDE_MS - now + 50));
             }
             return;
         }
-        el.hidden = false;
+        _showSloganTimer(el, true);
         const s = Math.floor(ms / 1000) % 60, m = Math.floor(ms / 60000) % 60, h = Math.floor(ms / 3600000);
         const clock = `${pad(h)}:${pad(m)}:${pad(s)}`;
         // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
         // second re-created the icon element and was the largest remaining source of idle DOM churn
         // on the home page (20 of 82 mutations in a 20s idle sample).
         let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire"></i> next fresh batch of memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
+        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> next fresh batch of memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
         if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
         else b.textContent = clock;
     };
