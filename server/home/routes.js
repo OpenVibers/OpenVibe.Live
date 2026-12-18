@@ -233,7 +233,12 @@ async function heroStats(timing) {
     let a = Date.now();
     const stats = { ...await db.getHomeStats() };
     // Everyone watching, every place counted: the same number as the studio and the live cards (viewer-totals.js).
-    try { stats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
+    try {
+        const vt = require('../streaming/viewer-totals');
+        const b = await vt.liveBreakdown();
+        stats.viewersNow = b.total;
+        stats.aiViewersNow = b.ai;
+    } catch { /* keep the stored sum */ }
     mark('db', a);
     // Media stats and the network coin ledger are independent upstream calls; they used to be awaited
     // one after the other, so a cold cache paid for both in sequence.
@@ -273,8 +278,19 @@ async function heroStats(timing) {
 // ── GET /api/home/featured ──────────────────────────────────────────
 // The stream the home page opens on. Everyone live, busiest first, and the pick moves along that
 // list every few minutes so a small stream gets its turn while the busy one is still one click
-// away. `?not=<id>` asks for the next one after that stream (the reader pressed Next).
+// away. Repeat reads pin the watched stream with `?current=<id>`; `?not=<id>` advances to the next stream.
 const FEATURED_ROTATE_MS = 4 * 60 * 1000;
+const FEATURED_MOMENT_MAX_AGE = 5 * 60 * 1000;
+function featuredMoment(m, now = Date.now()) {
+    if (!m) return null;
+    const raw = m.captured_at || m.created_at;
+    const normalized = typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)
+        ? raw.replace(' ', 'T') + 'Z' : raw;
+    const ms = new Date(normalized).getTime();
+    if (!raw || !Number.isFinite(ms) || ms > now || now - ms > FEATURED_MOMENT_MAX_AGE) return null;
+    const text = db.publicMemoryText(m.description);
+    return text ? { description: text, captured_at: new Date(ms).toISOString(), thumbnail_url: m.thumbnail_url || null } : null;
+}
 router.get('/featured', async (req, res) => {
     res.set('Cache-Control', 'public, max-age=10');
     try {
@@ -286,11 +302,13 @@ router.get('/featured', async (req, res) => {
         if (!live.length) return res.json({ stream: null, count: 0 });
         await require('../streaming/viewer-totals').attach(live);   // the same count as the studio and Live Now
         let idx = Math.floor(Date.now() / FEATURED_ROTATE_MS) % live.length;
+        const current = parseInt(req.query.current, 10);
+        const currentAt = current > 0 ? live.findIndex((s) => Number(s.id) === current) : -1;
         const not = parseInt(req.query.not, 10);
-        if (not && live.length > 1) {
-            const at = live.findIndex((s) => s.id === not);
+        if (not > 0 && live.length > 1) {
+            const at = live.findIndex((s) => Number(s.id) === not);
             if (at >= 0) idx = (at + 1) % live.length;
-        }
+        } else if (currentAt >= 0) idx = currentAt;
         const pick = live[idx];
         const { publicStream } = require('../web/serializers');
         const stream = publicStream(pick);
@@ -305,9 +323,7 @@ router.get('/featured', async (req, res) => {
         } else stream.endpoint = null;
         let moment = null;
         try {
-            const m = await db.getLatestStreamMemory(pick.id);
-            const text = m && db.publicMemoryText(m.description);
-            if (text) moment = { description: text, captured_at: m.captured_at || m.created_at || null, thumbnail_url: m.thumbnail_url || null };
+            moment = featuredMoment(await db.getLatestStreamMemory(pick.id));
         } catch { /* */ }
         // The one-line "Now:" above the chat preview: the stream's short AI overview, else the Rundown topic
         // its live desk is discussing now. A missing desk/topic never holds up the card.
@@ -324,7 +340,7 @@ router.get('/featured', async (req, res) => {
         const overviewShort = String(pick.ai_overview_short || '').trim();
         const now = overviewShort ? { kind: 'overview', text: overviewShort.slice(0, 240) }
             : topic ? { kind: 'topic', text: topic.title } : null;
-        res.json({ stream, moment, topic, now, count: live.length, index: idx, next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
+        res.json({ stream, moment, topic, now, count: live.length, index: idx, ...(current > 0 ? { current_live: currentAt >= 0 } : {}), next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
     } catch (err) {
         res.status(500).json({ error: 'featured unavailable' });
     }
@@ -338,7 +354,8 @@ router.get('/featured', async (req, res) => {
 // a device/viewer gate, not something this public route can verify). A signed-in viewer's Network
 // token is passed to Chat so its block filter applies; anonymous and API-token callers get the
 // anonymous room. Responses are per-viewer and never public-cached. Fail-soft: Chat away →
-// `available: false`, no lines.
+// `available: false`, no lines. A known policy denial also returns `withheld: true` so a
+// preview that was already open can remove its previously displayed lines, not retain them.
 function _isAdultStream(s, channel) {
     if (!s) return false;
     if (s.is_nsfw === true || Number(s.is_nsfw) === 1) return true;
@@ -359,7 +376,7 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
         // The channel's admin force_nsfw is authoritative and is not on getStreamById's row: load it before
         // deciding, so a channel forced 18+ after go-live still never reaches Chat.
         const channel = stream.user_id != null ? await db.getChannelByUserId(stream.user_id) : null;
-        if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, messages: [] });
+        if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, withheld: true, messages: [] });
         const viewerToken = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
         const out = await featuredChat.recent(stream, { limit, viewerToken });
         res.json({ stream_id: streamId, live: true, ...out });
@@ -380,9 +397,14 @@ router.get('/stats-live', async (req, res) => {
         res.set('Cache-Control', 'public, max-age=5');
         if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json(_liveStats.data);
         const s = { ...await db.getHomeStats() };
-        try { s.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
+        try {
+            const vt = require('../streaming/viewer-totals');
+            const b = await vt.liveBreakdown();
+            s.viewersNow = b.total;
+            s.aiViewersNow = b.ai;
+        } catch { /* keep the stored sum */ }
         const data = {
-            liveNow: s.liveNow, viewersNow: s.viewersNow, weeklyActive: s.weeklyActive,
+            liveNow: s.liveNow, viewersNow: s.viewersNow, aiViewersNow: s.aiViewersNow, weeklyActive: s.weeklyActive,
             users: s.users, weeklyVisitors: s.weeklyVisitors, anons: s.anons, chatMessages: s.chatMessages,
             streamers: s.streamers, hoursWatched: s.hoursWatched, liveSessions: s.liveSessions,
             // The 7-day deltas the hero chips show under their numbers. Same shape as the full
@@ -537,12 +559,16 @@ async function buildPulse() {
     if (channels.length) {
         // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
         try {
-            const totals = await require('../streaming/viewer-totals').totalsById();
+            const totals = await require('../streaming/viewer-totals').totalsInfoById();
             for (const c of channels) {
                 const t = totals.get(Number(c.stream_id));
-                c.total_viewer_count = t != null ? t : Number(c.viewer_count) || 0;
+                c.external_viewer_count = t ? t.external : 0;
+                c.ai_viewer_count = t ? t.ai : 0;
+                c.total_viewer_count = t && t.total != null ? t.total : Number(c.viewer_count) || 0;
+                c.viewer_count_complete = !!(t && t.complete);
+                c.viewer_counts = t ? { native: t.native, external: t.external, ai: t.ai, total: t.total } : null;
             }
-            channels.sort((x, y) => y.total_viewer_count - x.total_viewer_count);
+            channels.sort((x, y) => Number(y.total_viewer_count || 0) - Number(x.total_viewer_count || 0));
         } catch { /* the stored counts */ }
     }
     pulse.liveNow = channels[0] || null;
@@ -616,7 +642,7 @@ async function buildPulse() {
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
-        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.newPeaks && pulse.newPeaks.best, pulse.watchingNow && pulse.watchingNow.busiest]);
+        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.mostFollowedNewChannel, pulse.newPeaks && pulse.newPeaks.best, pulse.watchingNow && pulse.watchingNow.busiest]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }
@@ -681,7 +707,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
         // minute; the other sites' cards refresh behind the page.
         const [followed, liveRows, streamedAll, stats, changes, newPeople, topics] = await Promise.all([
             uid ? db.all('SELECT streamer_id FROM follows WHERE follower_id = ?', [uid]).then((rows) => new Set((rows || []).map(r => r.streamer_id))) : new Set(),
-            db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.title, s.viewer_count, s.started_at
+            db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.id, s.managed_stream_id, s.title, s.viewer_count, s.started_at
             FROM streams s JOIN users u ON u.id = s.user_id WHERE s.is_live = 1 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
             ORDER BY s.viewer_count DESC, s.started_at DESC LIMIT 10`),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color,
@@ -721,6 +747,7 @@ router.get('/digest', optionalAuth, async (req, res) => {
                 } catch { return []; }
             })(),
         ]);
+        try { await require('../streaming/viewer-totals').attach(liveRows); } catch { /* stored counts */ }
         const liveNow = (liveRows || []).map(r => ({ ...r, followed: followed.has(r.user_id) }));
         const liveIds = new Set(liveNow.map(r => r.user_id));
         const streamed = (streamedAll || []).filter(r => !liveIds.has(r.user_id)).map(r => ({ ...r, followed: followed.has(r.user_id), recap_stream_id: null }));
@@ -879,9 +906,9 @@ async function startViewerSampler() {
     if (_samplerTimer) return;
     // The samples are the baseline "Watching" is compared with, so they count the same way (viewer-totals.js).
     const sample = async () => {
-        let viewers = null;
-        try { viewers = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ }
-        try { await db.recordViewerSample(viewers); } catch { /* */ }
+        let viewers = null, ai = null;
+        try { const b = await require('../streaming/viewer-totals').liveBreakdown(); viewers = b.total; ai = b.ai; } catch { /* the stored sum */ }
+        try { await db.recordViewerSample(viewers, ai); } catch { /* */ }
     };
     await sample();
     _samplerTimer = setInterval(sample, 5 * 60 * 1000);

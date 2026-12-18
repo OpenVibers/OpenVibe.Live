@@ -1,4 +1,5 @@
 'use strict';
+require('./helpers/no-db-guard.js');
 /**
  * A phone is not "lite" (the owner, 2026-11-10: "none of the cool animations work even though I have the motion on").
  * Until then every phone was: a coarse pointer, a screen under 820 px or 4 GB of memory put .rs-lite on <html>, and

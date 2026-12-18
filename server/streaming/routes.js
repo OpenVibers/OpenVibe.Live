@@ -30,12 +30,16 @@ const { can, isOwner: isSiteOwner } = require('../auth/permissions');
 const config = require('../config');
 const { requireAuth, requireStreamer, optionalAuth } = require('../auth/auth');
 const jsmpegRelay = require('./jsmpeg-relay');
+const streamOffers = require('./offers');
 const webrtcSFU = require('./webrtc-sfu');
+const attachPlaybackOffers = streamOffers.createPlaybackProjection({ db, sfu: webrtcSFU, contracts: require('openvibe-contracts') });
 const { viewerPlaces } = require('./viewer-places');
 const recorder = require('./recorder');
 const utcTimeline = require('../media-proxy/utc-timeline');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
+const broadcastEvents = require('./broadcast-events');
+const streamHealth = require('./stream-health');
 
 /** A live WebRTC stream's playback: Live's own room, or the OpenRestream session it mirrors (its viewer signaling). */
 async function webrtcEndpoint(streamId) {
@@ -307,22 +311,17 @@ async function channelPage(req, res) {
             // Use managed stream key from the JOIN, else fall back to user key
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
-            if (liveStream.protocol === 'jsmpeg') {
-                liveStream.endpoint = jsmpegRelay.getChannelInfo(lsKey);
-            } else if (liveStream.protocol === 'webrtc') {
-                liveStream.endpoint = await webrtcEndpoint(liveStream.id);
-            } else if (liveStream.protocol === 'rtmp') {
-                liveStream.endpoint = {
-                    flvUrl: `/api/streams/rtmp-proxy/${liveStream.id}.flv`,
-                };
-            }
+            // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            if (endpoint !== undefined) liveStream.endpoint = endpoint;
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
-            try { liveStream.server_clip = !!recorder.getActiveRecording(liveStream.id); } catch { liveStream.server_clip = false; }
+            try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
             await attachPips(liveStream);
             delete liveStream.stream_key;
             delete liveStream.managed_stream_key;
         }
+        await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
         // The one view store's numbers for the live cards (Media, GET /api/v1/views/counts); a watcher sees a
         // card even when Media is down, so a failure is an absent count, never an error.
         try {
@@ -440,7 +439,7 @@ async function channelPage(req, res) {
         const restreamManager = require('./restream-manager');
         const rsInfo = {};
         for (const ls of liveStreams) {
-            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets } = await liveCounts(ls);
+            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets, ai } = await liveCounts(ls);
             if (rsActive) {
                 const integration = await db.getRobotStreamerIntegrationForStream(ls.user_id, slotId);
                 rsInfo[ls.id] = {
@@ -458,10 +457,13 @@ async function channelPage(req, res) {
             ls.rs_viewers = rsActive ? rsVc : 0;
             ls.platform_viewers = ext.breakdown;
             ls.external_viewer_count = ext.total + ls.rs_viewers;
+            ls.ai_viewer_count = Math.max(0, Number(ai) || 0);
             // Where it is watched, OpenVibe first (viewer-places.js): the player's count and the broadcaster's add these
-            // up and list them on a tap. OpenVibe's own is the larger of Chat's count and the player sockets'.
-            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown });
+            // up and list them on a tap. OpenVibe's own is the larger of Chat's count and the player sockets'; AI
+            // viewers are their own place beside it (Task CO), so the total is native + external + ai.
+            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown, ai: ls.ai_viewer_count });
             ls.total_viewer_count = ls.viewer_places.total;
+            ls.viewer_counts = { native: Math.max(ls.viewer_count || 0, sockets), external: ls.external_viewer_count, ai: ls.ai_viewer_count, total: ls.total_viewer_count };
         }
 
         // Include restream destination links (Twitch/Kick/YouTube) for live streams.
@@ -786,7 +788,7 @@ router.get('/channel/:username/viewers', async (req, res) => {
         const byKey = new Map();
         for (const ls of liveStreams) {
             const c = await liveCounts(ls);
-            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown });
+            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown, ai: c.ai });
             for (const p of places) {
                 const k = p.key === 'custom' ? `custom:${p.name}` : p.key;
                 const had = byKey.get(k);
@@ -822,21 +824,17 @@ router.get('/channel/:username/live', async (req, res) => {
             // Use managed stream key from the JOIN, else fall back to user key
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
-            if (liveStream.protocol === 'jsmpeg') {
-                liveStream.endpoint = jsmpegRelay.getChannelInfo(lsKey);
-            } else if (liveStream.protocol === 'webrtc') {
-                liveStream.endpoint = await webrtcEndpoint(liveStream.id);
-            } else if (liveStream.protocol === 'rtmp') {
-                liveStream.endpoint = {
-                    flvUrl: `/api/streams/rtmp-proxy/${liveStream.id}.flv`,
-                };
-            }
+            // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            if (endpoint !== undefined) liveStream.endpoint = endpoint;
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
-            try { liveStream.server_clip = !!recorder.getActiveRecording(liveStream.id); } catch { liveStream.server_clip = false; }
+            try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
             delete liveStream.stream_key;
             delete liveStream.managed_stream_key;
         }
+        await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
+        if (liveStreams.some(stream => stream.playback)) res.set('Cache-Control', 'private, no-store');
 
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
@@ -1350,7 +1348,9 @@ router.get('/', optionalAuth, async (req, res) => {
                 channel: channel || null,
                 viewer_count: counts.native,
                 external_viewer_count: counts.external,
+                ai_viewer_count: counts.ai,
                 total_viewer_count: counts.total,
+                viewer_counts: { native: counts.native, external: counts.external, ai: counts.ai, total: counts.total },
                 ...(stageLive ? { stage_live: stageLive } : {}),
             });
         }));
@@ -1428,12 +1428,15 @@ router.get('/mine', requireAuth, async (req, res) => {
             for (const s of streams.filter((x) => x.is_live)) {
                 const c = await require('./viewer-totals').liveCounts(s).catch(() => null);
                 if (!c) continue;
+                s.ai_viewer_count = Math.max(0, Number(c.ai) || 0);
                 s.viewer_places = viewerPlaces({
                     native: Math.max(s.viewer_count || 0, c.sockets),
                     rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null,
                     platforms: c.ext.breakdown || [],
+                    ai: s.ai_viewer_count,
                 });
                 s.total_viewer_count = s.viewer_places.total;
+                s.viewer_counts = { native: Math.max(s.viewer_count || 0, c.sockets), external: (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? (Number(c.rsVc) || 0) : 0), ai: s.ai_viewer_count, total: s.total_viewer_count };
                 const fresh = await db.getDestinationPeaks([s.id]);
                 if (fresh[s.id]) s.destination_peaks = fresh[s.id];
             }
@@ -1470,6 +1473,12 @@ router.get('/recent', async (req, res) => {
 // ── Recently Online (grouped by user) ────────────────────────
 // The card's numbers: every card carries all five, present or null, so the page lays them out the same.
 const RECENT_FACT_KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_row', 'last_stream_seconds'];
+const RECENT_REPLAY_LOOKUP_LIMIT = 100;
+const RECENT_FACT_REPLAY_LOOKUP_LIMIT = 60;
+function replayPartSeconds(part) {
+    const n = Number(part.duration_seconds ?? part.duration);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
 router.get('/recently-online', async (req, res) => {
     try {
         const limit = Math.min(Math.max(parseInt(req.query.limit || '20', 10), 1), 100);
@@ -1561,33 +1570,56 @@ router.get('/recently-online', async (req, res) => {
         const ids = streamers.map(s => s.user_id).filter(Boolean);
         if (ids.length) {
             const rows = await db.all(`SELECT * FROM (
-                SELECT id,user_id,title,started_at,ended_at,duration_seconds,thumbnail_url,managed_stream_id,is_live,replay_removed_by,
+                SELECT id,user_id,title,started_at,ended_at,duration_seconds,thumbnail_url,managed_stream_id,is_live,replay_removed_by,media_seen_at,
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY started_at DESC) AS history_rank
                 FROM streams WHERE user_id IN (${ids.map(() => '?').join(',')}) AND started_at IS NOT NULL AND COALESCE(is_nsfw,0)=0
             ) history WHERE history_rank <= 40`, ids);
             const summarize = require('../home/recent-facts').summarizeHistory;
+            const history = new Map();
+            for (const r of rows) {
+                if (!history.has(r.user_id)) history.set(r.user_id, []);
+                history.get(r.user_id).push(r);
+            }
+            const now = Date.now();
             for (const s of streamers) {
-                s.recent_facts = summarize(rows.filter(r => r.user_id === s.user_id));
+                s.recent_facts = summarize(history.get(s.user_id), now);
                 for (const k of RECENT_FACT_KEYS) if (s.recent_facts[k] === undefined) s.recent_facts[k] = null;
             }
             // Each row is its own stream's recording, asked of Media by stream id. Rows used to take their slot's
             // newest recording, so two streams on one slot showed one picture and both opened it (Maticus,
             // 2026-11-17: a 9:34 and a 6:07 stream Media had refused to record, the disk being full, both opened
             // the 32-second part of the first). Parts are summed; Media's "none" is said; not knowing claims nothing.
-            const ended = streamers.flatMap(s => s.recent_facts.streams.filter(h => !h.is_live).map(h => h.id));
+            const ended = new Set(streamers.flatMap(s => s.recent_facts.streams.filter(h => !h.is_live).map(h => Number(h.id)))
+                .slice(0, RECENT_REPLAY_LOOKUP_LIMIT));
+            // Put visible tiles first, then recent missing stamps across all cards. Do not grow this request's queue
+            // with all 40 rows per user. IDs not verified within the cap/deadline remain unknown, not zero.
+            const extraIds = rows.filter(r => !r.is_live && r.media_seen_at === null && !ended.has(Number(r.id)))
+                .sort((a, b) => a.history_rank - b.history_rank)
+                .slice(0, Math.min(RECENT_FACT_REPLAY_LOOKUP_LIMIT, RECENT_REPLAY_LOOKUP_LIMIT - ended.size))
+                .map(r => Number(r.id));
+            for (const id of extraIds) ended.add(id);
             let parts = new Map();
-            if (ended.length) {
-                try { parts = await require('../media-proxy/lookups').publicPartsForStreams(ended, { budgetMs: 3000 }); } catch (err) {
+            if (ended.size) {
+                try { parts = await require('../media-proxy/lookups').publicPartsForStreams([...ended], { budgetMs: 3000, requireFresh: true }); } catch (err) {
                     console.warn('[Streaming] recently-online recordings failed:', err.message);
                 }
             }
             const media = require('../media-client');
             for (const s of streamers) {
+                const recordedIds = new Set();
+                let incomplete = false;
+                for (const row of history.get(s.user_id) || []) {
+                    if (row.is_live || row.media_seen_at !== null) continue;
+                    const confirmed = parts.get(Number(row.id));
+                    if (confirmed?.some(v => replayPartSeconds(v) > 0)) recordedIds.add(Number(row.id));
+                    else if (!confirmed || parts.incomplete?.has(Number(row.id))) incomplete = true;
+                }
                 for (const h of s.recent_facts.streams) {
                     h.vod_id = null;
                     h.audio_only = null;
                     h.recorded = null;
                     h.recorded_seconds = null;
+                    h.didnt_start = false;
                     // While live the stream's capture still exists and is its picture. After, streams.thumbnail_url
                     // is that deleted capture (owner, 2026-11-10: every replay row named a 404 or a 1×1 pixel), so
                     // an ended row pictures its recording or nothing, and the page marks it.
@@ -1595,15 +1627,30 @@ router.get('/recently-online', async (req, res) => {
                     h.thumbnail_url = null;
                     const list = parts.get(Number(h.id));
                     if (!list) continue;
+                    const partial = parts.incomplete?.has(Number(h.id));
+                    // A positive-length finished public part disproves a missing ingest stamp, even if it rounds to
+                    // 0 seconds on the card. The first page proves presence, never absence or a partial final duration.
+                    const playable = list.find(v => replayPartSeconds(v) > 0);
+                    if (partial && !playable) continue;
                     h.recorded = list.length > 0;
                     // Recorded, then the replay deleted (migration 0044): the card says so instead of "Not recorded".
                     if (!list.length && h.replay_removed_by) h.replay_removed = h.replay_removed_by;
-                    h.recorded_seconds = Math.round(list.reduce((n, v) => n + (Number(v.duration_seconds) || 0), 0));
-                    if (!list.length) continue;
-                    h.vod_id = list[0].id;
+                    h.recorded_seconds = partial ? null : Math.round(list.reduce((n, v) => n + replayPartSeconds(v), 0));
+                    h.didnt_start = h.media_seen_at === null && !playable;
+                    if (!list.length || h.didnt_start) continue;
+                    const vod = h.media_seen_at === null || partial ? playable : list[0];
+                    h.vod_id = vod.id;
                     const pic = list.find(v => v.thumbnail_url);
                     h.thumbnail_url = pic ? media.publicUrl(pic.thumbnail_url) : null;
-                    h.audio_only = list[0].audio_only != null ? !!list[0].audio_only : null;
+                    h.audio_only = vod.audio_only != null ? !!vod.audio_only : null;
+                }
+                if (incomplete) {
+                    // Unknown is preferable to a fabricated lower total/streak when an eligible recording could
+                    // not be checked. Suppress the facts, not independently verified tiles.
+                    for (const k of RECENT_FACT_KEYS) s.recent_facts[k] = null;
+                } else if (recordedIds.size) {
+                    const corrected = summarize(history.get(s.user_id), now, recordedIds);
+                    for (const k of RECENT_FACT_KEYS) s.recent_facts[k] = corrected[k] ?? null;
                 }
             }
         }
@@ -2321,6 +2368,42 @@ router.get('/:id/health', optionalAuth, async (req, res) => {
     res.json({ id: stream.id, live: !!stream.is_live, ingest, tracks, audio: require('./audio-health').stateOf(stream.id) });
 });
 
+// Stream health in plain words (Task AC): the studio posts its own session facts (same device/
+// orientation/source/network/reconnect facts Task AA detects) and reads the summary after a
+// stream. Owner-only: nothing is tracked for anyone but the streamer in their own session.
+const HEALTH_EVENT_FIELDS = new Set(['kind', 'device', 'from_device', 'orientation', 'from_source', 'to_source', 'network', 'from_network', 'gap_s', 'timestamp']);
+router.post('/:id/health-event', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        const body = req.body || {};
+        if (Object.keys(body).some((k) => !HEALTH_EVENT_FIELDS.has(k))) return res.status(400).json({ error: 'Invalid health event' });
+        const event = streamHealth.normalizeEvent(body);
+        if (!event) return res.status(400).json({ error: 'Invalid health event' });
+        await require('./stream-history').healthEvent(stream.id, event);
+        res.json({ ok: true });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not record health event' });
+    }
+});
+
+router.get('/:id/health-summary', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        const history = require('./stream-history');
+        const [h, events] = await Promise.all([history.forStream(stream.id), history.healthForStream(stream.id)]);
+        res.set('Cache-Control', 'private, no-store');
+        res.json({ ok: true, live: !!stream.is_live, ...streamHealth.summarize(stream, { reconnects: h.reconnects, shapes: h.shapes, events, parts: h.parts }) });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not load stream health' });
+    }
+});
+
 router.get('/:id/history', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
@@ -2373,15 +2456,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         delete stream.managed_stream_key;
 
         if (stream.is_live) {
-            if (stream.protocol === 'jsmpeg') {
-                stream.endpoint = jsmpegRelay.getChannelInfo(jsmpegKey);
-            } else if (stream.protocol === 'webrtc') {
-                stream.endpoint = await webrtcEndpoint(stream.id);
-            } else if (stream.protocol === 'rtmp') {
-                stream.endpoint = {
-                    flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv`,
-                };
-            }
+            const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint });
+            if (endpoint !== undefined) stream.endpoint = endpoint;
+            await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
+            if (stream.playback) res.set('Cache-Control', 'private, no-store');
         }
 
         stream.cameras = await db.all('SELECT * FROM cameras WHERE stream_id = ?', [stream.id]);
@@ -2402,6 +2480,24 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // simply renders no overlay.
         await attachPips(stream);
 
+        // One count everywhere (viewer-totals.js): live streams carry native, external, ai and their sum,
+        // plus the places list so the watch page and taps agree.
+        if (stream.is_live) {
+            try {
+                const vt = require('./viewer-totals');
+                const c = await vt.liveCounts(stream);
+                const native = Math.max(Number(stream.viewer_count) || 0, Number(c.sockets) || 0);
+                const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
+                const ai = Math.max(0, Number(c.ai) || 0);
+                stream.ai_viewer_count = ai;
+                stream.viewer_places = viewerPlaces({ native, rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null, platforms: (c.ext && c.ext.breakdown) || [], ai });
+                stream.total_viewer_count = stream.viewer_places.total;
+                stream.viewer_count = native;
+                stream.external_viewer_count = external;
+                stream.viewer_counts = { native, external, ai, total: stream.total_viewer_count };
+            } catch { /* stored counts */ }
+        }
+
         const networkFollows = require('../social/network-follows');
         if (req.user) stream.isFollowing = await networkFollows.isFollowing(req.user.id, stream.user_id);
         stream.follower_count = await networkFollows.followerCount(stream.user_id);
@@ -2409,6 +2505,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // The one view store's numbers (views, engaged viewers, peak concurrent) for the stream page.
         try { stream.counts = (await require('../media-client').viewCounts([{ service: 'live', kind: 'stream', id: String(stream.id) }]))[`live:stream:${stream.id}`] || null; } catch { stream.counts = null; }
 
+        // The owner's fresh studio session needs the last device to emit a switch card on another device.
+        if (req.user && Number(req.user.id) === Number(stream.user_id)) await attachBroadcastDevice(stream);
         res.json({ stream });
     } catch (err) {
         console.error('[Streams] Get error:', err.message);
@@ -2479,7 +2577,7 @@ router.post('/', requireAuth, async (req, res) => {
         const recent = await db.get('SELECT * FROM streams WHERE managed_stream_id = ? AND is_live = 1 ORDER BY id DESC LIMIT 1', [managedStream.id]);
         const recentAt = recent && recent.started_at ? Date.parse(String(recent.started_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(recent.started_at)) ? '' : 'Z')) : NaN;
         if (recent && recent.user_id === req.user.id && Date.now() - recentAt < GO_LIVE_REPEAT_MS) {
-            const stream = await db.getStreamById(recent.id);
+            const stream = await attachBroadcastDevice(await db.getStreamById(recent.id));
             return res.status(200).json({ stream, endpoint: goLiveEndpoint(stream, managedStream), reused: true });
         }
         const creating = createGoLive(req, managedStream, { title, description, category, protocol, tags, callMode, placeName, placeUrl });
@@ -2542,7 +2640,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
         [streamId, streamProtocol]
     );
 
-    const stream = await db.getStreamById(streamId);
+    const stream = await attachBroadcastDevice(await db.getStreamById(streamId));
     robotStreamerService.startForStream(stream).catch((rsErr) => {
         console.warn(`[RS] Failed to start integration for stream ${streamId}:`, rsErr.message);
     });
@@ -2816,6 +2914,62 @@ router.post('/diag-log', optionalAuth, (req, res) => {
     res.json({ ok: true });
     const streamerNetwork = require('./streamer-network');
     streamerNetwork.networkOf(streamerNetwork.addressOf(req)).then((n) => console.warn(line(streamerNetwork.describe(n))), () => console.warn(line('')));
+});
+
+// Broadcast timeline events (Task AA): the broadcaster's studio reports device/orientation/source/
+// reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
+// scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
+// persisted by logical broadcast so a fresh studio on another device emits the switch card.
+async function attachBroadcastDevice(stream) {
+    if (!stream) return stream;
+    stream.broadcast_device = await db.getBroadcastDevice(broadcastEvents.broadcastKey(stream)).catch(() => null);
+    return stream;
+}
+router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
+        const device = req.body && req.body.device;
+        if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
+        await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), device);
+        res.json({ ok: true, device });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not save broadcast device' });
+    }
+});
+router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
+    try {
+        const stream = await db.getStreamById(req.params.id);
+        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (stream.user_id !== req.user.id) return res.status(403).json({ error: 'Not your stream' });
+        if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
+        const event = broadcastEvents.normalize(req.body || {});
+        if (!event) return res.status(400).json({ error: 'Invalid broadcast event' });
+        // Attribution is the verified stream owner, never a browser-supplied name.
+        const owner = await db.getUserById(stream.user_id).catch(() => null);
+        const ownerName = owner && (owner.display_name || owner.username);
+        if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
+        else delete event.name;
+        if (event.kind === 'device' && event.device) {
+            await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), event.device).catch(() => {});
+        }
+        if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
+        // The switch record's time is the server's, never the browser's clock.
+        const at = Date.now();
+        event.timestamp = new Date(at).toISOString();
+        const sent = await require('../chat/chat-client').event({
+            key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
+            target: { kind: 'stream', id: stream.id },
+            frame: { type: 'stream-event', ...event },
+        });
+        res.json({ ok: true, sent: !!sent });
+    } catch (err) {
+        console.error('[Streaming]', err.message);
+        res.status(500).json({ error: 'Could not record broadcast event' });
+    }
 });
 
 router.post('/:id/heartbeat', requireAuth, async (req, res) => {

@@ -724,11 +724,11 @@ button{font:inherit}
     return user?`/@${encodeURIComponent(user)}${ref?"/"+encodeURIComponent(ref):""}`:"/";
   }
   function streamCard(s){
-    const thumb=abs(s.thumbnail_url), viewers=s.total_viewer_count??s.viewer_count??0;
+    const thumb=abs(s.thumbnail_url), viewers=s.total_viewer_count??s.viewer_count??0, ai=Number(s.ai_viewer_count)||0;
     return `<a class="card" href="${esc(streamHref(s))}">
       <div class="thumb">${thumb?`<img src="${esc(thumb)}" alt="">`:`<span class="placeholder">OPENVIBE // LIVE</span>`}
         <span class="live">● LIVE</span>
-        <span class="count">${fmt(viewers)} watching</span>
+        <span class="count">${fmt(viewers)} watching${ai>0?` · ${fmt(ai)} AI`:''}</span>
       </div>
       <div class="info">
         <div class="title">${esc(s.title||"Untitled stream")}</div>
@@ -753,12 +753,13 @@ button{font:inherit}
       const d=await get("/streams");
       const all=d.streams||[];
       const totalViewers=all.reduce((a,s)=>a+(s.total_viewer_count??s.viewer_count??0),0);
+      const totalAi=all.reduce((a,s)=>a+(Number(s.ai_viewer_count)||0),0);
       const list=[...all]
         .sort((a,b)=>(b.total_viewer_count??b.viewer_count??0)-(a.total_viewer_count??a.viewer_count??0))
         .slice(0,3);
       $("#live-count").textContent=all.length+" LIVE";
       $("#v-live").textContent=all.length;
-      $("#v-viewers").textContent=fmt(totalViewers)+" watching";
+      $("#v-viewers").textContent=fmt(totalViewers)+" watching"+(totalAi>0?` · ${fmt(totalAi)} AI`:'');
       $("#v-viewers").classList.toggle("zero",totalViewers<=0);
       setHeroLive(all.length,totalViewers);
       $("#streams").innerHTML=list.length

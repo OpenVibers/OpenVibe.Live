@@ -154,6 +154,35 @@ async function broadcasterBack(streamId) {
         detail: { gap_s: Math.round((Date.now() - left) / 100) / 10 } });
 }
 
+/** A studio session health fact (device, orientation, source, network, reconnect): kept in the
+ * existing stream_history rows as kind='health', in stream time, with the validated event detail. */
+async function healthEvent(streamId, event, atMs = Date.now()) {
+    const start = await startOf(streamId);
+    if (start == null || !event || !event.kind) return false;
+    const at = Math.max(0, Math.round((atMs - start) / 100) / 10);
+    try {
+        await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, detail) VALUES (?, 'health', ?, ?)`,
+            [streamId, at, JSON.stringify(event)]);
+        return true;
+    } catch (err) {
+        console.warn(`[History] stream ${streamId} health event not recorded:`, err.message);
+        return false;
+    }
+}
+
+async function healthForStream(streamId) {
+    let rows = [];
+    try {
+        rows = await db.all(`SELECT at_sec, detail FROM stream_history WHERE stream_id = ? AND kind = 'health' ORDER BY at_sec ASC, id ASC LIMIT 2000`, [streamId]);
+    } catch { /* none */ }
+    const out = [];
+    for (const r of rows) {
+        const d = parse(r.detail);
+        if (d && typeof d === 'object') out.push({ at: Number(r.at_sec), ...d });
+    }
+    return out;
+}
+
 /** The stream ended: forget its in-memory state (rows stay). */
 function forget(streamId) {
     const e = _streams.get(streamId);
@@ -216,5 +245,6 @@ const vodTime = (sec, offset) => Math.max(0, Math.round(((Number(sec) || 0) - (N
 
 module.exports = {
     partStarted, partEnded, shape, broadcasterLeft, broadcasterBack, forget,
+    healthEvent, healthForStream,
     forStream, partAt, partForVod, vodOffsets, vodTime, streamSeconds, epochMs, SHAPE_MIN_MS,
 };

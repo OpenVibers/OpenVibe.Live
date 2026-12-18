@@ -10,11 +10,13 @@
  * of black bars) and ?bg=transparent leaves the bars clear (12-02).
  */
 (() => {
-    const cfg = window.__OV_POPOUT || {};
+    const box = document.getElementById('video-container');
+    let cfg;
+    try { cfg = JSON.parse(box.getAttribute('data-ov-popout')); } catch { /* no config */ }
+    if (!cfg || typeof cfg.username !== 'string') return;
     const user = String(cfg.username || '');
     const slotId = cfg.slotId != null ? String(cfg.slotId) : null;
     const video = document.getElementById('video-element');
-    const box = document.getElementById('video-container');
     const ui = document.getElementById('pv');
     const slider = document.getElementById('pv-vol');
     const muteBtn = document.getElementById('pv-mute');

@@ -112,6 +112,22 @@ function _chatAppOnMessage(e) {
         _chatAppSendToken(e.source);
         // Chat's own page (not the sign-in step) is up: it fades in, in this page's look.
         if (e.data.path && !/^\/embed\//.test(String(e.data.path))) _chatApp.wrap.classList.add('is-ready');
+        // Tell Chat this host can take a live link to the top level; an older host stays silent and Chat leaves the link native.
+        try { e.source.postMessage({ type: 'ov-chat-capabilities', navigate: true }, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
+        return;
+    }
+    // A link inside the embedded Chat that belongs to Live (a live chip, a channel): the host changes the top-level page,
+    // so the frame never becomes a second site inside Live. Chat sends the absolute href.
+    if (e.data.type === 'ov-chat-navigate') {
+        try {
+            const u = new URL(String(e.data.href || ''), 'https://openvibe.live');
+            if (u.origin !== 'https://openvibe.live' || !/^\/@[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_-]+)?\/?$/.test(u.pathname)) return;
+            if (typeof _chatHopWouldEndBroadcast === 'function' && _chatHopWouldEndBroadcast()) {
+                if (typeof toast === 'function') toast("You're live in this tab — stop your broadcast before switching streams", 'info');
+                return;
+            }
+            window.location.assign(u.pathname + u.search + u.hash);
+        } catch { /* a malformed href stays in the frame */ }
         return;
     }
     // "Sign in" inside Chat: Live's own sign-in, then the frame gets the token (12-11, never a sign-in inside the frame).

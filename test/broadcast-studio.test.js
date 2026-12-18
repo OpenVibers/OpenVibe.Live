@@ -152,7 +152,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         s.tick();
         assert.strictEqual(s.calls.synced, 1, 'a stream appearing re-syncs the live buttons');
         const create = extract(bc, 'createNewStream');
-        assert.ok(/await startMediaCapture\(streamData\.id, \{ cameraId: createCamera, audioId: createAudio \}\);\s*\}\s*\/\/[^\n]*\n\s*syncBroadcastLiveButtonVisibility\(\);/.test(create), 'and again right after capture starts');
+        assert.ok(/wireMediaCapture\(streamData\.id\);\s*\/\/[^\n]*\n\s*syncBroadcastLiveButtonVisibility\(\);/.test(create), 'and again right after capture starts');
         assert.strictEqual((bc.match(/function syncBroadcastLiveButtonVisibility\(/g) || []).length, 1, 'defined once');
     });
 
@@ -281,6 +281,42 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         assert.ok(/\.bcs-btn \{ width: 56px; direction: ltr; \}/.test(side[1]) && /\.bcs-ico \{ width: 40px; height: 40px;/.test(side[1]));
         assert.ok(side[1].includes('body.bc-studio-on #bc-chat-sidebar { right: 128px; }'), 'the chat clears two columns');
         assert.ok(side[2].includes('.bcs-rail { grid-template-columns: repeat(3, 56px); }') && side[2].includes('body.bc-studio-on #bc-chat-sidebar { right: 188px; }'));
+    });
+
+    await check('delayed captions paint only from the visible slot\'s own session (Review 6)', async () => {
+        // The guard predicate, extracted verbatim, driven through a slot switch with a delayed cue.
+        const guardSrc = extract(studioSrc, 'captionSessionCurrent');
+        const st = { captionsSession: null };
+        let active = 'slot-a';
+        // eslint-disable-next-line no-new-func
+        const captionSessionCurrent = new Function('st', 'activeId', `${guardSrc}; return captionSessionCurrent;`)(st, () => active);
+        const sessA = { id: 'A' };
+        const sessB = { id: 'B' };
+
+        st.captionsSession = sessA;
+        assert.strictEqual(captionSessionCurrent(sessA, 'slot-a'), true, 'the live session on its own slot paints');
+        active = 'slot-b';   // the streamer switches slots; A's engine delivers a delayed cue now
+        assert.strictEqual(captionSessionCurrent(sessA, 'slot-a'), false, 'a delayed cue from the switched-away session does not paint');
+        st.captionsSession = sessB;
+        assert.strictEqual(captionSessionCurrent(sessA, 'slot-a'), false, 'a replaced session never paints again');
+        assert.strictEqual(captionSessionCurrent(sessB, 'slot-b'), true, 'the new session on the visible slot paints');
+        assert.strictEqual(captionSessionCurrent(null, 'slot-b'), false, 'no session, no paint');
+        assert.strictEqual(captionSessionCurrent(sessB, 'slot-a'), false, 'even the live session paints only on its own slot');
+
+        // Wiring: preview, stats, error and the started tail are guarded; the send stays bound
+        // to the session-started stream and is NOT behind the preview guard.
+        const toggle = extract(studioSrc, 'toggleCaptions');
+        const sendAt = toggle.indexOf('OVLiveCaptionsSendCue(sessionStreamId, cue)');
+        assert.ok(sendAt >= 0, 'the send is bound to the session-started stream');
+        const previewAt = toggle.indexOf("pv.textContent = cue.text");
+        const guardBeforePreview = toggle.slice(0, previewAt).lastIndexOf('captionSessionCurrent(bound.session, sessionStreamId)');
+        assert.ok(previewAt > guardBeforePreview && guardBeforePreview >= 0, 'the preview write sits behind the session guard');
+        assert.ok(toggle.includes('stats.textContent = captionStatsText()') && toggle.indexOf('captionSessionCurrent(bound.session, sessionStreamId)) stats.textContent') > 0, 'the stats write sits behind the guard');
+        const onErrorAt = toggle.indexOf('onError:');
+        assert.ok(toggle.slice(onErrorAt, onErrorAt + 400).includes('captionSessionCurrent(bound.session, sessionStreamId)'), 'the error note sits behind the guard');
+        assert.ok(toggle.includes('bound.session = session;'), 'the bound session is recorded at createSession');
+        assert.ok(toggle.includes('gen0 !== studioMountGen') && toggle.indexOf('session.stop()') > toggle.indexOf('gen0 !== studioMountGen'), 'a start finishing after unmount is stopped, never assigned (04:46)');
+        assert.ok(/function unmount\(\) \{\s*studioMountGen\+\+;/.test(studioSrc), 'unmount bumps the mount generation first');
     });
 
     if (failures) { console.log(`\n${failures} failed`); process.exit(1); }

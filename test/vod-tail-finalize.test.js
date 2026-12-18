@@ -24,6 +24,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-vod-tail-'));
 process.env.DATA_DIR = tmp;
 process.env.NODE_ENV = 'test';
 process.env.MEDIA_PUBLIC_URL = 'https://media.test';
+global.fetch = async () => { throw new Error('No external fetch in the VOD tail test'); };
 const quiet = console.log;
 console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 console.warn = () => {};
@@ -65,14 +66,26 @@ comments.commentCount = async () => 0;
 // ── SFU stub for the WebRTC/WHIP ingest (PlainRTP consumers pointed at Media's ports) ──
 const sfu = require('../server/streaming/webrtc-sfu');
 const plain = { opened: [], closed: [] };
-sfu.waitForProducer = async (roomId, kind) => ({ id: `${roomId}-${kind}` });
-sfu.findProducerByKind = (roomId, kind) => ({ id: `${roomId}-${kind}` });
 sfu.rooms = new Map();
+// A room the real SFU reads: a transport that is up, and producers of both kinds receiving new bytes (the recorder
+// starts a part only on a producer that is really sending: webrtc-sfu.producerLiveness).
+const producer = (kind, codec) => {
+    const producer = new (require('events').EventEmitter)();
+    let timer;
+    return Object.assign(producer, { kind, closed: false, paused: false, rtpParameters: { codecs: [codec] },
+        enableTraceEvent(types) {
+            clearInterval(timer);
+            if (types.includes('rtp')) timer = setInterval(() => producer.emit('trace', { type: 'rtp', direction: 'in',
+                info: { rtpPacket: { payloadType: codec.payloadType, payloadSize: 120n } } }), 35).unref();
+        },
+    });
+};
 const room = (roomId) => ({
     router: { rtpCapabilities: { codecs: [{ mimeType: 'video/VP8', preferredPayloadType: 96 }, { mimeType: 'audio/opus', preferredPayloadType: 100 }] } },
+    transports: new Map([['b-t1', { iceState: 'connected', dtlsState: 'connected' }]]),
     producers: new Map([
-        [`${roomId}-video`, { producer: { rtpParameters: { codecs: [{ mimeType: 'video/VP8', clockRate: 90000, payloadType: 96 }] } }, transportId: 't1' }],
-        [`${roomId}-audio`, { producer: { rtpParameters: { codecs: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 100 }] } }, transportId: 't1' }],
+        [`${roomId}-video`, { peerId: 'b', transportId: 't1', producer: producer('video', { mimeType: 'video/VP8', clockRate: 90000, payloadType: 96 }) }],
+        [`${roomId}-audio`, { peerId: 'b', transportId: 't1', producer: producer('audio', { mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 100 }) }],
     ]),
 });
 sfu.createPlainConsumer = async (roomId, producerId, ip, rtpPort) => {
@@ -80,12 +93,17 @@ sfu.createPlainConsumer = async (roomId, producerId, ip, rtpPort) => {
     return { transportId: `plain-${rtpPort}`, payloadType: producerId.endsWith('video') ? 96 : 100 };
 };
 sfu.closePlainConsumer = (roomId, transportId) => { plain.closed.push(transportId); };
+sfu.setPlainConsumerPaused = async () => {};
 
 const recorder = require('../server/streaming/recorder');
 
 const express = require('express');
 const app = express();
 app.use(express.json());
+// Neither public channel endpoint should ask a real service in the clip-readiness checks.
+media.viewCounts = async () => ({});
+require('../server/social/network-follows').followerCount = async () => 0;
+app.use('/api/streams', require('../server/streaming/routes'));
 app.use('/api/vods', require('../server/media-proxy/vods'));
 const server = http.createServer(app).listen(0);
 
@@ -138,6 +156,27 @@ async function check(name, fn) {
         assert.deepStrictEqual(calls.find((c) => c[0] === 'ingestRtmp').slice(1), [rtmpVod, `rtmp://127.0.0.1:${config.rtmp.port}/live/slotkey123`]);
         assert.ok(recorder.isRecording(rtmpSid));
         assert.strictEqual(recorder.getActiveRecording(rtmpSid).vodId, rtmpVod);
+    });
+
+    await check('public server_clip waits for a Media VOD with a started ingest', async () => {
+        const rec = recorder.getActiveRecording(rtmpSid);
+        const vodId = rec.vodId, mediaStartedAt = rec.mediaStartedAt;
+        const assertBoth = async (ready) => {
+            for (const suffix of ['?pollOnly=1', '/live']) {
+                const result = await call('GET', '/api/streams/channel/alice' + suffix);
+                assert.strictEqual(result.status, 200, JSON.stringify(result.json));
+                const live = result.json.streams.find((s) => Number(s.id) === rtmpSid);
+                assert.strictEqual(live?.server_clip, ready, suffix);
+            }
+        };
+        try {
+            rec.vodId = null; rec.mediaStartedAt = null;
+            await assertBoth(false);
+            rec.vodId = vodId;
+            await assertBoth(false);
+            rec.mediaStartedAt = mediaStartedAt;
+            await assertBoth(true);
+        } finally { rec.vodId = vodId; rec.mediaStartedAt = mediaStartedAt; }
     });
 
     await check('live tail: the stream\'s recording is found while it records', async () => {

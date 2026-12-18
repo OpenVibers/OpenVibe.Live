@@ -15,7 +15,9 @@ const express = require('express');
 const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
 const { requireAuth } = require('../../auth/auth');
-const { isStaff } = require('../../auth/permissions');
+const { isStaff, isOwner, requireOwner } = require('../../auth/permissions');
+const cloneAudit = require('./clone-audit');
+const config = require('../../config');
 const budget = require('./budget');
 const roster = require('./roster');
 const { clearBrain } = require('./fold');
@@ -167,8 +169,16 @@ router.put('/config', requireAuth, async (req, res) => {
             const q = await require('../viewer-quota').sync(req.user.id);
             if (!['set', 'removed', 'none'].includes(q)) console.warn(`[AI viewers] budget cap not synced to OpenVibe.AI for ${req.user.id}: ${q}`);
         }
-        // v3 settings blob (partial merge, validated + clamped in settings.js).
-        if (body.settings && typeof body.settings === 'object') await settingsMod.updateSettings(req.user.id, body.settings);
+        // v3 settings blob (partial merge, validated + clamped in settings.js). The write marks the shared
+        // settings revision from start to completion so refreshes and pending commands fence on it.
+        if (body.settings && typeof body.settings === 'object') {
+            engine.beginSettingsWrite(req.user.id);
+            try {
+                await settingsMod.updateSettings(req.user.id, body.settings);
+            } finally {
+                engine.endSettingsWrite(req.user.id);
+            }
+        }
         try { engine.applyConfigForUser(req.user.id); } catch { /* */ }
         const cfg = await db.getChannelAiConfig(req.user.id);
         res.json({
@@ -249,18 +259,66 @@ router.delete('/bots/:id', requireAuth, async (req, res) => {
 });
 
 // ── Clone a real chatter ──────────────────────────────────────
+router.get('/clone-audit', requireAuth, requireOwner, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const before = req.query.before === undefined ? null : Number(req.query.before);
+    if (before !== null && (!Number.isSafeInteger(before) || before < 1)) return res.status(400).json({ error: 'Invalid audit cursor' });
+    const limit = Math.max(1, Math.min(100, Number.parseInt(String(req.query.limit || ''), 10) || 50));
+    try { res.json({ items: await cloneAudit.list({ before, limit }) }); }
+    catch { res.status(503).json({ error: 'Staff clone audit unavailable' }); }
+});
+
+// A browser account surface, not an app/API-token capability. Network JWT session auth is unchanged.
+function noticeBrowser(req, res, next) {
+    res.set('Cache-Control', 'private, no-store');
+    res.vary('Cookie');
+    res.vary('X-OV-Expected-Account');
+    const origin = req.get('Origin');
+    const localOrigin = new URL(config.baseUrl).origin;
+    const site = req.get('Sec-Fetch-Site');
+    if (req.get('Authorization') || (site && site !== 'same-origin') ||
+        (origin && origin !== localOrigin) || (req.method === 'POST' && origin !== localOrigin)) {
+        return res.status(403).json({ error: 'Open this from your Live account' });
+    }
+    next();
+}
+
+function noticeAccount(req, res, next) {
+    // The extra header matches the app's visible signed-in account; it grants nothing.
+    if (req.authSource !== 'network' || String(req.user.id) !== req.get('X-OV-Expected-Account')) {
+        return res.status(403).json({ error: 'Open this from your Live account' });
+    }
+    next();
+}
+
+router.get('/clone-notice', noticeBrowser, requireAuth, noticeAccount, async (req, res) => {
+    try { res.json({ notice: await cloneAudit.notice(req.user) }); }
+    catch { res.status(503).json({ error: 'Private notice unavailable' }); }
+});
+
+router.post('/clone-notice/dismiss', noticeBrowser, requireAuth, noticeAccount, async (req, res) => {
+    try {
+        await cloneAudit.dismiss(req.user, typeof req.body?.id === 'string' ? req.body.id : '');
+        res.sendStatus(204);
+    } catch { res.status(503).json({ error: 'Could not dismiss the notice' }); }
+});
+
 router.post('/clone', requireAuth, async (req, res) => {
     try {
         const { kind, ref } = req.body || {};
-        let src;
+        let src, audit = null;
         if (kind === 'user') {
-            const userId = parseInt(ref, 10);
-            const u = userId ? await db.getUserById(userId) : null;
+            const userId = /^([1-9][0-9]*)$/.test(String(ref || '')) ? Number(ref) : null;
+            const u = Number.isSafeInteger(userId) ? await db.getUserById(userId) : null;
             if (!u) return res.status(404).json({ error: 'User not found' });
             // Staff may clone anyone; a streamer only from what that person said in their own
             // channel (the site-wide history and the chatter's chat-AI insight, which OpenVibe.Chat
             // keeps, describe other channels too).
-            const wide = isStaff(req.user) || userId === req.user.id;
+            const self = String(u.id) === String(req.user.id);
+            if (!self && isStaff(req.user)) {
+                audit = { actor: { id: req.user.id, role: req.user.role, isOwner: isOwner(req.user) }, targetKind: 'user', targetId: u.id };
+            }
+            const wide = self || audit !== null;
             src = {
                 kind: 'user', ref: String(userId),
                 displayName: u.display_name || u.username,
@@ -270,14 +328,15 @@ router.post('/clone', requireAuth, async (req, res) => {
             };
         } else if (kind === 'relay') {
             // ref = "platform:username"
-            const idx = String(ref || '').indexOf(':');
-            const platform = idx > 0 ? ref.slice(0, idx) : '';
-            const username = idx > 0 ? ref.slice(idx + 1) : '';
+            const relayRef = String(ref || '');
+            const idx = relayRef.indexOf(':');
+            const platform = idx > 0 ? relayRef.slice(0, idx) : '';
+            const username = idx > 0 ? relayRef.slice(idx + 1) : '';
             if (!platform || !username) return res.status(400).json({ error: 'Bad relay ref' });
-            // Chat owns relay_users and exposes no relay-identity read (only the hidden-relay
-            // moderation list and message history, both read below), so there is nothing to look up
-            // here; the clone uses the handle.
+            // Keep the preexisting staff relay scope. A relay handle is a history lookup,
+            // not a verified recipient: the corresponding audit explicitly stays unresolved.
             const wide = isStaff(req.user);
+            if (wide) audit = { actor: { id: req.user.id, role: req.user.role, isOwner: isOwner(req.user) }, targetKind: 'relay' };
             src = {
                 kind: 'relay', ref: `${platform}:${username}`,
                 displayName: username,
@@ -291,11 +350,12 @@ router.post('/clone', requireAuth, async (req, res) => {
         if (!src.samples.length && !src.insight) {
             return res.status(404).json({ error: 'That chatter has not talked in your channel yet' });
         }
-        const bot = await roster.createCloneBot(req.user.id, src);
+        const bot = await roster.createCloneBot(req.user.id, src,
+            audit ? (fields) => cloneAudit.commitClone(fields, audit) : undefined);
         try { engine.applyConfigForUser(req.user.id); } catch { /* */ }
         res.status(201).json({ bot: botSummary(bot) });
-    } catch (e) {
-        console.warn('[AI-Viewers] clone failed:', e.message);
+    } catch {
+        console.warn('[AI-Viewers] clone failed');
         res.status(500).json({ error: 'Failed to clone chatter' });
     }
 });

@@ -6,6 +6,8 @@
 // - No microphone at all: after the wait it records video only.
 // - A microphone that comes later: the recording rolls to a new part that has the sound.
 // - A second microphone beside a live one, or the recorded one again: nothing happens.
+// (The recorder also only starts on a producer that is really sending, and watches for one that starts sending later:
+//  recorder-live-producer.test.js.)
 
 const assert = require('assert');
 const path = require('path');
@@ -42,8 +44,25 @@ sfu.waitForProducer = (roomId, kind, timeoutMs) => {
         sfu.on('producer-added', handler);
     });
 };
+// The recorder starts a part only on a producer that is really sending (webrtc-sfu.producerLiveness): every producer
+// this fake room holds is up and has sent bytes. What counts as sending is pinned in recorder-live-producer.test.js.
+sfu.producerLiveness = async (roomId, kind) => {
+    const room = sfu.rooms.get(roomId);
+    if (!room) return [];
+    return [...room.producers.entries()].reverse()
+        .filter(([, e]) => e.producer.kind === kind && !e.producer.closed)
+        .map(([id]) => ({ id, state: 'sending' }));
+};
+sfu.producerEvidenceCurrent = (roomId, candidate) => {
+    const producer = candidate && sfu.rooms.get(roomId)?.producers.get(candidate.id)?.producer;
+    return !!producer && !producer.closed;
+};
+// This fixture has no transport reconnect epochs: any open producer is already sending.
+sfu.producerMayRecover = sfu.producerEvidenceCurrent;
 sfu.createPlainConsumer = async (roomId, producerId, ip, port) => { sfu.consumers.push({ roomId, producerId, port }); return { transportId: `plain-${producerId}`, payloadType: producerId.startsWith('video') ? 96 : 111 }; };
 sfu.closePlainConsumer = () => {};
+sfu.setPlainConsumerPaused = async () => {};
+sfu.closeProducerProbes = () => {};
 require.cache[path.resolve(__dirname, '../server/streaming/webrtc-sfu.js')] = { id: 'sfu', filename: 'sfu', loaded: true, exports: sfu };
 
 const db = require('../server/db/database');

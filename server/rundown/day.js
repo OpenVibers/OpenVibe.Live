@@ -72,7 +72,7 @@ async function summary(date, takes) {
     const enabled = await db.getSetting('ai_rundown_day_summary_enabled');
     if (!['true', '1'].includes(String(enabled))) return { status: 'disabled', sentences: [] };
     const llm = require('../ai/llm');
-    if (!await llm.isEnabled() || !await llm.withinBudget()) return { status: 'unavailable', sentences: [] };
+    if (!await llm.isEnabled() || !await llm.bulkWithinBudget()) return { status: 'unavailable', sentences: [] };
     // Reuse the Rundown's existing structured writing task and AI client. Take ids are included in the source
     // labels; citations are accepted only when the model returns them verbatim as [takes: id,id].
     const input = { topic: `AI Today's UTC day ${date}`, takes: takes.slice(0, 30).map((t) => ({

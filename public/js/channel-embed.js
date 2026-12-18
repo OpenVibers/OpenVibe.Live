@@ -2,9 +2,13 @@
 (() => {
     const user = decodeURIComponent(location.pathname.split('/').pop()).replace(/^@/, '');
     const video = document.getElementById('video-element');
-    const safeOrigins = new Set(window.__OV_EMBED_ORIGINS || []);
+    const box = document.getElementById('video-container');
+    let origins;
+    try { origins = JSON.parse(box.getAttribute('data-ov-embed-origins')); } catch { /* malformed data cannot grant an origin */ }
+    const safeOrigins = new Set(Array.isArray(origins) ? origins : []);
+    window.OVChannelEmbedForceMuted = true;
     const allowedOrigin = (origin) => safeOrigins.has(origin) || /^https:\/\/(?:[a-z0-9-]+\.)+openvibe\.website$/.test(origin);
-    let state = { live: false, muted: true, playing: false, title: '', username: user, viewers: 0 };
+    let state = { live: false, muted: true, playing: false, title: '', username: user, viewers: 0, aiViewers: 0 };
     let currentStreamId = null;
     let requestedSound = false;
     let pausedByParent = false;
@@ -59,7 +63,7 @@
             video.play().catch(() => {});
         }, 1500);
     });
-    document.getElementById('video-container').addEventListener('click', (event) => {
+    box.addEventListener('click', (event) => {
         if (state.live && !event.target.closest('#gate')) setMuted(!state.muted);
     });
     const start = (stream) => {
@@ -78,7 +82,10 @@
             const data = await r.json();
             const stream = (data.liveStreams || data.streams || []).find((s) => s.is_live) || data.liveStream;
             const channel = data.channel || data;
-            state.username = channel.username || user; state.title = stream?.title || ''; state.viewers = Number(stream?.viewer_count || 0); state.live = !!stream;
+            state.username = channel.username || user; state.title = stream?.title || '';
+            state.viewers = Number(stream?.total_viewer_count ?? stream?.viewer_count ?? 0);
+            state.aiViewers = Math.max(0, Number(stream?.ai_viewer_count) || 0);
+            state.live = !!stream;
             if (!stream) {
                 if (currentStreamId !== null) { destroyPlayer(); currentStreamId = null; state.playing = false; }
                 document.getElementById('gate').style.display = 'none';

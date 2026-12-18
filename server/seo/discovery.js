@@ -161,6 +161,19 @@ const LLMS_DOCS = [
 ];
 const LLMS_SUMMARY = 'Open-source, community-run live streaming. Anyone can go live straight from a web browser, with no OBS, no downloads and no follower, subscriber or equipment requirement: press Go Live, allow camera and microphone, and the stream is live (WebRTC, under a second of delay; Chromebooks, laptops and phones). OBS (RTMP), WHIP and command-line ingest are there for produced shows. Every stream can be recorded as a VOD, clipped and discussed. Part of the OpenVibe network: one account across openvibe.network, openvibe.media, openvibe.community, openvibe.tools and the other OpenVibe sites.';
 const _docsPresent = () => LLMS_DOCS.filter(([name]) => { try { return fs.existsSync(path.join(DOCS_DIR, `${name}.md`)); } catch { return false; } });
+const commandLine = () => {
+    const b = baseUrl();
+    return `## Command line
+
+Public live streams, tags, API paths and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${b}/api/streams" | jq '.streams | map({id, title})'
+curl -fsS "${b}/api/streams/tags" | jq '.tags | map(.tag)'
+curl -fsS "${b}/openapi.json" | jq '.paths | keys | length'
+curl -fsS -H "Accept: text/markdown" "${b}/" | head -20
+\`\`\``;
+};
 
 // Each of Live's own pages is linked at its Markdown twin (AGT-5; openvibe-shared 4.108.0 leaves files and other sites'
 // links as they are). The broadcaster is an app with no twin, so it is linked as HTML.
@@ -172,7 +185,7 @@ async function llmsTxt() {
     // the rest of llms.txt intact.
     let agents = [];
     try { agents = await require('../agent-streams/service').listPublic({ liveOnly: true, limit: 20 }); } catch { agents = []; }
-    return seo.llmsTxt({
+    const llms = seo.llmsTxt({
         name: SITE_NAME,
         markdown: true,
         base: b,
@@ -209,9 +222,16 @@ async function llmsTxt() {
                 ..._docsPresent().map(([name, what]) => ({ title: name, url: `${b}/docs/${name}`, note: what })),
                 { title: 'Source code', url: 'https://github.com/OpenVibers/OpenVibe.Live' },
             ] },
+            { title: 'API and agents', links: [
+                { title: 'OpenAPI 3.1 document', url: `${b}/openapi.json`, note: 'the public Live API' },
+                { title: 'Agent descriptor', url: `${b}/.well-known/agent.json`, note: 'API, OpenAPI, docs and policy' },
+                { title: 'MCP servers', url: `${b}/.well-known/mcp.json`, note: 'the OpenVibe network MCP server' },
+                { title: 'The OpenVibe network for agents', url: 'https://openvibe.network/agents', note: 'every site and tool, MCP tools and CLI recipes' },
+            ] },
         ],
         // llmstxt.org's "## Optional": what an agent may skip when it needs a shorter context.
         optional: [
+            { title: 'Feeds', url: `${b}/feed.xml`, note: `RSS and Atom (${b}/feed.atom) for new VODs, clips and pastes; also /vods/feed.xml, /clips/feed.xml and /@<username>/feed.xml` },
             { title: 'Sitemap', url: `${b}/sitemap.xml`, note: 'people\'s work only' },
             { title: 'robots.txt', url: `${b}/robots.txt` },
             { title: 'llms-full.txt', url: `${b}/llms-full.txt`, note: 'the docs above in full, as plain text' },
@@ -219,6 +239,9 @@ async function llmsTxt() {
             { title: 'OpenVibe platform descriptor', url: 'https://openvibe.network/.well-known/openvibe', note: 'the OpenVibe network\'s descriptor' },
         ],
     });
+    return llms.includes('\n## Optional\n')
+        ? llms.replace('\n## Optional\n', `\n${commandLine()}\n\n## Optional\n`)
+        : `${llms}\n${commandLine()}`;
 }
 
 // ── /llms-full.txt: the same header, then the docs themselves ──────────────────────────────
@@ -227,7 +250,8 @@ const LLMS_FULL_TOTAL_CHARS = 400_000;
 let _llmsFull = null, _llmsFullAt = 0;
 function llmsFullTxt() {
     if (_llmsFull && Date.now() - _llmsFullAt < DISCOVERY_MAX_AGE * 1000) return _llmsFull;
-    const sections = [];
+    // Recipes first so the character cap drops docs, never the command line.
+    const sections = [{ title: 'Command line', url: `${baseUrl()}/llms.txt`, body: commandLine().replace(/^## Command line\n\n/, '') }];
     for (const [name, what] of _docsPresent()) {
         let body = '';
         try { body = fs.readFileSync(path.join(DOCS_DIR, `${name}.md`), 'utf8'); } catch { continue; }

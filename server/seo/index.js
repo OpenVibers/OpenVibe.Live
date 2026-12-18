@@ -5,13 +5,15 @@
 'use strict';
 const pages = require('./pages');
 const discovery = require('./discovery');
+const feeds = require('./feeds');
 
 // Discovery files first, then the meta middleware. MUST be mounted BEFORE express.static (so it
 // can intercept "/" and /robots.txt) and before the SPA catch-all.
 function register(app) {
     discovery.register(app);
+    feeds.register(app);
     app.use(pages.middleware);
-    console.log('[SEO] per-route meta + sitemap.xml + robots.txt + llms.txt + llms-full.txt registered');
+    console.log('[SEO] per-route meta + sitemap.xml + robots.txt + llms.txt + llms-full.txt + feeds registered');
 }
 
 module.exports = {

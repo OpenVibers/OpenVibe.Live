@@ -4,8 +4,8 @@
 //     id, name, colour, badges, text and time; deleted, filtered/expired, non-chat and empty rows
 //     never leave; markup text stays plain text; relay/role/mod/AI/VIP badges and colours are right;
 //   - server/home/featured-chat.js reads OpenVibe.Chat's public stream history (the popout's source),
-//     keeps only the current stream's chat, drops hidden relay users (failing closed on relayed lines
-//     when Chat's hidden list is unavailable), and fails soft when Chat is away;
+//     keeps only the current stream's chat (Chat's public history itself drops deleted, filtered,
+//     expired and hidden-relay rows since #893) and fails soft when Chat is away;
 //   - GET /api/home/featured/chat answers that serialized preview, and GET /api/home/featured's "Now:"
 //     line is the stream's ai_overview_short, else the current public Rundown topic;
 //   - 18+ streams are listed (the card carries the label; Shared's ov-labels/ov-gate follows the
@@ -46,7 +46,6 @@ const chatStub = http.createServer((req, res) => {
 
     const { publicChatPreviewMessage } = require('../server/web/serializers');
     const db = require('../server/db/database');
-    const chatReads = require('../server/chat/chat-reads');
     const moderation = require('../server/chat/moderation-client');
     const featuredChat = require('../server/home/featured-chat');
     await db.initDb();
@@ -112,14 +111,12 @@ const chatStub = http.createServer((req, res) => {
         message: `message ${id}`, message_type: 'chat', is_deleted: 0, is_filtered: 0,
         profile_color: '#123456', role: 'user', timestamp: iso(now - (100 - id) * 1000), ...extra,
     });
+    // Chat's public history (#893) already drops deleted, filtered, expired and hidden-relay rows; Live keeps its
+    // current-stream and message-type scope and the serializer's allow-list.
     const rows = [
         row(1),                                                                         // kept
-        row(2, { is_deleted: 1 }),                                                      // deleted
-        row(3, { is_filtered: 1 }),                                                     // moderated
         row(4, { message_type: 'system' }),                                             // not chat
         row(5, { stream_id: 8 }),                                                       // another stream/session
-        row(6, { auto_delete_at: iso(now - 1000) }),                                    // expired
-        row(7, { source_platform: 'twitch', username: '[Twitch] Ghost', display_name: null }), // hidden relay
         row(8, { source_platform: 'twitch', username: '[Twitch] Keep', display_name: null }),  // relay kept
         row(9, { stream_id: null }),                                                    // offline channel line
         row(10, { message: '' }),                                                       // nothing to show
@@ -128,26 +125,23 @@ const chatStub = http.createServer((req, res) => {
         row(13, { user_id: 55 }),                                                       // the broadcaster
         row(14, { source_platform: 'ai', message: 'AI viewer line' }),
     ];
-    const seenRelay = [];
     const options = {
         limit: 6,
         fetchImpl: async (url) => {
             assert.ok(url.endsWith('/api/chat/7/history?limit=60'), `history read asks for the last 60 rows (${url})`);
             return { ok: true, status: 200, json: async () => ({ messages: rows }) };
         },
-        loadRelayUsers: async () => { seenRelay.push(true); return [{ platform: 'twitch', external_username: 'Ghost' }]; },
         moderationFor: async () => ({ moderator_ids: [77] }),
     };
     const preview = await featuredChat.recent({ id: 7, user_id: 55, channel_id: 3 }, options);
     assert.strictEqual(preview.available, true);
-    assert.deepStrictEqual(preview.messages.map((m) => m.id), [1, 8, 11, 12, 13, 14], 'hidden/deleted/moderated/other-stream lines are gone; the last 6 kept in order');
+    assert.deepStrictEqual(preview.messages.map((m) => m.id), [1, 8, 11, 12, 13, 14], 'other-stream and non-chat lines are gone; the last 6 kept in order');
     assert.deepStrictEqual(preview.messages.find((m) => m.id === 8).badges, ['twitch']);
     assert.strictEqual(preview.messages.find((m) => m.id === 8).name, 'Keep');
     assert.deepStrictEqual(preview.messages.find((m) => m.id === 12).badges, ['moderator']);
     assert.deepStrictEqual(preview.messages.find((m) => m.id === 13).badges, ['streamer']);
     assert.deepStrictEqual(preview.messages.find((m) => m.id === 14).badges, ['ai']);
     assert.strictEqual(preview.messages.find((m) => m.id === 11).text, '<img src=x onerror=alert(1)>');
-    assert.strictEqual(seenRelay.length, 1);
 
     featuredChat._reset();
     const failed = await featuredChat.recent({ id: 7, user_id: 55, channel_id: 3 }, {
@@ -155,18 +149,8 @@ const chatStub = http.createServer((req, res) => {
     });
     assert.deepStrictEqual(failed, { available: false, messages: [] });
 
-    featuredChat._reset();
-    const noHidden = await featuredChat.recent({ id: 7, user_id: 55, channel_id: 3 }, {
-        ...options, loadRelayUsers: async () => { throw new Error('Chat internal read down'); },
-    });
-    assert.strictEqual(noHidden.available, true);
-    assert.ok(!noHidden.messages.some((m) => m.id === 8), 'when the hidden list is unavailable, relayed lines fail closed');
-    assert.ok(noHidden.messages.some((m) => m.id === 1) && noHidden.messages.some((m) => m.id === 11), 'native lines still show');
-
     // ── 3. The routes with a real database ──────────────────────────────
-    let hiddenList = [];
     let moderatorList = [];
-    chatReads.relayUsers = async () => hiddenList;
     moderation.getChannelModeration = async () => ({ settings: {}, moderator_ids: moderatorList });
 
     const mkUser = async (username, display_name) => {
@@ -246,7 +230,6 @@ const chatStub = http.createServer((req, res) => {
 
         // GET /api/home/featured/chat: the endpoint's filtered, serialized preview.
         historyRows = rows.map((r) => ({ ...r, ...(r.stream_id === 7 ? { stream_id: sid } : {}), ...(r.id === 12 ? { user_id: moderUserId } : {}), ...(r.id === 13 ? { user_id: streamerId } : {}) }));
-        hiddenList = [{ platform: 'twitch', external_username: 'Ghost' }];
         moderatorList = [moderUserId];
         featuredChat._reset();
         const c1 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=6`);
@@ -262,35 +245,23 @@ const chatStub = http.createServer((req, res) => {
         const c2 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=1`);
         assert.deepStrictEqual(c2.body.messages.map((m) => m.id), [14], 'limit returns the newest line');
 
-        // The hidden-relay list is re-read on every request: a hide/unhide takes effect on the next
-        // poll, never 30 s later. No cache reset between these calls.
-        hiddenList = [{ platform: 'twitch', external_username: 'Ghost' }];
-        const rh1 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
-        assert.ok(!rh1.body.messages.some((m) => m.id === 7), 'hidden relay user is not shown');
-        hiddenList = [];
-        const rh2 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
-        assert.ok(rh2.body.messages.some((m) => m.id === 7), 'a hidden-relay change is visible on the next request (no stale cache)');
-        hiddenList = [{ platform: 'twitch', external_username: 'Ghost' }];
-        const rh3 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
-        assert.ok(!rh3.body.messages.some((m) => m.id === 7), 'hiding them again applies immediately too');
-
         // 18+ streams return no chat lines at all (and never ask Chat for them), by Mature/is_nsfw or the 18+ label.
         const reqBefore18 = historyRequests.length;
         await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ?', [sid]);
         const c18 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
         assert.strictEqual(c18.status, 200);
-        assert.deepStrictEqual(c18.body, { stream_id: sid, live: true, available: false, messages: [] });
+        assert.deepStrictEqual(c18.body, { stream_id: sid, live: true, available: false, withheld: true, messages: [] });
         assert.strictEqual(historyRequests.length, reqBefore18, 'an 18+ stream never asks Chat for chat');
         await db.run('UPDATE streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: ['18+'], suggested: [] }), sid]);
         const c18b = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
-        assert.deepStrictEqual(c18b.body, { stream_id: sid, live: true, available: false, messages: [] }, 'the 18+ content label hides chat too');
+        assert.deepStrictEqual(c18b.body, { stream_id: sid, live: true, available: false, withheld: true, messages: [] }, 'the 18+ content label hides chat too');
         assert.strictEqual(historyRequests.length, reqBefore18);
         await db.run('UPDATE streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: [], suggested: [] }), sid]);
         // The channel's admin force_nsfw is authoritative: a channel forced 18+ after go-live (stream row
         // still is_nsfw = 0) makes zero Chat calls too.
         await db.run('UPDATE channels SET force_nsfw = 1 WHERE id = ?', [channel.id]);
         const c18c = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
-        assert.deepStrictEqual(c18c.body, { stream_id: sid, live: true, available: false, messages: [] }, 'a channel forced 18+ after go-live hides chat');
+        assert.deepStrictEqual(c18c.body, { stream_id: sid, live: true, available: false, withheld: true, messages: [] }, 'a channel forced 18+ after go-live hides chat');
         assert.strictEqual(historyRequests.length, reqBefore18, 'the forced 18+ channel makes zero Chat calls');
         await db.run('UPDATE channels SET force_nsfw = 0 WHERE id = ?', [channel.id]);
 
@@ -300,7 +271,7 @@ const chatStub = http.createServer((req, res) => {
             { ...row(20, { message: 'blocked by this viewer', user_id: 999 }), stream_id: sid },
             { ...row(21, { message: 'visible to this viewer', user_id: 100 }), stream_id: sid },
         ];
-        hiddenList = []; moderatorList = [];
+        moderatorList = [];
         const authStart = historyAuth.length;
         const anon = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
         assert.deepStrictEqual(anon.body.messages.map((m) => m.id), [20, 21]);
@@ -329,9 +300,8 @@ const chatStub = http.createServer((req, res) => {
         assert.deepStrictEqual(c3.body, { stream_id: sid, live: true, available: false, messages: [] });
         historyFail = false;
 
-        // Restore the mixed route rows for the ending and hidden-list failure cases.
+        // Restore the mixed route rows for the ending case.
         historyRows = rows.map((r) => ({ ...r, ...(r.stream_id === 7 ? { stream_id: sid } : {}), ...(r.id === 12 ? { user_id: moderUserId } : {}), ...(r.id === 13 ? { user_id: streamerId } : {}) }));
-        hiddenList = [{ platform: 'twitch', external_username: 'Ghost' }];
         moderatorList = [moderUserId];
 
         // Ended stream: no chat preview.
@@ -340,19 +310,10 @@ const chatStub = http.createServer((req, res) => {
         assert.deepStrictEqual(c4.body, { stream_id: sid, live: false, messages: [] });
         await db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [sid]);
 
-        // Hidden relay list unavailable: relayed lines fail closed, native ones still show.
-        const realRelay = chatReads.relayUsers;
-        chatReads.relayUsers = async () => { throw new Error('offline'); };
-        featuredChat._reset();
-        const c5 = await get(`/api/home/featured/chat?stream_id=${sid}`);
-        assert.strictEqual(c5.body.available, true);
-        assert.ok(!c5.body.messages.some((m) => m.id === 8), 'relayed lines hide when the hidden list cannot be read');
-        assert.ok(c5.body.messages.some((m) => m.id === 1), 'native lines remain');
-        chatReads.relayUsers = realRelay;
     } finally {
         server.close();
         chatStub.close();
     }
-    console.log('home featured chat: serialized preview, Chat history filters, hidden relay fresh/fail-closed, viewer blocks passed through, 18+ blanked, Now line and 18+ labels');
+    console.log('home featured chat: serialized preview, Chat history filter is the single filter, viewer blocks passed through, 18+ blanked, Now line and 18+ labels');
     process.exit(0);
 })().catch((err) => { console.error(err); try { chatStub.close(); } catch { /* */ } process.exit(1); });
