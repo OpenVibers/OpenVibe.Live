@@ -37,7 +37,7 @@ class StreamRecorder {
         this.activeRecordings = new Map();
         this._finalizing = new Map();   // streamId → set of exact older recordings still closing in Media
         this._healAttempts = new Map();
-        this._produceStarts = new Set();   // streams whose start on produce is under way (startOnProduce)
+        this._produceStarts = new Map();   // streamId → exact preflight waiting on the recording mode
         this._startClaims = new Map();    // streamId → exact start awaiting the DB/OpenRestream preflight
         // streamId → timer for a recording start that Media refused for lack of disk;
         // retried while the stream stays live so the drain freeing space still yields
@@ -237,7 +237,8 @@ class StreamRecorder {
                 console.error(`[VOD] Cannot record — stream ${streamId} not found`);
                 return;
             }
-            if (this._startClaims.get(streamId) !== claim) return;
+            // A caller can have seen this stream live before its recording-mode/owner lookup yielded.
+            if (Number(stream.is_live) !== 1 || this._startClaims.get(streamId) !== claim) return;
             // OpenRestream records its own ingest (including robot and WHIP slots). Live adopts that recording.
             if (await this._recordedElsewhere(streamId)) return;
             // A stop can cancel this claim, and an external or chunk recording can claim the active slot meanwhile.
@@ -425,9 +426,20 @@ class StreamRecorder {
         const current = (p) => webrtcSFU.producerEvidenceCurrent(roomId, p);
         let videoProducer, audioProducer;
         if (replacement) {
-            ({ video: videoProducer, audio: audioProducer } = replacement.old.sources);
-            if (replacement.kind === 'video') videoProducer = replacement.target;
-            else audioProducer = replacement.target;
+            const retainedKind = replacement.kind === 'video' ? 'audio' : 'video';
+            let retained = replacement.old.sources[retainedKind];
+            if (retained && !current(retained)) {
+                // A resumed incumbent's older RTP proof is invalid, not proof that its track is gone.
+                // Re-probe that exact producer while the old part stays on; never cut to a part that drops it.
+                const timeoutMs = retainedKind === 'video' ? StreamRecorder.VIDEO_WAIT_MS : StreamRecorder.AUDIO_WAIT_MS;
+                retained = await this._waitForSendingProducer(roomId, retainedKind, timeoutMs, replacement.old, streamId, {
+                    targetId: retained.id, stopIfAbsent: true,
+                    stillWanted: () => replacement.stillWanted() && current(replacement.target),
+                });
+                if (!current(retained)) return;
+            }
+            videoProducer = replacement.kind === 'video' ? replacement.target : retained;
+            audioProducer = replacement.kind === 'audio' ? replacement.target : retained;
         } else {
             videoProducer = await this._waitForSendingProducer(roomId, 'video', StreamRecorder.VIDEO_WAIT_MS, rec, streamId);
             if (!ownsStart()) return;
@@ -475,7 +487,7 @@ class StreamRecorder {
             return this._abort(streamId, rec);
         }
         if (!audio) {
-            if (!video || replacement?.kind === 'audio') {
+            if (!video || (replacement && audioProducer)) {
                 console.warn(`[VOD] Could not resolve audio codec info for stream ${streamId} — recording not started`);
                 return this._abort(streamId, rec);
             }
@@ -653,17 +665,19 @@ class StreamRecorder {
      */
     async startOnProduce(streamId) {
         if (this.activeRecordings.has(streamId) || this._produceStarts.has(streamId)) return;
-        this._produceStarts.add(streamId);
+        const claim = {};
+        this._produceStarts.set(streamId, claim);
         try {
             const stream = await db.getStreamById(streamId);
-            if (!stream || !stream.is_live || !WEBRTC_PROTOCOLS.has(stream.protocol)) return;
+            if (!stream || Number(stream.is_live) !== 1 || !WEBRTC_PROTOCOLS.has(stream.protocol)
+                || this._produceStarts.get(streamId) !== claim) return;
             const mode = await db.resolveStreamRecordingMode(stream);
-            if (mode === 'none' || this.activeRecordings.has(streamId)) return;
+            if (mode === 'none' || this._produceStarts.get(streamId) !== claim || this.activeRecordings.has(streamId)) return;
             await this.startRecording(streamId, stream.protocol, {}, { mode });
         } catch (e) {
             console.warn(`[VOD] start on produce failed for stream ${streamId}:`, e.message);
         } finally {
-            this._produceStarts.delete(streamId);
+            if (this._produceStarts.get(streamId) === claim) this._produceStarts.delete(streamId);
         }
     }
     isFinalizingStream(streamId) { return !this.activeRecordings.has(streamId) && this._finalizing.has(streamId); }
@@ -673,6 +687,7 @@ class StreamRecorder {
      */
     stopRecording(streamId, stoppedAt = Date.now()) {
         this._startClaims.delete(streamId);
+        this._produceStarts.delete(streamId);
         this._clearDiskRetry(streamId); // stream ending cancels any pending disk-space retry
         const rec = this.activeRecordings.get(streamId);
         // A part a roll is still waiting to start goes on with the stream (the roll's own stop keeps it). Any other
@@ -716,7 +731,9 @@ class StreamRecorder {
      * whatever recording (server ingest or chunk session) is active for the stream.
      */
     async finalizeStream(streamId) {
-        this._startClaims.delete(streamId); // ending while preflight is pending still cancels the start
+        // Ending while either preflight is pending still cancels the start.
+        this._startClaims.delete(streamId);
+        this._produceStarts.delete(streamId);
         const rec = this.activeRecordings.get(streamId);
         if (!rec) return null;
         this.stopRecording(streamId);
@@ -812,6 +829,7 @@ class StreamRecorder {
 
     stopAll() {
         this._startClaims.clear();
+        this._produceStarts.clear();
         for (const [streamId] of this.activeRecordings) {
             this.stopRecording(streamId);
         }

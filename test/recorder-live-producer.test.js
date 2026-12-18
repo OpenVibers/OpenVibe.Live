@@ -393,6 +393,41 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.strictEqual(recorder.activeRecordings.get(211).part, 1);
     console.log('✅ a microphone that arrives but never sends: no second part without sound');
 
+    // ── 7c. An old video RTP observation is not valid across a transport reconnect ──
+    // A late mic must not cut this video-only part over to audio-only. Keep the old part while
+    // the same camera is reprobed, including a timeout; later fresh RTP lets both tracks cut over.
+    const r7c = makeRoom();
+    const room7c = 'stream-221';
+    sfu.rooms.set(room7c, r7c);
+    const camTransport7c = addTransport(r7c, 'tv');
+    addTransport(r7c, 'ta');
+    const camera7c = addProducer(r7c, 'v1', 'video', 'tv', { flowing: true });
+    const mic7c = addProducer(r7c, 'a1', 'audio', 'ta');
+    start(221);
+    await until(() => recorder.activeRecordings.get(221)?.mediaStartedAt);
+    const old7c = recorder.activeRecordings.get(221);
+    const priorCount = () => vods.filter(v => Number(v.body.stream_id) === 221).length;
+    assert.strictEqual(priorCount(), 1);
+    assert.strictEqual(old7c.audioProducerId, null);
+    camera7c.flowing = false;
+    camTransport7c.dtlsState = 'connecting';
+    sfu._invalidateRecorderTransport(camTransport7c);
+    camTransport7c.dtlsState = 'connected';
+    mic7c.flowing = true;
+    await until(() => old7c._handoff || recorder.activeRecordings.get(221) !== old7c);
+    assert.strictEqual(recorder.activeRecordings.get(221), old7c, 'a late mic cannot drop the incumbent camera');
+    await until(() => !old7c._handoff);
+    assert.strictEqual(priorCount(), 1, 'without renewed video evidence no provisional audio-only part is made');
+    assert.strictEqual(forwarding.get(old7c.webrtcState.videoTransportId), true, 'the old video output is left in place');
+    camera7c.flowing = true;
+    await until(() => recorder.activeRecordings.get(221)?.part === 2, 7000);
+    const recovered7c = recorder.activeRecordings.get(221);
+    assert.deepStrictEqual([recovered7c.videoProducerId, recovered7c.audioProducerId], ['v1', 'a1']);
+    const ingest7c = ingests.find(p => p.vodId === recovered7c.vodId);
+    assert.ok(ingest7c.video && ingest7c.audio, 'new part carries both tracks after fresh camera media');
+    assert.strictEqual(priorCount(), 2);
+    console.log('✅ a late mic retains the old part until the reconnected camera really sends again');
+
     // ── 8. A stop ends what was being waited for: no part afterwards, and a later session starts at part 1 ──
     const r8 = makeRoom();
     sfu.rooms.set('stream-208', r8);
@@ -602,8 +637,8 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.strictEqual(ingests.length, before9b, 'no part for a recording Media reported finished');
     console.log('✅ nor does one Media reported finished');
 
-    for (const id of [202, 203, 204, 205, 206, 207, 208, 210, 211, 214, 217, 218, 219, 220]) recorder.stopRecording(id);
-    for (const id of [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 213, 214, 215, 216, 217, 218, 219, 220]) sfu.rooms.delete('stream-' + id);
+    for (const id of [202, 203, 204, 205, 206, 207, 208, 210, 211, 214, 217, 218, 219, 220, 221]) recorder.stopRecording(id);
+    for (const id of [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 213, 214, 215, 216, 217, 218, 219, 220, 221]) sfu.rooms.delete('stream-' + id);
     sfu.removeListener('producer-added', recorder._producerWatch);
     console.log('\n✅ recorder live producer: a part starts only on a producer that is really sending');
     process.exit(0);
