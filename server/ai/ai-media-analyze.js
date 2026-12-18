@@ -56,7 +56,7 @@ async function resolveObjectId(kind, item) {
  * outcome may fail the analysis. The owning-app service authority for this write is
  * AI #917's pipelineTrack rule.
  */
-async function publishSourceCaptions(kind, item, segments, language) {
+async function publishSourceCaptions(kind, item, segments, language, proof = null, verifyItem = undefined) {
     if (!aiService.enabled()) return 'skip';
     const lang = String(language || '').trim();
     if (lang.toLowerCase() === 'auto' || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang)) return 'skip';
@@ -71,7 +71,7 @@ async function publishSourceCaptions(kind, item, segments, language) {
     }
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return item && item.id != null ? 'retry' : 'skip';
-    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...stampBody(item) }).catch(() => ({ status: 0 }));
+    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...stampFor(proof, kind, verifyItem !== undefined ? verifyItem : item, objectId) }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -84,14 +84,54 @@ async function publishSourceCaptions(kind, item, segments, language) {
  *  success/permanent outcomes clear it. Bookkeeping never throws into the analysis. */
 const MAX_DESCRIPTION_EVENTS = 5000;   // AI's /v1/audio/descriptions events cap
 
-// The generation snapshot's stamp (Live source_revision, #692): when the item
-// snapshot being transcribed carries one, it rides the registration so AI stores
-// it on the track row (CAS-bound there). No stamp on the snapshot -> none sent
-// (AI stores unstamped and the reader withholds); a malformed one is never sent.
+// Generation proof (#692 step 5): a stamp is only ever sent bound to the snapshot
+// the analysis actually ran on. Before analysis, capture together: the verified
+// Media object id, the byte-source identity (kind+id+object), the clock mapping
+// identity (a clip's exact window; a recording's parts or stream), and the
+// snapshot's source_revision when it carries a valid one. A registration stamps
+// only when a fresh read still matches that proof (object + clock; a DIFFERENT
+// valid stamp on the fresh read is a mismatch too); anything missing or changed
+// publishes unstamped -- AI stores it unstamped and the reader withholds, never a
+// wrong-source proof. The proof is carried in-module across the persisted publish
+// retries; a restart loses it, which fails closed (unstamped), never open. The
+// production paths (backfill/finalize) pass raw Media metadata, which carries no
+// stamp today, so their registrations stay unstamped until a producer snapshot
+// (Live #1536's detail stamp) is the thing being analysed.
 const REV_RE = /^[0-9a-f]{64}$/;
-function stampBody(item) {
-    const rev = item && typeof item.source_revision === 'string' && REV_RE.test(item.source_revision) ? item.source_revision : null;
-    return rev ? { source_revision: rev } : {};
+const proofs = new Map();   // `${kind}:${id}` -> captured proof, bounded in rememberProof
+function validRevision(v) { return typeof v === 'string' && REV_RE.test(v) ? v : null; }
+function clockIdentity(kind, item) {
+    if (!item) return null;
+    if (kind === 'clip') {
+        const vodId = Number(item.vod_id), start = Number(item.start_time), end = Number(item.end_time);
+        return Number.isFinite(vodId) && vodId > 0 && Number.isFinite(start) && Number.isFinite(end) && end > start
+            ? `clip:${vodId}:${start}:${end}` : null;
+    }
+    const parts = item.recording && Array.isArray(item.recording.parts) ? item.recording.parts : null;
+    if (parts && parts.length) {
+        return 'parts:' + parts.map((p) => [p && p.stream_offset_sec, p && p.start_sec, p && p.duration_sec].map((n) => Number(n)).join(',')).join(';');
+    }
+    const streamId = Number(item.stream_id);
+    return Number.isFinite(streamId) && streamId > 0 ? `stream:${streamId}` : `vod:${item.id}`;
+}
+async function captureProof(kind, item) {
+    const objectId = await resolveObjectId(kind, item).catch(() => null);
+    return { kind, id: item && item.id, objectId: objectId || null, clock: clockIdentity(kind, item), revision: validRevision(item && item.source_revision) };
+}
+function rememberProof(proof) {
+    if (!proof || proof.id == null) return;
+    const key = `${proof.kind}:${proof.id}`;
+    proofs.delete(key);
+    proofs.set(key, proof);
+    while (proofs.size > 1000) proofs.delete(proofs.keys().next().value);
+}
+function stampFor(proof, kind, item, objectId) {
+    if (!proof || !proof.revision || proof.kind !== kind || String(item && item.id) !== String(proof.id)) return {};
+    if (!proof.objectId || !objectId || objectId !== proof.objectId) return {};
+    if (!proof.clock || clockIdentity(kind, item) !== proof.clock) return {};
+    const itemRev = validRevision(item && item.source_revision);
+    if (itemRev && itemRev !== proof.revision) return {};
+    return { source_revision: proof.revision };
 }
 
 /**
@@ -101,7 +141,7 @@ function stampBody(item) {
  * it serves. VODs only — a clip's window into the stream timeline is a later refinement.
  * Same outcome vocabulary as publishSourceCaptions.
  */
-async function publishDescriptions(kind, item, lang) {
+async function publishDescriptions(kind, item, lang, proof = null, verifyItem = undefined) {
     if (kind !== 'vod' || !item || !item.stream_id || !aiService.enabled()) return 'skip';
     let events = [];
     try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000, strict: true }) || []; } catch { return 'retry'; }
@@ -129,7 +169,7 @@ async function publishDescriptions(kind, item, lang) {
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return 'retry';
     const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
-    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts, ...stampBody(item) }).catch(() => ({ status: 0 }));
+    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts, ...stampFor(proof, kind, verifyItem !== undefined ? verifyItem : item, objectId) }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -140,10 +180,10 @@ async function publishDescriptions(kind, item, lang) {
 /** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:
  *  a transient failure of either schedules the bounded retry (both re-register
  *  idempotently); a permanent skip of one does not block the other's landed state. */
-async function publishTracks(kind, item, segments, language) {
-    const captions = await publishSourceCaptions(kind, item, segments, language);
+async function publishTracks(kind, item, segments, language, proof = null, verifyItem = undefined) {
+    const captions = await publishSourceCaptions(kind, item, segments, language, proof, verifyItem);
     const lang = String(language || '').trim();
-    const descriptions = await publishDescriptions(kind, item, lang).catch(() => 'skip');
+    const descriptions = await publishDescriptions(kind, item, lang, proof, verifyItem).catch(() => 'skip');
     if (captions === 'retry' || descriptions === 'retry') return 'retry';
     if (captions === 'done' || descriptions === 'done') return 'done';
     return 'skip';
@@ -186,15 +226,21 @@ async function publishDueRetries(kind) {
                 else vodReadFailed = true;
             } catch { vodReadFailed = true; }
         }
+        // The proof captured before the original analysis rides the retry (if this
+        // process still holds it): the fresh dueItem is the verification read, so a
+        // source changed since transcription publishes unstamped, never re-stamped
+        // from the refreshed metadata.
+        const proof = proofs.get(`${kind}:${row.id}`) || null;
         // Empty stored speech skips only the captions registration (22:21): descriptions
         // still owe their attempt on the same bounded retry.
         const tracksOutcome = Array.isArray(segments) && segments.length
-            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang)
-            : await publishDescriptions(kind, dueItem, row.caption_publish_lang).catch(() => 'retry');
+            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang, proof, dueItem)
+            : await publishDescriptions(kind, dueItem, row.caption_publish_lang, proof, dueItem).catch(() => 'retry');
         // Descriptions were never even attempted without the full Media view (21:53): a
         // captions success this round must not clear the owed retry.
         const outcome = vodReadFailed ? 'retry' : tracksOutcome;
         await recordCaptionPublish(kind, row.id, outcome, row.caption_publish_lang);
+        if (outcome !== 'retry') proofs.delete(`${kind}:${row.id}`);
         tried++;
     }
     return tried;
@@ -217,6 +263,10 @@ async function analyze(kind, item) {
         // One AI run per attempt: a retry after a failure starts a new run, while a run still going when the poll
         // budget ends is re-joined later by the same key (never a second analysis of the same recording at once).
         attemptNo = Number(state && state.transcript_attempts) || 0;
+        // Capture the generation proof BEFORE the run transcribes anything (#692):
+        // verified object, byte source, clock mapping and revision as one snapshot.
+        const proof = await captureProof(kind, item);
+        rememberProof(proof);
         const mediaUrl = await source(kind, item);
         if (!mediaUrl) throw new Error('Media did not provide a readable URL');
         // The channel's language (C11): AI hears a Japanese recording as Japanese.
@@ -262,8 +312,17 @@ async function analyze(kind, item) {
             // Tracks publish whenever the transcript landed (22:21): captions skip on empty
             // speech internally, but descriptions still owe their attempt -- gating on
             // hasSpeech used to lose the descriptions retry entirely on a silent replay.
-            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language);
+            // Re-read the metadata the proof is checked against: a source replaced
+            // while the run transcribed publishes unstamped, never under the old
+            // stamp. An unreadable re-read verifies nothing (empty item -> no stamp).
+            let verifyItem = {};
+            try {
+                const fresh = kind === 'vod' ? await media.getVod(item.id) : await media.getClip(item.id);
+                if (fresh) verifyItem = { ...fresh, id: item.id };
+            } catch { /* keep the empty verification item: unstamped */ }
+            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language, proof, verifyItem);
             await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
+            if (publishOutcome !== 'retry') proofs.delete(`${kind}:${item.id}`);
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {
             if (!state || !state.ai_transcript_json) {

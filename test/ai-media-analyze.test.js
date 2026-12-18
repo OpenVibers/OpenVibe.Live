@@ -179,7 +179,7 @@ const server = http.createServer((req, res) => {
             objectRefs.length = 0;
             const before808 = calls.length;
             await remote.analyze('vod', { id: 808, status: 'ready', user_id: 7, duration_seconds: 30 });
-            assert.deepStrictEqual(objectRefs, ['legacy:live:vod:808'], 'the object id resolves by legacy ref through Media');
+            assert.deepStrictEqual(objectRefs, ['legacy:live:vod:808', 'legacy:live:vod:808'], 'the object id resolves by legacy ref through Media (proof capture, then the registration)');
             const pub808 = calls.slice(before808).filter((c) => c && c.object_id === 'med_resolved000000000000808');
             assert.strictEqual(pub808.length, 1, 'the resolved id is what registers');
             assert.strictEqual((await db.getVodAiState(808)).transcript_status, 'done');
@@ -192,7 +192,7 @@ const server = http.createServer((req, res) => {
             let sentBody = null;
             aiService.postAudioRoute = async (path, body) => { sentBody = body; return { status: 200, body: {} }; };
             assert.strictEqual(await remote.publishSourceCaptions('vod', { ...unitItem, source_revision: 'e'.repeat(64) }, unitSegs, 'en'), 'done');
-            assert.strictEqual(sentBody.source_revision, 'e'.repeat(64), 'the generation snapshot stamp rides the registration');
+            assert.ok(!('source_revision' in sentBody), 'no captured generation proof: a bare item stamp is never sent');
             sentBody = null;
             assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'done');
             assert.ok(!('source_revision' in sentBody), 'no stamp on the snapshot: none sent (AI stores unstamped)');
@@ -206,6 +206,64 @@ const server = http.createServer((req, res) => {
             aiService.postAudioRoute = async () => ({ status: 403, body: {} });
             assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'skip', 'a 403 is permanent');
             aiService.postAudioRoute = realPost;
+
+            // Generation proof through analyze() itself (#692 step 5, Live #1541 fix): the
+            // stamp rides only when the fresh metadata still matches the snapshot captured
+            // before the run (verified object + clock identity). Raw backfill-shaped items
+            // carry no stamp; a source replaced mid-run publishes unstamped; the proof
+            // carried across the persisted retry stamps only on a matching re-read.
+            {
+                const REV = 'e'.repeat(64);
+                const realGetVod = media.getVod;
+                const realGetObjectV2 = media.getObjectV2;
+                const realSigned = media.signedMediaUrl;
+                let objectVersion = 1;
+                let flipOnSource = false;
+                media.getObjectV2 = async () => ({ id: objectVersion === 1 ? 'med_proof000000000000001' : 'med_proof000000000000002' });
+                media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30 });
+                media.signedMediaUrl = async (...a) => { if (flipOnSource) objectVersion = 2; return realSigned(...a); };
+                const regsSince = (before) => calls.slice(before).filter((c) => c && Array.isArray(c.segments));
+                for (const id of [810, 811, 812, 813, 814]) await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (?)', [id]);
+                let before = calls.length;
+                await remote.analyze('vod', { id: 810, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
+                let regs = regsSince(before);
+                assert.strictEqual(regs.length, 1, 'analyze registers the source track');
+                assert.strictEqual(regs[0].source_revision, REV, 'fresh metadata matches the captured proof: the stamp rides');
+                before = calls.length;
+                await remote.analyze('vod', { id: 811, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30 });
+                regs = regsSince(before);
+                assert.strictEqual(regs.length, 1, 'a raw backfill-shaped item still registers');
+                assert.ok(!('source_revision' in regs[0]), 'raw Media metadata carries no stamp: none sent');
+                objectVersion = 1; flipOnSource = true;
+                before = calls.length;
+                await remote.analyze('vod', { id: 812, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
+                flipOnSource = false;
+                regs = regsSince(before);
+                assert.ok(regs.length >= 1 && regs.every((r) => !('source_revision' in r)), 'source replaced mid-run: unstamped under the old proof');
+                objectVersion = 1;
+                refuseTranslate = true;
+                await remote.analyze('vod', { id: 813, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
+                refuseTranslate = false;
+                await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 813");
+                before = calls.length;
+                assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the due retry runs');
+                regs = regsSince(before);
+                assert.strictEqual(regs.length, 1, 'the retry re-registers');
+                assert.strictEqual(regs[0].source_revision, REV, 'proof carried across the retry stamps on a matching re-read');
+                refuseTranslate = true;
+                await remote.analyze('vod', { id: 814, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
+                refuseTranslate = false;
+                await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 814");
+                media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, stream_id: 999, duration_seconds: 30 });
+                before = calls.length;
+                assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the changed-source retry runs');
+                regs = regsSince(before);
+                assert.strictEqual(regs.length, 1, 'the retry still registers the stored segments');
+                assert.ok(!('source_revision' in regs[0]), 'clock identity changed since transcription: unstamped');
+                media.getVod = realGetVod;
+                media.getObjectV2 = realGetObjectV2;
+                media.signedMediaUrl = realSigned;
+            }
 
             // Persisted retry (806 refused earlier): attempts+next_at recorded, then the
             // due sweep re-registers from the stored transcript — no re-transcription.
