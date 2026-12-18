@@ -121,7 +121,12 @@ function _chatAppOnMessage(e) {
     if (e.data.type === 'ov-chat-navigate') {
         try {
             const u = new URL(String(e.data.href || ''), 'https://openvibe.live');
-            if (u.origin === 'https://openvibe.live') window.location.assign(u.pathname + u.search + u.hash);
+            if (u.origin !== 'https://openvibe.live' || !/^\/@[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_-]+)?\/?$/.test(u.pathname)) return;
+            if (typeof _chatHopWouldEndBroadcast === 'function' && _chatHopWouldEndBroadcast()) {
+                if (typeof toast === 'function') toast("You're live in this tab — stop your broadcast before switching streams", 'info');
+                return;
+            }
+            window.location.assign(u.pathname);
         } catch { /* a malformed href stays in the frame */ }
         return;
     }
