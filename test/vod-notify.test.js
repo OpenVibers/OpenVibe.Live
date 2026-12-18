@@ -77,8 +77,8 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     assert.deepStrictEqual(r.posted, ['global']);
 
     // 12-15 (the owner: "why is it displaying notifications about old broadcasts?"): a recording ready long after its
-    // stream ended (a repair of one hidden since its first ready failed) is not said; one ready soon after, or while
-    // the stream is still live, is.
+    // stream ended (a repair of one hidden since its first ready failed) is not said; one ready soon after is. A part
+    // ready while the stream is still live waits for its logical recording's durable close (no standalone reconnect card).
     const at = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
     streams[40] = { id: 40, user_id: 1, title: 'Days ago', is_live: 0, ended_at: at(t - 5 * 3600 * 1000) };
     streams[41] = { id: 41, user_id: 1, title: 'An hour ago', is_live: 0, ended_at: at(t - 3600 * 1000) };
@@ -90,7 +90,7 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     r = await late.announce({ id: 941, stream_id: 41, visibility: 'public', duration_seconds: 4000 });
     assert.ok(r.posted.includes('channel'), 'ready an hour after the stream: said');
     r = await late.announce({ id: 942, stream_id: 42, visibility: 'public', duration_seconds: 4000 });
-    assert.ok(r.posted.includes('channel'), 'a part ready while the stream is live: said');
+    assert.deepStrictEqual([r.posted, r.why], [[], 'stream still live'], 'a part ready while the stream is live waits for its close');
 
     // Continuity plan: one saved-broadcast card per broadcast recording, not one per part; the card waits for the
     // last part and carries the whole recording's length, first part's URL and the resumed count.
@@ -160,6 +160,34 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
             recording: { id: 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7X', state: 'closed', vod_id: 901, duration_ms: 300_000, parts: [{ seq: 1, vod_id: 901, start_ms: 0, duration_ms: 300_000 }] } });
         assert.strictEqual(r.posted[0], 'channel');
         assert.strictEqual(recSent[recSent.length - (r.posted.includes('global') ? 2 : 1)].key, 'vod:link:rec:med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7X');
+
+        // A first VOD-ready during reconnect grace has no joined recording yet; it must not post standalone and then
+        // let the closed two-part recording post a second card.
+        streams[52] = { id: 52, user_id: 1, title: 'Reconnect', is_live: 1 };
+        const lateRecId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7Z';
+        const reconnectSent = [];
+        const reconnectKeys = new Set();
+        let reconnectDetail = null;
+        const reconnectNotify = createVodNotify({ db, recordingOf: async () => reconnectDetail,
+            deliver: async (b) => { if (reconnectKeys.has(b.key)) return null; reconnectKeys.add(b.key); reconnectSent.push(b); return reconnectSent.length; },
+            now: () => t, log: { warn() {} } });
+        r = await reconnectNotify.announce({ id: 960, stream_id: 52, visibility: 'public', title: 'Reconnect', duration_seconds: 180 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'stream still live'], 'first VOD-ready during reconnect grace posts no standalone card');
+        assert.strictEqual(reconnectSent.length, 0);
+        streams[52].is_live = 0;
+        reconnectDetail = { id: 960 + 1, recording: {
+            id: lateRecId, key: 'stream:52', state: 'closed', vod_id: 960, duration_ms: 540_000,
+            parts: [{ seq: 1, vod_id: 960, start_ms: 0, duration_ms: 180_000 }, { seq: 2, vod_id: 961, start_ms: 180_000, duration_ms: 360_000 }],
+            this_part: { seq: 2, vod_id: 961, start_ms: 180_000, duration_ms: 360_000 },
+        } };
+        r = await reconnectNotify.announce({ id: 961, stream_id: 52, visibility: 'public', title: 'Reconnect', duration_seconds: 180 });
+        assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the closed two-part recording posts the one card');
+        assert.strictEqual(reconnectSent.length, 2);
+        assert.strictEqual(reconnectSent[0].key, `vod:link:rec:${lateRecId}`);
+        assert.deepStrictEqual([reconnectSent[0].metadata.parts, reconnectSent[0].metadata.resumed, reconnectSent[0].metadata.duration], [2, 1, 540]);
+        r = await reconnectNotify.announce({ id: 961, stream_id: 52, visibility: 'public', title: 'Reconnect', duration_seconds: 180 });
+        assert.deepStrictEqual(r.posted, [], 'repeating the close notice is deduped by the recording key');
+        assert.strictEqual(reconnectSent.length, 2);
     }
 
     assert.deepStrictEqual([length(125), length(3600), length(59)], ['2 min', '1h 00m', '1 min']);

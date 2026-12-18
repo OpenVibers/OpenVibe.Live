@@ -48,6 +48,14 @@ function createVodNotify({ db, deliver, recordingOf = null, base = 'https://open
         } catch { return null; }
     }
 
+    /** How many distinct recorded parts Live's stream history knows for this stream. */
+    async function logicalPartCount(streamId) {
+        try {
+            const { parts } = await require('../streaming/stream-history').forStream(Number(streamId));
+            return new Set((parts || []).map((p) => Number(p.vod_id)).filter((id) => Number.isSafeInteger(id) && id > 0)).size;
+        } catch { return 0; }
+    }
+
     /** → { posted: ['channel', 'global'?], why? } */
     async function announce(data) {
         const vodId = Number(data && data.id);
@@ -62,12 +70,16 @@ function createVodNotify({ db, deliver, recordingOf = null, base = 'https://open
             return { posted: [], why: `late: the stream ended ${Math.round((now() - endedAt) / 3600000)} h before it was ready` };
         }
         // One card per broadcast recording, not per recording part (continuity plan: one chat card). Wait for the
-        // authoritative end: Media closes the recording (no more parts) or the stream has ended and this is the last
-        // known part. A one-part recording that grows to two must not post its short first part under the recording's
-        // dedupe key, because Chat drops the later full card as a duplicate.
+        // authoritative end: Media closes the joined recording (no more parts), or the stream has ended with no
+        // multi-part recording still to close. A first VOD-ready during reconnect grace has no joined recording yet;
+        // posting it standalone would make a second card when the closed recording arrives from recordings.sync close.
         const rec = await recordingFor(vodId, data);
         const parts = rec && Array.isArray(rec.parts) ? rec.parts : [];
         const thisPart = rec && rec.this_part && typeof rec.this_part === 'object' ? rec.this_part : null;
+        if (!rec) {
+            if (stream.is_live) return { posted: [], why: 'stream still live' };
+            if (await logicalPartCount(stream.id) > 1) return { posted: [], why: 'recording not closed yet' };
+        }
         const lastKnown = !thisPart || Number(thisPart.seq) >= parts.length;
         const finalized = rec && (rec.state === 'closed' || (!stream.is_live && lastKnown));
         if (rec && parts.length > 0 && !finalized) {
