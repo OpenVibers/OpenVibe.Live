@@ -10031,3 +10031,14 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 
 /* Task 121 (12-16): modal close targets are 44 px on touch (#2325). */
 @media (pointer: coarse) { .modal-close { display: grid; place-items: center; width: 44px; height: 44px; top: 4px; right: 8px; padding: 0; } }
+
+/* S4 (12-17): while the phone chat sheet is open it owns the screen down to the bottom nav; the page footer is not
+   shown behind it, and the sheet grows to the app bar so the chat list reaches the composer. */
+@media (max-width: 1180px) and (orientation: portrait) {
+  body.mobile-chat-visible .chat-sidebar.mobile-chat-open {
+    height: calc(100dvh - var(--navbar-h, 56px) - var(--ovnav-appbar-h, 0px));
+    max-height: none;
+    bottom: var(--ovnav-appbar-h, 0px) !important;
+    transform: none !important;
+  }
+}
