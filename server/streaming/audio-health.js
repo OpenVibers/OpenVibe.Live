@@ -371,12 +371,21 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         const ambiguousPending = () => {
             if (state.get(stream.id) !== s && !otherToldStream(stream.user_id, stream.id)) settleMine();
         };
+        // Uncertainty is sticky across retries (08:21): if ANY attempt came back
+        // ambiguous, a later definite-looking refusal still cannot prove the first
+        // write did not commit -- the legacy fallback stays off for this episode.
+        let sawAmbiguous = false;
         const onAmbiguous = (retriesLeft) => {
+            sawAmbiguous = true;
             if (state.get(stream.id) !== s) { ambiguousPending(); return; }
+            // Mic Off vetoes a resend (08:21) -- but a late-landed write still gets
+            // reconciled by settle, not abandoned.
+            if (s.micOff) { settleMine(); return; }
             if (!s.told || retriesLeft <= 0) return;
             const delay = retryDelays[Math.min(retryDelays.length - retriesLeft, retryDelays.length - 1)] || 0;
             s.retryTimer = setTimeout(() => {
                 if (state.get(stream.id) !== s || !s.told) return;
+                if (s.micOff) { settleMine(); return; }
                 attemptSend(retriesLeft - 1);
             }, delay);
             if (s.retryTimer.unref) s.retryTimer.unref();
@@ -388,10 +397,10 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             try { attempt = sendUpsert(payload); } catch (err) { syncFailed = true; attempt = Promise.reject(err); }
             Promise.resolve(attempt).then((r) => {
                 if (r === 'unknown') { onAmbiguous(retriesLeft); return; }
-                if (r === false) { legacyAttempt(false); return; }
+                if (r === false) { if (!sawAmbiguous) legacyAttempt(false); else ambiguousPending(); return; }
                 clearSendPending(stream.user_id);
                 noteWarned(stream.id, stream.user_id, at);
-            }, (err) => { if (syncFailed || (err && err.syncThrow)) legacyAttempt(false); else onAmbiguous(retriesLeft); }).catch(() => {});
+            }, (err) => { if (syncFailed || (err && err.syncThrow)) { if (!sawAmbiguous) legacyAttempt(false); else ambiguousPending(); } else onAmbiguous(retriesLeft); }).catch(() => {});
         };
         attemptSend(retryDelays.length);
     }

@@ -503,6 +503,32 @@ const segments = (from, to, file, t0, stream, notify) => {
         const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
         assert.ok(store.warned && store.warned[9661], 'still-silent stream keeps its warned marker pending reconcile');
     }
+    // Uncertainty survives a later refusal (08:21): unknown then false on the retry --
+    // the first write may have committed, so still no legacy bell beside it.
+    {
+        health._reset();
+        let attempts = 0; const legacy = [];
+        const seq = ['unknown', false];
+        const opts = { upsert: async () => seq[Math.min(attempts++, seq.length - 1)], legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: resolveLog, retryDelays: [0, 0] };
+        await runSilent({ id: 9671, user_id: 796, protocol: 'rtmp' }, opts);
+        for (let i = 0; i < 40 && attempts < 2; i++) { await flush(); await new Promise((r) => setTimeout(r, 5)); }
+        assert.strictEqual(attempts, 2, 'the retry ran');
+        assert.strictEqual(legacy.length, 0, 'no legacy bell: the followed-up refusal cannot undo the ambiguity');
+    }
+    // Mic Off after the timeout vetoes the retry send but keeps the reconcile (08:21).
+    {
+        health._reset();
+        let attempts = 0; const legacy = [];
+        let settles = 0;
+        const opts = { upsert: async () => { attempts++; return 'unknown'; }, legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: async () => { settles++; return true; }, retryDelays: [25, 25] };
+        await runSilent({ id: 9681, user_id: 797, protocol: 'rtmp' }, opts);
+        health.setMic(9681, 'off', 797);
+        await new Promise((r) => setTimeout(r, 80));
+        await flush(); await flush();
+        assert.strictEqual(attempts, 1, 'no resend after Mic Off');
+        assert.strictEqual(legacy.length, 0, 'no legacy bell');
+        assert.ok(settles >= 1, 'the late write is still reconciled by settle');
+    }
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
 }
