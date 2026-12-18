@@ -118,6 +118,11 @@ function drainPendingSettles({ resolve = null } = {}) { retryPendingSettles(reso
 function settleKeyedRow(userId, key, fn, payload) {
     if (_settleInFlight.has(userId)) return false;
     _settleInFlight.add(userId);
+    // Persist the intent BEFORE the request leaves (06:26): the timeline job has
+    // already retired the spool, so a restart during this first resolve would
+    // otherwise lose the settlement entirely (the pending record used to be
+    // written only after a failure). Cleared only when the resolve lands.
+    queuePendingSettle(userId, key, fn, payload);
     let p;
     try { p = chained(key, fn, payload); } catch { _settleInFlight.delete(userId); queuePendingSettle(userId, key, fn, payload); return true; }
     Promise.resolve(p).then(

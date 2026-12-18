@@ -294,6 +294,27 @@ const segments = (from, to, file, t0, stream, notify) => {
         await flush();
         assert.strictEqual(settleAttempts, 2, 'the landed settle leaves the restarted queue');
     }
+    // Restart during the FIRST resolve request (06:26): the spool is already gone by
+    // then, so the intent must already be on disk -- persisted before the request
+    // leaves, cleared only on success.
+    {
+        health._reset();
+        let hangAttempts = 0;
+        const hangingResolve = async () => { hangAttempts++; return new Promise(() => {}); };
+        await silentRun({ id: 9360, user_id: 785, protocol: 'rtmp' }, { upsert: async () => true, resolve: hangingResolve }, t0);
+        assert.strictEqual(health.streamEnded(9360, { resolve: hangingResolve }), true, 'end issues the settle');
+        await flush();
+        assert.strictEqual(hangAttempts, 1, 'the first resolve is in flight');
+        const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.pending && store.pending[785], 'the settlement intent persisted BEFORE the request landed');
+        const audioPath = require.resolve('../server/streaming/audio-health');
+        delete require.cache[audioPath];
+        const restarted = require('../server/streaming/audio-health');
+        let okAttempts = 0;
+        restarted.drainPendingSettles({ resolve: async () => { okAttempts++; return true; } });
+        await flush();
+        assert.strictEqual(okAttempts, 1, 'a restart during the first resolve still settles from the persisted intent');
+    }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles
     // from the persisted warned map.
