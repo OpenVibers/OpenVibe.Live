@@ -51,7 +51,13 @@ async function publishSaved(streamId, media, stream, vodId, rec) {
     try {
         const vod = await media.getVod(vodId);
         if (!vod) return;
-        const detail = vod.recording && typeof vod.recording === 'object' ? vod.recording : null;
+        let detail = vod.recording && typeof vod.recording === 'object' ? vod.recording : null;
+        if (!rec && detail && detail.state !== 'closed' && typeof media.closeRecording === 'function') {
+            try {
+                const closed = await media.closeRecording(keyOf(streamId));
+                if (closed && closed.id) detail = { ...detail, ...closed, state: 'closed' };
+            } catch { /* the next durable close retries */ }
+        }
         const recording = rec ? {
             ...(detail || {}), ...rec, state: 'closed',
             ...(Array.isArray(rec.parts) && rec.parts.length ? { parts: rec.parts } : detail && Array.isArray(detail.parts) ? { parts: detail.parts } : {}),

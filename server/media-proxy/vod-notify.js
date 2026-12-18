@@ -80,8 +80,7 @@ function createVodNotify({ db, deliver, recordingOf = null, base = 'https://open
             if (stream.is_live) return { posted: [], why: 'stream still live' };
             if (await logicalPartCount(stream.id) > 1) return { posted: [], why: 'recording not closed yet' };
         }
-        const lastKnown = !thisPart || Number(thisPart.seq) >= parts.length;
-        const finalized = rec && (rec.state === 'closed' || (!stream.is_live && lastKnown));
+        const finalized = rec && rec.state === 'closed';
         if (rec && parts.length > 0 && !finalized) {
             const why = thisPart && Number(thisPart.seq) < parts.length ? 'recording part not last yet' : 'recording not finalized yet';
             return { posted: [], why };
