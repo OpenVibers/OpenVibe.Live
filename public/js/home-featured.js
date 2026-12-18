@@ -205,37 +205,42 @@
         li.className = `hf-chat-line${isNew ? ' is-new' : ''}`;
         li.dataset.msgId = String(m.id);
         li._sig = JSON.stringify([m.name, m.color, m.badges, m.text]);
+        const dot = document.createElement('span');
+        dot.className = 'hf-chat-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        const body = document.createElement('span');
+        body.className = 'hf-chat-body';
+        const meta = document.createElement('span');
+        meta.className = 'hf-chat-meta';
         const badges = document.createElement('span');
         badges.className = 'hf-chat-badges';
         for (const kind of (Array.isArray(m.badges) ? m.badges : [])) {
-            const meta = CHAT_BADGES[String(kind)];
-            if (!meta) continue;
+            const metaBadge = CHAT_BADGES[String(kind)];
+            if (!metaBadge) continue;
             const b = document.createElement('span');
             b.className = `hf-chat-badge hf-chat-badge--${String(kind).replace(/[^a-z0-9-]/gi, '')}`;
-            b.title = meta.label;
-            b.setAttribute('aria-label', meta.label);
+            b.title = metaBadge.label;
+            b.setAttribute('aria-label', metaBadge.label);
             b.setAttribute('role', 'img');
             const icon = document.createElement('i');
-            icon.setAttribute('data-ov-icon', meta.icon);
+            icon.setAttribute('data-ov-icon', metaBadge.icon);
             icon.setAttribute('aria-hidden', 'true');
             b.appendChild(icon);
             badges.appendChild(b);
         }
-        if (badges.childNodes.length) li.appendChild(badges);
+        if (badges.childNodes.length) meta.appendChild(badges);
         const name = document.createElement('span');
         name.className = 'hf-chat-name';
         name.textContent = String(m.name || 'Anon');
         const color = safeChatColor(m.color);
-        if (color) name.style.color = color;
-        li.appendChild(name);
-        const sep = document.createElement('span');
-        sep.className = 'hf-chat-sep';
-        sep.textContent = ':';
-        li.appendChild(sep);
+        if (color) { name.style.color = color; dot.style.background = color; }
+        meta.appendChild(name);
         const text = document.createElement('span');
         text.className = 'hf-chat-text';
         renderChatText(text, m.text, emotes);
-        li.appendChild(text);
+        body.append(meta, text);
+        // Name on its own small line above the message; the oldest lines are dropped by updateChatList/CSS, never names cut.
+        li.append(dot, body);
         return li;
     }
     async function loadPreviewEmotes(streamId) {
