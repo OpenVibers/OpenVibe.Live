@@ -5045,7 +5045,7 @@ function _prefsAudioApply() {
     const slider = document.getElementById('volume-slider');
     if (slider) slider.value = Math.round(volume * 100);
     const volBtn = document.getElementById('btn-volume');
-    if (volBtn) volBtn.innerHTML = `<i class="fa-solid fa-volume-${muted || volume === 0 ? 'xmark' : 'high'}"></i>`;
+    if (volBtn) volBtn.innerHTML = (muted || volume === 0) ? '<i class="fa-solid fa-volume-xmark"></i>' : '<i class="fa-solid fa-volume-high"></i>';
 }
 function _ensurePlayerPrefs() {
     if (window.OVPlayerPrefs || _ensurePlayerPrefs._loading) return;
