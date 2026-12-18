@@ -610,6 +610,126 @@ const path = require('path');
         engine.channelControl.delete(950);
     }
 
+    // A mute whose write commits while the refresh's commit re-read is held: the revision bump around the write
+    // rejects the stale 2-active snapshot, the retry reads the committed muted state and publishes 1 active.
+    {
+        const sid = 9617;
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (?, 950, ?, 'AI viewers revision commit read race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(sid, ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        const prevGet = settingsMod.getSettings, prevUpdate = settingsMod.updateSettings, prevRoster = roster.ensureRoster;
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        roster.ensureRoster = async () => bots.slice(0, 2);
+        const w = mkWorker(sid, bots.slice(0, 2));
+        engine.workers.set(sid, w);
+        await engine._syncAiViewerCount(w);
+        const readSnap = () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        let reads = 0, releaseLockRead = null, releaseCommitRead = null, holdNew = true;
+        const held = [];
+        settingsMod.getSettings = async () => {
+            const snap = readSnap();
+            reads++;
+            if (reads === 1) return await new Promise((resolve) => { releaseLockRead = () => resolve(snap); });
+            if (reads === 2) return snap;   // the refresh initial snapshot, before the mute write commits
+            if (reads === 3) return await new Promise((resolve) => { releaseCommitRead = () => resolve(snap); });
+            if (holdNew) return await new Promise((resolve) => { held.push({ snap, resolve }); });
+            return snap;
+        };
+        settingsMod.updateSettings = async (_id, patch) => {
+            runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] };
+            // Commit storage and release the held commit re-read before this write's promise continuation bumps the revision.
+            if (releaseCommitRead) { const fn = releaseCommitRead; releaseCommitRead = null; fn(); }
+        };
+        try {
+            const muting = engine.onModCommand(950, sid, ['mute', '@bot1'], {});
+            for (let i = 0; i < 50 && !releaseLockRead; i++) await new Promise((r) => setImmediate(r));
+            assert.ok(releaseLockRead, 'the mute command waits on its initial read');
+            const refreshing = engine.applyConfigForUser(950);
+            for (let i = 0; i < 50 && !releaseCommitRead; i++) await new Promise((r) => setImmediate(r));
+            assert.ok(releaseCommitRead, 'the refresh commit re-read is held');
+            releaseLockRead();
+            for (let i = 0; i < 50 && held.length < 2; i++) await new Promise((r) => setImmediate(r));
+            assert.ok(held.length >= 2, 'the refresh retry read and the mute post-commit read are held');
+            holdNew = false;
+            const commandFresh = held.pop();
+            for (const h of held) h.resolve(h.snap);
+            await refreshing;
+            assert.deepStrictEqual(w.settings.runtime.muted, ['bot1'], 'the refresh publishes the committed muted state, not the held stale snapshot');
+            assert.deepStrictEqual(engine.activeBots(w).map((x) => x.username), ['bot2'], 'only bot2 is active after the refresh');
+            const r1 = await db.get('SELECT ai_viewer_count FROM streams WHERE id = ?', [sid]);
+            assert.strictEqual(Number(r1.ai_viewer_count), 1, 'the saved count is 1 while the mute post-commit read is still held');
+            commandFresh.resolve(commandFresh.snap);
+            await muting;
+            assert.deepStrictEqual(w.settings.runtime.muted, ['bot1']);
+            const r2 = await db.get('SELECT ai_viewer_count FROM streams WHERE id = ?', [sid]);
+            assert.strictEqual(Number(r2.ai_viewer_count), 1, 'the saved count stays 1 after the older snapshot settles');
+        } finally {
+            settingsMod.getSettings = prevGet; settingsMod.updateSettings = prevUpdate; roster.ensureRoster = prevRoster;
+            engine.workers.delete(sid); engine.channelControl.delete(950);
+        }
+    }
+
+    // An older chat command's delayed post-commit snapshot cannot apply over a newer owner save: both bots stay
+    // muted in storage and on the worker, and the saved count stays 0.
+    {
+        const sid = 9618;
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (?, 950, ?, 'AI viewers owner save command race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(sid, ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        const prevGet = settingsMod.getSettings, prevUpdate = settingsMod.updateSettings, prevRoster = roster.ensureRoster;
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        roster.ensureRoster = async () => bots.slice(0, 2);
+        const w = mkWorker(sid, bots.slice(0, 2));
+        engine.workers.set(sid, w);
+        await engine._syncAiViewerCount(w);
+        const baseGet = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        let holdFresh = false, releaseFresh = null, freshSnap = null;
+        settingsMod.getSettings = async () => {
+            const snap = await baseGet();
+            if (holdFresh) {
+                holdFresh = false;
+                freshSnap = snap;
+                return await new Promise((resolve) => { releaseFresh = () => resolve(freshSnap); });
+            }
+            return snap;
+        };
+        settingsMod.updateSettings = async (_id, patch) => {
+            runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] };
+            holdFresh = true;   // the command's next read is its delayed post-commit snapshot
+        };
+        try {
+            const muting = engine.onModCommand(950, sid, ['mute', '@bot1'], {});
+            for (let i = 0; i < 50 && !releaseFresh; i++) await new Promise((r) => setImmediate(r));
+            assert.ok(releaseFresh, 'the older command post-commit read is held');
+            assert.deepStrictEqual(runtime.muted, ['bot1']);
+            // A newer owner save (routes PUT /config: begin/write/end, then applyConfigForUser) mutes both bots.
+            engine.beginSettingsWrite(950);
+            try {
+                await settingsMod.updateSettings(950, { runtime: { paused: false, muted: ['bot1', 'bot2'] } });
+            } finally {
+                engine.endSettingsWrite(950);
+            }
+            holdFresh = false;
+            await engine.applyConfigForUser(950);
+            assert.deepStrictEqual(w.settings.runtime.muted, ['bot1', 'bot2'], 'the owner save mutes both bots');
+            const before = await db.get('SELECT ai_viewer_count FROM streams WHERE id = ?', [sid]);
+            assert.strictEqual(Number(before.ai_viewer_count), 0, 'the owner save records zero active');
+            releaseFresh();
+            await muting;
+            assert.deepStrictEqual(w.settings.runtime.muted, ['bot1', 'bot2'], 'the older command never applies its stale snapshot over the owner save');
+            assert.deepStrictEqual(engine.activeBots(w), [], 'both bots stay muted');
+            const after = await db.get('SELECT ai_viewer_count FROM streams WHERE id = ?', [sid]);
+            assert.strictEqual(Number(after.ai_viewer_count), 0, 'the saved count stays zero with both bots muted');
+        } finally {
+            settingsMod.getSettings = prevGet; settingsMod.updateSettings = prevUpdate; roster.ensureRoster = prevRoster;
+            engine.workers.delete(sid); engine.channelControl.delete(950);
+        }
+    }
+
     // An old worker generation cannot overwrite the current worker's count or leave a bogus peak.
     const oldWorker = mkWorker(9608, bots.slice(0, 2)); oldWorker.generation = 1;
     const currentWorker = mkWorker(9608, bots.slice(0, 1)); currentWorker.generation = 2;

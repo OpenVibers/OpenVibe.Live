@@ -378,13 +378,16 @@ class AiViewersEngineV3 {
         const seqBefore = ctrlBefore ? ctrlBefore.seq : 0;
         const pendingBefore = ctrlBefore ? ctrlBefore.pending : 0;
         const writtenBefore = ctrlBefore ? (ctrlBefore.written || 0) : 0;
+        const writingBefore = ctrlBefore ? (ctrlBefore.writing || 0) : 0;
         const cfg = await db.getChannelAiConfig(userId);
         if (!current()) return;
         const settings = await settingsMod.getSettings(userId, cfg);
         if (!settings || !current()) return;
-        // A refresh reading stale settings must not overwrite an owner pause/resume intent or a command in flight.
+        // A refresh reading stale settings must not overwrite an owner pause/resume intent, a command in flight or
+        // a completed settings write.
         const ctrl = this._control(uid);
-        if (ctrl.pending === 0 && pendingBefore === 0 && ctrl.seq === seqBefore) {
+        if (ctrl.pending === 0 && pendingBefore === 0 && ctrl.seq === seqBefore
+            && (ctrl.written || 0) === writtenBefore && writingBefore === 0 && (ctrl.writing || 0) === 0) {
             ctrl.paused = !!(settings.runtime && settings.runtime.paused);
         }
         const live = await (async () => { try { return await db.getLiveStreamsByUserId(userId) || []; } catch { return []; } })();
@@ -409,10 +412,14 @@ class AiViewersEngineV3 {
             if (w.stopped) continue;
             let commitBase = settings;
             const ctrlCommit = this._control(uid);
-            if (ctrlCommit.seq !== seqBefore || ctrlCommit.pending > 0 || pendingBefore > 0 || (ctrlCommit.written || 0) !== writtenBefore) {
-                // Fence on completed settings writes (not command starts): a mute/unmute or owner save whose write
-                // finishes while this read is in flight makes the snapshot stale, so read again. A failed read or
-                // repeated invalidation never applies an old snapshot over the newer runtime.
+            const fenced = ctrlCommit.seq !== seqBefore || ctrlCommit.pending > 0 || pendingBefore > 0
+                || (ctrlCommit.written || 0) !== writtenBefore || (ctrlCommit.writing || 0) > 0 || writingBefore > 0;
+            let freshCommit = !fenced;
+            if (fenced) {
+                // Fence on the shared settings revision: a mute/unmute or owner save starts and completes its write
+                // under the same revision that worker updates advance, so a snapshot read while a write is in flight
+                // or after its commit is never applied. A failed read or repeated invalidation keeps the worker's
+                // newer runtime instead of reviving a stale mute list or overwriting the writer's newer state.
                 let latest = null;
                 for (let attempt = 0; attempt < 4; attempt++) {
                     const writtenRead = this._control(uid).written || 0;
@@ -420,15 +427,17 @@ class AiViewersEngineV3 {
                     try { read = await settingsMod.getSettings(userId); } catch { read = null; }
                     if (this.configGenerations.get(uid) !== generation) return;
                     if (w.stopped) break;
-                    if (read && (this._control(uid).written || 0) === writtenRead) { latest = read; break; }
+                    if (read && this._settingsStable(uid, writtenRead)) { latest = read; break; }
                 }
                 if (this.configGenerations.get(uid) !== generation) return;
                 if (w.stopped) continue;
                 if (latest) {
                     // The fresh persisted settings already include every completed write and newer owner save.
                     commitBase = latest;
+                    freshCommit = true;
                 } else {
-                    // No stable read: leave the worker's newer runtime intact instead of reviving a stale mute list.
+                    // No stable snapshot: keep the worker's newer runtime; the writer's own commit (or the next
+                    // refresh) owns the worker and its revision.
                     const workerRuntime = w.settings && w.settings.runtime;
                     commitBase = workerRuntime ? { ...settings, runtime: workerRuntime } : settings;
                 }
@@ -438,6 +447,8 @@ class AiViewersEngineV3 {
                 ? { ...commitBase, runtime: { ...(commitBase.runtime || {}), paused: true } }
                 : commitBase;
             w.cfg = cfg; w.settings = commitSettings; w.paused = pausedAtCommit; w.bots = nextBots;
+            // A fresh snapshot's worker update joins the shared revision; a fallback keeps the writer's revision intact.
+            if (freshCommit) this._noteWorkerUpdate(uid);
             await this._syncAiViewerCount(w);
             if (!current()) return;
             if (this.workers.get(sid) !== w || w.stopped) continue;   // a stop during the count write wins
@@ -455,10 +466,35 @@ class AiViewersEngineV3 {
         if (cfg.enabled && !killedAfter) for (const s of live) if (!this.workers.has(s.id)) this.startForStream(s).catch(() => {});
     }
     reloadForUser(userId) { return this.applyConfigForUser(userId); }
-    /** A settings write completed outside the command queue (owner save): bump the revision refreshes fence on. */
+    /** Start a settings write: advance the revision before storage changes and mark the write in flight. */
+    beginSettingsWrite(userId) {
+        const c = this._control(Number(userId));
+        c.written = (c.written || 0) + 1;
+        c.writing = (c.writing || 0) + 1;
+        return c.written;
+    }
+    /** Finish a settings write: another bump invalidates every read that overlapped the commit. */
+    endSettingsWrite(userId) {
+        const c = this._control(Number(userId));
+        if (c.writing > 0) c.writing--;
+        c.written = (c.written || 0) + 1;
+        return c.written;
+    }
+    /** A settings write completed outside the command queue: bump the shared revision. */
     noteSettingsWrite(userId) {
         const c = this._control(Number(userId));
         c.written = (c.written || 0) + 1;
+    }
+    /** A worker settings update joins the same revision so delayed command/refresh snapshots fence on it. */
+    _noteWorkerUpdate(userId) {
+        const c = this._control(Number(userId));
+        c.written = (c.written || 0) + 1;
+        return c.written;
+    }
+    /** Nothing changed the settings revision and no write is in flight. */
+    _settingsStable(userId, rev) {
+        const c = this._control(Number(userId));
+        return (c.written || 0) === rev && (c.writing || 0) === 0;
     }
 
     // ── Chat events (native, relayed, anon — everything public) ─
@@ -532,11 +568,20 @@ class AiViewersEngineV3 {
                 const settings = await settingsMod.getSettings(channelUserId);
                 const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
                 const save = async () => {
-                    await settingsMod.updateSettings(channelUserId, { runtime });
                     const ctrlNow = this._control(channelUserId);
-                    ctrlNow.written = (ctrlNow.written || 0) + 1;
+                    this.beginSettingsWrite(channelUserId);
+                    try {
+                        await settingsMod.updateSettings(channelUserId, { runtime });
+                    } finally {
+                        this.endSettingsWrite(channelUserId);
+                    }
+                    const myRev = ctrlNow.written || 0;
                     const fresh = await settingsMod.getSettings(channelUserId);
                     const ownStateWins = isPauseState && ctrlNow.seq === controlSeq;
+                    // Fence the post-commit snapshot and its worker update on the same revision as every settings
+                    // write: a newer owner save or command whose write started/completed while this read was in
+                    // flight owns the workers; applying this older view would reactivate muted bots.
+                    if (!this._settingsStable(channelUserId, myRev)) return;
                     if (ownStateWins) ctrlNow.paused = !!runtime.paused;
                     const pausedValue = ownStateWins ? !!runtime.paused : this._pausedNow(channelUserId, fresh);
                     const freshSettings = pausedValue && !(fresh.runtime && fresh.runtime.paused)
@@ -550,8 +595,10 @@ class AiViewersEngineV3 {
                         x.settings = freshSettings; x.paused = pausedValue; x.stable = null;
                         if (pausedValue && x.scheduler) x.scheduler.clear();
                     }
+                    const committedRev = this._noteWorkerUpdate(channelUserId);
                     for (const x of targets) {
                         if (controlSeq != null && this._control(channelUserId).seq !== controlSeq) break;
+                        if (!this._settingsStable(channelUserId, committedRev)) break;
                         await this._syncAiViewerCount(x);
                     }
                 };
