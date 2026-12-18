@@ -33,8 +33,8 @@ assert.ok(bytes < 60 * 1024, `embed scripts are ${bytes} bytes brotli`);
 let onMessage;
 const video = { muted: true, paused: true, play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; }, addEventListener() {} };
 const context = {
-    window: { __OV_EMBED_ORIGINS: ['https://openvibe.live'] }, parent: { postMessage() {} }, location: { pathname: '/embed/alice' },
-    document: { getElementById(id) { return id === 'video-element' ? video : { addEventListener() {}, click() {}, style: {}, set textContent(v) {}, set innerHTML(v) {} }; } },
+    window: {}, parent: { postMessage() {} }, location: { pathname: '/embed/alice' },
+    document: { getElementById(id) { return id === 'video-element' ? video : { getAttribute() { return '["https://openvibe.live"]'; }, addEventListener() {}, click() {}, style: {}, set textContent(v) {}, set innerHTML(v) {} }; } },
     addEventListener(type, fn) { if (type === 'message') onMessage = fn; }, setInterval() {}, fetch: async () => ({ ok: false }),
 };
 vm.runInNewContext(clientSource, context);
@@ -53,7 +53,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
     } };
     require.cache[egressPath] = { id: egressPath, filename: egressPath, loaded: true, exports: { fetchText: async () => ({ status: 200, text: JSON.stringify({ nav: [{ url: 'https://openvibe.live/' }, { url: 'https://openvibe.network/' }] }) }) } };
     const previousFetch = global.fetch;
-    const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers[k] = v; return this; }, status(n) { this.statusCode = n; return this; }, sendStatus(n) { this.statusCode = n; return this; }, type() { return this; }, send(body) { this.body = body; return this; } });
+    const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers[k] = v; return this; }, status(n) { this.statusCode = n; return this; }, sendStatus(n) { this.statusCode = n; return this; }, getHeader(k) { return this.headers[k]; }, setHeader(k, v) { this.headers[k] = v; }, type() { return this; }, send(body) { this.body = body; return this; } });
     const known = response();
     await embed.page({ params: { username: '@embedcheck' } }, known);
     assert.strictEqual(known.statusCode, 200, 'known channel route is served');
@@ -76,6 +76,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
         const elements = Object.fromEntries(['video-element', 'live', 'offline', 'gate', 'continue', 'video-container', 'btn-volume', 'btn-play-pause'].map((id) => [id, { hidden: false, style: {}, addEventListener() {}, click() {} }]));
         const listeners = {};
         const timers = [];
+        elements['video-container'].getAttribute = () => '["https://openvibe.live"]';
         Object.assign(elements['video-element'], {
             paused: true, readyState: 0,
             play() { this.paused = false; return Promise.resolve(); },
@@ -85,7 +86,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
         const sent = [];
         let message;
         const browser = {
-            window: { __OV_EMBED_ORIGINS: ['https://openvibe.live'] },
+            window: {},
             parent: { postMessage(data, target) { sent.push({ data, target }); } }, location: { pathname: '/embed/alice' },
             document: { getElementById(id) { return elements[id]; } }, addEventListener(type, fn) { if (type === 'message') message = fn; }, setInterval() {},
             fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedForceMuted }); },

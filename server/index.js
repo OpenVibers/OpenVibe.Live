@@ -76,26 +76,11 @@ const cookieParser = require('cookie-parser');
 const rateLimit = drill.enabled ? () => (req, res, next) => next() : require('express-rate-limit');
 const config = require('./config');
 const assets = require('./web/assets');
+const { sendDocument } = require('./web/document-response');
+const { applyStandaloneCsp, documentProfile } = require('./web/standalone-csp');
 const cache = require('openvibe-shared/cache-policy');
 // Starts the event-loop delay histogram at boot so the first diagnostics window is complete.
 require('./diagnostics');
-
-/**
- * Send an HTML document from public/ with its asset URLs content-versioned. Returns false when the
- * file does not exist so a caller can fall through. Documents are never cached (they name the asset
- * versions), unless the route already chose a stricter policy.
- */
-function sendDocument(res, relPath, urlPath) {
-    let doc = null;
-    try { doc = assets.document(relPath); } catch { doc = null; }
-    if (!doc) return false;
-    if (!res.getHeader('Cache-Control')) assets.setNoCache(res);
-    // The SPA shell carries only the assets of the route being opened (see public/features.json).
-    const html = relPath === 'index.html' ? assets.renderRoute(doc.html, urlPath || '/') : doc.html;
-    try { res.setHeader('Content-Security-Policy-Report-Only', assets.cspReportOnly(html)); } catch { /* */ }
-    res.type('html').send(html);
-    return true;
-}
 
 // Database
 const db = require('./db/database');
@@ -747,7 +732,10 @@ app.use((req, res, next) => {
 // a change still reaches every site within minutes.
 const LIVE_NOTIFY_CACHE = 'public, max-age=300, stale-while-revalidate=86400';
 app.use(express.static(assets.PUBLIC_DIR, { index: false, setHeaders: (res, filePath) => {
-    if (filePath.endsWith('.html')) noCacheHeaders(res);
+    if (filePath.endsWith('.html')) {
+        noCacheHeaders(res);
+        applyStandaloneCsp(res, documentProfile(path.relative(assets.PUBLIC_DIR, filePath)));
+    }
     else if (path.basename(filePath) === 'live-notify.js') res.setHeader('Cache-Control', LIVE_NOTIFY_CACHE);
 } }));
 

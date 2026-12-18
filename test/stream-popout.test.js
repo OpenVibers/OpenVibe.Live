@@ -19,13 +19,13 @@ require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: {
     },
 } };
 const embed = require('../server/streaming/channel-embed');
-const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers[k] = v; return this; }, sendStatus(n) { this.statusCode = n; return this; }, type() { return this; }, send(b) { this.body = b; return this; } });
+const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers[k] = v; return this; }, sendStatus(n) { this.statusCode = n; return this; }, getHeader(k) { return this.headers[k]; }, setHeader(k, v) { this.headers[k] = v; }, type() { return this; }, send(b) { this.body = b; return this; } });
 
 (async () => {
     const bySlug = response();
     await embed.popout({ params: { username: 'alex', slot: 'adeept' } }, bySlug);
     assert.strictEqual(bySlug.statusCode, 200);
-    assert.match(bySlug.body, /window\.__OV_POPOUT=\{"username":"alex","slotId":265,"label":"@alex\/adeept"\}/, 'the slot by its slug');
+    assert.match(bySlug.body, /data-ov-popout="\{&quot;username&quot;:&quot;alex&quot;,&quot;slotId&quot;:265,&quot;label&quot;:&quot;@alex\/adeept&quot;\}"/, 'the slot by its slug');
     assert.match(bySlug.body, /<title>Adeept · OpenVibe Live<\/title>/);
     const scripts = [...bySlug.body.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
     assert.deepStrictEqual(scripts, ['/js/dvr-time.js', '/js/stream-player.js', '/js/stream-popout.js'], 'the bar\'s time model, the player and the popout, no chat and no page script');
@@ -35,10 +35,10 @@ const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers
 
     const byNumber = response();
     await embed.popout({ params: { username: 'alex', slot: '265' } }, byNumber);
-    assert.match(byNumber.body, /"slotId":265/, 'the slot by its number');
+    assert.match(byNumber.body, /&quot;slotId&quot;:265/, 'the slot by its number');
     const channel = response();
     await embed.popout({ params: { username: 'alex' } }, channel);
-    assert.match(channel.body, /"slotId":null/, 'the channel: its live stream');
+    assert.match(channel.body, /&quot;slotId&quot;:null/, 'the channel: its live stream');
     for (const [params, why] of [[{ username: 'alex', slot: 'nope' }, 'no such slot'], [{ username: 'nobody1', slot: 'adeept' }, 'no such person'], [{ username: 'alex', slot: '../x' }, 'a bad slot']]) {
         const r = response();
         await embed.popout({ params }, r);
