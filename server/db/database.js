@@ -326,6 +326,29 @@ async function getLiveStreamsByUserId(userId) {
     `, [userId]);
 }
 
+/**
+ * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
+ * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
+ */
+async function getPublicLocalPlaybackStreamIds(streamIds) {
+    if (!streamIds.length) return [];
+    const marks = streamIds.map(() => '?').join(', ');
+    const rows = await all(`
+        SELECT s.id
+        FROM streams s
+        JOIN users u ON u.id = s.user_id
+        JOIN channels c ON c.id = s.channel_id AND c.user_id = s.user_id
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        WHERE s.id IN (${marks}) AND s.is_live = 1 AND s.protocol = 'webrtc' AND s.media_seen_at IS NOT NULL
+          AND u.is_banned = 0 AND s.is_nsfw = 0 AND c.force_nsfw = 0
+          AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
+               AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
+          AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
+    `, streamIds);
+    return rows.map(r => r.id);
+}
+
 /** The most viewers a stream ever had on one restream platform (12-16, the owner: viewers by destination),
  *  kept from every numeric platform count a live read saw. A null count keeps no row: nothing was ever seen. */
 async function recordDestinationPeak(streamId, platform, viewers) {
@@ -980,7 +1003,7 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
 }
 
 /** Read a stream's timeline, optionally filtered by kind and time window. */
-async function getTimeline(streamId, { kind = null, from = null, to = null, limit = 5000 } = {}) {
+async function getTimeline(streamId, { kind = null, from = null, to = null, limit = 5000, strict = false } = {}) {
     let sql = 'SELECT kind, start_sec, end_sec, text, label, confidence FROM stream_timeline_events WHERE stream_id = ?';
     const params = [streamId];
     if (kind) { sql += ' AND kind = ?'; params.push(kind); }
@@ -988,7 +1011,10 @@ async function getTimeline(streamId, { kind = null, from = null, to = null, limi
     if (to != null) { sql += ' AND start_sec <= ?'; params.push(Number(to)); }
     sql += ' ORDER BY start_sec ASC LIMIT ?';
     params.push(Math.max(1, Math.min(20000, limit)));
-    try { return await all(sql, params); } catch { return []; }
+    // strict (04:36): a failed SQL read THROWS instead of answering [] -- a caller
+    // whose retry bookkeeping reads [] as verified-empty (descriptions publish)
+    // must keep its retry owed on failure, never clear it as a completed empty.
+    try { return await all(sql, params); } catch (e) { if (strict) throw e; return []; }
 }
 
 /** Flat transcript text for a stream, speech rows only, in time order. */
@@ -1520,6 +1546,19 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
         'UPDATE managed_streams SET broadcast_settings = ?, updated_at = ov_now() WHERE id = ? AND user_id = ?',
         [json, managedStreamId, userId]
     );
+}
+
+/** The last device class recorded for a logical broadcast (Task AA): key is the show's live stream id. */
+async function getBroadcastDevice(broadcastKey) {
+    if (!broadcastKey) return null;
+    const row = await get('SELECT device FROM broadcast_device_state WHERE broadcast_key = ?', [String(broadcastKey)]);
+    return row && ['desktop', 'phone', 'tablet'].includes(row.device) ? row.device : null;
+}
+async function setBroadcastDevice(broadcastKey, device) {
+    if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
+    await run(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at) VALUES (?, ?, ov_now())
+        ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()`, [String(broadcastKey), device]);
+    return true;
 }
 
 async function countManagedStreamsByUser(userId) {
@@ -4071,12 +4110,13 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
+    getBroadcastDevice, setBroadcastDevice,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,

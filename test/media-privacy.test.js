@@ -81,7 +81,7 @@ async function check(name, fn) {
     media.createClip = async () => ({ id: 999, status: 'processing' });
     media.updateVod = async () => ({});
     // The object-id projection's resolver (M41): owning-tenant v2 reads by legacy ref.
-    const OBJECT_IDS = { 'legacy:live:vod:100': 'med_01M41V0D100ABJECT000000001', 'legacy:live:vod:101': 'med_01M41V0D101ABJECT000000002', 'legacy:live:vod:103': 'med_01M41V0D103ABJECT000000003', 'legacy:live:clip:200': 'med_01M41C11P200ABJECT00000004', 'legacy:live:clip:201': 'med_01M41C11P201ABJECT00000005' };
+    const OBJECT_IDS = { 'legacy:live:vod:100': 'med_01M41V0D100ABJECT000000001', 'legacy:live:vod:101': 'med_01M41V0D101ABJECT000000002', 'legacy:live:vod:102': 'med_01M41V0D102ABJECT000000006', 'legacy:live:vod:103': 'med_01M41V0D103ABJECT000000003', 'legacy:live:clip:200': 'med_01M41C11P200ABJECT00000004', 'legacy:live:clip:201': 'med_01M41C11P201ABJECT00000005' };
     let objectResolveFails = false;
     let objectHang = false;
     let lastObjectTimeoutMs = null;
@@ -92,6 +92,24 @@ async function check(name, fn) {
         const id = OBJECT_IDS[String(ref)];
         if (!id) throw missing('Object');
         return { id };
+    };
+    // Current Media access decision for the transcript source: the viewer is the forwarded Authorization token, and
+    // Media decides each exact legacy VOD object (not Live's legacy ownership fields).
+    const transcriptAccessCalls = [];
+    let transcriptAccessHook = null;
+    media.transcriptAccess = async (items, opts = {}) => {
+        const m = /^Bearer test-user-(\d+)$/.exec(String(opts.authorization || ''));
+        const viewer = m ? Number(m[1]) : null;
+        const round = transcriptAccessCalls.length + 1;
+        transcriptAccessCalls.push({ refs: items.map((it) => it.legacy_ref || it.object_id), auth: opts.authorization || null });
+        return items.map((it) => {
+            if (transcriptAccessHook) { const hooked = transcriptAccessHook(it, viewer, round); if (hooked) return hooked; }
+            const id = Number((/^legacy:live:vod:(\d+)$/.exec(it.legacy_ref || '') || [])[1] || 0);
+            const allowed = viewer === 3 || viewer === 6 || viewer === 1 ? [100, 101, 102].includes(id) : id === 100;
+            return allowed
+                ? { allowed: true, object_id: OBJECT_IDS[it.legacy_ref], app_id: 'live', kind: 'vod', legacy_ref: it.legacy_ref }
+                : { allowed: false };
+        });
     };
     media.updateClip = async () => ({});
     media.deleteClip = async () => ({});
@@ -125,7 +143,7 @@ async function check(name, fn) {
         return new Promise((resolve, reject) => {
             const data = body ? JSON.stringify(body) : null;
             const headers = { 'content-type': 'application/json', 'cf-connecting-ip': `10.0.0.${++ipSeq}` };
-            if (user) headers['x-test-user'] = String(user);
+            if (user) { headers['x-test-user'] = String(user); headers.authorization = `Bearer test-user-${user}`; }
             const req = http.request({ port: server.address().port, path: p, method, headers }, (res) => {
                 let text = '';
                 res.on('data', (c) => { text += c; });
@@ -338,10 +356,66 @@ async function check(name, fn) {
     });
 
     await check('batch transcripts leave private VODs out', async () => {
+        const before = transcriptAccessCalls.length;
         const r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100,101,102,999');
         assert.strictEqual(r.status, 200);
         assert.deepStrictEqual(Object.keys(r.json.transcripts), ['100']);
+        assert.strictEqual(r.json.transcripts['100'].object_id, 'med_01M41V0D100ABJECT000000001', 'the physical part carries the Media object id from its access decision');
+        assert.strictEqual(r.headers['cache-control'], 'private, no-store', 'the batch source is never shared by a cache');
         assert.ok(!/secret/.test(r.text));
+        assert.strictEqual(transcriptAccessCalls[before].auth, null, 'anonymous asks Media anonymously');
+        assert.deepStrictEqual(transcriptAccessCalls[before].refs, ['legacy:live:vod:100', 'legacy:live:vod:101', 'legacy:live:vod:102', 'legacy:live:vod:999']);
+    });
+
+    await check('batch transcripts: the verified owner and staff read private parts; others do not', async () => {
+        const owner = await call('GET', '/api/chat-ai/vod-transcripts?ids=100,101,102,999', 3);
+        assert.strictEqual(owner.status, 200);
+        assert.deepStrictEqual(Object.keys(owner.json.transcripts), ['100', '101', '102'], 'the forwarded viewer decision reaches Media for private parts');
+        assert.strictEqual(owner.json.transcripts['101'].object_id, 'med_01M41V0D101ABJECT000000002', 'each physical part keeps its own object id');
+        assert.deepStrictEqual(owner.json.transcripts['101'].segments.map((s) => s.text), ['secret words']);
+        assert.strictEqual(owner.headers['cache-control'], 'private, no-store', 'an owner-only transcript is never publicly cached');
+        assert.strictEqual(transcriptAccessCalls[transcriptAccessCalls.length - 1].auth, 'Bearer test-user-3', 'the caller Authorization reaches Media as the forwarded viewer');
+        const staff = await call('GET', '/api/chat-ai/vod-transcripts?ids=101', 6);
+        assert.deepStrictEqual(Object.keys(staff.json.transcripts), ['101'], 'staff allowed by Media read private transcripts');
+        const stranger = await call('GET', '/api/chat-ai/vod-transcripts?ids=100,101,102,999', 7);
+        assert.deepStrictEqual(Object.keys(stranger.json.transcripts), ['100'], 'another person still sees only the public part');
+        assert.ok(!/secret/.test(stranger.text));
+    });
+
+    await check('batch transcripts trust only the exact Media access decision (object id, kind, legacy ref)', async () => {
+        transcriptAccessHook = (it) => ({ allowed: true, object_id: OBJECT_IDS['legacy:live:vod:100'], app_id: 'live', kind: 'clip', legacy_ref: it.legacy_ref });
+        let r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
+        assert.deepStrictEqual(Object.keys(r.json.transcripts), [], 'a result for another kind is ignored');
+        transcriptAccessHook = (it) => ({ allowed: true, object_id: OBJECT_IDS['legacy:live:vod:101'], app_id: 'live', kind: 'vod', legacy_ref: it.legacy_ref });
+        r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
+        assert.deepStrictEqual(Object.keys(r.json.transcripts), [], 'a result for another physical object is ignored');
+        transcriptAccessHook = (it) => ({ allowed: true, object_id: OBJECT_IDS['legacy:live:vod:100'], app_id: 'live', kind: 'vod', legacy_ref: 'legacy:live:vod:101' });
+        r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
+        assert.deepStrictEqual(Object.keys(r.json.transcripts), [], 'a result for another legacy ref is ignored');
+        transcriptAccessHook = () => ({ allowed: false });
+        r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
+        assert.deepStrictEqual(Object.keys(r.json.transcripts), [], 'Media denial wins even for a legacy-public VOD');
+        transcriptAccessHook = null;
+        // Access withdrawn while the transcript data is being read is rechecked on the same source ids before responding.
+        let seenRounds = [];
+        transcriptAccessHook = (it, viewer, round) => {
+            if (it.legacy_ref !== 'legacy:live:vod:100') return undefined;
+            seenRounds.push(round);
+            return seenRounds.length === 1
+                ? { allowed: true, object_id: OBJECT_IDS['legacy:live:vod:100'], app_id: 'live', kind: 'vod', legacy_ref: it.legacy_ref }
+                : { allowed: false };
+        };
+        r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
+        assert.strictEqual(r.status, 200);
+        assert.deepStrictEqual(Object.keys(r.json.transcripts), [], 'a recheck denial withholds the transcript fetched earlier');
+        assert.ok(seenRounds.length >= 2, 'the source ids were authorized again before responding');
+        transcriptAccessHook = null;
+        const saved = media.transcriptAccess;
+        media.transcriptAccess = async () => { throw new media.MediaApiError('media down', 503); };
+        try {
+            r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100');
+            assert.strictEqual(r.status, 503, 'an unavailable Media decision fails closed');
+        } finally { media.transcriptAccess = saved; }
     });
 
     await check('/vod/:id and /clip/:id are OpenVibe.Video\'s pages: Live renders none of them, private or public', async () => {
