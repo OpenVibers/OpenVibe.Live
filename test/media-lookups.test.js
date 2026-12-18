@@ -184,6 +184,8 @@ async function check(name, fn) {
         created_at: day(30 - i), thumbnail_url: `https://media.test/t/${8001 + i}.jpg`, duration_seconds: len,
         ...(grouped ? { recording: { recording_id: 'rec_1', seq: i + 1, parts: n, start_ms: i * len * 1000, duration_ms: n * len * 1000, first_vod_id: 8001 } } : {}),
     }));
+    const joinedParts = (rows) => rows.map((r) => ({ vod_id: r.id }));
+    const replayFacts = (v) => [v.vod_id, v.vod_is_public, v.vod_thumbnail_url, v.vod_duration, v.vod_preview_url, v.vod_preview_webm_url];
     const withParts = async (rows, fn) => {
         VODS.push(...rows); lookups._resetCaches();
         try { return await fn(); } finally { VODS.splice(VODS.length - rows.length, rows.length); lookups._resetCaches(); }
@@ -207,7 +209,9 @@ async function check(name, fn) {
 
     await check('a warm parts list cannot lend the card another first VOD or recording’s duration', async () => {
         await withParts(partsOf(2, 20), async () => {
-            const joined = { id: 'rec_1', key: `stream:${SID}`, vod_id: 8001, duration_seconds: 79, hls_url: '/joined.m3u8' };
+            const joined = { id: 'rec_1', key: `stream:${SID}`, vod_id: 8001, duration_seconds: 79,
+                parts: joinedParts(partsOf(2, 20)), hls_url: '/joined.m3u8' };
+            await lookups.publicPartsForStreams([SID]);  // an old summary may still be used by other callers
             recordingAnswer = () => joined;
             const [warm] = await lookups.attachPublicVods([{ id: SID }]);
             assert.strictEqual(warm.vod_duration, 79);
@@ -216,13 +220,62 @@ async function check(name, fn) {
                 const [card] = await lookups.attachPublicVods([{ id: SID }]);
                 assert.deepStrictEqual([card.vod_id, card.vod_duration], [8001, 20]);
             }
-            assert.strictEqual(asked.filter((q) => q.kind === 'vods' && q.stream_id === SID).length, 1, 'the original list stayed warm');
+            assert.strictEqual(asked.filter((q) => q.kind === 'vods' && q.stream_id === SID).length, 6, 'every published replay was checked outside the warm cache');
         });
     });
 
+    await check('a warm public replay disappears after revocation, even with a tenant playlist', async () => {
+        const two = partsOf(2, 20).map((v) => ({ ...v, preview_url: '/preview.mp4', preview_webm_url: '/preview.webm' }));
+        await withParts(two, async () => {
+            const joined = { id: 'rec_1', key: `stream:${SID}`, vod_id: 8001, duration_seconds: 79, parts: joinedParts(two) };
+            recordingAnswer = () => ({ ...joined, hls_url: '/joined.m3u8' });
+            await lookups.publicPartsForStreams([SID]);
+            const [warm] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.ok(replayFacts(warm).every((v) => v !== null));
+            for (const visibility of ['private', 'unlisted']) {
+                two.forEach((v) => { v.visibility = visibility; });
+                recordingAnswer = () => ({ ...joined, hls_url: visibility === 'private' ? '/joined.m3u8?sig=private' : '/joined.m3u8' });
+                const checks = recordingAsked.length;
+                const [absent] = await lookups.attachPublicVods([{ id: SID }]);
+                assert.deepStrictEqual(replayFacts(absent), Array(6).fill(null));
+                assert.strictEqual(recordingAsked.length, checks, 'playlists cannot authorize an ineligible first part');
+            }
+            two[0].visibility = 'public';
+            const [partOnly] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.deepStrictEqual([partOnly.vod_id, partOnly.vod_duration], [8001, 20], 'a nonpublic second part cannot lend duration');
+            const saved = media.listVods;
+            media.listVods = async () => { throw new media.MediaApiError('Public authority unavailable', 0); };
+            try {
+                const [unverified] = await lookups.attachPublicVods([{ id: SID }]);
+                assert.deepStrictEqual(replayFacts(unverified), Array(6).fill(null));
+            } finally { media.listVods = saved; }
+        });
+    });
+
+    await check('the whole page shares one budget and cannot emit a late public list', async () => {
+        const saved = media.listVods;
+        let release, signal, calls = 0;
+        media.listVods = async (q, opts) => {
+            calls++;
+            signal = opts.signal;
+            return new Promise((resolve) => { release ||= resolve; });
+        };
+        try {
+            const ids = Array.from({ length: 12 }, (_, i) => ({ id: SID + i }));
+            const cards = await lookups.attachPublicVods(ids);
+            assert.strictEqual(calls, 6, 'no new calls start after the page deadline');
+            assert.strictEqual(signal.aborted, true, 'the same deadline cancels upstream auth and fetch');
+            assert.ok(cards.every((card) => replayFacts(card).every((v) => v === null)));
+            release({ vods: partsOf(2, 20) });
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.ok(cards.every((card) => replayFacts(card).every((v) => v === null)), 'late results are ignored');
+        } finally { media.listVods = saved; }
+    });
+
     await check('recording lookups for a page are bounded and retain the right duration for each card', async () => {
-        const rows = Array.from({ length: 14 }, (_, i) => ({ ...partsOf(2, 20)[0], stream_id: SID + i, id: 8001 + i,
-            recording: { recording_id: `rec_${i}`, parts: 2, first_vod_id: 8001 + i } }));
+        const ids = Array.from({ length: 14 }, (_, i) => ({ id: SID + i }));
+        const rows = ids.flatMap(({ id }, i) => partsOf(2, 20).map((v, j) => ({ ...v, stream_id: id, id: 8001 + i * 2 + j,
+            recording: { recording_id: `rec_${i}`, parts: 2, first_vod_id: 8001 + i * 2 } })));
         await withParts(rows, async () => {
             let active = 0, peak = 0;
             recordingAnswer = async (key) => {
@@ -230,11 +283,11 @@ async function check(name, fn) {
                 peak = Math.max(++active, peak);
                 await new Promise((resolve) => setImmediate(resolve));
                 active--;
-                return { key, id: `rec_${i}`, vod_id: 8001 + i, duration_seconds: 70 + i, hls_url: '/joined.m3u8' };
+                return { key, id: `rec_${i}`, vod_id: 8001 + i * 2, duration_seconds: 70 + i, parts: joinedParts(rows.slice(i * 2, i * 2 + 2)), hls_url: '/joined.m3u8' };
             };
-            const cards = await lookups.attachPublicVods(rows.map((r) => ({ id: r.stream_id })));
+            const cards = await lookups.attachPublicVods(ids);
             assert.ok(peak > 1 && peak <= 6, `peak recording reads: ${peak}`);
-            assert.deepStrictEqual(cards.map((c) => c.vod_duration), rows.map((_, i) => 70 + i));
+            assert.deepStrictEqual(cards.map((c) => c.vod_duration), ids.map((_, i) => 70 + i));
         });
     });
 
@@ -296,7 +349,7 @@ async function check(name, fn) {
         // 25 parts and a page of 20: asked newest first, part one is not on the page and the card would open part six.
         const many = partsOf(25, 20);
         await withParts(many, async () => {
-            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'closed', duration_ms: 499_000, duration_seconds: 499, vod_id: 8001,
+            recordingAnswer = (key) => ({ id: 'rec_1', key, state: 'closed', duration_ms: 499_000, duration_seconds: 499, vod_id: 8001, parts: joinedParts(many),
                 hls_url: 'https://media.test/o/rec_1/master.m3u8' });
             const [row] = await lookups.attachPublicVods([{ id: SID }]);
             const ask = asked.find((q) => q.kind === 'vods' && q.stream_id === SID);

@@ -42,5 +42,10 @@ const media = require('../server/media-client');
     await media.ingestStatus(7);
     assert.strictEqual(count('/vods/7/ingest'), 2, 'the ingest status is always asked');
 
+    const signal = new AbortController().signal;
+    await media.request('GET', '/vods', { query: { limit: 12 }, signal });
+    await media.request('GET', '/vods', { query: { limit: 12 }, signal });
+    assert.strictEqual(count('/vods?limit=12'), 6, 'a deadline-controlled read bypasses the shared result and the in-flight cache');
+
     console.log('media shared reads: one call for the same read, copies apart, writes forget, person reads and ingest never kept');
 })().catch((err) => { console.error(err); process.exit(1); });

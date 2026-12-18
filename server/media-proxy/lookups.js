@@ -127,61 +127,81 @@ async function publicVodsForStreams(streamIds, opts = {}) {
  * which getRecentStreams used to join from the local table. A public VOD or nothing: never the id
  * or thumbnail of a private or unlisted one.
  *
- * `vod_duration` is what the card's VOD really plays (playableSeconds): the first part's own length, or the whole
+ * `vod_duration` is what the card's VOD really plays: the first part's own length, or the whole
  * recording's once Media confirms it has joined the parts. Never the parts added up — a stream recorded in parts (a
  * reconnect, a camera switch, rolls the recording to a new part) opens its first part, which plays alone until then:
  * stream 3344 was 2:36 long, recorded as 0:58 + 0:07 + 0:24, and the card said 0:58 (12-17, the X8 audit).
  */
 async function attachPublicVods(streams) {
     const list = Array.isArray(streams) ? streams : [];
-    const parts = await module.exports.publicPartsForStreams(list.map((s) => s && s.id));
-    const firsts = list.map((s) => (parts.get(Number(s.id)) || [])[0] || null);
-    // A page of joined streams must not fan out one request per tile. Share one deadline across the pool.
-    const lengths = [];
-    const recordingDeadline = Date.now() + RECORDING_READ_MS;
-    await pool(list, 6, async (s, i) => {
-        lengths[i] = await playableSeconds(Number(s.id), firsts[i], recordingDeadline);
+    const ids = [...new Set(list.map((s) => Number(s.id)))];
+    const cards = new Map();
+    // Re-authorize every public card instead of trusting the parts cache, including Media client's shared reads.
+    // The entire page shares a budget, including a queue slot, auth, both upstream reads and the response body.
+    const deadline = Date.now() + RECORDING_READ_MS;
+    const ctrl = new AbortController();
+    const opts = () => {
+        const timeoutMs = deadline - Date.now();
+        return !ctrl.signal.aborted && timeoutMs > 0 ? { timeoutMs, signal: ctrl.signal } : null;
+    };
+    let timer;
+    const budget = new Promise((resolve) => {
+        timer = setTimeout(() => { ctrl.abort(); resolve(); }, RECORDING_READ_MS);
     });
-    list.forEach((s, i) => {
-        const v = firsts[i];
+    try {
+        await Promise.race([budget, pool(ids, 6, async (sid) => {
+            const firstOpts = opts();
+            if (!firstOpts) return;
+            let parts;
+            try { parts = await freshPublicParts(sid, 20, firstOpts); } catch { return; }
+            if (!opts() || !parts.length) return;
+            const first = parts[0];
+            const own = Number(first.duration_seconds ?? first.duration) || 0;
+            cards.set(sid, { first, seconds: own });
+            const summary = first.recording;
+            if (!summary || !(Number(summary.parts) > 1) || Number(summary.first_vod_id) !== Number(first.id) || !summary.recording_id) return;
+            const readOpts = opts();
+            if (!readOpts) return;
+            try {
+                const key = require('../streaming/recordings').keyOf(sid);
+                const whole = await media.getRecording(key, readOpts);
+                if (!opts() || !whole || whole.key !== key || whole.id !== summary.recording_id
+                    || Number(whole.vod_id) !== Number(first.id) || !whole.hls_url) return;
+                const joined = whole.parts;
+                if (!Array.isArray(joined) || joined.length < 2 || joined.length > 500 || Number(joined[0].vod_id) !== Number(first.id)) return;
+                // A tenant recording's playlist is not evidence of public visibility. Check all of its current
+                // part ids against Media's independent list of public, finished VODs; an oversized page fails closed.
+                const all = joined.length > 20 ? await freshPublicParts(sid, joined.length, opts()) : parts;
+                if (!opts()) return;
+                const eligible = new Set(all.map((v) => Number(v.id)));
+                if (!eligible.has(Number(first.id))) { cards.delete(sid); return; }
+                if (!joined.every((p) => eligible.has(Number(p.vod_id)))) return;
+                const seconds = Number(whole.duration_seconds ?? whole.duration_ms / 1000);
+                if (Number.isFinite(seconds) && seconds > 0) cards.set(sid, { first, seconds });
+            } catch { /* Recording not confirmed; keep the part's separately verified public metadata. */ }
+        })]);
+    } finally { clearTimeout(timer); }
+    for (const s of list) {
+        const card = cards.get(Number(s.id));
+        const v = card?.first;
         s.vod_id = v ? v.id : null;
         s.vod_is_public = v ? 1 : null;
         s.vod_thumbnail_url = v ? media.publicUrl(v.thumbnail_url) : null;
-        s.vod_duration = v ? lengths[i] : null;
+        s.vod_duration = card ? card.seconds : null;
         // The recording's six-second preview (Media's preview.make, ask 355), for the card's moving preview.
         s.vod_preview_url = v && v.preview_url ? media.publicUrl(v.preview_url) : null;
         s.vod_preview_webm_url = v && v.preview_webm_url ? media.publicUrl(v.preview_webm_url) : null;
-    });
+    }
     return list;
 }
 
 const RECORDING_READ_MS = 1500;
-/**
- * The seconds the card's VOD really plays: the first part's own length, or the whole recording's once Media confirms
- * that it plays whole.
- *
- * A stream recorded in parts is one video once Media has joined the parts, and the first part then plays all of them;
- * until then it plays alone. Media's own recording is the judge (GET /recordings/stream:<id>): it carries hls_url only
- * when every part is playable, and its length is the joined video's. The parts are never added up here — the card
- * opens the first part, so a sum is not what it plays before the join, and after it Media's own number is the one to
- * show (its parts' timelines, not their rows). A stream with one part, a part that is not the recording's first, a
- * recording that is not joined and a Media that does not answer all give the part's own length.
- */
-async function playableSeconds(streamId, part, deadline) {
-    if (!part) return null;
-    const own = Number(part.duration_seconds ?? part.duration) || 0;
-    const listed = part.recording;
-    if (!listed || !(Number(listed.parts) > 1) || Number(listed.first_vod_id) !== Number(part.id)) return own;
-    const left = deadline - Date.now();
-    if (left <= 0 || !listed.recording_id) return own;
-    try {
-        const key = require('../streaming/recordings').keyOf(streamId);
-        const whole = await media.getRecording(key, { timeoutMs: Math.min(RECORDING_READ_MS, left) });
-        // The parts list may be five minutes old. Joining, splitting or reordering can change which VOD plays whole.
-        if (!whole || whole.key !== key || whole.id !== listed.recording_id || Number(whole.vod_id) !== Number(part.id)) return own;
-        const len = Number(whole.duration_seconds ?? whole.duration_ms / 1000);
-        return whole.hls_url && Number.isFinite(len) && len > 0 ? len : own;
-    } catch { return own; }
+
+async function freshPublicParts(sid, limit, opts) {
+    if (!opts || !Number.isSafeInteger(sid) || sid <= 0) return [];
+    const list = await media.listVods({ stream_id: sid, limit, order: 'oldest', include_parts: 1 }, opts);
+    return rowsOf(list, 'vods').filter((v) => Number(v?.stream_id) === sid && isPublic(v) && finished(v))
+        .sort((a, b) => Number(a.id) - Number(b.id));
 }
 
 /**
