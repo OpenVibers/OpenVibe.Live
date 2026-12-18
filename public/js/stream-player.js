@@ -802,9 +802,16 @@ function _showCameraPausedNote() {
     container.appendChild(el);
 }
 
-/** The camera shows only black (12-12; VOD 6908): viewers are told it is the camera, not their player. */
-function _showCameraDarkNote() {
-    if (document.getElementById('camera-dark-note')) return;
+/**
+ * The camera or the screen share shows only black (12-12; VOD 6908): viewers are told what is black, and that it is not
+ * their player. `screen` is what the server says the picture is; a note that is already up takes the new words.
+ */
+function _showCameraDarkNote(screen) {
+    const text = screen
+        ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
+        : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    const shown = document.getElementById('camera-dark-note');
+    if (shown) { shown.querySelector('span').textContent = text; return; }
     const container = document.getElementById('video-container');
     if (!container) return;
     const el = document.createElement('div');
@@ -815,7 +822,7 @@ function _showCameraDarkNote() {
     icon.className = 'fa-solid fa-eye-slash';
     icon.setAttribute('aria-hidden', 'true');
     const words = document.createElement('span');
-    words.textContent = 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    words.textContent = text;
     el.append(icon, words);
     container.appendChild(el);
 }
@@ -1829,8 +1836,8 @@ async function initWebRTC(stream) {
                         _setSourceFlag('_sourcePaused', msg.paused);
                         break;
                     case 'picture-dark':
-                        // The streamer's camera shows only black (their studio's OVCapture.light, 12-12).
-                        if (msg.black) _showCameraDarkNote(); else _hideCameraDarkNote();
+                        // The streamer's camera or screen share shows only black (their studio's OVCapture.light, 12-12).
+                        if (msg.black) _showCameraDarkNote(msg.screen); else _hideCameraDarkNote();
                         _setSourceFlag('_sourceBlack', msg.black);
                         break;
                     case 'viewer-count':
@@ -1848,7 +1855,10 @@ async function initWebRTC(stream) {
                         _rewatchCount = 0; // source loss does not count as a retry failure
                         _updateStatus('Hang tight — reconnecting', {
                             phase: 'queue',
-                            detail: msg.reason === 'producer_removed'
+                            // Why the server says so: the stream has producers but none is healthy for viewers yet
+                            // (ingest_stale), or the source this viewer had dropped out after it was playing — its
+                            // producer went (producer_removed) or the studio's send transport went down (ingest_down).
+                            detail: msg.reason === 'producer_removed' || msg.reason === 'ingest_down'
                                 ? 'Stream source temporarily unavailable. The live source dropped out after it was already playing. Waiting for the broadcaster to publish again.'
                                 : 'Stream source temporarily unavailable. The server sees the stream, but it does not have a healthy live source for viewers yet.',
                             hint: 'Copy the playback log if this keeps looping so we can see whether the stall is before publish, during transport setup, or after media starts.',
@@ -1869,15 +1879,25 @@ async function initWebRTC(stream) {
                         }, 10000);
                         break;
                     case 'watch-queued':
-                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue.
+                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue, with the reason
+                        // (warming_up, awaiting_broadcaster, connecting, sfu_error).
                         // Stop the watch→offer timeout; we'll receive broadcaster-ready when ready.
-                        console.log('[Player] Watch queued — waiting for stream source to become available');
+                        console.log(`[Player] Watch queued (${msg.reason || 'no reason'}) — waiting for stream source to become available`);
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         _rewatchCount = 0;
-                        _updateStatus('Waiting for the stream', {
+                        // Nobody is sending to the stream: whatever the page says, it is not really live.
+                        const notLive = msg.reason === 'awaiting_broadcaster';
+                        // A no-source frame that carries no words of its own must not fall back to the stream-is-live
+                        // line under the Not-live heading (12-17): it says what the server says for that reason.
+                        const queueFallback = notLive
+                            ? 'This stream shows as live, but nobody is sending to it right now. It starts playing as soon as the streamer does.'
+                            : 'The stream is live, but the viewer path is still warming up and waiting for usable media.';
+                        _updateStatus(notLive ? 'Not live right now' : 'Waiting for the stream', {
                             phase: 'queue',
-                            detail: msg.detail || 'The stream is live, but the viewer path is still warming up and waiting for usable media.',
-                            hint: 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
+                            detail: msg.detail || queueFallback,
+                            hint: notLive
+                                ? 'The page keeps checking, and plays the stream as soon as the streamer starts sending.'
+                                : 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
                             showDiagnostics: true,
                         });
                         break;

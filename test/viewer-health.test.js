@@ -14,7 +14,7 @@
  *   E. The server: a freeze is one log line and one count, and the count reaches the metric.
  *   F. The server's keyframe asks: one per consumer every 1.5 s, what it answers when there is nothing to ask,
  *      how it reads the source, and what happens when a producer goes.
- *   G. The server's telemetry handler: one line per freeze, not one per sample.
+ *   G. The server's telemetry handler: one line per freeze, not one per sample, and the line says which browser froze.
  *   H. Behind another app: the ladder waits.
  *   I. A picture stuck on screen while frames decode.
  *   J. The source, not the viewer (12-16): a paused camera, a dead producer or a source that sends nothing is waited
@@ -263,6 +263,20 @@ check('A14 a fresh transport starts the grace again, and never delays its rebuil
     assert.equal(ladder.lastFreezeFresh, true);
     t += 2500;
     assert.equal(ladder.tick().action, 'rebuild', 'and the rebuild comes 8 s after the restart, as before');
+
+    // A first packet can arrive late. Its startup grace cannot move an existing stage-2 deadline.
+    ladder.freshTransport(2);
+    ladder.setConnected(true);
+    t += 6000;
+    ladder.markPackets();
+    t += 1999;
+    assert.equal(ladder.tick().reason, 'starting');
+    assert.equal(ladder.starting, true, 'telemetry agrees while the restart still has time');
+    assert.equal(ladder.freezeCount, 0);
+    t += 1;
+    assert.equal(ladder.tick().action, 'rebuild', 'first RTP at 6 s must not postpone the 8 s rebuild to 11 s');
+    assert.equal(ladder.starting, false, 'telemetry must not suppress the freeze after rebuild');
+    assert.equal(ladder.lastFreezeFresh, true);
 });
 
 // ── B: a frame that arrives ──────────────────────────────────────────────────────────────────────
@@ -770,9 +784,85 @@ const { WebSocket } = require('ws');
             assert.ok(freezeLines[0].includes('peer-4'));
             assert.ok(freezeLines[0].includes('video/H264'));
             assert.ok(freezeLines[0].includes('hold=none'), 'a freeze the viewer can fix says so');
+            assert.ok(freezeLines[0].includes('browser=unknown'), 'a client the server never saw connect has no browser to name');
             assert.equal(viewerHealth.streamFreezes(2833), 1);
         } finally {
             console.log = realLog;
+            viewerHealth.reset();
+        }
+    });
+
+    check('G1b a socket is named by its browser family and version, never by its whole User-Agent', () => {
+        const { socketBrowser } = viewerHealth;
+        assert.equal(socketBrowser('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'), 'chrome/131');
+        assert.equal(socketBrowser('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36'), 'chrome-android/157');
+        assert.equal(socketBrowser('Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0'), 'firefox/146');
+        assert.equal(socketBrowser('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1'), 'safari-ios/26');
+        assert.equal(socketBrowser('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15'), 'safari/17');
+        assert.equal(socketBrowser('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0'), 'edge/157');
+        assert.equal(socketBrowser('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36 EdgA/157.0.3810.82'), 'edge-android/157', 'Edge on Android is not Chrome');
+        assert.equal(socketBrowser('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 EdgiOS/157.0.3810.82 Mobile/15E148 Safari/605.1.15'), 'edge-ios/157', 'Edge on iOS is not Safari');
+        assert.equal(socketBrowser('node'), 'other', 'a client that is not a browser');
+        assert.equal(socketBrowser(''), 'none');
+        assert.equal(socketBrowser('   '), 'none');
+        assert.equal(socketBrowser(undefined), 'none', 'a socket that sends no User-Agent');
+    });
+
+    await checkAsync('G1c a viewer\'s socket says which browser it is, and its freeze line carries it', async () => {
+        const { EventEmitter } = require('events');
+        const db = require('../server/db/database');
+        const realGet = db.getStreamById;
+        const realLog = console.log;
+        const realWarn = console.warn;
+        const logged = [];
+        const sockets = [];
+        console.log = (...args) => { logged.push(args.join(' ')); };
+        console.warn = () => {};
+        try {
+            db.getStreamById = async (id) => ({ id, is_live: 1, user_id: 1, managed_stream_id: null });
+            const connect = async (streamId, ua) => {
+                const ws = new EventEmitter();
+                ws.readyState = WebSocket.OPEN;
+                ws.bufferedAmount = 0;
+                ws.send = () => {};
+                ws.ping = () => {};
+                ws.close = () => { ws.readyState = WebSocket.CLOSED; ws.emit('close'); };
+                sockets.push(ws);
+                const headers = ua ? { 'user-agent': ua } : {};
+                await broadcastServer.handleConnection(ws, {
+                    url: `/ws/broadcast?streamId=${streamId}&role=viewer`,
+                    headers,
+                    socket: { remoteAddress: '203.0.113.9' },
+                });
+                return ws;
+            };
+            const chrome = await connect(9101, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
+            const client = broadcastServer.clients.get(chrome);
+            assert.equal(client.browser, 'chrome/131', 'the socket is remembered by its browser family, not its whole User-Agent');
+            // Its picture freezes: the one line the server writes says which browser.
+            broadcastServer._handleSfuViewerTelemetry(chrome, client, { data: { framesDecoded: 40, packetsReceived: 400, codec: 'video/H264' } }, 1000);
+            broadcastServer._handleSfuViewerTelemetry(chrome, client, { data: { framesDecoded: 40, packetsReceived: 500, codec: 'video/H264' } }, 4000);
+            const lines = logged.filter((l) => l.includes('froze on stream 9101'));
+            assert.equal(lines.length, 1);
+            assert.ok(lines[0].includes('browser=chrome/131'), lines[0]);
+            assert.ok(!/Windows NT|AppleWebKit/.test(lines[0]), 'and not the whole User-Agent');
+            chrome.close();
+            // A socket that sends no User-Agent (an automated one) says so.
+            const script = await connect(9102, '');
+            const scriptClient = broadcastServer.clients.get(script);
+            assert.equal(scriptClient.browser, 'none');
+            broadcastServer._handleSfuViewerTelemetry(script, scriptClient, { data: { framesDecoded: 40, packetsReceived: 400, codec: 'video/H264' } }, 1000);
+            broadcastServer._handleSfuViewerTelemetry(script, scriptClient, { data: { framesDecoded: 40, packetsReceived: 500, codec: 'video/H264' } }, 4000);
+            const scriptLines = logged.filter((l) => l.includes('froze on stream 9102'));
+            assert.equal(scriptLines.length, 1);
+            assert.ok(scriptLines[0].includes('browser=none'), scriptLines[0]);
+        } finally {
+            for (const ws of sockets) { try { ws.close(); } catch { /* already closed */ } }
+            broadcastServer.rooms.delete(9101);
+            broadcastServer.rooms.delete(9102);
+            db.getStreamById = realGet;
+            console.log = realLog;
+            console.warn = realWarn;
             viewerHealth.reset();
         }
     });

@@ -45,7 +45,7 @@
         // the encoder, and a restart of the viewer's own making must not be fed by its own start-up (12-17: six of
         // the week's freezes began within 15 s of a fresh transport, because its first frame had not come 1.5 s
         // after its packets). This is how long it gets from its first video packet; a freeze that begins then is
-        // tagged, not hidden. Under the 8 s a restarted transport gets before a rebuild, so it never delays that.
+        // tagged, not hidden. After a restart this grace is capped by the existing rebuild deadline.
         firstFrameMs: 5000,
         telemetryMs: 5000,       // one telemetry message every five seconds
         pollMs: 1000,            // how often the decoder's numbers are read
@@ -109,6 +109,11 @@
         let firstPacketAt = null;     // when this transport's first video packet arrived (null until then)
         let lastFreezeFresh = false;  // the last freeze began before this transport showed a frame
 
+        // A late first packet cannot extend the deadline of a transport the ladder already restarted.
+        const inFirstFrameGrace = (at) => !hasFrame && firstPacketAt !== null
+            && at - firstPacketAt < th.firstFrameMs
+            && (stage < 2 || (stage === 2 && at - stageAt < rebuildAfterMs));
+
         const closeFreeze = (at) => {
             if (freezeStartedAt === null) return;
             freezeMs += Math.max(0, at - freezeStartedAt);
@@ -132,7 +137,7 @@
              * tick() waits on). The telemetry carries it, so the server does not count what the player is waiting out.
              */
             get starting() {
-                return connected && !held && !hasFrame && firstPacketAt !== null && now() - firstPacketAt < th.firstFrameMs;
+                return connected && !held && inFirstFrameGrace(now());
             },
             get stalledFor() { return now() - lastFrameAt; },
             get held() { return held; },
@@ -239,9 +244,8 @@
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor, reason: 'quiet' };
                 }
-                // A transport that has not shown a frame yet is starting: nothing is counted, asked, restarted or
-                // rebuilt until firstFrameMs after its first video packet.
-                if (!hasFrame && firstPacketAt !== null && t0 - firstPacketAt < th.firstFrameMs) {
+                // Suppress recovery only while both the first-frame grace and any existing rebuild budget last.
+                if (inFirstFrameGrace(t0)) {
                     return { action: 'none', stage, stalledFor, reason: 'starting' };
                 }
                 // A freeze lasts from the moment the picture stopped. The 2 s threshold is the
