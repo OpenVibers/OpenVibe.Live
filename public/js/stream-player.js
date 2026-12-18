@@ -3629,6 +3629,7 @@ function updateDVRUI() {
         if (container) container.classList.add('dvr-rewound');
     }
     _dvrGapPaint();
+    if (typeof _dvrMarkersPaint === 'function') _dvrMarkersPaint(m);
 }
 
 /**
@@ -3750,6 +3751,7 @@ async function _loadDvrFrames() {
         if (Array.isArray(body.markers)) {
             dvrState.markers = body.markers.filter((m) => m && Number.isFinite(+m.at_ms))
                 .map((m) => ({ at_ms: +m.at_ms, ...(m.kind ? { kind: String(m.kind) } : {}), ...(m.label || m.title ? { label: String(m.label || m.title) } : {}) }));
+            if (dvrState.active) updateDVRUI();
         }
         if (dvrState.frames && dvrState.frames.status === 'pending') _scheduleDvrFramesRetry(url);
         else if (dvrState.framesRetry && dvrState.framesRetry.url === url) dvrState.framesRetry = null;
@@ -3776,6 +3778,80 @@ function _dvrNearMarker(elapsedMs) {
         if (d <= 15000 && d < bestD) { bestD = d; best = m; }
     }
     return best;
+}
+
+/** Snapshot markers on the bar in stream seconds: on the recording object, watchable and outside gaps. */
+function _dvrMarkerRows(m) {
+    if (!Array.isArray(dvrState.markers) || !dvrState.markers.length) return [];
+    const base = dvrState.activeAt != null ? dvrState.activeAt : m.start;
+    const rows = [];
+    for (const marker of dvrState.markers) {
+        const atMs = Number(marker && marker.at_ms);
+        if (!Number.isFinite(atMs) || atMs < 0 || _dvrGapAt(atMs)) continue;
+        const streamSec = base + atMs / 1000;
+        if (streamSec < m.start || streamSec >= m.dvrEnd) continue;
+        rows.push({
+            at_ms: atMs, kind: marker.kind ? String(marker.kind) : '', label: marker.label ? String(marker.label) : '',
+            streamSec, fraction: m.fraction(streamSec),
+        });
+    }
+    rows.sort((a, b) => a.streamSec - b.streamSec || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+    return rows;
+}
+
+/** The previous/next highlight around the playhead (live edge while live; the playing part's clock while rewound). */
+function _dvrMarkerNav(m, rows) {
+    const video = document.getElementById('video-element');
+    const pos = dvrState.isLive ? m.live : m.at(dvrState.playingPart || null, video ? video.currentTime : 0);
+    let prev = null, next = null;
+    for (const row of rows) {
+        if (row.streamSec < pos - 0.25) prev = row;
+        else if (!next && row.streamSec > pos + 0.25) next = row;
+    }
+    return { prev, next };
+}
+
+/** One tap skips to the next/previous highlight on the bar; false when there is none in that direction. */
+function _dvrStepMarker(dir) {
+    if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return false;
+    const m = _dvrModel();
+    const rows = _dvrMarkerRows(m);
+    const target = _dvrMarkerNav(m, rows)[dir > 0 ? 'next' : 'prev'];
+    if (!target) return false;
+    _dvrSeekBar(target.streamSec - m.start);
+    return true;
+}
+
+function _dvrMarkersPaint(m) {
+    const rows = _dvrMarkerRows(m);
+    const nav = _dvrMarkerNav(m, rows);
+    const rail = document.getElementById('dvr-progress-markers');
+    if (rail) {
+        if (dvrState._mr !== dvrState.markers || (rail.children ? rail.children.length : 0) !== rows.length) {
+            dvrState._mr = dvrState.markers;
+            while (rail.firstChild) rail.removeChild(rail.firstChild);
+            for (const row of rows) {
+                const tick = document.createElement('span');
+                const kind = row.kind.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+                tick.className = 'dvr-marker' + (kind ? ' is-' + kind : '');
+                rail.appendChild(tick);
+            }
+        }
+        const ticks = rail.children || [];
+        for (let i = 0; i < rows.length && i < ticks.length; i++) ticks[i].style.left = (rows[i].fraction * 100) + '%';
+    }
+    const prev = document.getElementById('dvr-prev-marker');
+    const next = document.getElementById('dvr-next-marker');
+    if (prev) {
+        prev.hidden = !rows.length;
+        prev.disabled = !nav.prev;
+        prev.title = `Previous highlight${nav.prev && nav.prev.label ? ': ' + nav.prev.label : ''}`;
+    }
+    if (next) {
+        next.hidden = !rows.length;
+        next.disabled = !nav.next;
+        next.title = `Next highlight${nav.next && nav.next.label ? ': ' + nav.next.label : ''}`;
+    }
 }
 
 /**
@@ -3893,15 +3969,20 @@ function setupDVRSeek() {
     if (wrap._dvrListenersAttached) return;
     wrap._dvrListenersAttached = true;
 
-    // The wrap also holds the share button (a flex row): only pointer events on the bar track map to a position.
+    // The wrap also holds the share and highlight buttons (a flex row): only pointer events on the bar track map to a position.
     const shareBtn = document.getElementById('dvr-share-btn');
-    const onShareControl = (e) => !!(shareBtn && e && e.target && typeof e.target.closest === 'function' && e.target.closest('#dvr-share-btn'));
+    const onShareControl = (e) => !!(shareBtn && e && e.target && typeof e.target.closest === 'function'
+        && (e.target.closest('#dvr-share-btn') || e.target.closest('.dvr-step-btn')));
     if (shareBtn) {
         shareBtn.onclick = (e) => {
             if (e) { e.preventDefault(); e.stopPropagation(); }
             _dvrShareMoment(shareBtn);
         };
     }
+    const prevMoment = document.getElementById('dvr-prev-marker');
+    const nextMoment = document.getElementById('dvr-next-marker');
+    if (prevMoment) prevMoment.onclick = (e) => { if (e) { e.preventDefault(); e.stopPropagation(); } _dvrStepMarker(-1); };
+    if (nextMoment) nextMoment.onclick = (e) => { if (e) { e.preventDefault(); e.stopPropagation(); } _dvrStepMarker(1); };
     // The wrap's padding makes the bar easy to hit; where on the bar a press is, is measured on the bar itself (on the
     // wrap, a click at the drawn end of the bar was 12 px short of it: about 24 s on a 33-minute stream).
     const bar = document.getElementById('dvr-progress-bar');
@@ -4243,6 +4324,8 @@ function destroyDVR() {
     dvrState.clockChecked = false;
     dvrState.clockUnavailable = false;
     dvrState.momentUnavailable = null;
+    dvrState.markers = null;
+    dvrState._mr = null;
     dvrState.savedSrcObject = null;
     dvrState.savedLivePlayer = null;
     dvrState.seeking = false;
@@ -4259,10 +4342,16 @@ function destroyDVR() {
     const timeEl = document.getElementById('dvr-time-display');
     const liveBtn = document.getElementById('dvr-live-btn');
     const shareBtn = document.getElementById('dvr-share-btn');
+    const prevMoment = document.getElementById('dvr-prev-marker');
+    const nextMoment = document.getElementById('dvr-next-marker');
+    const rail = document.getElementById('dvr-progress-markers');
     if (wrap) { wrap.style.display = 'none'; wrap._dvrListenersAttached = false; }
     if (timeEl) timeEl.style.display = 'none';
     if (liveBtn) liveBtn.style.display = 'none';
     if (shareBtn) shareBtn.hidden = true;
+    if (prevMoment) { prevMoment.hidden = true; prevMoment.disabled = true; }
+    if (nextMoment) { nextMoment.hidden = true; nextMoment.disabled = true; }
+    if (rail) while (rail.firstChild) rail.removeChild(rail.firstChild);
 }
 
 /* ── Player controls ──────────────────────────────────────────── */
