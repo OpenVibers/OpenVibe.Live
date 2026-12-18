@@ -23,12 +23,15 @@ function placeUrl(platform, channelUrl) {
 
 /**
  * { total, places: [{ key, name, count, url }] }, OpenVibe first.
- *   native     the stream's own viewers on OpenVibe
+ *   native     the stream's own human viewers on OpenVibe
+ *   ai         the channel's running AI chat viewers (Task CO), listed beside OpenVibe as AI viewers
  *   rs         the RobotStreamer restream when it is on: { viewer_count, robot_id }
  *   platforms  restream-manager's breakdown for the slot: [{ platform, name, count, url }]
  */
-function viewerPlaces({ native = 0, rs = null, platforms = [] } = {}) {
+function viewerPlaces({ native = 0, rs = null, platforms = [], ai = 0 } = {}) {
     const places = [{ key: 'openvibe', name: NAMES.openvibe, count: count(native) || 0, url: null }];
+    const aiCount = count(ai) || 0;
+    if (aiCount > 0) places.push({ key: 'ai', name: 'AI viewers', count: aiCount, url: null });
     if (rs) {
         places.push({
             key: 'robotstreamer', name: NAMES.robotstreamer, count: count(rs.viewer_count) || 0,

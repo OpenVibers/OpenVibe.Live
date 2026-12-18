@@ -45,7 +45,9 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
                 ended_at: s.ended_at,
                 duration_seconds: s.duration_seconds,
                 peak_viewers: s.peak_viewers,
+                ai_peak_viewers: s.ai_peak_viewers || 0,
                 avg_viewers: s.avg_viewers ? Math.round(s.avg_viewers * 10) / 10 : null,
+                ai_avg_viewers: s.ai_avg_viewers ? Math.round(s.ai_avg_viewers * 10) / 10 : 0,
                 unique_chatters: s.unique_chatters,
                 total_messages: s.total_messages,
             })),
@@ -68,8 +70,8 @@ router.get('/channel/:username/streams', async (req, res) => {
 
         const streams = await db.all(`
             SELECT s.id, s.title, s.category, s.started_at, s.ended_at, s.duration_seconds,
-                   s.peak_viewers, s.viewer_count, s.thumbnail_url,
-                   sa.avg_viewers, sa.unique_chatters, sa.total_messages, sa.clips_created
+                   s.peak_viewers, s.ai_peak_viewers, s.viewer_count, s.thumbnail_url,
+                   sa.avg_viewers, sa.ai_avg_viewers, sa.unique_chatters, sa.total_messages, sa.clips_created
             FROM streams s
             LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
             WHERE s.user_id = ? AND s.duration_seconds > 0
@@ -126,6 +128,7 @@ router.get('/stream/:id', async (req, res) => {
                 ended_at: stream.ended_at,
                 duration_seconds: stream.duration_seconds,
                 peak_viewers: stream.peak_viewers,
+                ai_peak_viewers: stream.ai_peak_viewers || 0,
                 is_live: !!stream.is_live,
             },
             streamer: {
@@ -136,6 +139,8 @@ router.get('/stream/:id', async (req, res) => {
             analytics: analytics ? {
                 avg_viewers: Math.round((analytics.avg_viewers || 0) * 10) / 10,
                 peak_viewers: analytics.peak_viewers,
+                ai_avg_viewers: Math.round((analytics.ai_avg_viewers || 0) * 10) / 10,
+                ai_peak_viewers: analytics.ai_peak_viewers || 0,
                 unique_chatters: analytics.unique_chatters,
                 total_messages: analytics.total_messages,
                 total_watch_minutes: analytics.total_watch_minutes,
@@ -145,6 +150,7 @@ router.get('/stream/:id', async (req, res) => {
             viewer_chart: snapshots.map(s => ({
                 t: s.recorded_at,
                 v: s.viewer_count,
+                ai: s.ai_viewer_count || 0,
                 c: s.chat_messages_5m,
             })),
         });

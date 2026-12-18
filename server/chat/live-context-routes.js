@@ -305,7 +305,11 @@ function refreshChatTotals(streamId, now = Date.now()) {
 }
 effectsRouter.post('/viewer-snapshots', async (req, res) => {
     for (const s of (Array.isArray(req.body?.snapshots) ? req.body.snapshots : []).slice(0, 1000)) {
-        try { await db.insertViewerSnapshot(int(s.stream_id), Math.max(0, int(s.viewer_count)), Math.max(0, int(s.chat_messages_5m))); } catch { /* */ }
+        try {
+            const sid = int(s.stream_id);
+            const ai = require('../ai/viewers/engine').activeViewerCount(sid);
+            await db.insertViewerSnapshot(sid, Math.max(0, int(s.viewer_count)), Math.max(0, int(s.chat_messages_5m)), ai);
+        } catch { /* */ }
         refreshChatTotals(int(s.stream_id));
     }
     res.json({ ok: true });

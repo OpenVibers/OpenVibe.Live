@@ -572,6 +572,10 @@ button.viewer-badge {
 }
 button.viewer-badge:hover, button.viewer-badge[aria-expanded="true"] { background: rgba(255,255,255,0.14); color: #fff; }
 button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+/* Task CO: the running AI chat viewers are shown openly beside the live count. */
+.viewer-ai { font-size: .92em; font-weight: 600; color: rgba(255,255,255,.8); white-space: nowrap; }
+.viewer-ai[hidden] { display: none; }
+.ch-ai-count, .live-tab-ai { font-size: .9em; font-weight: 600; opacity: .85; }
 .dvr-progress-wrap:hover .dvr-progress-bar {
     height: 6px;
 }
