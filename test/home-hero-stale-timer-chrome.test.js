@@ -1,5 +1,5 @@
 'use strict';
-// Task BL (12-17): on the rendered home page, a slogan batch more than 10 minutes overdue hides the timer line
+// Task BL (12-17): on the rendered home page, a slogan batch more than 10 minutes overdue hides the timer copy
 // instead of sitting on "brewing fresh slogans…", and the old slogans keep rotating.
 const assert = require('assert');
 const fs = require('fs');
@@ -45,7 +45,7 @@ const SEED = `(async () => {
             const state = await p.evaluate(`(() => {
                 const t = document.getElementById('hero-slogan-timer');
                 const q = document.getElementById('hero-quip');
-                return { timer: !!t, hidden: t ? t.hidden : null, quip: q ? q.textContent : null };
+                return { timer: !!t, hidden: t ? t.getAttribute('aria-hidden') === 'true' : null, quip: q ? q.textContent : null };
             })()`);
             assert.ok(state.timer, 'the timer element rendered');
             assert.strictEqual(state.hidden, true, 'the timer line is hidden when the batch is more than 10 minutes overdue');
@@ -54,21 +54,22 @@ const SEED = `(async () => {
         }, { timeout: 20000 });
         const before = await p.evaluate(`(() => {
             const t = document.getElementById('hero-slogan-timer');
-            return { hidden: t.hidden, display: getComputedStyle(t).display, text: t.textContent, quip: document.getElementById('hero-quip').textContent };
+            return { hidden: t.getAttribute('aria-hidden') === 'true', visibility: getComputedStyle(t).visibility, height: t.getBoundingClientRect().height, text: t.textContent, quip: document.getElementById('hero-quip').textContent };
         })()`);
         assert.strictEqual(before.hidden, true);
-        assert.strictEqual(before.display, 'none', 'the hidden timer line takes no space');
-        assert.ok(!/brewing fresh slogans/i.test(before.text), 'no brewing line sits in the hidden timer');
+        assert.strictEqual(before.visibility, 'hidden', 'the inactive timer is not drawn');
+        assert.ok(before.height > 0, 'the silent timer slot still holds its layout');
+        assert.strictEqual(before.text, '', 'no stale copy or placeholder sits in the hidden timer');
         // The old slogans keep rotating while the timer is hidden (quips rotate every 5 s).
         await h.eventually(async () => {
             const now = await p.evaluate("document.getElementById('hero-quip').textContent");
             assert.notStrictEqual(now, before.quip, 'the old slogans keep rotating');
             assert.ok(/^Old quip /.test(now), 'the next old slogan is shown');
         }, { timeout: 9000 });
-        const after = await p.evaluate(`(() => { const t = document.getElementById('hero-slogan-timer'); return { hidden: t.hidden, quip: document.getElementById('hero-quip').textContent }; })()`);
+        const after = await p.evaluate(`(() => { const t = document.getElementById('hero-slogan-timer'); return { hidden: t.getAttribute('aria-hidden') === 'true', quip: document.getElementById('hero-quip').textContent }; })()`);
         assert.strictEqual(after.hidden, true, 'the timer stays hidden');
         assert.ok(/^Old quip /.test(after.quip || ''), 'the old quips are still the rotating set');
-        console.log('home-hero-stale-timer-chrome: stale next_at hides the timer line and old slogans keep rotating');
+        console.log('home-hero-stale-timer-chrome: stale next_at hides the timer copy and old slogans keep rotating');
     } finally {
         if (browser) await browser.close().catch(() => {});
         try { fs.rmSync(browserTmp, { recursive: true, force: true }); } catch { /* */ }

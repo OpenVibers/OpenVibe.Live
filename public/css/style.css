@@ -1151,6 +1151,9 @@ html[data-ov-motion=off] .hero-bg-layer.active{transform: scale(1.08)}
     display: grid; place-items: center; min-height: 2.6em;
     text-wrap: balance; overflow-wrap: break-word;
 }
+/* The authored span keeps the first-paint space when the generated span takes over. */
+.hero-tagline > span { grid-area: 1 / 1; }
+.hero-tagline .is-standby { visibility: hidden; }
 .hero-quip.visible { opacity: 0.92; transform: translateY(0); }
 /* keep the whole content column centered even when a card's nowrap text is wide */
 .hero-content { min-width: 0; max-width: min(860px, 92vw); margin: 0 auto; }

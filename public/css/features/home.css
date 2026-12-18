@@ -388,9 +388,10 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
    3.5:1 on the pale hero). */
 .hero-slogan-timer {
     margin: -14px 0 22px; font-size: .75rem; letter-spacing: 0.02em;
+    line-height: 1.5; min-block-size: 1.5em;
     color: var(--text-secondary);
 }
-.hero-slogan-timer[hidden] { display: none; }
+.hero-slogan-timer[aria-hidden="true"] { visibility: hidden; }
 
 @media (max-width: 640px) {
     .hero-stats { border-radius: 14px; }
