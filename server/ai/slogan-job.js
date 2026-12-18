@@ -20,7 +20,8 @@ const ai = require('./ai-analysis');
 // the moments job always fires first and the two never double-generate.
 const INTERVAL_MS = 7 * 60 * 60 * 1000;
 const TARGET = 20;                        // ~20 words + ~20 slogans per batch
-let _timer = null, _busy = false;
+let _timer = null, _busy = false, _skipLoggedAt = 0;
+const SKIP_LOG_MS = 60 * 60 * 1000;
 
 // The model has produced every wrong shape at least once: "live streaming for X", "for X",
 // "X live streaming", "X for live streaming". The hero prints "Live streaming for {X}", so X must
@@ -61,8 +62,19 @@ async function _loadPool() {
     return { audiences: [], quips: [], updated_at: 0, v: 0 };
 }
 
+// A due batch that cannot run (AI off or the daily cap reached) says why, at most once an hour: the job polls
+// every 5 min and a silent return left the hero stuck on "brewing fresh slogans…" with nothing in the logs (12-17).
+function _logSkip(reason) {
+    const now = Date.now();
+    if (_skipLoggedAt && now - _skipLoggedAt < SKIP_LOG_MS) return;
+    _skipLoggedAt = now;
+    console.log(`[Slogans] due batch skipped: ${reason}`);
+}
+
 async function tick() {
-    if (_busy || !await ai.isEnabled() || !await ai.withinBudget()) return;
+    if (_busy) return;
+    if (!await ai.isEnabled()) { _logSkip('AI is off'); return; }
+    if (!await ai.withinBudget()) { _logSkip('the daily AI budget is used up'); return; }
     _busy = true;
     try {
         // ── Global chat AI: overview + running memory + timeline ──
