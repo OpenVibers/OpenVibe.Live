@@ -39,6 +39,21 @@ var supported=false; window.addEventListener('message',function(e){if(e.data&&e.
         assert.strictEqual(after.path, '/@alex/irl');
         assert.strictEqual(after.navbars, 1, 'the top-level channel page has one navbar');
         await page.close();
-        console.log('chat-app-navigate-chrome: embedded navigation reaches the top-level channel page with one navbar');
+        // Broadcasting in this tab: the live link must not end the broadcast, and the person is told why.
+        const page2 = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+        await page2.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.OV_CHAT_APP_ORIGIN = ${JSON.stringify(srv.base)};` });
+        await page2.goto(srv.base + '/chat', { maxMs: 20000 });
+        await page2.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ const f=document.querySelector('.chat-app-frame iframe'); const a=f && f.contentDocument && f.contentDocument.getElementById('live-link'); if (a) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the embedded Chat page never rendered its Live link')); setTimeout(wait,50); }; wait(); })`);
+        await page2.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ const f=document.querySelector('.chat-app-frame iframe'); const w=f && f.contentWindow; if (w && w.supported) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the embedded page never heard the navigation capability')); setTimeout(wait,50); }; wait(); })`);
+        await page2.evaluate(`currentPage = 'broadcast'; true`);
+        const point2 = JSON.parse(await page2.evaluate(`(() => { const f=document.querySelector('.chat-app-frame iframe'); const a=f.contentDocument.getElementById('live-link'); const fr=f.getBoundingClientRect(), ar=a.getBoundingClientRect(); return JSON.stringify({ x: fr.left + ar.left + ar.width/2, y: fr.top + ar.top + ar.height/2 }); })()`));
+        await page2.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point2.x, y: point2.y, button: 'left', clickCount: 1 });
+        await page2.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point2.x, y: point2.y, button: 'left', clickCount: 1 });
+        await new Promise((r) => setTimeout(r, 400));
+        const blocked = JSON.parse(await page2.evaluate(`JSON.stringify({ path: location.pathname, toast: (document.querySelector('#toast-container .toast') || {}).textContent || '' })`));
+        assert.strictEqual(blocked.path, '/chat', 'a broadcast tab is not navigated away by the embedded link');
+        assert.match(blocked.toast, /You're live in this tab/, 'the person is told why');
+        await page2.close();
+        console.log('chat-app-navigate-chrome: embedded navigation reaches the top-level channel page with one navbar, and waits during a broadcast');
     } finally { if (browser) await browser.close(); if (srv && srv.close) srv.close(); tmp.cleanup(); fs.rmSync(dir, { recursive: true, force: true }); }
 })().then(() => process.exit(0)).catch((e) => { process.stderr.write(String(e.stack || e) + '\n'); process.exit(1); });
