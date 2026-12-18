@@ -141,7 +141,9 @@ const path = require('path');
     assert.ok(!/activeViewerCount/.test(read('server/integrations/powerchat-platform.js')), 'PowerChat keeps its single unlabeled count without AI until the receiver shows the breakdown');
     const dbSrc = read('server/db/database.js');
     assert.ok(/GREATEST\(viewers - COALESCE\(ai_viewers, 0\), 0\)/.test(dbSrc), 'home watch hours and busiest hour subtract the AI part from viewer samples');
-    assert.match(read('public/js/stats-nerds.js'), /total includes AI viewers \(up to \$\{exact\(d\.ai_peak/, 'Stats for Nerds names the AI part in its reading range');
+    assert.match(read('public/js/stats-nerds.js'), /total includes AI viewers \(AI average \$\{exact\(d\.ai_avg/, 'Stats for Nerds names the AI part in its reading range');
+    assert.match(read('public/js/stats-nerds.js'), /const nowAi = Number\(m\.ai\) > 0 \?/, 'Stats for Nerds shows current AI viewers even when recorded history has none');
+    assert.match(read('public/js/stats-nerds.js'), /const peakAi = peakAt && peakAt\.ai_peak/, 'Stats for Nerds takes AI at the same bucket as the total peak');
     assert.match(read('public/js/stats-nerds.js'), /includes AI: avg \$\{exact\(p\.ai_avg/, 'Stats for Nerds tooltips name the AI split per bucket');
     assert.match(read('server/db/database.js'), /ai_avg.*ai_peak|ai_peak.*ai_avg/s, 'the historical reading series carries the AI split');
 
@@ -261,6 +263,43 @@ const path = require('path');
     assert.ok(started && started.paused === true, 'a slot that started while paused registers paused');
     assert.strictEqual(engine.activeViewerCount(9599), 0, 'and does not count as active AI viewers');
     await engine.stopForStream(9599);
+
+    // An unavailable fresh settings read declines to start instead of registering stale viewers.
+    let failRead = 3;
+    let readCount = 0;
+    const setStubs = (fn) => { settingsMod.getSettings = fn; };
+    runtime.paused = false;
+    setStubs(async () => {
+        readCount++;
+        if (readCount >= failRead) throw new Error('settings unavailable');
+        return { runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 };
+    });
+    await engine.startForStream({ id: 9600, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    assert.strictEqual(engine.workers.has(9600), false, 'no worker registers when the final settings read fails');
+
+    // A fresh disabled config declines to start even if the first read saw it enabled.
+    let cfgCalls = 0;
+    db.getChannelAiConfig = async () => ({ enabled: ++cfgCalls === 1 });
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    await engine.startForStream({ id: 9601, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    assert.strictEqual(engine.workers.has(9601), false, 'no worker registers when the fresh config is disabled');
+
+    // A fresh roster size is honored (and a changed roster is what the worker carries).
+    const rosterSizes = [];
+    db.getChannelAiConfig = async () => ({ enabled: true });
+    let settingsCalls = 0;
+    settingsMod.getSettings = async () => {
+        settingsCalls++;
+        return { runtime: { paused: false, muted: [] }, slots: {}, roster_size: settingsCalls === 1 ? 1 : 3 };
+    };
+    roster.ensureRoster = async (_u, size) => { rosterSizes.push(size); return bots.slice(0, size); };
+    await engine.startForStream({ id: 9602, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    const fresh = engine.workers.get(9602);
+    assert.ok(fresh, 'the slot starts with the fresh roster');
+    assert.strictEqual(fresh.bots.length, 3, 'the worker uses the fresh roster size');
+    assert.strictEqual(rosterSizes[rosterSizes.length - 1], 3, 'the fresh roster lookup uses the fresh size');
+    await engine.stopForStream(9602);
+
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream; roster.ensureRoster = origEnsure;
     chatReads.channelMaxIdPeek = origPeek; chatReads.channelMaxId = origMax;
     runtime.paused = false;

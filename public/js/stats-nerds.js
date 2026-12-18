@@ -332,7 +332,11 @@
 
         if (d.kind === 'reading') {
             const unit = m.unit || '';
-            const aiNote = d.ai_peak != null && Number(d.ai_peak) > 0 ? ` · total includes AI viewers (up to ${exact(d.ai_peak, unit)} AI at peak)` : '';
+            const aiHist = d.ai_peak != null && Number(d.ai_peak) > 0;
+            const aiNow = Number(m.ai) > 0;
+            const aiNote = aiHist
+                ? ` · total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, AI max ${exact(d.ai_peak, unit)})`
+                : aiNow ? ` · current count includes ${exact(m.ai, unit)} AI viewers` : '';
             note.textContent = `Sampled every 5 minutes · ${d.bucket === 'hour' ? 'hourly' : 'daily'} ${state.view === 'peak' ? 'peaks' : 'averages'}${d.coverage < 100 ? ` · ${d.coverage}% of this range has samples` : ''}${aiNote}`;
         } else {
             note.textContent = `${d.source === 'media' ? 'From OpenVibe.Media · ' : ''}days in UTC`;
@@ -348,18 +352,21 @@
         if (d.kind === 'reading') {
             let peakAt = null;
             for (const p of d.points) if (p.peak != null && (peakAt == null || p.peak > peakAt.peak)) peakAt = p;
-            const aiOn = d.ai_peak != null && Number(d.ai_peak) > 0;
-            const nowAi = aiOn && Number(m.ai) > 0 ? el('span', 'sn-tile-sub', `· ${exact(m.ai, unit)} AI`) : null;
+            const aiHist = d.ai_peak != null && Number(d.ai_peak) > 0;
+            // Current AI viewers show even when the recorded range has no AI yet; the peak tile uses the AI part of the
+            // same bucket as the total peak, never another bucket's AI peak.
+            const nowAi = Number(m.ai) > 0 ? el('span', 'sn-tile-sub', `· ${exact(m.ai, unit)} AI`) : null;
+            const peakAi = peakAt && peakAt.ai_peak != null ? Number(peakAt.ai_peak) : 0;
             let peakExtra = null;
-            if (peakAt || aiOn) {
+            if (peakAt || peakAi > 0) {
                 const bits = [];
                 if (peakAt) bits.push(bucketLabel(peakAt));
-                if (aiOn) bits.push(`includes up to ${exact(d.ai_peak, unit)} AI`);
+                if (peakAi > 0) bits.push(`includes ${exact(peakAi, unit)} AI`);
                 peakExtra = el('span', 'sn-tile-sub', bits.join(' · '));
             }
             return [
                 ['Right now', exact(m.now, unit), nowAi],
-                [`Average · ${rangeName()}`, exact(d.avg, unit), aiOn ? el('span', 'sn-tile-sub', `includes avg ${exact(d.ai_avg, unit)} AI`) : null],
+                [`Average · ${rangeName()}`, exact(d.avg, unit), aiHist ? el('span', 'sn-tile-sub', `includes avg ${exact(d.ai_avg, unit)} AI`) : null],
                 ['Peak', exact(d.peak, unit), peakExtra],
             ];
         }
@@ -425,7 +432,7 @@
 
         const svg = svgEl('svg', { class: 'sn-svg', width: W, height: H, viewBox: `0 0 ${W} ${H}` });
         const unit = current().unit || '';
-        const aiNote = reading && d.ai_peak != null && Number(d.ai_peak) > 0 ? ` Includes AI viewers, up to ${exact(d.ai_peak, unit)} at peak.` : '';
+        const aiNote = reading && d.ai_peak != null && Number(d.ai_peak) > 0 ? ` Total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, AI maximum ${exact(d.ai_peak, unit)}).` : '';
         plot.setAttribute('aria-label', `${current().label}, ${rangeName()}: ${present.length ? `from ${fmt(present[0], unit)} to ${fmt(present[present.length - 1], unit)}, highest ${fmt(Math.max(...present), unit)}` : 'no data'}.${aiNote} Use the table view for every value.`);
 
         // Hairline grid on clean ticks, labels in the muted text colour.
