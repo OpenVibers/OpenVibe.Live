@@ -124,6 +124,7 @@ const path = require('path');
     assert.match(read('public/js/channel-embed.js'), /aiViewers/, 'embed state carries the AI viewers');
     assert.match(read('public/obs/viewers.html'), /· \$\{fmt\(ai\)\} AI/, 'OBS overlay shows the AI breakdown visibly');
     assert.match(read('public/js/app-home.js'), /includes up to \$\{aiPeak\} AI viewers/, 'home 24h chart names the AI viewers');
+    assert.match(read('public/js/app-home.js'), /hero-stat-ai[\s\S]*aiNow = Number\(d\.aiViewersNow\)/, 'home poll updates the visible AI split and disclosure');
     assert.ok(!/People watching over the last/.test(read('public/js/app-home.js')), 'home 24h chart no longer calls the AI-inclusive total people watching');
     assert.match(read('server/menu-card.js'), /ai_viewer_count/, 'menu card shows watching · N AI');
     assert.match(read('server/home/digest.js'), /ai_viewer_count/, 'digest shows · N AI');
@@ -181,18 +182,27 @@ const path = require('path');
     assert.strictEqual(engine.activeViewerCount(9500), 12, 'mute is channel-wide too');
     await engine.onModCommand(950, 9501, ['unmute', '@bot1'], {});
     assert.strictEqual(engine.activeViewerCount(9501), 4);
-    // A line already queued in either stream's scheduler is dropped on pause, and _post refuses a paused worker.
+    // A line already queued in either stream's scheduler is dropped on pause BEFORE any settings/DB await, and
+    // _post refuses a paused worker (even if a stale timer still fires).
     let cleared = 0;
     worker.scheduler.clear = () => { cleared++; };
     worker2.scheduler.clear = () => { cleared++; };
     let posted = 0;
     const origPost = poster.post;
     poster.post = async () => { posted++; return 1; };
-    await engine.onModCommand(950, 9501, ['pause'], {});
-    assert.strictEqual(cleared, 2, 'pause clears the pending scheduler of every stream of the channel');
-    await engine._post(worker, { bot: 'bot1', text: 'should not post', botRow: bots[0] });
-    await engine._post(worker2, { bot: 'bot1', text: 'should not post', botRow: bots[0] });
-    assert.strictEqual(posted, 0, 'a paused worker never posts a queued line');
+    let releaseWrite = null;
+    const origUpdate = settingsMod.updateSettings;
+    settingsMod.updateSettings = (_id, patch) => new Promise((resolve) => { releaseWrite = () => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] }; resolve(); }; });
+    const pausing = engine.onModCommand(950, 9501, ['pause'], {});
+    assert.strictEqual(cleared, 2, 'pause clears both streams synchronously before awaiting the settings write');
+    assert.strictEqual(worker.paused, true, 'the sibling worker is paused synchronously');
+    assert.strictEqual(worker2.paused, true, 'the requested worker is paused synchronously');
+    // A queued sibling line fires while the settings write is still pending: it must post nothing.
+    await engine._post(worker, { bot: 'bot1', text: 'sibling after pause', botRow: bots[0] });
+    await engine._post(worker2, { bot: 'bot1', text: 'requested after pause', botRow: bots[0] });
+    assert.strictEqual(posted, 0, 'no sibling line posts during the pause write');
+    releaseWrite(); await pausing;
+    settingsMod.updateSettings = origUpdate;
     poster.post = origPost;
     await engine.onModCommand(950, 9501, ['resume'], {});
     await engine.stopForStream(9501);

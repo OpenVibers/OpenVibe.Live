@@ -221,6 +221,13 @@ class AiViewersEngineV3 {
         const [cmd, ...rest] = (args || []).map(a => String(a || '').trim()).filter(Boolean);
         const workerList = [...this.workers.values()].filter((x) => Number(x.userId) === Number(channelUserId));
         const w = streamId != null ? (this.workers.get(Number(streamId)) || null) : this.workerForUser(channelUserId);
+        const command = String(cmd || 'status').toLowerCase();
+        // A pause must take effect synchronously, before even reading or writing settings: another live slot may
+        // have a line queued in its scheduler right now. Flip every worker and clear its queue first.
+        const pausedList = workerList.length ? workerList : (w ? [w] : []);
+        if (command === 'pause') {
+            for (const x of pausedList) { x.paused = true; if (x.scheduler) x.scheduler.clear(); }
+        }
         const settings = await settingsMod.getSettings(channelUserId);
         const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
         const save = async () => {
@@ -233,13 +240,10 @@ class AiViewersEngineV3 {
                 await this._syncAiViewerCount(x);
             }
         };
-        switch ((cmd || 'status').toLowerCase()) {
+        switch (command) {
             case 'pause': {
-                runtime.paused = true; await save();
-                // Clear every worker of this channel, not just the requested stream: a line already queued in the
-                // other live slot's scheduler must not post after the channel is paused.
-                const pausedList = workerList.length ? workerList : (w ? [w] : []);
-                for (const x of pausedList) x.scheduler.clear();
+                runtime.paused = true;
+                await save();
                 if (w) await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` });
                 return 'AI viewers paused.';
             }
@@ -399,7 +403,7 @@ class AiViewersEngineV3 {
     }
 
     async _post(w, line) {
-        if (w.stopped || w.paused) return;
+        if (!w || w.stopped || w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused)) return;
         const bot = line.botRow || w.bots.find(b => b.username === line.bot);
         if (!bot) return;
         const id = await poster.post(w, bot, line.text, { threadId: line.threadId, replyToId: line.replyToId });
