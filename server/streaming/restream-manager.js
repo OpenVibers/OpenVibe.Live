@@ -495,7 +495,7 @@ class RestreamManager extends EventEmitter {
             const coolMs = db.restreamDestinationCooldownMs ? db.restreamDestinationCooldownMs(fresh) : 0;
             if (coolMs > 0 && !(streamInfo && streamInfo.forceIgnoreCooldown)) {
                 console.warn(`[Restream] Dest ${destination.id} (${destination.platform}) in cooldown after repeated failures — skipping for ~${Math.ceil(coolMs / 60000)}m`);
-                this.emit('status-change', { streamId, destId: destination.id, status: 'cooldown', error: fresh.last_error || 'Paused after repeated failures', cooldownUntil: fresh.cooldown_until });
+                this.emit('status-change', { streamId, destId: destination.id, status: 'cooldown', error: restreamIssues.safeText(restreamIssues.issue('paused', destination.platform)), cooldownUntil: fresh.cooldown_until });
                 return null;
             }
         } catch { /* */ }
@@ -741,7 +741,7 @@ class RestreamManager extends EventEmitter {
             session.noSpawnThisAttempt = true;
             this.emit('status-change', {
                 streamId: session.streamId, destId: session.destId,
-                status: 'error', error: session.lastError,
+                status: 'error', error: restreamIssues.safeText(restreamIssues.fromStored(session.lastError, session.destination?.platform)),
             });
             this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
         };
@@ -1204,7 +1204,7 @@ class RestreamManager extends EventEmitter {
             session.status = 'error';
             this.emit('status-change', {
                 streamId: session.streamId, destId: session.destId,
-                status: 'error', error: err.message,
+                status: 'error', error: restreamIssues.safeText(restreamIssues.fromStored(err.message, session.destination?.platform)),
             });
             this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
         });
@@ -1243,7 +1243,7 @@ class RestreamManager extends EventEmitter {
                 session.status = 'error';
                 this.emit('status-change', {
                     streamId: session.streamId, destId: session.destId,
-                    status: 'error', error: session.lastError,
+                    status: 'error', error: restreamIssues.safeText(restreamIssues.fromStored(session.lastError, session.destination?.platform)),
                 });
                 this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
             }
@@ -1295,10 +1295,11 @@ class RestreamManager extends EventEmitter {
         const _circuitBreak = async (reason, { cooldown } = {}) => {
             session.status = 'failed';
             let cooldownMinutes = null;
+            const diagnostic = restreamIssues.fromStored(session.lastError || reason, session.destination?.platform);
             if (cooldown) {
-                try { cooldownMinutes = (await require('../db/database').markRestreamDestinationFailure(session.destId, session.lastError || reason))?.cooldownMinutes; } catch { /* */ }
+                try { cooldownMinutes = (await require('../db/database').markRestreamDestinationFailure(session.destId, restreamIssues.toStored(diagnostic)))?.cooldownMinutes; } catch { /* */ }
             }
-            this.emit('status-change', { streamId: session.streamId, destId: session.destId, status: 'failed', error: session.lastError || reason, cooldownMinutes });
+            this.emit('status-change', { streamId: session.streamId, destId: session.destId, status: 'failed', error: restreamIssues.safeText(diagnostic), cooldownMinutes });
             console.warn(`[Restream] ${session.key} stopped (${reason})${cooldownMinutes ? ` — cooling down destination ${cooldownMinutes}m` : ''}`);
         };
 
@@ -2108,13 +2109,16 @@ class RestreamManager extends EventEmitter {
                     }
                 }
 
-                // What went wrong, as one plain issue with its one action (restream-issues.js); the raw text stays here.
+                // Retrying is runtime state, not something a diagnostic can promise. Keep the
+                // compatibility string, but generate it from the same safe public issue.
                 const platformId = session.destination?.platform || null;
-                const issue = effectiveError
-                    ? (effectiveError === session.lastError && session.lastErrorRaw
-                        ? restreamIssues.fromFfmpeg(session.lastErrorRaw, platformId)
-                        : restreamIssues.fromStored(effectiveError, platformId))
-                    : null;
+                const restartScheduled = effectiveStatus === 'error' && !!session.restartTimer && Number.isFinite(session.nextRestartAt);
+                let diagnostic = null;
+                if (effectiveStatus === 'cooldown') diagnostic = restreamIssues.issue('paused', platformId);
+                else if (/^No response from the ingest/i.test(effectiveError || '')) diagnostic = restreamIssues.issue('no_ack', platformId);
+                else if (effectiveError === session.lastError && session.lastErrorRaw) diagnostic = restreamIssues.fromFfmpeg(session.lastErrorRaw, platformId);
+                else if (effectiveError || effectiveStatus === 'failed' || effectiveStatus === 'error') diagnostic = restreamIssues.fromStored(effectiveError, platformId);
+                const issue = restreamIssues.forStatus(diagnostic, { status: effectiveStatus, restartScheduled });
                 statuses.push({
                     destId: session.destId,
                     platform: session.destination?.platform || null,
@@ -2125,8 +2129,8 @@ class RestreamManager extends EventEmitter {
                     uptimeMs: session.liveAt && effectiveStatus === 'live' ? Date.now() - session.liveAt : 0,
                     restartAttempts: session.restartAttempts,
                     maxRestartAttempts: MAX_RESTART_ATTEMPTS,
-                    nextRestartAt: session.nextRestartAt || null,
-                    lastError: effectiveError,
+                    nextRestartAt: restartScheduled ? session.nextRestartAt : null,
+                    lastError: restreamIssues.safeText(issue),
                     transport: RestreamManager.isSrtUrl(session.destination?.server_url) ? 'srt' : 'rtmp',
                     progress: session.progress ? {
                         fps: session.progress.fps ?? null, bitrate_kbps: session.progress.bitrate_kbps ?? null,

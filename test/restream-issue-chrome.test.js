@@ -6,7 +6,6 @@
 // go-live badge line (broadcast.js restreamDetailLine) draws a failed restream's issue instead of raw text.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const harness = require('openvibe-shared/browser-harness');
@@ -52,10 +51,13 @@ const server = http.createServer((req, res) => {
     res.writeHead(404); res.end();
 });
 
+const sink = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+sink.on('connect', (_req, socket) => socket.destroy());
+const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
 (async () => {
-    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    await Promise.all([listen(server), listen(sink)]);
     const base = `http://127.0.0.1:${server.address().port}`;
-    const browser = await harness.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-ri-')) });
+    const browser = await harness.launch({ args: ['--proxy-server=http://127.0.0.1:' + sink.address().port] });
     try {
         for (const [w, theme, touch] of [[390, 'dark', true], [390, 'light', true], [1280, 'dark', false], [1280, 'light', false]]) {
             const ctx = await browser.newContext();
@@ -78,15 +80,11 @@ const server = http.createServer((req, res) => {
             assert.ok(m.minAct >= (coarse ? 44 : 36) - 0.5, `${w}/${theme}: buttons ${m.minAct}px (44 on a touch screen; coarse=${coarse})`);
             assert.strictEqual(m.badgeCode, 'key_rejected', `${w}/${theme}: the go-live line draws the issue`);
             assert.ok(/didn't accept the stream key/.test(m.badge) && !/live_abc123|ffmpeg/i.test(m.badge), `${w}/${theme}: plain words, no raw text or key (${m.badge})`);
-            if (w === 390) {
-                const shot = await p.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: w, height: 1100, scale: 1 } }).catch(() => null);
-                if (shot && shot.data) fs.writeFileSync(path.join(os.tmpdir(), `ov-restream-issues-390-${theme}.png`), Buffer.from(shot.data, 'base64'));
-            }
             if (w === 390 && theme === 'dark') {
                 // The buttons do the real thing.
-                await p.evaluate(`document.querySelector('.ovri[data-code="token_revoked"] .ovri-act').click(), true`);
-                await p.evaluate(`document.querySelector('.ovri[data-code="host_unknown"] .ovri-act').click(), true`);
-                await p.evaluate(`document.querySelector('.ovri[data-code="paused"] .ovri-act').click(), true`);
+                await p.evaluate(`document.querySelector('.ovri[data-code="token_revoked"] .ovri-act').click()`);
+                await p.evaluate(`document.querySelector('.ovri[data-code="host_unknown"] .ovri-act').click()`);
+                await p.evaluate(`document.querySelector('.ovri[data-code="paused"] .ovri-act').click()`);
                 const calls = JSON.parse(await p.evaluate('JSON.stringify(calls)'));
                 const tokenPlatform = list.find((x) => x.issue.code === 'token_revoked').issue.platform;
                 const hostId = list.find((x) => x.issue.code === 'host_unknown').id, pausedId = list.find((x) => x.issue.code === 'paused').id;
@@ -95,14 +93,16 @@ const server = http.createServer((req, res) => {
                 assert.deepStrictEqual(open, { href: 'https://www.youtube.com/features', target: '_blank', rel: 'noopener noreferrer' }, 'Turn on live streaming opens YouTube in a new tab');
                 // Following an "open" button and coming back re-checks at once.
                 await p.evaluate(`(() => { const a = document.querySelector('.ovri[data-code="youtube_live_not_enabled"] a.ovri-act'); a.addEventListener('click', (e) => e.preventDefault(), { once: true }); a.click(); calls.length = 0;
-                    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); document.dispatchEvent(new Event('visibilitychange')); })(), true`);
+                    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); document.dispatchEvent(new Event('visibilitychange')); })()`);
                 assert.deepStrictEqual(JSON.parse(await p.evaluate('JSON.stringify(calls)')), ['recheck-oauth', 'recheck-status'], 'back from YouTube: link and restream status re-checked');
             }
-            await ctx.close?.();
+            await p.close();
+            await ctx.dispose();
         }
         console.log(`restream-issue-chrome: ${issues.CODES.length} issues drawn at 390/1280 dark/light inside the screen, buttons act, back from the platform re-checks, the go-live line shows plain words`);
     } finally {
         await browser.close().catch(() => {});
         server.close();
+        sink.close();
     }
 })().catch((e) => { console.error(e); process.exit(1); });

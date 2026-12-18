@@ -6,7 +6,7 @@
  *   relink → the platform's link flow (_wsConnectPlatform)        edit  → the destination's editor (_wsEditRestreamDest)
  *   retry  → clear the pause and try now (_wsRetryRestreamDest)    open  → the platform's own page, in a new tab
  *
- * retry 'auto' says OpenVibe is already on it (no red, nothing to press). After a button that sends the streamer to
+ * Only a manager-scheduled retry shows the automatic retry message. After a button that sends the streamer to
  * the platform's site ('open'), coming back to the tab re-checks at once, so a fix there shows up here by itself.
  * All text is escaped; the issue comes from our catalog, never from the platform's raw answer.
  */
@@ -34,7 +34,8 @@
                 act = `<button type="button" class="ovri-act" data-ovri="${a.kind}"${a.platform ? ` data-platform="${esc(a.platform)}"` : ''}${opts.destId != null ? ` data-dest="${esc(opts.destId)}"` : ''}>${icon}<span>${esc(a.label)}</span></button>`;
             }
         }
-        const auto = issue.retry === 'auto' ? '<span class="ovri-auto"><i data-ov-icon="retry" aria-hidden="true"></i>Trying again by itself</span>' : '';
+        const wait = Number.isSafeInteger(opts.retryInSec) && opts.retryInSec > 0 ? `Trying again in ${opts.retryInSec}s` : 'Trying again by itself';
+        const auto = issue.retry === 'auto' ? `<span class="ovri-auto"><i data-ov-icon="retry" aria-hidden="true"></i>${wait}</span>` : '';
         return `<div class="ovri ovri--${tone}${opts.compact ? ' ovri--compact' : ''}" role="status" data-code="${esc(issue.code)}">`
             + `<i class="ovri-ic" data-ov-icon="${GLYPH[tone]}" aria-hidden="true"></i>`
             + `<div class="ovri-txt"><b class="ovri-t">${esc(issue.title)}</b><span class="ovri-d">${esc(issue.detail)}</span></div>`
@@ -44,13 +45,13 @@
 
     function call(name, ...args) {
         const fn = typeof window[name] === 'function' ? window[name] : null;
-        if (fn) { try { fn(...args); return true; } catch (e) { console.warn('[restream-issue]', name, e); } }
+        if (fn) { try { return fn(...args) !== false; } catch { /* an unavailable action is not handled */ } }
         return false;
     }
 
     // One listener for every issue on the page: the button does the real thing.
     document.addEventListener('click', (e) => {
-        const b = e.target && e.target.closest && e.target.closest('[data-ovri]');
+        const b = e.target && e.target.closest && e.target.closest('.ovri-act[data-ovri]');
         if (!b) return;
         const kind = b.getAttribute('data-ovri');
         const dest = b.getAttribute('data-dest');
@@ -58,9 +59,21 @@
         if (kind === 'open') { waitingForReturn = true; return; }   // the link opens; we re-check when they come back
         e.preventDefault();
         let done = false;
-        if (kind === 'relink' && platform) done = call('_wsConnectPlatform', platform);
-        else if (kind === 'edit' && dest) done = call('_wsEditRestreamDest', Number(dest));
-        else if (kind === 'retry' && dest) done = call('_wsRetryRestreamDest', Number(dest));
+        const id = Number(dest);
+        const live = !!b.closest('#bc-restream-control');
+        if (kind === 'relink' && platform) {
+            // The existing popup belongs to Studio's selected slot. Do not open it for
+            // a different Go Live destination while account linking remains a Studio flow.
+            if (!live || window._wsCanRelinkRestreamDest?.(id)) done = call('_wsConnectPlatform', platform);
+        } else if (kind === 'edit' && Number.isSafeInteger(id) && id > 0) done = call('_wsEditRestreamDest', id, { live });
+        else if (kind === 'retry' && Number.isSafeInteger(id) && id > 0) {
+            if (!live || (typeof window.restreamIssueDestination === 'function' && window.restreamIssueDestination(id))) {
+                done = call(live ? 'startRestreamDest' : '_wsRetryRestreamDest', id);
+            }
+        }
+        if (!done) call('toast', kind === 'relink' && live
+            ? 'Open this stream slot in Studio to reconnect the account.'
+            : 'This restream action is unavailable. Reload the destination settings and try again.', 'error');
         document.dispatchEvent(new CustomEvent('ov-restream-issue-action', { detail: { kind, platform, destId: dest ? Number(dest) : null, handled: done } }));
     });
 

@@ -38,6 +38,13 @@ assert.strictEqual(api('Twitch OAuth is not configured (missing client id/secret
 assert.strictEqual(api('https://oauth2.googleapis.com/token returned 400: redirect_uri_mismatch'), 'link_config');
 assert.strictEqual(api('https://www.googleapis.com/youtube/v3/liveBroadcasts returned 403: The user is blocked from live streaming. livePermissionBlocked'), 'account_restricted');
 assert.strictEqual(code(I.fromPlatform({ status: 401, message: 'nope' }, 'kick')), 'token_revoked', 'a { status, message } object too');
+const twitchQuota = I.fromPlatform({ status: 403, message: 'Your quota is temporarily exhausted' }, 'twitch');
+assert.strictEqual(twitchQuota.code, 'rate_limited');
+assert.match(twitchQuota.title, /Twitch/);
+assert.doesNotMatch(JSON.stringify(twitchQuota), /YouTube|still goes out/);
+assert.strictEqual(code(I.fromPlatform({ status: 400, message: 'unauthorized_client' }, 'kick')), 'link_config');
+assert.strictEqual(code(I.fromPlatform({ status: 403, message: 'Forbidden' }, 'youtube')), 'unknown');
+assert.strictEqual(ff('Error opening output: Input/output error', 'custom'), 'connection_closed', 'a generic error from a custom ingest does not prove its key is wrong');
 
 // ── the link callback ──
 assert.strictEqual(I.fromOAuthCallback({}, 'youtube'), null, 'no error, no issue');
@@ -71,6 +78,12 @@ assert.strictEqual(I.issue('key_rejected', 'custom').action.kind, 'edit', 'a cus
 assert.strictEqual(I.issue('token_revoked', 'custom').action.kind, 'edit', 'only linked platforms offer Reconnect');
 assert.strictEqual(I.issue('key_rejected', 'twitch').action.href, 'https://dashboard.twitch.tv/settings/stream');
 assert.strictEqual(I.issue('nope', 'twitch').code, 'unknown');
+assert.strictEqual(I.issue('constructor', 'constructor').platform, 'custom');
+assert.doesNotMatch(I.safeText(I.issue('quota_exceeded', 'youtube')), /still goes out|resume on their own/);
+const failed = I.forStatus(I.issue('connection_closed', 'twitch'), { status: 'failed', restartScheduled: true });
+assert.deepStrictEqual([failed.retry, failed.action.kind], ['tap', 'retry']);
+assert.strictEqual(I.forStatus(failed, { status: 'error', restartScheduled: true }).retry, 'auto');
+assert.strictEqual(I.forStatus(I.issue('unknown', 'twitch'), { status: 'error', restartScheduled: false }).retry, 'none');
 for (const raw of [`Error opening output rtmps://live.twitch.tv/app/${KEY}: Input/output error`, `https://x returned 401: token ${KEY}`]) {
     assert.ok(!JSON.stringify(I.fromFfmpeg(raw, 'twitch')).includes(KEY) && !JSON.stringify(I.fromPlatform(new Error(raw), 'twitch')).includes(KEY), 'the raw text never reaches the issue');
 }

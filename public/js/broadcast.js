@@ -4138,6 +4138,12 @@ async function loadRestreamDestinations() {
     }
 }
 
+// An issue belongs to the exact row shown on Go Live, not Studio's selected-slot cache.
+function restreamIssueDestination(destId) {
+    const slot = Number(_restreamPanelSlotId()) || null;
+    return _restreamDestinations.find((d) => Number(d.id) === Number(destId) && (Number(d.managed_stream_id) || null) === slot) || null;
+}
+
 /** Start restream for a specific destination */
 async function startRestreamDest(destId) {
     try {
@@ -4213,9 +4219,8 @@ function restreamDetailLine(st) {
     const now = Date.now();
     // 12-18: a problem is one plain issue with its one button (restream-issue.js), not the platform's raw text.
     if (st.issue && st.status !== 'live' && st.status !== 'starting' && window.ovRestreamIssue) {
-        const wait = st.status === 'error' && st.nextRestartAt && st.nextRestartAt > now
-            ? `<div class="bc-restream-detail">next try in ${Math.max(1, Math.round((st.nextRestartAt - now) / 1000))}s</div>` : '';
-        return window.ovRestreamIssue.html(st.issue, { destId: st.destId, compact: true }) + wait;
+        const retryInSec = st.issue.retry === 'auto' && st.nextRestartAt > now ? Math.max(1, Math.ceil((st.nextRestartAt - now) / 1000)) : null;
+        return window.ovRestreamIssue.html(st.issue, { destId: st.destId, compact: true, retryInSec });
     }
     if (st.status === 'live') {
         if (st.uptimeMs) bits.push(`up ${fmtUptime(st.uptimeMs)}`);
@@ -4230,12 +4235,12 @@ function restreamDetailLine(st) {
     } else if (st.status === 'starting') {
         bits.push('connecting to the ingest…');
     } else if (st.status === 'error') {
-        if (st.lastError) bits.push(`<span class="bc-restream-err">${esc(st.lastError)}</span>`);
+        bits.push('The last restream attempt did not complete.');
         if (st.nextRestartAt && st.nextRestartAt > now) bits.push(`retry in ${Math.max(1, Math.round((st.nextRestartAt - now) / 1000))}s (${st.restartAttempts}/${st.maxRestartAttempts || '∞'})`);
     } else if (st.status === 'failed') {
-        bits.push(`<span class="bc-restream-err">${esc(st.lastError || 'gave up after repeated failures')}</span>`);
+        bits.push('Restream stopped after repeated failures.');
     } else if (st.status === 'cooldown') {
-        bits.push(`<span class="bc-restream-err">${esc(st.lastError || 'paused after repeated failures')}</span>`);
+        bits.push('Restream is paused after repeated failures.');
     }
     return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
 }
@@ -4352,18 +4357,21 @@ function updateRestreamControlPanel() {
 
         const isActive = statusLabel === 'live' || statusLabel === 'starting' || statusLabel === 'error';
         const transport = dest.transport === 'srt' ? '<span class="bc-restream-transport" title="SRT (MPEG-TS)">SRT</span>' : '';
+        const cooldown = !status && dest.cooldown_ms > 0;
+        const issue = status?.issue || (cooldown ? dest.issue : null);
         const detail = status ? restreamDetailLine(status)
-            : (dest.cooldown_ms > 0 ? `<div class="bc-restream-detail"><span class="bc-restream-err">${esc(dest.last_error || 'paused after repeated failures')}</span> · retry in ~${Math.max(1, Math.ceil(dest.cooldown_ms / 60000))}m</div>` : '');
+            : (cooldown ? restreamDetailLine({ status: 'cooldown', issue, destId: dest.id }) : '');
+        const issueHasRetry = !!window.ovRestreamIssue && !isActive && issue?.action?.kind === 'retry';
 
         html += `<div class="bc-restream-row" data-dest="${dest.id}">
             <span class="bc-restream-platform-icon" style="color:${meta.color}"><i class="${meta.icon}"></i></span>
             <span class="bc-restream-name">${esc(dest.name || meta.name)}${transport}</span>
             <span class="bc-restream-status-badge ${badgeClass}">${statusIcon(badgeIcon)} ${badgeText}</span>
             <div class="bc-restream-actions">
-                ${isActive
+                ${issueHasRetry ? '' : (isActive
                     ? `<button class="bc-ctrl-btn-sm" onclick="stopRestreamDest(${dest.id})" title="Stop pushing to this destination"><i class="fa-solid fa-stop"></i> Stop</button>`
                     : `<button class="bc-ctrl-btn-sm" onclick="startRestreamDest(${dest.id})" title="${statusLabel === 'failed' || dest.cooldown_ms > 0 ? 'Clear the failure and try again' : 'Start pushing to this destination'}"><i class="fa-solid ${statusLabel === 'failed' || dest.cooldown_ms > 0 ? 'fa-rotate-right' : 'fa-play'}"></i> ${statusLabel === 'failed' || dest.cooldown_ms > 0 ? 'Retry' : 'Start'}</button>`
-                }
+                )}
             </div>
             ${detail}
         </div>`;
@@ -4398,7 +4406,22 @@ function updateRestreamControlPanel() {
         </div>`;
     }
 
-    panel.innerHTML = html;
+    // A poll can change a countdown while the streamer is poised on an action.
+    if (panel._restreamPanelHtml !== html) {
+        const active = document.activeElement;
+        const focused = active?.matches('.ovri-act') && panel.contains(active)
+            ? { id: active.closest('[data-dest]')?.dataset.dest, action: active.dataset.ovri, code: active.closest('.ovri')?.dataset.code }
+            : null;
+        panel.innerHTML = html;
+        panel._restreamPanelHtml = html;
+        if (focused) {
+            const row = [...panel.querySelectorAll('.bc-restream-row')].find((e) => e.dataset.dest === focused.id);
+            const replacement = row && [...row.querySelectorAll('.ovri-act')].find((e) =>
+                e.dataset.ovri === focused.action && e.closest('.ovri')?.dataset.code === focused.code);
+            // Don't focus a different problem's action or steal focus from outside the panel.
+            if (replacement) replacement.focus({ preventScroll: true });
+        }
+    }
     panel.style.display = html ? '' : 'none';
 }
 
