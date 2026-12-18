@@ -231,6 +231,7 @@ async function llmsTxt() {
         ],
         // llmstxt.org's "## Optional": what an agent may skip when it needs a shorter context.
         optional: [
+            { title: 'Feeds', url: `${b}/feed.xml`, note: `RSS and Atom (${b}/feed.atom) for new VODs, clips and pastes; also /vods/feed.xml, /clips/feed.xml and /@<username>/feed.xml` },
             { title: 'Sitemap', url: `${b}/sitemap.xml`, note: 'people\'s work only' },
             { title: 'robots.txt', url: `${b}/robots.txt` },
             { title: 'llms-full.txt', url: `${b}/llms-full.txt`, note: 'the docs above in full, as plain text' },
