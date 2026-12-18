@@ -118,7 +118,7 @@ function _sampleLines(rows, n = 20) {
  * @param {{kind:'user'|'relay', ref:string, insight:object|null, samples:string[], displayName?:string}} src
  * @returns {Promise<object>} the created bot row
  */
-async function createCloneBot(streamerId, src) {
+async function createCloneBot(streamerId, src, persist = db.createChannelAiBot) {
     const existing = new Set((await db.getChannelAiBots(streamerId)).map(b => (b.username || '').toLowerCase()));
     const baseName = (src.displayName || src.ref || 'clone').toString().replace(/[^a-zA-Z0-9_]/g, '').slice(0, 18) || 'clone';
     let username = baseName;
@@ -156,7 +156,7 @@ async function createCloneBot(streamerId, src) {
         identity,
         samples: samples.slice(0, 10),
     };
-    return await db.createChannelAiBot({
+    return await persist({
         channel_user_id: streamerId,
         username,
         display_name: src.displayName || username,

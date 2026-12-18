@@ -736,6 +736,10 @@ function doRegister() { window.location.href = '/api/auth/sso/login'; }
 // Session hint: 'account' after a successful sign-in (silent SSO may re-sign you in when the
 // site token lapses), 'guest' after an explicit logout / "browse as guest" (never re-sign in).
 function _setSsoHint(v) { try { localStorage.setItem('ov_sso_hint', v); } catch { /* */ } }
+// Peer tabs only need to know that a cookie change committed, not who signed in.
+function _signalLiveSessionChange() {
+    try { localStorage.setItem('ov_live_session_epoch', crypto.randomUUID()); } catch { /* storage unavailable */ }
+}
 function _ssoHint() {
     // The cookie is set by the server on sign-in/sign-out (and by the network's sign-in-everywhere
     // chain, which never runs this page's JS); localStorage is the page-side copy.
@@ -832,7 +836,12 @@ function _quietNetworkCheck() {
         _loadSsoClient().then(async (sso) => {
             if (!sso || !sso.fedcmAvailable() || currentUser) return;
             const r = await sso.fedcm({ apiBase: base, fedcmLogin: '/api/auth/fedcm', mediation: 'optional' });
-            if (r && r.ok) { try { sessionStorage.removeItem('ov_silent_sso'); } catch { /* */ } _setSsoHint('account'); location.reload(); }
+            if (r && r.ok) {
+                try { sessionStorage.removeItem('ov_silent_sso'); } catch { /* */ }
+                _setSsoHint('account');
+                _signalLiveSessionChange();
+                location.reload();
+            }
         });
     };
     window.addEventListener('message', onMsg);
@@ -843,7 +852,6 @@ function _quietNetworkCheck() {
     (document.body || document.documentElement).appendChild(frame);
     timer = setTimeout(done, 4000);
 }
-/** "Switch account": drop this site's session, keep openvibe.network's, open the account chooser. */
 /** Switch account: OpenVibe.Network's chooser (every account this browser holds), back here as the one chosen. Nothing
  *  is signed out first, so closing the chooser keeps this session. */
 function switchAccount() {
@@ -856,19 +864,16 @@ function logout() {
     _setSsoHint('guest');
     try { window.OpenVibeSSO && window.OpenVibeSSO.preventSilent(); } catch { /* */ }
     // Clear server-side cookies via API
-    fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
-    // Clear client-side storage (both keys)
-    localStorage.removeItem('token');
-    localStorage.removeItem('ov_token');
-    // Also clear cookies client-side as fallback
+    fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
+        .then(res => { if (res.ok) _signalLiveSessionChange(); }).catch(() => {});
+    // Clear the legacy cookie before storage removals notify other Live tabs.
     document.cookie = 'token=;Max-Age=0;path=/';
     document.cookie = 'ov_token=;Max-Age=0;path=/';
+    localStorage.removeItem('token');
+    localStorage.removeItem('ov_token');
     currentUser = null;
     onAuthChange();
     if (typeof destroyCall === 'function') destroyCall();
-    /* destroyCanvasPage lived in js/canvas.js, which index.html has not loaded since canvas moved
-       to OpenVibe.Games — so this guard has been permanently false. Removed rather than left as a
-       line that looks like cleanup and never runs. */
     // Clear notification bell
     if (window.OpenVibeNotifications) OpenVibeNotifications.setToken(null);
     const bellMount = document.getElementById('openvibe-bell-mount');
@@ -927,6 +932,12 @@ function onAuthChange() {
     _planTokenRefresh();   // the navbar's token stays live from here on
     // The navbar's wallet chips (Shared 4.170+). Sign-in must never stop here, whatever navbar a page has.
     if (currentUser && window.OpenVibeNavbar && typeof window.OpenVibeNavbar.refreshWallet === 'function') window.OpenVibeNavbar.refreshWallet();
+    if (window.LiveStaffCloneNotice) {
+        window.LiveStaffCloneNotice.sync(currentUser?.id);
+    } else if (currentUser && window.ov?.loadScript) {
+        Promise.resolve(window.ov.loadScript('/js/staff-clone-notice.js'))
+            .then(() => window.LiveStaffCloneNotice?.sync(currentUser?.id)).catch(() => {});
+    }
     // Older notification links point at a Live DM route. Keep the reader here in the Dock.
     if (currentUser && new URLSearchParams(location.search).has('dm')) {
         const params = new URLSearchParams(location.search);
