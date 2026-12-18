@@ -377,6 +377,7 @@ class AiViewersEngineV3 {
         const ctrlBefore = this.channelControl.get(uid);
         const seqBefore = ctrlBefore ? ctrlBefore.seq : 0;
         const pendingBefore = ctrlBefore ? ctrlBefore.pending : 0;
+        const writtenBefore = ctrlBefore ? (ctrlBefore.written || 0) : 0;
         const cfg = await db.getChannelAiConfig(userId);
         if (!current()) return;
         const settings = await settingsMod.getSettings(userId, cfg);
@@ -408,25 +409,29 @@ class AiViewersEngineV3 {
             if (w.stopped) continue;
             let commitBase = settings;
             const ctrlCommit = this._control(uid);
-            if (ctrlCommit.seq !== seqBefore || ctrlCommit.pending > 0 || pendingBefore > 0) {
+            if (ctrlCommit.seq !== seqBefore || ctrlCommit.pending > 0 || pendingBefore > 0 || (ctrlCommit.written || 0) !== writtenBefore) {
+                // Fence on completed settings writes (not command starts): a mute/unmute or owner save whose write
+                // finishes while this read is in flight makes the snapshot stale, so read again. A failed read or
+                // repeated invalidation never applies an old snapshot over the newer runtime.
                 let latest = null;
                 for (let attempt = 0; attempt < 4; attempt++) {
-                    // Recheck the command revision after the read: a newer mute/unmute (or pause/resume) that
-                    // completed while the read was in flight makes that snapshot stale, so read again.
-                    const seqRead = this._control(uid).seq;
+                    const writtenRead = this._control(uid).written || 0;
                     let read = null;
                     try { read = await settingsMod.getSettings(userId); } catch { read = null; }
                     if (this.configGenerations.get(uid) !== generation) return;
                     if (w.stopped) break;
-                    latest = read;
-                    if (this._control(uid).seq === seqRead) break;
+                    if (read && (this._control(uid).written || 0) === writtenRead) { latest = read; break; }
                 }
                 if (this.configGenerations.get(uid) !== generation) return;
                 if (w.stopped) continue;
-                // The fresh persisted settings already include every completed command and any newer owner save;
-                // a still-pending command applies its own runtime when its save commits. Never spread the worker's
-                // older runtime over them (it would reactivate a viewer muted by a newer save).
-                commitBase = latest || settings;
+                if (latest) {
+                    // The fresh persisted settings already include every completed write and newer owner save.
+                    commitBase = latest;
+                } else {
+                    // No stable read: leave the worker's newer runtime intact instead of reviving a stale mute list.
+                    const workerRuntime = w.settings && w.settings.runtime;
+                    commitBase = workerRuntime ? { ...settings, runtime: workerRuntime } : settings;
+                }
             }
             const pausedAtCommit = this._pausedNow(uid, commitBase);
             const commitSettings = pausedAtCommit && !(commitBase.runtime && commitBase.runtime.paused)
@@ -450,6 +455,11 @@ class AiViewersEngineV3 {
         if (cfg.enabled && !killedAfter) for (const s of live) if (!this.workers.has(s.id)) this.startForStream(s).catch(() => {});
     }
     reloadForUser(userId) { return this.applyConfigForUser(userId); }
+    /** A settings write completed outside the command queue (owner save): bump the revision refreshes fence on. */
+    noteSettingsWrite(userId) {
+        const c = this._control(Number(userId));
+        c.written = (c.written || 0) + 1;
+    }
 
     // ── Chat events (native, relayed, anon — everything public) ─
     onRealChatMessage(streamId, ev) { return this.onChatEvent(streamId, ev); }
@@ -523,8 +533,9 @@ class AiViewersEngineV3 {
                 const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
                 const save = async () => {
                     await settingsMod.updateSettings(channelUserId, { runtime });
-                    const fresh = await settingsMod.getSettings(channelUserId);
                     const ctrlNow = this._control(channelUserId);
+                    ctrlNow.written = (ctrlNow.written || 0) + 1;
+                    const fresh = await settingsMod.getSettings(channelUserId);
                     const ownStateWins = isPauseState && ctrlNow.seq === controlSeq;
                     if (ownStateWins) ctrlNow.paused = !!runtime.paused;
                     const pausedValue = ownStateWins ? !!runtime.paused : this._pausedNow(channelUserId, fresh);

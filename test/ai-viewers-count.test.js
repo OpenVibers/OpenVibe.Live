@@ -517,6 +517,99 @@ const path = require('path');
         engine.channelControl.delete(950);
     }
 
+    // A mute already pending when the refresh's replacement read starts: its completed settings write invalidates
+    // the stale reread, keeping bot1 muted and active count 1 instead of reactivating it to 2.
+    {
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (9614, 950, ?, 'AI viewers pending mute reread race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        roster.ensureRoster = async () => bots.slice(0, 2);
+        const pendingW = mkWorker(9614, bots.slice(0, 2));
+        engine.workers.set(9614, pendingW);
+        await engine._syncAiViewerCount(pendingW);
+        const baseUpdatePending = settingsMod.updateSettings;
+        const baseGetPending = settingsMod.getSettings;
+        let releasePendingWrite = null, pendingWriteStarted = false;
+        settingsMod.updateSettings = async (_id, patch) => {
+            pendingWriteStarted = true;
+            await new Promise((resolve) => { releasePendingWrite = resolve; });
+            runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] };
+        };
+        const mutingPending = engine.onModCommand(950, 9614, ['mute', '@bot1'], {});
+        for (let i = 0; i < 50 && !pendingWriteStarted; i++) await new Promise((r) => setImmediate(r));
+        assert.ok(pendingWriteStarted, 'the mute command is awaiting its settings write');
+        let readsPending = 0, releasePendingRead = null, stalePendingSnap = null;
+        settingsMod.getSettings = async () => {
+            const snap = await baseGetPending();
+            readsPending++;
+            if (readsPending === 2) {
+                stalePendingSnap = snap;
+                return await new Promise((resolve) => { releasePendingRead = () => resolve(stalePendingSnap); });
+            }
+            return snap;
+        };
+        const refreshingPending = engine.applyConfigForUser(950);
+        for (let i = 0; i < 50 && !releasePendingRead; i++) await new Promise((r) => setImmediate(r));
+        assert.ok(releasePendingRead, 'the replacement read is delayed while the mute is still pending');
+        releasePendingWrite();
+        await mutingPending;
+        releasePendingRead();
+        await refreshingPending;
+        settingsMod.getSettings = baseGetPending;
+        settingsMod.updateSettings = baseUpdatePending;
+        assert.deepStrictEqual(pendingW.settings.runtime.muted, ['bot1'], 'the completed pending mute write is not overwritten by the stale reread');
+        assert.deepStrictEqual(engine.activeBots(pendingW).map((x) => x.username), ['bot2'], 'only bot2 remains active');
+        const prow = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9614');
+        assert.strictEqual(Number(prow.ai_viewer_count), 1);
+        engine.workers.delete(9614);
+        engine.channelControl.delete(950);
+    }
+
+    // A failed replacement read and a fourth still-invalidated read both leave the worker's newer runtime intact.
+    for (const mode of ['failed', 'always-stale']) {
+        const sid = mode === 'failed' ? 9615 : 9616;
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (?, 950, ?, 'AI viewers unstable reread', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(sid, ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] }; };
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        let releaseRoster = null;
+        roster.ensureRoster = async () => {
+            if (!releaseRoster) return await new Promise((resolve) => { releaseRoster = () => resolve(bots.slice(0, 2)); });
+            return bots.slice(0, 2);
+        };
+        const unstableW = mkWorker(sid, bots.slice(0, 2));
+        engine.workers.set(sid, unstableW);
+        await engine._syncAiViewerCount(unstableW);
+        const refreshingUnstable = engine.applyConfigForUser(950);
+        for (let i = 0; i < 50 && !releaseRoster; i++) await new Promise((r) => setImmediate(r));
+        assert.ok(releaseRoster, 'the refresh is paused before its roster commit');
+        await engine.onModCommand(950, sid, ['mute', '@bot1'], {});
+        const baseGetUnstable = settingsMod.getSettings;
+        if (mode === 'failed') settingsMod.getSettings = async () => { throw new Error('settings down'); };
+        else settingsMod.getSettings = async () => {
+            await Promise.resolve();
+            engine.noteSettingsWrite(950);
+            return { runtime: { paused: false, muted: [] }, slots: {}, roster_size: 2 };   // every read is invalidated
+        };
+        releaseRoster();
+        await refreshingUnstable;
+        settingsMod.getSettings = baseGetUnstable;
+        assert.deepStrictEqual(unstableW.settings.runtime.muted, ['bot1'], `${mode}: the newer mute survives`);
+        assert.deepStrictEqual(engine.activeBots(unstableW).map((x) => x.username), ['bot2'], `${mode}: bot2 stays active, bot1 muted`);
+        const urow = await db.get('SELECT ai_viewer_count FROM streams WHERE id = ?', [sid]);
+        assert.strictEqual(Number(urow.ai_viewer_count), 1, `${mode}: saved active count stays 1`);
+        engine.workers.delete(sid);
+        engine.channelControl.delete(950);
+    }
+
     // An old worker generation cannot overwrite the current worker's count or leave a bogus peak.
     const oldWorker = mkWorker(9608, bots.slice(0, 2)); oldWorker.generation = 1;
     const currentWorker = mkWorker(9608, bots.slice(0, 1)); currentWorker.generation = 2;

@@ -170,7 +170,10 @@ router.put('/config', requireAuth, async (req, res) => {
             if (!['set', 'removed', 'none'].includes(q)) console.warn(`[AI viewers] budget cap not synced to OpenVibe.AI for ${req.user.id}: ${q}`);
         }
         // v3 settings blob (partial merge, validated + clamped in settings.js).
-        if (body.settings && typeof body.settings === 'object') await settingsMod.updateSettings(req.user.id, body.settings);
+        if (body.settings && typeof body.settings === 'object') {
+            await settingsMod.updateSettings(req.user.id, body.settings);
+            engine.noteSettingsWrite(req.user.id);
+        }
         try { engine.applyConfigForUser(req.user.id); } catch { /* */ }
         const cfg = await db.getChannelAiConfig(req.user.id);
         res.json({
