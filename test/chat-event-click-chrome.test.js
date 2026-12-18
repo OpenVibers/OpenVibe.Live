@@ -69,6 +69,9 @@ const server = http.createServer((req, res) => {
             // And one stamped the SAME instant as the rename fold (its own row id): ambiguous
             // order must keep the known identity, never revert name or Watch link (03:18).
             renderChatEventCard(_chatEventOf({ ...msg('Old Name', 'oldname', t0 + 60000), id: 999001 }), { isGlobal: true });
+            // A legitimate rename stamped the same instant but with a HIGHER message id wins
+            // the tie (03:27): stable (time, id) order, not suppression.
+            renderChatEventCard(_chatEventOf({ ...msg('Newest Name', 'newestname', t0 + 60000), id: Math.floor((t0 + 60000) / 1000) + 5 }), { isGlobal: true });
             const cta = document.querySelector('.chat-ev-cta');
             const shown = document.querySelector('.chat-ev-line b')?.textContent;
             const hrefBefore = cta.getAttribute('href');
@@ -76,11 +79,9 @@ const server = http.createServer((req, res) => {
             return { shown, hrefBefore, clicked: window.__clicked || null, cards: document.querySelectorAll('.chat-ev').length };
         })()`);
         assert.strictEqual(out.cards, 1, 'the rename announcement folds into the one card');
-        assert.strictEqual(out.shown, 'New Name', 'the card shows the renamed owner');
-        assert.match(out.hrefBefore, /@newname$/, 'the Watch link was refreshed to the new handle');
-        assert.strictEqual(out.clicked, '/@newname', 'the click opens the CURRENT handle, not the first announcement\'s');
-        assert.strictEqual(out.shown, 'New Name', 'a delayed pre-rename row (older or same-instant) does not rewrite the name back');
-        assert.match(out.hrefBefore, /@newname$/, 'a delayed pre-rename row does not rewrite the href back');
+        assert.strictEqual(out.shown, 'Newest Name', 'a same-instant row with a higher message id is a legitimate newer rename and wins the tie');
+        assert.match(out.hrefBefore, /@newestname$/, 'the Watch link follows the tie-winning rename');
+        assert.strictEqual(out.clicked, '/@newestname', 'the click opens the CURRENT handle, not the first announcement\'s');
         console.log('chat-event-click-chrome: folded rename refreshes the Watch click to the new handle');
     } finally {
         await browser.close().catch(() => {});

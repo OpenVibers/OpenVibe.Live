@@ -3391,20 +3391,27 @@ function renderChatEventCard(ev, opts = {}) {
         const recent = [...container.children].slice(-12).reverse().find((c) => c.dataset && c.dataset.evKey === ev.key);
         // A delayed pre-rename row arriving AFTER the rename fold must not rewrite the card
         // back to the old identity (03:10): older same-subject rows are ignored wholesale.
-        // Equal timestamps are order-ambiguous (03:18): a same-instant delayed copy must
-        // not revert the known identity either -- the fold then only freshens the time.
+        // Timestamp ties break by message id -- the stable event order (03:27): at the same
+        // instant a lower-id copy is stale and a higher-id row is a legitimate newer
+        // announcement; with no comparable ids the order is ambiguous and the known
+        // identity stands (03:18), the fold then only freshens the time.
         const prevAt = recent ? Number(recent.dataset.evAt || 0) : 0;
-        if (recent && prevAt > when.date.getTime()) return;
+        const prevId = recent ? Number(recent.dataset.evId || 0) : 0;
+        const curId = ev.id != null ? Number(ev.id) : null;
+        const atMs = when.date.getTime();
+        if (recent && prevAt > atMs) return;
+        if (recent && prevAt === atMs && curId != null && prevId && curId < prevId) return;
         if (recent && Math.abs(when.date - Number(recent.dataset.evAt || 0)) < _CHAT_EV_FOLD_MS) {
             if (!recent.classList.contains('chat-ev--here')) _chatEvFreshen(recent, when.date.getTime());
-            recent.dataset.evAt = String(when.date.getTime());
+            recent.dataset.evAt = String(atMs);
+            if (curId != null) recent.dataset.evId = String(curId);
             let meta = recent.querySelector('.chat-ev-meta');
             if (!meta) { meta = document.createElement('span'); meta.className = 'chat-ev-meta'; recent.querySelector('.chat-ev-line').appendChild(meta); }
             meta.textContent = showTime ? `${when.text} · again` : 'again';
             // A rename between the two announcements: the folded card takes the new identity's
-            // name, Watch address and picture, not the first announcement's (02:51). Skipped
-            // at the very same instant (prevAt): order is ambiguous there, keep known identity.
-            if (prevAt !== when.date.getTime()) {
+            // name, Watch address and picture, not the first announcement's (02:51). Identity
+            // moves only forward in the stable (time, id) order.
+            if (atMs > prevAt || (atMs === prevAt && curId != null && prevId && curId > prevId)) {
             const whoEl = recent.querySelector('.chat-ev-line b');
             if (whoEl) whoEl.textContent = ev.name;
             const ctaEl = recent.querySelector('.chat-ev-cta');
@@ -3438,6 +3445,7 @@ function renderChatEventCard(ev, opts = {}) {
     if (ev.id != null) el.dataset.msgId = String(ev.id);
     el.dataset.evKey = ev.key;
     el.dataset.evAt = String(when.date.getTime());
+    if (ev.id != null) el.dataset.evId = String(ev.id);
     el.setAttribute('role', 'article');
     if (ev.kind === 'live' && !here) _chatEvFreshen(el, when.date.getTime());
 
