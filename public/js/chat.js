@@ -3391,7 +3391,10 @@ function renderChatEventCard(ev, opts = {}) {
         const recent = [...container.children].slice(-12).reverse().find((c) => c.dataset && c.dataset.evKey === ev.key);
         // A delayed pre-rename row arriving AFTER the rename fold must not rewrite the card
         // back to the old identity (03:10): older same-subject rows are ignored wholesale.
-        if (recent && Number(recent.dataset.evAt || 0) > when.date.getTime()) return;
+        // Equal timestamps are order-ambiguous (03:18): a same-instant delayed copy must
+        // not revert the known identity either -- the fold then only freshens the time.
+        const prevAt = recent ? Number(recent.dataset.evAt || 0) : 0;
+        if (recent && prevAt > when.date.getTime()) return;
         if (recent && Math.abs(when.date - Number(recent.dataset.evAt || 0)) < _CHAT_EV_FOLD_MS) {
             if (!recent.classList.contains('chat-ev--here')) _chatEvFreshen(recent, when.date.getTime());
             recent.dataset.evAt = String(when.date.getTime());
@@ -3399,7 +3402,9 @@ function renderChatEventCard(ev, opts = {}) {
             if (!meta) { meta = document.createElement('span'); meta.className = 'chat-ev-meta'; recent.querySelector('.chat-ev-line').appendChild(meta); }
             meta.textContent = showTime ? `${when.text} · again` : 'again';
             // A rename between the two announcements: the folded card takes the new identity's
-            // name, Watch address and picture, not the first announcement's (02:51).
+            // name, Watch address and picture, not the first announcement's (02:51). Skipped
+            // at the very same instant (prevAt): order is ambiguous there, keep known identity.
+            if (prevAt !== when.date.getTime()) {
             const whoEl = recent.querySelector('.chat-ev-line b');
             if (whoEl) whoEl.textContent = ev.name;
             const ctaEl = recent.querySelector('.chat-ev-cta');
@@ -3419,6 +3424,7 @@ function renderChatEventCard(ev, opts = {}) {
             }
             const faceEl = recent.querySelector('.chat-ev-face');
             if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
+            }
             return;
         }
     }
