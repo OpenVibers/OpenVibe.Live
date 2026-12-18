@@ -2388,7 +2388,7 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
         const history = require('./stream-history');
         const [h, events] = await Promise.all([history.forStream(stream.id), history.healthForStream(stream.id)]);
         res.set('Cache-Control', 'private, no-store');
-        res.json({ ok: true, live: !!stream.is_live, ...streamHealth.summarize(stream, { reconnects: h.reconnects, shapes: h.shapes, events }) });
+        res.json({ ok: true, live: !!stream.is_live, ...streamHealth.summarize(stream, { reconnects: h.reconnects, shapes: h.shapes, events, parts: h.parts }) });
     } catch (err) {
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not load stream health' });
