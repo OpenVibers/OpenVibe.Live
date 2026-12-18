@@ -536,7 +536,7 @@ class BroadcastServer extends EventEmitter {
                                 ws,
                                 client,
                                 'awaiting_broadcaster',
-                                'The stream exists, but no active broadcaster session is connected right now.'
+                                'This stream shows as live, but nobody is sending to it right now. It starts playing as soon as the streamer does.'
                             );
                             console.log(`[Broadcast] Viewer ${client.peerId} wants to watch stream ${client.streamId} but no broadcaster or SFU source is ready — queued as pending`);
                         }
@@ -1287,13 +1287,18 @@ class BroadcastServer extends EventEmitter {
                 const connecting = allProducers.every((p) => p.ageMs != null && p.ageMs < SFU_CONNECTING_MS
                     && p.iceState !== 'disconnected' && p.iceState !== 'closed');
                 if (recentWhipSession || connecting) {
-                    const room = this.rooms.get(client.streamId);
-                    if (room) {
-                        if (!room._pendingWatchers) room._pendingWatchers = new Set();
-                        room._pendingWatchers.add(client.peerId);
-                    }
+                    // The queue message says why, like the other two queue paths (12-17: this one said nothing, and the
+                    // viewer read the generic "warming up" line while the source was still connecting).
+                    this._queueViewerForSfu(
+                        this.rooms.get(client.streamId),
+                        ws,
+                        client,
+                        'connecting',
+                        recentWhipSession
+                            ? 'The live source is still connecting to the server. This viewer gets the picture as soon as it is.'
+                            : 'The studio is still connecting to the server. This viewer gets the picture as soon as it is.'
+                    );
                     console.log(`[Broadcast] ${recentWhipSession ? 'WHIP' : 'Studio'} ICE establishing for stream ${client.streamId} — queueing viewer ${client.peerId} as pending`);
-                    this.safeSend(ws, { type: 'watch-queued' });
                     return true;
                 }
                 // True stale: ICE never connected or has definitively failed.
