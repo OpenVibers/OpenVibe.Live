@@ -6823,6 +6823,8 @@ function toggleMobileChat() {
     if (_mobileChatOpen) {
         try { window._applyBotEmbed?.setTab?.('chat'); } catch { /* no robot panel on this page */ }
     }
+    const siteFooter = document.getElementById('ov-footer');
+    if (siteFooter) siteFooter.hidden = _mobileChatOpen;
 
     if (fab) {
         // The channel's sheet button turns through its glyphs and only marks itself open (12-15); an older button swaps

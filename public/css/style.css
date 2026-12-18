@@ -10035,7 +10035,6 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 /* S4 (12-17): while the phone chat sheet is open it owns the screen down to the bottom nav; the page footer is not
    shown behind it, and the sheet grows to the app bar so the chat list reaches the composer. */
 @media (max-width: 1180px) and (orientation: portrait) {
-  body.mobile-chat-visible #ov-footer { display: none !important; }
   body.mobile-chat-visible .chat-sidebar.mobile-chat-open {
     height: calc(100dvh - var(--navbar-h, 56px) - var(--ovnav-appbar-h, 0px));
     max-height: none;
