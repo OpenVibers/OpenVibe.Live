@@ -164,6 +164,17 @@ const seenOpts = { vod: [], clip: [] };
     await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(epStream)]);
     r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.19');
     assert.strictEqual(r.status, 200, 'without the own share row the fresh public episode serves again');
+    // Failed local lookup (06:42): with the noted-visibility table gone, the normal
+    // read fails closed to private for a guest instead of widening to public.
+    await db.run('ALTER TABLE rundown_visibility RENAME TO rundown_visibility_bak');
+    try {
+        r = await get(`/api/rundown/e/${epStream}`, '203.0.113.20');
+        assert.ok(r.status !== 200 && !r.headers['x-ov-fresh-read'], `a failed local visibility lookup never certifies public (got ${r.status})`);
+    } finally {
+        await db.run('ALTER TABLE rundown_visibility_bak RENAME TO rundown_visibility');
+    }
+    r = await get(`/api/rundown/e/${epStream}`, '203.0.113.21');
+    assert.strictEqual(r.status, 200, 'the episode serves again once the lookup works');
 
     server.close();
     console.log('vod-detail-fresh-read: authority reads bypass the shared cache, record no view, visibility unchanged');

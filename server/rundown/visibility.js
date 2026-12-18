@@ -63,7 +63,7 @@ async function ownAudience(streamId) {
     try {
         const row = await db.get("SELECT audience FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(streamId)]);
         return row && AUDIENCES.includes(row.audience) ? row.audience : DEFAULT_AUDIENCE;
-    } catch { return DEFAULT_AUDIENCE; }
+    } catch { return null; }   // lookup ERROR is not a missing row (06:42): callers fail closed, never public
 }
 
 /** What the recording decides, as the last thing Live heard about it. */
@@ -71,7 +71,7 @@ async function vodAudience(streamId) {
     try {
         const row = await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = ?', [Number(streamId)]);
         return row && AUDIENCES.includes(row.vod_audience) ? row.vod_audience : DEFAULT_AUDIENCE;
-    } catch { return DEFAULT_AUDIENCE; }
+    } catch { return null; }   // lookup error, as above: never widened to Everyone
 }
 
 /** The people the recording is shared with (the other side of "the people on both lists"). */
@@ -96,6 +96,9 @@ async function memberSubjects(streamId) {
 async function effective(streamId) {
     const own = await ownAudience(streamId);
     const vod = await vodAudience(streamId);
+    // A failed local lookup is NOT Everyone (06:42): unknown own/vod visibility
+    // fails closed to private until a read succeeds.
+    if (own == null || vod == null) return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
     const audience = stricter(own, vod);
     let members = [];
     if (audience === 'people') {
@@ -177,7 +180,7 @@ async function recheck(streamId, { fresh = false } = {}) {
     } catch { /* Media unreachable: the last thing we heard stays */ }
     if (!audience && !watchId) return null;
     _rechecked.set(id, { at: Date.now(), audience, watchId, members: members || [] });
-    if (audience) await noteVodVisibility(id, audience, members);
+    if (audience) { try { await noteVodVisibility(id, audience, members); } catch (err) { console.warn('[Rundown] noting the recording audience failed:', err.message); } }
     // The validated snapshot (06:36): audience AND membership from this one Media
     // answer, so a fresh access decision never pairs one read's audience with
     // another read's member list.

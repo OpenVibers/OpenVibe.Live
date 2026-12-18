@@ -365,6 +365,7 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
         // rule to the validated snapshot: stricter wins, and restricted lists
         // intersect -- exactly as effective() composes the noted state.
         const own = await visibility.ownAudience(id);
+        if (own == null) return null;   // local shares lookup failed: withhold body and proof (06:42)
         const audience = visibility.stricter(own, recheck.audience);
         let members = [];
         if (audience === 'people') {
