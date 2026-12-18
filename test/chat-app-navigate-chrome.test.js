@@ -12,7 +12,7 @@ if (!h.findChrome()) throw new Error('Chrome is required for chat-app-navigate-c
         srv = await crawl.boot(tmp);
         srv.app.get('/embed/app', (req, res) => {
             res.writeHead(200, { 'content-type': 'text/html' }); res.end(`<!doctype html><html><body style="margin:0"><a id="live-link" href="https://openvibe.live/@alex/irl" style="display:block;width:160px;height:44px">Alex is live</a><script>
-document.addEventListener('click', function (e) { var a = e.target && e.target.closest ? e.target.closest('a[href]') : null; if (!a) return; var u = new URL(a.href, location.href); if (u.hostname !== 'openvibe.live') return; e.preventDefault(); window.parent.postMessage({ type: 'ov-chat-navigate', href: u.href }, ${JSON.stringify(srv.base)}); }, true);
+var supported=false; window.addEventListener('message',function(e){if(e.data&&e.data.type==='ov-chat-capabilities'&&e.data.navigate)supported=true;}); parent.postMessage({type:'ov-chat-hello',path:'/'}, ${JSON.stringify(srv.base)}); document.addEventListener('click', function (e) { var a = e.target && e.target.closest ? e.target.closest('a[href]') : null; if (!a) return; var u = new URL(a.href, location.href); if (u.origin !== 'https://openvibe.live' || !supported) return; e.preventDefault(); window.parent.postMessage({ type: 'ov-chat-navigate', href: u.href }, ${JSON.stringify(srv.base)}); }, true);
 </script></body></html>`);
         });
         const stack = srv.app._router.stack; stack.unshift(stack.pop());
@@ -27,7 +27,13 @@ document.addEventListener('click', function (e) { var a = e.target && e.target.c
         assert.ok(point, 'the real embedded page rendered its Live link');
         await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 });
         await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 });
-        await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ if (location.pathname === '/@alex/irl') return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the host did not navigate from the embedded chat')); setTimeout(wait,50); }; wait(); })`);
+        let reached = '';
+        for (let i = 0; i < 120; i++) {
+            try { reached = await page.evaluate('location.pathname'); } catch { /* the target is navigating */ }
+            if (reached === '/@alex/irl') break;
+            await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.strictEqual(reached, '/@alex/irl', 'the host did not navigate from the embedded chat');
         await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ if (document.querySelectorAll('.openvibe-navbar').length >= 1) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the top-level channel page never rendered its navbar')); setTimeout(wait,50); }; wait(); })`);
         const after = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length})`));
         assert.strictEqual(after.path, '/@alex/irl');

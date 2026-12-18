@@ -112,6 +112,8 @@ function _chatAppOnMessage(e) {
         _chatAppSendToken(e.source);
         // Chat's own page (not the sign-in step) is up: it fades in, in this page's look.
         if (e.data.path && !/^\/embed\//.test(String(e.data.path))) _chatApp.wrap.classList.add('is-ready');
+        // Tell Chat this host can take a live link to the top level; an older host stays silent and Chat leaves the link native.
+        try { e.source.postMessage({ type: 'ov-chat-capabilities', navigate: true }, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
         return;
     }
     // A link inside the embedded Chat that belongs to Live (a live chip, a channel): the host changes the top-level page,
