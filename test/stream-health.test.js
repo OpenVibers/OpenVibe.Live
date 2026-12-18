@@ -99,6 +99,26 @@ assert.deepStrictEqual(s.interruptions.breaks, [
 ]);
 assert.deepStrictEqual(s.interruptions.causes, { restart: 0, network: 1, away: 0, source: 0, transport: 0, unknown: 1 });
 assert.ok(s.lines.some((l) => l.includes('1 on network, 1 with an unknown cause')), JSON.stringify(s.lines));
+// A reconnect disjoint from the gap (even 1-2 s away) does not overlap it, and a recorded source reason is preserved
+// even when a reconnect covers the same gap.
+s = health.summarize(stream, {
+    parts: [
+        { at: 0, end: 100 }, { at: 103, end: 200, why: 'a microphone arrived while the recording had no live one' },
+        { at: 225, end: 300 },
+    ],
+    reconnects: [{ at: 225, gap_s: 25 }],
+});
+assert.deepStrictEqual(s.interruptions.breaks, [
+    { from_s: 100, to_s: 103, gap_s: 3, cause: 'source', why: 'a microphone arrived while the recording had no live one' },
+    { from_s: 200, to_s: 225, gap_s: 25, cause: 'network' },
+]);
+// The reconnect at 125 (interval 105..125) does not overlap the 3 s gap (100..103): its recorded source reason stands;
+// and a reconnect 2 s after a gap (bound 205..207 vs gap 200..205) does not label that gap either.
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 200 }, { at: 205, end: 300 }, { at: 307, end: 400 }],
+    reconnects: [{ at: 207, gap_s: 2 }],
+});
+assert.deepStrictEqual(s.interruptions.breaks.map((b) => [b.from_s, b.to_s, b.cause]), [[200, 205, 'unknown'], [300, 307, 'unknown']]);
 // A single-part stream has no inter-part interruptions and no extra line.
 s = health.summarize(stream, { parts: [{ at: 0, end: 100 }] });
 assert.deepStrictEqual(s.interruptions, {

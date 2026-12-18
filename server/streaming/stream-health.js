@@ -177,17 +177,19 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
         if (part.at > coveredEnd) {
             const gap_s = Math.round((part.at - coveredEnd) * 10) / 10;
             if (gap_s > 0) {
-                let cause = null, network = 'unknown';
-                const hit = drops.find((d) => {
+                const whyCause = causeFromWhy(part.why);
+                let cause = whyCause !== 'unknown' ? whyCause : null, network = 'unknown';
+                const hit = cause ? null : drops.find((d) => {
                     const back = dropBack(d);
                     if (back == null) return false;
                     const left = back - Math.max(0, Number(d.gap_s) || 0);
-                    return left <= part.at + 2 && back >= coveredEnd - 2;
+                    return left < part.at && back > coveredEnd;   // the reconnect interval must overlap the gap's interior
                 });
                 if (hit) {
                     cause = 'network';
                     if (NETWORKS.has(hit.network) && hit.network !== 'unknown') network = hit.network;
-                } else cause = causeFromWhy(part.why);
+                }
+                if (!cause) cause = 'unknown';
                 breaks.push({ from_s: coveredEnd, to_s: part.at, gap_s, cause, ...(part.why ? { why: part.why } : {}), ...(network !== 'unknown' ? { network } : {}) });
             }
             coveredEnd = part.end;
