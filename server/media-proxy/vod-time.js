@@ -50,9 +50,11 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
                 if (!(end > at)) return null;
             }
             const rs = fix(at), re = end != null ? fix(end) : null;
-            // Revalidate AFTER rounding (04:46): a short cue at a join must not round
-            // into a zero-length cue sitting on the boundary (the wrong side).
-            if (rs >= partEnd || (re != null && !(re > rs))) return null;
+            // Revalidate BOTH rounded endpoints against the same source range (04:46,
+            // 05:06): rounding must not place the start in the previous part (>= the
+            // part's own start), push the end past the part's exclusive end, or
+            // collapse the cue to zero length at a join.
+            if (rs < part.start_sec || rs >= partEnd || (re != null && (re > partEnd || !(re > rs)))) return null;
             return { ...r, [key]: rs, ...(re != null ? { end: re } : {}) };
         }).filter(Boolean);
     }
@@ -75,7 +77,8 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
             if (!(end > rel)) return null;
         }
         const rs = fix(rel), re = end != null ? fix(end) : null;
-        if (rs >= len || (re != null && !(re > rs))) return null;   // revalidated after rounding (04:46)
+        // Both rounded endpoints revalidated against the same source range (05:06).
+        if (rs >= len || (re != null && (re > len || !(re > rs)))) return null;
         return { ...r, [key]: rs, ...(re != null ? { end: re } : {}) };
     }).filter(Boolean);
 }

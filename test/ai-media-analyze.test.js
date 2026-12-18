@@ -397,6 +397,25 @@ const server = http.createServer((req, res) => {
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
+            // Rounded endpoints validated against their source part (05:06): a cue at
+            // a fractional part start must not round into the previous part, and an
+            // end rounding past the part exclusive end drops instead of extending.
+            {
+                const { inVodTime } = require('../server/media-proxy/vod-time');
+                const jvod = { id: 960, duration_seconds: 300, recording: { vod_id: 960, hls_url: 'https://x/hls.m3u8', parts: [{ vod_id: 960 }, { vod_id: 961 }] } };
+                const jparts = [
+                    { vod_id: 960, start_sec: 100.4, duration_sec: 100, stream_offset_sec: 130 },
+                    { vod_id: 961, start_sec: 200.4, duration_sec: 100.2, stream_offset_sec: 230 },
+                ];
+                const mapped = await inVodTime(jvod, [
+                    { start: 130, end: 131, label: 'BoundaryStart' },
+                    { start: 320, end: 330.1, label: 'EndBeyond' },
+                    { start: 230.5, end: 231.5, label: 'Kept' },
+                ], 'start', { mapping: { parts: jparts } });
+                assert.deepStrictEqual(mapped.map((e) => [e.start, e.end, e.label]), [[201, 202, 'Kept']],
+                    'boundary-start and past-end rounded cues drop; the in-part cue keeps its place');
+            }
+
             // Exact part boundaries (23:51): both endpoints resolve against the SAME part.
             // Gap fixture (parts 0-100, 130-230 stream): a cue starting at 100 (part 1's
             // last instant, the gap's edge) drops instead of drawing over part 2; one
