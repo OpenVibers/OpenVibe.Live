@@ -670,8 +670,8 @@ class WebRTCSFU extends EventEmitter {
             && this._recorderProducerEpoch.get(producer) === producerEpoch;
     }
 
-    /** Fan out one short native RTP probe per producer to overlapping recorder waits. */
-    observeInboundMediaPayload(producer, onPayload) {
+    /** Fan out one native RTP trace per producer; each listener owns a bounded observation window. */
+    observeInboundMediaPayload(producer, onPayload, timeoutMs = RTP_PROBE_MS) {
         if (typeof producer.on !== 'function' || typeof producer.enableTraceEvent !== 'function') return () => {};
         let observer = this._payloadObservers.get(producer);
         if (!observer) {
@@ -683,13 +683,12 @@ class WebRTCSFU extends EventEmitter {
                 // PT 127 conventionally marks WebRTC probation. Do not reject a real negotiated media codec at 127.
                 if (packet.payloadType === 127 && !producer.rtpParameters?.codecs?.some((c) =>
                     c.payloadType === 127 && !/\/(rtx|ulpfec|flexfec[^/]*)$/i.test(c.mimeType))) return;
-                for (const listener of [...listeners]) listener();
+                for (const listener of [...listeners]) listener.onPayload();
             };
-            let timer;
             const stop = () => {
                 if (this._payloadObservers.get(producer)?.stop !== stop) return;
-                clearTimeout(timer);
                 this._payloadObservers.delete(producer);
+                for (const listener of listeners) clearTimeout(listener.timer);
                 listeners.clear();
                 producer.off?.('trace', onTrace);
                 producer.off?.('transportclose', stop);
@@ -704,18 +703,22 @@ class WebRTCSFU extends EventEmitter {
             producer.on('trace', onTrace);
             producer.once?.('transportclose', stop);
             producer.observer?.once?.('close', stop);
-            timer = setTimeout(stop, RTP_PROBE_MS).unref();
             try { Promise.resolve(producer.enableTraceEvent(['rtp'])).catch(stop); }
             catch { stop(); }
         }
-        observer.listeners.add(onPayload);
-        return () => {
-            observer.listeners.delete(onPayload);
+        const listener = { onPayload, timer: null };
+        const release = () => {
+            clearTimeout(listener.timer);
+            observer.listeners.delete(listener);
             if (!observer.listeners.size) observer.stop();
         };
+        listener.timer = setTimeout(release, timeoutMs).unref();
+        observer.listeners.add(listener);
+        return release;
     }
 
     closeProducerProbes(samples) {
+        if (!samples) return;
         for (const sample of samples.values()) sample.stop?.();
         samples.clear();
     }
@@ -733,15 +736,16 @@ class WebRTCSFU extends EventEmitter {
      * @param {string} roomId
      * @param {string} kind - 'audio' or 'video'
      * @param {Map} samples - private to one wait; progress from earlier polls in that wait also counts.
+     * @param {{deadline?: number, targetId?: string}} options - continuous until a finite deadline; otherwise short probes.
      * @returns {Promise<Array<{ id: string, peerId: string, transportId: string, state: 'sending'|'waiting'|'dead' }>>}
      */
-    async producerLiveness(roomId, kind, samples) {
+    async producerLiveness(roomId, kind, samples, { deadline = null, targetId = null } = {}) {
         const room = this.rooms.get(roomId);
-        if (!room) return [];
+        if (!room) { this.closeProducerProbes(samples); return []; }
         const list = [];
         const present = new Set();
         for (const [id, { producer, peerId, transportId }] of room.producers) {
-            if (!producer || producer.kind !== kind || producer.closed) continue;
+            if ((targetId && id !== targetId) || !producer || producer.kind !== kind || producer.closed) continue;
             present.add(producer);
             const transport = room.transports.get(`${peerId}-${transportId}`);
             const dead = !transport || transport.closed || ['failed', 'closed'].includes(transport.dtlsState)
@@ -762,11 +766,13 @@ class WebRTCSFU extends EventEmitter {
                     samples.set(producer, sample);
                 }
                 const now = Date.now();
-                if (!sample.received && sample.stop && now - sample.since >= RTP_PROBE_MS) {
+                if (deadline === null && !sample.received && sample.stop && now - sample.since >= RTP_PROBE_MS) {
                     sample.stop();
                     sample.stop = null;
                 }
-                if (!sample.received && !sample.stop && (!sample.since || now - sample.since >= RTP_PROBE_MS + RTP_PROBE_REST_MS)) {
+                const probeMs = deadline === null ? RTP_PROBE_MS : deadline - now;
+                const mayProbe = deadline !== null || !sample.since || now - sample.since >= RTP_PROBE_MS + RTP_PROBE_REST_MS;
+                if (probeMs > 0 && mayProbe && !sample.received && !sample.stop) {
                     sample.since = now;
                     sample.stop = this.observeInboundMediaPayload(producer, () => {
                         if (!this._recorderTransportUp(transport) || producer.paused
@@ -775,7 +781,7 @@ class WebRTCSFU extends EventEmitter {
                         sample.received = true;
                         sample.stop?.();
                         sample.stop = null;
-                    });
+                    }, probeMs);
                 }
                 if (sample.received) {
                     candidate.state = 'sending';

@@ -45,8 +45,8 @@ that comes later, or a new one after the recorded one stopped, rolls the recordi
 
 Before each WebRTC recording part, the recorder waits for a new RTP media payload while ICE and DTLS are connected.
 Neither historical bytes nor padding count. Reconnecting resets the evidence; one new media packet during the wait is
-enough even for an infrequently changing screen share. A camera or microphone that starts later is wired into a paused
-next part. The recorder pauses the old output before starting the new one at the part boundary, without duplicate audio. Until Media ingest has started,
+enough even for an infrequently changing screen share. When a camera or microphone starts later or re-produces on
+another transport, Live waits for usable media from it before wiring a paused next part; other healthy tracks stay active. The recorder pauses the old output before starting the new one at the part boundary, without duplicate audio. Until Media ingest has started,
 Live does not tell the player it can clip the recording server-side. RTMP recording uses its own ingest path.
 In the week to 2026-12-17, 8 streams had a zero-byte part because the recorder started on a producer whose transport
 had dropped or never connected, and Media deleted the empty recording. A roll whose new producer never sends makes no

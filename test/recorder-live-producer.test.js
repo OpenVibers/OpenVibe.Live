@@ -81,7 +81,8 @@ function addProducer(room, id, kind, transportId, state = {}) {
         set: (value) => { const added = value - bytes; bytes = value; if (added > 0) packet(BigInt(added)); },
     });
     s.padding = () => { bytes += 300; packet(0n); packet(40n, 127); };
-    room.producers.set(id, { producer, peerId: 'b', transportId });
+    if (!s.detached) room.producers.set(id, { producer, peerId: 'b', transportId });
+    s.producer = producer;
     return s;
 }
 
@@ -262,7 +263,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     // The broadcaster re-produces video on a new transport, which never connects, and the old one fails.
     sfu.emit('producer-added', { roomId: 'stream-205', producerId: 'v2', kind: 'video', peerId: 'b' });
     t5.iceState = 'failed';
-    await wait(2900);        // the roll's restart (1.5 s) and its wait for a producer that never sends (1 s)
+    await wait(1300);        // replacement times out, and no healthy old track remains
     assert.strictEqual(vods.length, 4, 'the roll made no VOD for a producer that sends nothing');
     assert.strictEqual(ingests.length, 4);
     assert.strictEqual(parts.length, partsBefore5, 'and stream history has no new part');
@@ -405,7 +406,8 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     const before8 = ingests.length;
     sfu.emit('producer-added', { roomId: 'stream-208', producerId: 'v2', kind: 'video', peerId: 'b' });   // rolls to part 2
     await wait(50);
-    assert.strictEqual(recorder._pendingParts.get(208).part, 2, 'the roll is waiting to start part 2');
+    assert.strictEqual(recorder.activeRecordings.get(208).part, 1, 'a producer-added event does not stop the active part');
+    assert.strictEqual(recorder._pendingParts.has(208), false, 'no pending part until replacement is proven or all old tracks fail');
     recorder.stopRecording(208);          // the stream ends before the roll's restart
     live.delete(208);
     await wait(1900);
@@ -500,6 +502,69 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
         assert.strictEqual(recorder.canServerClip(217), true);
     } finally { sfu.createPlainConsumer = oldCreateConsumer; }
 
+    // A real SFU produce() event on a new transport must not replace working video (or its good audio) until
+    // the new camera sends. The healthy original microphone is kept through the staged replacement.
+    const r14 = makeRoom();
+    const stream14 = 'stream-218';
+    sfu.rooms.set(stream14, r14);
+    addTransport(r14, 't1');
+    const b14 = addTransport(r14, 't2');
+    addProducer(r14, 'v1', 'video', 't1', { flowing: true });
+    addProducer(r14, 'a1', 'audio', 't1', { flowing: true });
+    start(218);
+    await nextIngest();
+    const old14 = recorder.activeRecordings.get(218);
+    const pending14 = addProducer(r14, 'v2', 'video', 't2', { detached: true });
+    b14.produce = async () => pending14.producer;
+    await sfu.produce(stream14, 'b', 't2', 'video', pending14.producer.rtpParameters);
+    await wait(370);
+    assert.strictEqual(recorder.activeRecordings.get(218), old14, 'healthy old part survives a still-silent camera');
+    assert.strictEqual(forwarding.get(old14.webrtcState.audioTransportId), true);
+    assert.strictEqual(forwarding.get(old14.webrtcState.videoTransportId), true);
+    pending14.bytes += 120;
+    await until(() => recorder.activeRecordings.get(218)?.part === 2);
+    assert.strictEqual(recorder.activeRecordings.get(218).audioProducerId, 'a1', 'unchanged good audio is carried forward');
+    assert.strictEqual(recorder.activeRecordings.get(218).videoProducerId, 'v2');
+
+    // Likewise, a new microphone cannot interrupt working video just because the old microphone died.
+    const r15 = makeRoom();
+    const stream15 = 'stream-219';
+    sfu.rooms.set(stream15, r15);
+    addTransport(r15, 't1');
+    addTransport(r15, 't2');
+    const c15 = addTransport(r15, 't3');
+    addProducer(r15, 'v1', 'video', 't1', { flowing: true });
+    const oldMic = addProducer(r15, 'a1', 'audio', 't2', { flowing: true });
+    start(219);
+    await nextIngest();
+    const old15 = recorder.activeRecordings.get(219);
+    oldMic.closed = true;
+    const replacementMic = addProducer(r15, 'a2', 'audio', 't3', { detached: true });
+    c15.produce = async () => replacementMic.producer;
+    await sfu.produce(stream15, 'b', 't3', 'audio', replacementMic.producer.rtpParameters);
+    await wait(100);
+    assert.strictEqual(recorder.activeRecordings.get(219), old15, 'healthy video is not stopped on microphone producer-added');
+    assert.strictEqual(forwarding.get(old15.webrtcState.videoTransportId), true);
+    replacementMic.bytes += 120;
+    await until(() => recorder.activeRecordings.get(219)?.part === 2);
+    assert.strictEqual(recorder.activeRecordings.get(219).videoProducerId, 'v1');
+    assert.strictEqual(recorder.activeRecordings.get(219).audioProducerId, 'a2');
+
+    // A finite startup observation must cover its whole window, including the old 5–6s blind spot.
+    const r16 = makeRoom();
+    sfu.rooms.set('stream-220', r16);
+    addTransport(r16, 't1');
+    const verySlowCam = addProducer(r16, 'v1', 'video', 't1', { bytes: 8000 });
+    const waitBefore16 = process.env.VOD_VIDEO_WAIT_MS;
+    process.env.VOD_VIDEO_WAIT_MS = '6800';
+    try {
+        start(220);
+        await wait(5500);
+        verySlowCam.bytes += 120;
+        await until(() => recorder.activeRecordings.get(220)?.mediaStartedAt, 1800);
+        assert.strictEqual(recorder.activeRecordings.get(220).videoProducerId, 'v1', 'a single 5.5s packet is observed');
+    } finally { process.env.VOD_VIDEO_WAIT_MS = waitBefore16; }
+
     // A pending part for a stream that is no longer live is dropped by the reconcile.
     recorder._pendingParts.set(212, { mode: 'vod', part: 2, baseTitle: 'Seattle', why: 'x' });
     db.getLiveStreams = async () => [];
@@ -537,8 +602,8 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.strictEqual(ingests.length, before9b, 'no part for a recording Media reported finished');
     console.log('✅ nor does one Media reported finished');
 
-    for (const id of [202, 203, 204, 205, 206, 207, 208, 210, 211, 214, 217]) recorder.stopRecording(id);
-    for (const id of [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 213, 214, 215, 216, 217]) sfu.rooms.delete('stream-' + id);
+    for (const id of [202, 203, 204, 205, 206, 207, 208, 210, 211, 214, 217, 218, 219, 220]) recorder.stopRecording(id);
+    for (const id of [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 213, 214, 215, 216, 217, 218, 219, 220]) sfu.rooms.delete('stream-' + id);
     sfu.removeListener('producer-added', recorder._producerWatch);
     console.log('\n✅ recorder live producer: a part starts only on a producer that is really sending');
     process.exit(0);
