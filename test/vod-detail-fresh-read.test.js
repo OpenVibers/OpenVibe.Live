@@ -43,6 +43,7 @@ const seenOpts = { vod: [], clip: [] };
     const app = express();
     app.use('/api/vods', require('../server/media-proxy/vods'));
     app.use('/api/clips', require('../server/media-proxy/clips'));
+    app.use('/api/rundown', require('../server/rundown/routes'));
     const server = http.createServer(app).listen(0);
     await new Promise((r) => (server.listening ? r() : server.once('listening', r)));
     const get = (path, ip) => new Promise((resolve, reject) => {
@@ -92,6 +93,31 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(await views('clip', 400), 1, 'the clip authority read recorded no view');
     assert.strictEqual(commentCalls, 2, 'the clip authority read resolved no comment count');
     assert.deepStrictEqual(seenOpts.clip.at(-1) && seenOpts.clip.at(-1).headers, { 'x-ov-fresh-read': '1' });
+
+    // The chapter producers carry the same proof (06:06): MediaHub's sweep gates its
+    // fresh memories / agent-steps / Rundown reads on x-ov-fresh-read, so each route
+    // must actually send it -- on the 200 and on the gated 404 alike.
+    r = await get('/api/vods/300/memories', '203.0.113.6');
+    assert.strictEqual(r.status, 200, 'the normal memories read serves');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'the normal memories read carries no proof');
+    r = await get('/api/vods/300/memories?fresh=1', '203.0.113.7');
+    assert.strictEqual(r.status, 200, 'the fresh memories read serves');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh memories read is never stored');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh memories read carries the proof');
+    assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh memories read bypasses the shared Media read');
+    assert.strictEqual(await views('vod', 300), 1, 'the fresh memories read records no view');
+    r = await get('/api/vods/300/agent-steps?fresh=1', '203.0.113.8');
+    assert.strictEqual(r.status, 404, 'no agent steps for this recording');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh agent-steps 404 is never stored');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh agent-steps 404 carries the proof');
+    assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh agent-steps read bypasses the shared Media read');
+    r = await get('/api/rundown/e/424242', '203.0.113.9');
+    assert.strictEqual(r.status, 404, 'no such episode');
+    assert.ok(!r.headers['x-ov-fresh-read'], 'the normal Rundown read carries no proof');
+    r = await get('/api/rundown/e/424242?fresh=1', '203.0.113.10');
+    assert.strictEqual(r.status, 404, 'no such episode, fresh');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh Rundown 404 is never stored');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh Rundown 404 carries the proof');
 
     server.close();
     console.log('vod-detail-fresh-read: authority reads bypass the shared cache, record no view, visibility unchanged');

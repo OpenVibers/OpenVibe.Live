@@ -101,7 +101,11 @@ router.get('/t/:slug', optionalAuth, async (req, res) => {
     } catch (err) { fail(res, err, 'Failed to load the topic'); }
 });
 router.get('/e/:streamId', optionalAuth, async (req, res) => {
-    try { const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req) }); if (!e) return res.status(404).json({ error: 'No such episode' }); fresh(res); res.json(e); }
+    // ?fresh=1 authority read (06:06): same proof as the VOD detail route, set before
+    // the read so the gated 404 carries it too.
+    const authority = req.query && req.query.fresh === '1';
+    if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
+    try { const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req) }); if (!e) return res.status(404).json({ error: 'No such episode' }); if (!authority) fresh(res); res.json(e); }
     catch (err) { fail(res, err, 'Failed to load the episode'); }
 });
 router.get('/s/by-subject/:subject_id', optionalAuth, streamerPage);
