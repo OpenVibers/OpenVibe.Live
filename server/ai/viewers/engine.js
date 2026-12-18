@@ -778,27 +778,30 @@ class AiViewersEngineV3 {
 
     // ── Memory fold ──────────────────────────────────────────
     async _fold(w, { requireCurrent = true } = {}) {
+        const allowed = async () => {
+            if (!w || w.foldDisabled) return false;
+            if (requireCurrent && !this._isCurrent(w)) return false;
+            if (await this._killActive()) return false;
+            if (!w || w.foldDisabled) return false;   // a no-fold stop during the Kill read wins
+            if (requireCurrent && !this._isCurrent(w)) return false;
+            return true;
+        };
         try {
-            if (!w || w.foldDisabled) return;
-            if (requireCurrent && !this._isCurrent(w)) return;
-            if (await this._killActive()) return;   // no provider-facing fold after global Kill
-            if (w.foldDisabled) return;
-            if (requireCurrent && !this._isCurrent(w)) return;
+            if (!await allowed()) return;
             const provider = await this._providerFor(w);
-            if (w.foldDisabled) return;
-            if (requireCurrent && !this._isCurrent(w)) return;
-            if (await this._killActive()) return;
-            if (w.foldDisabled) return;             // an explicit no-fold stop during the last await wins
-            if (requireCurrent && !this._isCurrent(w)) return;
-            const r = await fold.foldAll(w, { provider });
+            if (!await allowed()) return;
+            const r = await fold.foldAll(w, { provider, guard: allowed });
             if (r) {
-                if (w.foldDisabled) return;
-                if (requireCurrent && !this._isCurrent(w)) return;
+                if (!await allowed()) return;
                 w.stats.cost += r.cost || 0;
                 await poster.log(w, { event: 'fold', reason: `memory updated for ${r.updated} viewer(s)`, tokens_in: r.usage && r.usage.input, tokens_cached: r.usage && r.usage.cached, tokens_out: r.usage && r.usage.output, cost_usd: r.cost, model: r.model });
-                if (w.foldDisabled) return;
-                if (requireCurrent && !this._isCurrent(w)) return;
-                for (let i = 0; i < w.bots.length; i++) { const fresh = await db.getChannelAiBot(w.bots[i].id); if (fresh) w.bots[i] = fresh; }
+                if (!await allowed()) return;
+                for (let i = 0; i < w.bots.length; i++) {
+                    const fresh = await db.getChannelAiBot(w.bots[i].id);
+                    if (!await allowed()) return;
+                    if (fresh) w.bots[i] = fresh;
+                }
+                if (!await allowed()) return;
                 w.stable = null;
             }
         } catch (e) { await poster.log(w, { event: 'error', reason: `fold: ${e.message}` }); }

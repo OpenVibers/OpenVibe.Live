@@ -816,6 +816,39 @@ const path = require('path');
     engine._killSwitch = beforeFoldKill;
     engine._providerFor = beforeProvider;
 
+    // The fold fence also carries through foldAll's settings read/dispatch and the engine's post-result writes.
+    {
+        const fold = require('../server/ai/viewers/fold');
+        let guardAlive = true;
+        const foldWorker = { userId: 950, bots: [{ id: 'botf', username: 'botf', brain_json: '{}', msg_count: 1 }],
+            botLines: new Map([['botf', ['one', 'two', 'three']]]), settings: {} };
+        const saveGetConfig = db.getChannelAiConfig;
+        db.getChannelAiConfig = async () => { guardAlive = false; return { settings_json: '{}' }; };
+        const gated = await fold.foldAll(foldWorker, { provider: null, guard: async () => guardAlive });
+        db.getChannelAiConfig = saveGetConfig;
+        assert.strictEqual(gated, null, 'a stop during fold settings read dispatches no provider fold');
+        assert.deepStrictEqual(foldWorker.botLines.get('botf'), ['one', 'two', 'three'], 'no memory was cleared without a fold');
+
+        const foldW = mkWorker(9634, bots.slice(0, 1));
+        foldW.foldDisabled = false;
+        foldW.stats.cost = 0;
+        engine.workers.set(9634, foldW);
+        const origFoldAll = fold.foldAll;
+        const origPosterLog = poster.log;
+        const origProviderFor = engine._providerFor;
+        const posted = [];
+        poster.log = async (_w, ev) => { posted.push(ev); };
+        engine._providerFor = async () => null;
+        fold.foldAll = async (w, { guard }) => { assert.strictEqual(typeof guard, 'function'); w.foldDisabled = true; return { updated: 1, cost: 2.5, usage: { input: 1, output: 1 }, model: 'stub' }; };
+        await engine._fold(foldW);
+        fold.foldAll = origFoldAll;
+        poster.log = origPosterLog;
+        engine._providerFor = origProviderFor;
+        assert.strictEqual(foldW.stats.cost, 0, 'a no-fold stop during foldAll suppresses the engine cost write after it returns');
+        assert.ok(!posted.some((e) => e.event === 'fold'), 'and suppresses the post-fold receipt log');
+        engine.workers.delete(9634);
+    }
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;
