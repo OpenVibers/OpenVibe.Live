@@ -30,7 +30,8 @@ const seenOpts = { vod: [], clip: [] };
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     let vodDown = false;
     let slowPart = false;
-    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) === 301) { if (slowPart && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') await new Promise((r) => setTimeout(r, 3000)); return { id: 301, content_revision: 'b'.repeat(64) }; } if (Number(id) !== 300) throw notFound('VOD'); return { ...vodBacking }; };
+    let freshRevMismatch = false;
+    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) === 301) { if (slowPart && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') await new Promise((resolve, reject) => { const t = setTimeout(resolve, 3000); if (opts.signal) opts.signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true }); }); return { id: 301, content_revision: 'b'.repeat(64) }; } if (Number(id) !== 300) throw notFound('VOD'); if (freshRevMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, content_revision: 'c'.repeat(64) }; return { ...vodBacking }; };
     media.getClip = async (id, opts) => { seenOpts.clip.push(opts); if (Number(id) !== 400) throw notFound('Clip'); return { ...clipBacking }; };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
@@ -188,6 +189,12 @@ const seenOpts = { vod: [], clip: [] };
     r = await get('/api/vods/300', '203.0.113.31');
     assert.match(JSON.parse(r.body).vod.source_revision || '', /^[0-9a-f]{64}$/, 'a complete bare VOD stamps from the fresh authority read');
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the stamp read the primary fresh, never the cached copy');
+    // A changed snapshot (fresh primary revision moved since the presented read) withholds.
+    freshRevMismatch = true;
+    r = await get('/api/vods/300', '203.0.113.33');
+    assert.strictEqual(r.status, 200);
+    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a snapshot that changed mid-read stamps nothing');
+    freshRevMismatch = false;
     vodBacking.recording = { id: 'med_REC300', vod_id: 300, joined: true, duration_ms: 120000, parts: [
         { vod_id: 300, start_sec: 0, duration_sec: 60, stream_offset_sec: 0, gap_before_sec: 0 },
         { vod_id: 301, start_sec: 60, duration_sec: 60, stream_offset_sec: 60, gap_before_sec: 0 },

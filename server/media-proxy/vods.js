@@ -699,31 +699,44 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // fresh authority snapshot -- never a cached primary mixed with later part reads.
         // Short-circuit: without a well-formed primary revision on the presented read, no
         // fresh reads are spent and a slow part cannot delay playable detail. The whole
-        // stamp is deadline-bound: on timeout only the stamp is omitted. Incomplete proof
-        // omits the stamp entirely.
+        // stamp is deadline-bound and abortable: on timeout only the stamp is omitted and
+        // unfinished part reads are cancelled. Incomplete proof omits the stamp entirely.
         try {
             if (typeof vod.content_revision === 'string' && /^[0-9a-f]{64}$/.test(vod.content_revision)) {
-                const stampP = (async () => {
-                    const fresh = await media.getVod(vod.id, { headers: { 'x-ov-fresh-read': '1' } }).catch(() => null);
-                    if (!fresh) return null;
-                    const stampVod = !fresh.recording && vod.recording ? { ...fresh, recording: vod.recording } : fresh;
-                    const partStamps = new Map();
-                    if (stampVod.recording && Array.isArray(stampVod.recording.parts)) {
-                        await Promise.all(stampVod.recording.parts.map(async (pt) => {
+                const ctl = new AbortController();
+                const timer = setTimeout(() => ctl.abort(), 1500);
+                try {
+                    const freshOpts = { headers: { 'x-ov-fresh-read': '1' }, signal: ctl.signal };
+                    const fresh = await media.getVod(vod.id, freshOpts).catch(() => null);
+                    const sameSnapshot = !!fresh
+                        && fresh.content_revision === vod.content_revision
+                        && String(fresh.stream_started_at ?? '') === String(vod.stream_started_at ?? '');
+                    if (sameSnapshot) {
+                        const stampVod = { ...vod, content_revision: fresh.content_revision };
+                        const partStamps = new Map();
+                        const queue = [];
+                        const seenParts = new Set();
+                        for (const pt of (vod.recording && Array.isArray(vod.recording.parts) ? vod.recording.parts : [])) {
                             const pid = Number(pt && pt.vod_id);
-                            if (!Number.isSafeInteger(pid) || partStamps.has(pid)) return;
-                            if (pid === Number(stampVod.id)) { partStamps.set(pid, stampVod); return; }
-                            const pv = await media.getVod(pid, { headers: { 'x-ov-fresh-read': '1' } }).catch(() => null);   // part stamps are always fresh reads: a cached part revision is stale proof
-                            if (pv) partStamps.set(pid, pv);
-                        }));
+                            if (!Number.isSafeInteger(pid) || seenParts.has(pid)) continue;
+                            seenParts.add(pid);
+                            if (pid === Number(vod.id)) { partStamps.set(pid, stampVod); continue; }
+                            queue.push(pid);
+                        }
+                        const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+                            while (queue.length && !ctl.signal.aborted) {
+                                const pid = queue.shift();
+                                const pv = await media.getVod(pid, freshOpts).catch(() => null);   // part stamps are always fresh reads: a cached part revision is stale proof
+                                if (pv) partStamps.set(pid, pv);
+                            }
+                        });
+                        await Promise.all(workers);
+                        if (!ctl.signal.aborted) {
+                            const rev = require('./source-revision').sourceRevisionOf(stampVod, partStamps);
+                            if (rev) vod.source_revision = rev;
+                        }
                     }
-                    return require('./source-revision').sourceRevisionOf(stampVod, partStamps);
-                })();
-                stampP.catch(() => {});
-                let timer;
-                const rev = await Promise.race([stampP, new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); })]);
-                clearTimeout(timer);
-                if (rev) vod.source_revision = rev;
+                } finally { clearTimeout(timer); }
             }
         } catch { /* no complete proof: no stamp */ }
         // The streams that were drawn over it, to play over it again (streaming/pip-history.js).
