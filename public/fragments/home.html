@@ -5,13 +5,15 @@
     <div class="hero-scrim" aria-hidden="true"></div>
     <div class="hero-content">
         <h1><span class="ov-mark hero-mark" aria-hidden="true"></span> OpenVibe.Live</h1>
-        <!-- The first word and quip ship in the HTML so the hero is complete at first paint; the
-             rotators take over once the page's data arrives. No aria-live: a slogan that changes
-             every few seconds would be read out to screen-reader users over and over. -->
-        <p class="hero-tagline">Go live from your browser, watch streams and catch up on recordings from independent creators.</p>
+        <!-- Authored first paint; the optional audience takes its place only after a usable live batch.
+             No aria-live: rotation must not repeatedly interrupt screen-reader users. -->
+        <p class="hero-tagline">
+            <span id="hero-tagline-static">Go live from your browser, watch streams and catch up on recordings from independent creators.</span>
+            <span id="hero-tagline-generated" hidden>Live streaming for <span class="hero-rotate" id="hero-rotate"></span></span>
+        </p>
         <p class="hero-quip visible" id="hero-quip">No investors. No suits. Just vibes.</p>
         <!-- Holds its line from the first paint (the countdown fills it with the page's data), so the buttons below do not move. -->
-        <div class="hero-slogan-timer" id="hero-slogan-timer">&nbsp;</div>
+        <div class="hero-slogan-timer" id="hero-slogan-timer" aria-hidden="true"></div>
         <!-- One primary action and its promise, then the other destinations (owner, 2026-10-18: "whole area is kinda
              messy and spacing is weird"; six equal buttons wrapped 5 + 1 with the no-OBS line floating between
              rows). The headline feature stays in the first screen: going live from a browser with no OBS and
