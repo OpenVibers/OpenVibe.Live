@@ -410,7 +410,17 @@ class AiViewersEngineV3 {
             const ctrlCommit = this._control(uid);
             if (ctrlCommit.seq !== seqBefore || ctrlCommit.pending > 0 || pendingBefore > 0) {
                 let latest = null;
-                try { latest = await settingsMod.getSettings(userId); } catch { /* keep the snapshot */ }
+                for (let attempt = 0; attempt < 4; attempt++) {
+                    // Recheck the command revision after the read: a newer mute/unmute (or pause/resume) that
+                    // completed while the read was in flight makes that snapshot stale, so read again.
+                    const seqRead = this._control(uid).seq;
+                    let read = null;
+                    try { read = await settingsMod.getSettings(userId); } catch { read = null; }
+                    if (this.configGenerations.get(uid) !== generation) return;
+                    if (w.stopped) break;
+                    latest = read;
+                    if (this._control(uid).seq === seqRead) break;
+                }
                 if (this.configGenerations.get(uid) !== generation) return;
                 if (w.stopped) continue;
                 // The fresh persisted settings already include every completed command and any newer owner save;

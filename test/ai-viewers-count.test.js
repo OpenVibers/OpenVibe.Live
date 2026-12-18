@@ -465,6 +465,58 @@ const path = require('path');
         engine.channelControl.delete(950);
     }
 
+    // A delayed replacement settings read that returns an older mute list after a second mute completed must be
+    // re-read: both bots muted in storage stay muted and the saved active count is 0 (not 1).
+    {
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (9613, 950, ?, 'AI viewers delayed read race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] }; };
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        roster.ensureRoster = async () => bots.slice(0, 2);
+        const delayedW = mkWorker(9613, bots.slice(0, 2));
+        engine.workers.set(9613, delayedW);
+        await engine._syncAiViewerCount(delayedW);
+        const origSyncDelayed = engine._syncAiViewerCount;
+        let releaseFirstCount = null, firstCountDelayed = true;
+        engine._syncAiViewerCount = (x) => {
+            if (firstCountDelayed) { firstCountDelayed = false; return new Promise((resolve) => { releaseFirstCount = () => resolve(); }); }
+            return origSyncDelayed.call(engine, x);
+        };
+        const firstMute = engine.onModCommand(950, 9613, ['mute', '@bot1'], {});
+        for (let i = 0; i < 50 && !releaseFirstCount; i++) await new Promise((r) => setImmediate(r));
+        assert.ok(releaseFirstCount, 'the first mute command is awaiting its count write');
+        const baseGetDelayed = settingsMod.getSettings;
+        let refreshReads = 0, delayedReadSnap = null, releaseDelayedRead = null;
+        settingsMod.getSettings = async () => {
+            const snap = await baseGetDelayed();
+            refreshReads++;
+            if (refreshReads === 2) {   // the refresh's commit re-read: return the snapshot written before the second mute
+                delayedReadSnap = snap;
+                return await new Promise((resolve) => { releaseDelayedRead = () => resolve(delayedReadSnap); });
+            }
+            return snap;
+        };
+        const refreshing = engine.applyConfigForUser(950);
+        for (let i = 0; i < 50 && !releaseDelayedRead; i++) await new Promise((r) => setImmediate(r));
+        assert.ok(releaseDelayedRead, 'the refresh commit re-read is delayed');
+        releaseFirstCount();
+        await firstMute;
+        await engine.onModCommand(950, 9613, ['mute', '@bot2'], {});
+        releaseDelayedRead();
+        await refreshing;
+        engine._syncAiViewerCount = origSyncDelayed;
+        assert.deepStrictEqual(delayedW.settings.runtime.muted, ['bot1', 'bot2'], 'the delayed older read is re-read after the second mute');
+        assert.strictEqual(engine.activeViewerCount(9613), 0, 'both bots stay muted');
+        const drows = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9613');
+        assert.strictEqual(Number(drows.ai_viewer_count), 0, 'the saved active count is zero with both bots muted');
+        engine.workers.delete(9613);
+        engine.channelControl.delete(950);
+    }
+
     // An old worker generation cannot overwrite the current worker's count or leave a bogus peak.
     const oldWorker = mkWorker(9608, bots.slice(0, 2)); oldWorker.generation = 1;
     const currentWorker = mkWorker(9608, bots.slice(0, 1)); currentWorker.generation = 2;
