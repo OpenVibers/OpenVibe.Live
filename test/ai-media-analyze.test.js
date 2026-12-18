@@ -294,6 +294,54 @@ const server = http.createServer((req, res) => {
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
+            // Exact part boundaries (23:51): both endpoints resolve against the SAME part.
+            // Gap fixture (parts 0-100, 130-230 stream): a cue starting at 100 (part 1's
+            // last instant, the gap's edge) drops instead of drawing over part 2; one
+            // straddling the gap clamps to its part's end; part 2's tail clamps to 200.
+            recordings.presentParts = async () => ([
+                { vod_id: 919, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 100, end_sec: 110, label: 'BoundaryGap', confidence: 0.99 },
+                { start_sec: 95, end_sec: 140, label: 'Straddle', confidence: 0.9 },
+                { start_sec: 229, end_sec: 240, label: 'Part2Tail', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (929)');
+            const before919b = calls.length;
+            await remote.analyze('vod', { id: 929, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000010',
+                recording: { vod_id: 929, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 919 }, { vod_id: 921 }] } });
+            const desc919b = calls.slice(before919b).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc919b.length, 1, 'the boundary fixture publishes');
+            assert.deepStrictEqual(desc919b[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[95, 100, 'Straddle'], [199, 200, 'Part2Tail']],
+                'gap-edge cue dropped (never drawn over part 2); straddles clamp to their own part');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Contiguous parts (0-100, 100-200): the boundary instant belongs to the part
+            // STARTING there -- kept at joined 100, clamped inside part 2; the cue ending
+            // across the seam clamps to part 1's end.
+            recordings.presentParts = async () => ([
+                { vod_id: 980, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 981, start_sec: 100, duration_sec: 100, stream_offset_sec: 100 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 100, end_sec: 110, label: 'Boundary', confidence: 0.99 },
+                { start_sec: 95, end_sec: 105, label: 'PreBoundary', confidence: 0.9 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (980)');
+            const before970b = calls.length;
+            await remote.analyze('vod', { id: 980, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000009',
+                recording: { vod_id: 980, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 980 }, { vod_id: 981 }] } });
+            const desc970b = calls.slice(before970b).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc970b.length, 1, 'the contiguous fixture publishes');
+            assert.deepStrictEqual(desc970b[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[95, 100, 'PreBoundary'], [100, 110, 'Boundary']],
+                'contiguous boundary cue sits in the part starting there, seam straddle clamped to part 1');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
             // Descriptions stay owed through read failures (21:53): a timeline read failure
             // schedules the bounded retry even though captions land; a Media outage on the
             // retry sweep's re-read keeps it owed too; recovery publishes at joined times.

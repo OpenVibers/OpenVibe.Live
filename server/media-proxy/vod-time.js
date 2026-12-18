@@ -6,6 +6,11 @@
  * answers for the whole video (streaming/recordings.js); a VOD that is one part of its stream keeps the
  * rows inside it, moved to its time (its chapters pointed eleven minutes late on part 2 of stream 2795).
  * `round` keeps whole seconds, which is what caption and description cues want.
+ *
+ * Joined recordings resolve start AND end against the same part (23:51): parts are
+ * half-open intervals of stream time, so a cue starting at an exact part boundary
+ * belongs to the part starting there, and one starting in a gap drops -- it must never
+ * be drawn over the next part.
  */
 'use strict';
 
@@ -17,18 +22,23 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
         // read the SAME parts, so a recording finalized between two reads can never publish
         // stream times under a verification made against a different mapping.
         const parts = mapping && mapping.parts ? mapping.parts : await recordings.presentParts(vod.recording);
+        // Both endpoints resolve against the SAME part (23:51): parts are half-open
+        // [offset, offset+duration), so an exact boundary instant belongs to the part
+        // starting there. The start mapper's closed interval disagreed with the end
+        // clamp's half-open one: a cue starting at a part's last instant (or in the gap
+        // right after it) escaped the clamp and was drawn over the next part.
+        const partOf = (sec) => parts.find((pt) => pt.stream_offset_sec != null && sec >= pt.stream_offset_sec && sec < pt.stream_offset_sec + pt.duration_sec) || null;
         return rows.map((r) => {
             const s = Number(r[key]);
-            const at = recordings.toRecordingTime(parts, s);
-            if (at == null) return null;
+            const part = partOf(s);
+            if (!part) return null;
+            const at = part.start_sec + s - part.stream_offset_sec;
             // Clipped to the part boundary (23:21): a cue starting before a recording gap
             // must not play/display across it -- its end stops where its part stops.
             let end = null;
             if (r.end != null) {
-                const part = parts.find((pt) => s >= pt.stream_offset_sec && s < pt.stream_offset_sec + pt.duration_sec);
-                const partEnd = part ? part.start_sec + part.duration_sec : null;
-                const mappedEnd = at + (Number(r.end) - s);
-                end = partEnd != null ? Math.min(mappedEnd, partEnd) : mappedEnd;
+                const partEnd = part.start_sec + part.duration_sec;
+                end = Math.min(at + (Number(r.end) - s), partEnd);
                 if (!(end > at)) return null;
             }
             return { ...r, [key]: fix(at), ...(end != null ? { end: fix(end) } : {}) };
