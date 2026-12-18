@@ -433,7 +433,11 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
 // AI "memory" timeline for a VOD (stream_memories stays in live.db).
 router.get('/:id/memories', optionalAuth, async (req, res) => {
     try {
-        const vod = await loadVisibleVod(req, res, req.params.id);
+        // ?fresh=1 authority read (06:06): the same proof as the detail route, so a
+        // sweep's fresh chapter reads can prove they bypassed every shared cache.
+        const authority = req.query && req.query.fresh === '1';
+        if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
+        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
         const streamId = vod.stream_id || null;
         if (!streamId) return res.json({ memories: [] });
@@ -601,7 +605,10 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
 // recording keeps private steps out of public watch pages.
 router.get('/:id/agent-steps', optionalAuth, async (req, res) => {
     try {
-        const vod = await loadVisibleVod(req, res, req.params.id);
+        // ?fresh=1 authority read (06:06): same proof as the detail route.
+        const authority = req.query && req.query.fresh === '1';
+        if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
+        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
         const row = await db.get('SELECT a.*, m.public_id, m.title FROM agent_streams a JOIN managed_streams m ON m.id = a.managed_stream_id WHERE a.vod_id = ?', [String(vod.id)]);
         if (!row) return res.status(404).json({ error: 'No agent steps for this recording' });
