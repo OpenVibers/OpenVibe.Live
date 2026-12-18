@@ -87,7 +87,9 @@ const { createRum, pageKind, deviceClass } = require('../server/web/rum');
         browserOf('Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0'),
         browserOf('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1'),
         browserOf('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0'),
-    ], ['chrome-android 157', 'firefox 146', 'safari-ios 26', 'edge 157']);
+        browserOf('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36 EdgA/157.0.3810.82'),
+        browserOf('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 EdgiOS/157.0.3810.82 Mobile/15E148 Safari/605.1.15'),
+    ], ['chrome-android 157', 'firefox 146', 'safari-ios 26', 'edge 157', 'edge-android 157', 'edge-ios 157']);
 
     // A flood from one address: 20 a minute, then dropped until the next minute.
     const before = rum.snapshot().pages['clip|phone'];

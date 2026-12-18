@@ -61,7 +61,10 @@ function addProducer(room, id, kind, transportId, state = {}) {
         get paused() { return s.paused; },
         get closed() { return s.closed; },
         rtpParameters: { codecs: [CODECS[kind]] },
-        getStats: async () => [{ byteCount: s.bytes }],
+        getStats: async () => {
+            if (s.flowing) s.bytes += 120;
+            return [{ byteCount: s.bytes }];
+        },
     };
     room.producers.set(id, { producer, peerId: 'b', transportId });
     return s;
@@ -101,20 +104,28 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     const a = makeRoom();
     sfu.rooms.set('stream-1', a);
     addTransport(a, 't1');
-    addTransport(a, 't2', { iceState: 'disconnected' });
+    const t2 = Object.assign(new (require('events').EventEmitter)(), {
+        id: 't2', appData: {}, iceCandidates: [], iceState: 'disconnected', dtlsState: 'connected', closed: false,
+    });
+    a.router.createWebRtcTransport = async () => t2;
+    await sfu.createTransport('stream-1', 'b');
     addTransport(a, 't3', { iceState: 'failed' });
     addTransport(a, 't4', { dtlsState: 'connecting' });
     addTransport(a, 't5', { closed: true });
     const quiet = addProducer(a, 'v1', 'video', 't1', { bytes: 0 });           // up, nothing received yet
     const sending = addProducer(a, 'v2', 'video', 't1', { bytes: 1200 });      // up, bytes received
     addProducer(a, 'v3', 'video', 't1', { bytes: 900, paused: true });         // paused
-    addProducer(a, 'v4', 'video', 't2', { bytes: 900 });                       // the connection dropped: may come back
+    const reconnect = addProducer(a, 'v4', 'video', 't2', { bytes: 900 });                       // the connection dropped: may come back
     addProducer(a, 'v5', 'video', 't3', { bytes: 900 });                       // ICE failed
     addProducer(a, 'v6', 'video', 't4', { bytes: 900 });                       // DTLS still connecting
     addProducer(a, 'v7', 'video', 't5', { bytes: 900 });                       // transport closed
     addProducer(a, 'v8', 'video', 't9', { bytes: 900 });                       // no transport at all
     addProducer(a, 'v9', 'video', 't1', { bytes: 900, closed: true });         // closed: not there
-    addProducer(a, 'a1', 'audio', 't1', { bytes: 40 });
+    const mic = addProducer(a, 'a1', 'audio', 't1', { bytes: 40 });
+    assert.ok((await sfu.producerLiveness('stream-1', 'video')).every((p) => p.state !== 'sending'), 'historical counters are only baselines');
+    await sfu.producerLiveness('stream-1', 'audio');
+    sending.bytes++;
+    mic.bytes++;
     const video = await sfu.producerLiveness('stream-1', 'video');
     assert.deepStrictEqual(video.map((p) => p.id), ['v8', 'v7', 'v6', 'v5', 'v4', 'v3', 'v2', 'v1'], 'newest first; a closed producer is not there');
     assert.deepStrictEqual(Object.fromEntries(video.map((p) => [p.id, p.state])), {
@@ -126,7 +137,15 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     quiet.bytes = 5;
     assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v1').state, 'sending', 'the first byte is enough');
     a.transports.get('b-t2').iceState = 'connected';
-    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v4').state, 'sending', 'a dropped connection that came back');
+    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v4').state, 'waiting', 'a reconnect with historical bytes needs new media');
+    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v4').state, 'waiting', 'frozen nonzero count stays silent');
+    reconnect.bytes++;
+    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v4').state, 'sending', 'a single new packet is enough');
+    // An ICE outage and recovery can both happen between two recorder polls.
+    t2.iceState = 'disconnected'; t2.emit('icestatechange', t2.iceState);
+    t2.iceState = 'connected'; t2.emit('icestatechange', t2.iceState);
+    reconnect.bytes++;
+    assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v4').state, 'waiting', 'do not credit a pre-reconnect delta');
     sending.paused = true;
     assert.strictEqual((await sfu.producerLiveness('stream-1', 'video')).find((p) => p.id === 'v2').state, 'waiting', 'a paused producer sends nothing');
     sfu.rooms.delete('stream-1');
@@ -135,13 +154,14 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     // ── 1. Only stale producers (3400, 3309 sent nothing for their whole stream): nothing is recorded ──
     const r1 = makeRoom();
     sfu.rooms.set('stream-201', r1);
-    addTransport(r1, 't1', { iceState: 'disconnected' });
+    addTransport(r1, 't1'); // up, but only the historical video/audio counts remain
     addTransport(r1, 't2', { iceState: 'new', dtlsState: 'connecting' });
     addProducer(r1, 'v1', 'video', 't1', { bytes: 50000 });
     addProducer(r1, 'v2', 'video', 't2', { bytes: 0 });
     addProducer(r1, 'a1', 'audio', 't1', { bytes: 900 });
     start(201);
-    await wait(1300);
+    await until(() => recorder.activeRecordings.has(201));
+    await until(() => !recorder.activeRecordings.has(201), 2200);
     assert.strictEqual(vods.length, 0, 'no VOD for a producer that sends nothing');
     assert.strictEqual(ingests.length, 0);
     assert.deepStrictEqual(consumers, []);
@@ -154,9 +174,9 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-202', r2);
     addTransport(r2, 't1');
     const cam2 = addProducer(r2, 'v1', 'video', 't1', { bytes: 0 });
-    addProducer(r2, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r2, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     start(202);
-    await wait(200);
+    await wait(650);
     assert.strictEqual(ingests.length, 0, 'a producer that has not sent a byte is not recorded');
     cam2.bytes = 900;
     const i2 = await nextIngest();
@@ -169,13 +189,13 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-203', r3);
     addTransport(r3, 't1');
     const t3 = addTransport(r3, 't2', { iceState: 'new', dtlsState: 'connecting' });
-    addProducer(r3, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r3, 'v1', 'video', 't1', { bytes: 80000, flowing: true });
     const cam3 = addProducer(r3, 'v2', 'video', 't2', { bytes: 0 });
     start(203);
     await wait(450);
     assert.strictEqual(ingests.length, 1, 'the old producer is not recorded while the new one may still come up');
     t3.iceState = 'connected'; t3.dtlsState = 'connected';
-    cam3.bytes = 700;
+    cam3.flowing = true;
     await nextIngest();
     assert.deepStrictEqual(recorded('stream-203'), ['v2'], 'the new producer');
     console.log('✅ a newer producer still connecting: the older one is not taken, the newer one is recorded');
@@ -185,9 +205,9 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-204', r4);
     addTransport(r4, 't1');
     addTransport(r4, 't2', { iceState: 'failed' });
-    addProducer(r4, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r4, 'v1', 'video', 't1', { bytes: 80000, flowing: true });
     addProducer(r4, 'v2', 'video', 't2', { bytes: 0 });
-    addProducer(r4, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r4, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     const t0 = Date.now();
     start(204);
     await nextIngest();
@@ -200,8 +220,8 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-205', r5);
     const t5 = addTransport(r5, 't1');
     const t5b = addTransport(r5, 't2', { iceState: 'new', dtlsState: 'connecting' });
-    addProducer(r5, 'v1', 'video', 't1', { bytes: 80000 });
-    addProducer(r5, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r5, 'v1', 'video', 't1', { bytes: 80000, flowing: true });
+    addProducer(r5, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     const cam5 = addProducer(r5, 'v2', 'video', 't2', { bytes: 0 });
     start(205);
     await nextIngest();
@@ -216,7 +236,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.strictEqual(parts.length, partsBefore5, 'and stream history has no new part');
     assert.ok(!recorder.activeRecordings.has(205));
     t5b.iceState = 'connected'; t5b.dtlsState = 'connected';
-    cam5.bytes = 800;
+    cam5.flowing = true;
     titles.set(205, 'Seattle at night');       // the streamer renamed the stream in the meantime
     start(205);
     await nextIngest();
@@ -240,12 +260,12 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-206', r6);
     addTransport(r6, 't1');
     const cam6 = addProducer(r6, 'v1', 'video', 't1', { bytes: 0 });      // there, but the browser is not sending it
-    addProducer(r6, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r6, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     start(206);
     const i6 = await nextIngest();
     assert.strictEqual(i6.video, undefined, 'no picture to record yet: the sound alone');
     assert.strictEqual(recorder.activeRecordings.get(206).audioOnly, true);
-    cam6.bytes = 500;
+    cam6.flowing = true;
     const i6b = await nextIngest(5000);
     assert.ok(i6b.video && i6b.audio, 'the next part has the picture and the sound');
     assert.strictEqual(recorder.activeRecordings.get(206).part, 2);
@@ -256,7 +276,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-210', r6b);
     addTransport(r6b, 't1');
     addTransport(r6b, 't2', { iceState: 'new', dtlsState: 'connecting' });
-    addProducer(r6b, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r6b, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     addProducer(r6b, 'v1', 'video', 't2', { bytes: 0 });
     start(210);
     await nextIngest();
@@ -271,12 +291,12 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     const r7 = makeRoom();
     sfu.rooms.set('stream-207', r7);
     addTransport(r7, 't1');
-    addProducer(r7, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r7, 'v1', 'video', 't1', { bytes: 80000, flowing: true });
     const mic7 = addProducer(r7, 'a1', 'audio', 't1', { bytes: 0 });
     start(207);
     const i7 = await nextIngest();
     assert.strictEqual(i7.audio, undefined, 'no sound to record yet');
-    mic7.bytes = 300;
+    mic7.flowing = true;
     const i7b = await nextIngest(5000);
     assert.ok(i7b.audio, 'the next part has the sound');
     assert.strictEqual(recorder.activeRecordings.get(207).part, 2);
@@ -287,7 +307,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-211', r7b);
     addTransport(r7b, 't1');
     addTransport(r7b, 't2', { iceState: 'new', dtlsState: 'connecting' });
-    addProducer(r7b, 'v1', 'video', 't1', { bytes: 80000 });
+    addProducer(r7b, 'v1', 'video', 't1', { bytes: 80000, flowing: true });
     addProducer(r7b, 'a1', 'audio', 't2', { bytes: 0 });
     start(211);
     await nextIngest();
@@ -303,8 +323,8 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-208', r8);
     addTransport(r8, 't1');
     addTransport(r8, 't2', { iceState: 'new', dtlsState: 'connecting' });
-    addProducer(r8, 'v1', 'video', 't1', { bytes: 80000 });
-    addProducer(r8, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r8, 'v1', 'video', 't1', { bytes: 80000, flowing: true });
+    addProducer(r8, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     addProducer(r8, 'v2', 'video', 't2', { bytes: 0 });
     start(208);
     await nextIngest();
@@ -334,7 +354,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-209', r9);
     addTransport(r9, 't1');
     const cam9 = addProducer(r9, 'v1', 'video', 't1', { bytes: 0 });
-    addProducer(r9, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r9, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     start(209);
     await nextIngest();
     recorder.stopRecording(209);
@@ -350,7 +370,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     sfu.rooms.set('stream-213', r9b);
     addTransport(r9b, 't1');
     const cam9b = addProducer(r9b, 'v1', 'video', 't1', { bytes: 0 });
-    addProducer(r9b, 'a1', 'audio', 't1', { bytes: 4000 });
+    addProducer(r9b, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     start(213);
     await nextIngest();
     recorder.onVodSettled(recorder.activeRecordings.get(213).vodId);

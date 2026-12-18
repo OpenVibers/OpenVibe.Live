@@ -971,7 +971,7 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
     .ch-media-quote-actions .btn { flex: 1 1 auto; }
     .ch-media-quote-meta { flex: 1 1 100%; }
 }
-.ch-offline-media { width: 100%; height: 100%; object-fit: contain; background: #0c0c0f; }
+.ch-offline-media { width: 100%; height: 100%; object-fit: cover; object-position: center; background: #0c0c0f; }
 .ch-offline-html { width: 100%; height: 100%; border: 0; background: #0c0c0f; }
 .ch-offline-default { text-align: center; color: var(--text-secondary); padding: 24px; }
 .ch-offline-default-avatar { width: 96px; height: 96px; margin: 0 auto 14px; border-radius: 50%; overflow: hidden; display: flex; align-items: center; justify-content: center; font-size: 2.4rem; background: var(--bg-secondary); }
@@ -1329,6 +1329,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 /* Wide screens: the tabs sit in the main column (app-channel.js _placeBelowFold) and use its full width. */
 .channel-below-fold.is-in-main { padding: 4px 0 28px; }
 .channel-below-fold.is-in-main > .container { max-width: none; width: auto; margin: 0; padding: 0 18px; }
+/* The jump bar's own negative gutter cancels the container padding, not more: -28 px against 18 px padding
+   pushed it 10 px past the main column (and the page) when the chat was closed and the main column reached the edge. */
+#page-channel .channel-below-fold.is-in-main .ch-tabs-wrap { margin-inline: -18px; padding-inline: 18px; }
 .ch-about-ai-toggle { display: flex; flex-direction: column; gap: 3px; margin-bottom: 12px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--text-primary, #fff) 3%, transparent); border: 1px solid var(--border, color-mix(in srgb, var(--text-primary, #fff) 7%, transparent)); }
 .ch-about-ai-hint { font-size: 0.78rem; }
 .ai-tl-side-label { font-size: 0.95rem; font-weight: 800; color: var(--text-primary); margin: 26px 0 14px; display: flex; align-items: center; gap: 9px; padding-bottom: 7px; border-bottom: 2px solid color-mix(in srgb, var(--accent, #8b5cf6) 30%, transparent); }

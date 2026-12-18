@@ -802,9 +802,16 @@ function _showCameraPausedNote() {
     container.appendChild(el);
 }
 
-/** The camera shows only black (12-12; VOD 6908): viewers are told it is the camera, not their player. */
-function _showCameraDarkNote() {
-    if (document.getElementById('camera-dark-note')) return;
+/**
+ * The camera or the screen share shows only black (12-12; VOD 6908): viewers are told what is black, and that it is not
+ * their player. `screen` is what the server says the picture is; a note that is already up takes the new words.
+ */
+function _showCameraDarkNote(screen) {
+    const text = screen
+        ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
+        : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    const shown = document.getElementById('camera-dark-note');
+    if (shown) { shown.querySelector('span').textContent = text; return; }
     const container = document.getElementById('video-container');
     if (!container) return;
     const el = document.createElement('div');
@@ -815,7 +822,7 @@ function _showCameraDarkNote() {
     icon.className = 'fa-solid fa-eye-slash';
     icon.setAttribute('aria-hidden', 'true');
     const words = document.createElement('span');
-    words.textContent = 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    words.textContent = text;
     el.append(icon, words);
     container.appendChild(el);
 }
@@ -1500,7 +1507,7 @@ async function initWebRTC(stream) {
         video.preload = 'auto';
         // Keep placeholder visible ("Connecting to stream...") until video actually plays
         // The video element stays hidden until ontrack + playing event
-        video.style.display = 'none';
+        if (dvrState.isLive) video.style.display = 'none';
         playerType = 'webrtc';
         // The WebRTC client loads while the viewer session is negotiated (2026-11-19: it was fetched only after the
         // server's answer, one step after another before the first frame).
@@ -1508,6 +1515,7 @@ async function initWebRTC(stream) {
 
         // Status phase tracking — shown in the rich placeholder so the viewer can see what is happening.
         const _updateStatus = (text, options = {}) => {
+            if (!dvrState.isLive) return; // a background live reconnect must not cover the DVR
             _setPlayerStatus({
                 protocol: 'webrtc',
                 phase: options.phase || 'signal',
@@ -1828,8 +1836,8 @@ async function initWebRTC(stream) {
                         _setSourceFlag('_sourcePaused', msg.paused);
                         break;
                     case 'picture-dark':
-                        // The streamer's camera shows only black (their studio's OVCapture.light, 12-12).
-                        if (msg.black) _showCameraDarkNote(); else _hideCameraDarkNote();
+                        // The streamer's camera or screen share shows only black (their studio's OVCapture.light, 12-12).
+                        if (msg.black) _showCameraDarkNote(msg.screen); else _hideCameraDarkNote();
                         _setSourceFlag('_sourceBlack', msg.black);
                         break;
                     case 'viewer-count':
@@ -1847,7 +1855,10 @@ async function initWebRTC(stream) {
                         _rewatchCount = 0; // source loss does not count as a retry failure
                         _updateStatus('Hang tight — reconnecting', {
                             phase: 'queue',
-                            detail: msg.reason === 'producer_removed'
+                            // Why the server says so: the stream has producers but none is healthy for viewers yet
+                            // (ingest_stale), or the source this viewer had dropped out after it was playing — its
+                            // producer went (producer_removed) or the studio's send transport went down (ingest_down).
+                            detail: msg.reason === 'producer_removed' || msg.reason === 'ingest_down'
                                 ? 'Stream source temporarily unavailable. The live source dropped out after it was already playing. Waiting for the broadcaster to publish again.'
                                 : 'Stream source temporarily unavailable. The server sees the stream, but it does not have a healthy live source for viewers yet.',
                             hint: 'Copy the playback log if this keeps looping so we can see whether the stall is before publish, during transport setup, or after media starts.',
@@ -1868,15 +1879,25 @@ async function initWebRTC(stream) {
                         }, 10000);
                         break;
                     case 'watch-queued':
-                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue.
+                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue, with the reason
+                        // (warming_up, awaiting_broadcaster, connecting, sfu_error).
                         // Stop the watch→offer timeout; we'll receive broadcaster-ready when ready.
-                        console.log('[Player] Watch queued — waiting for stream source to become available');
+                        console.log(`[Player] Watch queued (${msg.reason || 'no reason'}) — waiting for stream source to become available`);
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         _rewatchCount = 0;
-                        _updateStatus('Waiting for the stream', {
+                        // Nobody is sending to the stream: whatever the page says, it is not really live.
+                        const notLive = msg.reason === 'awaiting_broadcaster';
+                        // A no-source frame that carries no words of its own must not fall back to the stream-is-live
+                        // line under the Not-live heading (12-17): it says what the server says for that reason.
+                        const queueFallback = notLive
+                            ? 'This stream shows as live, but nobody is sending to it right now. It starts playing as soon as the streamer does.'
+                            : 'The stream is live, but the viewer path is still warming up and waiting for usable media.';
+                        _updateStatus(notLive ? 'Not live right now' : 'Waiting for the stream', {
                             phase: 'queue',
-                            detail: msg.detail || 'The stream is live, but the viewer path is still warming up and waiting for usable media.',
-                            hint: 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
+                            detail: msg.detail || queueFallback,
+                            hint: notLive
+                                ? 'The page keeps checking, and plays the stream as soon as the streamer starts sending.'
+                                : 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
                             showDiagnostics: true,
                         });
                         break;
@@ -2132,7 +2153,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 // Start the first-frame grace window NOW, from when media can actually flow.
                 // OBS default keyint=250 @ 30fps = ~8.33s per keyframe. Allow 20s so a
                 // late-joining viewer receives the next keyframe even under jitter/TCP fallback.
-                if (!_hasVideoFrames && !player._stallTimer) {
+                if (!_hasVideoFrames && !player._stallTimer && player._viewerHealthFor !== recvTransport) {
                     console.log('[Player] SFU transport connected — starting 20s first-frame grace window');
                     player._stallTimer = setTimeout(() => {
                         // The player can be torn down (player = null) before this fires: RUM saw the TypeError.
@@ -2182,9 +2203,10 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         const mediaStream = new MediaStream();
         let _hasVideoFrames = false;
         let _playPending = false;
+        const inFront = () => dvrState.isLive && player?._sfuRecvTransport === recvTransport && video.srcObject === mediaStream;
 
         const tryPlay = () => {
-            if (_playPending || !player) return;
+            if (_playPending || !inFront()) return;
             // Viewer deliberately paused — don't force playback on a reconnect.
             if (viewerWantsPaused()) { try { video.pause(); } catch {} return; }
             _playPending = true;
@@ -2196,6 +2218,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
 
             video.play().then(() => {
                 _playPending = false;
+                if (!inFront()) return;
                 console.log(`[Player] SFU playback started (muted) — readyState=${video.readyState} videoWidth=${video.videoWidth}`);
                 const audioPrefs = getSavedPlayerAudioState();
                 if (!audioPrefs.muted) {
@@ -2203,6 +2226,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     video.muted = false;
                     const p = video.play();
                     if (p) p.catch(() => {
+                        if (!inFront()) return;
                         video.muted = true;
                         video.play().catch(() => {});
                         showUnmuteOverlay(video);
@@ -2219,10 +2243,10 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 console.warn(`[Player] play() failed: ${err.name}: ${err.message} — readyState=${video.readyState} videoWidth=${video.videoWidth} networkState=${video.networkState}`);
                 // A play() that settles after the player was torn down retries nothing (RUM: "Cannot set properties of
                 // null (setting '_playRetryTimer')").
-                if (!player) return;
+                if (!inFront()) return;
                 const retryIn = err.name === 'AbortError' ? 300 : 1000;
                 player._playRetryTimer = setTimeout(() => {
-                    if (!player) return;
+                    if (!inFront()) return;
                     player._playRetryTimer = null;
                     _playPending = false;
                     tryPlay();
@@ -2301,9 +2325,9 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             consumedCount++;
         }
 
-        // Set video source
-        video.srcObject = mediaStream;
-        video.style.display = 'block';
+        // Live may reconnect in the background while the shared video element plays a DVR part.
+        if (player?._sfuRecvTransport !== recvTransport) return;
+        _attachSfuLiveStream(video, mediaStream);
 
         // Start the viewer-health monitor with the media, not on the first painted frame: a
         // transport that connects but never delivers a decoded frame is exactly the freeze we
@@ -2330,26 +2354,25 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 // A picture stuck on the screen while frames decode (12-10): the stream attached again, and a picture the
                 // browser paused (not the viewer) played again. Judged only while the video is on screen.
                 onScreen: () => {
-                    if (video.paused || !video.srcObject || document.visibilityState !== 'visible') return false;
+                    if (!inFront() || video.paused || document.visibilityState !== 'visible') return false;
                     const r = video.getBoundingClientRect();
                     return r.width > 40 && r.height > 40 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
                 },
                 repaint: () => {
-                    if (!player || player._sfuRecvTransport !== recvTransport) return;
-                    const ms = video.srcObject || mediaStream;
+                    if (!inFront()) return;
                     video.srcObject = null;
-                    video.srcObject = ms;
+                    video.srcObject = mediaStream;
                     const p = video.play();
-                    if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
+                    if (p) p.catch(() => { if (inFront()) { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); } });
                     armPresented();
                 },
                 ensurePlaying: () => {
-                    if (!player || player._sfuRecvTransport !== recvTransport || !video.paused || !video.srcObject) return false;
-                    if (document.visibilityState !== 'visible' || viewerWantsPaused() || !dvrState.isLive) return false;
+                    if (!inFront() || !video.paused) return false;
+                    if (document.visibilityState !== 'visible' || viewerWantsPaused()) return false;
                     // The iPhone's own fullscreen player and the floating window have their own pause buttons.
                     if (video.webkitDisplayingFullscreen || document.pictureInPictureElement === video) return false;
                     const p = video.play();
-                    if (p) p.catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
+                    if (p) p.catch(() => { if (inFront()) { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); } });
                     return true;
                 },
                 onStage: (stage) => {
@@ -2408,15 +2431,13 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // (a new srcObject may drop the pending callback).
         let _presentedChain = 0;
         function armPresented() {
-            if (typeof video.requestVideoFrameCallback !== 'function') return;
+            if (!inFront() || typeof video.requestVideoFrameCallback !== 'function') return;
             const chain = ++_presentedChain;
             const _onFrame = () => {
                 const health = player?._viewerHealth;
-                if (chain !== _presentedChain || !player || !health) return;
+                if (chain !== _presentedChain || !inFront() || !health) return;
                 if (health.markPresented) health.markPresented(); else health.markFrame();
-                if (player._sfuRecvTransport === recvTransport && video.srcObject) {
-                    try { video.requestVideoFrameCallback(_onFrame); } catch { /* */ }
-                }
+                try { video.requestVideoFrameCallback(_onFrame); } catch { /* */ }
             };
             try { video.requestVideoFrameCallback(_onFrame); } catch { /* not supported */ }
         }
@@ -2427,14 +2448,14 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         startClipRecordingIfNeeded(mediaStream, streamRef?.id);
 
         const _onVideoPlaybackProgress = () => {
-            if (_maybeHidePlayerPlaceholderForLiveVideo(video)) {
+            if (inFront() && _maybeHidePlayerPlaceholderForLiveVideo(video)) {
                 video.removeEventListener('timeupdate', _onVideoPlaybackProgress);
                 video.removeEventListener('loadeddata', _onVideoPlaybackProgress);
             }
         };
         video.addEventListener('timeupdate', _onVideoPlaybackProgress);
         video.addEventListener('loadeddata', _onVideoPlaybackProgress);
-        _maybeHidePlayerPlaceholderForLiveVideo(video);
+        if (inFront()) _maybeHidePlayerPlaceholderForLiveVideo(video);
 
         // Log MediaStream state
         const tracks = mediaStream.getTracks();
@@ -2442,7 +2463,12 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
 
         // Playing event — hide placeholder
         const onPlaying = () => {
-            video.removeEventListener('playing', onPlaying);
+            if (player?._sfuRecvTransport !== recvTransport) {
+                video.removeEventListener('playing', onPlaying);
+                return;
+            }
+            if (!inFront()) return; // this playing event belongs to DVR, not to the live receiver
+            armPresented();
             _hasVideoFrames = true;
             if (player?._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
             console.log(`[Player] SFU video playing! videoWidth=${video.videoWidth} videoHeight=${video.videoHeight}`);
@@ -2454,6 +2480,11 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             player?._viewerHealth?.markFrame();
         };
         video.addEventListener('playing', onPlaying);
+        recvTransport.observer?.once?.('close', () => {
+            video.removeEventListener('playing', onPlaying);
+            video.removeEventListener('timeupdate', _onVideoPlaybackProgress);
+            video.removeEventListener('loadeddata', _onVideoPlaybackProgress);
+        });
 
         // NOTE: the first-frame stall timer is armed in the 'connected'
         // connectionstatechange handler above. The health monitor takes over as soon as the
@@ -2463,9 +2494,9 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // Start playback after all tracks consumed
         if (consumedCount >= 2) {
             tryPlay();
-        } else if (player) {
+        } else if (inFront()) {
             player._playRetryTimer = setTimeout(() => {
-                if (!player) return;
+                if (!inFront()) return;
                 player._playRetryTimer = null;
                 _playPending = false;
                 tryPlay();
@@ -2497,6 +2528,16 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             showStreamError('Could not establish media connection. Try refreshing.');
         }
     }
+}
+
+/** A replacement live receiver belongs to Go live, not to the recording currently on screen. */
+function _attachSfuLiveStream(video, mediaStream) {
+    if (!dvrState.isLive) {
+        dvrState.savedSrcObject = mediaStream;
+        return;
+    }
+    video.srcObject = mediaStream;
+    video.style.display = 'block';
 }
 
 /**

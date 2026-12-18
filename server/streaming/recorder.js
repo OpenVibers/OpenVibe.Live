@@ -119,6 +119,7 @@ class StreamRecorder {
         if (rec.audioSettled && !rec.audioProducerId) missing.push('audio');
         if (!missing.length) return;
         const roomId = `stream-${streamId}`;
+        const samples = new WeakMap();
         let busy = false;
         const timer = setInterval(async () => {
             if (busy) return;
@@ -127,7 +128,7 @@ class StreamRecorder {
                 if (rec._cancel || rec._rolling || this.activeRecordings.get(streamId) !== rec) return this._stopWatching(rec);
                 for (const kind of missing) {
                     let list = [];
-                    try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind); } catch { continue; }
+                    try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind, samples); } catch { continue; }
                     if (!list.some((p) => p.state === 'sending')) continue;
                     this._stopWatching(rec);
                     this._rollRecording(streamId, rec, kind === 'video'
@@ -315,28 +316,25 @@ class StreamRecorder {
         console.log(`[VOD] Media RTMP ingest started: stream ${streamId} to vod ${rec.vodId} (${rec.mode})`);
     }
 
-    /** A producer of one kind that is really sending right now (webrtc-sfu.producerLiveness), or null. */
-    async _sendingProducer(roomId, kind) {
-        try { return (await require('./webrtc-sfu').producerLiveness(roomId, kind)).find((p) => p.state === 'sending') || null; }
-        catch { return null; }
-    }
-
     /**
-     * Wait for a producer of one kind that is really sending (transport up, bytes received), polling every 150 ms.
+     * Wait for a producer of one kind that is really sending (transport up, new RTP observed), polling every 150 ms.
      * The newest producer is the one to record — a roll exists to move to it — so while it may still come up an older
      * one that still sends is not taken; a newest producer that is dead does not hold the start up. Null on timeout
      * (or when the recording was stopped meanwhile) with nothing sending.
      */
-    async _waitForSendingProducer(roomId, kind, timeoutMs, rec, streamId) {
+    async _waitForSendingProducer(roomId, kind, timeoutMs, rec, streamId, stopIfAbsent = false) {
+        // Each start/roll must see new media of its own. One packet within the wait suffices even on a static screen.
+        const samples = new WeakMap();
         const deadline = Date.now() + timeoutMs;
         for (;;) {
             if (rec._cancel || !this.activeRecordings.has(streamId)) return null;
             let list = [];
-            try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind); } catch { list = []; }   // newest first
-            const newest = list[0];
+            try { list = await require('./webrtc-sfu').producerLiveness(roomId, kind, samples); } catch { list = []; }   // newest first
+            const newest = list.find((p) => p.state !== 'dead');
+            if (!newest && (list.length || stopIfAbsent)) return null;
             if (newest && newest.state === 'sending') return newest;
             const older = list.find((p) => p.state === 'sending') || null;
-            if (Date.now() >= deadline || (newest && newest.state === 'dead')) return older;
+            if (Date.now() >= deadline) return older;
             await new Promise((resolve) => { const t = setTimeout(resolve, 150); if (t.unref) t.unref(); });
         }
     }
@@ -345,7 +343,7 @@ class StreamRecorder {
         const webrtcSFU = require('./webrtc-sfu');
         const roomId = `stream-${streamId}`;
 
-        // Wait for a producer that is really sending: its transport is up and it has received bytes. waitForProducer
+        // Wait for a producer that is really sending: its transport is up and its RTP count is growing. waitForProducer
         // and findProducerByKind answer with the newest producer open even when none is up, and a part started on a
         // producer whose transport is dead, or never connected, records nothing and ends as a zero-byte VOD (8 streams
         // in the week to 2026-12-17, 3400 and 3309 for their whole length). Without a picture, a stream that has sound
@@ -355,7 +353,8 @@ class StreamRecorder {
         if (rec._cancel || !this.activeRecordings.has(streamId)) return;
         let audioProducer = null;
         if (!videoProducer) {
-            audioProducer = await this._sendingProducer(roomId, 'audio');
+            audioProducer = await this._waitForSendingProducer(roomId, 'audio', StreamRecorder.AUDIO_WAIT_MS, rec, streamId, true);
+            if (rec._cancel || !this.activeRecordings.has(streamId)) return;
             if (!audioProducer) {
                 console.warn(`[VOD] No producer is sending for stream ${streamId} within timeout: recording not started`);
                 this.activeRecordings.delete(streamId);

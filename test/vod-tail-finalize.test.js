@@ -66,9 +66,12 @@ comments.commentCount = async () => 0;
 const sfu = require('../server/streaming/webrtc-sfu');
 const plain = { opened: [], closed: [] };
 sfu.rooms = new Map();
-// A room the real SFU reads: a transport that is up, and producers of both kinds that have sent bytes (the recorder
+// A room the real SFU reads: a transport that is up, and producers of both kinds receiving new bytes (the recorder
 // starts a part only on a producer that is really sending: webrtc-sfu.producerLiveness).
-const producer = (kind, codec) => ({ kind, closed: false, paused: false, getStats: async () => [{ byteCount: 1000 }], rtpParameters: { codecs: [codec] } });
+const producer = (kind, codec) => {
+    let bytes = 1000;
+    return { kind, closed: false, paused: false, getStats: async () => [{ byteCount: bytes += 120 }], rtpParameters: { codecs: [codec] } };
+};
 const room = (roomId) => ({
     router: { rtpCapabilities: { codecs: [{ mimeType: 'video/VP8', preferredPayloadType: 96 }, { mimeType: 'audio/opus', preferredPayloadType: 100 }] } },
     transports: new Map([['b-t1', { iceState: 'connected', dtlsState: 'connected' }]]),
