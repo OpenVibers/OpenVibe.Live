@@ -60,6 +60,50 @@ const counts = (ws) => ws.sent.filter((m) => m.type === 'viewer-count').map((m) 
         assert.deepEqual(newcomer.sent.filter(m => m.type === 'welcome').map(m => m.viewerCount), [1]);
         assert.deepEqual(counts(newcomer), [1]);
         assert.deepEqual(counts(room.broadcaster), before, 'unchanged count is not repeated to existing sockets');
+
+        // A room total is not delivery evidence: a slow studio and a slow viewer
+        // miss an update that healthy peers receive. Only the two that missed retry.
+        const studio = room.broadcaster;
+        const slow = prev;
+        const healthy = Array.from(room.viewers.values())[1];
+        const beforeHealthy = counts(healthy).length;
+        studio.bufferedAmount = slow.bufferedAmount = 1024 * 1024;
+        server.clients.get(healthy)._sfuViewerReadyAt = null; // 1 -> 2
+        server.broadcastViewerCount(streamId);
+        assert.equal(counts(healthy).length, beforeHealthy + 1);
+        assert.equal(counts(healthy).at(-1), 2);
+        assert.equal(counts(studio).at(-1), 1);
+        assert.equal(counts(slow).at(-1), 1);
+        studio.bufferedAmount = slow.bufferedAmount = 0;
+        server.broadcastViewerCount(streamId);
+        assert.equal(counts(studio).at(-1), 2, 'drained studio catches up at unchanged count');
+        assert.equal(counts(slow).at(-1), 2, 'drained viewer catches up too');
+        assert.equal(counts(healthy).length, beforeHealthy + 1, 'a healthy peer receives no duplicate');
+        const afterRetry = counts(studio).length;
+        server.broadcastViewerCount(streamId);
+        assert.equal(counts(studio).length, afterRetry, 'successful retry clears the pending recipient');
+
+        // A replacement studio receives its initial count even when the prior studio
+        // was backpressured; later recounts never send to the replaced socket.
+        studio.bufferedAmount = 1024 * 1024;
+        server.clients.get(healthy)._sfuViewerReadyAt = 1;
+        server.broadcastViewerCount(streamId);
+        room.broadcaster = socket();
+        studio.bufferedAmount = 0;
+        server.broadcastViewerCount(streamId, room.broadcaster);
+        assert.deepEqual(counts(room.broadcaster), [1]);
+        assert.equal(counts(studio).length, afterRetry, 'the replaced studio is no longer a room recipient');
+        // On a quiet room a real viewer's next WS heartbeat recovers the latest missed
+        // total without an extra room recount or fanout.
+        newcomer.bufferedAmount = 1024 * 1024;
+        server.clients.get(healthy)._sfuViewerReadyAt = null;
+        server.broadcastViewerCount(streamId);
+        assert.equal(counts(newcomer).at(-1), 1);
+        newcomer.bufferedAmount = 0;
+        const scans = recounts;
+        newcomer.emit('pong');
+        assert.equal(counts(newcomer).at(-1), 2, 'a drained socket gets the current total on its heartbeat');
+        assert.equal(recounts, scans, 'a heartbeat retry only touches its recipient');
     } finally {
         server._watchingViewers = originalCount;
         db.getStreamById = originalStream;

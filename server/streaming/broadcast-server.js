@@ -308,6 +308,9 @@ class BroadcastServer extends EventEmitter {
         ws.isAlive = true;
         ws.on('pong', () => {
             ws.isAlive = true;
+            // A quiet room need not change again after this socket's send buffer drains.
+            const room = this.rooms.get(streamId);
+            if (room?._missedViewerCounts?.has(ws)) this._retryViewerCount(room, ws);
         });
         try { ws._socket?.setNoDelay(true); } catch {}
 
@@ -412,6 +415,7 @@ class BroadcastServer extends EventEmitter {
             // Close old broadcaster if any
             if (room.broadcaster) {
                 const oldWs = room.broadcaster;
+                room._missedViewerCounts?.delete(oldWs);
                 this.clients.delete(oldWs);
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
             }
@@ -789,6 +793,7 @@ class BroadcastServer extends EventEmitter {
 
         const room = this.rooms.get(client.streamId);
         if (room) {
+            room._missedViewerCounts?.delete(ws);
             if (client.role === 'broadcaster') {
                 if (room.broadcaster === ws) this._stopIngestHealth(room);
                 room.broadcaster = null;
@@ -875,6 +880,26 @@ class BroadcastServer extends EventEmitter {
         });
     }
 
+    _sendViewerCount(room, ws, msg) {
+        if (!this.safeSend(ws, msg) && ws.readyState === WebSocket.OPEN) {
+            (room._missedViewerCounts ||= new Set()).add(ws);
+        } else {
+            room._missedViewerCounts?.delete(ws);
+        }
+    }
+
+    _retryViewerCount(room, ws) {
+        // At most one pending count per live member; intermediate counts are never replayed.
+        const peerId = this.clients.get(ws)?.peerId;
+        if (ws.readyState !== WebSocket.OPEN || (room.broadcaster !== ws && room.viewers.get(peerId) !== ws)) {
+            room._missedViewerCounts.delete(ws);
+            return;
+        }
+        if (ws.bufferedAmount <= MAX_SEND_BACKPRESSURE) {
+            this._sendViewerCount(room, ws, { type: 'viewer-count', count: room._lastViewerCount });
+        }
+    }
+
     broadcastViewerCount(streamId, joinedWs, knownCount) {
         const room = this.rooms.get(streamId);
         if (!room) return;
@@ -885,36 +910,34 @@ class BroadcastServer extends EventEmitter {
         const count = knownCount ?? this._watchingViewers(room);
         const msg = { type: 'viewer-count', count };
         if (room._lastViewerCount === count) {
-            if (joinedWs) this.safeSend(joinedWs, msg);
+            for (const missed of room._missedViewerCounts || []) {
+                if (missed !== joinedWs) this._retryViewerCount(room, missed);
+            }
+            if (joinedWs) this._sendViewerCount(room, joinedWs, msg);
             return;
         }
         room._lastViewerCount = count;
-
-        if (room.broadcaster && room.broadcaster.readyState === WebSocket.OPEN) {
-            this.safeSend(room.broadcaster, msg);
-        }
-        for (const [, viewerWs] of room.viewers) {
-            if (viewerWs.readyState === WebSocket.OPEN) {
-                this.safeSend(viewerWs, msg);
-            }
-        }
+        if (room.broadcaster) this._sendViewerCount(room, room.broadcaster, msg);
+        for (const [, viewerWs] of room.viewers) this._sendViewerCount(room, viewerWs, msg);
     }
 
     safeSend(ws, data) {
         try {
             if (ws.readyState !== WebSocket.OPEN) {
                 // Don't log — disconnect handlers already log this
-                return;
+                return false;
             }
             if (ws.bufferedAmount > MAX_SEND_BACKPRESSURE) {
                 const client = this.clients.get(ws);
                 console.warn(`[Broadcast] Dropping ${data?.type || 'unknown'} message — backpressure ${ws.bufferedAmount} bytes (${client?.role || '?'} ${client?.peerId || '?'} stream ${client?.streamId || '?'})`);
-                return;
+                return false;
             }
             ws.send(JSON.stringify(data));
+            return true;
         } catch (err) {
             const client = this.clients.get(ws);
             console.warn(`[Broadcast] safeSend error for ${data?.type || 'unknown'}: ${err.message} (${client?.role || '?'} ${client?.peerId || '?'})`);
+            return false;
         }
     }
 
