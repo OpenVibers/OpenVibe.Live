@@ -104,15 +104,18 @@ function upsertNotification(payload) { return _upsertNotification(payload).catch
 /** Settle one keyed row for a (LIVE) user: { user_id | network_user_id, key, expires_at? }. A row that
  *  was never created answers 404 on Network — that is fine here, not a failure. */
 async function _resolveNotification(payload) {
-    if (!payload || !payload.key) return;
+    if (!payload || !payload.key) return false;
     const networkId = payload.network_user_id || await toNetworkId(payload.user_id);
-    if (!networkId) return;
+    if (!networkId) return false;
     try {
         const r = await _post('/internal/notifications/resolve', { key: payload.key, user_id: networkId, ...(payload.expires_at ? { expires_at: payload.expires_at } : {}) });
-        if (r && !r.ok && r.status !== 404) console.warn(`[Notify] Resolve failed: ${r.status}`);
-    } catch (err) { console.warn('[Notify] Resolve error:', err.message); }
+        if (r && r.ok) return true;
+        if (r && r.status === 404) return true;   // never created: settled by construction
+        console.warn(`[Notify] Resolve failed: ${r && r.status}`);
+        return false;
+    } catch (err) { console.warn('[Notify] Resolve error:', err.message); return false; }
 }
-function resolveNotification(payload) { return _resolveNotification(payload).catch(err => console.warn('[Notify] Resolve error:', err.message)); }
+function resolveNotification(payload) { return _resolveNotification(payload).catch(err => { console.warn('[Notify] Resolve error:', err.message); return false; }); }
 
 // Register this user as having a linked OpenVibe.Live account on openvibe.network so it
 // appears under their Linked Services. Fire-and-forget + deduped per process.

@@ -177,6 +177,30 @@ const segments = (from, to, file, t0, stream, notify) => {
         await flush();
         assert.ok(attempts >= 2, `a sync-throwing keyed write re-arms (got ${attempts} attempts)`);
     }
+    // A REJECTED keyed write falls back to legacy delivery (04:46), earning the cooldown.
+    {
+        health._reset();
+        let attempts = 0; const legacy = [];
+        const opts = { upsert: async () => { attempts++; throw new Error('keyed down'); }, legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: resolveLog };
+        await silentRun({ id: 9291, user_id: 706, protocol: 'rtmp' }, opts, t0);
+        assert.strictEqual(attempts, 1, 'one keyed attempt for the episode');
+        assert.strictEqual(legacy.length, 1, 'a rejected keyed write still tries the legacy alert');
+        await silentRun({ id: 9292, user_id: 706, protocol: 'rtmp' }, opts, t0 + 120000);
+        assert.strictEqual(attempts, 1, 'the delivered legacy alert earns the cooldown');
+    }
+    // A settle that LANDED false keeps the marker too (04:46): the real helper now
+    // reports delivery explicitly, so false means Network did not take the resolve.
+    {
+        health._reset();
+        let settleAttempts = 0;
+        const falseResolve = async () => { settleAttempts++; return false; };
+        await silentRun({ id: 9295, user_id: 707, protocol: 'rtmp' }, { upsert: async () => true, resolve: falseResolve }, t0);
+        assert.strictEqual(health.streamEnded(9295, { resolve: falseResolve }), true, 'first end issues the settle');
+        await flush();
+        assert.strictEqual(health.streamEnded(9295, { resolve: falseResolve }), true, 'a false settle keeps the marker for a retry');
+        await flush();
+        assert.strictEqual(settleAttempts, 2, 'the false settle was retried');
+    }
     // A failed settle keeps the warned marker (03:48): the next end retries it.
     {
         health._reset();

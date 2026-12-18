@@ -14,6 +14,7 @@ process.env.DATA_DIR = require('fs').mkdtempSync(require('path').join(require('o
 
 const posts = [];
 let failPush = false;
+let resolveStatus = 200;
 let releaseUpsert;
 const held = new Promise((r) => { releaseUpsert = r; });
 const realFetch = global.fetch;
@@ -23,6 +24,7 @@ global.fetch = async (url, opts = {}) => {
     posts.push(u);
     if (u.includes('/internal/notifications/upsert')) await held;
     if (u.includes('/internal/notifications/push') && failPush) return { ok: false, status: 500, json: async () => ({}) };
+    if (u.includes('/internal/notifications/resolve')) return { ok: resolveStatus >= 200 && resolveStatus < 300, status: resolveStatus, json: async () => ({}) };
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
 };
 
@@ -46,6 +48,13 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
     assert.strictEqual(await notify.pushNotification({ network_user_id: 5, type: 'STREAM_SUMMARY', title: 'No sound', message: 'x' }), true, 'a taken legacy push reports true');
     failPush = true;
     assert.strictEqual(await notify.pushNotification({ network_user_id: 5, type: 'STREAM_SUMMARY', title: 'No sound', message: 'x' }), false, 'a refused legacy push reports false');
+    // The resolve helper reports delivery explicitly (04:46): 200 and 404 (never
+    // created) are delivered; a 500 is not, so callers keep their retry marker.
+    assert.strictEqual(await notify.resolveNotification({ network_user_id: 5, key: 'stream-no-sound:alice' }), true, 'a taken resolve reports true');
+    resolveStatus = 404;
+    assert.strictEqual(await notify.resolveNotification({ network_user_id: 5, key: 'stream-no-sound:alice' }), true, 'a 404 resolve (never created) reports true');
+    resolveStatus = 500;
+    assert.strictEqual(await notify.resolveNotification({ network_user_id: 5, key: 'stream-no-sound:alice' }), false, 'a refused resolve reports false');
     global.fetch = realFetch;
     console.log('notify-keyed: helpers return the write promise; a held upsert blocks its resolve');
 })().catch((e) => { console.error(e); process.exit(1); });

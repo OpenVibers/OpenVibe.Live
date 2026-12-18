@@ -76,7 +76,7 @@ function settleKeyedRow(userId, key, fn, payload) {
     let p;
     try { p = chained(key, fn, payload); } catch { _settleInFlight.delete(userId); return true; }
     Promise.resolve(p).then(
-        () => { _settleInFlight.delete(userId); forgetWarnedForUser(userId); },
+        (r) => { _settleInFlight.delete(userId); if (r !== false) forgetWarnedForUser(userId); /* false = resolve did not land: marker kept for a later retry (04:46) */ },
         () => { _settleInFlight.delete(userId); /* marker kept: a later end/rearm retries the settle */ }).catch(() => {});
     return true;
 }
@@ -244,20 +244,22 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         };
         let attempt;
         try { attempt = sendUpsert(payload); } catch (err) { attempt = Promise.reject(err); }
+        const legacyAttempt = () => {
+            let lr;
+            try {
+                lr = (legacyNotify || ((p) => require('../utils/notify').pushNotification(p)))(
+                    { user_id: payload.user_id, type: payload.type, title: payload.title, message: payload.message, url: payload.url });
+            } catch { unburn(); return; }
+            // The legacy path is delivery too (03:10): when BOTH paths fail the
+            // cooldown must not burn -- a returned false or a rejection re-arms.
+            Promise.resolve(lr).then((ok) => { if (ok === false) unburn(); else noteWarned(stream.id, stream.user_id, at); }, () => unburn()).catch(() => {});
+        };
+        // A keyed write that REJECTS falls back to legacy exactly like one Network
+        // refused (04:46): rejection is undelivered, not a reason to skip the fallback.
         Promise.resolve(attempt).then((r) => {
-            if (r === false) {
-                let lr;
-                try {
-                    lr = (legacyNotify || ((p) => require('../utils/notify').pushNotification(p)))(
-                        { user_id: payload.user_id, type: payload.type, title: payload.title, message: payload.message, url: payload.url });
-                } catch { unburn(); return; }
-                // The legacy path is delivery too (03:10): when BOTH paths fail the
-                // cooldown must not burn -- a returned false or a rejection re-arms.
-                Promise.resolve(lr).then((ok) => { if (ok === false) unburn(); else noteWarned(stream.id, stream.user_id, at); }, () => unburn()).catch(() => {});
-                return;
-            }
+            if (r === false) { legacyAttempt(); return; }
             noteWarned(stream.id, stream.user_id, at);
-        }, () => unburn()).catch(() => {});
+        }, () => legacyAttempt()).catch(() => {});
     }
     return s;
 }
