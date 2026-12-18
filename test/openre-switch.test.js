@@ -24,7 +24,10 @@ const ingestOf = (protocols) => ({
     ...(protocols.includes('webrtc') ? { webrtc: { whip_url: 'https://ingest.openre.stream/whip', signaling_url: 'wss://ingest.openre.stream/b', key_hint: 'WXYZ' } } : {}),
     ...(protocols.includes('jsmpeg') ? { jsmpeg: { url: 'http://ingest.openre.stream:8081', key_hint: 'WXYZ' } } : {}),
 });
-const view = (def) => ({ id: def.id, protocols: def.protocols, ingest: ingestOf(def.protocols), recording_mode: def.recording_mode || 'vod', recording_visibility: def.recording_visibility || 'public' });
+const view = (def) => ({
+    id: def.id, owner: { type: 'user', id: def.owner || SUBJECT },
+    external_refs: def.ref ? [{ service: 'live', type: 'managed_stream', id: def.ref.split(':').pop() }] : [],
+    ...(def.session ? { session: def.session } : {}), protocols: def.protocols, ingest: ingestOf(def.protocols), recording_mode: def.recording_mode || 'vod', recording_visibility: def.recording_visibility || 'public' });
 
 const stub = http.createServer((req, res) => {
     let body = '';
@@ -211,6 +214,15 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.strictEqual(recPatch.subject, SUBJECT, 'changed as the owner');
     assert.deepStrictEqual(recPatch.body, { recording_mode: 'vod' });
     await assert.rejects(() => authority.setRecordingMode(switched, 'everything', { subject: SUBJECT }), /recording mode must be one of/);
+    const callsBefore = openreCalls.length;
+    await assert.rejects(() => authority.setRecordingMode(switched, 'vod'), /no confirmed OpenVibe owner/);
+    assert.strictEqual(openreCalls.length, callsBefore, 'no unscoped call with an unconfirmed owner');
+    const mirroredDef = openreDefs[switched.openre_stream_id];
+    const originalRef = mirroredDef.ref;
+    mirroredDef.ref = null;
+    await assert.rejects(() => authority.setRecordingMode(switched, 'vod', { subject: SUBJECT }), /no matching OpenRe.Stream definition/);
+    assert.deepStrictEqual(openreCalls.slice(callsBefore).map(c => [c.method, c.subject]), [['GET', SUBJECT]], 'when slot link is unverified, do not edit the definition');
+    mirroredDef.ref = originalRef;
     const rotated = await authority.rotateFor(switched, SUBJECT);
     assert.strictEqual(rotated.stream_key, 'ork_newkey_shown_once');
     assert.strictEqual(rotated.rtmp_url, 'rtmp://ingest.openre.stream:1936/live');
@@ -423,6 +435,23 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.deepStrictEqual([whipProfile.stream_key, whipProfile.whip_url_base, whipProfile.whip_url], [null, null, 'https://ingest.openre.stream/whip'], JSON.stringify(whipProfile));
     const jsmpegProfile = await (await fetch(`${streamsBase}/managed/709/profile`)).json();
     assert.deepStrictEqual([jsmpegProfile.stream_key, jsmpegProfile.whip_url_base, jsmpegProfile.jsmpeg_url], [null, null, 'http://ingest.openre.stream:8081'], JSON.stringify(jsmpegProfile));
+    assert.strictEqual(jsmpegProfile.recording_supported, true, 'this definition also allows RTMP');
+    const def709 = openreDefs.std_slot709;
+    const formats = def709.protocols;
+    def709.protocols = ['jsmpeg'];
+    const onlyJsmpeg = await (await fetch(`${streamsBase}/managed/709/profile`)).json();
+    assert.strictEqual(onlyJsmpeg.recording_supported, false);
+    const changesBefore = openreCalls.filter(c => c.method === 'PATCH').length;
+    assert.strictEqual((await fetch(`${streamsBase}/managed/709/openre-recording`, { method: 'POST' })).status, 409);
+    assert.strictEqual(openreCalls.filter(c => c.method === 'PATCH').length, changesBefore, 'a JSMPEG-only slot cannot promise a recording');
+    def709.protocols = formats;
+    const identity = require('../server/auth/identity-sync');
+    const subjectOf = identity.subjectOf;
+    identity.subjectOf = async () => null;
+    const beforeMissing = openreCalls.length;
+    assert.strictEqual((await fetch(`${streamsBase}/managed/708/openre-recording`, { method: 'POST' })).status, 409);
+    assert.strictEqual(openreCalls.length, beforeMissing, 'no remote call when owner identity is unresolved');
+    identity.subjectOf = subjectOf;
     // The Go Live page is told what OpenRestream will really record (not what Live's slot switches say), and its
     // one press turns recording on there. A slot on Live's own ingest, or someone else's, is not OpenRestream's to change.
     openreDefs.std_slot708.recording_mode = 'none';

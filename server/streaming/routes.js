@@ -2347,8 +2347,9 @@ router.post('/managed/:id/openre-recording', requireAuth, async (req, res) => {
             return res.status(409).json({ error: 'This slot goes live on OpenVibe Live: its recording is set on this page' });
         }
         const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
+        if (!subject) return res.status(409).json({ error: 'No confirmed OpenVibe identity for this slot' });
         const out = await openreAuthority.setRecordingMode(ms, 'vod', { subject });
-        console.log(`[OpenRe.Stream] ${req.user.username} turned recording on for slot ${ms.id} (stream ${out.openre_stream_id})`);
+        console.log(`[OpenRe.Stream] ${req.user.username} asked to turn recording on for slot ${ms.id} (stream ${out.openre_stream_id})`);
         return res.json(out);
     } catch (err) {
         console.error('[OpenRe.Stream] recording change failed:', err.message);

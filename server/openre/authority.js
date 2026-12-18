@@ -103,6 +103,7 @@ async function ingestFor(slot, subject) {
         // slot switches). The Go Live page shows this, so nobody is told a stream is recorded when it is not.
         recording_mode: stream && RECORDING_MODES.includes(stream.recording_mode) ? stream.recording_mode : null,
         recording_visibility: (stream && stream.recording_visibility) || null,
+        ...recordingCapability(stream),
     };
 }
 
@@ -114,20 +115,37 @@ async function rotateFor(slot, subject) {
     return { stream_key: r.key.key, stream_key_managed_by: 'openre', ...ingestUrls(r.ingest) };
 }
 
-/**
- * What OpenRestream records for a slot's stream is its definition's recording_mode, not Live's slot switches. This
- * sets it, as the slot's owner (the Go Live page's "Turn on recording"). Answers what OpenRestream now has.
- */
-async function setRecordingMode(slot, mode, { subject } = {}) {
-    if (!RECORDING_MODES.includes(mode)) throw new client.OpenReError(`the recording mode must be one of ${RECORDING_MODES.join(', ')}`, 400);
-    const stream = slot.openre_stream_id ? await client.getStream(slot.openre_stream_id, { subject }) : await client.streamForSlot(slot.id);
-    if (!stream || !stream.id) throw new client.OpenReError('this slot has no OpenRe.Stream stream yet', 409);
-    const updated = await client.updateStream(stream.id, { recording_mode: mode }, { subject });
+/** Actual ingest capability, separate from what the definition saves as its default. */
+function recordingCapability(stream) {
     return {
-        openre_stream_id: stream.id,
-        recording_mode: RECORDING_MODES.includes(updated && updated.recording_mode) ? updated.recording_mode : null,
-        recording_visibility: (updated && updated.recording_visibility) || null,
-        openre_manage_url: client.manageUrl(stream.id),
+        recording_protocol: stream?.session?.protocol || null,
+        recording_supported: Array.isArray(stream?.protocols) && stream.protocols.length > 0
+            ? stream.protocols.some(p => p === 'webrtc' || p === 'rtmp')
+            : null,
+    };
+}
+
+/** Only the canonical slot owner may change this exact OpenRestream definition. */
+async function setRecordingMode(slot, mode, { subject } = {}) {
+    if (!subject) throw new client.OpenReError('this slot has no confirmed OpenVibe owner', 409);
+    if (!RECORDING_MODES.includes(mode)) throw new client.OpenReError(`the recording mode must be one of ${RECORDING_MODES.join(', ')}`, 400);
+    // A service lookup may locate a legacy definition but never authorizes its read or write.
+    const id = slot.openre_stream_id || (await client.streamForSlot(slot.id))?.id;
+    const stream = id ? await client.getStream(id, { subject }) : null;
+    if (!stream || stream.id !== id || stream.owner?.type !== 'user' || stream.owner.id !== subject
+        || !stream.external_refs?.some(ref => ref.service === 'live' && ref.type === 'managed_stream' && String(ref.id) === String(slot.id))) {
+        throw new client.OpenReError('this slot has no matching OpenRe.Stream definition', 409);
+    }
+    if (mode !== 'none' && recordingCapability(stream).recording_supported === false) {
+        throw new client.OpenReError('OpenRe.Stream can record RTMP or WebRTC, but not JSMPEG', 409);
+    }
+    const updated = await client.updateStream(id, { recording_mode: mode }, { subject });
+    return {
+        openre_stream_id: id,
+        recording_mode: RECORDING_MODES.includes(updated?.recording_mode) ? updated.recording_mode : null,
+        recording_visibility: updated?.recording_visibility || null,
+        openre_manage_url: client.manageUrl(id),
+        ...recordingCapability(updated),
     };
 }
 

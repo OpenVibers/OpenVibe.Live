@@ -21,8 +21,8 @@ const ctx = {
     esc: (s) => String(s),
 };
 vm.createContext(ctx);
-vm.runInContext(`${src}\n;this.__ws = { _wsState, _wsWhipUrl, _wsRenderMethodEndpoint, _wsRenderOpenreRecording, _glRecSummary };`, ctx);
-const { _wsState, _wsWhipUrl, _wsRenderMethodEndpoint, _wsRenderOpenreRecording, _glRecSummary } = ctx.__ws;
+vm.runInContext(`${src}\n;this.__ws = { _wsState, _wsWhipUrl, _wsRenderMethodEndpoint, _wsRenderOpenreRecording, _glRecSummary, _wsOpenreRecordOn, _wsLoadProfile };`, ctx);
+const { _wsState, _wsWhipUrl, _wsRenderMethodEndpoint, _wsRenderOpenreRecording, _glRecSummary, _wsOpenreRecordOn, _wsLoadProfile } = ctx.__ws;
 
 // Live's own ingest: the slot id goes after Live's WHIP base, JSMPEG keeps the relay placeholder.
 _wsState.whipUrlBase = 'https://whip.openvibe.live/';
@@ -59,7 +59,8 @@ assert.ok(rec.includes('clips only') && rec.includes('Record the full stream'), 
 assert.strictEqual(_glRecSummary(ms), 'Clips only');
 _wsState.openreRecording.mode = 'vod';
 rec = _wsRenderOpenreRecording(ms);
-assert.ok(rec.includes('is recorded') && rec.includes('VOD visibility: public'), rec);
+assert.ok(rec.includes('enabled for supported streams') && rec.includes('VOD visibility: public'), rec);
+assert.ok(rec.includes('JSMPEG is live-only') && !rec.includes('every stream'), rec);
 assert.ok(!rec.includes('bc-ws-openre-rec-on'), 'nothing to fix');
 assert.strictEqual(_glRecSummary(ms), 'VOD on OpenRe.Stream');
 _wsState.openreRecording = { mode: null, visibility: null, manageUrl: null };
@@ -67,4 +68,31 @@ rec = _wsRenderOpenreRecording(ms);
 assert.ok(rec.includes('did not say') && !rec.includes('bc-ws-openre-rec-on') && !rec.includes('href='), 'OpenRestream unreachable: said so, and no press that would fail');
 assert.strictEqual(_glRecSummary(ms), 'Set on OpenRe.Stream');
 
-console.log('✅ workspace OpenRestream ingest: WHIP and JSMPEG URLs point at OpenRestream for switched slots, at Live otherwise; the Recording fold shows OpenRestream\'s own recording setting');
+_wsState.openreRecording = { mode: 'none', protocol: 'jsmpeg', supported: false };
+rec = _wsRenderOpenreRecording(ms);
+assert.ok(rec.includes('JSMPEG is live-only') && !rec.includes('Turn on recording'), rec);
+assert.strictEqual(_glRecSummary(ms), 'JSMPEG: live only');
+
+(async () => {
+    let finishSave, finishProfile;
+    const notices = [];
+    ctx.toast = (message) => notices.push(message);
+    ctx.api = (url) => new Promise(resolve => {
+        if (url.endsWith('/profile')) finishProfile = resolve;
+        else finishSave = resolve;
+    });
+    _wsState.selectedId = 708;
+    _wsState.selectionVersion = 1;
+    _wsState.selectedMs = ms;
+    const save = _wsOpenreRecordOn(708);
+    const profile = _wsLoadProfile(708);
+    // The user leaves and returns after another read. A slot ID comparison alone would miss this.
+    _wsState.selectionVersion = 3;
+    _wsState.openreRecording = { mode: 'none' };
+    finishSave({ recording_mode: 'vod' });
+    finishProfile({ ingest_authority: 'openre', recording_mode: 'vod' });
+    await Promise.all([save, profile]);
+    assert.strictEqual(_wsState.openreRecording.mode, 'none', 'neither stale reply paints a different selection');
+    assert.deepStrictEqual(notices, [], 'the stale save cannot show a success in another page instance');
+    console.log('✅ workspace OpenRestream ingest, recording capability and slot selection races');
+})().catch(error => { console.error(error); process.exitCode = 1; });

@@ -26,6 +26,7 @@
 
 let _wsState = {
     managedStreams: [],
+    selectionVersion: 0,    // changes even when returning to the same slot
     selectedId: null,       // currently selected managed stream ID
     selectedMs: null,       // Class A structured fields (from managed_streams table)
     streamKey: null,        // per-managed-stream key (shown in endpoint tools)
@@ -154,7 +155,13 @@ async function wsSelectStream(managedStreamId) {
     await _wsSelectStream(managedStreamId);
 }
 
+function _wsSelectionCurrent(id, version) {
+    return _wsState.selectedId === id && _wsState.selectionVersion === version;
+}
+
 async function _wsSelectStream(managedStreamId) {
+    const version = ++_wsState.selectionVersion;
+    _wsState.openreRecording = null;
     _wsState.selectedId = managedStreamId;
     _wsState.selectedMs = _wsState.managedStreams.find(ms => ms.id === managedStreamId) || null;
     _wsState.dirty = false;
@@ -170,14 +177,24 @@ async function _wsSelectStream(managedStreamId) {
         panel.innerHTML = '<div class="gl-loading" aria-busy="true"><span></span><span></span><span></span></div>';
     }
 
-    await _wsLoadProfile(managedStreamId);
+    await _wsLoadProfile(managedStreamId, version);
+    if (!_wsSelectionCurrent(managedStreamId, version)) return;
     _wsRenderPanel();
-    _wsLoadHistory(managedStreamId);
+    _wsLoadHistory(managedStreamId, version);
 }
 
-async function _wsLoadProfile(managedStreamId) {
+function _wsOpenreRecordingOf(data) {
+    return {
+        mode: data.recording_mode || null, visibility: data.recording_visibility || null,
+        manageUrl: data.openre_manage_url || null, protocol: data.recording_protocol || null,
+        supported: data.recording_supported,
+    };
+}
+
+async function _wsLoadProfile(managedStreamId, version = _wsState.selectionVersion) {
     try {
         const data = await api(`/streams/managed/${managedStreamId}/profile`);
+        if (!_wsSelectionCurrent(managedStreamId, version)) return;
         if (data.managed_stream) {
             _wsState.selectedMs = { ..._wsState.selectedMs, ...data.managed_stream };
         }
@@ -194,9 +211,9 @@ async function _wsLoadProfile(managedStreamId) {
         _wsState.openreJsmpegUrl = data.jsmpeg_url || null;
         // OpenRestream-ingested slot: OpenRestream records it by its own setting, which is what the Recording fold shows.
         _wsState.openreRecording = data.ingest_authority === 'openre'
-            ? { mode: data.recording_mode || null, visibility: data.recording_visibility || null, manageUrl: data.openre_manage_url || null }
-            : null;
+            ? _wsOpenreRecordingOf(data) : null;
     } catch {
+        if (!_wsSelectionCurrent(managedStreamId, version)) return;
         _wsState.profile = {};
         _wsState.openreRecording = null;
         _wsState.streamKey = _wsState.selectedMs?.stream_key || null;
@@ -1033,19 +1050,23 @@ function _wsRenderOpenreRecording(ms) {
     const r = _wsState.openreRecording;
     if (!r) return '';
     const state = {
-        vod: 'This stream is recorded: OpenRe.Stream saves a VOD of every stream.',
-        clips: 'OpenRe.Stream records clips only for this stream: there is no replay of it.',
+        vod: 'VOD recording is enabled for supported streams on this slot.',
+        clips: 'OpenRe.Stream is set to record clips only on supported streams; there is no full replay.',
         none: 'This stream is not recorded: recording is off on OpenRe.Stream, so there will be no replay.',
     }[r.mode] || 'OpenRe.Stream did not say what it records for this stream.';
-    const fix = (r.mode === 'none' || r.mode === 'clips')
+    const limited = r.protocol === 'jsmpeg' || r.supported === false;
+    const fix = r.supported !== false && (r.mode === 'none' || r.mode === 'clips')
         ? `<button class="btn btn-small btn-outline" id="bc-ws-openre-rec-on" onclick="_wsOpenreRecordOn(${ms.id})"><i class="fa-solid fa-record-vinyl"></i> ${r.mode === 'none' ? 'Turn on recording' : 'Record the full stream'}</button>`
         : '';
     const manage = r.manageUrl ? `<a href="${esc(r.manageUrl)}" target="_blank" rel="noopener">Recording settings on OpenRe.Stream</a>` : '';
-    const vis = r.visibility ? ` <span class="muted">VOD visibility: ${esc(r.visibility)}.</span>` : '';
+    const vis = r.visibility && !limited ? ` <span class="muted">VOD visibility: ${esc(r.visibility)}.</span>` : '';
+    const protocolNote = limited
+        ? '<p class="muted">JSMPEG is live-only on OpenRe.Stream. Use RTMP or WebRTC to record clips or a replay.</p>'
+        : _wsState.openreJsmpegUrl ? '<p class="muted">JSMPEG is live-only; recording applies to RTMP and WebRTC.</p>' : '';
     return `
                         <div class="bc-ws-row" id="bc-ws-openre-recording">
                             <div class="form-group" style="flex:1">
-                                <p style="margin:0 0 8px">${state}${vis}</p>
+                                <p style="margin:0 0 8px">${state}${vis}</p>${protocolNote}
                                 <p style="margin:0;display:flex;gap:12px;align-items:center;flex-wrap:wrap">${fix}${manage}</p>
                             </div>
                         </div>`;
@@ -1053,17 +1074,21 @@ function _wsRenderOpenreRecording(ms) {
 
 /** The Go Live page's "Turn on recording" for a slot OpenRestream ingests: OpenRestream's own setting, changed as the owner. */
 async function _wsOpenreRecordOn(managedStreamId) {
+    const version = _wsState.selectionVersion;
+    if (!_wsSelectionCurrent(managedStreamId, version)) return;
     const btn = document.getElementById('bc-ws-openre-rec-on');
     if (btn) btn.disabled = true;
     try {
         const data = await api(`/streams/managed/${managedStreamId}/openre-recording`, { method: 'POST' });
-        _wsState.openreRecording = { mode: data.recording_mode || null, visibility: data.recording_visibility || null, manageUrl: data.openre_manage_url || null };
+        if (!_wsSelectionCurrent(managedStreamId, version)) return;
+        _wsState.openreRecording = _wsOpenreRecordingOf(data);
         const block = document.getElementById('bc-ws-openre-recording');
         if (block && _wsState.selectedMs) block.outerHTML = _wsRenderOpenreRecording(_wsState.selectedMs);
         _glSyncSummaries();
-        if (data.recording_mode === 'vod') toast('Recording is on for this stream', 'success');
+        if (data.recording_mode === 'vod') toast('Recording setting saved for RTMP and WebRTC', 'success');
         else toast('OpenRe.Stream did not turn recording on', 'error');
     } catch (err) {
+        if (!_wsSelectionCurrent(managedStreamId, version)) return;
         if (btn) btn.disabled = false;
         toast(err?.message || 'OpenRe.Stream did not change the recording', 'error');
     }
@@ -1072,6 +1097,7 @@ async function _wsOpenreRecordOn(managedStreamId) {
 function _glRecSummary(ms) {
     // A slot OpenRestream ingests is recorded (or not) by OpenRestream's own setting: say that, not Live's switches.
     const openre = _wsState.openreRecording;
+    if (openre?.protocol === 'jsmpeg' || openre?.supported === false) return 'JSMPEG: live only';
     if (openre) return { vod: 'VOD on OpenRe.Stream', clips: 'Clips only', none: 'Off on OpenRe.Stream' }[openre.mode] || 'Set on OpenRe.Stream';
     const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis && _wsState.accountVis.vod) || 'public'] || 'public';
     if (ms.slot_vod_recording_enabled === 0) return ms.slot_clip_recording_enabled === 0 ? 'Off' : 'Clips only';
@@ -4186,15 +4212,17 @@ function _wsFormatUptime(startedAt) {
 
 /* ── Session history ─────────────────────────────────────────── */
 
-async function _wsLoadHistory(managedStreamId) {
+async function _wsLoadHistory(managedStreamId, version = _wsState.selectionVersion) {
     const list = document.getElementById('bc-ws-history-list');
     if (!list) return;
 
     try {
         const data = await api(`/streams/managed/${managedStreamId}/history`);
+        if (!_wsSelectionCurrent(managedStreamId, version)) return;
         _wsState.history = data.sessions || [];
         _wsRenderHistory(_wsState.history);
     } catch {
+        if (!_wsSelectionCurrent(managedStreamId, version)) return;
         list.innerHTML = '<p class="muted">Could not load session history.</p>';
         const hs = document.getElementById('gl-hist-sum');
         if (hs) hs.textContent = 'Could not load';

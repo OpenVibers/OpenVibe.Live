@@ -681,23 +681,22 @@ class StreamRecorder {
 
     /**
      * Another service's recording of this stream (OpenRestream's of a robot or WHIP session) becomes the stream's active
-     * recording, so everything that asks for it (the Clip button, auto-clips, live previews, the replay's part list)
-     * finds it. Live never stops or finalizes it: its owner does. Same VOD again: nothing changes.
+     * recording, so everything that asks for it (the Clip button, auto-clips, live previews)
+     * finds it. The finalized replay is imported separately; Live never stops or finalizes it.
      */
-    adoptExternal(streamId, { vodId, source = 'external', startedAtMs = Date.now(), protocol = 'webrtc' } = {}) {
+    adoptExternal(streamId, { vodId, source = 'external', startedAtMs = Date.now(), protocol = 'webrtc', mode = 'vod' } = {}) {
         streamId = Number(streamId);
         if (!streamId || !vodId) return null;
         const had = this.activeRecordings.get(streamId);
         if (had && String(had.vodId) === String(vodId)) return had;
         if (had && had.type !== 'external') return had;   // Live records it itself: leave that recording alone
         const rec = {
-            vodId: String(vodId), protocol, endpoint: {}, mode: 'vod', clipsOnly: false, source,
+            vodId: String(vodId), protocol, endpoint: {}, mode, clipsOnly: mode === 'clips', source,
             startedAt: startedAtMs, part: had ? (had.part || 1) + 1 : 1, baseTitle: null, type: 'external', webrtcState: null,
         };
         rec.mediaStartedAt = startedAtMs;
         this.activeRecordings.set(streamId, rec);
         this._healAttempts.delete(streamId);
-        db.getStreamById(streamId).then((stream) => { if (stream) this._partStarted(stream, rec); }).catch(() => {});
         console.log(`[VOD] Stream ${streamId} is recorded by ${source} (vod ${rec.vodId})`);
         return rec;
     }
@@ -760,8 +759,8 @@ class StreamRecorder {
         const finish = (async () => {
             this._closePlainConsumers(rec.webrtcState);
             if (!rec.vodId) return;
+            if (rec.type === 'external') return;   // its owner finalizes it; verified history is imported separately
             if (rec.mediaStartedAt && !rec.clipsOnly) require('./stream-history').partEnded(streamId, rec.vodId, stoppedAt).catch(() => {});
-            if (rec.type === 'external') return;   // its owner finalizes it
             if (rec.type === 'rtp') {
                 await media.ingestRtpStop(rec.vodId).catch((e) => console.warn(`[VOD] rtp stop failed (vod ${rec.vodId}):`, e.message));
             } else if (rec.type === 'chunks') {

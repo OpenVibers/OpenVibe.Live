@@ -99,6 +99,40 @@ async function partEnded(streamId, vodId, atMs = Date.now()) {
     } catch { return false; }
 }
 
+/**
+ * A finished external recording: serialize imports on the parent stream row. The same VOD can arrive
+ * through multiple processes, and a pre-existing start from an older Live binary can be completed.
+ * Write one closed part, not a start followed by a best-effort end.
+ */
+async function partRecorded(streamId, { vodId, startMs, endMs, why } = {}) {
+    if (!streamId || !vodId || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
+    try {
+        const saved = await db.tx(async () => {
+            const stream = await db.get('SELECT started_at FROM streams WHERE id = ? FOR UPDATE', [streamId]);
+            const at = streamSeconds(stream, startMs);
+            const end = streamSeconds(stream, endMs);
+            if (at == null || end == null || end < at) return false;
+            const previous = await db.get(`SELECT id, end_sec FROM stream_history
+                WHERE stream_id = ? AND kind = 'part' AND vod_id = ? ORDER BY id LIMIT 1`, [streamId, vodId]);
+            if (previous) {
+                if (previous.end_sec != null) return { changed: false };
+                await db.run('UPDATE stream_history SET end_sec = GREATEST(at_sec, ?) WHERE id = ?', [end, previous.id]);
+            } else {
+                const count = await db.get("SELECT COUNT(*) AS n FROM stream_history WHERE stream_id = ? AND kind = 'part'", [streamId]);
+                const detail = { part: Number(count?.n || 0) + 1, ...(why ? { why } : {}) };
+                await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail)
+                    VALUES (?, 'part', ?, ?, ?, ?)`, [streamId, at, end, vodId, JSON.stringify(detail)]);
+            }
+            return { changed: true };
+        });
+        if (saved?.changed) require('./recordings').soon(streamId);
+        return Boolean(saved);
+    } catch (err) {
+        console.warn(`[History] stream ${streamId} external part not recorded:`, err.message);
+        return false;
+    }
+}
+
 async function writeShape(streamId, shape) {
     const start = await startOf(streamId);
     if (start == null) return;
@@ -244,7 +278,7 @@ async function vodOffsets(vodIds) {
 const vodTime = (sec, offset) => Math.max(0, Math.round(((Number(sec) || 0) - (Number(offset) || 0)) * 100) / 100);
 
 module.exports = {
-    partStarted, partEnded, shape, broadcasterLeft, broadcasterBack, forget,
+    partStarted, partEnded, partRecorded, shape, broadcasterLeft, broadcasterBack, forget,
     healthEvent, healthForStream,
     forStream, partAt, partForVod, vodOffsets, vodTime, streamSeconds, epochMs, SHAPE_MIN_MS,
 };

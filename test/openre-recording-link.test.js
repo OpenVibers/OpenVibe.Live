@@ -30,9 +30,9 @@ console.warn = () => {};
     const client = require('../server/openre/openre-client');
     client.enabled = () => true;
     const answers = {
-        ses_01M8ZCJ918RTAZ34J82JTNE1EJ: { state: 'live', live_at: '2026-12-04T02:01:39Z', recording: { state: 'recording', media: { app: 'live', vod_id: '6846' } } },
-        ses_01M8ZCH52SXA4PRHKZ8Z0978QM: { state: 'ended', live_at: '2026-12-03T10:00:00Z', ended_at: '2026-12-03T10:02:00Z', recording: { state: 'finalized', media: { app: 'live', vod_id: '6845' } } },
-        ses_01M8ZCH52SXA4PRHKZ8Z0978QN: { state: 'ended', recording: { state: 'finalized', media: { app: 'media-hub', vod_id: '9' } } },
+        ses_01M8ZCJ918RTAZ34J82JTNE1EJ: { state: 'live', live_at: '2026-12-04T02:01:39Z', recording: { state: 'recording', mode: 'vod', media: { app: 'live', vod_id: '6846' } } },
+        ses_01M8ZCH52SXA4PRHKZ8Z0978QM: { state: 'ended', live_at: '2026-12-03T10:00:00Z', ended_at: '2026-12-03T10:02:00Z', recording: { state: 'finalized', mode: 'vod', media: { app: 'live', vod_id: '6845' } } },
+        ses_01M8ZCH52SXA4PRHKZ8Z0978QN: { state: 'ended', recording: { state: 'finalized', mode: 'vod', media: { app: 'media-hub', vod_id: '9' } } },
     };
     let reads = 0;
     client.getSession = async (id) => { reads++; return answers[id] || null; };
@@ -46,18 +46,28 @@ console.warn = () => {};
         filed[id] = fields.stream_id;
         return { vod: { id } };
     };
+    const mediaStatus = {};
+    const mediaPlayable = {};
+    media.getVod = async (id) => ({ id, stream_id: filed[id], status: mediaStatus[id] || 'ready', readiness: { playable: mediaPlayable[id] !== false } });
     media.finalizeVod = async () => { throw new Error('Live must never finalize OpenRestream\'s recording'); };
     media.ingestRtpStop = async () => { throw new Error('Live must never stop OpenRestream\'s ingest'); };
 
     const mirror = require('../server/openre/mirror');
     mirror.ownsStream = async (id) => sessions.some((s) => s.stream_id === Number(id));
     const history = require('../server/streaming/stream-history');
-    // The stream's history as the table would hold it: a part row per partStarted, an end per partEnded.
     const parts = [];
     const ends = [];
-    history.partStarted = async (stream, o) => { parts.push({ stream_id: stream.id, ...o }); return true; };
-    history.partEnded = async (streamId, vodId, atMs) => { ends.push([streamId, vodId, atMs]); return true; };
-    history.partForVod = async (vodId) => parts.find((p) => String(p.vodId) === String(vodId)) || null;
+    let historyBusy = false;
+    history.partStarted = async () => { assert.fail('External recordings do not announce live history parts'); };
+    history.partEnded = async () => { assert.fail('External recordings do not close native history parts'); };
+    history.partRecorded = async (streamId, { vodId, startMs, endMs }) => {
+        if (historyBusy) return false;
+        if (!parts.some(p => p.stream_id === streamId && p.vodId === vodId)) {
+            parts.push({ stream_id: streamId, vodId, atMs: startMs });
+            ends.push([streamId, vodId, endMs]);
+        }
+        return true;
+    };
     const recorder = require('../server/streaming/recorder');
     const link = require('../server/openre/recording-link');
 
@@ -89,10 +99,10 @@ console.warn = () => {};
     // ── Backfill: earlier sessions, once; another app's VOD is not Live's to file ──
     const before = reads;
     const n = await link.backfill();
-    assert.strictEqual(n, 1, 'one earlier session filed (the live one was done, media-hub\'s is not Live\'s)');
+    assert.strictEqual(n, 2, 'reattach active recording state and import the ended recording; the other app is untouched');
     assert.deepStrictEqual(puts.slice(1), [['6845', { stream_id: 3100 }]]);
     assert.strictEqual(recorder.getActiveRecording(3100), null, 'an ended stream is not adopted');
-    assert.strictEqual(reads - before, 2, 'the done session is not asked again');
+    assert.strictEqual(reads - before, 3, 'history for an adopted live session has not been acknowledged');
 
     // ── The recording of a session that ended before it was adopted is the stream's part ──
     const endedPart = parts.filter((p) => String(p.vodId) === '6845');
@@ -105,44 +115,64 @@ console.warn = () => {};
     await link.linkSession(sessions[1]);
     assert.strictEqual(parts.length, rows, 'asked again, it is not noted twice');
 
-    // ── A recording adopted while live is not noted again when its session ends ──
-    assert.ok(parts.some((p) => String(p.vodId) === '6846'), 'the adopted recording has its part');
-    answers[sessions[0].session_id] = { state: 'ended', live_at: '2026-12-04T02:01:39Z', ended_at: '2026-12-04T02:03:00Z', recording: { state: 'finalized', media: { app: 'live', vod_id: '6846' } } };
-    rows = parts.length;
-    await link.linkSession(sessions[0]);
-    assert.strictEqual(parts.length, rows, 'the part of a recording adopted while live is not written a second time');
+    // Adoption is for clips and previews. It must not make full replay promises before the file is ready.
+    assert.ok(!parts.some(p => p.vodId === '6846'));
+    answers[sessions[0].session_id] = {
+        state: 'ended', live_at: '2026-12-04T02:01:39Z', ended_at: '2026-12-04T02:03:00Z',
+        recording: { state: 'requested', mode: 'vod', media: { app: 'live', vod_id: '6846' } },
+    };
+    assert.strictEqual(await link.linkSession(sessions[0]), null);
+    assert.strictEqual(link.linked(sessions[0].session_id), false);
+    assert.ok(!parts.some(p => p.vodId === '6846'));
+    answers[sessions[0].session_id].recording.state = 'finalizing';
+    assert.strictEqual(await link.linkSession(sessions[0]), null);
+    assert.ok(!parts.some(p => p.vodId === '6846'));
+    answers[sessions[0].session_id].recording.state = 'finalized';
+    mediaStatus['6846'] = 'processing';
+    assert.strictEqual(await link.linkSession(sessions[0]), '6846');
+    assert.strictEqual(link.linked(sessions[0].session_id), false);
+    assert.ok(!parts.some(p => p.vodId === '6846'));
+    mediaStatus['6846'] = 'ready';
+    mediaPlayable['6846'] = false;
+    assert.strictEqual(await link.linkSession(sessions[0]), '6846');
+    assert.strictEqual(link.linked(sessions[0].session_id), false, 'ready metadata does not prove playable bytes');
+    assert.ok(!parts.some(p => p.vodId === '6846'));
+    mediaPlayable['6846'] = true;
+    historyBusy = true;
+    assert.strictEqual(await link.linkSession(sessions[0]), '6846');
+    assert.strictEqual(link.linked(sessions[0].session_id), false, 'Media put is not a history receipt');
+    historyBusy = false;
+    const putBefore = puts.length;
+    assert.deepStrictEqual(await Promise.all([link.linkSession(sessions[0]), link.linkSession(sessions[0])]), ['6846', '6846']);
+    assert.strictEqual(puts.length, putBefore, 'no duplicate attachment on history retry');
+    assert.strictEqual(parts.filter(p => p.vodId === '6846').length, 1, 'both callers share the complete write');
+    assert.ok(link.linked(sessions[0].session_id));
 
-    // ── A live session whose recording is only requested is neither adopted nor an ended part ──
-    const requested = { session_id: 'ses_01M8ZCH52SXA4PRHKZ8Z0978QS', stream_id: 3223, state: 'live' };
-    sessions.push(requested);
-    streams[3223] = { id: 3223, is_live: 1, protocol: 'rtmp', user_id: 1, title: 'Mirror' };
-    answers[requested.session_id] = { state: 'live', live_at: '2026-12-15T17:55:27Z', recording: { state: 'requested', media: { app: 'live', vod_id: '6850' } } };
-    assert.strictEqual(await link.linkSession(requested), '6850');
-    assert.strictEqual(recorder.getActiveRecording(3223), null, 'not adopted until OpenRestream says it is recording');
-    assert.ok(!parts.some((p) => String(p.vodId) === '6850'), 'and a live session is never an ended part');
+    const clips = { session_id: 'clips-only', stream_id: 3223 };
+    streams[3223] = { id: 3223, is_live: 1, protocol: 'rtmp' };
+    const clipSession = { state: 'live', protocol: 'rtmp', live_at: '2026-12-15T18:00:00Z',
+        recording: { state: 'recording', mode: 'clips', media: { app: 'live', vod_id: '6847' } } };
+    assert.strictEqual(await link.linkSession(clips, clipSession), '6847');
+    assert.ok(recorder.canServerClip(3223), 'the external clips-only source is still available while live');
+    assert.ok(recorder.getActiveRecording(3223).clipsOnly);
+    recorder.stopRecording(3223);
+    const clipEnd = { ...clipSession, state: 'ended', recording: { ...clipSession.recording, state: 'finalized' } };
+    assert.strictEqual(await link.linkSession(clips, clipEnd), null);
+    assert.ok(link.linked(clips.session_id), 'clips-only has no pending replay');
+    assert.ok(!parts.some(p => p.vodId === '6847'));
 
-    // ── Clips-only, cancelled and failed recordings are not parts; a finalizing one is ──
-    const more = [
-        { row: { session_id: 'ses_01M8ZCH52SXA4PRHKZ8Z0978QP', stream_id: 3102, state: 'ended' }, answer: { state: 'ended', live_at: '2026-12-15T18:00:00Z', ended_at: '2026-12-15T18:01:00Z', recording: { state: 'finalized', mode: 'clips', media: { app: 'live', vod_id: '6847' } } } },
-        { row: { session_id: 'ses_01M8ZCH52SXA4PRHKZ8Z0978QQ', stream_id: 3103, state: 'ended' }, answer: { state: 'ended', live_at: '2026-12-15T18:10:00Z', ended_at: '2026-12-15T18:10:04Z', recording: { state: 'cancelled', mode: 'vod', media: { app: 'live', vod_id: '6848' } } } },
-        { row: { session_id: 'ses_01M8ZCH52SXA4PRHKZ8Z0978QR', stream_id: 3105, state: 'ended' }, answer: { state: 'ended', live_at: '2026-12-15T18:20:00Z', ended_at: '2026-12-15T18:20:30Z', recording: { state: 'failed', mode: 'vod', media: { app: 'live', vod_id: '6851' } } } },
-        { row: { session_id: 'ses_01M8ZCH52SXA4PRHKZ8Z0978QU', stream_id: 3106, state: 'ended' }, answer: { state: 'ending', live_at: '2026-12-15T18:30:00Z', duration_seconds: 120, recording: { state: 'finalizing', media: { app: 'live', vod_id: '6852' } } } },
-    ];
-    for (const m of more) {
-        sessions.push(m.row);
-        streams[m.row.stream_id] = { id: m.row.stream_id, is_live: 0 };
-        answers[m.row.session_id] = m.answer;
-        assert.strictEqual(await link.linkSession(m.row), m.answer.recording.media.vod_id, 'still filed under the stream');
+    for (const state of ['cancelled', 'failed']) {
+        const row = { session_id: state, stream_id: 3223 };
+        assert.strictEqual(await link.linkSession(row, { ...clipEnd, recording: { ...clipEnd.recording, mode: 'vod', state } }), null);
+        assert.ok(link.linked(row.session_id));
+        assert.ok(!parts.some(p => p.vodId === '6847'));
     }
-    assert.ok(!parts.some((p) => ['6847', '6848', '6851'].includes(String(p.vodId))), 'a clips-only, a cancelled and a failed recording are not parts');
-    assert.ok(parts.some((p) => String(p.vodId) === '6852' && p.stream_id === 3106 && p.atMs === Date.parse('2026-12-15T18:30:00Z')), 'a recording still finalizing is');
-    assert.deepStrictEqual(ends.filter((e) => e[1] === '6852'), [[3106, '6852', Date.parse('2026-12-15T18:30:00Z') + 120000]], 'and ends when the session says it did');
 
     // ── A recording OpenRestream names after the session ended is linked by the next reconcile ──
     const late = { session_id: 'ses_01M8ZCH52SXA4PRHKZ8Z0978QT', stream_id: 3104, state: 'ended', recent: true };
     sessions.push(late);
     streams[3104] = { id: 3104, is_live: 0 };
-    answers[late.session_id] = { state: 'ended', live_at: '2026-12-15T18:11:49Z', ended_at: '2026-12-15T18:11:53Z', recording: { state: 'finalized', media: { app: 'live', vod_id: '6849' } } };
+    answers[late.session_id] = { state: 'ended', live_at: '2026-12-15T18:11:49Z', ended_at: '2026-12-15T18:11:53Z', recording: { state: 'finalized', mode: 'vod', media: { app: 'live', vod_id: '6849' } } };
     for (const s of sessions) s.state = 'ended';   // no live row is left by now
     db.all = async (sql) => {
         if (/state = 'live'/.test(sql)) return sessions.filter((s) => s.state === 'live' && s.stream_id);
