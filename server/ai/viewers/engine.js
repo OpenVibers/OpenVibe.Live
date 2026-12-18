@@ -173,6 +173,11 @@ class AiViewersEngineV3 {
         try {
             if (!stream || !stream.id || !stream.user_id) return;
             if (this.workers.has(stream.id)) return;
+            // A refresh (enable/disable/roster) that completes while this startup awaits its snapshots owns the channel:
+            // the older startup must not register a worker from its stale enabled config after the refresh finished.
+            const uid = Number(stream.user_id);
+            const configGeneration = this.configGenerations.get(uid) || 0;
+            const configCurrent = () => (this.configGenerations.get(uid) || 0) === configGeneration;
             if (await this._killSwitch()) return;
             let full = stream;
             try { full = await db.getStreamById(stream.id) || stream; } catch { /* */ }
@@ -184,8 +189,9 @@ class AiViewersEngineV3 {
             const lastChatId = await chatReads.channelMaxIdPeek(stream.user_id);   // Chat's cursor, so the first tick does not replay old lines
             for (let attempt = 0; attempt < 3; attempt++) {
                 if (this.workers.has(stream.id)) return;
+                if (!configCurrent()) return;
                 const snap = await this._startSnapshot(stream.user_id, full);
-                if (!snap) return;
+                if (!snap || !configCurrent()) return;
                 if (this.workers.has(stream.id)) return;
                 // Fresh config, kill switch, then fresh settings and roster immediately before registration: a pause,
                 // disable, disabled slot or roster drift during startup retries/declines instead of registering stale
@@ -205,7 +211,7 @@ class AiViewersEngineV3 {
                 let confirmSettings;
                 try { confirmSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!confirmSettings) return;
-                if (this.workers.has(stream.id)) return;
+                if (this.workers.has(stream.id) || !configCurrent()) return;
                 if (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false) return;
                 if (Number(confirmSettings.roster_size) !== Number(freshSettings.roster_size)
                     || Number(confirmSettings.roster_size) !== Number(snap.settings.roster_size)
@@ -213,7 +219,7 @@ class AiViewersEngineV3 {
                 let confirmBots;
                 try { confirmBots = await roster.ensureRoster(stream.user_id, confirmSettings.roster_size); } catch { return; }
                 if (!confirmBots || !confirmBots.length) return;
-                if (this.workers.has(stream.id)) return;
+                if (this.workers.has(stream.id) || !configCurrent()) return;
                 if (this._rosterSig(confirmBots) !== this._rosterSig(freshBots)) continue;
                 const pausedNow = this._pausedNow(stream.user_id, confirmSettings);
                 const { cfg } = snap;

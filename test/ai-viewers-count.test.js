@@ -523,6 +523,33 @@ const path = require('path');
     engine.workers.delete(9620); engine.workers.delete(9621);
     engine.channelControl.delete(950);
 
+    // A completed disable refresh fences an in-flight enabled startup: when its roster read finishes after the
+    // refresh, it must not register a worker from the stale enabled config.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9622, 950, ?, 'AI viewers disable race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    let aiDisabled = false;
+    db.getChannelAiConfig = async () => ({ enabled: !aiDisabled, updated_at: aiDisabled ? '2' : '1' });
+    db.getLiveStreamsByUserId = async () => [];
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    let releaseDisableRoster = null;
+    roster.ensureRoster = async () => {
+        if (!releaseDisableRoster) {
+            return await new Promise((resolve) => { releaseDisableRoster = () => resolve(bots.slice(0, 1)); });
+        }
+        return bots.slice(0, 2);
+    };
+    const startingWhileEnabled = engine.startForStream({ id: 9622, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    for (let i = 0; i < 50 && !releaseDisableRoster; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseDisableRoster, 'the startup is waiting for its roster');
+    aiDisabled = true;
+    await engine.applyConfigForUser(950);
+    assert.strictEqual(engine.workers.has(9622), false, 'the disable refresh completed with no worker');
+    releaseDisableRoster();
+    await startingWhileEnabled;
+    assert.strictEqual(engine.workers.has(9622), false, 'the stale enabled startup does not register after the completed disable');
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9622');
+    assert.strictEqual(Number(row.ai_viewer_count), 0, 'the disabled channel records no AI viewers');
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;
