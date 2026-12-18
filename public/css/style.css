@@ -4766,8 +4766,10 @@ html[data-ov-motion="off"] .camera-paused-note { animation: none; }
 /* ── Offline Area ────────────────────────────────────────── */
 .ch-offline-area { padding: 0; }
 /* Offline area reuses .stream-layout (main + chat sidebar). The offline screen fills
-   the main column with small gutters; the header sits above it, mirroring the live page. */
-.ch-offline-area .ch-offline-screen { margin: 14px; width: auto; flex-shrink: 0; }
+   the main column with small gutters; the header sits above it, mirroring the live page.
+   The width is explicit: with width:auto + aspect-ratio + max-height, browsers can size the box from
+   70vh x 16/9 instead of the column, leaving it narrower than the header and the away bar. */
+.ch-offline-area .ch-offline-screen { margin: 14px; width: calc(100% - 28px); align-self: stretch; flex-shrink: 0; }
 /* The name block keeps a real width: with a 0 basis it shrank to nothing whenever the actions fit beside the picture
    (your own channel on a phone: Share and Ask your agent, no Follow), and its text ran under the buttons. Now the
    actions wrap to their own row instead. */
