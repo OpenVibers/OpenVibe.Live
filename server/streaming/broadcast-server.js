@@ -439,7 +439,7 @@ class BroadcastServer extends EventEmitter {
             // stream 3321 kept "shows only black" over a picture until he refreshed: his socket had missed "back", and a
             // join only ever said "paused" or "black", never that they had ended).
             this.safeSend(ws, { type: 'video-paused', paused: !!room._videoPaused });
-            this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack });
+            this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack, screen: !!room._pictureScreen });
         }
 
         // Send welcome
@@ -551,7 +551,7 @@ class BroadcastServer extends EventEmitter {
             case 'picture':
                 // The broadcaster's studio says how much its camera sees (12-12, OVCapture.light; VOD 6908 was five
                 // minutes of black and nobody was told). Viewers hear when the picture is all black, and when it is back.
-                if (client.role === 'broadcaster') this._notePictureLight(client.streamId, room, msg.state);
+                if (client.role === 'broadcaster') this._notePictureLight(client.streamId, room, msg.state, msg.screen);
                 break;
 
             case 'shape':
@@ -717,15 +717,22 @@ class BroadcastServer extends EventEmitter {
         room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'video-paused', paused }));
     }
 
-    /** The camera shows only black (the studio's OVCapture.light): players say so, and say when it is back. */
-    _notePictureLight(streamId, room, state) {
+    /**
+     * The camera or the screen share shows only black (the studio's OVCapture.light): players say so, and say when it is
+     * back. `screen` says which of the two it is; a studio from before that field sends none, and what the room heard last
+     * stands (12-18: a black screen share was announced to viewers as a camera).
+     */
+    _notePictureLight(streamId, room, state, screen) {
         if (!['black', 'dark', 'ok'].includes(state)) return;
         room._pictureAt = Date.now();
         const black = state === 'black';
-        if (black === !!room._pictureBlack) return;
+        const scr = screen === undefined ? !!room._pictureScreen : screen === true;
+        // Nothing new to say, unless what is black changed under a standing black (a camera swapped for a screen share).
+        if (black === !!room._pictureBlack && !(black && scr !== !!room._pictureScreen)) return;
         room._pictureBlack = black;
-        console.log(`[Broadcast] stream ${streamId}: the camera ${black ? 'shows only black' : 'shows a picture again'}`);
-        room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'picture-dark', black }));
+        room._pictureScreen = scr;
+        console.log(`[Broadcast] stream ${streamId}: the ${scr ? 'screen share' : 'camera'} ${black ? 'shows only black' : 'shows a picture again'}`);
+        room.viewers.forEach((viewerWs) => this.safeSend(viewerWs, { type: 'picture-dark', black, screen: scr }));
     }
 
     /**
@@ -735,7 +742,7 @@ class BroadcastServer extends EventEmitter {
      */
     _expirePictureLight(streamId, room, now = Date.now()) {
         if (!room || !room._pictureBlack || !room._pictureAt || now - room._pictureAt <= PICTURE_STALE_MS) return;
-        console.log(`[Broadcast] stream ${streamId}: no word on the camera's light for ${Math.round((now - room._pictureAt) / 1000)} s, so not black any more`);
+        console.log(`[Broadcast] stream ${streamId}: no word on the picture's light for ${Math.round((now - room._pictureAt) / 1000)} s, so not black any more`);
         this._notePictureLight(streamId, room, 'ok');
     }
 

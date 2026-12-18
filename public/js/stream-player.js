@@ -802,9 +802,16 @@ function _showCameraPausedNote() {
     container.appendChild(el);
 }
 
-/** The camera shows only black (12-12; VOD 6908): viewers are told it is the camera, not their player. */
-function _showCameraDarkNote() {
-    if (document.getElementById('camera-dark-note')) return;
+/**
+ * The camera or the screen share shows only black (12-12; VOD 6908): viewers are told what is black, and that it is not
+ * their player. `screen` is what the server says the picture is; a note that is already up takes the new words.
+ */
+function _showCameraDarkNote(screen) {
+    const text = screen
+        ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
+        : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    const shown = document.getElementById('camera-dark-note');
+    if (shown) { shown.querySelector('span').textContent = text; return; }
     const container = document.getElementById('video-container');
     if (!container) return;
     const el = document.createElement('div');
@@ -815,7 +822,7 @@ function _showCameraDarkNote() {
     icon.className = 'fa-solid fa-eye-slash';
     icon.setAttribute('aria-hidden', 'true');
     const words = document.createElement('span');
-    words.textContent = 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    words.textContent = text;
     el.append(icon, words);
     container.appendChild(el);
 }
@@ -1829,8 +1836,8 @@ async function initWebRTC(stream) {
                         _setSourceFlag('_sourcePaused', msg.paused);
                         break;
                     case 'picture-dark':
-                        // The streamer's camera shows only black (their studio's OVCapture.light, 12-12).
-                        if (msg.black) _showCameraDarkNote(); else _hideCameraDarkNote();
+                        // The streamer's camera or screen share shows only black (their studio's OVCapture.light, 12-12).
+                        if (msg.black) _showCameraDarkNote(msg.screen); else _hideCameraDarkNote();
                         _setSourceFlag('_sourceBlack', msg.black);
                         break;
                     case 'viewer-count':
