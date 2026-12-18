@@ -57,8 +57,20 @@ if (!h.findChrome()) throw new Error('Chrome is required for chat-live-chip-real
         assert.ok(reached, 'Tab reaches the live chip');
         await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
         await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-        await page.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const wait = () => { if (location.pathname === '/@alex/irl' && document.querySelectorAll('.openvibe-navbar').length >= 1 && document.querySelector('#page-channel.active') && /Alex/.test((document.querySelector('#ch-display-name') || {}).textContent || '')) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('the channel page never showed its one navbar')); setTimeout(wait, 50); }; wait(); })`);
-        const after = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length,channelActive:!!document.querySelector('#page-channel.active'),channelName:(document.querySelector('#ch-display-name')||{}).textContent||''})`));
+        // Enter may replace the entire document. Poll from Node: a promise in the old
+        // document is destroyed by the very navigation this test expects.
+        const deadline = Date.now() + 8000;
+        let after = null;
+        while (Date.now() < deadline) {
+            try {
+                after = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length,channelActive:!!document.querySelector('#page-channel.active'),channelName:(document.querySelector('#ch-display-name')||{}).textContent||''})`, deadline - Date.now()));
+                if (after.path === '/@alex/irl' && after.navbars >= 1 && after.channelActive && /Alex/.test(after.channelName)) break;
+            } catch (err) {
+                if (!/^Runtime\.evaluate: (?:Inspected target navigated or closed|Execution context was destroyed\.?|Cannot find context with specified id)$/.test(err.message)) throw err;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.ok(after, 'the channel page never showed its one navbar');
         assert.strictEqual(after.path, '/@alex/irl', 'the chip goes to the channel page');
         assert.strictEqual(after.navbars, 1, 'the channel page has one navbar, not a nested shell');
         assert.strictEqual(after.channelActive, true, 'the real channel page is active');
