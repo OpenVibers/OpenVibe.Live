@@ -5,7 +5,8 @@
  * its camera sees (OVCapture.light, openvibe-shared 4.419.0), says so on its preview, and sends { type: 'picture',
  * state }; the server tells viewers when the picture is all black and when it is back, a viewer joining meanwhile is
  * told at once, and only the broadcaster may say it. The player's note is text. A screen share is not a camera (12-18):
- * what is black is said as a screen share, on the studio's note and in the viewer's.
+ * what is black is said as a screen share, on the studio's note and in the viewer's, and what the picture is comes from
+ * the outgoing track itself, never from the studio's screen-share switch.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -78,6 +79,8 @@ assert.ok(/words\.textContent = text;/.test(player), 'the note is text, never ma
 const studio = read('public/js/broadcast.js');
 assert.ok(/typeof OVCapture\.light !== 'function'\) return;/.test(studio), 'nothing before the Shared release that has light()');
 assert.ok(studio.includes("ws.send(JSON.stringify({ type: 'picture', state, screen }))"), 'the studio tells the server, and says what the picture is');
+assert.ok(studio.includes('screenStream.getVideoTracks().forEach(_bcMarkScreenTrack);'), 'the screen capture marks the tracks it got from the screen');
+assert.ok(studio.includes('compositeStream.getVideoTracks().forEach(_bcMarkScreenTrack);'), 'and so does the screen with a camera drawn on it');
 assert.ok(studio.includes("let state = document.hidden && d.state === 'black' ? 'ok' : d.state;"), 'never black from a hidden tab');
 assert.ok(/else if \(now - \(ss\._lightSentAt \|\| 0\) < 15000\) return;/.test(studio), 'said again every 15 s');
 assert.ok(/if \(ss\._lightState === 'black' && ws && ws\.readyState === WebSocket\.OPEN\) \{ try \{ ws\.send\(JSON\.stringify\(\{ type: 'picture', state: 'ok' }\)\)/.test(studio), 'a stopped watcher takes its black with it');
@@ -169,17 +172,32 @@ const fakePage = (containerId) => {
 }
 
 {
-    // What the studio says the picture is: its own setting, or what the track says it is.
-    const ctx = { broadcastState: { settings: { screenShare: false } } };
+    // What the outgoing track is, right now: where the studio got it, or what the browser says it shows. The studio's
+    // screen-share switch is one setting for every slot and every moment, and says nothing about this track.
+    const at = studio.indexOf('const _bcScreenTracks');
+    const end = studio.indexOf('function _watchBroadcastLight(');
+    assert.ok(at >= 0 && end > at, 'the classifier and the set of screen tracks are there');
+    const ctx = { WeakSet, broadcastState: { settings: { screenShare: true } } };
     vm.createContext(ctx);
-    vm.runInContext(`${fnOf(studio, '_bcLightIsScreen')}\nthis.isScreen = _bcLightIsScreen;`, ctx);
-    assert.strictEqual(ctx.isScreen({ getSettings: () => ({ displaySurface: 'window' }) }), true, 'the track says it is a screen');
-    assert.strictEqual(ctx.isScreen({ getSettings: () => ({ facingMode: 'user' }) }), false, 'a camera is not');
-    assert.strictEqual(ctx.isScreen(null), false, 'no track and no setting: not a screen');
-    ctx.broadcastState.settings.screenShare = true;
-    assert.strictEqual(ctx.isScreen({ getSettings: () => ({}) }), true, 'the studio says so too (a composite has no displaySurface)');
-    ctx.broadcastState.settings.screenShare = false;
+    vm.runInContext(`${studio.slice(at, end)}\nthis.isScreen = _bcLightIsScreen; this.mark = _bcMarkScreenTrack;`, ctx);
+    const camera = { getSettings: () => ({ facingMode: 'user' }) };
+    const display = { getSettings: () => ({ displaySurface: 'window' }) };
+    const composite = { getSettings: () => ({}) };     // a canvas a screen share is drawn on: it says nothing
+    assert.strictEqual(ctx.isScreen(display), true, 'the browser says the track shows a screen');
+    assert.strictEqual(ctx.isScreen(camera), false, 'a camera is not a screen, whatever the studio setting says');
+    assert.strictEqual(ctx.isScreen(null), false, 'no track: not a screen');
+    assert.strictEqual(ctx.isScreen(composite), false, 'a canvas track says nothing: a screen only once the studio says where it came from');
+    ctx.mark(composite);
+    assert.strictEqual(ctx.isScreen(composite), true, 'a screen share composited with a camera is a screen share');
+    assert.strictEqual(ctx.isScreen(camera), false, 'and marking one track does not mark another');
+    ctx.mark(null);                                     // nothing to remember, and nothing throws
     assert.strictEqual(ctx.isScreen({ getSettings() { throw new Error('no'); } }), false, 'a track that will not say: not a screen');
+    // The switch flipping under the same track changes nothing: the track is what it is.
+    ctx.broadcastState.settings.screenShare = false;
+    assert.strictEqual(ctx.isScreen(display), true);
+    assert.strictEqual(ctx.isScreen(composite), true);
+    ctx.broadcastState.settings.screenShare = true;
+    assert.strictEqual(ctx.isScreen(camera), false);
 }
 
 console.log('camera dark: viewers told when the picture is all black (a screen share said as one), late joiners too; the studio and the preview warn, the guide says what to try');

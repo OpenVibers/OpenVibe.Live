@@ -2452,10 +2452,19 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
  * what is black is said as a screen share (12-18).
  */
 const BC_LIGHT_READ = { everyMs: 2500, holdMs: 5000 };   // the light watch: a reading every 2.5 s, a change said once it held 5 s
-/** Is the picture the studio sends a screen share, not a camera? The studio's own setting, or what the track says it is. */
+/**
+ * The video tracks that carry a screen share: the ones getDisplayMedia gave the studio, and the canvas a screen share is
+ * composited on with a camera overlay. A WeakSet, so a stopped track goes with its stream. Only the outgoing track can
+ * say what the picture is right now: the studio's screen-share setting is one switch for every slot and every moment (a
+ * camera slot beside a screen one, a toggle whose track has not changed hands yet, a phone that cannot share its
+ * screen), and a composite's canvas track reports no displaySurface at all.
+ */
+const _bcScreenTracks = typeof WeakSet === 'function' ? new WeakSet() : null;
+function _bcMarkScreenTrack(track) { if (_bcScreenTracks && track && typeof track === 'object') _bcScreenTracks.add(track); }
+/** Is the picture this outgoing track carries a screen share, not a camera? Where the studio got the track, or what the browser says it shows. */
 function _bcLightIsScreen(track) {
     try {
-        if (broadcastState && broadcastState.settings && broadcastState.settings.screenShare) return true;
+        if (_bcScreenTracks && track && typeof track === 'object' && _bcScreenTracks.has(track)) return true;
         const st = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
         return !!(st && st.displaySurface);
     } catch { return false; }
@@ -2510,7 +2519,8 @@ function _watchBroadcastLight(ss) {
             }
             const now = Date.now();
             // A screen share that is all black is said as a screen share, not as a camera (12-18): the studio's own note
-            // and the word the server passes to viewers both follow what the picture really is.
+            // and the word the server passes to viewers both follow what this outgoing track is, not what the studio's
+            // screen-share switch happens to say.
             const screen = _bcLightIsScreen(track);
             const changed = state !== ss._lightState;
             if (changed) {
@@ -3473,6 +3483,8 @@ async function startMediaCapture(streamId, opts = {}) {
             }
         }
         ss._screenStream = screenStream;
+        // Remembered per track, so what is black is said as a screen share whatever the setting says later.
+        screenStream.getVideoTracks().forEach(_bcMarkScreenTrack);
 
         // Handle user cancelling screen share picker (track ended immediately)
         const screenTrack = screenStream.getVideoTracks()[0];
@@ -6387,6 +6399,7 @@ function _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudio
     // Capture composite as stream
     const compositeStream = canvas.captureStream(fps);
     if (finalAudioTrack) compositeStream.addTrack(finalAudioTrack);
+    compositeStream.getVideoTracks().forEach(_bcMarkScreenTrack);   // the screen with the camera drawn on it
     ss.localStream = compositeStream;
 }
 
