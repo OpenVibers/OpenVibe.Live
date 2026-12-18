@@ -28,8 +28,9 @@ assert.match(clientSource, /if \(!stream\)/, 'offline channels render an offline
 assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate');
 // Budget what the route ACTUALLY serves eagerly (04:08): every script tag in the embed
 // page, resolved to its file -- a future eager tag cannot slip past a hand-kept list.
-// The DVR bar's wall-clock/share/seek code took the shared embed scripts past the old
-// 60 KB line (main); the ceiling is the measured size under that growth, still light.
+// The DVR bar'''s wall-clock/share/seek code added to the player and dvr-time.js takes the
+// shared embed scripts past the old 60 KB line (measured 65,084 bytes brotli by this scan);
+// keep main'''s tight 65 KiB ceiling so unrelated growth fails (07:41).
 {
     const html = embed.html();
     const srcs = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
@@ -41,7 +42,7 @@ assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate'
             : require('path').join(__dirname, '..', 'public', src);
         bytes += zlib.brotliCompressSync(fs.readFileSync(file)).length;
     }
-    assert.ok(bytes < 68 * 1024, `embed eager scripts are ${bytes} bytes brotli (cap 69632)`);
+    assert.ok(bytes < 65 * 1024, `embed scripts are ${bytes} bytes brotli (cap 66560)`);
 }
 
 let onMessage;
