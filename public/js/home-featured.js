@@ -155,13 +155,28 @@
         if (overview) return overview;
         return d && d.topic && typeof d.topic === 'object' ? String(d.topic.title || '').trim() : '';
     }
+    /** The moment's note alone: the raw speech-to-text after " — heard:" is the AI's context, not something to show. */
+    function momentText(m) {
+        return m && m.description ? String(m.description).replace(/\s+—\s+heard:[\s\S]*$/, '').trim() : '';
+    }
+    /** The card says what is happening once (the owner, 12-18: "duped text"): the fresh moment wins; the stream's
+     *  current summary fills the same "Right now" line only while there is no moment. */
     function setNowLine(text) {
-        const el = $('.hf-livechat-now');
-        const v = $('.hf-livechat-now-v');
-        if (!el || !v) return;
         const next = String(text || '').trim();
-        if (v.textContent !== next) v.textContent = next;
-        el.hidden = !next;
+        let box = $('.hf-now');
+        if (box && box.dataset.src === 'moment') return;
+        if (!next) { if (box) box.remove(); return; }
+        if (!box) {
+            const chat = $('.hf-livechat');
+            if (!chat) return;
+            box = document.createElement('div');
+            box.className = 'hf-now';
+            box.dataset.src = 'summary';
+            box.innerHTML = '<span class="hf-now-head"><i data-ov-icon="spark" aria-hidden="true"></i> Right now <span></span></span><span class="hf-now-v"></span>';
+            chat.before(box);
+        }
+        const v = box.querySelector('.hf-now-v');
+        if (v && v.textContent !== next) v.textContent = next;
     }
     function renderChatEmpty(list) {
         if (!list) return;
@@ -171,7 +186,7 @@
         icon.setAttribute('data-ov-icon', 'chat');
         icon.setAttribute('aria-hidden', 'true');
         const span = document.createElement('span');
-        span.textContent = 'Say hi first';
+        span.textContent = 'Quiet so far. Say hi first!';
         li.append(icon, span);
         list.replaceChildren(li);
     }
@@ -200,6 +215,31 @@
             el.appendChild(document.createTextNode(part));
         }
     }
+    /** A chat colour that reads on the card: below 3.2:1 against the card it is mixed toward white (dark theme) or black
+     *  (light) until it does. Colours that already read are left exactly as chosen. */
+    function rgbOf(c) {
+        const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(c || '').trim());
+        if (m) { const h = m[1].length === 3 ? m[1].replace(/./g, '$&$&') : m[1]; return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)); }
+        const r = /^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/i.exec(String(c || ''));
+        return r ? [Number(r[1]), Number(r[2]), Number(r[3])] : null;
+    }
+    function lum(rgb) {
+        const [r, g, b] = rgb.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    function readableColor(color) {
+        const c = rgbOf(color);
+        if (!c) return color;
+        let bg = null;
+        try { bg = rgbOf(getComputedStyle(st.el).getPropertyValue('--bg-card').trim()) || rgbOf(getComputedStyle(document.body).backgroundColor); } catch { /* */ }
+        if (!bg) return color;
+        const lb = lum(bg), toward = lb < 0.4 ? 255 : 0;
+        const ratio = (x) => { const a = lum(x), hi = Math.max(a, lb), lo = Math.min(a, lb); return (hi + 0.05) / (lo + 0.05); };
+        if (ratio(c) >= 3.2) return color;
+        let mixed = c;
+        for (let k = 1; k <= 10 && ratio(mixed) < 3.2; k++) mixed = c.map((v) => Math.round(v + (toward - v) * k / 10));
+        return `rgb(${mixed[0]}, ${mixed[1]}, ${mixed[2]})`;
+    }
     function buildChatLine(m, emotes, isNew) {
         const li = document.createElement('li');
         li.className = `hf-chat-line${isNew ? ' is-new' : ''}`;
@@ -208,6 +248,7 @@
         const dot = document.createElement('span');
         dot.className = 'hf-chat-dot';
         dot.setAttribute('aria-hidden', 'true');
+        dot.textContent = Array.from(String(m.name || 'A').replace(/^@/, '').trim() || 'A')[0].toUpperCase();
         const body = document.createElement('span');
         body.className = 'hf-chat-body';
         const meta = document.createElement('span');
@@ -232,7 +273,7 @@
         const name = document.createElement('span');
         name.className = 'hf-chat-name';
         name.textContent = String(m.name || 'Anon');
-        const color = safeChatColor(m.color);
+        const color = readableColor(safeChatColor(m.color));
         if (color) { name.style.color = color; dot.style.background = color; }
         meta.appendChild(name);
         const text = document.createElement('span');
@@ -312,6 +353,38 @@
         st.chat.messages = clean;
         st.chat.ready = true;
     }
+    // ── Auto-rotate (12-18, the owner: "auto scroll thru them") ──────────────────
+    // With two or more streams live the card moves to the next one by itself every 14 s of being watched: only while it
+    // is on screen and the tab is visible, never while a pointer rests on it, a control inside has focus, a finger touched
+    // it in the last 10 s, or its sound is on. A line along Next fills up to the switch.
+    const ROTATE_MS = 14000;
+    function armRotate(d) {
+        st.count = Number(d && d.count) || 0;
+        st.rotLeft = ROTATE_MS;
+        st.rotLast = Date.now();
+        if (!st.rotTimer && typeof setInterval === 'function') st.rotTimer = setInterval(rotateTick, 500);
+        paintRotate();
+    }
+    function rotatePaused() {
+        return (st.count || 0) < 2 || !chatActive() || st.unmuted || !!st.hover || Date.now() < (st.touchUntil || 0)
+            || !!(st.el && st.el.matches && st.el.matches(':focus-within'));
+    }
+    function rotateTick() {
+        const now = Date.now(), dt = now - (st.rotLast || now);
+        st.rotLast = now;
+        if (rotatePaused()) { paintRotate(); return; }
+        st.rotLeft -= dt;
+        if (st.rotLeft <= 0 && st.current) { st.rotLeft = ROTATE_MS; st.skip = st.current.id; load(true); return; }
+        paintRotate();
+    }
+    function paintRotate() {
+        const next = $('.hf-next');
+        if (!next) return;
+        const on = (st.count || 0) > 1;
+        next.style.setProperty('--hf-rot', on ? String(Math.max(0, Math.min(1, 1 - (st.rotLeft ?? ROTATE_MS) / ROTATE_MS))) : '0');
+        next.classList.toggle('is-paused', on && rotatePaused());
+    }
+    function stopRotate() { if (st.rotTimer) { clearInterval(st.rotTimer); st.rotTimer = 0; } }
     function chatActive() {
         return !!(st.el && !st.el.hidden && st.current && st.visible && !document.hidden && !isOff());
     }
@@ -378,7 +451,7 @@
         const m = d.moment;
         // The note alone: the raw speech-to-text after " — heard:" is the AI's context, not something to show (it can be
         // 500 characters of another language; the server strips it too, server/db/database.js publicMemoryText).
-        const now = m && m.description ? String(m.description).replace(/\s+—\s+heard:[\s\S]*$/, '').trim() : '';
+        const now = momentText(m);
         const chan = typeof channelPath === 'function' ? channelPath(s.username, s.managed_stream_slug || s.managed_stream_id || null) : `/@${s.username}`;
         const viewers = Number(s.total_viewer_count || s.viewer_count || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
@@ -389,6 +462,9 @@
         const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
         const nowText = chatNowText(d, s);
+        const lead = now || nowText;
+        const leadAgo = now && m.captured_at && typeof timeAgo === 'function' ? timeAgo(m.captured_at) : '';
+        const who = '@' + (s.username || s.display_name || 'them');
         st.lastData = d;
         st.el.innerHTML = `
             <div class="hf" data-stream-id="${escText(s.id)}"${labelAttr}>
@@ -426,16 +502,16 @@
                         </a>
                         ${labelChips}
                     </div>
-                    ${now ? `<div class="hf-now"><span class="hf-now-head"><i data-ov-icon="spark" aria-hidden="true"></i> Right now <span>${m.captured_at ? escText(typeof timeAgo === 'function' ? timeAgo(m.captured_at) : '') : ''}</span></span>${escText(now)}</div>` : ''}
+                    ${lead ? `<div class="hf-now" data-src="${now ? 'moment' : 'summary'}"><span class="hf-now-head"><i data-ov-icon="spark" aria-hidden="true"></i> Right now <span>${escText(leadAgo)}</span></span><span class="hf-now-v">${escText(lead)}</span></div>` : ''}
                     <a class="hf-livechat" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')" aria-label="Watch &amp; chat on ${escText(s.display_name || s.username || 'the stream')}">
-                        <span class="hf-livechat-now"${nowText ? '' : ' hidden'}><span class="hf-now-k">Now:</span> <span class="hf-livechat-now-v">${escText(nowText)}</span></span>
+                        <span class="hf-lc-head"><span class="hf-lc-pulse" aria-hidden="true"></span>Live chat</span>
                         <ul class="hf-livechat-list" aria-label="Live chat preview"></ul>
+                        <span class="hf-say"><span class="hf-say-text">Say hi to ${escText(who)}…</span><span class="hf-say-hint">No account needed</span><span class="hf-say-go" aria-hidden="true"><i data-ov-icon="send"></i></span></span>
                     </a>
                     <div class="hf-actions">
                         <a class="hf-watch" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')"><i data-ov-icon="play" aria-hidden="true"></i> Watch &amp; chat</a>
                         ${d.count > 1 ? `<button type="button" class="hf-next" title="The next live stream"><i data-ov-icon="fast-forward" aria-hidden="true"></i> Next <small>${d.count} live</small></button>` : ''}
                     </div>
-                    <span class="hf-chat"><i data-ov-icon="chat" aria-hidden="true"></i> Anyone can chat, no account needed</span>
                 </div>
             </div>`;
         $('.hf-hide').addEventListener('click', () => setOff(true));
@@ -449,6 +525,7 @@
         });
         const next = $('.hf-next');
         if (next) next.addEventListener('click', () => { st.skip = s.id; load(true); });
+        armRotate(d);
         startPlayer(s);
         startChat(s);
     }
@@ -499,19 +576,20 @@
     /** Only the parts that change between polls; the player stays put unless the stream changed. */
     function update(d) {
         const s = d.stream;
+        st.count = Number(d.count) || 0;
         const v = $('.hf-viewers');
         if (v) v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${Number(s.total_viewer_count || s.viewer_count || 0).toLocaleString()}`;
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
-        const now = $('.hf-now');
         const m = d.moment;
-        if (m && m.description) {
-            const text = m.description;
-            if (now) {
-                const body = now.childNodes[now.childNodes.length - 1];
-                if (body && body.nodeType === 3 && body.textContent !== text) {
-                    now.classList.add('is-updating');
-                    setTimeout(() => { body.textContent = text; const span = now.querySelector('.hf-now-head span'); if (span) span.textContent = typeof timeAgo === 'function' && m.captured_at ? timeAgo(m.captured_at) : ''; now.classList.remove('is-updating'); }, 300);
-                }
+        const text = momentText(m);
+        if (text) {
+            if (!$('.hf-now')) setNowLine(text);
+            const now = $('.hf-now');
+            const body = now && now.querySelector('.hf-now-v');
+            if (now) now.dataset.src = 'moment';
+            if (body && body.textContent !== text) {
+                now.classList.add('is-updating');
+                setTimeout(() => { body.textContent = text; const span = now.querySelector('.hf-now-head span'); if (span) span.textContent = typeof timeAgo === 'function' && m.captured_at ? timeAgo(m.captured_at) : ''; now.classList.remove('is-updating'); }, 300);
             }
         }
         if (st.player && st.player.video === undefined && s.thumbnail_url && st.current) st.current.thumbnail_url = s.thumbnail_url;
@@ -553,6 +631,9 @@
             }
         };
         document.addEventListener('visibilitychange', onVis);
+        st.el.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') st.hover = true; });
+        st.el.addEventListener('pointerleave', () => { st.hover = false; });
+        st.el.addEventListener('touchstart', () => { st.touchUntil = Date.now() + 10000; }, { passive: true });
         try {
             st.io = new IntersectionObserver((entries) => { st.visible = !!(entries[0] && entries[0].isIntersecting); onVis(); }, { threshold: 0.15 });
             st.io.observe(st.el);
@@ -587,6 +668,7 @@
     }
     function stop() {
         clearInterval(st.poll); st.poll = 0;
+        stopRotate();
         if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }
         stopChat();
         destroyPlayer();

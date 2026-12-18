@@ -5,7 +5,8 @@
 //     chat colour, badges and the message below; every rendered name is uncut (no "…") and the newest long username
 //     stays fully inside the visible chat list even when its message wraps;
 //   - a message typed as markup (<img src=x onerror=alert(1)>) is text, never an element or script;
-//   - a stream with no chat yet shows "Say hi first" instead of an empty box;
+//   - a stream with no chat yet shows "Quiet so far. Say hi first!" instead of an empty box, and what is happening is
+//     said once (the Right now line), never again over the chat (12-18);
 //   - polling every 5 s brings a new message in, sliding in (is-new), only while the card is visible;
 //   - no username is cut with "…", each name sits on its own line above its message with a chat dot, the oldest
 //     messages fade at the top of the chat text only (never the video), and nothing overflows sideways.
@@ -94,7 +95,9 @@ const SEED = `(async () => {
                 const text = await p.evaluate("(document.querySelector('.hf-chat-empty') || {}).textContent || ''");
                 assert.ok(/Say hi first/.test(text), `${width}: empty state (${JSON.stringify(text)})`);
             }, { timeout: 6000 });
-            assert.strictEqual(await p.evaluate("!!document.querySelector('.hf-livechat-now-v') && document.querySelector('.hf-livechat-now-v').textContent"), 'Building a small robot and answering questions from chat.', `${width}: Now line over the chat`);
+            // 12-18 (the owner: "duped text"): what is happening is said once, in the Right now line, never again over the chat.
+            const lead = JSON.parse(await p.evaluate(`JSON.stringify({ n: document.querySelectorAll('#home-featured .hf-now').length, text: (document.querySelector('#home-featured .hf-now-v') || {}).textContent || '', old: document.querySelectorAll('.hf-livechat-now').length, say: (document.querySelector('.hf-say-text') || {}).textContent || '', anyone: /Anyone can chat/.test(document.getElementById('home-featured').textContent) })`));
+            assert.deepStrictEqual(lead, { n: 1, text: 'Building a small robot and answering questions from chat.', old: 0, say: 'Say hi to @featcarol…', anyone: false }, `${width}: one Right now line, the Say hi box, no second Now line`);
 
             // 2. The next poll brings the last lines from the stubbed source.
             chatPhase = 1;
@@ -142,8 +145,9 @@ const SEED = `(async () => {
             assert.strictEqual(state.malImages, 0, `${width}: no element was injected`);
             assert.strictEqual(state.junk, 0);
             assert.strictEqual(state.href, '/@featcarol', `${width}: the preview opens the channel`);
-            assert.strictEqual(state.visible, width <= 860 ? 3 : 6, `${width}: 6 lines desktop / 3 on a phone`);
+            assert.strictEqual(state.visible, 3, `${width}: the newest 3 lines (12-18: desktop too, so the panel stays the height of the picture)`);
             if (width <= 860) assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a phone shows the newest three');
+            else assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a computer shows the newest three too (12-18)');
             // Owner task BS: no username is ever cut with "…"; each name sits on its own line above its message; a
             // chat-dot leads each line; the oldest messages fade at the top of the chat text only; no sideways overflow.
             assert.ok(state.nameLayout.every((l) => !l.text.includes('…')), `${width}: no … in any rendered username`);
@@ -191,7 +195,7 @@ const SEED = `(async () => {
                 };
             })()`);
             assert.deepStrictEqual(after.ids, ['102', '103', '104', '105', '106', '107'], `${width}: the oldest line rolled off, the new one is last`);
-            assert.strictEqual(after.visible.length, width <= 860 ? 3 : 6, `${width}: visible count after the new line`);
+            assert.strictEqual(after.visible.length, 3, `${width}: visible count after the new line`);
             if (width <= 860) assert.strictEqual(after.visible[2], NEWEST_NAME, 'the phone sees the newest line');
             assert.strictEqual(after.newestName.text, NEWEST_NAME, `${width}: full newest username rendered`);
             assert.ok(!after.newestName.text.includes('…') && after.newestName.ellipsis !== 'ellipsis' && !after.newestName.clipped, `${width}: newest username is not truncated or clipped`);
