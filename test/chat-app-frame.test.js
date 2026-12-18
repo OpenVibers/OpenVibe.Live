@@ -157,12 +157,16 @@ function setup({ search = '', token = 'tok.en.1' } = {}) {
     assert.deepStrictEqual(t.navs, [], 'another site, or another window, cannot navigate');
     t.fire('message', link('https://openvibe.live/@alex/irl'));
     assert.deepStrictEqual(t.navs, ['/@alex/irl'], 'the channel path is navigated at the top level');
+    t.fire('message', link('https://openvibe.live/@alex/irl?stream=42'));
+    t.fire('message', link('https://openvibe.live/@alex/irl#about'));
+    assert.deepStrictEqual(t.navs, ['/@alex/irl', '/@alex/irl?stream=42', '/@alex/irl#about'], 'the query and fragment are kept');
+    const beforeBlocked = t.navs.slice();
     t.fire('message', link('https://evil.example/@alex'));
     t.fire('message', link('https://openvibe.live/not-a-channel'));
-    assert.deepStrictEqual(t.navs, ['/@alex/irl'], 'only a plain Live channel path navigates');
+    assert.deepStrictEqual(t.navs, beforeBlocked, 'only a plain Live channel path navigates');
     t.ctx._chatHopWouldEndBroadcast = () => true;
     t.fire('message', link('https://openvibe.live/@alex/irl'));
-    assert.deepStrictEqual(t.navs, ['/@alex/irl'], 'a live broadcast is not ended by an embedded link');
+    assert.deepStrictEqual(t.navs, beforeBlocked, 'a live broadcast is not ended by an embedded link');
     assert.strictEqual(toasts.length, 1, 'the reason is shown');
     console.log('✅ an embedded Live link changes the top-level page, and never during a broadcast');
 }

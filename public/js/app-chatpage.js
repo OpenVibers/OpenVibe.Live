@@ -126,7 +126,7 @@ function _chatAppOnMessage(e) {
                 if (typeof toast === 'function') toast("You're live in this tab — stop your broadcast before switching streams", 'info');
                 return;
             }
-            window.location.assign(u.pathname);
+            window.location.assign(u.pathname + u.search + u.hash);
         } catch { /* a malformed href stays in the frame */ }
         return;
     }
