@@ -294,9 +294,9 @@ body.ov-nav-overlay .navbar.ovnav-top {
    BUTTONS
    ═══════════════════════════════════════════════════════════════ */
 .btn {
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     padding: 8px 16px; border-radius: var(--radius);
-    font-size: 0.9rem; font-weight: 500;
+    font-size: 0.9rem; font-weight: 500; line-height: 1.2; text-align: center;
     border: 1px solid transparent; transition: all var(--ov-dur-2, 0.2s); cursor: pointer;
     box-shadow: 0 6px 18px rgba(0,0,0,0.14);
 }
@@ -1151,6 +1151,9 @@ html[data-ov-motion=off] .hero-bg-layer.active{transform: scale(1.08)}
     display: grid; place-items: center; min-height: 2.6em;
     text-wrap: balance; overflow-wrap: break-word;
 }
+/* The authored span keeps the first-paint space when the generated span takes over. */
+.hero-tagline > span { grid-area: 1 / 1; }
+.hero-tagline .is-standby { visibility: hidden; }
 .hero-quip.visible { opacity: 0.92; transform: translateY(0); }
 /* keep the whole content column centered even when a card's nowrap text is wide */
 .hero-content { min-width: 0; max-width: min(860px, 92vw); margin: 0 auto; }

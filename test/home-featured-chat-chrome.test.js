@@ -20,7 +20,10 @@ const h = require('openvibe-shared/browser-harness');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('home-featured-chat-chrome: skipped (no Chrome)'); process.exit(0); }
 const crawl = require('./security-crawl');
 
-let calls = 0, chatPhase = 0, phaseCalls = 0;
+let calls = 0;
+// Controlled by the test so the empty state and the arriving lines are observed deterministically, never raced
+// against the 5 s poll.
+let chatPhase = 0;
 const M = (id, name, color, badges, text) => ({ id, name, color, badges, text, timestamp: '2026-12-17T10:00:00.000Z' });
 const LONG_NAME = 'anon2172100000000000000000000000';
 const NEWEST_NAME = 'anon2172199999999999999999999999';
@@ -60,19 +63,18 @@ const SEED = `(async () => {
         assert.strictEqual(featured.status, 200, featured.text.slice(0, 300));
         const featuredJson = JSON.parse(featured.text);
         assert.strictEqual(Number(featuredJson.stream && featuredJson.stream.id), seeded.streamId, 'the real featured API picks the seeded live stream');
-        // Fixture chat on the real endpoint, by phase, not by call count (12-18: on a phone the card can be on screen at
-        // load, so its first polls come before the test scrolls to it): empty until the empty state is checked, then the
-        // last six once, then one fresh line.
+        // Fixture chat on the real endpoint: phase 0 empty, then the last six, then one fresh line. The test advances
+        // the phase after observing each state and nudges the page's visible-tab poll, so timing cannot skip a state.
         const featuredChat = require('../server/home/featured-chat');
         featuredChat.recent = async () => {
             calls += 1;
             if (chatPhase === 0) return { available: true, messages: [] };
-            phaseCalls += 1;
-            return { available: true, messages: phaseCalls === 1 ? FIRST.slice(0, 6) : FIRST.slice(1) };
+            return { available: true, messages: chatPhase === 1 ? FIRST.slice(0, 6) : FIRST.slice(1) };
         };
 
         for (const width of [1280, 390]) {
-            calls = 0; chatPhase = 0; phaseCalls = 0;
+            calls = 0;
+            chatPhase = 0;
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height: width <= 860 ? 1100 : 900 });
             await p.goto(`${srv.base}/`, { maxMs: 20000 });
@@ -94,8 +96,9 @@ const SEED = `(async () => {
             }, { timeout: 6000 });
             assert.strictEqual(await p.evaluate("!!document.querySelector('.hf-livechat-now-v') && document.querySelector('.hf-livechat-now-v').textContent"), 'Building a small robot and answering questions from chat.', `${width}: Now line over the chat`);
 
-            // 2. The next 5 s poll brings the last lines from the stubbed source.
+            // 2. The next poll brings the last lines from the stubbed source.
             chatPhase = 1;
+            await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
             await h.eventually(async () => {
                 const n = await p.evaluate("document.querySelectorAll('.hf-chat-line').length");
                 assert.strictEqual(n, 6, `${width}: six lines fetched (got ${n})`);
@@ -152,13 +155,23 @@ const SEED = `(async () => {
 
             // 3. A new message with the long newest username arrives on a later poll, keeps the list at the last 6,
             // slides in (is-new), and the full newest username stays inside the visible chat list despite wrapped text.
+            chatPhase = 2;
+            await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
             await h.eventually(async () => {
                 const last = await p.evaluate("(() => { const l = [...document.querySelectorAll('.hf-chat-line')]; const n = l[l.length - 1]; return n ? { id: n.dataset.msgId, text: n.querySelector('.hf-chat-name').textContent, fresh: n.classList.contains('is-new'), count: l.length } : null; })()");
                 assert.ok(last && last.id === '107' && last.text === NEWEST_NAME, `${width}: the new line arrived (${JSON.stringify(last)})`);
                 assert.ok(last.fresh, `${width}: the new line slides in (is-new)`);
             }, { timeout: 10000 });
-            // Let the slide-in (0.26 s) settle before measuring the newest line's box.
-            await new Promise((ok) => setTimeout(ok, 400));
+            // Let the slide-in (0.26 s) settle before measuring the newest line's box: wait for its finite animation
+            // to finish by wall clock rather than assuming a fixed timeout beat a busy CI frame.
+            await p.evaluate(`(async () => {
+                for (let i = 0; i < 120; i++) {
+                    const running = [...document.querySelectorAll('.hf-chat-line')].flatMap((li) => li.getAnimations ? li.getAnimations() : []).filter((a) => a.playState === 'running');
+                    if (!running.length) break;
+                    await Promise.all(running.map((a) => a.finished.catch(() => {})));
+                }
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })()`);
             const after = await p.evaluate(`(() => {
                 const lines = [...document.querySelectorAll('.hf-chat-line')];
                 const visible = lines.filter((li) => getComputedStyle(li).display !== 'none');
