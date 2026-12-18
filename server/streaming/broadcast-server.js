@@ -66,7 +66,7 @@ class BroadcastServer extends EventEmitter {
         this.wss = null;
         /** @type {Map<number, { broadcaster: WebSocket, viewers: Map<string, WebSocket> }>} streamId → room */
         this.rooms = new Map();
-        /** @type {Map<WebSocket, { user: object|null, streamId: number, role: string, peerId: string }>} */
+        /** @type {Map<WebSocket, { user: object|null, streamId: number, role: string, peerId: string, browser: string }>} */
         this.clients = new Map();
         this.nextPeerId = 1;
         this.heartbeatInterval = null;
@@ -375,7 +375,7 @@ class BroadcastServer extends EventEmitter {
 
         const peerId = `peer-${this.nextPeerId++}`;
 
-        const clientInfo = { user, streamId, role, peerId, ip };
+        const clientInfo = { user, streamId, role, peerId, ip, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
         this.clients.set(ws, clientInfo);
 
         // Set up room
@@ -1288,7 +1288,7 @@ class BroadcastServer extends EventEmitter {
      *
      * The freeze test lives in server/streaming/viewer-health.js: no new decoded frame for 2 s
      * while packets keep arriving, or the player's own freezeCount went up. A freeze is logged
-     * once — the stream, the peer, the codec — and counted for the metric.
+     * once — the stream, the peer, the codec, the browser — and counted for the metric.
      */
     _handleSfuViewerTelemetry(ws, client, msg, now = Date.now()) {
         const payload = msg && typeof msg.data === 'object' && msg.data ? msg.data : {};
@@ -1314,7 +1314,7 @@ class BroadcastServer extends EventEmitter {
         });
         // hold= says why the player's ladder was waiting rather than recovering: the source's picture was paused, black or
         // gone (a freeze the viewer cannot fix), or it was held for a source that sends nothing.
-        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} hold=${seen.hold || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
+        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} browser=${client.browser || 'unknown'} hold=${seen.hold || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
     }
 
     /**
