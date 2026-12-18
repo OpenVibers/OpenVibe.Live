@@ -2982,17 +2982,26 @@ function _bcRememberedDevice(ss) {
 }
 function _bcRememberDevice(ss, device) {
     const d = ss && ss.streamData;
-    if (!d || !device || ss._bcSavedDevice === device) return;
-    ss._bcSavedDevice = device;
-    d.broadcast_device = device;
+    if (!d || !device || ss._bcSavedDevice === device || ss._bcSavingDevice === device) return;
+    // Saved means the server answered ok: until then another observe retries. A failed write must not leave the
+    // local baseline marked saved or the in-flight state stuck, or another device never hears this one's choice.
+    ss._bcSavingDevice = device;
+    const clear = () => { if (ss._bcSavingDevice === device) ss._bcSavingDevice = null; };
     try {
-        fetch(`/api/streams/${d.id}/broadcast-device`, {
+        const req = fetch(`/api/streams/${d.id}/broadcast-device`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
             body: JSON.stringify({ device }),
             keepalive: true,
-        }).catch(() => {});
-    } catch { /* a device never stops the stream */ }
+        });
+        if (!req || typeof req.then !== 'function') { clear(); return; }
+        req.then((r) => {
+            if (!r || !r.ok) { clear(); return; }
+            ss._bcSavedDevice = device;
+            d.broadcast_device = device;
+            clear();
+        }, clear);
+    } catch { clear(); /* a device never stops the stream */ }
 }
 function _bcPostBroadcastEvent(ss, event) {
     if (!ss || !ss.streamData || !event) return;
