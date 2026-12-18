@@ -2584,7 +2584,7 @@ async function upsertPlatformConnection(userId, platform, fields) {
         await run(`UPDATE platform_connections SET
                 platform_user_id = ?, platform_username = ?, channel_url = ?,
                 access_token = ?,
-                refresh_token = CASE WHEN COALESCE(platform_user_id, '') = ? THEN COALESCE(?, refresh_token) ELSE ? END,
+                refresh_token = CASE WHEN COALESCE(platform_user_id, '') <> '' AND COALESCE(platform_user_id, '') = ? THEN COALESCE(?, refresh_token) ELSE ? END,
                 token_expires_at = ?, scope = ?, live_status = ?, generation = generation + 1, updated_at = ov_now()
              WHERE id = ?`,
             [fields.platform_user_id || null, fields.platform_username || null, fields.channel_url || null,

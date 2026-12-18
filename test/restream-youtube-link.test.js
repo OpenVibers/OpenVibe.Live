@@ -327,6 +327,19 @@ let server;
             access_token: 'new-access-4', refresh_token: null, token_expires_at: Date.now() + 3600000, scope: 'youtube', live_status: null,
         });
         assert.strictEqual(switched.refresh_token, null, 'switching channels clears the old channel refresh token');
+        // Two unknown channel IDs are not a verified identity match: earlier credentials are not retained.
+        const anon1 = await db.upsertPlatformConnection(904, 'youtube', {
+            platform_user_id: null, platform_username: 'Unknown', channel_url: null,
+            access_token: 'anon-access-1', refresh_token: 'anon-refresh-1', token_expires_at: Date.now() + 3600000,
+            scope: 'youtube', live_status: null,
+        });
+        const anon2 = await db.upsertPlatformConnection(904, 'youtube', {
+            platform_user_id: null, platform_username: 'Unknown', channel_url: null,
+            access_token: 'anon-access-2', refresh_token: null, token_expires_at: Date.now() + 3600000,
+            scope: 'youtube', live_status: null,
+        });
+        assert.strictEqual(anon1.refresh_token, 'anon-refresh-1');
+        assert.strictEqual(anon2.refresh_token, null, 'no verified channel id means no refresh-token retention');
 
         // A failed refresh after a relink must not return the previous channel's access token to the caller.
         const conn5 = await db.upsertPlatformConnection(904, 'youtube', {
