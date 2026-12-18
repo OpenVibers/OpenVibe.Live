@@ -426,8 +426,9 @@ async function finalizeVod(vodId, opts = {}) {
 
 /** GET /vods/:id → { id, title, status, duration, playback_url, thumbnail_url, storage_provider, ... } */
 /**
- * POST /api/v1/transcripts/access → the current Media access decision for exact physical objects, asked as the
- * forwarded viewer (Authorization) or anonymously. Side-effect free: no view count, no thread, no transcript fetch.
+ * POST /api/v1/objects/access → the current Media object-access decision for exact physical objects, asked as the
+ * forwarded viewer (Authorization) or anonymously. It is Media's generic verified object-access contract, mounted
+ * independently of the transcript API switch; side-effect free: no view count, no thread, no transcript fetch.
  * Each input is { legacy_ref } or { object_id }; results align with inputs as
  * { allowed: true, object_id, app_id, kind, legacy_ref } or { allowed: false }.
  */
@@ -440,16 +441,16 @@ async function transcriptAccess(objects, { authorization = null, viewer = null, 
         ...(auth ? { Authorization: auth } : {}), ...(delegated ? { 'X-OV-Viewer-Subject': delegated } : {}) };
     let res;
     try {
-        res = await fetch(`${MEDIA_URL}/api/v1/transcripts/access`, { method: 'POST', headers, body: JSON.stringify({ objects: list }), signal: AbortSignal.timeout(timeoutMs) });
+        res = await fetch(`${MEDIA_URL}/api/v1/objects/access`, { method: 'POST', headers, body: JSON.stringify({ objects: list }), signal: AbortSignal.timeout(timeoutMs) });
     } catch (err) {
         const timeout = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
-        throw new MediaApiError(timeout ? `Media timed out after ${timeoutMs}ms (transcript access)` : `Media unreachable (transcript access): ${err && err.message}`, timeout ? 503 : 0, null);
+        throw new MediaApiError(timeout ? `Media timed out after ${timeoutMs}ms (object access)` : `Media unreachable (object access): ${err && err.message}`, timeout ? 503 : 0, null);
     }
     let body = null;
     const text = await res.text().catch(() => '');
     if (text) { try { body = JSON.parse(text); } catch { body = null; } }
-    if (!res.ok) throw new MediaApiError('Media transcript access failed', res.status, body);
-    if (!body || !Array.isArray(body.results) || body.results.length !== list.length) throw new MediaApiError('Media transcript access gave an invalid answer', 503, body);
+    if (!res.ok) throw new MediaApiError('Media object access failed', res.status, body);
+    if (!body || !Array.isArray(body.results) || body.results.length !== list.length) throw new MediaApiError('Media object access gave an invalid answer', 503, body);
     return body.results;
 }
 

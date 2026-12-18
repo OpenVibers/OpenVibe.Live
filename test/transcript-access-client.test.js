@@ -1,6 +1,6 @@
 'use strict';
-// The Live client contract for Media's side-effect-free transcript object access endpoint
-// (POST /api/v1/transcripts/access): exact objects, forwarded viewer Authorization, private no-store on Media's
+// The Live client contract for Media's generic side-effect-free object access endpoint
+// (POST /api/v1/objects/access): exact objects, forwarded viewer Authorization, private no-store on Media's
 // side, and fail-closed errors when Media is unavailable or answers an invalid body.
 const assert = require('assert');
 const http = require('http');
@@ -34,7 +34,7 @@ const http = require('http');
         const VIEWER = require('openvibe-contracts').ids.newId('user');
         const items = [{ legacy_ref: 'legacy:live:vod:100' }, { legacy_ref: 'legacy:live:vod:101' }];
         let r = await media.transcriptAccess(items, { authorization: 'Bearer owner-token' });
-        assert.deepStrictEqual(seen[0], { method: 'POST', path: '/api/v1/transcripts/access', auth: 'Bearer owner-token', viewer: null, body: { objects: items } });
+        assert.deepStrictEqual(seen[0], { method: 'POST', path: '/api/v1/objects/access', auth: 'Bearer owner-token', viewer: null, body: { objects: items } });
         r = await media.transcriptAccess(items, { authorization: 'Bearer owner-token', viewer: VIEWER });
         assert.deepStrictEqual([seen[1].auth, seen[1].viewer], ['Bearer owner-token', VIEWER], 'explicit viewer delegation reaches Media as a separate header');
         assert.deepStrictEqual(r, [
@@ -50,7 +50,7 @@ const http = require('http');
         mode = 'down';
         await assert.rejects(() => media.transcriptAccess(items), (e) => e.name === 'MediaApiError' && e.status === 404, 'a missing endpoint is not mistaken for an empty answer');
         assert.deepStrictEqual(await media.transcriptAccess([]), [], 'no ids asks nothing');
-        console.log('transcript access client: exact objects, forwarded viewer Authorization, and fail-closed Media contract ok');
+        console.log('media object access client: exact objects, delegated viewer Authorization, and fail-closed Media contract ok');
     } finally {
         await new Promise((r) => server.close(r));
     }
