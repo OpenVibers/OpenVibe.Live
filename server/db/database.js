@@ -1765,12 +1765,12 @@ async function getHomePulse() {
         // The most-followed channel that went live for the first time this week (plan views Happening Now): followers
         // are all-time; a channel with an older stream is not new, and test/banned accounts and 18+ streams stay out.
         safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url,
-                MAX(u.profile_color) AS profile_color, COUNT(f.id) AS follows, MIN(s.started_at) AS first_at
+                MAX(u.profile_color) AS profile_color, COUNT(DISTINCT f.follower_id) AS follows, MIN(s.started_at) AS first_at
             FROM streams s JOIN users u ON u.id = s.user_id
             LEFT JOIN follows f ON f.streamer_id = u.id
             WHERE ${shown}
             GROUP BY u.id, u.username
-            HAVING MIN(s.started_at) >= datetime('now','-7 days') AND COUNT(f.id) > 0
+            HAVING MIN(s.started_at) >= datetime('now','-7 days') AND COUNT(DISTINCT f.follower_id) > 0
             ORDER BY follows DESC, MIN(s.started_at) DESC LIMIT 1`)),
         // 12-16 (the owner: "more cool metrics to this"): streams that beat their channel's previous best (a channel's
         // first stream has nothing to beat), this week and the week before, test and banned accounts left out.

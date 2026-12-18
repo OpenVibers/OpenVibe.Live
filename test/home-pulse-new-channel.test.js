@@ -30,6 +30,7 @@ const H = 3600_000, D = 24 * H;
         OVERRIDING SYSTEM VALUE VALUES (?, ?, 'A stream', 'irl', 'rtmp', 0, ?, ?, ?, 1)`).run(id, uid, ago(startedAgo), ago(endedAgo), seconds);
     await stream(9900, 990, 30 * D, 30 * D - H, 3600);       // oldstar: first stream a month ago
     await stream(9901, 991, 2 * D, 2 * D - H, 1800);          // newstar: first stream two days ago
+    await stream(9906, 991, 1 * D, 1 * D - H, 900);           // and a second stream: follower count must not multiply
     await stream(9902, 992, 4 * D, 4 * D - H, 1800);          // newsecond: first stream four days ago
     await stream(9903, 993, 1 * D, 1 * D - H, 1800);          // newzero: no followers
     await stream(9904, 994, 1 * D, 1 * D - H, 1800);          // test account with followers: left out
