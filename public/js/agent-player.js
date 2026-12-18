@@ -68,7 +68,7 @@
             const params = await asked;
             const iceServers = Array.isArray(params.iceServers) && params.iceServers.length
                 ? params.iceServers
-                : [{ urls: 'stun:stun.l.google.com:19302' }];
+                : [];   // no public STUN (12-18)
             transport = device.createRecvTransport({
                 id: params.id,
                 iceParameters: params.iceParameters,

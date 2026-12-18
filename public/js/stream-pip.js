@@ -376,7 +376,7 @@
         const iceServers = (typeof sanitizeIceServers === 'function' ? sanitizeIceServers(tp.iceServers) : tp.iceServers) || [];
         const transport = device.createRecvTransport({
             id: tp.id, iceParameters: tp.iceParameters, iceCandidates: tp.iceCandidates, dtlsParameters: tp.dtlsParameters,
-            iceServers: iceServers.length ? iceServers : [{ urls: 'stun:stun.l.google.com:19302' }],
+            iceServers,   // no public STUN fallback (12-18)
         });
         o.transport = transport;
         transport.on('connect', ({ dtlsParameters }, cb, errb) => {
