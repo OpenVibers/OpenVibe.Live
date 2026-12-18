@@ -193,15 +193,29 @@ function normalizeToken(tok) {
     };
 }
 
+/** A provider API error that keeps its structured reason (Google's error.errors[].reason) for callers to classify. */
+function apiError(url, status, statusText, json, text) {
+    const nested = json && json.error && typeof json.error === 'object' ? json.error : null;
+    const msg = (json && (json.message || nested?.message || (typeof json.error === 'string' ? json.error : ''))) || text || statusText;
+    const err = new Error(`${url} returned ${status}: ${msg}`);
+    err.status = status;
+    if (nested) {
+        err.error = nested;
+        if (Array.isArray(nested.errors)) err.errors = nested.errors;
+        if (nested.status) err.errorStatus = nested.status;
+    }
+    if (Array.isArray(json && json.errors)) err.errors = json.errors;
+    const first = err.errors && err.errors.find((e) => e && e.reason);
+    if (first) err.reason = String(first.reason);
+    return err;
+}
+
 async function getJson(url, headers) {
     const res = await fetch(url, { headers: { 'Accept': 'application/json', ...headers } });
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : {}; } catch { /* */ }
-    if (!res.ok) {
-        const msg = (json && (json.message || json.error?.message || json.error)) || text || res.statusText;
-        throw new Error(`${url} returned ${res.status}: ${msg}`);
-    }
+    if (!res.ok) throw apiError(url, res.status, res.statusText, json, text);
     return json || {};
 }
 
@@ -242,6 +256,44 @@ async function fetchTwitch(accessToken) {
     };
 }
 
+const YOUTUBE_LIVE_NOT_ENABLED_MESSAGE = 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
+
+/** YouTube's 403 when the channel has not turned on live streaming yet (owner, 12-18). Google's structured reason
+ *  `liveStreamingNotEnabled` is the authority; a different structured reason (e.g. insufficientPermissions) is a
+ *  permission block, not this state. Only when no structured reason exists do we accept the provider's exact words. */
+function isYouTubeLiveNotEnabledError(err) {
+    const reasons = [];
+    const add = (e) => { if (e && e.reason) reasons.push(String(e.reason)); };
+    if (err && typeof err === 'object') {
+        add(err);
+        if (Array.isArray(err.errors)) for (const e of err.errors) add(e);
+        if (err.error && typeof err.error === 'object') {
+            add(err.error);
+            if (Array.isArray(err.error.errors)) for (const e of err.error.errors) add(e);
+        }
+        if (reasons.length) return reasons.includes('liveStreamingNotEnabled');
+    }
+    const raw = typeof err === 'string' ? err : (err && (err.message || err.error || '')) || '';
+    const clean = String(raw).replace(/^https?:\/\/\S+\s+returned\s+\d{3}:\s*/i, '').trim();
+    return /^The user is not enabled for live streaming\.?$/i.test(clean);
+}
+
+/** Fetch the account's reusable RTMP ingest/key, creating the persistent stream when none exists. */
+async function fetchYouTubeLiveIngest(accessToken, opts = {}) {
+    const headers = { Authorization: `Bearer ${accessToken}` };
+    const list = await getJson('https://www.googleapis.com/youtube/v3/liveStreams?part=cdn,snippet&mine=true', headers);
+    let stream = null;
+    if (list.items && list.items.length) stream = list.items.find(s => s.cdn && s.cdn.ingestionType === 'rtmp') || list.items[0];
+    if (!stream) {
+        // A provider write cannot be rolled back: check the link is still the one this request started with.
+        if (typeof opts.beforeWrite === 'function') await opts.beforeWrite();
+        stream = await createYouTubeStream(headers);
+    }
+    const info = stream && stream.cdn && stream.cdn.ingestionInfo;
+    if (!info || !info.streamName) throw new Error('YouTube did not return a stream key for this channel');
+    return { server_url: info.ingestionAddress || 'rtmp://a.rtmp.youtube.com/live2', stream_key: info.streamName };
+}
+
 async function fetchYouTube(accessToken) {
     const headers = { Authorization: `Bearer ${accessToken}` };
     // Channel identity
@@ -253,25 +305,24 @@ async function fetchYouTube(accessToken) {
         ? `https://youtube.com/${snippet.customUrl.startsWith('@') ? snippet.customUrl : '@' + snippet.customUrl}`
         : (channelId ? `https://youtube.com/channel/${channelId}` : 'https://youtube.com');
 
-    // Reusable ingest: list the account's live streams (the persistent "Stream key")
-    let stream = null;
-    const list = await getJson('https://www.googleapis.com/youtube/v3/liveStreams?part=cdn,snippet&mine=true', headers);
-    if (list.items && list.items.length) {
-        // Prefer a reusable RTMP stream
-        stream = list.items.find(s => s.cdn && s.cdn.ingestionType === 'rtmp') || list.items[0];
+    // Reusable ingest: list the account's live streams (the persistent "Stream key"). A channel that has not enabled
+    // live streaming yet still links: keep the channel and mark it, so the destination can say what to turn on and
+    // Retry can fetch the key later without another sign-in.
+    let ingest = null, liveStatus = null;
+    try {
+        ingest = await fetchYouTubeLiveIngest(accessToken);
+    } catch (err) {
+        if (!isYouTubeLiveNotEnabledError(err)) throw err;
+        liveStatus = 'not_enabled';
     }
-    if (!stream) {
-        // Create a reusable RTMP stream key for this channel
-        stream = await createYouTubeStream(headers);
-    }
-    const ingest = stream && stream.cdn && stream.cdn.ingestionInfo;
     return {
         platform_user_id: channelId ? String(channelId) : null,
         platform_username: snippet.title || 'YouTube',
         channel_url: channelUrl,
-        server_url: (ingest && ingest.ingestionAddress) || 'rtmp://a.rtmp.youtube.com/live2',
-        stream_key: (ingest && ingest.streamName) || null,
-        needsManualKey: !(ingest && ingest.streamName),
+        server_url: ingest && ingest.server_url ? ingest.server_url : null,
+        stream_key: (ingest && ingest.stream_key) || null,
+        needsManualKey: !(ingest && ingest.stream_key),
+        live_status: liveStatus,
     };
 }
 
@@ -285,9 +336,11 @@ async function createYouTubeStream(headers) {
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify(body),
     });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(`YouTube liveStreams.insert returned ${res.status}: ${json.error?.message || res.statusText}`);
-    return json;
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : {}; } catch { /* */ }
+    if (!res.ok) throw apiError('YouTube liveStreams.insert', res.status, res.statusText, json, text);
+    return json || {};
 }
 
 async function fetchKick(accessToken) {
@@ -337,15 +390,26 @@ async function getValidAccessToken(connection) {
         return connection.access_token;
     }
     if (!connection.refresh_token) return connection.access_token || null; // may be non-expiring
+    const expectedGeneration = connection.generation != null ? Number(connection.generation) : null;
     try {
         const tok = await refreshAccessToken(connection.platform, connection.refresh_token);
-        await db.updatePlatformConnectionTokens(connection.id, {
+        const saved = await db.updatePlatformConnectionTokens(connection.id, {
             access_token: tok.accessToken, refresh_token: tok.refreshToken,
             token_expires_at: tok.expiresAt, scope: tok.scope,
-        });
+        }, expectedGeneration);
+        // The connection was relinked while refreshing: do not write or hand back the old channel's refreshed token.
+        if (!saved) return null;
+        if (expectedGeneration != null && Number(saved.generation) !== expectedGeneration) return null;
         return tok.accessToken;
     } catch (e) {
         console.warn('[PlatformOAuth] token refresh failed for', connection.platform, e.message);
+        // A failed refresh must not hand back the previous channel's access token after a relink.
+        if (expectedGeneration != null) {
+            try {
+                const current = await db.getPlatformConnectionById(connection.id);
+                if (!current || Number(current.generation) !== expectedGeneration) return null;
+            } catch { return null; }
+        }
         return connection.access_token || null;
     }
 }
@@ -570,6 +634,9 @@ module.exports = {
     exchangeCode,
     refreshAccessToken,
     fetchConnection,
+    fetchYouTubeLiveIngest,
+    isYouTubeLiveNotEnabledError,
+    YOUTUBE_LIVE_NOT_ENABLED_MESSAGE,
     getValidAccessToken,
     resolveIngestForConnection,
     ytQuotaNote,
