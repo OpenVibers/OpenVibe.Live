@@ -1722,69 +1722,49 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* Since you were here on a wide screen: the people fill the row in columns instead of leaving the right half empty
    (2026-11-11); since 12-15 there is one section, Who was on, and its list does that (.digest-on-list). */
 
-/* A glimpse of the feed (plan §V.1; app-home.js loadHomeFeedGlimpse, openvibe-shared OpenVibeHome.feed glimpse): its
-   height is held while ov-home.js comes, so nothing below it jumps; on a wide screen the cards sit side by side. */
+/* A glimpse of the feed on the home (plan §V.1; app-home.js loadHomeFeedGlimpse, 12-18 H1): 3 cards on a phone and
+   6 in two columns on a computer, newest first, each its own site card, then the way into the menu's Feed. Its height is
+   held while the feed comes so nothing below it jumps. */
 .home-feed-glimpse { margin: 4px 0 28px; }
 .home-feed-glimpse[hidden] { display: none; }
 .home-feed-glimpse-list { min-height: 240px; }
-.home-feed-glimpse-list.ovfd { min-height: 0; }
-/* 11-23 (the owner: "fade out really early and bring people to the actual feed menu"): a peek, not a page. The cards fade
-   out after about one card's top and one "Open the feed" sits on the fade (the menu's Feed holds the rest).
-   11-23 night (the owner, desktop: "this looks retarded"): the menu's feed is a 720 px column (ov-home.js .ovfd), which
-   squeezed four cards into the middle of the home's row and clipped the last; its empty filter row drew a grey bar.
-   Here the peek takes the row's whole width, a column per card (4 from 1100 px, 3 from 700 px, app-home.js), no bar. */
-.home-feed-glimpse-list.ovfd { max-width: none; margin-inline: 0; }
-.home-feed-glimpse-list .ovfd-chips { display: none; }
-.home-feed-glimpse-list .ovfd-list {
-    max-height: 340px; overflow: hidden; cursor: default;
-    -webkit-mask-image: linear-gradient(to bottom, #000 38%, transparent 94%);
-    mask-image: linear-gradient(to bottom, #000 38%, transparent 94%);
+.home-feed-glimpse-list.is-ready { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+.home-fg-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.home-fg-list > * { min-width: 0; }
+.home-fg-card {
+    display: flex; flex-direction: column; gap: 10px; min-width: 0;
+    padding: 12px; border-radius: 14px; border: 1px solid var(--border);
+    background: var(--bg-card); color: var(--text-primary); text-decoration: none;
+    transition: border-color .15s, background-color .15s;
 }
-.home-feed-glimpse-list .ovfd-list > * { min-width: 0; }
-.home-feed-glimpse-list .ovfd-post > .ovfd-card { min-width: 0; width: auto; }
-.home-feed-glimpse-list .ovfd-more { position: relative; z-index: 1; margin: -64px auto 0; display: flex; justify-content: center; }
-/* 12-12 (the owner's shot: the pill covered the middle cards): on a wide screen the peek is one whole row, so nothing fades
-   and the pill sits under the row, never on it. */
-.home-feed-glimpse-list .ovfd-glimpse-more {
-    width: auto; min-width: 0; padding-inline: 22px; border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 20%, var(--bg-primary));
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-primary) 70%, transparent);
+.home-fg-card:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: var(--bg-hover, var(--bg-card)); }
+.home-fg-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.home-fg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.home-fg-site { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.home-fg-mark {
+    flex: none; width: 24px; height: 24px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: hsl(var(--h, 215) 62% 45%); color: #fff; font-size: .72rem; font-weight: 800;
 }
-.home-feed-glimpse-list .ovfd-glimpse-more:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-primary)); }
-/* 12-15 (the owner, a 1550 px screen: "WASTED EMPTY SPACE", "more content within the feed if enough space for it and
-   consider stackability and maybe allow a lil bigger height"): cards of 83 to 427 px in one row left holes under the short
-   ones. The cards stack now, each under the one above in its column (CSS columns), twice as many of them, and the
-   peek may run taller before it fades into "Open the feed". */
+.home-fg-site-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .82rem; font-weight: 700; color: var(--text-primary); }
+.home-fg-live { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--live-red, #ef4444); color: #fff; font-size: .62rem; font-weight: 800; letter-spacing: .04em; }
+.home-fg-time { flex: none; font-size: .75rem; color: var(--text-muted); }
+.home-fg-media { display: block; overflow: hidden; border-radius: 10px; background: var(--bg-tertiary); aspect-ratio: 16 / 9; }
+.home-fg-media img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.home-fg-title { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; font-size: .95rem; line-height: 1.35; font-weight: 700; color: var(--text-primary); }
+.home-fg-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .83rem; line-height: 1.45; color: var(--text-secondary); }
+.home-fg-by { font-size: .76rem; color: var(--text-secondary); }
+.home-fg-more {
+    align-self: center; display: inline-flex; align-items: center; justify-content: center;
+    min-height: 44px; padding: 0 22px; border-radius: 999px; cursor: pointer; font: inherit; font-size: .87rem; font-weight: 700;
+    color: var(--text-primary); background: color-mix(in srgb, var(--accent) 20%, var(--bg-primary));
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.home-fg-more:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-primary)); }
+.home-fg-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (min-width: 700px) {
-    .home-feed-glimpse-list .ovfd-list {
-        display: block; columns: 3 220px; column-gap: 14px;
-        max-height: 600px; overflow: hidden;
-        -webkit-mask-image: linear-gradient(to bottom, #000 80%, transparent 100%);
-        mask-image: linear-gradient(to bottom, #000 80%, transparent 100%);
-    }
-    .home-feed-glimpse-list .ovfd-list > * { break-inside: avoid; margin: 0 0 14px; }
-    .home-feed-glimpse-list .ovfd-more { margin: 8px 0 0; justify-content: flex-end; }
+    .home-fg-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
 }
-@media (min-width: 1100px) { .home-feed-glimpse-list .ovfd-list { columns: 4 220px; } }
-/* 12-15 (the owner: "utilize this space better by letting taller items fade out and get cut off so theres more content
-   in this feed and its nicer looking and better preview"; "Open the feed: improve button design, adjust positioning and
-   make it more content aware so it fits"): a card taller than 380 px stops there and fades (app-home.js marks it
-   is-cut), so the columns hold more cards; the way in is the header's action, like every section's See all, and the pill
-   under the columns goes. A phone keeps its two-card peek with the pill on the fade. */
-.home-feed-open { display: none; }
-@media (min-width: 700px) {
-    .home-feed-open { display: inline-flex; }
-    .home-feed-glimpse-list .ovfd-more { display: none; }
-    .home-feed-glimpse-list .ovfd-list > .is-cut { max-height: 380px; overflow: hidden;
-        -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent); mask-image: linear-gradient(to bottom, #000 72%, transparent); }
-}
-@media (min-width: 1500px) { .home-feed-glimpse-list .ovfd-list { columns: 5 220px; max-height: 640px; } }
-/* 12-16 (the owner: "a better grid"): with openvibe-shared's packed grid (app-home.js masonry: 280) the cards sit like
-   bricks, the newest along the top row, and the columns above stay only as the fallback for a browser without
-   ResizeObserver. Shared's grid rules win over the columns by specificity; here the peek only keeps its height and fade,
-   and a card cut at 380 px (is-cut) is measured after its cut, so the next card sits right under it. Shared's
-   14 px gaps run both ways (its row spans count them), so nothing here overrides them. */
 
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
    one is live (server/seo/pages.js _liveGrid), and home-tour.css, which styles the pill, loads without blocking: without
