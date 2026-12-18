@@ -324,11 +324,15 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             settleKeyedRow(stream.user_id, key, resolve || defaultResolve,
                 { user_id: stream.user_id, key, expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() });
         };
-        const unburn = () => {
+        // Ambiguous = the keyed request REJECTED (timeout/exception): its write may still
+        // land server-side after this process gave up (07:26). The send stamp then stays
+        // until it ages out, so a settle landing inside the window requeues instead of
+        // forgetting -- a temporary 404 must not discard the cleanup for a late write.
+        const unburn = (ambiguous = false) => {
             const box = loadSent();
             if (prevSent) box.sent[stream.user_id] = prevSent; else delete box.sent[stream.user_id];
             persistSent();
-            clearSendPending(stream.user_id);
+            if (!ambiguous) clearSendPending(stream.user_id);
             if (state.get(stream.id) === s) { s.alerted = false; s.told = false; }
             // Reconcile BEFORE clearing the pending remnant (07:11): a keyed write that
             // timed out may have landed anyway, so forgetting the marker here would strand
@@ -337,13 +341,14 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             if (!otherToldStream(stream.user_id, stream.id)) settleMine();
         };
         let attempt;
-        try { attempt = sendUpsert(payload); } catch (err) { attempt = Promise.reject(err); }
-        const legacyAttempt = () => {
+        let syncFailed = false;
+        try { attempt = sendUpsert(payload); } catch (err) { syncFailed = true; attempt = Promise.reject(err); }
+        const legacyAttempt = (ambiguous = false) => {
             // The stream ended while the keyed send was in flight (07:11): a legacy bell
             // now would land after the end, for a stream that no longer exists. Skip the
             // fallback; the (already queued) settle reconciles the ambiguous send instead.
             if (state.get(stream.id) !== s) {
-                clearSendPending(stream.user_id);
+                if (!ambiguous) clearSendPending(stream.user_id);
                 if (!otherToldStream(stream.user_id, stream.id)) settleMine();
                 return;
             }
@@ -351,18 +356,21 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             try {
                 lr = (legacyNotify || ((p) => require('../utils/notify').pushNotification(p)))(
                     { user_id: payload.user_id, type: payload.type, title: payload.title, message: payload.message, url: payload.url });
-            } catch { unburn(); return; }
+            } catch { unburn(ambiguous); return; }
             // The legacy path is delivery too (03:10): when BOTH paths fail the
             // cooldown must not burn -- a returned false or a rejection re-arms.
-            Promise.resolve(lr).then((ok) => { if (ok === false) unburn(); else { clearSendPending(stream.user_id); noteWarned(stream.id, stream.user_id, at); } }, () => unburn()).catch(() => {});
+            Promise.resolve(lr).then((ok) => { if (ok === false) unburn(ambiguous); else { if (!ambiguous) clearSendPending(stream.user_id); noteWarned(stream.id, stream.user_id, at); } }, () => unburn(ambiguous)).catch(() => {});
         };
         // A keyed write that REJECTS falls back to legacy exactly like one Network
         // refused (04:46): rejection is undelivered, not a reason to skip the fallback.
+        // But a rejection (timeout/exception, not a synchronous local failure) is
+        // AMBIGUOUS (07:26): the write may land late, so the stamp stays and the
+        // outcome stays pending until the in-flight window ages out.
         Promise.resolve(attempt).then((r) => {
-            if (r === false) { legacyAttempt(); return; }
+            if (r === false) { legacyAttempt(false); return; }
             clearSendPending(stream.user_id);
             noteWarned(stream.id, stream.user_id, at);
-        }, () => legacyAttempt()).catch(() => {});
+        }, () => legacyAttempt(!syncFailed)).catch(() => {});
     }
     return s;
 }

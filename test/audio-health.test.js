@@ -424,6 +424,37 @@ const segments = (from, to, file, t0, stream, notify) => {
         const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
         assert.ok(!(store.warned && store.warned[9621]), 'the reconciled settle forgot the warned marker');
     }
+    // Timed-out send landing late (07:26): the request REJECTS (timeout) after End, and
+    // End's settle answers true (its 404 -- nothing there YET). The cleanup must stay
+    // pending while the stamp is fresh, or the late-landing row is stranded active.
+    {
+        health._reset();
+        let rejectSend;
+        const hangingRejectUpsert = async () => { await new Promise((_res, rej) => { rejectSend = rej; }); return true; };
+        const legacy = [];
+        let settles = 0;
+        const opts = { upsert: hangingRejectUpsert, legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: async () => { settles++; return true; } };
+        const run = runSilent({ id: 9631, user_id: 792, protocol: 'rtmp' }, opts);
+        await flush(); await flush();
+        assert.ok(rejectSend, 'the keyed send is in flight');
+        health.streamEnded(9631, { resolve: opts.resolve });
+        rejectSend(new Error('request timed out'));
+        await run; await flush(); await flush();
+        assert.strictEqual(legacy.length, 0, 'no legacy bell after the end');
+        let store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.pending && store.pending[792], 'the ambiguous outcome stays pending, not discarded on the temporary 404');
+        assert.ok(store.warned && store.warned[9631], 'the warned marker survives until a late write is ruled out');
+        store.sendPending[792] = Date.now() - 61000;   // window aged out: a late write can no longer land
+        fs.writeFileSync(require('../server/paths').data('audio-health-alerts.json'), JSON.stringify(store));
+        const audioPath = require.resolve('../server/streaming/audio-health');
+        delete require.cache[audioPath];
+        const aged = require('../server/streaming/audio-health');
+        await aged.drainPendingSettles({ resolve: opts.resolve });
+        await flush(); await flush();
+        store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(!(store.pending && store.pending[792]), 'after the window the settle lands and leaves the queue');
+        assert.ok(!(store.warned && store.warned[9631]), 'after the window the warned marker clears');
+    }
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
 }
