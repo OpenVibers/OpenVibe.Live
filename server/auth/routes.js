@@ -841,11 +841,12 @@ router.delete('/tokens/:id', requireAuth, async (req, res) => {
 });
 
 // ── ICE / TURN server config (public — needed by unauthenticated voice chat) ─
-// One STUN server: with TURN present, extra STUN entries only slow candidate gathering (Chrome
-// warns at five or more servers). Credentials come from server/net/turn.js: short-lived when
-// TURN_AUTH_SECRET is configured, the static pair otherwise, nothing for an unauthenticated turn: URL.
+// 12-18 (the owner: "Don't use peer to peer systems anywhere… it shouldn't show any IPs"): TURN only, no public STUN (a STUN
+// server such as Google's learns the address of everyone who asks; calls are relay-only and the media server needs no
+// STUN). Credentials come from server/net/turn.js: short-lived when TURN_AUTH_SECRET is configured, the static pair
+// otherwise, nothing for an unauthenticated turn: URL.
 router.get('/ice-servers', optionalAuth, (req, res) => {
-    const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
+    const servers = [];
     if (config.turn?.url) {
         const entries = turnEntries(config.turn.url, req.user ? `u${req.user.id}` : 'anon');
         if (entries.length) { servers.push(...entries); if (process.env.TURN_AUTH_SECRET) res.set('Cache-Control', 'private, max-age=300'); }

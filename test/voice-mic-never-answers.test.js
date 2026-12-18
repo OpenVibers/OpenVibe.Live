@@ -40,6 +40,8 @@ function run(getUserMedia) {
         MediaStream: FakeStream,
         callState: { channelId: 'public', streamId: 'public', joined: false, connecting: false, callMode: 'mic', selectedMic: 'default', selectedCam: 'default' },
         _ensureIceServers: async () => {},
+        _iceServers: [{ urls: 'turn:relay.test:3478', username: 'u', credential: 'c' }],   // relay-only calls need TURN (12-18)
+        leaveCall: () => {},
         _setConnState() {}, _setupLocalAudioProcessing() {}, _applyLocalAudioGate() {}, _updateLocalPreview() {},
         _connectCallWs() { events.socket++; },
         _callSystemMessage(m) { events.messages.push(m); },

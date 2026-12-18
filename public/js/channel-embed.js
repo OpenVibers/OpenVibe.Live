@@ -2,7 +2,11 @@
 (() => {
     const user = decodeURIComponent(location.pathname.split('/').pop()).replace(/^@/, '');
     const video = document.getElementById('video-element');
-    const safeOrigins = new Set(window.__OV_EMBED_ORIGINS || []);
+    const box = document.getElementById('video-container');
+    let origins;
+    try { origins = JSON.parse(box.getAttribute('data-ov-embed-origins')); } catch { /* malformed data cannot grant an origin */ }
+    const safeOrigins = new Set(Array.isArray(origins) ? origins : []);
+    window.OVChannelEmbedForceMuted = true;
     const allowedOrigin = (origin) => safeOrigins.has(origin) || /^https:\/\/(?:[a-z0-9-]+\.)+openvibe\.website$/.test(origin);
     let state = { live: false, muted: true, playing: false, title: '', username: user, viewers: 0 };
     let currentStreamId = null;
@@ -59,7 +63,7 @@
             video.play().catch(() => {});
         }, 1500);
     });
-    document.getElementById('video-container').addEventListener('click', (event) => {
+    box.addEventListener('click', (event) => {
         if (state.live && !event.target.closest('#gate')) setMuted(!state.muted);
     });
     const start = (stream) => {

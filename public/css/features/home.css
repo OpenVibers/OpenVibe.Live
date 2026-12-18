@@ -252,6 +252,12 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .recent-streamer-go:hover, .recent-streamer-go:focus-visible { border-color: var(--accent); color: var(--accent); }
 .pulse-fact-number { margin-top: auto; font-size: clamp(2rem, 3vw, 2.6rem); line-height: 1; font-variant-numeric: tabular-nums; }
 .pulse-fact-context { color: var(--text-secondary); font-size: .78rem; line-height: 1.35; min-height: 2.7em; }
+/* MOST DAYS LIVE (12-17, the owner screenshot): its "N of 7" is short text, so keep the number directly under the
+   name row, compact and on one caption line, while the card still stretches to the row's height like its neighbours. */
+.pulse-fact-card.is-compact { gap: 6px; }
+.pulse-fact-card.is-compact .pulse-kicker { margin-bottom: 0; }
+.pulse-fact-card.is-compact .pulse-fact-number { margin-top: 0; font-size: clamp(1.45rem, 2.2vw, 1.85rem); line-height: 1.05; }
+.pulse-fact-card.is-compact .pulse-fact-context { min-height: 0; white-space: nowrap; }
 /* 12-15: every card's number on one line across the row (a context of two lines lifted its number), and on a wide
    screen the cards share the row rather than leave its end empty; past what fits, the row scrolls as before. */
 @media (min-width: 600px) { .pulse-grid > .pulse-fact-card { flex: 1 0 230px; max-width: 340px; } }
@@ -382,9 +388,10 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
    3.5:1 on the pale hero). */
 .hero-slogan-timer {
     margin: -14px 0 22px; font-size: .75rem; letter-spacing: 0.02em;
+    line-height: 1.5; min-block-size: 1.5em;
     color: var(--text-secondary);
 }
-.hero-slogan-timer[hidden] { display: none; }
+.hero-slogan-timer[aria-hidden="true"] { visibility: hidden; }
 
 @media (max-width: 640px) {
     .hero-stats { border-radius: 14px; }

@@ -43,4 +43,7 @@ const deps = {
 const streamCardHTML = new Function(...Object.keys(deps), streamCardSrc + '\nreturn streamCardHTML;')(...Object.values(deps));
 const card = streamCardHTML({ username: 'mix_case', display_name: 'Mix_Case', title: 'Stream', id: 1, is_nsfw: true }, true);
 assert.match(card, /href="\/@mix_case"/);
-assert.match(card, /<span>Mix_Case<\/span>/);
+const { document } = require('linkedom').parseHTML(card);
+const streamer = document.querySelector('.stream-card-streamer');
+assert.equal(streamer.textContent.trim(), 'Mix_Case', 'the visible card name keeps its case and has no stray @');
+assert.equal(streamer.querySelector('span').getAttribute('title'), '@mix_case', 'the canonical handle stays in the tooltip');
