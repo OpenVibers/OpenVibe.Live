@@ -279,12 +279,16 @@ function isYouTubeLiveNotEnabledError(err) {
 }
 
 /** Fetch the account's reusable RTMP ingest/key, creating the persistent stream when none exists. */
-async function fetchYouTubeLiveIngest(accessToken) {
+async function fetchYouTubeLiveIngest(accessToken, opts = {}) {
     const headers = { Authorization: `Bearer ${accessToken}` };
     const list = await getJson('https://www.googleapis.com/youtube/v3/liveStreams?part=cdn,snippet&mine=true', headers);
     let stream = null;
     if (list.items && list.items.length) stream = list.items.find(s => s.cdn && s.cdn.ingestionType === 'rtmp') || list.items[0];
-    if (!stream) stream = await createYouTubeStream(headers);
+    if (!stream) {
+        // A provider write cannot be rolled back: check the link is still the one this request started with.
+        if (typeof opts.beforeWrite === 'function') await opts.beforeWrite();
+        stream = await createYouTubeStream(headers);
+    }
     const info = stream && stream.cdn && stream.cdn.ingestionInfo;
     if (!info || !info.streamName) throw new Error('YouTube did not return a stream key for this channel');
     return { server_url: info.ingestionAddress || 'rtmp://a.rtmp.youtube.com/live2', stream_key: info.streamName };

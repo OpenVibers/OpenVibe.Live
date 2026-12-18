@@ -35,6 +35,7 @@ const jsonRes = (body, status = 200) => ({
 });
 let ytEnabled = false, tokenCalls = 0, liveCalls = 0;
 let onLiveFetch = null;
+let ytCreateCalls = 0;
 let onTokenFetch = null;
 let ytTokenFail = false;
 let ytReason = 'liveStreamingNotEnabled';
@@ -55,6 +56,7 @@ global.fetch = async (url, opts = {}) => {
         if (!ytEnabled) return jsonRes({ error: { code: 403, message: 'The user is not enabled for live streaming.', errors: [{ message: 'The user is not enabled for live streaming.', domain: 'youtube.liveBroadcast', reason: ytReason }] } }, 403);
         if (onLiveFetch) { const hook = onLiveFetch; onLiveFetch = null; await hook(); }
         if (String(opts.method || 'GET').toUpperCase() === 'POST') {
+            ytCreateCalls++;
             return jsonRes({ id: 'yt-stream-1', cdn: { ingestionType: 'rtmp', ingestionInfo: { ingestionAddress: ytIngestUrl, streamKey: 'x', streamName: 'yt-key-abc' } } });
         }
         return jsonRes({ items: [] });
@@ -265,8 +267,10 @@ let server;
                 scope: 'https://www.googleapis.com/auth/youtube', live_status: 'not_enabled',
             });
         };
+        const createsBefore = ytCreateCalls;
         const race1 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 903, body: { destination_id: dest3.id } });
         assert.strictEqual(race1.status, 409, race1.text);
+        assert.strictEqual(ytCreateCalls, createsBefore, 'a link that changed during lookup creates no stream on the old channel');
         assert.match(race1.json.error, /changed while fetching the key/);
         const conn3After = await db.getPlatformConnection(903, 'youtube');
         assert.strictEqual(conn3After.platform_user_id, 'UC_RECONNECTED', 'the new channel stays on the connection');

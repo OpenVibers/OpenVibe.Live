@@ -837,7 +837,18 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
         let ingest = null, liveStatus = null, notice = null;
         if (platform === 'youtube') {
             try {
-                ingest = await platformOAuth.fetchYouTubeLiveIngest(token);
+                ingest = await platformOAuth.fetchYouTubeLiveIngest(token, {
+                    beforeWrite: async () => {
+                        const current = await db.getPlatformConnection(req.user.id, platform);
+                        if (!current || Number(current.id) !== Number(conn.id)
+                            || Number(current.generation) !== Number(conn.generation)
+                            || String(current.platform_user_id || '') !== String(conn.platform_user_id || '')) {
+                            const e = new Error(`The ${name} account or destination changed while fetching the key — press Retry again`);
+                            e.code = 'restream_changed';
+                            throw e;
+                        }
+                    },
+                });
             } catch (err) {
                 if (!platformOAuth.isYouTubeLiveNotEnabledError(err)) throw err;
                 liveStatus = 'not_enabled';
@@ -884,6 +895,9 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
         // "live streaming isn't enabled" showing for an enabled channel.
         return res.json({ ok: true, linked: true, live_status: null, updated: 1, destination_id: dest.id });
     } catch (err) {
+        if (err && err.code === 'restream_changed') {
+            return res.status(409).json({ error: err.message || `The ${name} account or destination changed while fetching the key — press Retry again`, code: 'restream.oauth.changed' });
+        }
         console.error(`[Restream OAuth] ${platform} retry error:`, err.message);
         return res.status(502).json({ error: oauthErrorText(platform, err && err.code, err) });
     }
