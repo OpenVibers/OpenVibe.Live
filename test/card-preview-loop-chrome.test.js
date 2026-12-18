@@ -54,7 +54,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         const s = await state();
         const expected = after.loops * duration + (s ? s.t : 0);
         assert.strictEqual(after.calls, 1, 'one preview view opened');
-        assert.ok(after.sum >= expected - 0.12, `the full loop time is counted: ${after.sum.toFixed(3)} s vs expected ~${expected.toFixed(3)} s`);
+        // The ambiguous tail before each loop's seek reset is omitted, so each loop may lose up to one timeupdate gap.
+        assert.ok(after.sum >= expected - 0.35 * after.loops - 0.12, `real loops keep counting playback: ${after.sum.toFixed(3)} s vs expected ~${expected.toFixed(3)} s`);
         assert.ok(after.sum <= expected + 0.12, `no extra time is counted: ${after.sum.toFixed(3)} s vs expected ~${expected.toFixed(3)} s`);
         // An explicit seek to zero while still playing is not a loop and must credit no unplayed tail.
         const pressedSeek = await p.evaluate(`(async () => {

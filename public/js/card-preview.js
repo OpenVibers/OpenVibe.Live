@@ -69,16 +69,6 @@
         if (creator) ref.creator = creator;
         return ref;
     }
-    /** How far the browser's played ranges reach (a real loop plays to the end; an explicit seek or stall does not). */
-    function playedEnd(video) {
-        try {
-            const p = video.played;
-            if (!p || !Number.isFinite(p.length)) return 0;
-            let end = 0;
-            for (let i = 0; i < p.length; i++) end = Math.max(end, Number(p.end(i)) || 0);
-            return end;
-        } catch { return 0; }
-    }
     /** A playing card preview is a preview view in OpenVibe's two-count store (plan views, step 3): tick played seconds. */
     function startPreviewViews(entry, video) {
         if (entry.ov) return;
@@ -96,14 +86,6 @@
         if (!Number.isFinite(dur) || dur <= 0) return false;
         const slack = Math.min(1, Math.max(0.25, dur * 0.2));
         return prev >= dur - slack && t <= slack;
-    }
-    /** Chromium's real loop emits seek events and resets currentTime to 0: that is a wrap, not a user seek. */
-    function isLoopReset(video, prev, t) {
-        if (!video.loop) return false;
-        const dur = Number(video.duration);
-        if (!Number.isFinite(dur) || dur <= 0) return false;
-        const slack = Math.min(1, Math.max(0.25, dur * 0.2));
-        return prev >= dur - slack && t <= 0.05;
     }
 
     function stop() {
@@ -171,19 +153,10 @@
         };
         video.addEventListener('seeking', () => {
             if (current !== entry) return;
-            const t = Number(video.currentTime) || 0;
-            if (entry.played && entry.ov && isLoopReset(video, entry.ovLast, t)) {
-                // Credit the loop tail only when the browser's played ranges confirm playback reached the end: an
-                // explicit seek to zero while playing or stalled never played that tail, so it credits nothing.
-                const dur = Number(video.duration) || 0;
-                const end = playedEnd(video);
-                if (dur > 0 && end >= dur - 0.005) {
-                    const tail = Math.max(0, Math.min(end, dur) - entry.ovLast);
-                    if (tail > 0) { try { entry.ov.tick(tail); } catch { /* counting is optional */ } }
-                }
-            }
+            // A loop's own seeking event is indistinguishable from an explicit seek to zero (and played ranges are
+            // cumulative across loops), so omit the ambiguous tail: the next loop counts its own played seconds.
             entry.seeking = true;
-            entry.ovLast = t;
+            entry.ovLast = Number(video.currentTime) || 0;
         });
         video.addEventListener('seeked', () => {
             if (current !== entry) return;
