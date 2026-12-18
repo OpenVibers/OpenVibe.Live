@@ -17,6 +17,7 @@ const chatReads = require('../../chat/chat-reads');
 const { requireAuth } = require('../../auth/auth');
 const { isStaff, isOwner, requireOwner } = require('../../auth/permissions');
 const cloneAudit = require('./clone-audit');
+const config = require('../../config');
 const budget = require('./budget');
 const roster = require('./roster');
 const { clearBrain } = require('./fold');
@@ -259,6 +260,41 @@ router.get('/clone-audit', requireAuth, requireOwner, async (req, res) => {
     catch { res.status(503).json({ error: 'Staff clone audit unavailable' }); }
 });
 
+// A browser account surface, not an app/API-token capability. Network JWT session auth is unchanged.
+function noticeBrowser(req, res, next) {
+    res.set('Cache-Control', 'private, no-store');
+    res.vary('Cookie');
+    res.vary('X-OV-Expected-Account');
+    const origin = req.get('Origin');
+    const localOrigin = new URL(config.baseUrl).origin;
+    const site = req.get('Sec-Fetch-Site');
+    if (req.get('Authorization') || (site && site !== 'same-origin') ||
+        (origin && origin !== localOrigin) || (req.method === 'POST' && origin !== localOrigin)) {
+        return res.status(403).json({ error: 'Open this from your Live account' });
+    }
+    next();
+}
+
+function noticeAccount(req, res, next) {
+    // The extra header matches the app's visible signed-in account; it grants nothing.
+    if (req.authSource !== 'network' || String(req.user.id) !== req.get('X-OV-Expected-Account')) {
+        return res.status(403).json({ error: 'Open this from your Live account' });
+    }
+    next();
+}
+
+router.get('/clone-notice', noticeBrowser, requireAuth, noticeAccount, async (req, res) => {
+    try { res.json({ notice: await cloneAudit.notice(req.user) }); }
+    catch { res.status(503).json({ error: 'Private notice unavailable' }); }
+});
+
+router.post('/clone-notice/dismiss', noticeBrowser, requireAuth, noticeAccount, async (req, res) => {
+    try {
+        await cloneAudit.dismiss(req.user, typeof req.body?.id === 'string' ? req.body.id : '');
+        res.sendStatus(204);
+    } catch { res.status(503).json({ error: 'Could not dismiss the notice' }); }
+});
+
 router.post('/clone', requireAuth, async (req, res) => {
     try {
         const { kind, ref } = req.body || {};
@@ -272,7 +308,7 @@ router.post('/clone', requireAuth, async (req, res) => {
             // keeps, describe other channels too).
             const self = String(u.id) === String(req.user.id);
             if (!self && isStaff(req.user)) {
-                audit = { actor: { id: req.user.id, role: req.user.role, isOwner: isOwner(req.user) }, targetId: u.id };
+                audit = { actor: { id: req.user.id, role: req.user.role, isOwner: isOwner(req.user) }, targetKind: 'user', targetId: u.id };
             }
             const wide = self || audit !== null;
             src = {
@@ -289,13 +325,16 @@ router.post('/clone', requireAuth, async (req, res) => {
             const platform = idx > 0 ? relayRef.slice(0, idx) : '';
             const username = idx > 0 ? relayRef.slice(idx + 1) : '';
             if (!platform || !username) return res.status(400).json({ error: 'Bad relay ref' });
-            // A relay handle cannot establish an immutable target or a Network recipient. Even for
-            // staff, use the existing channel-only policy rather than use site-wide history by name.
+            // Keep the preexisting staff relay scope. A relay handle is a history lookup,
+            // not a verified recipient: the corresponding audit explicitly stays unresolved.
+            const wide = isStaff(req.user);
+            if (wide) audit = { actor: { id: req.user.id, role: req.user.role, isOwner: isOwner(req.user) }, targetKind: 'relay' };
             src = {
                 kind: 'relay', ref: `${platform}:${username}`,
                 displayName: username,
-                insight: null,
-                samples: (await chatReads.channelSamples(req.user.id, { relay: { platform, rawUsername: username }, limit: 30 })) || [],
+                insight: wide ? await require('../../chat/insight-client').getRelay(platform, username) : null,
+                samples: wide ? ((await chatReads.relayHistory(platform, username, { limit: 30 }))?.messages || [])
+                    : (await chatReads.channelSamples(req.user.id, { relay: { platform, rawUsername: username }, limit: 30 })) || [],
             };
         } else {
             return res.status(400).json({ error: 'kind must be user or relay' });

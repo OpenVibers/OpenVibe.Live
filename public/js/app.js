@@ -843,7 +843,6 @@ function _quietNetworkCheck() {
     (document.body || document.documentElement).appendChild(frame);
     timer = setTimeout(done, 4000);
 }
-/** "Switch account": drop this site's session, keep openvibe.network's, open the account chooser. */
 /** Switch account: OpenVibe.Network's chooser (every account this browser holds), back here as the one chosen. Nothing
  *  is signed out first, so closing the chooser keeps this session. */
 function switchAccount() {
@@ -866,9 +865,6 @@ function logout() {
     currentUser = null;
     onAuthChange();
     if (typeof destroyCall === 'function') destroyCall();
-    /* destroyCanvasPage lived in js/canvas.js, which index.html has not loaded since canvas moved
-       to OpenVibe.Games — so this guard has been permanently false. Removed rather than left as a
-       line that looks like cleanup and never runs. */
     // Clear notification bell
     if (window.OpenVibeNotifications) OpenVibeNotifications.setToken(null);
     const bellMount = document.getElementById('openvibe-bell-mount');
@@ -927,6 +923,12 @@ function onAuthChange() {
     _planTokenRefresh();   // the navbar's token stays live from here on
     // The navbar's wallet chips (Shared 4.170+). Sign-in must never stop here, whatever navbar a page has.
     if (currentUser && window.OpenVibeNavbar && typeof window.OpenVibeNavbar.refreshWallet === 'function') window.OpenVibeNavbar.refreshWallet();
+    if (window.LiveStaffCloneNotice) {
+        window.LiveStaffCloneNotice.sync(currentUser?.id);
+    } else if (currentUser && window.ov?.loadScript) {
+        Promise.resolve(window.ov.loadScript('/js/staff-clone-notice.js'))
+            .then(() => window.LiveStaffCloneNotice?.sync(currentUser?.id)).catch(() => {});
+    }
     // Older notification links point at a Live DM route. Keep the reader here in the Dock.
     if (currentUser && new URLSearchParams(location.search).has('dm')) {
         const params = new URLSearchParams(location.search);
