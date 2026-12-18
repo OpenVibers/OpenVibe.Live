@@ -636,6 +636,34 @@ const path = require('path');
     row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9622');
     assert.strictEqual(Number(row.ai_viewer_count), 0, 'the disabled channel records no AI viewers');
 
+    // A stale refresh whose kill-switch await resolves after a newer worker took the stream must not stop the newer worker.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9626, 950, ?, 'AI viewers stale kill refresh', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+    db.getLiveStreamsByUserId = async () => [];
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    roster.ensureRoster = async () => bots.slice(0, 1);
+    const staleW = mkWorker(9626, bots.slice(0, 1));
+    const newerW = mkWorker(9626, bots.slice(0, 1));
+    engine.workers.set(9626, staleW);
+    const origKill = engine._killSwitch;
+    let releaseKill = null, killCalls = 0;
+    engine._killSwitch = async () => {
+        killCalls++;
+        if (killCalls === 1) return await new Promise((resolve) => { releaseKill = () => resolve(true); });
+        return false;
+    };
+    const staleRefresh = engine.applyConfigForUser(950);
+    for (let i = 0; i < 50 && !releaseKill; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseKill, 'the refresh is awaiting the kill-switch read');
+    engine.workers.set(9626, newerW);   // a newer worker now owns the stream
+    releaseKill();
+    await staleRefresh;
+    assert.strictEqual(engine.workers.get(9626), newerW, 'the stale kill result did not stop the newer worker');
+    assert.strictEqual(newerW.stopped, false);
+    engine._killSwitch = origKill;
+    engine.workers.delete(9626);
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;

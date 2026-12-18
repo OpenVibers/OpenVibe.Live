@@ -324,7 +324,13 @@ class AiViewersEngineV3 {
         for (const [sid, w] of [...this.workers]) {
             if (w.userId !== uid) continue;
             if (this.configGenerations.get(uid) !== generation) return;
-            if (!cfg.enabled || (await this._killSwitch()) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) { this.stopForStream(sid); continue; }
+            const killed = await this._killSwitch();
+            if (this.configGenerations.get(uid) !== generation) return;
+            if (!cfg.enabled || killed || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
+                if (this.workers.get(sid) !== w || w.stopped) continue;   // a stale refresh never stops a newer worker
+                this.stopForStream(sid);
+                continue;
+            }
             if (this.configGenerations.get(uid) !== generation) return;
             let nextBots = w.bots;
             try { nextBots = await roster.ensureRoster(userId, settings.roster_size); } catch { /* keep current roster */ }
