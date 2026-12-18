@@ -1929,6 +1929,23 @@ class BroadcastServer extends EventEmitter {
         return this.clients.size;
     }
 
+    /**
+     * A deploy that restarts ingest tells every live studio now (plan-continuity-1217, until the separate ingest service
+     * lands): the page reconnects in a moment instead of waiting out its backoff, and the stream continues as a new
+     * part of the same broadcast. Viewers keep their own reconnect path; only a broadcaster socket gets this frame.
+     */
+    announceRestart({ reconnectInMs = 500, graceMs = RESUME_GRACE_MS } = {}) {
+        const wait = Number.isFinite(Number(reconnectInMs)) ? Math.min(3000, Math.max(250, Math.round(Number(reconnectInMs)))) : 500;
+        const hold = Number.isFinite(Number(graceMs)) ? Math.max(RESUME_GRACE_MS, Math.round(Number(graceMs))) : RESUME_GRACE_MS;
+        const message = { type: 'server-restarting', reconnectInMs: wait, graceMs: hold };
+        let sent = 0;
+        for (const [ws, info] of this.clients) {
+            if (!info || info.role !== 'broadcaster') continue;
+            if (this.safeSend(ws, message)) sent++;
+        }
+        return sent;
+    }
+
     close() {
         if (this.wss) {
             if (this.heartbeatInterval) {

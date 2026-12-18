@@ -209,6 +209,9 @@ const stopper = gracefulStop({
         () => { require('./streaming/live-events').closeAll(); },
     ],
     beforeDrain: async () => {
+        // A deploy that restarts ingest announces itself to every live studio first: the page reconnects at once
+        // instead of waiting out its backoff, and the same broadcast continues as a new part (plan-continuity-1217).
+        try { broadcastServer.announceRestart({ reconnectInMs: 500 }); } catch { /* */ }
         // Small delay to let the message reach clients before closing sockets
         await new Promise((resolve) => setTimeout(resolve, 300));
         try { restreamManager.stopViewerCountPolling(); } catch { /* */ }

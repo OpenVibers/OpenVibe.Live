@@ -5151,6 +5151,8 @@ function connectSignaling(streamId) {
         console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
         _goLiveMarkOnce('signal', streamId);
         ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
+        ss._serverRestartAt = 0;
+        ss._serverRestartReconnectMs = 0;
         const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
         if (_bcGap != null) ss._bcDropAt = null;
         try {
@@ -5215,15 +5217,17 @@ function connectSignaling(streamId) {
         if (broadcastState.streams.has(streamId) && ss.streamData) {
             if (!ss._bcDropAt) ss._bcDropAt = Date.now();
             try { _bcHealthDrop(ss); } catch { /* optional */ }
-            const delay = ss.signalingReconnectDelay;
-            // At most 15 s between tries: the server keeps the stream live for five minutes.
-            ss.signalingReconnectDelay = Math.min(ss.signalingReconnectDelay * 1.5, 15000);
-            console.log(`[Broadcast] Reconnecting signaling for stream ${streamId} in ${Math.round(delay)}ms`);
+            // A server that announced an update first (a deploy) reconnects us as soon as it is back; only an
+            // unannounced drop pays the normal backoff (up to 15 s, the server holds the stream for five minutes).
+            const restartDelay = _bcServerRestartReconnectDelay(ss);
+            const delay = restartDelay != null ? restartDelay : ss.signalingReconnectDelay;
+            if (restartDelay == null) ss.signalingReconnectDelay = Math.min(ss.signalingReconnectDelay * 1.5, 15000);
+            console.log(`[Broadcast] ${restartDelay != null ? 'Server update' : 'Reconnecting'} signaling for stream ${streamId} in ${Math.round(delay)}ms`);
             if (broadcastState.activeStreamId === streamId) {
                 // Reconnecting, not dead — the server keeps the stream live during a grace
                 // window, so show "Connecting…" rather than a scary "Disconnected".
                 updateBroadcastStatus('checking');
-                toast('Server disconnected — reconnecting...', 'warning');
+                toast(restartDelay != null ? 'Server update — reconnecting...' : 'Server disconnected — reconnecting...', restartDelay != null ? 'info' : 'warning');
             }
             ss.signalingReconnectTimer = setTimeout(() => {
                 ss.signalingReconnectTimer = null;
@@ -5888,6 +5892,11 @@ async function handleSignalingMessage(streamId, msg) {
             if (msg.iceServers && Array.isArray(msg.iceServers)) {
                 ss._serverIceServers = msg.iceServers;
             }
+            break;
+        case 'server-restarting':
+            // A deploy announced itself: the next close reconnects right away, keeping this broadcast.
+            _bcServerRestarting(ss, msg);
+            if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
             break;
         case 'error': toast(msg.message || 'Broadcast error', 'error'); break;
         // 11-17 (Maticus streamed 16 minutes not knowing the server could not record): the server says when it cannot
@@ -6673,6 +6682,27 @@ document.addEventListener('visibilitychange', () => {
         .catch((err) => console.warn('[Broadcast] Resume after background failed:', err.message))
         .finally(() => { _bcResuming = null; _bcSessionChanged(); });
 });
+
+/* A deploy that restarts ingest announces itself on the studio's signalling socket (plan-continuity-1217): remember
+   when it said so, and reconnect in a quick, rising few hundred ms until the new process answers. An unannounced
+   drop (a crash, a lost network) keeps the normal 3 s -> 15 s backoff. */
+const BC_SERVER_RESTART_MS = 60000;
+function _bcServerRestarting(ss, msg, now = Date.now()) {
+    if (!ss) return;
+    const raw = Number(msg && msg.reconnectInMs);
+    const wait = Number.isFinite(raw) ? Math.min(3000, Math.max(250, Math.round(raw))) : 500;
+    ss._serverRestartAt = now;
+    ss._serverRestartReconnectMs = wait;
+    ss.signalingReconnectDelay = 3000;
+}
+/** The next reconnect delay for an announced server update, or null when no fresh announcement applies. */
+function _bcServerRestartReconnectDelay(ss, now = Date.now()) {
+    if (!ss || !ss._serverRestartAt || now - ss._serverRestartAt > BC_SERVER_RESTART_MS) return null;
+    const raw = Number(ss._serverRestartReconnectMs);
+    const delay = Number.isFinite(raw) ? Math.min(3000, Math.max(250, Math.round(raw))) : 500;
+    ss._serverRestartReconnectMs = Math.min(3000, Math.round(delay * 1.5));
+    return delay;
+}
 
 /* The network came back (Wi-Fi to cellular, a tunnel, a router restart): every live stream's signalling socket
    reconnects now instead of waiting out a backoff that grew while the network was gone (plan L23 R1). The server
