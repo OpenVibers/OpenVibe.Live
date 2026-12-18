@@ -106,6 +106,7 @@
   ".hero-net a",
   ".hero-net b",
   ".hero-net a:hover",
+  ".hero-net a:focus-visible",
   ".hero-net .hn-here",
   ".hero-net .hn-here::before",
   ".hero-net .hn-more"

@@ -2147,13 +2147,27 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .dvr-progress-wrap {
     width: 100%; padding: 8px 12px;
     cursor: pointer;
+    display: flex; align-items: center; gap: 8px;
 }
 .dvr-progress-bar {
     position: relative;
+    flex: 1 1 auto; min-width: 0;
     height: 4px; background: rgba(255,255,255,0.2);
     border-radius: 2px; overflow: visible;
     transition: height var(--ov-dur-2, 0.15s);
 }
+/* Share at this moment (plan-dvr §1/§4): a small link button at the end of the bar, copying the page URL with ?t=<ISO>. */
+.dvr-share-btn {
+    flex: none; width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center;
+    border: 0; border-radius: 50%; cursor: pointer; color: rgba(255,255,255,.86); background: rgba(255,255,255,.12);
+    font-size: 12px; line-height: 1; transition: background-color var(--ov-dur-1, 0.12s) ease, color var(--ov-dur-1, 0.12s) ease;
+}
+.dvr-share-btn[hidden] { display: none; }
+.dvr-share-btn:hover { background: rgba(255,255,255,.22); color: #fff; }
+.dvr-share-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.dvr-share-btn.is-copied { background: color-mix(in srgb, var(--accent, #3b82f6) 70%, transparent); color: #fff; }
+.dvr-share-btn:disabled, .dvr-share-btn.is-unavailable { opacity: .55; cursor: not-allowed; }
+@media (pointer: coarse) { .dvr-share-btn { width: 32px; height: 32px; } }
 .dvr-progress-fill {
     height: 100%; background: #e53e3e;
     border-radius: 2px; width: 100%;
