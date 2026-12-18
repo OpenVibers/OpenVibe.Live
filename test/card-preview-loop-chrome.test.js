@@ -56,7 +56,18 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.strictEqual(after.calls, 1, 'one preview view opened');
         assert.ok(after.sum >= expected - 0.12, `the full loop time is counted: ${after.sum.toFixed(3)} s vs expected ~${expected.toFixed(3)} s`);
         assert.ok(after.sum <= expected + 0.12, `no extra time is counted: ${after.sum.toFixed(3)} s vs expected ~${expected.toFixed(3)} s`);
-        // An explicit seek from near the end to exactly zero is not a loop and must credit no unplayed tail.
+        // An explicit seek to zero while still playing is not a loop and must credit no unplayed tail.
+        const pressedSeek = await p.evaluate(`(async () => {
+            const v = document.querySelector('.card-preview');
+            await new Promise((r) => { const chk = () => { if (v.currentTime > v.duration - 0.6 && v.currentTime < v.duration - 0.4) r(); else requestAnimationFrame(chk); }; chk(); });
+            await new Promise((r) => setTimeout(r, 160));
+            const before = window.__ticks.reduce((a, b) => a + b, 0);
+            v.currentTime = 0;
+            await new Promise((r) => setTimeout(r, 60));
+            return { before, sum: window.__ticks.reduce((a, b) => a + b, 0) };
+        })()`);
+        assert.ok(pressedSeek.sum - pressedSeek.before < 0.18, `an explicit seek to zero while playing credits no unplayed tail (${(pressedSeek.sum - pressedSeek.before).toFixed(3)} s)`);
+        // An explicit seek from near the end to exactly zero after pausing is not a loop either.
         const seekBefore = await until(async () => {
             const cur = await state();
             return cur && cur.t > cur.d - 0.25 && cur.t < cur.d - 0.02 ? cur : null;

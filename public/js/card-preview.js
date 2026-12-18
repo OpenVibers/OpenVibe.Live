@@ -69,7 +69,16 @@
         if (creator) ref.creator = creator;
         return ref;
     }
-    const wallNow = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
+    /** How far the browser's played ranges reach (a real loop plays to the end; an explicit seek or stall does not). */
+    function playedEnd(video) {
+        try {
+            const p = video.played;
+            if (!p || !Number.isFinite(p.length)) return 0;
+            let end = 0;
+            for (let i = 0; i < p.length; i++) end = Math.max(end, Number(p.end(i)) || 0);
+            return end;
+        } catch { return 0; }
+    }
     /** A playing card preview is a preview view in OpenVibe's two-count store (plan views, step 3): tick played seconds. */
     function startPreviewViews(entry, video) {
         if (entry.ov) return;
@@ -79,7 +88,6 @@
         const dur = Number(video.duration);
         entry.ov = api.preview(ref, Number.isFinite(dur) && dur > 0 ? dur : undefined);
         entry.ovLast = Number(video.currentTime) || 0;
-        entry.ovWall = wallNow();
     }
     /** Only a looping preview jumping from near its end to near its start wrapped; a seek or HLS reset did not play. */
     function isLoopWrap(video, prev, t) {
@@ -145,7 +153,7 @@
                 if (video.duration) bar.style.setProperty('--p', String(Math.min(1, video.currentTime / video.duration)));
             });
         }
-        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0, ovWall: 0, seeking: false, played: false };
+        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0, seeking: false, played: false };
         current = entry;
         video.addEventListener('playing', () => {
             if (current !== entry) return;
@@ -160,22 +168,22 @@
         const seekReset = () => {
             if (current !== entry) return;
             entry.ovLast = Number(video.currentTime) || 0;
-            entry.ovWall = wallNow();
         };
         video.addEventListener('seeking', () => {
             if (current !== entry) return;
             const t = Number(video.currentTime) || 0;
             if (entry.played && entry.ov && isLoopReset(video, entry.ovLast, t)) {
-                // Count only the real playing time since the last timeupdate (bounded by the unplayed tail), never the
-                // remaining tail for an explicit seek: a loop played to the end, a seek may jump from anywhere.
-                const unplayed = Math.max(0, (Number(video.duration) || 0) - entry.ovLast);
-                const elapsed = video.paused ? 0 : Math.max(0, (wallNow() - entry.ovWall) / 1000);
-                const tail = Math.min(unplayed, elapsed);
-                if (tail > 0) { try { entry.ov.tick(tail); } catch { /* counting is optional */ } }
+                // Credit the loop tail only when the browser's played ranges confirm playback reached the end: an
+                // explicit seek to zero while playing or stalled never played that tail, so it credits nothing.
+                const dur = Number(video.duration) || 0;
+                const end = playedEnd(video);
+                if (dur > 0 && end >= dur - 0.005) {
+                    const tail = Math.max(0, Math.min(end, dur) - entry.ovLast);
+                    if (tail > 0) { try { entry.ov.tick(tail); } catch { /* counting is optional */ } }
+                }
             }
             entry.seeking = true;
             entry.ovLast = t;
-            entry.ovWall = wallNow();
         });
         video.addEventListener('seeked', () => {
             if (current !== entry) return;
@@ -186,16 +194,11 @@
             if (current !== entry || !entry.played) return;   // a pre-play timeupdate never opens a preview view
             if (!entry.ov) { startPreviewViews(entry, video); if (!entry.ov) return; }
             const t = Number(video.currentTime) || 0;
-            if (video.seeking || entry.seeking) {
-                entry.ovLast = t;
-                entry.ovWall = wallNow();
-                return;
-            }
+            if (video.seeking || entry.seeking) { entry.ovLast = t; return; }
             let delta = t - entry.ovLast;
             if (delta < 0) delta = isLoopWrap(video, entry.ovLast, t) ? t : 0;
             else if (delta > 2) delta = 0;                         // a forward seek without seek events, not played time
             entry.ovLast = t;
-            entry.ovWall = wallNow();
             if (delta > 0) { try { entry.ov.tick(delta); } catch { /* counting is optional */ } }
         });
         video.addEventListener('error', () => { if (current === entry) stop(); }, { once: true });
