@@ -319,7 +319,7 @@ async function channelPage(req, res) {
             }
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
-            try { liveStream.server_clip = !!recorder.getActiveRecording(liveStream.id); } catch { liveStream.server_clip = false; }
+            try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
             await attachPips(liveStream);
             delete liveStream.stream_key;
             delete liveStream.managed_stream_key;
@@ -834,7 +834,7 @@ router.get('/channel/:username/live', async (req, res) => {
             }
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
-            try { liveStream.server_clip = !!recorder.getActiveRecording(liveStream.id); } catch { liveStream.server_clip = false; }
+            try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
             delete liveStream.stream_key;
             delete liveStream.managed_stream_key;
         }
