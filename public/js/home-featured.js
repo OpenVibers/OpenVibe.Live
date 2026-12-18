@@ -541,10 +541,45 @@
         if (chatActive()) scheduleChat(0);
     }
 
+    // Same-stream identity updates leave the player, chat and link nodes in place.
+    function updateIdentity(s, fresh = false) {
+        const who = s.display_name || s.username || 'the streamer';
+        const handle = s.username ? `@${s.username}` : '';
+        const slot = s.managed_stream_slug || s.managed_stream_id || null;
+        const chan = typeof channelPath === 'function' ? channelPath(s.username, slot) : (s.username ? `/@${encodeURIComponent(s.username)}` : '/');
+        const decoration = typeof _ovNameAttr === 'function' ? _ovNameAttr({ subject: s.creator_subject_id, username: s.username }) : '';
+        const refreshDecoration = fresh || decoration !== st.nameDecoration;
+        st.nameDecoration = decoration;
+        for (const oldName of st.el.querySelectorAll('.hf-who .hf-name')) {
+            let name = oldName;
+            if (refreshDecoration) {
+                // Shared can add decorations next to the bold name. Replace just that name on an identity
+                // mapping change, so delayed work for the old identity cannot decorate the current one.
+                const template = document.createElement('template');
+                template.innerHTML = `<b class="hf-name"${decoration}><span></span></b>`;
+                name = template.content.firstElementChild;
+                const textId = oldName.firstElementChild.id;
+                if (textId) name.firstElementChild.id = textId;
+                for (let prior = oldName.previousElementSibling; prior?.matches('.ov-hat, .ov-badge'); prior = oldName.previousElementSibling) prior.remove();
+                oldName.replaceWith(name);
+            }
+            if (name.firstElementChild.textContent !== who) name.firstElementChild.textContent = who;
+            if (handle) name.title = handle;
+            else name.removeAttribute('title');
+        }
+        for (const link of st.el.querySelectorAll('.hf-media-link, .hf-head .hf-who, .hf-livechat, .hf-watch')) {
+            if (link.getAttribute('href') !== chan) link.setAttribute('href', chan);
+        }
+        $('.hf-media-link').setAttribute('aria-label', `Watch ${s.title || 'the stream'} with ${who}`);
+        const say = $('.hf-say-text');
+        const action = `Open chat with ${who}`;
+        if (say.textContent !== action) say.textContent = action;
+        if (refreshDecoration && typeof homeDecorateNames === 'function') homeDecorateNames(st.el);
+    }
+
     // ── Render ─────────────────────────────────────────────────────────────────
     function render(d) {
         const s = d.stream;
-        const chan = typeof channelPath === 'function' ? channelPath(s.username, s.managed_stream_slug || s.managed_stream_id || null) : `/@${s.username}`;
         const viewers = Number(s.total_viewer_count || s.viewer_count || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
         const canPlay = !constrained() && (s.protocol === 'rtmp' || s.protocol === 'jsmpeg');
@@ -553,16 +588,12 @@
         const inferred = s.ai_category && s.ai_category === s.category;
         const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
-        // 12-18 (the owner on stream cards: "the @ is dumb here"): a person is their name; the @handle is the tooltip.
-        const who = s.display_name || s.username || 'them';
-        const nameAttr = typeof _ovNameAttr === 'function' ? _ovNameAttr(s) : '';
-        const nameHtml = `<b${nameAttr}${s.username ? ` title="@${escText(s.username)}"` : ''}>${escText(s.display_name || s.username || '')}</b>`;
         st.lastData = d;
         st.el.innerHTML = `
             <div class="hf" data-stream-id="${escText(s.id)}"${labelAttr}>
                 <div class="hf-media">
                     ${s.thumbnail_url ? `<div class="hf-poster" style="background-image:url('${escText(s.thumbnail_url)}')"></div>` : ''}
-                    <a class="hf-media-link" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')" aria-label="Watch ${escText(s.title || 'the stream')} with ${escText(s.display_name || s.username)}"></a>
+                    <a class="hf-media-link"></a>
                     <div class="hf-top">
                         <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
                         <span class="hf-viewers" title="Watching now"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}</span>
@@ -577,7 +608,7 @@
                         <h3 class="hf-title">${escText(s.title || 'Untitled Stream')}</h3>
                         <span class="hf-who">
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
-                            ${nameHtml}
+                            <b class="hf-name"><span></span></b>
                             ${typeof _catChipHtml === 'function' ? _catChipHtml(s.category, inferred, 'hf-tag') : (s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : '')}
                             ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </span>
@@ -587,25 +618,31 @@
                 <div class="hf-panel">
                     <div class="hf-head">
                         <h3 class="hf-title">${escText(s.title || 'Untitled Stream')}</h3>
-                        <a class="hf-who" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')">
+                        <a class="hf-who" aria-labelledby="hf-featured-name">
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
-                            ${nameHtml}
+                            <b class="hf-name"><span id="hf-featured-name"></span></b>
                             ${s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : ''}
                             ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </a>
                         ${labelChips}
                     </div>
-                    <a class="hf-livechat" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')" aria-label="Open channel chat for ${escText(s.display_name || s.username || 'the stream')}">
+                    <a class="hf-livechat" aria-labelledby="hf-featured-chat-action">
                         <span class="hf-lc-head"><span class="hf-lc-pulse" aria-hidden="true"></span>Live chat</span>
                         <ul class="hf-livechat-list" aria-label="Live chat preview"></ul>
-                        <span class="hf-say"><span class="hf-say-text">Open chat with ${escText(who)}</span><span class="hf-say-go" aria-hidden="true"><i data-ov-icon="arrow-right"></i></span></span>
+                        <span class="hf-say"><span class="hf-say-text" id="hf-featured-chat-action"></span><span class="hf-say-go" aria-hidden="true"><i data-ov-icon="arrow-right"></i></span></span>
                     </a>
                     <div class="hf-actions">
-                        <a class="hf-watch" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')"><i data-ov-icon="play" aria-hidden="true"></i> Watch &amp; chat</a>
+                        <a class="hf-watch"><i data-ov-icon="play" aria-hidden="true"></i> Watch &amp; chat</a>
                         <button type="button" class="hf-next" title="The next live stream" hidden><i data-ov-icon="fast-forward" aria-hidden="true"></i> Next <small></small></button>
                     </div>
                 </div>
             </div>`;
+        updateIdentity(s, true);
+        for (const link of st.el.querySelectorAll('.hf-media-link, .hf-head .hf-who, .hf-livechat, .hf-watch')) {
+            link.addEventListener('click', (event) => {
+                if (typeof handleLinkClick === 'function') handleLinkClick(event, event.currentTarget.getAttribute('href'));
+            });
+        }
         $('.hf-hide').addEventListener('click', () => setOff(true));
         const sound = $('.hf-sound');
         if (sound) sound.addEventListener('click', () => {
@@ -680,6 +717,7 @@
         const v = $('.hf-viewers');
         if (v) v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${Number(s.total_viewer_count || s.viewer_count || 0).toLocaleString()}`;
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
+        updateIdentity(s);
         updateNowLine(d);
         if (st.player && st.player.video === undefined && s.thumbnail_url && st.current) st.current.thumbnail_url = s.thumbnail_url;
         if (d.stream) {

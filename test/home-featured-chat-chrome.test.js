@@ -8,6 +8,8 @@
 //   - a stream with no chat yet shows "No messages yet." instead of an empty box, and what is happening is
 //     said once (the Right now line), never again over the chat (12-18);
 //   - polling every 5 s brings a new message in, sliding in (is-new), only while the card is visible;
+//   - a real server-side rename on the same stream refreshes both labelled names, current links and
+//     the accessible chat action without replacing the preview, chat list or focused link;
 //   - no username is cut with "…", each name sits on its own line above its message with a chat dot, the oldest
 //     messages fade at the top of the chat text only (never the video), and nothing overflows sideways.
 // Fixture: the restored-drill boot of the real server (crawl.boot) with a seeded live stream; featuredChat.recent is
@@ -26,6 +28,9 @@ let calls = 0;
 // against the 5 s poll.
 let chatPhase = 0;
 const M = (id, name, color, badges, text) => ({ id, name, color, badges, text, timestamp: '2026-12-17T10:00:00.000Z' });
+const SUBJECT = 'usr_01MA0000000000000000000001';
+const OLD_PATH = '/@featcarol/robot';
+const NEW_PATH = '/@robotcarol/robot';
 const LONG_NAME = 'anon2172100000000000000000000000';
 const NEWEST_NAME = 'anon2172199999999999999999999999';
 const FIRST = [
@@ -44,7 +49,10 @@ const SEED = `(async () => {
     await db.createUser({ username: 'featcarol', email: 'featcarol@example.test', password_hash: 'x', display_name: 'Feat Carol', stream_key: 'featcarol'.padEnd(32, '0') });
     const user = await db.get('SELECT id FROM users WHERE username = ?', ['featcarol']);
     await db.ensureChannel(user.id);
-    const created = await db.createStream({ user_id: user.id, title: 'Building things live', category: 'irl', protocol: 'rtmp' });
+    const channel = await db.getChannelByUserId(user.id);
+    const slot = await db.createManagedStream({ user_id: user.id, channel_id: channel.id, slug: 'robot', title: 'Robot', stream_key: 'robotfixture'.padEnd(32, '0') });
+    await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', ?, ?)", [user.id, '9182', ${JSON.stringify(SUBJECT)}]);
+    const created = await db.createStream({ user_id: user.id, managed_stream_id: Number(slot.lastInsertRowid), title: 'Building things live', category: 'irl', protocol: 'webrtc' });
     const streamId = Number(created.lastInsertRowid);
     await db.run('UPDATE streams SET ai_overview_short = ? WHERE id = ?', ['Building a small robot and answering questions from chat.', streamId]);
     return { userId: Number(user.id), streamId };
@@ -58,12 +66,16 @@ const SEED = `(async () => {
         const seeded = await crawl.seed(tmp, SEED, { NODE_ENV: 'test' });
         assert.ok(seeded && seeded.streamId, 'seeded a live stream fixture');
         // Chrome must connect to its DevTools socket before LIVE_DRILL's outbound guards are installed.
-        browser = await h.launch({ tmpDir: browserTmp });
+        browser = await h.launch({ tmpDir: browserTmp, args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
         const srv = await crawl.boot(tmp);
         const featured = await srv.request('GET', '/api/home/featured', { timeoutMs: 15000 });
         assert.strictEqual(featured.status, 200, featured.text.slice(0, 300));
         const featuredJson = JSON.parse(featured.text);
         assert.strictEqual(Number(featuredJson.stream && featuredJson.stream.id), seeded.streamId, 'the real featured API picks the seeded live stream');
+        assert.strictEqual(featuredJson.stream.creator_subject_id, SUBJECT, 'the route supplies the linked creator subject');
+        assert.strictEqual(featuredJson.stream.managed_stream_slug, 'robot');
+        const db = require('../server/db/database');
+        const rename = (username, displayName) => db.run('UPDATE users SET username = ?, display_name = ? WHERE id = ?', [username, displayName, seeded.userId]);
         // Fixture chat on the real endpoint: phase 0 empty, then the last six, then one fresh line. The test advances
         // the phase after observing each state and nudges the page's visible-tab poll, so timing cannot skip a state.
         const featuredChat = require('../server/home/featured-chat');
@@ -76,8 +88,17 @@ const SEED = `(async () => {
         for (const width of [1280, 390]) {
             calls = 0;
             chatPhase = 0;
+            await rename('featcarol', 'Feat Carol');
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height: width <= 860 ? 1100 : 900 });
+            // Drive the existing 30 s pin poll deterministically without replacing its handler or API.
+            await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+                const interval = window.setInterval.bind(window);
+                window.setInterval = (fn, ms, ...args) => {
+                    if (ms === 30000 && String(fn).includes('void load()')) window.refreshFeaturedFixture = fn;
+                    return interval(fn, ms, ...args);
+                };
+            })()` });
             await p.goto(`${srv.base}/`, { maxMs: 20000 });
 
             // The real home page is on screen: its own hero/navbar and Live Now header exist, then the featured card.
@@ -142,7 +163,7 @@ const SEED = `(async () => {
             assert.strictEqual(state.malText, '<img src=x onerror=alert(1)>', `${width}: markup is text`);
             assert.strictEqual(state.malImages, 0, `${width}: no element was injected`);
             assert.strictEqual(state.junk, 0);
-            assert.strictEqual(state.href, '/@featcarol', `${width}: the preview opens the channel`);
+            assert.strictEqual(state.href, OLD_PATH, `${width}: the preview opens the channel`);
             assert.strictEqual(state.visible, 3, `${width}: the newest 3 lines (12-18: desktop too, so the panel stays the height of the picture)`);
             if (width <= 860) assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a phone shows the newest three');
             else assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a computer shows the newest three too (12-18)');
@@ -244,9 +265,57 @@ const SEED = `(async () => {
             assert.ok(nr.left >= lr.left - 1 && nr.right <= lr.right + 1 && nr.top >= lr.top - 1 && nr.bottom <= lr.bottom + 1, `${width}: full newest username stays inside the visible chat list (${JSON.stringify({ lr, nr })})`);
             assert.ok(tr.left >= lr.left - 1 && tr.right <= lr.right + 1 && tr.top >= lr.top - 1 && tr.bottom <= lr.bottom + 1, `${width}: newest wrapped message stays inside the visible chat list`);
             assert.ok(await p.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"), `${width}: no horizontal overflow after the new line`);
+            const identity = () => p.evaluate(`(() => {
+                const names = [...document.querySelectorAll('.hf-who .hf-name')];
+                const links = [...document.querySelectorAll('.hf-media-link, .hf-head .hf-who, .hf-livechat, .hf-watch')];
+                return {
+                    names: names.map(n => [n.firstElementChild.textContent, n.title, n.dataset.ovSubject, n.dataset.ovUser || null]),
+                    hrefs: links.map(n => n.getAttribute('href')),
+                    mediaLabel: links[0].getAttribute('aria-label'),
+                    chatLabel: document.querySelector('.hf-say-text').textContent,
+                };
+            })()`);
+            const chatAccessibleName = async () => {
+                const { root } = await p.send('DOM.getDocument');
+                const { nodeId } = await p.send('DOM.querySelector', { nodeId: root.nodeId, selector: '.hf-livechat' });
+                const { nodes } = await p.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
+                return nodes.find(node => node.role?.value === 'link')?.name?.value;
+            };
+            const assertIdentity = async (name, handle, href) => {
+                const actual = await identity();
+                assert.deepStrictEqual(actual.names, [[name, '@' + handle, SUBJECT, null], [name, '@' + handle, SUBJECT, null]], `${width}: both visible names use the linked subject and canonical tooltip`);
+                assert.deepStrictEqual(actual.hrefs, Array(4).fill(href), `${width}: all four links keep the current slot path`);
+                assert.strictEqual(actual.mediaLabel, `Watch Building things live with ${name}`);
+                assert.strictEqual(actual.chatLabel, `Open chat with ${name}`);
+                assert.strictEqual(await chatAccessibleName(), actual.chatLabel, `${width}: Chrome exposes the same label as the visible chat action`);
+            };
+            await assertIdentity('Feat Carol', 'featcarol', OLD_PATH);
+            await p.evaluate(`(() => {
+                const nodes = ['.hf', '.hf-frame', '.hf-livechat-list', '.hf-livechat', '.hf-head .hf-name']
+                    .map(sel => document.querySelector(sel));
+                window.featuredIdentityNodes = nodes;
+                nodes[3].focus();
+            })()`);
+            await rename('robotcarol', 'Robot Carol');
+            const pinned = await srv.request('GET', `/api/home/featured?current=${seeded.streamId}`);
+            assert.strictEqual(pinned.status, 200, pinned.text);
+            const pinnedStream = JSON.parse(pinned.text).stream;
+            assert.deepStrictEqual([Number(pinnedStream.id), pinnedStream.username, pinnedStream.display_name, pinnedStream.creator_subject_id],
+                [seeded.streamId, 'robotcarol', 'Robot Carol', SUBJECT], 'a real pinned route reads the same stream with the new identity');
+            await p.evaluate('window.refreshFeaturedFixture()');
+            await h.eventually(() => assertIdentity('Robot Carol', 'robotcarol', NEW_PATH), { timeout: 8000 });
+            const retained = await p.evaluate(`(() => {
+                const selectors = ['.hf', '.hf-frame', '.hf-livechat-list', '.hf-livechat', '.hf-head .hf-name'];
+                const nodes = window.featuredIdentityNodes;
+                return nodes.every((node, i) => node && node === document.querySelector(selectors[i])) && document.activeElement === nodes[3];
+            })()`);
+            assert.ok(retained, `${width}: identical mounted preview, name decoration, chat and focused link after rename`);
             // The restored drill has no external network: CORS/CSP/player console noise from Network/Events/Media is
             // expected; there must be no uncaught exception in the page's own scripts.
             assert.deepStrictEqual(p.state.errors.filter((e) => e.source === 'exception'), [], `${width}: no uncaught page exceptions`);
+            await p.evaluate('document.querySelector(".hf-livechat").click()');
+            await h.eventually(async () => assert.strictEqual(await p.evaluate('location.pathname'), NEW_PATH), { timeout: 8000 });
+            console.log(`home-featured-chat-chrome: ${width}px real pinned rename, same nodes/focus, Chrome accessible label, and new channel navigation`);
             await p.close();
             await context.dispose();
         }
