@@ -69,14 +69,16 @@ async function _networkBody(payload, verb) {
  * Pass `network_user_id` instead of `user_id` to skip translation.
  */
 async function _pushNotification(payload) {
-    if (!payload) return;
+    if (!payload) return false;
     const body = await _networkBody(payload, 'notification');
-    if (!body) return;
-    _post('/internal/notifications/push', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' })
-        .then(r => { if (r && !r.ok) console.warn(`[Notify] Push failed: ${r.status}`); })
-        .catch(err => console.warn('[Notify] Push error:', err.message));
+    if (!body) return false;
+    try {
+        const r = await _post('/internal/notifications/push', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' });
+        if (r && !r.ok) console.warn(`[Notify] Push failed: ${r.status}`);
+        return Boolean(r && r.ok);   // false = not delivered (callers gating a cooldown must see it, 03:10)
+    } catch (err) { console.warn('[Notify] Push error:', err.message); return false; }
 }
-function pushNotification(payload) { _pushNotification(payload).catch(err => console.warn('[Notify] Push error:', err.message)); }
+function pushNotification(payload) { return _pushNotification(payload).catch(err => { console.warn('[Notify] Push error:', err.message); return false; }); }
 
 /**
  * Keyed notifications (M28; network.notification-upsert-request@1): the same (recipient, key) is ONE

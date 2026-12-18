@@ -58,6 +58,10 @@ function markSent(userId, at) {
 }
 function noteWarned(streamId, userId, at) { loadSent().warned[streamId] = { user_id: userId, at }; persistSent(); }
 function forgetWarned(streamId) { const w = loadSent().warned; if (w[streamId] !== undefined || w[Number(streamId)] !== undefined) { delete w[streamId]; delete w[Number(streamId)]; persistSent(); } }
+function warnedHasUser(userId) { return Object.values(loadSent().warned).some((w) => w && w.user_id === userId); }
+/** One keyed row per streamer: settling it forgets EVERY warned slot of theirs, or a
+ *  sibling's stale entry would settle an already-resolved (or a future) row again. */
+function forgetWarnedForUser(userId) { const w = loadSent().warned; let changed = false; for (const k of Object.keys(w)) if (w[k] && w[k].user_id === userId) { delete w[k]; changed = true; } if (changed) persistSent(); }
 /** Another live stream of the same streamer still carries the told alert: settling this
  * stream's row would silence the warning the other stream still needs (02:47). */
 function otherToldStream(userId, exceptId) {
@@ -178,7 +182,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
                 // keyed row: settling it here would clear their warning (02:47).
                 if (!otherToldStream(s.user_id, stream.id)) {
                     try { sendResolve({ user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() }); } catch { /* */ }
-                    forgetWarned(stream.id);
+                    forgetWarnedForUser(s.user_id);
                 }
             }
         }
@@ -223,10 +227,15 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         try { attempt = sendUpsert(payload); } catch (err) { attempt = Promise.reject(err); }
         Promise.resolve(attempt).then((r) => {
             if (r === false) {
+                let lr;
                 try {
-                    (legacyNotify || ((p) => require('../utils/notify').pushNotification(p)))(
+                    lr = (legacyNotify || ((p) => require('../utils/notify').pushNotification(p)))(
                         { user_id: payload.user_id, type: payload.type, title: payload.title, message: payload.message, url: payload.url });
                 } catch { unburn(); return; }
+                // The legacy path is delivery too (03:10): when BOTH paths fail the
+                // cooldown must not burn -- a returned false or a rejection re-arms.
+                Promise.resolve(lr).then((ok) => { if (ok === false) unburn(); else noteWarned(stream.id, stream.user_id, at); }, () => unburn()).catch(() => {});
+                return;
             }
             noteWarned(stream.id, stream.user_id, at);
         }, () => unburn()).catch(() => {});
@@ -246,11 +255,18 @@ function streamEnded(streamId, { resolve = null } = {}) {
         // Restarted since the warning: the persisted warned map still settles the row.
         const w = loadSent().warned[streamId] || loadSent().warned[Number(streamId)];
         if (!w) return false;
-        if (!otherToldStream(w.user_id, streamId)) { settle(w.user_id); forgetWarned(streamId); }
+        if (!otherToldStream(w.user_id, streamId)) { settle(w.user_id); forgetWarnedForUser(w.user_id); }
         return true;
     }
-    if (s.told && !otherToldStream(s.user_id, streamId)) { settle(s.user_id); forgetWarned(streamId); }
+    const userId = s.user_id;
+    const hadWarn = s.told || !!(loadSent().warned[streamId] || loadSent().warned[Number(streamId)]);
     state.delete(Number(streamId)); state.delete(streamId);
+    // Settle at the LAST end (03:10): a sibling silenced into the cooldown (alerted, not
+    // told) still leans on this user's one row. Ending the told slot first keeps its
+    // warned entry as the pending-settle marker; ending the last slot settles from it.
+    // Settling at neither end left the alert standing forever.
+    const siblingAlerted = [...state.values()].some((o) => o.user_id === userId && o.alerted);
+    if (!siblingAlerted && (hadWarn || warnedHasUser(userId))) { settle(userId); forgetWarnedForUser(userId); }
     return true;
 }
 

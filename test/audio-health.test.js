@@ -146,8 +146,29 @@ const segments = (from, to, file, t0, stream, notify) => {
         await silentRun({ id: 9202, user_id: 701, protocol: 'rtmp' }, opts, t0 + 120000);
         assert.ok(attempts >= 3, 'the failed delivery did not burn the 6 h cooldown');
     }
-    // Overlapping slots: ending one stream must not settle the row the other still needs;
-    // a restart still settles it from the persisted warned map.
+    // Both delivery paths failing burns nothing (03:10): keyed false + legacy false re-arms.
+    {
+        health._reset();
+        let attempts = 0;
+        const opts = { upsert: async () => { attempts++; return false; }, legacyNotify: async () => false, resolve: resolveLog };
+        await silentRun({ id: 9251, user_id: 702, protocol: 'rtmp' }, opts, t0);
+        for (let i = 8; i <= 14; i++) health.noteSegment({ id: 9251, user_id: 702, protocol: 'rtmp' }, { path: silent, endedAtMs: t0 + i * 10000 }, opts);
+        await flush();
+        assert.ok(attempts >= 2, `keyed+legacy both failing re-arms the episode (got ${attempts} attempts)`);
+        await silentRun({ id: 9252, user_id: 702, protocol: 'rtmp' }, opts, t0 + 120000);
+        assert.ok(attempts >= 3, 'neither failure burned the 6 h cooldown');
+    }
+    {
+        health._reset();
+        let attempts = 0;
+        const opts = { upsert: async () => { attempts++; return false; }, legacyNotify: async () => { throw new Error('legacy down'); }, resolve: resolveLog };
+        await silentRun({ id: 9261, user_id: 703, protocol: 'rtmp' }, opts, t0);
+        await silentRun({ id: 9262, user_id: 703, protocol: 'rtmp' }, opts, t0 + 120000);
+        assert.ok(attempts >= 2, 'a rejecting legacy path also re-arms (no burned cooldown)');
+    }
+    // Overlapping slots (03:10): ending one stream must not settle the row the other still
+    // needs, and ending the LAST one settles it -- in either order. A restart still settles
+    // from the persisted warned map.
     {
         health._reset();
         const okUpsert = async () => true;
@@ -157,10 +178,30 @@ const segments = (from, to, file, t0, stream, notify) => {
         assert.strictEqual(health.streamEnded(9301, { resolve: resolveLog }), true);
         assert.strictEqual(resolved.length, beforeOverlap, 'ending one slot does not settle the row while the other slot is still alerted');
         assert.strictEqual(health.streamEnded(9302, { resolve: resolveLog }), true);
-        assert.strictEqual(resolved.length, beforeOverlap, 'the last in-memory slot settles via the persisted warning next (restart path below)');
+        assert.strictEqual(resolved.length, beforeOverlap + 1, 'the last slot\'s end settles the row at once');
+        assert.strictEqual(health.streamEnded(9301, { resolve: resolveLog }), false, 'nothing left to settle afterwards');
+        assert.strictEqual(resolved.length, beforeOverlap + 1);
+    }
+    {
+        health._reset();
+        const okUpsert = async () => true;
+        await silentRun({ id: 9401, user_id: 778, protocol: 'rtmp' }, { upsert: okUpsert, resolve: resolveLog }, t0);
+        await silentRun({ id: 9402, user_id: 778, protocol: 'rtmp' }, { upsert: okUpsert, resolve: resolveLog }, t0);
+        const beforeRev = resolved.length;
+        assert.strictEqual(health.streamEnded(9402, { resolve: resolveLog }), true);
+        assert.strictEqual(resolved.length, beforeRev, 'ending the cooldown-silenced slot first settles nothing yet');
+        assert.strictEqual(health.streamEnded(9401, { resolve: resolveLog }), true);
+        assert.strictEqual(resolved.length, beforeRev + 1, 'then the told slot\'s end settles the row');
+    }
+    {
+        health._reset();
+        const okUpsert = async () => true;
+        await silentRun({ id: 9501, user_id: 779, protocol: 'rtmp' }, { upsert: okUpsert, resolve: resolveLog }, t0);
         health._reset();   // restart: in-memory state gone, persisted warned map remains
-        assert.strictEqual(health.streamEnded(9301, { resolve: resolveLog }), true, 'a restarted process still settles from the persisted warning');
-        assert.strictEqual(resolved.length, beforeOverlap + 1, 'the row settles once, at the last slot');
+        const beforeRestart = resolved.length;
+        assert.strictEqual(health.streamEnded(9501, { resolve: resolveLog }), true, 'a restarted process still settles from the persisted warning');
+        assert.strictEqual(resolved.length, beforeRestart + 1, 'the row settles once');
+        assert.strictEqual(health.streamEnded(9501, { resolve: resolveLog }), false, 'and not again');
     }
 
 } finally {
