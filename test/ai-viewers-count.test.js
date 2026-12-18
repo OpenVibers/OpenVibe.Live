@@ -687,6 +687,65 @@ const path = require('path');
     row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = ?', [9627]);
     assert.strictEqual(Number(row.ai_viewer_count), 0, 'the stopped stream keeps a zero AI count');
 
+    // A delayed startup whose startup wait is followed by a global Kill must not arm timers or reach a provider fold.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9628, 950, ?, 'AI viewers startup kill race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    engine.channelControl.delete(950);
+    let killedNow = false, scheduled = 0, foldCalls = 0, startupWorker = null;
+    engine._killSwitch = async () => killedNow;
+    const prevLog = poster.log;
+    poster.log = async (w, ev) => {
+        if (ev && ev.event === 'info' && /engine v3 started/.test(String(ev.reason || ''))) killedNow = true;
+    };
+    const prevSchedule = engine._scheduleTick;
+    engine._scheduleTick = () => { scheduled++; };
+    const prevFold = engine._fold;
+    engine._fold = async () => { foldCalls++; };
+    const prevSync = engine._syncAiViewerCount;
+    engine._syncAiViewerCount = (w) => { startupWorker = w; return prevSync.call(engine, w); };
+    await engine.startForStream({ id: 9628, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    engine._syncAiViewerCount = prevSync;
+    assert.ok(startupWorker, 'the startup registered and reached its waits');
+    assert.strictEqual(engine.workers.has(9628), false, 'the killed startup leaves no worker');
+    assert.strictEqual(scheduled, 0, 'the killed startup schedules no tick');
+    assert.strictEqual(startupWorker.foldTimer, null, 'the killed startup arms no fold timer');
+    assert.strictEqual(foldCalls, 0, 'the killed startup reaches no provider-facing fold');
+    poster.log = prevLog; engine._scheduleTick = prevSchedule; engine._fold = prevFold;
+    engine._killSwitch = origKill;
+
+    // A delayed kill-switch result from an old tick must not stop the replacement worker that now owns the stream.
+    const oldTickW = mkWorker(9629, bots.slice(0, 1));
+    const replacementW = mkWorker(9629, bots.slice(0, 1));
+    engine.workers.set(9629, oldTickW);
+    let releaseOldKill = null;
+    engine._killSwitch = () => new Promise((resolve) => { releaseOldKill = () => resolve(true); });
+    const oldTick = engine._tick(oldTickW);
+    for (let i = 0; i < 50 && !releaseOldKill; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseOldKill, 'the old tick is awaiting the kill switch');
+    oldTickW.stopped = true;
+    engine.workers.set(9629, replacementW);
+    releaseOldKill();
+    await oldTick;
+    assert.strictEqual(engine.workers.get(9629), replacementW, 'the delayed old tick leaves the replacement worker in place');
+    assert.strictEqual(replacementW.stopped, false, 'the replacement worker was not stopped');
+    assert.strictEqual(scheduled, 0, 'the old tick schedules no tick for a worker it no longer owns');
+    engine.workers.delete(9629);
+    engine._killSwitch = origKill;
+
+    // After global Kill the fold timer path and stop path never reach the provider-facing fold.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9630, 950, ?, 'AI viewers killed fold', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    const killedFoldWorker = mkWorker(9630, bots.slice(0, 1));
+    engine.workers.set(9630, killedFoldWorker);
+    engine._killSwitch = async () => true;
+    foldCalls = 0;
+    engine._fold = async () => { foldCalls++; };
+    await engine._foldIfCurrent(killedFoldWorker);
+    assert.strictEqual(engine.workers.has(9630), false, 'the killed fold path stops the worker');
+    assert.strictEqual(foldCalls, 0, 'the killed fold path calls no provider-facing fold');
+    engine._killSwitch = origKill;
+    engine._fold = async () => {};
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;

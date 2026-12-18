@@ -131,6 +131,23 @@ class AiViewersEngineV3 {
     workerForUser(userId) { for (const w of this.workers.values()) if (w.userId === userId) return w; return null; }
 
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
+    /** The global Kill switch, failing closed if its setting cannot be read. */
+    async _killActive() { try { return await this._killSwitch(); } catch { return true; } }
+    /** Whether this exact worker still owns its stream slot. */
+    _isCurrent(w) { return !!w && !w.stopped && this.workers.get(w.streamId) === w; }
+    /** Stop only the worker we still own (a delayed old result never stops a replacement). */
+    async _stopOwn(w, opts = {}) {
+        if (!this._isCurrent(w)) return;
+        await this.stopForStream(w.streamId, { ...opts, expected: w });
+    }
+    /** Recheck ownership and Kill after an await; stop our own worker without folding if globally killed. */
+    async _stillOwned(w) {
+        if (!this._isCurrent(w)) return false;
+        const killed = await this._killActive();
+        if (!this._isCurrent(w)) return false;
+        if (killed) { await this._stopOwn(w, { fold: false }); return false; }
+        return true;
+    }
 
     // ── Lifecycle ─────────────────────────────────────────────
     _rosterSig(bots) {
@@ -236,6 +253,8 @@ class AiViewersEngineV3 {
                 try { liveNow = await db.getStreamById(stream.id); } catch { return; }
                 if (!liveNow || !(liveNow.is_live === true || Number(liveNow.is_live) === 1) || liveNow.ended_at) return;
                 if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
+                if (await this._killActive()) return;
+                if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
                 full = liveNow;
                 const pausedNow = this._pausedNow(stream.user_id, confirmSettings);
                 const { cfg } = snap;
@@ -267,13 +286,17 @@ class AiViewersEngineV3 {
                 this.workers.set(stream.id, worker);
                 if (pausedNow && worker.scheduler) worker.scheduler.clear();
                 await this._syncAiViewerCount(worker);
-                // A stop during the initial count write invalidates this startup: never arm timers for a dead worker.
-                if (worker.stopped || this.workers.get(stream.id) !== worker) return;
+                // A stop or global Kill during the initial count write invalidates this startup: never arm timers for a dead worker.
+                if (!this._isCurrent(worker)) return;
+                if (await this._killActive()) { await this._stopOwn(worker, { fold: false }); return; }
+                if (!this._isCurrent(worker)) return;
                 // The peek above may have answered Live's mirror while Chat's cache was cold; refresh the
                 // cursor from Chat before the first tick (4 s away) so it cannot replay lines from earlier.
-                chatReads.channelMaxId(stream.user_id).then((id) => { if (!worker.stopped) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
+                chatReads.channelMaxId(stream.user_id).then((id) => { if (this._isCurrent(worker)) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
                 await poster.log(worker, { event: 'info', reason: `engine v3 started — ${bots.length} viewer(s), ${settings.activity} activity, director every ${settings.director_interval_sec}s` });
-                if (worker.stopped || this.workers.get(stream.id) !== worker) return;
+                if (!this._isCurrent(worker)) return;
+                if (await this._killActive()) { await this._stopOwn(worker, { fold: false }); return; }
+                if (!this._isCurrent(worker)) return;
                 console.log(`[AI-Viewers v3] started for stream ${stream.id} (user ${stream.user_id}, ${bots.length} bots)`);
                 this._scheduleTick(worker, 4000);
                 this._armFoldTimer(worker);
@@ -282,14 +305,15 @@ class AiViewersEngineV3 {
         } catch (e) { console.warn('[AI-Viewers v3] start failed:', e.message); }
     }
 
-    async stopForStream(streamId) {
+    async stopForStream(streamId, { fold = true, expected = null } = {}) {
         const sid = Number(streamId);
+        const w = this.workers.get(streamId);
+        if (expected && w !== expected) return;   // a stale stop never invalidates a newer worker's stream
         // Ending a stream invalidates any startup still awaiting a snapshot/roster: its fence no longer matches, so it
         // cannot register a worker or write a nonzero count after the stop.
         this.startFences.set(sid, (this.startFences.get(sid) || 0) + 1);
         const waiting = this.waiting.get(streamId);
         if (waiting) waiting();
-        const w = this.workers.get(streamId);
         if (!w) return;
         w.stopped = true;
         if (w.tickTimer) { clearTimeout(w.tickTimer); w.tickTimer = null; }
@@ -298,7 +322,8 @@ class AiViewersEngineV3 {
         this.workers.delete(streamId);
         await this._queueAiCount(streamId, () => 0, w.generation);
         try { await db.closeAllAiViewerThreads(w.userId); } catch { /* */ }
-        this._fold(w).catch(() => {});
+        // A global Kill suppresses the provider-facing memory fold; no provider call may follow Kill.
+        if (fold && !await this._killActive()) this._fold(w, { requireCurrent: false }).catch(() => {});
         await poster.log(w, { event: 'info', reason: `stopped — ${w.stats.lines} line(s), ${w.stats.ticks} pass(es), $${w.stats.cost.toFixed(4)}` });
         console.log(`[AI-Viewers v3] stopped for stream ${streamId}`);
     }
@@ -331,7 +356,7 @@ class AiViewersEngineV3 {
             if (this.configGenerations.get(uid) !== generation) return;
             if (!cfg.enabled || killed || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
                 if (this.workers.get(sid) !== w || w.stopped) continue;   // a stale refresh never stops a newer worker
-                this.stopForStream(sid);
+                await this.stopForStream(sid, { expected: w, fold: !killed });
                 continue;
             }
             if (this.configGenerations.get(uid) !== generation) return;
@@ -348,6 +373,8 @@ class AiViewersEngineV3 {
             w.cfg = cfg; w.settings = commitSettings; w.paused = pausedAtCommit; w.bots = nextBots;
             await this._syncAiViewerCount(w);
             if (this.workers.get(sid) !== w || w.stopped) continue;   // a stop during the count write wins
+            if (await this._killActive()) { await this._stopOwn(w, { fold: false }); continue; }
+            if (this.workers.get(sid) !== w || w.stopped) continue;
             w.stable = null;  // prefix inputs may have changed
             this._armFoldTimer(w);
             await poster.log(w, { event: 'info', reason: 'settings applied' });
@@ -481,15 +508,25 @@ class AiViewersEngineV3 {
 
     // ── Director loop ────────────────────────────────────────
     _armFoldTimer(w) {
-        if (!w || w.stopped || this.workers.get(w.streamId) !== w) return;
+        if (!this._isCurrent(w)) return;
         if (w.foldTimer) clearInterval(w.foldTimer);
-        w.foldTimer = setInterval(() => {
-            if (w.stopped || this.workers.get(w.streamId) !== w) { clearInterval(w.foldTimer); w.foldTimer = null; return; }
-            this._fold(w).catch(() => {});
-        }, Math.max(3, w.settings && w.settings.memory_fold_min || 3) * 60000);
+        w.foldTimer = setInterval(() => { this._foldIfCurrent(w).catch(() => {}); }, Math.max(3, w.settings && w.settings.memory_fold_min || 3) * 60000);
+    }
+    async _foldIfCurrent(w) {
+        if (!this._isCurrent(w)) {
+            if (w && w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = null; }
+            return;
+        }
+        if (await this._killActive()) {
+            if (this._isCurrent(w)) await this._stopOwn(w, { fold: false });
+            else if (w && w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = null; }
+            return;
+        }
+        if (!this._isCurrent(w)) return;
+        await this._fold(w);
     }
     _scheduleTick(w, delayMs) {
-        if (w.stopped) return;
+        if (!this._isCurrent(w)) return;
         const at = Date.now() + Math.max(250, delayMs);
         if (w.tickTimer && w.nextTickAt <= at) return;         // an earlier tick is already armed
         if (w.tickTimer) clearTimeout(w.tickTimer);
@@ -508,15 +545,21 @@ class AiViewersEngineV3 {
     async _providerFor(w) { return w.cfg.use_shared_key ? null : (await budget.byoProvider(w.cfg) || { none: true }); }
 
     async _tick(w) {
-        if (w.stopped || w.ticking) return;
+        if (!this._isCurrent(w) || w.ticking) return;
         w.ticking = true;
         const s = w.settings;
         try {
-            if (await this._killSwitch()) { this.stopForStream(w.streamId); return; }
-            try { w.stream = await db.getStreamById(w.streamId) || w.stream; } catch { /* */ }
-            if (!w.stream || !w.stream.is_live) { this.stopForStream(w.streamId); return; }
+            const killedAtStart = await this._killActive();
+            if (!this._isCurrent(w)) return;   // a delayed old tick never stops a replacement worker
+            if (killedAtStart) { await this._stopOwn(w, { fold: false }); return; }
+            let freshStream = null;
+            try { freshStream = await db.getStreamById(w.streamId); } catch { /* */ }
+            if (!this._isCurrent(w)) return;
+            if (freshStream) w.stream = freshStream;
+            if (!w.stream || !w.stream.is_live) { await this._stopOwn(w); return; }
             const hardIntents = w.intents.filter(i => !i.soft);
             const st = await budget.status(w.userId);
+            if (!await this._stillOwned(w)) return;
             w.mode = st.mode;
             const quiet = settingsMod.isQuietNow(s);
             if (w.paused || (quiet && !(s.quiet_allow_replies && hardIntents.length)) || st.mode === 'silent' || !st.active) {
@@ -529,16 +572,19 @@ class AiViewersEngineV3 {
 
             // Vision: look at the screen through the shared memory pipeline when it is stale.
             await this._maybeVision(w, hardIntents.length > 0);
+            if (!await this._stillOwned(w)) return;
 
             const bots = this.activeBots(w);
             if (!bots.length) { this._logSkip(w, 'all viewers muted'); return; }
             const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
+            if (!await this._stillOwned(w)) return;
             const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
             const tail = await context.volatileTail({
                 userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
                 botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
                 intents: w.intents.slice(0, 5), mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
             });
+            if (!await this._stillOwned(w)) return;
             const awaiting = tail.threads.some(t => t.awaiting);
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
@@ -552,16 +598,21 @@ class AiViewersEngineV3 {
             if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
 
             const consumed = w.intents.splice(0, w.intents.length);
+            if (!await this._stillOwned(w)) return;
+            const provider = await this._providerFor(w);
+            if (!await this._stillOwned(w)) return;
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
-                provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`,
+                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`,
             });
+            if (!await this._stillOwned(w)) return;
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
             if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); w.intents.unshift(...consumed.filter(i => !i.soft)); return; }
             w.stats.cost += res.cost || 0;
             const accepted = await this._acceptPlan(w, res.plan, bots, consumed);
+            if (!await this._stillOwned(w)) return;
             await poster.log(w, {
                 event: 'tick', reason: res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`),
                 text: accepted ? res.plan.lines.slice(0, accepted).map(l => `${l.bot} to ${l.target}${l.reply_to ? '@' + l.reply_to : ''}`).join(', ') : null,
@@ -571,7 +622,10 @@ class AiViewersEngineV3 {
             try { await db.closeStaleAiViewerThreads(w.userId, s.thread_idle_close_sec, s.max_thread_turns); } catch { /* */ }
         } finally {
             w.ticking = false;
-            if (!w.stopped) this._scheduleTick(w, this._cadenceMs(w));
+            if (this._isCurrent(w)) {
+                if (await this._killActive()) await this._stopOwn(w, { fold: false });
+                else if (this._isCurrent(w)) this._scheduleTick(w, this._cadenceMs(w));
+            }
         }
     }
 
@@ -705,9 +759,15 @@ class AiViewersEngineV3 {
     }
 
     // ── Memory fold ──────────────────────────────────────────
-    async _fold(w) {
+    async _fold(w, { requireCurrent = true } = {}) {
         try {
-            const r = await fold.foldAll(w, { provider: await this._providerFor(w) });
+            if (!w) return;
+            if (requireCurrent && !this._isCurrent(w)) return;
+            if (await this._killActive()) return;   // no provider-facing fold after global Kill
+            const provider = await this._providerFor(w);
+            if (requireCurrent && !this._isCurrent(w)) return;
+            if (await this._killActive()) return;
+            const r = await fold.foldAll(w, { provider });
             if (r) { w.stats.cost += r.cost || 0; await poster.log(w, { event: 'fold', reason: `memory updated for ${r.updated} viewer(s)`, tokens_in: r.usage && r.usage.input, tokens_cached: r.usage && r.usage.cached, tokens_out: r.usage && r.usage.output, cost_usd: r.cost, model: r.model });
                 for (let i = 0; i < w.bots.length; i++) { const fresh = await db.getChannelAiBot(w.bots[i].id); if (fresh) w.bots[i] = fresh; }
                 w.stable = null;
