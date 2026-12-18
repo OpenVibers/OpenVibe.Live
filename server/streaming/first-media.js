@@ -105,9 +105,11 @@ function watchSfuProducer(roomId, producer) {
 /**
  * Observe the publisher before its stream is known. A real packet followed by an immediate disconnect is evidence
  * even if stream setup is still awaiting the database. Refusing the publisher discards any unbound evidence.
+ * The recording gate tracks picture separately: an audio stamp is not evidence a camera has started.
  */
-function watchRtmpSession(nms, sessionId) {
-    const idle = { bind() {}, forget() {} };
+function watchRtmpSession(nms, sessionId, { trackPicture = false } = {}) {
+    const idle = { bind() {}, forget() {}, isCurrent: () => false, recordingReady: () => false,
+        waitForPicture: async () => 'gone' };
     const key = String(sessionId);
     if (watching.has(key)) return idle; // NMS does not accept another publish until the current one unpublishes.
     const session = nms?.getSession?.(sessionId);
@@ -116,11 +118,21 @@ function watchRtmpSession(nms, sessionId) {
     let id = 0;
     let sent = false;
     let closedEvidence = false;
+    let picture = trackPicture ? 'pending' : 'off';
+    let pictureTimer, picturePromise, resolvePicture;
     let socket = session.socket;
     let release;
     const unwatch = () => {
         release?.();
         release = null;
+    };
+    const finishPicture = (state) => {
+        if (picture !== 'pending') return;
+        picture = state;
+        clearTimeout(pictureTimer);
+        resolvePicture?.(state);
+        resolvePicture = null;
+        if (sent || closedEvidence) unwatch();
     };
     const detach = () => {
         unwatch();
@@ -130,10 +142,11 @@ function watchRtmpSession(nms, sessionId) {
     };
     const closeEvidence = () => {
         closedEvidence = true;
-        unwatch();
+        if (picture !== 'pending') unwatch();
         clearTimeout(expiry);
     };
     const forget = () => {
+        finishPicture('gone');
         closeEvidence();
         detach();
     };
@@ -143,14 +156,20 @@ function watchRtmpSession(nms, sessionId) {
         return note(id);
     };
     const end = () => {
+        finishPicture('gone');
         if (sent) detach(); // A later bind may use this closure, not the socket's new active publication.
         else forget();
     };
-    release = watchRtmpMediaPayload(session, () => {
+    release = watchRtmpMediaPayload(session, (kind) => {
+        if (kind === 'video') finishPicture('video');
+        if (sent || closedEvidence) return;
         sent = true;
-        unwatch();
+        if (picture !== 'pending') unwatch();
         if (id) void stamp();
     });
+    const isCurrent = () => watching.get(key) === entry && nms.getSession(sessionId) === session
+        && session.isPublishing && session.publishStreamPath === entry.streamPath
+        && session.publishStreamId === entry.messageStreamId;
     const entry = {
         bind(streamId) {
             if (closedEvidence || id) return;
@@ -161,7 +180,19 @@ function watchRtmpSession(nms, sessionId) {
         },
         forget,
         end,
+        isCurrent,
+        recordingReady: () => isCurrent() && (picture === 'video' || picture === 'timeout'),
+        waitForPicture(timeoutMs) {
+            if (!isCurrent()) return Promise.resolve('gone');
+            if (picture !== 'pending') return Promise.resolve(picture);
+            if (!picturePromise) picturePromise = new Promise((resolve) => {
+                resolvePicture = resolve;
+                pictureTimer = setTimeout(() => finishPicture('timeout'), timeoutMs);
+            });
+            return picturePromise;
+        },
         streamPath: session.publishStreamPath,
+        messageStreamId: session.publishStreamId,
     };
     const expiry = setTimeout(closeEvidence, RTMP_EVIDENCE_WAIT_MS).unref();
     watching.set(key, entry);

@@ -27,19 +27,23 @@ const RTMP_HEARTBEAT_INTERVAL_MS = 30000; // Refresh live stream timestamp while
 const RECORD_WAIT_VIDEO_MS = 20000;        // how long the recording waits for the publisher's first video
 
 /**
- * Wait until the publishing session has sent video (node-media-server sets videoCodec on its first video packet).
- * Media's ffmpeg maps only the streams it sees in its first seconds, and an OBS whose encoder starts late sends audio
- * first: 8 of iZoR_One's 13 recordings (2026-10-08..18) were audio only while the stream had a picture. Resolves
- * 'video', 'timeout' (an audio-only stream still records) or 'gone' (the publisher left).
+ * Ask Media to pull as soon as this publisher has sent a picture, without the old fixed delay or codec polling.
+ * A sequence header can set NMS's videoCodec before any picture; Media still has its own setup and pull latency.
+ * Resolves 'video' | 'timeout' | 'gone' | 'none' (recording off for the stream) | 'failed'; never rejects.
  */
-async function waitForVideo(nms, sessionId, { timeoutMs = RECORD_WAIT_VIDEO_MS, stepMs = 250 } = {}) {
-    const until = Date.now() + timeoutMs;
-    for (;;) {
-        const session = nms.getSession(sessionId);
-        if (!session) return 'gone';
-        if (session.videoCodec) return 'video';
-        if (Date.now() >= until) return 'timeout';
-        await new Promise((resolve) => setTimeout(resolve, stepMs));
+async function startRecordingAtFirstVideo({ publisher, streamId, streamKey }) {
+    try {
+        const seen = await publisher.waitForPicture(RECORD_WAIT_VIDEO_MS);
+        if (!publisher.recordingReady()) return 'gone';
+        if (seen === 'timeout') console.log(`[RTMP] No video from stream ${streamId} after ${RECORD_WAIT_VIDEO_MS / 1000} s: recording what it sends`);
+        const mode = await db.resolveStreamRecordingMode(await db.getStreamById(streamId));
+        if (!publisher.recordingReady()) return 'gone';
+        if (mode === 'none') return 'none';
+        await recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode, stillWanted: publisher.recordingReady });
+        return seen;
+    } catch (e) {
+        console.warn(`[RTMP] recording start for stream ${streamId} failed: ${e.message}`);
+        return 'failed';
     }
 }
 
@@ -136,7 +140,7 @@ class RTMPServer extends EventEmitter {
             // What this publisher sends, watched from its first moment: setting its stream up below takes several
             // database calls, and a publisher that sends its first packets and disconnects in that time is still a
             // stream that had media (first-media.js keeps what it sent until the stream is known).
-            const publisher = require('./first-media').watchRtmpSession(this.nms, id);
+            const publisher = require('./first-media').watchRtmpSession(this.nms, id, { trackPicture: true });
             const refuse = () => {
                 publisher.forget();
                 const session = this.nms.getSession(id);
@@ -236,6 +240,8 @@ class RTMPServer extends EventEmitter {
 
             // Ensure heartbeat is always set (for stale-stream cleanup)
             await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ?', [streamId]);
+            // The disconnected publisher can still stamp its first media, but does not own a live slot or start.
+            if (!publisher.isCurrent()) return;
 
             // A throw inside a timer is an uncaught exception, and the process exits on those — one
             // "database is locked" here would drop every live stream, not just this one.
@@ -251,30 +257,20 @@ class RTMPServer extends EventEmitter {
                 sessionId: id,
                 connectedAt: new Date().toISOString(),
                 heartbeatTimer,
+                recordingReady: publisher.recordingReady,
             });
             console.log(`[RTMP] Stream started: ${resolvedUser.username} (stream ${streamId})`);
 
             // Emit event for restream auto-start
             this.emit('publish', { streamId, userId: resolvedUser.id, streamKey });
 
+            // Start the recorder independently of the go-live notification.
+            void startRecordingAtFirstVideo({ publisher, streamId, streamKey });
+
             // Discord webhook notification (fire-and-forget)
             const stream = db.getStreamById ? await db.getStreamById(streamId) : { id: streamId, title: `${resolvedUser.display_name}'s Stream` };
             // Followers hear it from Network (live.stream.started via Events); the page banner comes from live-events.
             try { require('./live-events').announceGoLive(stream || { id: streamId }, resolvedUser); } catch { /* */ }
-
-            // Start server-side VOD recording via FFmpeg: 2 s for NMS to register the stream, then once the first
-            // video has arrived (waitForVideo), so Media's ffmpeg sees the picture as well as the sound.
-            setTimeout(async () => {
-                try {
-                    const seen = await waitForVideo(this.nms, id);
-                    if (seen === 'gone') return;
-                    if (seen === 'timeout') console.log(`[RTMP] No video from stream ${streamId} after ${RECORD_WAIT_VIDEO_MS / 1000} s: recording what it sends`);
-                    const mode = await db.resolveStreamRecordingMode(await db.getStreamById(streamId));
-                    if (mode !== 'none') {
-                        recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode });
-                    }
-                } catch (e) { console.warn(`[RTMP] recording start for stream ${streamId} failed: ${e.message}`); }
-            }, 2000);
         });
 
         this.nms.on('donePublish', async (id, streamPath, args) => {
@@ -286,7 +282,7 @@ class RTMPServer extends EventEmitter {
 
             const info = this.activeStreams.get(streamKey);
 
-            if (info) {
+            if (info?.sessionId === id) {
                 // Stop VOD recording first (SIGINT → FFmpeg writes trailer → finalize)
                 recorder.stopRecording(info.streamId);
 
@@ -304,7 +300,7 @@ class RTMPServer extends EventEmitter {
                 this.resumeGrace.hold(streamKey, { streamId: info.streamId, userId: info.userId, streamKey });
                 console.log(`[RTMP] Publisher left stream ${info.streamId} (${maskKey(streamKey)}): kept ${Math.round(RTMP_RESUME_GRACE_MS / 1000)} s for a reconnect`);
             } else {
-                console.log(`[RTMP] donePublish received for unknown stream key: ${maskKey(streamKey)}`);
+                console.log(`[RTMP] donePublish received for inactive publisher: ${maskKey(streamKey)}`);
             }
         });
 
