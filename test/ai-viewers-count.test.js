@@ -427,6 +427,44 @@ const path = require('path');
         engine.channelControl.delete(950);
     }
 
+    // A newer owner save must survive a refresh that happens while an earlier command's count write is still pending:
+    // reconcile with the fresh saved settings, not the worker's older runtime.
+    {
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (9609, 950, ?, 'AI viewers owner save refresh race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] }; };
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        roster.ensureRoster = async () => bots.slice(0, 2);
+        const ownerW = mkWorker(9609, bots.slice(0, 2));
+        engine.workers.set(9609, ownerW);
+        await engine._syncAiViewerCount(ownerW);
+        const origSyncRace = engine._syncAiViewerCount;
+        let releaseCountWrite = null, firstCount = true;
+        engine._syncAiViewerCount = (x) => {
+            if (firstCount) { firstCount = false; return new Promise((resolve) => { releaseCountWrite = () => resolve(); }); }
+            return origSyncRace.call(engine, x);
+        };
+        const oldMute = engine.onModCommand(950, 9609, ['mute', '@bot1'], {});
+        for (let i = 0; i < 50 && !releaseCountWrite; i++) await new Promise((r) => setImmediate(r));
+        assert.ok(releaseCountWrite, 'the earlier mute command is awaiting its count write');
+        // A newer owner save (routes PUT /config -> updateSettings then applyConfigForUser) mutes bot2 instead.
+        runtime = { paused: false, muted: ['bot2'] };
+        await engine.applyConfigForUser(950);
+        engine._syncAiViewerCount = origSyncRace;
+        releaseCountWrite();
+        await oldMute;
+        assert.deepStrictEqual(ownerW.settings.runtime.muted, ['bot2'], 'the newer owner save (bot2 muted) is not overwritten by the older command runtime');
+        assert.deepStrictEqual(engine.activeBots(ownerW).map((x) => x.username), ['bot1'], 'bot2 stays muted and bot1 stays active');
+        const orow = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9609');
+        assert.strictEqual(Number(orow.ai_viewer_count), 1, 'the saved count reflects the newer owner save');
+        engine.workers.delete(9609);
+        engine.channelControl.delete(950);
+    }
+
     // An old worker generation cannot overwrite the current worker's count or leave a bogus peak.
     const oldWorker = mkWorker(9608, bots.slice(0, 2)); oldWorker.generation = 1;
     const currentWorker = mkWorker(9608, bots.slice(0, 1)); currentWorker.generation = 2;

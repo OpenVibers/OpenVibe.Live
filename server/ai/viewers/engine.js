@@ -413,11 +413,10 @@ class AiViewersEngineV3 {
                 try { latest = await settingsMod.getSettings(userId); } catch { /* keep the snapshot */ }
                 if (this.configGenerations.get(uid) !== generation) return;
                 if (w.stopped) continue;
-                const source = latest || settings;
-                const workerRuntime = w.settings && w.settings.runtime;
-                commitBase = workerRuntime
-                    ? { ...source, runtime: { ...(source.runtime || {}), ...workerRuntime } }
-                    : source;
+                // The fresh persisted settings already include every completed command and any newer owner save;
+                // a still-pending command applies its own runtime when its save commits. Never spread the worker's
+                // older runtime over them (it would reactivate a viewer muted by a newer save).
+                commitBase = latest || settings;
             }
             const pausedAtCommit = this._pausedNow(uid, commitBase);
             const commitSettings = pausedAtCommit && !(commitBase.runtime && commitBase.runtime.paused)
