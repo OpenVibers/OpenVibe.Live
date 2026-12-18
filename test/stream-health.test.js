@@ -69,6 +69,24 @@ assert.strictEqual(s.tip, null);
 // Shapes fill in an orientation turn when the client sent no orientation event.
 s = health.summarize(stream, { shapes: [{ at: 10, width: 1080, height: 1920 }, { at: 20, width: 1920, height: 1080 }] });
 assert.ok(s.lines.some((l) => /^Turned landscape at 20:00/.test(l)), JSON.stringify(s.lines));
+// Interruptions between recording parts (a broadcast resumed/restarted as another part): count, length and causes.
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 100 }, { at: 125, end: 200 }, { at: 205, end: 300 }],
+    reconnects: [{ at: 205, gap_s: 20 }],
+});
+assert.deepStrictEqual(s.interruptions, {
+    count: 2, total_s: 30, longest_s: 25, causes: { restart: 1, network: 1, away: 0 },
+    breaks: [
+        { from_s: 100, to_s: 125, gap_s: 25, cause: 'restart' },
+        { from_s: 200, to_s: 205, gap_s: 5, cause: 'network' },
+    ],
+});
+assert.ok(s.lines.includes('Interrupted 2 times between parts · total 30 s · longest 25 s · 1 on network, 1 on a recording restart'), JSON.stringify(s.lines));
+assert.strictEqual(s.has_data, true);
+// A single-part stream has no inter-part interruptions and no extra line.
+s = health.summarize(stream, { parts: [{ at: 0, end: 100 }] });
+assert.deepStrictEqual(s.interruptions, { count: 0, total_s: 0, longest_s: 0, causes: { restart: 0, network: 0, away: 0 }, breaks: [] });
+assert.deepStrictEqual(s.lines, []);
 // No facts: hidden.
 s = health.summarize(stream, {});
 assert.strictEqual(s.has_data, false);

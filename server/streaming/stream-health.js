@@ -95,8 +95,8 @@ const fmtGap = (s) => {
     return `${Math.max(0, n)} s`;
 };
 
-/** Plain-words summary from the stream's reconnects, shapes and studio health events. */
-function summarize(stream, { reconnects = [], shapes = [], events = [] } = {}) {
+/** Plain-words summary from the stream's reconnects, recording parts, shapes and studio health events. */
+function summarize(stream, { reconnects = [], shapes = [], events = [], parts = [] } = {}) {
     const streamId = stream && stream.id != null ? Number(stream.id) : null;
     const evs = (Array.isArray(events) ? events : []).filter((e) => e && KINDS.has(e.kind));
     const clientDrops = evs.filter((e) => e.kind === 'reconnect').map((e) => ({
@@ -143,6 +143,36 @@ function summarize(stream, { reconnects = [], shapes = [], events = [] } = {}) {
         netCounts[n] = (netCounts[n] || 0) + 1;
     }
     const knownNets = Object.entries(netCounts).filter(([n]) => n !== 'unknown');
+    // Interruptions between recording parts (a broadcast restarted/resumed as another part): count, total and longest,
+    // with the cause when a server reconnect overlaps the break.
+    const numOrNull = (v) => { const n = v == null || v === '' ? null : Number(v); return Number.isFinite(n) ? n : null; };
+    const partsAt = (Array.isArray(parts) ? parts : [])
+        .map((p) => ({ at: numOrNull(p && p.at), end: numOrNull(p && p.end), why: cleanText(p && p.why, 60) }))
+        .filter((p) => p.at != null)
+        .sort((a, b) => a.at - b.at);
+    const breaks = [];
+    for (let i = 0; i < partsAt.length - 1; i++) {
+        const prev = partsAt[i], next = partsAt[i + 1];
+        if (prev.end == null || next.at <= prev.end) continue;
+        const gap_s = Math.round((next.at - prev.end) * 10) / 10;
+        if (!(gap_s > 0)) continue;
+        let cause = 'restart', network = 'unknown';
+        const hit = drops.find((d) => {
+            const back = numOrNull(d.at);
+            if (back == null) return false;
+            const left = back - Math.max(0, Number(d.gap_s) || 0);
+            return left <= next.at + 2 && back >= prev.end - 2;
+        });
+        if (hit) {
+            cause = 'network';
+            if (NETWORKS.has(hit.network) && hit.network !== 'unknown') network = hit.network;
+        }
+        breaks.push({ from_s: prev.end, to_s: next.at, gap_s, cause, ...(network !== 'unknown' ? { network } : {}) });
+    }
+    const causeCounts = { restart: 0, network: 0, away: 0 };
+    for (const b of breaks) causeCounts[b.cause] = (causeCounts[b.cause] || 0) + 1;
+    const breaksTotal = Math.round(breaks.reduce((n, b) => n + b.gap_s, 0) * 10) / 10;
+    const breaksLongest = breaks.reduce((m, b) => Math.max(m, b.gap_s), 0);
     const lines = [];
     if (dropCount) {
         let text = `Dropped ${dropCount} ${dropCount === 1 ? 'time' : 'times'}`;
@@ -153,6 +183,15 @@ function summarize(stream, { reconnects = [], shapes = [], events = [] } = {}) {
             text += `, ${topN} on ${networkLabel(topNet)}`;
         }
         if (longest > 0) text += ` · longest gap ${fmtGap(longest)}`;
+        lines.push(text);
+    }
+    if (breaks.length) {
+        let text = `Interrupted ${breaks.length} ${breaks.length === 1 ? 'time' : 'times'} between parts · total ${fmtGap(breaksTotal)} · longest ${fmtGap(breaksLongest)}`;
+        const causeBits = [];
+        if (causeCounts.network) causeBits.push(`${causeCounts.network} on network`);
+        if (causeCounts.restart) causeBits.push(`${causeCounts.restart} on a recording restart`);
+        if (causeCounts.away) causeBits.push(`${causeCounts.away} while away`);
+        if (causeBits.length) text += ` · ${causeBits.join(', ')}`;
         lines.push(text);
     }
     // Device / source / orientation switches, newest first then chronological for display? Keep chronological
@@ -198,8 +237,13 @@ function summarize(stream, { reconnects = [], shapes = [], events = [] } = {}) {
     if (mobileDrops >= 2) tip = `${mobileDrops} of ${dropCount} drops were on mobile data — try Wi-Fi or another connection if you can`;
     else if (turns >= 3) tip = `The picture turned ${turns} times — consider locking the orientation`;
     else if (switchCount >= 3) tip = `Switched devices or sources ${switchCount} times — consider fewer switches during a stream`;
-    const hasData = dropCount > 0 || switches.length > 0;
-    return { stream_id: streamId, has_data: hasData, drops: { count: dropCount, longest_gap_s: longest, networks: netCounts }, lines, tip };
+    const hasData = dropCount > 0 || switches.length > 0 || breaks.length > 0;
+    return {
+        stream_id: streamId, has_data: hasData,
+        drops: { count: dropCount, longest_gap_s: longest, networks: netCounts },
+        interruptions: { count: breaks.length, total_s: breaksTotal, longest_s: breaksLongest, causes: causeCounts, breaks: breaks.slice(0, 20) },
+        lines, tip,
+    };
 }
 function atMs(stream, atSec) {
     if (!stream || !stream.started_at || atSec == null) return null;
