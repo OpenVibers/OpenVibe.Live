@@ -99,14 +99,18 @@ const fmtGap = (s) => {
 function summarize(stream, { reconnects = [], shapes = [], events = [], parts = [] } = {}) {
     const streamId = stream && stream.id != null ? Number(stream.id) : null;
     const evs = (Array.isArray(events) ? events : []).filter((e) => e && KINDS.has(e.kind));
-    const clientDrops = evs.filter((e) => e.kind === 'reconnect').map((e) => ({
-        kind: 'reconnect', gap_s: Math.max(1, Math.round(Number(e.gap_s) || 0)),
+    // Keep the persisted stream clock (`at`, seconds since started_at) and raw duration. Rounding the duration or
+    // preferring a browser timestamp shifts a reconnect interval across a part boundary and misses (or invents) an
+    // overlap; display values round only when formatted below.
+    const clientDrops = evs.filter((e) => e.kind === 'reconnect' && Number.isFinite(Number(e.gap_s)) && Number(e.gap_s) > 0).map((e) => ({
+        kind: 'reconnect', gap_s: Number(e.gap_s),
+        ...(Number.isFinite(Number(e.at)) ? { at: Number(e.at) } : {}),
         network: NETWORKS.has(e.network) ? e.network : 'unknown',
         timestamp: e.timestamp, _atMs: e.timestamp && Number.isFinite(Date.parse(e.timestamp)) ? Date.parse(e.timestamp) : null,
     }));
     const serverDrops = (Array.isArray(reconnects) ? reconnects : [])
         .filter((r) => r && Number.isFinite(Number(r.gap_s)) && Number(r.gap_s) > 0)
-        .map((r) => ({ kind: 'reconnect', gap_s: Math.max(1, Math.round(Number(r.gap_s))), at: r.at, network: 'unknown', _atMs: atMs(stream, r.at), _server: true }));
+        .map((r) => ({ kind: 'reconnect', gap_s: Number(r.gap_s), at: r.at, network: 'unknown', _atMs: atMs(stream, r.at), _server: true }));
     // Server signaling reconnects are the baseline (every drop and its measured gap). Browser
     // reconnect observations join the matching server drop to add the network label where reported;
     // they never replace the baseline. Without server rows (e.g. a client-only recording), the
@@ -137,6 +141,7 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
     }
     const dropCount = drops.length;
     const longest = drops.reduce((m, d) => Math.max(m, Number(d.gap_s) || 0), 0);
+    const longestDisplay = Math.round(longest);
     const netCounts = {};
     for (const d of drops) {
         const n = NETWORKS.has(d.network) ? d.network : 'unknown';
@@ -271,7 +276,7 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
     const hasData = dropCount > 0 || switches.length > 0 || breaks.length > 0;
     return {
         stream_id: streamId, has_data: hasData,
-        drops: { count: dropCount, longest_gap_s: longest, networks: netCounts },
+        drops: { count: dropCount, longest_gap_s: longestDisplay, networks: netCounts },
         interruptions: { count: breaks.length, total_s: breaksTotal, longest_s: breaksLongest, causes: causeCounts, breaks: breaks.slice(0, 20) },
         lines, tip,
     };

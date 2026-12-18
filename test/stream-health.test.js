@@ -119,6 +119,26 @@ s = health.summarize(stream, {
     reconnects: [{ at: 207, gap_s: 2 }],
 });
 assert.deepStrictEqual(s.interruptions.breaks.map((b) => [b.from_s, b.to_s, b.cause]), [[200, 205, 'unknown'], [300, 307, 'unknown']]);
+
+// Persisted stream clock and raw duration decide overlap: a rounded duration hides a real overlap (missed reconnect),
+// and a duration rounded up turns a boundary touch into a false network cause. The browser timestamp is ignored when
+// the persisted stream clock (`at`) is present.
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 103.1 }, { at: 104.3, end: 200 }],
+    reconnects: [{ at: 104.3, gap_s: 1.4 }],
+});
+assert.deepStrictEqual(s.interruptions.breaks.map((b) => [b.from_s, b.to_s, b.cause]), [[103.1, 104.3, 'network']]);
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 100 }, { at: 104, end: 200 }],
+    reconnects: [{ at: 104.6, gap_s: 0.6 }],
+});
+assert.deepStrictEqual(s.interruptions.breaks.map((b) => [b.from_s, b.to_s, b.cause]), [[100, 104, 'unknown']], 'raw [104,104.6] only touches the gap boundary');
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 100 }, { at: 107, end: 200 }],
+    events: [{ at: 106, kind: 'reconnect', gap_s: 5, network: 'mobile', timestamp: isoAt(20, 0) + '' }],
+});
+// timestamp isoAt(20,0) is 10 s after stream start, while the persisted stream clock at=106 is the real reconnect.
+assert.deepStrictEqual(s.interruptions.breaks.map((b) => [b.from_s, b.to_s, b.cause]), [[100, 107, 'network']]);
 // A single-part stream has no inter-part interruptions and no extra line.
 s = health.summarize(stream, { parts: [{ at: 0, end: 100 }] });
 assert.deepStrictEqual(s.interruptions, {
