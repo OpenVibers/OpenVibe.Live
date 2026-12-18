@@ -2011,6 +2011,37 @@ async function initWebRTC(stream) {
     }
 }
 
+async function _loadSfuViewerDevice(Device, rtpCapabilities) {
+    const options = { routerRtpCapabilities: rtpCapabilities };
+    let device;
+    try {
+        device = new Device();
+    } catch (error) {
+        // A browser can implement WebRTC even if its UA is not recognized (notably HeadlessChrome).
+        // Only recover from auto-detection, never from a normal handler's load or a signaling error.
+        const Peer = globalThis.RTCPeerConnection;
+        if (error?.name !== 'UnsupportedError' || typeof Peer !== 'function'
+            || typeof globalThis.RTCRtpTransceiver !== 'function'
+            || !['addTransceiver', 'getTransceivers', 'createOffer', 'createAnswer', 'setLocalDescription', 'setRemoteDescription']
+                .every((method) => typeof Peer.prototype[method] === 'function')) throw error;
+        for (const handlerName of ['Chrome111', 'Firefox120', 'Safari12']) {
+            // Firefox120 probes a canvas-capture track to get its native SDP extensions.
+            if (handlerName === 'Firefox120' && typeof globalThis.HTMLCanvasElement?.prototype?.captureStream !== 'function') continue;
+            try {
+                const candidate = new Device({ handlerName });
+                // The handler probes native capabilities through local offers; no SFU transport is created here.
+                await candidate.load(options);
+                return candidate;
+            } catch (unsupported) {
+                if (unsupported?.name !== 'UnsupportedError' && unsupported?.name !== 'NotSupportedError') throw unsupported;
+            }
+        }
+        throw error;
+    }
+    await device.load(options);
+    return device;
+}
+
 async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatch) {
     if (!player) return;
 
@@ -2068,8 +2099,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
 
         // Step 2: Create and load Device with router capabilities
         setupStep = 'device';
-        const device = new Device();
-        await device.load({ routerRtpCapabilities: rtpCapabilities });
+        const device = await _loadSfuViewerDevice(Device, rtpCapabilities);
         _mediasoupDevice = device;
 
         // Step 3: Request a recv transport from the server
