@@ -113,5 +113,27 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
     allow.forget('k');
     assert.strictEqual(allow('k', 1001), true, 'forget clears the bucket');
 
+    // Restart on the same stream (04:08): the ended session's queued/flushing work must
+    // never deliver a late cue, and its temp files never collide with the new session's.
+    {
+        const gates = [];
+        const files = [];
+        const sessions = createCaptionSessions({
+            dir, log: { warn() {} },
+            transcribeDetailed: (file) => { files.push(file); return new Promise((resolve) => gates.push(() => resolve({ ok: true, segments: [{ start: 0, end: 1, text: 'late words' }] }))); },
+        });
+        const oldCues = [];
+        const newCues = [];
+        const seg = (seq, t0) => ({ seq, t0_ms: t0, pcm16: Buffer.alloc(10240, 7) });
+        for (let i = 0; i < 7; i++) sessions.feed('s9', seg(i + 1, i * 320), (c) => oldCues.push(c));   // window queued, runner blocked
+        sessions.end('s9');                                                                            // flush queued behind it
+        for (let i = 0; i < 7; i++) sessions.feed('s9', seg(i + 1, i * 320), (c) => newCues.push(c));   // the restart
+        for (let round = 0; round < 8 && gates.length; round++) { while (gates.length) gates.shift()(); await tick(40); }
+        assert.strictEqual(oldCues.length, 0, 'the ended session delivers no late cue after the restart');
+        assert.strictEqual(newCues.length, 1, 'the restarted session delivers its own cue');
+        assert.strictEqual(new Set(files).size, files.length, 'every session wrote its own temp file (no shared path)');
+        assert.ok(files.length >= 2, 'both sessions reached the runner');
+    }
+
     console.log('caption-sessions: wav header, windowing + rebased cues, temp cleanup, order/shape refusal, blocked-runner drops, end flush, drill refusal');
 })().catch((e) => { console.error(e); process.exit(1); });

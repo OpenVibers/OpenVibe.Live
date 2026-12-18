@@ -52,13 +52,16 @@ function createCaptionSessions(opts) {
     const dir = o.dir || path.join(os.tmpdir(), 'ov-captions');
     const log = o.log || console;
     const sessions = new Map();
+    let sessionCounter = 0;   // each session writes its OWN temp files (04:08): a restarted
+                              // stream must never share a path with the session it replaced
 
     function safeKey(key) { return String(key).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'stream'; }
 
     function sessionFor(key) {
         let s = sessions.get(key);
-        if (!s) {
+        if (!s || s.ended) {
             s = {
+                id: ++sessionCounter, ended: false,
                 buf: [], samples: 0, baseMs: null, lastSeq: -1, queue: [], running: false, onCue: null,
                 stats: { segments: 0, windowsDone: 0, cues: 0, failures: 0, dropped: 0 },
             };
@@ -72,12 +75,13 @@ function createCaptionSessions(opts) {
         s.running = true;
         try {
             while (s.queue.length) {
+                if (sessions.get(key) !== s) break;   // superseded by a restart: this session's queued work is dead
                 const job = s.queue.shift();
                 const began = Date.now();
                 let file = null;
                 try {
                     fs.mkdirSync(dir, { recursive: true });
-                    file = path.join(dir, `${safeKey(key)}-${job.n}.wav`);
+                    file = path.join(dir, `${safeKey(key)}-s${s.id}-${job.n}.wav`);
                     fs.writeFileSync(file, wavBuffer(job.pcm));
                     const r = await transcribeDetailed(file);
                     const engineMs = Date.now() - began;
@@ -89,6 +93,7 @@ function createCaptionSessions(opts) {
                         for (const g of segs) {
                             const text = String((g && g.text) || '').trim();
                             if (!text) continue;
+                            if (sessions.get(key) !== s) break;   // discard callbacks after this session ended/was replaced
                             s.stats.cues++;
                             if (s.onCue) s.onCue({
                                 text, final: true, engine: 'server',
@@ -109,6 +114,7 @@ function createCaptionSessions(opts) {
             }
         } finally {
             s.running = false;
+            if (s.ended && sessions.get(key) === s && !s.queue.length) sessions.delete(key);
         }
     }
 
@@ -147,13 +153,16 @@ function createCaptionSessions(opts) {
             if (s.samples >= windowSamples) enqueue(String(key), s);
             return true;
         },
-        /** Flush the partial window and forget the stream (socket gone / captions off). */
+        /** Flush the partial window and forget the stream (socket gone / captions off).
+         *  The session stays mapped until its flush drains, so the flush cue still lands;
+         *  a restart replaces it, and the old session's late callbacks are discarded. */
         end(key) {
             const k = String(key);
             const s = sessions.get(k);
-            if (!s) return;
-            sessions.delete(k);
+            if (!s || s.ended) return;
+            s.ended = true;
             if (s.samples) enqueue(k, s);
+            else if (sessions.get(k) === s) sessions.delete(k);
         },
         stats(key) {
             const s = sessions.get(String(key));

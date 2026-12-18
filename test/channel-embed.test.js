@@ -26,9 +26,21 @@ assert.match(embed.LOADER_CSS, /\.player-loader-steps[^{]*\.player-loader-kicker
 const clientSource = fs.readFileSync(require('path').join(__dirname, '../public/js/channel-embed.js'), 'utf8');
 assert.match(clientSource, /if \(!stream\)/, 'offline channels render an offline state');
 assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate');
-const scripts = ['public/js/dvr-time.js', 'public/js/stream-player.js', 'public/js/channel-embed.js'];
-const bytes = scripts.reduce((n, f) => n + zlib.brotliCompressSync(fs.readFileSync(require('path').join(__dirname, '..', f))).length, 0);
-assert.ok(bytes < 60 * 1024, `embed scripts are ${bytes} bytes brotli`);
+// Budget what the route ACTUALLY serves eagerly (04:08): every script tag in the embed
+// page, resolved to its file -- a future eager tag cannot slip past a hand-kept list.
+{
+    const html = embed.html();
+    const srcs = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(srcs.length >= 3, `the embed page serves its player scripts (${srcs.join(', ')})`);
+    let bytes = 0;
+    for (const src of srcs) {
+        const file = src.startsWith('/shared/')
+            ? require('path').join(__dirname, '..', 'node_modules', 'openvibe-shared', src.slice('/shared/'.length))
+            : require('path').join(__dirname, '..', 'public', src);
+        bytes += zlib.brotliCompressSync(fs.readFileSync(file)).length;
+    }
+    assert.ok(bytes < 60 * 1024, `embed eager scripts are ${bytes} bytes brotli (cap 61440)`);
+}
 
 let onMessage;
 const video = { muted: true, paused: true, play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; }, addEventListener() {} };

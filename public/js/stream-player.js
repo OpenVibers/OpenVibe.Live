@@ -4750,10 +4750,38 @@ function getSavedPlayerAudioState() {
 
 /* ── Cleanup ──────────────────────────────────────────────────── */
 // M30 step 4: live captions in the player through the shared OVCaptions renderer (M25),
-// gated by the player-prefs captions preference inside it. The Shared pin carries
-// ov-captions from 4.464.0; until a player has it, cues simply do not render — playback
-// is never gated on captions.
+// gated by the player-prefs captions preference inside it. The prefs + renderer are
+// LAZY-loaded on the first cue (04:08): eager tags on every viewer/embed/popout page
+// blew the embed budget for a feature most sessions never use. Playback never waits on
+// captions; a cue arriving during the load renders when it lands.
+let _captionAssetsPromise = null;
+function _ensureCaptionAssets() {
+    if (window.OVCaptions && window.OVPlayerPrefs) return Promise.resolve(true);
+    if (_captionAssetsPromise) return _captionAssetsPromise;
+    _captionAssetsPromise = new Promise((resolve) => {
+        let settled = false;
+        const done = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+        const load = (src, next) => {
+            const el = document.createElement('script');
+            el.src = src; el.async = true;
+            el.onload = next; el.onerror = () => done(false);
+            document.head.appendChild(el);
+        };
+        load('/shared/player-prefs.js', () => load('/shared/ov-captions.js', () => done(!!(window.OVCaptions && window.OVPlayerPrefs))));
+        setTimeout(() => done(false), 8000);
+    });
+    return _captionAssetsPromise;
+}
 function _pushLiveCaption(msg) {
+    const text = String((msg && msg.text) || '').trim();
+    if (!text || !player) return;
+    if (!window.OVCaptions || !window.OVPlayerPrefs) {
+        _ensureCaptionAssets().then((ok) => { if (ok) _renderLiveCaption(msg); });
+        return;
+    }
+    _renderLiveCaption(msg);
+}
+function _renderLiveCaption(msg) {
     const text = String((msg && msg.text) || '').trim();
     if (!text || !player) return;
     const OC = window.OVCaptions;

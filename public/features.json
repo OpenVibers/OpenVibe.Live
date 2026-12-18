@@ -111,8 +111,6 @@
         "/js/ov-mini-player.js",
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
-        "/shared/player-prefs.js",
-        "/shared/ov-captions.js",
         "/js/stream-player.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"

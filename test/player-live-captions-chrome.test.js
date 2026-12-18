@@ -36,6 +36,15 @@ const captionsJs = findCaptionsJs();
 assert.ok(captionsJs, 'the pinned openvibe-shared must serve ov-captions.js (pin v4.464.0+; or set OV_CAPTIONS_PATH)');
 assert.ok(prefsJs, 'the pinned openvibe-shared must serve player-prefs.js (the off/on proof needs the real prefs renderer)');
 const root = path.join(__dirname, '..');
+// The caption block as shipped (lazy loader + push + render, contiguous in stream-player.js):
+// extracted whole so the lazy path is what runs -- the page above loads NEITHER file eagerly.
+const playerCaptionBlock = (() => {
+    const src0 = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
+    const a = src0.indexOf('let _captionAssetsPromise');
+    const b = src0.indexOf('function destroyPlayer()');
+    assert.ok(a >= 0 && b > a, 'the caption lazy-load block must exist in stream-player.js');
+    return src0.slice(a, b);
+})();
 const src = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
 function extract(name) {
     const m = new RegExp(`(?:async )?function ${name}\\(`).exec(src);
@@ -54,11 +63,9 @@ html,body{margin:0;height:100%;background:#0b0e14}
 #video-element{position:absolute;inset:0;width:100%;height:100%;background:#000}
 </style></head><body>
 <div id="video-container"><div id="video-element"></div></div>
-<script src="/shared/player-prefs.js"></script>
-<script src="/shared/ov-captions.js"></script>
 <script>
 var player = {};
-${extract('_pushLiveCaption')}
+${playerCaptionBlock}
 window.__ready = true;
 </script></body></html>`;
 
@@ -68,16 +75,14 @@ window.__ready = true;
 {
     const features = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'public', 'features.json'), 'utf8'));
     const playerJs = features.features.player.js;
-    const at = (src) => playerJs.indexOf(src);
-    assert.ok(at('/shared/player-prefs.js') >= 0 && at('/shared/player-prefs.js') < at('/js/stream-player.js'), 'the player feature loads player-prefs before the player');
-    assert.ok(at('/shared/ov-captions.js') >= 0 && at('/shared/ov-captions.js') < at('/js/stream-player.js'), 'the player feature loads the caption renderer before the player');
+    assert.ok(!playerJs.includes('/shared/player-prefs.js') && !playerJs.includes('/shared/ov-captions.js'), 'the player feature does NOT eager-load captions (lazy on first cue, 04:08)');
     const embed = require('../server/streaming/channel-embed');
     for (const [name, html] of [['embed', embed.html()], ['popout', embed.popoutHtml({ username: 'someone' })]]) {
-        const prefs = html.indexOf('/shared/player-prefs.js');
-        const renderer = html.indexOf('/shared/ov-captions.js');
-        const player = html.indexOf('/js/stream-player.js');
-        assert.ok(prefs >= 0 && renderer >= 0 && player > renderer && player > prefs, `the ${name} page loads prefs + renderer before the player`);
+        assert.ok(!html.includes('/shared/player-prefs.js') && !html.includes('/shared/ov-captions.js'), `the ${name} page does not eager-load captions (embed budget, 04:08)`);
     }
+    const playerSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'stream-player.js'), 'utf8');
+    assert.ok(playerSrc.includes("_ensureCaptionAssets") && playerSrc.includes("load('/shared/player-prefs.js'") && playerSrc.includes("load('/shared/ov-captions.js'"), 'the player lazy-loads prefs + renderer at the loader paths on first cue');
+    assert.ok(!page.includes('<script src="/shared/'), 'this test page itself eager-loads neither (the lazy path is exercised)');
 }
 
 const server = http.createServer((req, res) => {
@@ -97,7 +102,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         const until = async (expr) => { const end = Date.now() + 8000; while (Date.now() < end) { if (await p.evaluate(expr)) return true; await wait(60); } return false; };
         assert.ok(await until(`!!window.__ready`), 'the player caption layer mounts');
         await p.evaluate(`_pushLiveCaption({ text: 'delivered to the viewer', t0_ms: 0, t1_ms: 3000 })`);
-        await wait(350);
+        assert.ok(await until(`((document.querySelector('.ovc-card') || {}).textContent || '').includes('delivered to the viewer')`), 'the lazily loaded renderer shows the cue');
         const shown = await p.evaluate(`(() => ({
             card: (document.querySelector('.ovc-card') || {}).textContent || '',
             cc: !!document.querySelector('.ovc-cc'),
