@@ -333,6 +333,23 @@ const segments = (from, to, file, t0, stream, notify) => {
         assert.strictEqual(restarted.streamEnded(9370, { resolve: async () => { settleAttempts++; return true; } }), true, 'a restarted process still settles from the persisted pending send');
         await flush();
         assert.strictEqual(settleAttempts, 1, 'the idle restarted process settled the alert it never saw sent');
+        // End resolving before the send lands (07:01): this process's resolve answered true
+        // (Network 404 -- nothing created YET), but the dead process's send is still stamped
+        // in flight, so forgetting here would strand the late-landing row active forever.
+        const notForgotten = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(notForgotten.pending && notForgotten.pending[786], 'a settle landing inside the in-flight window stays queued, not forgotten');
+        assert.ok(notForgotten.warned && notForgotten.warned[9370], 'the warned marker survives until a trustworthy settle');
+        // Once the stamp ages past the window (a later process, same file), the drain's
+        // resolve is authoritative: queue and marker clear.
+        notForgotten.sendPending[786] = Date.now() - 61000;
+        fs.writeFileSync(require('../server/paths').data('audio-health-alerts.json'), JSON.stringify(notForgotten));
+        delete require.cache[audioPath];
+        const aged = require('../server/streaming/audio-health');
+        aged.drainPendingSettles({ resolve: async () => { settleAttempts++; return true; } });
+        await flush();
+        const settled = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(!(settled.pending && settled.pending[786]), 'the aged-out settle leaves the queue');
+        assert.ok(!(settled.warned && settled.warned[9370]), 'the aged-out settle forgets the warned marker');
     }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles

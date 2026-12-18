@@ -42,12 +42,12 @@ function loadSent() {
     if (!sent) {
         try {
             const raw = JSON.parse(fs.readFileSync(sentFile(), 'utf8')) || {};
-            sent = raw && typeof raw === 'object' && raw.sent && typeof raw.sent === 'object' ? { sent: raw.sent, warned: raw.warned || {}, pending: raw.pending || {} } : { sent: raw || {}, warned: {}, pending: {} };
+            sent = raw && typeof raw === 'object' && raw.sent && typeof raw.sent === 'object' ? { sent: raw.sent, warned: raw.warned || {}, pending: raw.pending || {}, sendPending: raw.sendPending || {} } : { sent: raw || {}, warned: {}, pending: {}, sendPending: {} };
             // Restart (05:27): parked settles reload -- the queue is not memory-only.
             for (const [uid, e] of Object.entries(sent.pending)) {
                 if (e && e.key) _pendingSettles.set(Number(uid) || uid, { key: e.key, fn: null, payload: e.payload || null });
             }
-        } catch { sent = { sent: {}, warned: {}, pending: {} }; }
+        } catch { sent = { sent: {}, warned: {}, pending: {}, sendPending: {} }; }
     }
     return sent;
 }
@@ -66,6 +66,16 @@ function warnedHasUser(userId) { return Object.values(loadSent().warned).some((w
 /** One keyed row per streamer: settling it forgets EVERY warned slot of theirs, or a
  *  sibling's stale entry would settle an already-resolved (or a future) row again. */
 function forgetWarnedForUser(userId) { const w = loadSent().warned; let changed = false; for (const k of Object.keys(w)) if (w[k] && w[k].user_id === userId) { delete w[k]; changed = true; } if (changed) persistSent(); }
+
+// A send still in flight in a DEAD process can land after this process's resolve (07:01):
+// the resolve then 404s ("never created"), looks settled, and the late send resurrects the
+// warning. Stamp the send's issue time (cleared when it settles in the issuing process);
+// a settle landing while the stamp is fresh requeues instead of forgetting, so the drain
+// resolves again after the window -- past any in-flight send (15 s POST timeout + one retry).
+const SEND_INFLIGHT_WINDOW_MS = 60 * 1000;
+function stampSendPending(userId) { const box = loadSent(); box.sendPending[userId] = Date.now(); persistSent(); }
+function clearSendPending(userId) { const box = loadSent(); if (box.sendPending[userId] !== undefined) { delete box.sendPending[userId]; persistSent(); } }
+function sendStillFresh(userId) { const at = Number(loadSent().sendPending[userId]) || 0; return at > 0 && Date.now() - at < SEND_INFLIGHT_WINDOW_MS; }
 
 /**
  * Settle one keyed row and forget its warned marker only once the resolve LANDS
@@ -128,6 +138,7 @@ function settleKeyedRow(userId, key, fn, payload) {
     Promise.resolve(p).then(
         (r) => {
             _settleInFlight.delete(userId);
+            if (r !== false && sendStillFresh(userId)) { queuePendingSettle(userId, key, fn, payload); return; }
             if (r !== false) { forgetPendingSettle(userId); forgetWarnedForUser(userId); }
             else queuePendingSettle(userId, key, fn, payload);   // false = resolve did not land (04:46)
         },
@@ -307,10 +318,12 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         // marker -- the late-landing row could never be settled. Forgotten only
         // when delivery finally fails everywhere (unburn below).
         noteWarned(stream.id, stream.user_id, at);
+        stampSendPending(stream.user_id);
         const unburn = () => {
             const box = loadSent();
             if (prevSent) box.sent[stream.user_id] = prevSent; else delete box.sent[stream.user_id];
             persistSent();
+            clearSendPending(stream.user_id);
             forgetWarned(stream.id);
             if (state.get(stream.id) === s) { s.alerted = false; s.told = false; }
         };
@@ -324,12 +337,13 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             } catch { unburn(); return; }
             // The legacy path is delivery too (03:10): when BOTH paths fail the
             // cooldown must not burn -- a returned false or a rejection re-arms.
-            Promise.resolve(lr).then((ok) => { if (ok === false) unburn(); else noteWarned(stream.id, stream.user_id, at); }, () => unburn()).catch(() => {});
+            Promise.resolve(lr).then((ok) => { if (ok === false) unburn(); else { clearSendPending(stream.user_id); noteWarned(stream.id, stream.user_id, at); } }, () => unburn()).catch(() => {});
         };
         // A keyed write that REJECTS falls back to legacy exactly like one Network
         // refused (04:46): rejection is undelivered, not a reason to skip the fallback.
         Promise.resolve(attempt).then((r) => {
             if (r === false) { legacyAttempt(); return; }
+            clearSendPending(stream.user_id);
             noteWarned(stream.id, stream.user_id, at);
         }, () => legacyAttempt()).catch(() => {});
     }
@@ -380,4 +394,4 @@ function stateOf(streamId, now = Date.now()) {
     return out;
 }
 
-module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, drainPendingSettles, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; _settleInFlight.clear(); const box = loadSent(); box.pending = {}; persistSent(); _pendingSettles.clear(); } };
+module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, drainPendingSettles, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; _settleInFlight.clear(); const box = loadSent(); box.pending = {}; box.sendPending = {}; persistSent(); _pendingSettles.clear(); } };
