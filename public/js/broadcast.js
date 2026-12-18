@@ -2448,9 +2448,18 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
  * How much the camera sees (12-12; VOD 6908: a phone streamed five minutes of black, brightness 0 to 1.3 of 255, and
  * nobody was told). OVCapture.light (openvibe-shared 4.419.0; nothing before) reads the outgoing picture once a second:
  * the studio says so on the preview when it is black or very dark, and tells the server, which tells viewers when the
- * picture is all black. A camera switch is a new stream: the watcher follows it.
+ * picture is all black. A camera switch is a new stream: the watcher follows it. A screen share is not a camera, and
+ * what is black is said as a screen share (12-18).
  */
 const BC_LIGHT_READ = { everyMs: 2500, holdMs: 5000 };   // the light watch: a reading every 2.5 s, a change said once it held 5 s
+/** Is the picture the studio sends a screen share, not a camera? The studio's own setting, or what the track says it is. */
+function _bcLightIsScreen(track) {
+    try {
+        if (broadcastState && broadcastState.settings && broadcastState.settings.screenShare) return true;
+        const st = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+        return !!(st && st.displaySurface);
+    } catch { return false; }
+}
 function _watchBroadcastLight(ss) {
     if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
     const stream = ss.localStream;
@@ -2500,13 +2509,16 @@ function _watchBroadcastLight(ss) {
                 _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
             const now = Date.now();
+            // A screen share that is all black is said as a screen share, not as a camera (12-18): the studio's own note
+            // and the word the server passes to viewers both follow what the picture really is.
+            const screen = _bcLightIsScreen(track);
             const changed = state !== ss._lightState;
             if (changed) {
                 ss._lightState = state;
-                if (ss === getActiveStreamState()) _showBroadcastLightNote(state);
+                if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
             } else if (now - (ss._lightSentAt || 0) < 15000) return;
             const ws = ss.signalingWs;
-            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state })); ss._lightSentAt = now; } catch { /* the next tick */ } }
+            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state, screen })); ss._lightSentAt = now; } catch { /* the next tick */ } }
         }, BC_LIGHT_READ);
     } catch { ss._stopLight = null; }
 }
@@ -2631,7 +2643,7 @@ function _bcNotes(make) {
 }
 function _bcNotesTidy() { const box = _bcNotes(false); if (box && !box.children.length) box.remove(); }
 
-function _showBroadcastLightNote(state) {
+function _showBroadcastLightNote(state, screen) {
     let note = document.getElementById('bc-light-note');
     if (state !== 'black' && state !== 'dark') { if (note) { note.remove(); _bcNotesTidy(); } return; }
     if (!note) {
@@ -2649,8 +2661,12 @@ function _showBroadcastLightNote(state) {
     note.dataset.state = state;
     note.querySelector('i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
     note.querySelector('span').textContent = state === 'black'
-        ? 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.'
-        : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.';
+        ? (screen
+            ? 'Your screen share shows only black: viewers see nothing. Is the window you share dark, minimized or on another screen?'
+            : 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.')
+        : (screen
+            ? 'Your screen share is very dark: viewers can hardly see it. Brighten the window you share.'
+            : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.');
 }
 
 /*
