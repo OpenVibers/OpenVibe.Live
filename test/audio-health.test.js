@@ -214,6 +214,31 @@ const segments = (from, to, file, t0, stream, notify) => {
         assert.strictEqual(settleAttempts, 2, 'the settle was retried after its failure');
         assert.strictEqual(health.streamEnded(9281, { resolve: flakyResolve }), false, 'a landed settle forgets the marker');
     }
+    // Failed recovery resolve retries while sound stays healthy (04:55).
+    {
+        health._reset();
+        let settleAttempts = 0;
+        const falseResolve = async () => { settleAttempts++; return false; };
+        const loudRun = async (stream, opts, t0, n) => { for (let i = 0; i <= n; i++) health.noteSegment(stream, { path: loud, endedAtMs: t0 + i * 10000 }, opts); await flush(); };
+        await silentRun({ id: 9310, user_id: 778, protocol: 'rtmp' }, { upsert: async () => true, resolve: falseResolve }, t0);
+        await loudRun({ id: 9310, user_id: 778, protocol: 'rtmp' }, { upsert: async () => true, resolve: falseResolve }, t0 + 120000, 7);
+        await loudRun({ id: 9310, user_id: 778, protocol: 'rtmp' }, { upsert: async () => true, resolve: falseResolve }, t0 + 210000, 4);
+        assert.ok(settleAttempts >= 2, `a failed recovery settle retries on healthy notes (got ${settleAttempts})`);
+    }
+    // An aged-out slot must not resolve the shared warning while a sibling is still
+    // told (04:55): expiry goes through the same sibling-aware settle.
+    {
+        health._reset();
+        let settleAttempts = 0;
+        const countingResolve = async () => { settleAttempts++; return true; };
+        const opts = { upsert: async () => true, resolve: countingResolve };
+        await silentRun({ id: 9320, user_id: 780, protocol: 'rtmp' }, opts, t0);
+        await silentRun({ id: 9321, user_id: 780, protocol: 'rtmp' }, opts, t0 + 7 * 3600 * 1000);
+        const beforeExpiry = settleAttempts;
+        health.noteSegment({ id: 9322, user_id: 780, protocol: 'rtmp' }, { path: loud, endedAtMs: t0 + 7 * 3600 * 1000 + 71000 }, opts);
+        await flush();
+        assert.strictEqual(settleAttempts, beforeExpiry, 'the aged-out slot does not resolve while its sibling is still told');
+    }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles
     // from the persisted warned map.

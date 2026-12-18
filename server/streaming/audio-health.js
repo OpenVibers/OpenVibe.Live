@@ -170,7 +170,12 @@ function peakDbOfWav(file) {
 function forgetOld(now, resolveFn) {
     for (const [id, s] of state) {
         if (now - s.at <= FORGET_MS) continue;
-        if (s.told && resolveFn) { try { resolveFn({ user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(now + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } }
+        // Sibling-aware and retryable like every other settle (04:55): an aged-out
+        // slot must not resolve the shared warning while a sibling is still told,
+        // and a failed resolve keeps its marker for a later retry.
+        if (s.told && resolveFn && !otherToldStream(s.user_id, id)) {
+            settleKeyedRow(s.user_id, keyOf(null, s), (payload) => resolveFn(payload), { user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(now + 24 * 3600 * 1000).toISOString() });
+        }
         state.delete(id);
     }
 }
@@ -203,6 +208,11 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
                 if (!otherToldStream(s.user_id, stream.id)) {
                     settleKeyedRow(s.user_id, keyOf(stream, s), resolve || defaultResolve, { user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() });
                 }
+            } else if (warnedHasUser(s.user_id) && !otherToldStream(s.user_id, stream.id)) {
+                // Retryable recovery (04:55): a settle that failed at rearm keeps its
+                // marker; healthy notes keep retrying it (in-flight guarded) instead
+                // of leaving recovery to the next silence/end.
+                settleKeyedRow(s.user_id, keyOf(stream, s), resolve || defaultResolve, { user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() });
             }
         }
     }
