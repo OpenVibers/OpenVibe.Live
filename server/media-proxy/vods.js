@@ -694,6 +694,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
         // One video over a stream recorded in parts (streaming/recordings.js; OpenVibe.Media docs/recordings.md).
         try { await presentRecording(vod); } catch (err) { console.warn('[VOD] recording:', err.message); }
+        // The caption-source revision (Live contract for generated tracks): hash over the
+        // presented timeline + joined-part mapping, stamped by generators at snapshot time.
+        vod.source_revision = require('./source-revision').sourceRevisionOf(vod);
         // The streams that were drawn over it, to play over it again (streaming/pip-history.js).
         try { vod.pips = await pipsForVod(vod, stream); } catch (err) { console.warn('[VOD] pips:', err.message); vod.pips = []; }
         // The robot's stage game, played over it again (OpenVibe.Bot keeps it on tape; ./stage-tape.js).
