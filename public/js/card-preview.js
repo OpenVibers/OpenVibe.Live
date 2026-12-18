@@ -54,12 +54,39 @@
     let current = null;           // { card, video, bar, hls }
     let restTimer = 0;
 
+    /** The card's view-store ref (`data-ov-view="service:kind:id"`), or null. */
+    function viewRefOf(card) {
+        const raw = card && card.getAttribute ? card.getAttribute('data-ov-view') : '';
+        if (!raw) return null;
+        const s = String(raw);
+        const a = s.indexOf(':');
+        const b = a < 0 ? -1 : s.indexOf(':', a + 1);
+        if (a <= 0 || b <= a + 1 || b >= s.length - 1) return null;
+        const ref = { service: s.slice(0, a), kind: s.slice(a + 1, b), id: s.slice(b + 1) };
+        const site = card.getAttribute('data-ov-view-site');
+        if (site) ref.site = site;
+        const creator = card.getAttribute('data-ov-view-creator');
+        if (creator) ref.creator = creator;
+        return ref;
+    }
+    /** A playing card preview is a preview view in OpenVibe's two-count store (plan views, step 3): tick played seconds. */
+    function startPreviewViews(entry, video) {
+        if (entry.ov) return;
+        const ref = viewRefOf(entry.card);
+        const api = window.OpenVibeViews;
+        if (!ref || !api || typeof api.preview !== 'function') return;
+        const dur = Number(video.duration);
+        entry.ov = api.preview(ref, Number.isFinite(dur) && dur > 0 ? dur : undefined);
+        entry.ovLast = Number(video.currentTime) || 0;
+    }
+
     function stop() {
         clearTimeout(restTimer);
         const c = current;
         current = null;
         if (!c) return;
         c.card.classList.remove('is-previewing');
+        if (c.ov) { try { c.ov.stop(); } catch { /* */ } c.ov = null; }
         try { c.video.pause(); } catch { /* */ }
         if (c.hls) { try { c.hls.destroy(); } catch { /* */ } }
         // Let the fade run before the video leaves (the picture is underneath the whole time).
@@ -100,9 +127,22 @@
                 if (video.duration) bar.style.setProperty('--p', String(Math.min(1, video.currentTime / video.duration)));
             });
         }
-        const entry = { card, video, bar, hls: null };
+        const entry = { card, video, bar, hls: null, ov: null, ovLast: 0 };
         current = entry;
-        video.addEventListener('playing', () => { if (current === entry) card.classList.add('is-previewing'); }, { once: true });
+        video.addEventListener('playing', () => {
+            if (current !== entry) return;
+            card.classList.add('is-previewing');
+            startPreviewViews(entry, video);
+        });
+        video.addEventListener('timeupdate', () => {
+            if (current !== entry || !entry.ov) return;
+            const t = Number(video.currentTime) || 0;
+            let delta = t - entry.ovLast;
+            if (delta < 0) { entry.ovLast = 0; delta = t; }         // the 6 s preview looped
+            else if (delta > 2) delta = 0;                         // a seek, not played time
+            entry.ovLast = t;
+            if (delta > 0) { try { entry.ov.tick(delta); } catch { /* counting is optional */ } }
+        });
         video.addEventListener('error', () => { if (current === entry) stop(); }, { once: true });
         // Under the badges: right after the picture, so LIVE and the length stay on top.
         const img = thumb.querySelector(':scope > img');

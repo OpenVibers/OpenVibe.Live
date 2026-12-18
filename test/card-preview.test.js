@@ -68,6 +68,55 @@ for (const t of ['document:pointerover', 'document:pointerout', 'document:focusi
     assert.ok(listeners.includes(t), `listens for ${t}`);
 }
 
+// A card preview that plays on a card with a view ref counts as a preview view in OpenVibe's view store:
+// OpenVibeViews.preview(ref, duration), ticked by played seconds, and stopped when the preview ends.
+{
+    const events = {};
+    const makeVideo = () => ({
+        className: '', muted: false, defaultMuted: false, playsInline: false, preload: '', disablePictureInPicture: false,
+        tabIndex: 0, duration: 6, currentTime: 0, style: { setProperty() {} },
+        setAttribute() {}, appendChild() {}, removeAttribute() {}, replaceChildren() {}, remove() {},
+        pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+        addEventListener(t, f) { (events[t] = events[t] || []).push(f); },
+    });
+    const fakeDoc = {
+        documentElement: { getAttribute: () => null },
+        addEventListener() {}, querySelectorAll: () => [], head: { appendChild() {} },
+        createElement: (tag) => { const v = makeVideo(); (fakeDoc.created = fakeDoc.created || []).push(v); return v; },
+        body: { classList: { contains: () => false }, style: {} },
+    };
+    const calls = []; const ticks = []; let stopped = 0;
+    const fakeWin = {
+        matchMedia: () => ({ matches: true }), addEventListener() {}, innerHeight: 800,
+        OpenVibeViews: { preview(ref, of) { calls.push([ref, of]); return { tick(s) { ticks.push(s); }, stop() { stopped++; } }; } },
+    };
+    fakeWin.window = fakeWin;
+    const box = { window: fakeWin, document: fakeDoc, navigator: {}, setTimeout, clearTimeout };
+    vm.createContext(box);
+    vm.runInContext(src, box);
+    const thumb = { querySelector: () => null, insertBefore() {}, appendChild() {} };
+    const card = {
+        isConnected: true, dataset: { preview: 'https://openvibe.media/t/vod-7.mp4' },
+        classList: { add() {}, remove() {} },
+        getAttribute: (n) => (n === 'data-ov-view' ? 'media:vod:7' : n === 'data-ov-view-site' ? 'live' : null),
+        hasAttribute: () => false,
+        querySelector: (sel) => (sel === '.stream-card-thumb' ? thumb : null),
+    };
+    fakeWin.cardPreview.start(card);
+    for (const f of events.playing || []) f();
+    assert.strictEqual(calls.length, 1, 'preview counted once when the video plays');
+    assert.strictEqual(JSON.stringify(calls[0][0]), JSON.stringify({ service: 'media', kind: 'vod', id: '7', site: 'live' }));
+    assert.strictEqual(calls[0][1], 6, 'the preview video duration goes with it');
+    const v = (fakeDoc.created || [])[0];
+    assert.ok(v, 'video was created');
+    v.currentTime = 1.4; for (const f of events.timeupdate || []) f();
+    assert.strictEqual(ticks.reduce((a, b) => a + b, 0), 1.4, 'played seconds are ticked');
+    v.currentTime = 0.2; for (const f of events.timeupdate || []) f();   // loop wrapped
+    assert.strictEqual(ticks[ticks.length - 1], 0.2, 'playback after a loop wrap ticks from zero again');
+    fakeWin.cardPreview.stop();
+    assert.strictEqual(stopped, 1, 'leaving the card stops the preview view');
+}
+
 // Loaded before the files that render cards.
 const feats = JSON.parse(fs.readFileSync(path.join(ROOT, 'public/features.json'), 'utf8'));
 const F = feats.features || feats;
