@@ -1876,15 +1876,20 @@ async function initWebRTC(stream) {
                         }, 10000);
                         break;
                     case 'watch-queued':
-                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue.
+                        // Server: no broadcaster or healthy SFU yet — viewer added to pending queue, with the reason
+                        // (warming_up, awaiting_broadcaster, connecting, sfu_error).
                         // Stop the watch→offer timeout; we'll receive broadcaster-ready when ready.
-                        console.log('[Player] Watch queued — waiting for stream source to become available');
+                        console.log(`[Player] Watch queued (${msg.reason || 'no reason'}) — waiting for stream source to become available`);
                         if (_watchOfferTimer) { clearTimeout(_watchOfferTimer); _watchOfferTimer = null; }
                         _rewatchCount = 0;
-                        _updateStatus('Waiting for the stream', {
+                        // Nobody is sending to the stream: whatever the page says, it is not really live.
+                        const notLive = msg.reason === 'awaiting_broadcaster';
+                        _updateStatus(notLive ? 'Not live right now' : 'Waiting for the stream', {
                             phase: 'queue',
                             detail: msg.detail || 'The stream is live, but the viewer path is still warming up and waiting for usable media.',
-                            hint: 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
+                            hint: notLive
+                                ? 'The page keeps checking, and plays the stream as soon as the streamer starts sending.'
+                                : 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
                             showDiagnostics: true,
                         });
                         break;
