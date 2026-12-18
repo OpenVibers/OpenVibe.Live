@@ -326,6 +326,29 @@ async function getLiveStreamsByUserId(userId) {
     `, [userId]);
 }
 
+/**
+ * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
+ * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
+ */
+async function getPublicLocalPlaybackStreamIds(streamIds) {
+    if (!streamIds.length) return [];
+    const marks = streamIds.map(() => '?').join(', ');
+    const rows = await all(`
+        SELECT s.id
+        FROM streams s
+        JOIN users u ON u.id = s.user_id
+        JOIN channels c ON c.id = s.channel_id AND c.user_id = s.user_id
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        WHERE s.id IN (${marks}) AND s.is_live = 1 AND s.protocol = 'webrtc' AND s.media_seen_at IS NOT NULL
+          AND u.is_banned = 0 AND s.is_nsfw = 0 AND c.force_nsfw = 0
+          AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
+               AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
+          AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
+    `, streamIds);
+    return rows.map(r => r.id);
+}
+
 /** The most viewers a stream ever had on one restream platform (12-16, the owner: viewers by destination),
  *  kept from every numeric platform count a live read saw. A null count keeps no row: nothing was ever seen. */
 async function recordDestinationPeak(streamId, platform, viewers) {
@@ -4076,7 +4099,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
