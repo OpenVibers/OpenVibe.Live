@@ -335,7 +335,7 @@
             const aiHist = d.ai_peak != null && Number(d.ai_peak) > 0;
             const aiNow = Number(m.ai) > 0;
             const aiNote = aiHist
-                ? ` · total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, AI max ${exact(d.ai_peak, unit)})`
+                ? ` · total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, separate AI peak ${exact(d.ai_peak, unit)})`
                 : aiNow ? ` · current count includes ${exact(m.ai, unit)} AI viewers` : '';
             note.textContent = `Sampled every 5 minutes · ${d.bucket === 'hour' ? 'hourly' : 'daily'} ${state.view === 'peak' ? 'peaks' : 'averages'}${d.coverage < 100 ? ` · ${d.coverage}% of this range has samples` : ''}${aiNote}`;
         } else {
@@ -353,10 +353,10 @@
             let peakAt = null;
             for (const p of d.points) if (p.peak != null && (peakAt == null || p.peak > peakAt.peak)) peakAt = p;
             const aiHist = d.ai_peak != null && Number(d.ai_peak) > 0;
-            // Current AI viewers show even when the recorded range has no AI yet; the peak tile uses the AI part of the
-            // same bucket as the total peak, never another bucket's AI peak.
+            // Current AI viewers show even when the recorded range has no AI yet; the peak tile uses ai_at_peak, the AI
+            // part of the exact sample that made the total peak (not another time's AI peak).
             const nowAi = Number(m.ai) > 0 ? el('span', 'sn-tile-sub', `· ${exact(m.ai, unit)} AI`) : null;
-            const peakAi = peakAt && peakAt.ai_peak != null ? Number(peakAt.ai_peak) : 0;
+            const peakAi = peakAt && peakAt.ai_at_peak != null ? Number(peakAt.ai_at_peak) : 0;
             let peakExtra = null;
             if (peakAt || peakAi > 0) {
                 const bits = [];
@@ -432,7 +432,7 @@
 
         const svg = svgEl('svg', { class: 'sn-svg', width: W, height: H, viewBox: `0 0 ${W} ${H}` });
         const unit = current().unit || '';
-        const aiNote = reading && d.ai_peak != null && Number(d.ai_peak) > 0 ? ` Total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, AI maximum ${exact(d.ai_peak, unit)}).` : '';
+        const aiNote = reading && d.ai_peak != null && Number(d.ai_peak) > 0 ? ` Total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, separate AI peak ${exact(d.ai_peak, unit)}).` : '';
         plot.setAttribute('aria-label', `${current().label}, ${rangeName()}: ${present.length ? `from ${fmt(present[0], unit)} to ${fmt(present[present.length - 1], unit)}, highest ${fmt(Math.max(...present), unit)}` : 'no data'}.${aiNote} Use the table view for every value.`);
 
         // Hairline grid on clean ticks, labels in the muted text colour.
@@ -517,7 +517,7 @@
             const val = el('div', 'sn-tip-value', v == null ? 'no samples' : exact(v, unit));
             const rows = [val, el('div', 'sn-tip-label', bucketLabel(p))];
             if (reading && state.view === 'avg' && p.peak != null) rows.push(el('div', 'sn-tip-extra', `peak ${exact(p.peak, unit)}`));
-            if (reading && p.ai_peak != null) rows.push(el('div', 'sn-tip-extra', `includes AI: avg ${exact(p.ai_avg, unit)} · peak ${exact(p.ai_peak, unit)}`));
+            if (reading && p.ai_peak != null) rows.push(el('div', 'sn-tip-extra', `AI viewers: avg ${exact(p.ai_avg, unit)} · separate peak ${exact(p.ai_peak, unit)}`));
             if (!reading && state.view === 'total') rows.push(el('div', 'sn-tip-extra', `+${exact(p.value, unit)} that day`));
             tip.replaceChildren(...rows);
             tip.hidden = false;

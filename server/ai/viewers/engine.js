@@ -84,14 +84,50 @@ class AiViewersEngineV3 {
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
 
     // ── Lifecycle ─────────────────────────────────────────────
+    _rosterSig(bots) {
+        return JSON.stringify((bots || []).map(b => [b.id, b.username, b.display_name, b.is_active, b.source, b.avatar_color, b.persona_json, b.brain_json, b.updated_at]));
+    }
+    /**
+     * One consistent startup snapshot of the owner's settings and roster. Reads settings/roster twice and only accepts
+     * the pair when both consecutive reads agree (bounded retries); any unreadable settings/config declines to start.
+     * A pause, disable or roster edit during startup therefore cannot leave stale settings or old bots attached.
+     */
+    async _startSnapshot(userId, full) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+                const cfg = await db.getChannelAiConfig(userId);
+                if (!cfg || !cfg.enabled) return null;
+                const settings = await settingsMod.getSettings(userId);
+                if (!settings) return null;
+                if (await this._killSwitch()) return null;
+                if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) return null;
+                const bots = await roster.ensureRoster(userId, settings.roster_size);
+                if (!bots || !bots.length) return null;
+                const cfgAfter = await db.getChannelAiConfig(userId);
+                if (!cfgAfter || !cfgAfter.enabled) return null;
+                const settingsAfter = await settingsMod.getSettings(userId);
+                if (!settingsAfter) return null;
+                if (await this._killSwitch()) return null;
+                if (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false) return null;
+                const botsAfter = await roster.ensureRoster(userId, settingsAfter.roster_size);
+                if (!botsAfter || !botsAfter.length) return null;
+                const cfgSame = String(cfg.enabled) === String(cfgAfter.enabled) &&
+                    String(cfg.settings_json || '') === String(cfgAfter.settings_json || '') &&
+                    String(cfg.updated_at || '') === String(cfgAfter.updated_at || '') &&
+                    String(cfg.use_shared_key) === String(cfgAfter.use_shared_key) &&
+                    String(cfg.byo_in_ai) === String(cfgAfter.byo_in_ai);
+                const settingsSame = JSON.stringify(settings) === JSON.stringify(settingsAfter);
+                const botsSame = this._rosterSig(bots) === this._rosterSig(botsAfter);
+                if (cfgSame && settingsSame && botsSame) return { cfg: cfgAfter, settings: settingsAfter, bots: botsAfter };
+            } catch { return null; }
+        }
+        return null;
+    }
     async startForStream(stream) {
         try {
             if (!stream || !stream.id || !stream.user_id) return;
             if (this.workers.has(stream.id)) return;
             if (await this._killSwitch()) return;
-            let cfg = await db.getChannelAiConfig(stream.user_id);
-            if (!cfg.enabled) return;
-            let settings = await settingsMod.getSettings(stream.user_id, cfg);
             let full = stream;
             try { full = await db.getStreamById(stream.id) || stream; } catch { /* */ }
             let openreLive = false;
@@ -99,41 +135,13 @@ class AiViewersEngineV3 {
                 try { openreLive = await require('../../openre/mirror').hasLiveSession(full.id); } catch { openreLive = false; }
             }
             if (this._waitsForMedia(full, null, openreLive)) return;
-            if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) {
-                console.log(`[AI-Viewers] slot ${full.managed_stream_id} has AI viewers off — not starting for stream ${stream.id}`);
-                return;
-            }
-            const bots = await roster.ensureRoster(stream.user_id, settings.roster_size);
-            if (!bots.length) return;
-
             const lastChatId = await chatReads.channelMaxIdPeek(stream.user_id);   // Chat's cursor, so the first tick does not replay old lines
-            // Recheck the owner's current config, pause state and roster immediately before registration: a pause, a disable
-            // or a roster change may have landed while the reads above were in flight, and this worker was not in the
-            // pausing command's worker list yet. Any unavailable fresh read declines to start rather than using stale settings.
-            let freshBots = bots;
-            try {
-                cfg = await db.getChannelAiConfig(stream.user_id);
-                if (!cfg || !cfg.enabled || await this._killSwitch()) return;
-                settings = await settingsMod.getSettings(stream.user_id);
-                if (!settings) return;
-                if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) {
-                    console.log(`[AI-Viewers] slot ${full.managed_stream_id} has AI viewers off — not starting for stream ${stream.id}`);
-                    return;
-                }
-                freshBots = await roster.ensureRoster(stream.user_id, settings.roster_size);
-                if (!freshBots || !freshBots.length) return;
-                // Final read after the roster lookup, which can yield too: the latest settings/cfg must still be enabled
-                // and readable, and its pause state is what the worker registers with.
-                cfg = await db.getChannelAiConfig(stream.user_id);
-                if (!cfg || !cfg.enabled) return;
-                settings = await settingsMod.getSettings(stream.user_id);
-                if (!settings) return;
-                if (await this._killSwitch()) return;
-                if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) return;
-            } catch { return; }
+            const snap = await this._startSnapshot(stream.user_id, full);
+            if (!snap) return;
             if (this.workers.has(stream.id)) return;
+            const { cfg, settings, bots } = snap;
             const worker = {
-                streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots: freshBots,
+                streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots,
                 stable: null,                       // cached stable prefix {text,hash,at}
                 lastChatId,                         // Chat's cursor, so the first tick does not replay old lines
                 lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, ticking: false,
@@ -156,8 +164,8 @@ class AiViewersEngineV3 {
             // The peek above may have answered Live's mirror while Chat's cache was cold; refresh the
             // cursor from Chat before the first tick (4 s away) so it cannot replay lines from earlier.
             chatReads.channelMaxId(stream.user_id).then((id) => { if (!worker.stopped) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
-            await poster.log(worker, { event: 'info', reason: `engine v3 started — ${freshBots.length} viewer(s), ${settings.activity} activity, director every ${settings.director_interval_sec}s` });
-            console.log(`[AI-Viewers v3] started for stream ${stream.id} (user ${stream.user_id}, ${freshBots.length} bots)`);
+            await poster.log(worker, { event: 'info', reason: `engine v3 started — ${bots.length} viewer(s), ${settings.activity} activity, director every ${settings.director_interval_sec}s` });
+            console.log(`[AI-Viewers v3] started for stream ${stream.id} (user ${stream.user_id}, ${bots.length} bots)`);
             this._scheduleTick(worker, 4000);
             worker.foldTimer = setInterval(() => this._fold(worker).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000);
         } catch (e) { console.warn('[AI-Viewers v3] start failed:', e.message); }

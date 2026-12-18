@@ -143,8 +143,9 @@ const path = require('path');
     assert.ok(/GREATEST\(viewers - COALESCE\(ai_viewers, 0\), 0\)/.test(dbSrc), 'home watch hours and busiest hour subtract the AI part from viewer samples');
     assert.match(read('public/js/stats-nerds.js'), /total includes AI viewers \(AI average \$\{exact\(d\.ai_avg/, 'Stats for Nerds names the AI part in its reading range');
     assert.match(read('public/js/stats-nerds.js'), /const nowAi = Number\(m\.ai\) > 0 \?/, 'Stats for Nerds shows current AI viewers even when recorded history has none');
-    assert.match(read('public/js/stats-nerds.js'), /const peakAi = peakAt && peakAt\.ai_peak/, 'Stats for Nerds takes AI at the same bucket as the total peak');
-    assert.match(read('public/js/stats-nerds.js'), /includes AI: avg \$\{exact\(p\.ai_avg/, 'Stats for Nerds tooltips name the AI split per bucket');
+    assert.match(read('public/js/stats-nerds.js'), /const peakAi = peakAt && peakAt\.ai_at_peak/, 'Stats for Nerds takes AI at the exact peak sample, not another observation');
+    assert.match(read('public/js/stats-nerds.js'), /separate AI peak/, 'Stats for Nerds labels AI’s separate peak');
+    assert.match(read('public/js/stats-nerds.js'), /AI viewers: avg \$\{exact\(p\.ai_avg/, 'Stats for Nerds tooltips name the AI split per bucket');
     assert.match(read('server/db/database.js'), /ai_avg.*ai_peak|ai_peak.*ai_avg/s, 'the historical reading series carries the AI split');
 
     // One active-count rule, active → paused → resumed → stopped (and muted slots are not active): the live count and
@@ -265,7 +266,7 @@ const path = require('path');
     await engine.stopForStream(9599);
 
     // An unavailable fresh settings read declines to start instead of registering stale viewers.
-    let failRead = 3;
+    let failRead = 2;
     let readCount = 0;
     const setStubs = (fn) => { settingsMod.getSettings = fn; };
     runtime.paused = false;
@@ -299,6 +300,18 @@ const path = require('path');
     assert.strictEqual(fresh.bots.length, 3, 'the worker uses the fresh roster size');
     assert.strictEqual(rosterSizes[rosterSizes.length - 1], 3, 'the fresh roster lookup uses the fresh size');
     await engine.stopForStream(9602);
+
+    // A roster edit during startup is caught by the snapshot comparison and the next attempt attaches the new roster.
+    db.getChannelAiConfig = async () => ({ enabled: true, updated_at: 'same' });
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    let rosterCalls = 0;
+    roster.ensureRoster = async () => { rosterCalls++; return rosterCalls === 1 ? [bots[0]] : [bots[0], bots[1]]; };
+    await engine.startForStream({ id: 9603, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    const changed = engine.workers.get(9603);
+    assert.ok(changed, 'startup retries a changing roster instead of attaching the old bots');
+    assert.strictEqual(changed.bots.length, 2, 'the worker carries the roster from the matching snapshot');
+    assert.ok(rosterCalls >= 3, 'the roster was re-read until two snapshots agreed');
+    await engine.stopForStream(9603);
 
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream; roster.ensureRoster = origEnsure;
     chatReads.channelMaxIdPeek = origPeek; chatReads.channelMaxId = origMax;

@@ -2012,7 +2012,10 @@ async function getReadingSeries(metric, days = 7) {
     let rows = [];
     try {
         rows = await all(`SELECT to_char(ov_ts(sampled_at), '${fmt}') AS b, AVG(${col})::float8 AS avg, MAX(${col}) AS peak,
-                ${viewers ? 'AVG(COALESCE(ai_viewers,0))::float8 AS ai_avg, MAX(COALESCE(ai_viewers,0)) AS ai_peak' : 'NULL::float8 AS ai_avg, NULL::float8 AS ai_peak'}, COUNT(*) AS n
+                ${viewers
+                    ? `AVG(COALESCE(ai_viewers,0))::float8 AS ai_avg, MAX(COALESCE(ai_viewers,0)) AS ai_peak,
+                       (ARRAY_AGG(COALESCE(ai_viewers,0) ORDER BY ${col} DESC, sampled_at ASC))[1] AS ai_at_peak`
+                    : 'NULL::float8 AS ai_avg, NULL::float8 AS ai_peak, NULL::float8 AS ai_at_peak'}, COUNT(*) AS n
             FROM viewer_samples WHERE sampled_at >= datetime('now', ?) GROUP BY b`, [hourly ? `-${days * 24 - 1} hours` : `-${days - 1} days`]);
     } catch { rows = []; }
     const byB = new Map(rows.map(r => [r.b, r]));
@@ -2026,7 +2029,9 @@ async function getReadingSeries(metric, days = 7) {
         const p = { t: key, value: r ? Math.round(Number(r.avg) * 10) / 10 : null, peak: r ? Number(r.peak) : null };
         if (viewers) {
             p.ai_avg = r && r.ai_avg != null ? Math.round(Number(r.ai_avg) * 10) / 10 : null;
-            p.ai_peak = r && r.ai_peak != null ? Number(r.ai_peak) : null;
+            p.ai_peak = r && r.ai_peak != null ? Number(r.ai_peak) : null;           // AI's own separate peak in the bucket
+            // The AI part of the exact sample that produced the bucket's total peak (observations in one bucket differ).
+            p.ai_at_peak = r && r.ai_at_peak != null ? Number(r.ai_at_peak) : null;
         }
         points.push(p);
     }
