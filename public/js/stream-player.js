@@ -5038,7 +5038,9 @@ function _prefsAudioApply() {
     if (!P) return;
     const st = P._state ? P._state() : { v: {} };
     const volume = 'volume' in st.v ? P.get('volume') : getSavedVolume() / 100;
-    const muted = 'mute' in st.v ? P.get('mute') : getSavedMuted();
+    // An embed's forced mute is authoritative (22:21): applying a synced unmuted choice
+    // must never unmute an embed without a user gesture -- getSavedMuted enforces it.
+    const muted = 'mute' in st.v && !window.OVChannelEmbedForceMuted ? P.get('mute') : getSavedMuted();
     setVolume(volume, { muted, persistLevel: false });
     const slider = document.getElementById('volume-slider');
     if (slider) slider.value = Math.round(volume * 100);

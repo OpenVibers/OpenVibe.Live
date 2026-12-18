@@ -25,7 +25,7 @@ function extract(name) {
     throw new Error(`unbalanced ${name}`);
 }
 
-function makeWorld(prefsState) {
+function makeWorld(prefsState, embedForce = false) {
     const ls = new Map(Object.entries({ openvibe_player_volume: '80', openvibe_player_muted: '0' }));
     const sets = [];
     const video = { volume: 0.8, muted: false };
@@ -49,7 +49,7 @@ function makeWorld(prefsState) {
         document: {
             getElementById: (id) => (id === 'video-element' ? video : id === 'volume-slider' ? slider : id === 'btn-volume' ? volBtn : null),
         },
-        window: { OVPlayerPrefs: P },
+        window: { OVPlayerPrefs: P, OVChannelEmbedForceMuted: embedForce || undefined },
     };
     vm.createContext(ctx);
     vm.runInContext(['setVolume', 'getSavedVolume', 'getSavedMuted', '_prefsAudioApply'].map(extract).join('\n'), ctx);
@@ -88,6 +88,15 @@ function makeWorld(prefsState) {
     assert.strictEqual(w.video.muted, true, 'the synced mute applies');
     assert.strictEqual(w.video.volume, 0, 'setVolume zeroes the element while muted (its own semantics)');
     assert.strictEqual(w.slider.value, 80, 'the slider keeps the legacy 80, not the 1.0 prefs default');
+}
+
+// An embed's forced mute beats a synced unmuted choice: applying prefs must not unmute
+// an embed without user interaction (22:21).
+{
+    const w = makeWorld({ volume: 0.4, mute: false }, true);
+    w.run('_prefsAudioApply()');
+    assert.strictEqual(w.video.muted, true, 'an embed stays muted even when the synced choice is unmuted');
+    assert.strictEqual(w.run('getSavedMuted()'), true, 'getSavedMuted agrees in an embed');
 }
 
 console.log('player-prefs-live: synced volume/mute win, user changes mirror, programmatic applies don\u2019t, partial prefs are partial');
