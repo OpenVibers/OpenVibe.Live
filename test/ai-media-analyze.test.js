@@ -291,6 +291,25 @@ const server = http.createServer((req, res) => {
                 'direct part: end-instant start drops, straddle clamps to the part end');
             db.getTimeline = realGetTimeline;
 
+            // Open history row (03:51): no part end, but the finalized VOD is 60 s -- the
+            // VOD duration is the bound. Cues past 60 s drop; a straddle clamps to 60.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, NULL, 991, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 70, end_sec: 80, label: 'Beyond', confidence: 0.99 },
+                { start_sec: 50, end_sec: 80, label: 'Straddle', confidence: 0.9 },
+                { start_sec: 60, end_sec: 65, label: 'AtEnd', confidence: 0.85 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (991)');
+            const before991 = calls.length;
+            await remote.analyze('vod', { id: 991, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 55, object_id: 'med_desc000000000000000012' });
+            const desc991 = calls.slice(before991).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc991.length, 1, 'the open-row fixture publishes');
+            assert.deepStrictEqual(desc991[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[50, 60, 'Straddle']],
+                'open history row: the finalized VOD duration caps the part (past-60 cues drop)');
+            db.getTimeline = realGetTimeline;
+
             // Joined recording with a gap (Review 8): part1 event keeps its time, the gap
             // event drops, the part2 event lands at joined time (100 + elapsed in part 2).
             const recordings = require('../server/streaming/recordings');

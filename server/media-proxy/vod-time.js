@@ -46,7 +46,10 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
     }
     const part = mapping && 'part' in mapping ? mapping.part : await require('../streaming/stream-history').partForVod(vod.id);
     if (!part) return rows;
-    const len = part.end != null ? part.end - part.at : Infinity;
+    // The shorter VERIFIED playable bound (03:51): an open history row (no end) must not
+    // bypass the finalized VOD's own duration -- a 60 s VOD accepts no cue past 60 s.
+    const vodLen = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
+    const len = Math.min(part.end != null ? part.end - part.at : Infinity, vodLen);
     // Same half-open bounds as the joined branch (03:27): a start at the part's exact
     // end instant is outside it, and an end past the part clamps to the part end --
     // a direct 60 s part must not accept a 60 s start or return a 70 s end.
@@ -93,7 +96,12 @@ async function clockMapping(vod) {
     const part = await require('../streaming/stream-history').partForVod(vod.id);
     if (!part) return null;
     const at = Number(part.at);
-    return Number.isFinite(at) && at >= 0 ? { part } : null;
+    if (!Number.isFinite(at) || at < 0) return null;
+    // A verified playable bound must exist (03:51): the history row's end, or the
+    // finalized VOD's duration -- an open row on a durationless vod waits, never maps.
+    const endBound = part.end != null && Number.isFinite(Number(part.end)) ? Number(part.end) - at : Infinity;
+    const vodBound = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
+    return Math.min(endBound, vodBound) > 0 ? { part } : null;
 }
 
 module.exports = { inVodTime, mappingVerified, clockMapping };
