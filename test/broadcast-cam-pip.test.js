@@ -78,8 +78,12 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
         ], "its own idle PIP slot (not the live one, not someone else's); no new slot; the camera stream it started is ended when it cannot publish");
         assert.match(calls.find((c) => c[0] === 'WS')[1], /^wss:\/\/openvibe\.live\/ws\/broadcast\?token=tok_abc&streamId=9001&role=broadcaster$/);
         assert.ok(s.t.stopped, 'the camera is let go');
-        assert.match(toasts[0][0], /could not go live as its own stream .* The screen share carries on\./);
+        assert.match(toasts[0][0], /could not go live as its own stream\. The screen share carries on\./);
         assert.strictEqual(cam._sessions.size, 0);
+
+        const handledByOverlay = load({ pips });
+        assert.equal(await handledByOverlay.cam.start(ss(), camStream(), { reportFailure: false }), false);
+        assert.deepEqual(handledByOverlay.toasts, [], 'the overlay control can report that failure itself without a duplicate toast');
     }
 
     // None: a new "<title> camera" slot, added as a PIP where the settings put the camera.
@@ -131,7 +135,7 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
     // broadcast.js: the camera goes out on its own when wanted, the composite otherwise; it ends with the stream.
     {
         const b = read('public/js/broadcast.js');
-        assert.ok(/if \(camStream && window\.OVCamPip && OVCamPip\.wanted\(ss\) && await OVCamPip\.prepare\(ss\)\) \{[\s\S]{0,900}OVCamPip\.start\(ss, camStream\);\n\s+\} else if \(camStream\) \{\n\s+_startPipComposite\(/.test(b),
+        assert.ok(/pip\.wanted\(ss\)[\s\S]*pip\.prepare\(ss\)[\s\S]*pip\.start\(ss, camStream[\s\S]*_startPipComposite\(/.test(b),
             'its own stream when its slot and go-live are ready, drawn in as before otherwise');
         assert.ok(/\/\/ Without a camera overlay, a camera that was its own stream ends with this one\.\n\s+if \(!ss\._cameraOverlayEnabled && window\.OVCamPip\) OVCamPip\.stop\(ss\.streamData && ss\.streamData\.id\);/.test(b), 'turning the camera off ends its stream');
         // Going live opens the screen first and makes the stream only once there is a picture: the camera's own stream is
