@@ -33,6 +33,12 @@ const seenOpts = { vod: [], clip: [] };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
 
+    // Comment-count resolution is observable: threadFor can CREATE a Community thread on a
+    // miss, so an authority read must never reach it (00:45).
+    let commentCalls = 0;
+    const commentsPath = require.resolve('../server/media-proxy/comments');
+    require.cache[commentsPath] = { id: commentsPath, filename: commentsPath, loaded: true, exports: { commentCount: async () => { commentCalls++; return 7; } } };
+
     const express = require('express');
     const app = express();
     app.use('/api/vods', require('../server/media-proxy/vods'));
@@ -52,6 +58,7 @@ const seenOpts = { vod: [], clip: [] };
     let r = await get('/api/vods/300', '203.0.113.1');
     assert.strictEqual(r.status, 200);
     assert.strictEqual(await views('vod', 300), 1, 'the normal read recorded one view');
+    assert.strictEqual(commentCalls, 1, 'the normal read resolves the comment count');
     assert.ok(!seenOpts.vod.at(-1) || !seenOpts.vod.at(-1).headers, 'the normal read carries no bypass header');
 
     // Revoked: the authority read sees the revocation at once, and records nothing.
@@ -60,6 +67,7 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(r.status, 404, 'fresh read after revocation: the missing-VOD answer');
     assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh 404 is never stored by any cache');
     assert.strictEqual(await views('vod', 300), 1, 'the authority read recorded no view');
+    assert.strictEqual(commentCalls, 1, 'the authority read resolved no comment count (no thread-creation path)');
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the authority read opts out of the shared Media read');
 
     // Public again: the authority read serves, still counting nothing from its new address.
@@ -73,11 +81,13 @@ const seenOpts = { vod: [], clip: [] };
     r = await get('/api/clips/400', '203.0.113.4');
     assert.strictEqual(r.status, 200);
     assert.strictEqual(await views('clip', 400), 1, 'the normal clip read recorded one view');
+    assert.strictEqual(commentCalls, 2, 'the normal clip read resolves the comment count');
     clipBacking.visibility = 'private'; clipBacking.is_public = 0;
     r = await get('/api/clips/400?fresh=1', '203.0.113.5');
     assert.strictEqual(r.status, 404, 'fresh clip read after revocation: 404');
     assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh clip 404 is never stored either');
     assert.strictEqual(await views('clip', 400), 1, 'the clip authority read recorded no view');
+    assert.strictEqual(commentCalls, 2, 'the clip authority read resolved no comment count');
     assert.deepStrictEqual(seenOpts.clip.at(-1) && seenOpts.clip.at(-1).headers, { 'x-ov-fresh-read': '1' });
 
     server.close();

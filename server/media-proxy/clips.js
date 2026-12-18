@@ -332,7 +332,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
             authority ? Promise.resolve(null) : db.run('INSERT INTO content_views (content_type, content_id, ip) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', ['clip', clip.id, ip]).catch(() => null),
             clip.stream_id ? db.getStreamById(clip.stream_id).catch(() => null) : null,
             db.getClipAiState(clip.id).catch(() => null),
-            commentCount('clip', clip.id, clip.title, req.ip).catch(() => null),   // null when Community is unreachable
+            // An authority read resolves no comment count: resolving can CREATE the thread in Community.
+            authority ? Promise.resolve(null) : commentCount('clip', clip.id, clip.title, req.ip).catch(() => null),   // null when Community is unreachable
         ]);
 
         try {

@@ -643,7 +643,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
             media.listClips(vod.stream_id ? { stream_id: vod.stream_id } : { vod_id: vod.id }).catch(() => null),
             // Unique-view tracking stays local (content_views is a Live table); an authority read records none.
             authority ? Promise.resolve(null) : db.run('INSERT INTO content_views (content_type, content_id, ip) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', ['vod', vod.id, ip]).catch(() => null),
-            commentCount('vod', vod.id, vod.title, req.ip).catch(() => null),   // null when Community is unreachable
+            // An authority read resolves no comment count: resolving can CREATE the thread in Community.
+            authority ? Promise.resolve(null) : commentCount('vod', vod.id, vod.title, req.ip).catch(() => null),   // null when Community is unreachable
         ]);
 
         // Enrich with local stream details for chat replay.
