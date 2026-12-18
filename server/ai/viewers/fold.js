@@ -34,7 +34,7 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
     const r = await viewerRun('live.viewers.fold', {
         channel_memory: clip(channelMemory, 2000),
         personas: entries.slice(0, 30).map(e => ({ username: clip(e.bot.username, 80), memory: clip(e.memory, 2000), lines: e.lines.map(l => clip(l, 400)).slice(-20) })),
-    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary' });
+    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: allowed });
     if (!r || !await allowed()) return null;
     const out = r.output;
     if (!out || !Array.isArray(out.memories)) return null;

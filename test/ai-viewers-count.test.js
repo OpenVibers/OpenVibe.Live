@@ -847,6 +847,24 @@ const path = require('path');
         assert.strictEqual(foldW.stats.cost, 0, 'a no-fold stop during foldAll suppresses the engine cost write after it returns');
         assert.ok(!posted.some((e) => e.event === 'fold'), 'and suppresses the post-fold receipt log');
         engine.workers.delete(9634);
+
+        // The same stop fence reaches final admission after AI budget preflight, before any provider request.
+        const aiService = require('../server/ai/ai-service');
+        const llm = require('../server/ai/llm');
+        const origEnabled = aiService.enabled, origRun = aiService.run;
+        const origLlmEnabled = llm.isEnabled, origWithin = llm.withinBudget;
+        const origFoldConfig = db.getChannelAiConfig;
+        let preflightAlive = true, providerRuns = 0;
+        aiService.enabled = () => true;
+        aiService.run = async () => { providerRuns++; throw new Error('provider must not start after no-fold stop'); };
+        llm.isEnabled = async () => { preflightAlive = false; return true; };
+        llm.withinBudget = async () => true;
+        db.getChannelAiConfig = async () => ({ settings_json: '{}' });
+        const preflightFold = await fold.foldAll(foldWorker, { provider: null, guard: async () => preflightAlive });
+        aiService.enabled = origEnabled; aiService.run = origRun; llm.isEnabled = origLlmEnabled; llm.withinBudget = origWithin;
+        db.getChannelAiConfig = origFoldConfig;
+        assert.strictEqual(preflightFold, null, 'a no-fold stop during AI budget preflight returns no fold result');
+        assert.strictEqual(providerRuns, 0, 'the provider request never starts after the preflight stop');
     }
 
     db.getLiveStreamsByUserId = liveStub;
