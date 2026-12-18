@@ -312,6 +312,63 @@ async function maybeStartRsRestream(streamId) {
     }
 }
 
+// M30 step 3: caption transport over the signaling socket for the studio's server engine.
+// Segments ride as base64 PCM16 (320 ms ≈ 10 KB → ~13 KB on the wire); cues ride back and are
+// fanned out ONLY to the caption session bound to that cue's stream (Review 5: listeners are
+// per-stream, never one global set — with two slots live, slot A's words must not preview or
+// forward as slot B's). The sequence counter never resets within a page load and the server
+// forgets it on disconnect, so a reconnect cannot replay stale segments.
+const _captionCueListeners = new Map();   // streamId → Set<cb>
+function _dispatchCaptionCue(streamId, msg) {
+    const set = _captionCueListeners.get(streamId);
+    if (!set) return;
+    for (const cb of [...set]) { try { cb(msg); } catch { /* a listener is gone */ } }
+}
+let _captionSeq = Math.floor(Math.random() * 1000000);
+function _pcm16ToBase64(pcm16) {
+    const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(bin);
+}
+window.OVLiveCaptionsSendCue = function (streamId, cue) {
+    const ss = getStreamState(streamId);
+    if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN || !cue || !cue.text) return false;
+    try {
+        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 } }));
+        return true;
+    } catch { return false; }
+};
+window.OVLiveCaptionsTransport = function (streamId) {
+    return {
+        isOpen() {
+            const ss = getStreamState(streamId);
+            return !!(ss && ss.signalingWs && ss.signalingWs.readyState === WebSocket.OPEN);
+        },
+        sendSegment(pcm16, t0_ms) {
+            const ss = getStreamState(streamId);
+            if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
+            try {
+                ss.signalingWs.send(JSON.stringify({ type: 'caption-segment', seq: ++_captionSeq, t0_ms: Math.round(t0_ms) || 0, pcm16: _pcm16ToBase64(pcm16) }));
+                return true;
+            } catch { return false; }
+        },
+        // Captions off (05:06): tell the server to discard queued transcriptions for
+        // this stream instead of publishing them to viewers after the toggle.
+        sendStop() {
+            const ss = getStreamState(streamId);
+            if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
+            try { ss.signalingWs.send(JSON.stringify({ type: 'caption-segment-stop' })); return true; } catch { return false; }
+        },
+        onCue(cb) {
+            let set = _captionCueListeners.get(streamId);
+            if (!set) { set = new Set(); _captionCueListeners.set(streamId, set); }
+            set.add(cb);
+            return () => { set.delete(cb); if (!set.size) _captionCueListeners.delete(streamId); };
+        },
+    };
+};
+
 function sendBroadcastSignal(ss, msg) {
     if (!ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
     if (ss.signalingWs.bufferedAmount > BROADCAST_SIGNALING_MAX_BUFFERED_AMOUNT) return false;
@@ -5778,6 +5835,9 @@ async function handleSignalingMessage(streamId, msg) {
     const ss = getStreamState(streamId);
     if (!ss) return;
     switch (msg.type) {
+        case 'caption-cue':
+            _dispatchCaptionCue(streamId, msg);
+            break;
         case 'ingest-health':
             _applyIngestHealth(streamId, ss, msg);
             break;
@@ -5787,6 +5847,7 @@ async function handleSignalingMessage(streamId, msg) {
             _updateTotalViewerCount();
             break;
         case 'welcome':
+            window.__bcCaptionsEnabled = msg.captions === true;
             console.log(`[Broadcast] Stream ${streamId} welcome:`, msg);
             // Store server-provided ICE servers (includes TURN if configured)
             if (msg.iceServers && Array.isArray(msg.iceServers)) {

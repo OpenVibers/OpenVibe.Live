@@ -152,15 +152,6 @@ let playerLoadState = null;
 let _playerSlowTimer = null;
 let _playerPlaceholderHideTimer = null;
 
-function _escapePlayerHtml(value) {
-    return String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
 function _getPlayerProtocolLabel(protocol) {
     switch (protocol) {
         case 'webrtc': return 'WebRTC SFU';
@@ -848,12 +839,9 @@ function _hideCameraPausedNote() {
     document.getElementById('camera-paused-note')?.remove();
 }
 
-/* ── The source, not this viewer (12-16) ──
-   Two days of freeze reports showed most of them were the source's doing: the streamer's camera paused or black, the
-   producer under the viewer dead, the ingest stalled. Nothing the viewer does brings that picture back, so the health
-   monitor waits for the source instead of restarting transports and rebuilding the session (stream 3363: 27 s frozen
-   while the camera was paused, all of it spent on the ladder). The server says so in its own messages; these flags
-   remember it for as long as this viewer session lives (the server repeats both states to every new session). */
+/* ── The source, not this viewer (12-16): most freeze reports were the source (camera paused/black,
+   producer dead, ingest stalled). The health monitor waits for the source instead of restarting
+   transports (stream 3363 burned 27 s on the ladder); the server's own messages set these flags. */
 function _setSourceFlag(flag, on) {
     if (!player) return;
     player[flag] = !!on;
@@ -892,13 +880,10 @@ function _noteViewerRestart(streamId) {
 }
 
 /**
- * The viewer-health monitor for a transport (12-17): one for as long as this viewer session lives. The first
- * transport gets a new one; every fresh transport after it is pointed out to the monitor that is already watching, so
- * a catch-up cannot forget its cooldown by restarting — a new monitor began with a fresh one, and a viewer that stayed
- * far behind live was given a fresh transport again and again.
- *
- * `make()` returns the options for this transport (what createMonitor takes). Returns the monitor, or null when this
- * transport is not the one to watch (or is already watched).
+ * The viewer-health monitor for a transport (12-17): one per viewer session. Later transports join the
+ * monitor already watching, so a catch-up cannot forget its cooldown by restarting (a fresh monitor
+ * restarted a far-behind viewer again and again). `make()` returns this transport's monitor options;
+ * null when this transport is not the one to watch (or already is).
  */
 function _monitorForTransport(transport, make) {
     if (!window.OVViewerHealth || !player || player._sfuRecvTransport !== transport) return null;
@@ -1456,11 +1441,9 @@ function _jsmpegAudible(jp) {
     return Number(out.volume) > 0;
 }
 /**
- * JSMpeg behind another app (12-10, the owner: background play for every method). It decodes from
- * requestAnimationFrame, which a hidden page never runs, so its sound stopped the moment the viewer switched apps. With
- * sound on, a timer drives the same update while hidden (each tick's animation request is cancelled so none pile up for
- * the return); without sound it rests, as JSMpeg did itself, and its source keeps only the newest media, so the return
- * is at the live edge. Back in front the animation loop takes over again.
+ * JSMpeg behind another app (12-10): it decodes from requestAnimationFrame, which a hidden page never
+ * runs, so sound died on app-switch. Audible: a timer drives the same update while hidden (each tick
+ * cancels its animation request). Silent: it rests and returns at the live edge.
  */
 function _attachJsmpegLife(jp) {
     if (!window.OVPlaybackLife || !jp) return;
@@ -1733,6 +1716,9 @@ async function initWebRTC(stream) {
             try {
                 const msg = JSON.parse(e.data);
                 switch (msg.type) {
+                    case 'caption-cue':
+                        _pushLiveCaption(msg);
+                        break;
                     case 'welcome':
                         player.myPeerId = msg.peerId;
                         // Store server-provided ICE servers (includes TURN if configured)
@@ -2323,24 +2309,10 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             });
             _rtcMark('track');
 
-            // Playout buffering. This used to force BOTH receivers to 0, which removed the
-            // very slack playback depends on:
-            //
-            //  • A/V sync. The browser aligns audio to video from RTCP sender reports, and
-            //    that means holding audio back until the matching video frame has decoded.
-            //    A 0 target on the AUDIO receiver leaves nowhere to hold it, so audio renders
-            //    the instant it arrives and runs ahead of video — the "audio plays early"
-            //    desync, which is why it showed up on openvibe.live and not just on restreams.
-            //  • Freezes. A 0 target on video leaves no buffer to absorb ordinary network
-            //    jitter, so a slightly late frame is simply late — visible as a frozen frame.
-            //
-            // The old comment claimed the receiver still grows the buffer adaptively; a hard 0
-            // target fights that adaptation rather than cooperating with it.
-            //
-            // So we now set NEITHER and let the browser manage both buffers. Its adaptive
-            // jitter buffer already targets the minimum delay the network allows and grows
-            // only when it has to — that is strictly better than any constant we could pick
-            // here, and unlike a hardcoded target it costs no latency on a clean connection.
+            // Playout buffering: set NEITHER receiver's target. Forcing both to 0 removed the
+            // slack A/V sync needs (audio held for its video frame via RTCP reports; at 0 it
+            // renders instantly and runs ahead) and left no jitter buffer (late frame = frozen
+            // frame). The browser's adaptive buffer targets the minimum workable delay itself.
 
             // Keep a handle on the VIDEO receiver so the freeze watchdog can read framesDecoded
             // when requestVideoFrameCallback isn't available.
@@ -5054,7 +5026,59 @@ function getSavedPlayerAudioState() {
 }
 
 /* ── Cleanup ──────────────────────────────────────────────────── */
+// M30 step 4: live captions via the shared OVCaptions renderer (M25), lazy-loaded
+// on the first cue (04:08) so viewer/embed/popout pages do not pay for it eagerly.
+let _captionAssetsPromise = null;
+function _ensureCaptionAssets() {
+    if (window.OVCaptions && window.OVPlayerPrefs) return Promise.resolve(true);
+    if (_captionAssetsPromise) return _captionAssetsPromise;
+    _captionAssetsPromise = new Promise((resolve) => {
+        let settled = false;
+        const done = (ok) => { if (!settled) { settled = true; if (!ok) _captionAssetsPromise = null; resolve(ok); } };   // failed loads retry next cue (04:46)
+        const load = (src, next) => {
+            const el = document.createElement('script');
+            el.src = src; el.async = true;
+            el.onload = next; el.onerror = () => done(false);
+            document.head.appendChild(el);
+        };
+        load('/shared/player-prefs.js', () => load('/shared/ov-captions.js', () => done(!!(window.OVCaptions && window.OVPlayerPrefs))));
+        setTimeout(() => done(false), 8000);
+    });
+    return _captionAssetsPromise;
+}
+function _pushLiveCaption(msg) {
+    const text = String((msg && msg.text) || '').trim();
+    if (!text || !player) return;
+    if (!window.OVCaptions || !window.OVPlayerPrefs) {
+        // Queued cue is bound to its player generation (04:19): drop it on switch.
+        const pl = player;
+        const gen = (typeof _playerGen === 'number') ? _playerGen : 0;
+        _ensureCaptionAssets().then((ok) => {
+            if (!ok || player !== pl) return;
+            if (gen !== ((typeof _playerGen === 'number') ? _playerGen : gen)) return;
+            _renderLiveCaption(msg);
+        });
+        return;
+    }
+    _renderLiveCaption(msg);
+}
+function _renderLiveCaption(msg) {
+    const text = String((msg && msg.text) || '').trim();
+    if (!text || !player) return;
+    const OC = window.OVCaptions;
+    if (!OC || typeof OC.attach !== 'function') return;
+    if (!player._ovCaptions) {
+        const container = document.getElementById('video-container');
+        if (!container) return;
+        try { player._ovCaptions = OC.attach(container, { live: true }); } catch { player._ovCaptions = null; return; }
+        if (!player._ovCaptions) return;
+    }
+    const span = (+msg.t1_ms || 0) - (+msg.t0_ms || 0);
+    try { player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 }); } catch { /* captions never break playback */ }
+}
+
 function destroyPlayer() {
+    if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
     { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }
     _playerGen++; // invalidate any in-flight WebRTC reconnect/rewatch closures from the old session
@@ -5183,12 +5207,9 @@ function _clearStreamError() {
     }
 }
 
-/* ── Sound, on with the first touch (the owner, 2026-10-26) ───────────────────────────────────
-   A browser lets a page play sound only after the person has touched it, so a stream that should be heard starts
-   muted (so it starts at all). People had to find the "Tap for sound" pill on the picture, and many refreshed instead.
-   Now the first tap, click or key ANYWHERE on the page turns the sound on, and from then on every reconnect comes back
-   with sound by itself (the page has been touched). The pill stays as the visible hint until then. A mute the person
-   chose (the volume button, the slider at 0) is kept: only sound the browser held back is turned on. */
+/* ── Sound, on with the first touch (2026-10-26): browsers hold sound until a touch, hiding it behind a
+   pill people missed. The first tap/click/key anywhere turns held-back sound on (a chosen mute is kept),
+   so reconnects come back audible by themselves; the pill stays as the hint until then. */
 let _soundHeldBack = false;
 
 /** Turn on sound the browser held back. Returns whether there was any. */

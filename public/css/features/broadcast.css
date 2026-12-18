@@ -4074,6 +4074,28 @@ button.glvp-ctl { cursor: pointer; } button.glvp-ctl:hover { background: rgba(25
 @media (max-width: 420px) { .glvp-only span { display: none; } .glvp-tab { padding: 0 10px; } }
 html[data-ov-motion=off] .glvp { animation: none; }
 
+/* Live captions panel (M30): engine picker with its honest note, preview and latency stats. */
+.bcs-captions {
+    position: absolute; left: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    max-width: min(340px, calc(100vw - 108px)); padding: 10px 12px; border-radius: 14px;
+    background: rgba(10, 12, 18, 0.86); color: #fff; font-size: 13px; line-height: 1.35; z-index: 40;
+}
+.bcs-captions[hidden] { display: none; }
+.bcs-cap-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bcs-cap-lbl { font-weight: 700; }
+.bcs-cap-sel {
+    flex: 1 1 auto; min-width: 140px; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35);
+    background: rgba(255,255,255,0.12); color: #fff;
+}
+.bcs-cap-sel option { color: #111; }
+.bcs-cap-note { margin: 6px 0 0; opacity: 0.85; }
+.bcs-cap-preview { margin: 8px 0 0; min-height: 1.2em; font-weight: 700; }
+.bcs-captions .bcs-cap-btn {
+    margin-top: 8px; padding: 7px 14px; border-radius: 999px; border: 0; cursor: pointer;
+    background: #fff; color: #111; font-weight: 700;
+}
+.bcs-cap-btn:disabled { opacity: 0.5; cursor: default; }
+.bcs-cap-stats { margin-left: 8px; opacity: 0.8; font-variant-numeric: tabular-nums; }
 /* Restream and account-link issues (restream-issue.js; the owner, 12-18: "better and cleaner and smooth and seamless"):
    one plain title, one line, one button; tinted by tone, never a wall of red. */
 .ovri { --ovri-c: var(--accent, #3b82f6); display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 4px 10px; align-items: start;

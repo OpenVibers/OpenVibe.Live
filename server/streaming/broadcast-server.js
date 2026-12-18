@@ -44,6 +44,10 @@ const SFU_SEND_DOWN_CLOSE_MS = 30000;
 const { turnEntries } = require('../net/turn');
 const whipHandler = require('./whip-handler');
 const viewerHealth = require('./viewer-health');
+// M30 step 3: the server caption engine's sessions (created lazily, nothing at load beyond this).
+const { createCaptionSessions, sanitizeCue, makeCueRateLimiter } = require('../ai/caption-sessions');
+const captionSessions = createCaptionSessions();
+const captionCueRate = makeCueRateLimiter();
 
 const WS_HEARTBEAT_MS = 30000;
 const MAX_SEND_BACKPRESSURE = 512 * 1024;
@@ -419,6 +423,11 @@ class BroadcastServer extends EventEmitter {
                 room._missedViewerCounts?.delete(oldWs);
                 this.clients.delete(oldWs);
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
+                // Retire the old caption session NOW (04:27): the new broadcaster's feed
+                // restarts its sequence at 0, and a still-active session would drop every
+                // segment at or below the old feed's last sequence.
+                captionSessions.end(String(streamId), { discard: true });
+                captionCueRate.forget(String(streamId));
             }
             room.broadcaster = ws;
             console.log(`[Broadcast] Broadcaster connected: stream ${streamId} (${user.username})`);
@@ -473,6 +482,7 @@ class BroadcastServer extends EventEmitter {
             role,
             streamId,
             viewerCount,
+            captions: !!(config.captions && config.captions.enabled),
             iceServers: this._getIceServers(),
         });
 
@@ -501,6 +511,15 @@ class BroadcastServer extends EventEmitter {
 
         // Then what it said while it was checked, after the welcome above.
         for (const data of early.splice(0)) onMessage(data);
+    }
+
+    /** M30 step 4: one caption cue to every viewer socket of a stream. */
+    _relayCaption(streamId, cue) {
+        for (const [ws, info] of this.clients) {
+            if (info && info.streamId === streamId && info.role === 'viewer') {
+                this.safeSend(ws, { type: 'caption-cue', ...cue });
+            }
+        }
     }
 
     handleMessage(ws, msg) {
@@ -583,6 +602,43 @@ class BroadcastServer extends EventEmitter {
                 if (client.role === 'broadcaster') require('./stream-history').shape(client.streamId, msg.width, msg.height, { why: msg.why, kbps: msg.kbps });
                 break;
 
+            case 'caption-segment-stop': {
+                // Captions toggled off (05:06): discard queued transcriptions for this
+                // stream -- work already fed must not publish to viewers after Off.
+                if (config.captions && config.captions.enabled && client.role === 'broadcaster' && room.broadcaster === ws) {
+                    captionSessions.end(String(client.streamId), { discard: true });
+                    captionCueRate.forget(String(client.streamId));
+                }
+                break;
+            }
+
+            case 'caption-segment': {
+                // M30 step 3: PCM16 from the studio (the authenticated broadcaster socket only;
+                // the stream key is the socket's own streamId, never a payload claim). Cues come
+                // back on this socket; step 4 relays them to viewers.
+                if (config.captions && config.captions.enabled && client.role === 'broadcaster' && room.broadcaster === ws && typeof msg.pcm16 === 'string' && msg.pcm16.length <= 200000) {
+                    let pcm = null;
+                    try { pcm = Buffer.from(msg.pcm16, 'base64'); } catch { pcm = null; }
+                    if (pcm && pcm.length) {
+                        captionSessions.feed(String(client.streamId), { seq: msg.seq, t0_ms: msg.t0_ms, pcm16: pcm },
+                            // Ownership re-checked at forward time (04:36): a cue produced
+                            // by the previous broadcaster's buffered work must not reach
+                            // viewers (or the old socket) after replacement.
+                            (cue) => { if (room.broadcaster !== ws) return; this.safeSend(ws, { type: 'caption-cue', ...cue }); this._relayCaption(client.streamId, cue); });
+                    }
+                }
+                break;
+            }
+            case 'caption-cue-out': {
+                // M30 step 4: a browser-engine cue from the studio, relayed to viewers.
+                // Broadcaster socket only, sanitized and rate-limited; the studio previews
+                // its own words locally either way.
+                if (config.captions && config.captions.enabled && client.role === 'broadcaster' && room.broadcaster === ws) {
+                    const cue = sanitizeCue(msg.cue || msg);
+                    if (cue && captionCueRate(String(client.streamId))) this._relayCaption(client.streamId, cue);
+                }
+                break;
+            }
             case 'chat-tts':
                 // TTS message from chat to broadcaster
                 if (room.broadcaster && room.broadcaster.readyState === WebSocket.OPEN) {
@@ -796,11 +852,20 @@ class BroadcastServer extends EventEmitter {
         if (room) {
             room._missedViewerCounts?.delete(ws);
             if (client.role === 'broadcaster') {
-                if (room.broadcaster === ws) this._stopIngestHealth(room);
-                room.broadcaster = null;
+                const wasCurrentBroadcaster = room.broadcaster === ws;
+                if (wasCurrentBroadcaster) this._stopIngestHealth(room);
+                // Only the current broadcaster's leave clears the slot: a replaced
+                // socket's late close must not null the new feed's pointer.
+                if (wasCurrentBroadcaster) room.broadcaster = null;
                 room._sfuProduceRequestedAt = 0;
                 console.log(`[Broadcast] Broadcaster disconnected: stream ${client.streamId}`);
                 require('./stream-history').broadcasterLeft(client.streamId);
+                // Only the CURRENT broadcaster's close retires the caption session: a
+                // replaced socket's late close must not end the new feed's session.
+                if (wasCurrentBroadcaster) {
+                    captionSessions.end(String(client.streamId));
+                    captionCueRate.forget(String(client.streamId));
+                }
 
                 // Start a grace timer — if the broadcaster doesn't come back, end the stream cleanly. A studio that said
                 // it went to the background gets AWAY_GRACE_MS, any other drop RESUME_GRACE_MS.
