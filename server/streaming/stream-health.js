@@ -99,22 +99,35 @@ const fmtGap = (s) => {
 function summarize(stream, { reconnects = [], shapes = [], events = [], parts = [] } = {}) {
     const streamId = stream && stream.id != null ? Number(stream.id) : null;
     const evs = (Array.isArray(events) ? events : []).filter((e) => e && KINDS.has(e.kind));
-    // Keep the persisted stream clock (`at`, seconds since started_at) and raw duration. Rounding the duration or
-    // preferring a browser timestamp shifts a reconnect interval across a part boundary and misses (or invents) an
-    // overlap; display values round only when formatted below.
-    const clientDrops = evs.filter((e) => e.kind === 'reconnect' && Number.isFinite(Number(e.gap_s)) && Number(e.gap_s) > 0).map((e) => ({
-        kind: 'reconnect', gap_s: Number(e.gap_s),
-        ...(Number.isFinite(Number(e.at)) ? { at: Number(e.at) } : {}),
-        network: NETWORKS.has(e.network) ? e.network : 'unknown',
-        timestamp: e.timestamp, _atMs: e.timestamp && Number.isFinite(Date.parse(e.timestamp)) ? Date.parse(e.timestamp) : null,
-    }));
+    // Keep the persisted stream clock (`at`, seconds since started_at) and raw duration. All clock comparisons and
+    // interval overlap use integer milliseconds (persisted values carry tenths of a second); display values round only
+    // when formatted below. A browser timestamp is only a fallback when no persisted `at` exists.
+    const startMs = stream && stream.started_at
+        ? Date.parse(String(stream.started_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(stream.started_at)) ? '' : 'Z'))
+        : NaN;
+    const msOf = (v) => { if (v == null || v === '') return null; const n = Number(v); return Number.isFinite(n) ? Math.round(n * 1000) : null; };
+    const clientDrops = evs.filter((e) => e.kind === 'reconnect' && Number.isFinite(Number(e.gap_s)) && Number(e.gap_s) > 0).map((e) => {
+        const persisted = msOf(e.at);
+        const fromTimestamp = e.timestamp && Number.isFinite(Date.parse(e.timestamp)) && Number.isFinite(startMs)
+            ? Math.round(Date.parse(e.timestamp) - startMs) : null;
+        return {
+            kind: 'reconnect', gap_s: Number(e.gap_s), gapMs: msOf(e.gap_s),
+            ...(persisted != null ? { at: Number(e.at), atMs: persisted } : {}),
+            clockMs: persisted != null ? persisted : fromTimestamp,
+            network: NETWORKS.has(e.network) ? e.network : 'unknown', timestamp: e.timestamp,
+        };
+    });
     const serverDrops = (Array.isArray(reconnects) ? reconnects : [])
         .filter((r) => r && Number.isFinite(Number(r.gap_s)) && Number(r.gap_s) > 0)
-        .map((r) => ({ kind: 'reconnect', gap_s: Number(r.gap_s), at: r.at, network: 'unknown', _atMs: atMs(stream, r.at), _server: true }));
+        .map((r) => {
+            const atMs = msOf(r.at);
+            return { kind: 'reconnect', gap_s: Number(r.gap_s), gapMs: msOf(r.gap_s), at: r.at, atMs, clockMs: atMs, network: 'unknown', _server: true };
+        });
     // Server signaling reconnects are the baseline (every drop and its measured gap). Browser
     // reconnect observations join the matching server drop to add the network label where reported;
     // they never replace the baseline. Without server rows (e.g. a client-only recording), the
-    // browser observations are the drops.
+    // browser observations are the drops. Matching uses the persisted stream clock (milliseconds) and
+    // a toleranced raw gap; an observation without a usable clock never borrows an unrelated interval's reason.
     let drops;
     if (serverDrops.length) {
         drops = serverDrops;
@@ -123,12 +136,11 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
             let bestScore = Infinity;
             for (const d of drops) {
                 if (!d._server || d._joined) continue;
-                const gapDiff = Math.abs(d.gap_s - c.gap_s);
-                const gapOk = gapDiff <= Math.max(2, d.gap_s * 0.25);
-                const timeDiff = d._atMs != null && c._atMs != null ? Math.abs(d._atMs - c._atMs) : null;
-                if (timeDiff != null && timeDiff > 15000) continue;
-                if (!gapOk && timeDiff == null) continue;
-                const score = (timeDiff != null ? timeDiff / 1000 : 0) + (gapOk ? 0 : 500) + gapDiff * 0.1;
+                const gapDiff = Math.abs(d.gapMs - c.gapMs);
+                const gapOk = gapDiff <= Math.max(2000, d.gapMs * 0.25);
+                const timeDiff = d.clockMs != null && c.clockMs != null ? Math.abs(d.clockMs - c.clockMs) : null;
+                if (timeDiff == null || timeDiff > 15000 || !gapOk) continue;
+                const score = timeDiff / 1000 + gapDiff / 1000 * 0.1;
                 if (score < bestScore) { best = d; bestScore = score; }
             }
             if (best) {
@@ -151,16 +163,7 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
     // Interruptions between recording parts (a broadcast restarted/resumed as another part): count, total and longest.
     // Coverage uses the furthest end reached so far (overlapping parts are continuous). Causes come from a reconnect
     // overlapping the gap or a recorded reason we understand; an unproven gap stays `unknown`, never a guessed restart.
-    const numOrNull = (v) => { const n = v == null || v === '' ? null : Number(v); return Number.isFinite(n) ? n : null; };
-    const startMs = stream && stream.started_at
-        ? Date.parse(String(stream.started_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(stream.started_at)) ? '' : 'Z'))
-        : NaN;
-    const dropBack = (d) => {
-        const back = numOrNull(d.at);
-        if (back != null) return back;
-        if (d._atMs != null && Number.isFinite(startMs)) return (Number(d._atMs) - startMs) / 1000;
-        return null;
-    };
+    const dropBackMs = (d) => (d.atMs != null ? d.atMs : (d.clockMs != null ? d.clockMs : null));
     const causeFromWhy = (why) => {
         if (!why) return 'unknown';
         const w = String(why).toLowerCase();
@@ -172,37 +175,38 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
         return 'unknown';
     };
     const partsAt = (Array.isArray(parts) ? parts : [])
-        .map((p) => ({ at: numOrNull(p && p.at), end: numOrNull(p && p.end), why: cleanText(p && p.why, 140) }))
-        .filter((p) => p.at != null)
-        .sort((a, b) => a.at - b.at);
+        .map((p) => ({ atMs: msOf(p && p.at), endMs: msOf(p && p.end), why: cleanText(p && p.why, 140) }))
+        .filter((p) => p.atMs != null)
+        .sort((a, b) => a.atMs - b.atMs);
     const breaks = [];
-    let coveredEnd = null;
+    let coveredEndMs = null;
     for (const part of partsAt) {
-        if (coveredEnd == null) { coveredEnd = part.end; continue; }
-        if (part.at > coveredEnd) {
-            const gap_s = Math.round((part.at - coveredEnd) * 10) / 10;
-            if (gap_s > 0) {
+        if (coveredEndMs == null) { coveredEndMs = part.endMs; continue; }
+        if (part.atMs > coveredEndMs) {
+            const gapMs = part.atMs - coveredEndMs;
+            const gap_s = Math.round(gapMs / 100) / 10;
+            if (gapMs > 0) {
                 const whyCause = causeFromWhy(part.why);
                 let cause = whyCause !== 'unknown' ? whyCause : null, network = 'unknown';
                 // Gap attribution uses every evidence source independently: server reconnect rows and browser
                 // observations, not only the deduplicated drop totals (an unrelated server drop would otherwise hide
-                // a browser-reported reconnect spanning this gap).
+                // a browser-reported reconnect spanning this gap). Integer milliseconds make endpoint touches exact.
                 const hit = cause ? null : [...serverDrops, ...clientDrops].find((d) => {
-                    const back = dropBack(d);
-                    if (back == null) return false;
-                    const left = back - Math.max(0, Number(d.gap_s) || 0);
-                    return left < part.at && back > coveredEnd;   // the reconnect interval must overlap the gap's interior
+                    const backMs = dropBackMs(d);
+                    if (backMs == null) return false;
+                    const leftMs = backMs - Math.max(0, d.gapMs || 0);
+                    return leftMs < part.atMs && backMs > coveredEndMs;   // the reconnect interval must overlap the gap's interior
                 });
                 if (hit) {
                     cause = 'network';
                     if (NETWORKS.has(hit.network) && hit.network !== 'unknown') network = hit.network;
                 }
                 if (!cause) cause = 'unknown';
-                breaks.push({ from_s: coveredEnd, to_s: part.at, gap_s, cause, ...(part.why ? { why: part.why } : {}), ...(network !== 'unknown' ? { network } : {}) });
+                breaks.push({ from_s: coveredEndMs / 1000, to_s: part.atMs / 1000, gap_s, cause, ...(part.why ? { why: part.why } : {}), ...(network !== 'unknown' ? { network } : {}) });
             }
-            coveredEnd = part.end;
-        } else if (part.end != null) {
-            coveredEnd = Math.max(coveredEnd, part.end);
+            coveredEndMs = part.endMs;
+        } else if (part.endMs != null) {
+            coveredEndMs = Math.max(coveredEndMs, part.endMs);
         }
     }
     const causeCounts = { restart: 0, network: 0, away: 0, source: 0, transport: 0, unknown: 0 };

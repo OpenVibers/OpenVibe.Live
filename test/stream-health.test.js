@@ -129,6 +129,21 @@ s = health.summarize(stream, {
 });
 assert.strictEqual(s.drops.count, 1, 'the server baseline still owns the drop totals');
 assert.deepStrictEqual(s.interruptions.breaks, [{ from_s: 100, to_s: 120, gap_s: 20, cause: 'network', network: 'mobile' }]);
+// Matching uses the persisted stream clock: a Wi-Fi observation at 60 s with a skewed browser timestamp must not
+// lend its reason to an unrelated server interval at 10 s, even with the same gap length.
+s = health.summarize(stream, {
+    reconnects: [{ at: 10, gap_s: 25 }],
+    events: [{ at: 60, kind: 'reconnect', gap_s: 25, network: 'wifi', timestamp: isoAt(20, 0) }],
+});
+assert.deepStrictEqual(s.drops.networks, { unknown: 1 }, 'the unrelated persisted interval stays unknown');
+
+// Integer milliseconds: a reconnect interval starting exactly at the gap end (99.9 s) only touches it, never overlaps.
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 99 }, { at: 99.9, end: 200 }],
+    reconnects: [{ at: 100.1, gap_s: 0.2 }],
+});
+assert.deepStrictEqual(s.interruptions.breaks.map((b) => [b.from_s, b.to_s, b.cause]), [[99, 99.9, 'unknown']], 'touching endpoints are not an overlap');
+
 // Persisted stream clock and raw duration decide overlap: a rounded duration hides a real overlap (missed reconnect),
 // and a duration rounded up turns a boundary touch into a false network cause. The browser timestamp is ignored when
 // the persisted stream clock (`at`) is present.
