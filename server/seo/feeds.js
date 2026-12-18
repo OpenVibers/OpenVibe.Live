@@ -9,9 +9,12 @@
  *   /pastes/feed.xml, /pastes/feed.atom    newest public pastes (canonically on OpenVibe.Community)
  *   /@<username>/feed.xml, .atom           a channel's videos, or ?section=clips|clips-taken|pastes
  *
- * Public, finished items only; AI clips/moments stay out of these people-first listings (they have /moments).
- * Each response is public, max-age=300, with an ETag (If-None-Match → 304). The matching <link rel="alternate">
- * tags are emitted on the listing pages by server/seo/pages.js.
+ * Public, ready, finished items only: current share audience must be public (not just legacy visibility), and
+ * pending/failed VODs never enter (the content feed requires ready too). AI clips/moments stay out of these
+ * people-first listings (they have /moments). Each response carries an ETag (If-None-Match → 304); listing feeds
+ * are public, max-age=300, while channel feeds keep the identity guard's no-store (revocation-safe). An incomplete
+ * upstream answer is a retryable 503 (Retry-After) with no-store, never a cached empty feed. The matching
+ * <link rel="alternate"> tags are emitted on the listing pages by server/seo/pages.js.
  */
 const crypto = require('node:crypto');
 const seo = require('openvibe-shared/seo');
@@ -19,7 +22,7 @@ const media = require('../media-client');
 const pastesClient = require('../pastes-client');
 const lookups = require('../media-proxy/lookups');
 const { videoUrl } = require('../web/video-url');
-const { SITE_NAME, baseUrl, _channelAccount, _pub, pasteHref, isAiClip } = require('./pages');
+const { SITE_NAME, baseUrl, _channelAccount, pasteHref, isAiClip } = require('./pages');
 
 const MAX_ITEMS = 30;
 const SECTIONS = new Set(['videos', 'clips', 'clips-taken', 'pastes']);
@@ -37,10 +40,26 @@ const itemOf = (fields) => {
     if (at) { out.published = at; out.updated = at; }
     return out;
 };
+/** Current audience must be public, not only legacy visibility/is_public (lookups.isPublic also checks visibility). */
+const publicMedia = (row) => !!row && lookups.isPublic(row) && (row.audience == null || row.audience === 'public');
+const publicPaste = (p) => !!p && lookups.isPublic(p) && !p.burn_after_read && !!p.slug;
+
+/** An upstream source was unavailable/incomplete: never serve (or cache) it as a valid empty feed. */
+class FeedUnavailable extends Error {
+    constructor(message) { super(message || 'Feed source incomplete'); this.name = 'FeedUnavailable'; this.retryable = true; }
+}
+function listOf(r, key) {
+    if (!r || !Array.isArray(r[key])) throw new FeedUnavailable(`Feed source ${key} incomplete`);
+    return r[key];
+}
 
 async function contentItems() {
     const out = await require('../content/feed').page('content', { limit: MAX_ITEMS, sort: 'new' });
-    return (out && out.items || []).slice(0, MAX_ITEMS).map((it) => {
+    if (!out || !Array.isArray(out.items) || out.partial
+        || Object.values(out.sources || {}).some((status) => status !== 'ok')) {
+        throw new FeedUnavailable('Content feed source incomplete');
+    }
+    return out.items.slice(0, MAX_ITEMS).map((it) => {
         const link = it.kind === 'paste' ? pasteHref(it.id) : seo.absolute(it.href, baseUrl());
         return itemOf({ title: it.title || (it.kind === 'paste' ? 'Paste' : 'Stream recording'), link, guid: `urn:openvibe.live:${it.kind}:${it.id}`,
             description: it.excerpt || (it.channel && it.channel.display_name ? `By ${it.channel.display_name}` : ''), at: it.created_at });
@@ -50,7 +69,8 @@ async function contentItems() {
 async function vodItems(filter = null) {
     const q = filter || {};
     const r = await media.listVods({ limit: MAX_ITEMS, offset: 0, order: 'newest', ...q }, { timeoutMs: 5000, whole: true });
-    return ((r && r.vods) || []).filter((v) => _pub(v) && !v.is_recording && v.status !== 'failed' && v.status !== 'recording').slice(0, MAX_ITEMS).map((v) => itemOf({
+    const rows = listOf(r, 'vods');
+    return rows.filter((v) => publicMedia(v) && v.status === 'ready' && !v.is_recording && !v.clips_only).slice(0, MAX_ITEMS).map((v) => itemOf({
         title: v.title || 'Stream recording', link: videoUrl('vod', v.id, null, v.watch_id), guid: `urn:openvibe.live:vod:${v.id}`,
         description: [v.display_name || v.username, duration(v.duration_seconds ?? v.duration), v.description].filter(Boolean).join(' · '), at: v.created_at,
     })).filter((x) => x.link);
@@ -58,8 +78,9 @@ async function vodItems(filter = null) {
 
 async function clipItems(filter = null) {
     const q = filter || {};
-    const r = await media.listClips({ limit: MAX_ITEMS, offset: 0, auto_generated: 0, ...q }, { timeoutMs: 5000 });
-    return ((r && r.clips) || []).filter((c) => _pub(c) && (!c.status || c.status === 'ready') && !isAiClip(c)).slice(0, MAX_ITEMS).map((c) => itemOf({
+    const r = await media.listClips({ limit: MAX_ITEMS, offset: 0, auto_generated: 0, status: 'ready', ...q }, { timeoutMs: 5000 });
+    const rows = listOf(r, 'clips');
+    return rows.filter((c) => publicMedia(c) && c.status === 'ready' && !isAiClip(c)).slice(0, MAX_ITEMS).map((c) => itemOf({
         title: c.title || 'Clip', link: videoUrl('clip', c.id, null, c.watch_id), guid: `urn:openvibe.live:clip:${c.id}`,
         description: [c.display_name || c.username || c.streamer_username, duration(c.duration_seconds ?? c.duration), c.description].filter(Boolean).join(' · '), at: c.created_at,
     })).filter((x) => x.link);
@@ -68,14 +89,15 @@ async function clipItems(filter = null) {
 async function pasteItems(filter = null) {
     const q = filter || {};
     const r = await pastesClient.listPastes({ limit: MAX_ITEMS, offset: 0, visibility: 'public', origin: 'user', ...q });
-    return ((r && r.pastes) || []).filter((p) => p && p.visibility === 'public' && !p.burn_after_read && p.slug).slice(0, MAX_ITEMS).map((p) => itemOf({
+    const rows = listOf(r, 'pastes');
+    return rows.filter(publicPaste).slice(0, MAX_ITEMS).map((p) => itemOf({
         title: p.title || 'Paste', link: pasteHref(p.slug), guid: `urn:openvibe.live:paste:${p.slug}`,
         description: [p.username || p.author, p.language, p.type === 'screenshot' ? 'image paste' : clean(p.content || '', 260)].filter(Boolean).join(' · '), at: p.created_at,
     })).filter((x) => x.link);
 }
 
-async function channelFeed(username, sectionName) {
-    const acct = await _channelAccount(username, null);
+async function channelFeed(username, sectionName, identity = null) {
+    const acct = await _channelAccount(username, identity);
     if (!acct || acct.banned) return null;
     const section = SECTIONS.has(sectionName) ? sectionName : 'videos';
     let items;
@@ -83,8 +105,10 @@ async function channelFeed(username, sectionName) {
     else if (section === 'clips') items = await clipItems({ channel_user_id: acct.userId });
     else if (section === 'clips-taken') items = await clipItems({ user_id: acct.userId });
     else {
-        const r = await lookups.userPastes({ id: acct.userId, username: acct.username }, { limit: MAX_ITEMS, offset: 0 });
-        items = ((r && r.pastes) || []).filter((p) => p && _pub(p) && p.slug).slice(0, MAX_ITEMS).map((p) => itemOf({
+        // Ask Community directly (not lookups.userPastes, which swallows outages as an empty list) so an outage is retryable.
+        const r = await pastesClient.request('GET', '', { query: { username: acct.username, limit: MAX_ITEMS, offset: 0 }, timeoutMs: 5000 });
+        const rows = listOf(r, 'pastes');
+        items = rows.filter(publicPaste).slice(0, MAX_ITEMS).map((p) => itemOf({
             title: p.title || 'Paste', link: pasteHref(p.slug), guid: `urn:openvibe.live:paste:${p.slug}`,
             description: [p.language, clean(p.content || '', 260)].filter(Boolean).join(' · '), at: p.created_at,
         })).filter((x) => x.link);
@@ -114,7 +138,9 @@ async function feedXmlFor(kind, format, req) {
         const username = String(req.params && req.params.username || '');
         const section = req.query && typeof req.query.section === 'string' ? req.query.section : 'videos';
         if (!/^[A-Za-z0-9_]{3,24}$/.test(username)) return null;
-        spec = await channelFeed(username, section);
+        // The identity guard resolves the request's channel first (req.liveIdentity); resolve the same account, never a
+        // second independent username lookup that could name another holder.
+        spec = await channelFeed(username, section, req.liveIdentity || null);
     } else {
         const make = LISTINGS[kind];
         if (!make) return null;
@@ -137,16 +163,25 @@ function handler(kind, format) {
     return async (req, res) => {
         try {
             const out = await feedXmlFor(kind, format, req);
-            if (!out) return res.status(404).type('text/plain').send('Not found');
+            if (!out) {
+                res.set('Cache-Control', 'no-store');
+                return res.status(404).type('text/plain').send('Not found');
+            }
+            // Channel paths run through the identity guard (server/auth/usernames.js channelGuard), which sets no-store
+            // for revocation/rename safety; never replace that with public caching.
+            const guarded = kind === 'channel' && (!!(req.liveIdentity || req.liveLocalProfile)
+                || /no-store/i.test(String(res.getHeader('Cache-Control') || '')));
             const etag = `"${crypto.createHash('sha256').update(out.xml).digest('hex').slice(0, 32)}"`;
             res.type(format === 'atom' ? 'application/atom+xml; charset=utf-8' : 'application/rss+xml; charset=utf-8');
-            res.set('Cache-Control', 'public, max-age=300');
+            res.set('Cache-Control', guarded ? 'no-store' : 'public, max-age=300');
             res.set('ETag', etag);
             const inm = req.headers && req.headers['if-none-match'];
             if (inm && String(inm).split(',').some((t) => t.trim() === etag || t.trim() === `W/${etag}`)) return res.status(304).end();
             return res.send(out.xml);
         } catch (err) {
             console.warn('[SEO] feed failed:', err && err.message);
+            res.set('Cache-Control', 'no-store');
+            res.set('Retry-After', '60');
             return res.status(503).type('text/plain').send('Feeds are unavailable right now.');
         }
     };
@@ -165,4 +200,4 @@ function register(app) {
     app.get('/@:username/feed.atom', handler('channel', 'atom'));
 }
 
-module.exports = { register, handler, feedXmlFor };
+module.exports = { register, handler, feedXmlFor, FeedUnavailable };

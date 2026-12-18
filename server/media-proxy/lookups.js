@@ -26,6 +26,8 @@ const totalOf = (r, rows) => (r && Number.isFinite(Number(r.total)) ? Number(r.t
 /** Listed for everyone. A row without `visibility` is a legacy one, where is_public decides. */
 function isPublic(row) {
     if (!row) return false;
+    // share.v1's current audience can restrict a row to named people independently of the legacy visibility column.
+    if (row.audience != null && row.audience !== 'public') return false;
     if (row.visibility) return row.visibility === 'public';
     return row.is_public === true || row.is_public === 1 || row.is_public === '1';
 }

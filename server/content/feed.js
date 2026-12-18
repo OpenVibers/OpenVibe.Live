@@ -114,12 +114,9 @@ function person(u) {
 const mediaRows = (r, key) => (r && Array.isArray(r[key]) ? r[key] : []);
 const mediaTotal = (r) => (r && Number.isFinite(Number(r.total)) ? Number(r.total) : null);
 
-/** A VOD row that is not worth a card: failed, still recording, or an empty shell nothing will fill. */
+/** A VOD row that is not worth a card: unfinished (no finished file yet), still recording, or clips-only. */
 function unplayableVod(v) {
-    if (!v || v.is_recording || v.clips_only || v.status === 'failed' || v.status === 'recording') return true;
-    if (v.status !== 'pending') return false;
-    if (num(v.duration_seconds ?? v.duration) > 0 || num(v.file_size) > 0 || v.thumbnail_url) return false;
-    return Date.now() - ts(v.created_at) > 10 * 60 * 1000;
+    return !v || v.is_recording || v.clips_only || v.status !== 'ready';
 }
 
 async function vodItem(v) {
