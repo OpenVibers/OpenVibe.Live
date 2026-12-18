@@ -279,18 +279,18 @@ const chatStub = http.createServer((req, res) => {
         await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ?', [sid]);
         const c18 = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
         assert.strictEqual(c18.status, 200);
-        assert.deepStrictEqual(c18.body, { stream_id: sid, live: true, available: false, messages: [] });
+        assert.deepStrictEqual(c18.body, { stream_id: sid, live: true, available: false, withheld: true, messages: [] });
         assert.strictEqual(historyRequests.length, reqBefore18, 'an 18+ stream never asks Chat for chat');
         await db.run('UPDATE streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: ['18+'], suggested: [] }), sid]);
         const c18b = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
-        assert.deepStrictEqual(c18b.body, { stream_id: sid, live: true, available: false, messages: [] }, 'the 18+ content label hides chat too');
+        assert.deepStrictEqual(c18b.body, { stream_id: sid, live: true, available: false, withheld: true, messages: [] }, 'the 18+ content label hides chat too');
         assert.strictEqual(historyRequests.length, reqBefore18);
         await db.run('UPDATE streams SET is_nsfw = 0, content_labels = ? WHERE id = ?', [JSON.stringify({ labels: [], suggested: [] }), sid]);
         // The channel's admin force_nsfw is authoritative: a channel forced 18+ after go-live (stream row
         // still is_nsfw = 0) makes zero Chat calls too.
         await db.run('UPDATE channels SET force_nsfw = 1 WHERE id = ?', [channel.id]);
         const c18c = await get(`/api/home/featured/chat?stream_id=${sid}&limit=12`);
-        assert.deepStrictEqual(c18c.body, { stream_id: sid, live: true, available: false, messages: [] }, 'a channel forced 18+ after go-live hides chat');
+        assert.deepStrictEqual(c18c.body, { stream_id: sid, live: true, available: false, withheld: true, messages: [] }, 'a channel forced 18+ after go-live hides chat');
         assert.strictEqual(historyRequests.length, reqBefore18, 'the forced 18+ channel makes zero Chat calls');
         await db.run('UPDATE channels SET force_nsfw = 0 WHERE id = ?', [channel.id]);
 
