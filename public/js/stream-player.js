@@ -704,6 +704,11 @@ let dvrState = {
     dvrHls: null,        // the hls.js instance playing it while rewound
     dvrNative: false,    // or the browser's own HLS (Safari) playing it
     dvrSrc: null,        // the source the rewound video is playing (the recording's playlist or file, or an earlier part's)
+    pollEpoch: 0,        // cancelled when DVR is re-initialized or left
+    framesPartAt: null,  // only the history start of the matching physical VOD
+    framesExpiresAt: 0,  // monotonic local deadline, at most one DVR poll
+    framesExpiryTimer: null,
+    framesEpoch: 0,      // invalidate a delayed fetch even if the same URL is seen again
     framesUrl: null,     // hover-preview frames index URL (Media /v1/timelines/<objectId>, M24)
     frames: null,        // the loaded frames index (sheets/recent/template)
     ranges: null,        // D17 snapshot watchable ranges on the object (elapsed ms, M27)
@@ -711,6 +716,8 @@ let dvrState = {
     markers: null,       // D17 snapshot markers on the object (elapsed ms + kind, M27)
     framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
     framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
+    framesFlight: null,       // one cancellable fetch per object
+    framesReadAt: 0,          // reuse the existing DVR poll; no separate steady-state refresh timer
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
     earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
@@ -3114,12 +3121,18 @@ async function initDVR(stream) {
  * Poll the server for live VOD info and update DVR state.
  */
 async function pollDVR(streamId) {
+    const epoch = dvrState.pollEpoch;
     let recording = false;
     try {
         const data = await api(`/vods/stream/${streamId}/live`);
+        if (dvrState.pollEpoch !== epoch) return;
         if (data && data.vod) {
             recording = true;
             const vod = data.vod;
+            if (dvrState.vodId !== vod.id) {
+                dvrState.framesPartAt = null;
+                if (dvrState.framesUrl) _setDvrFramesUrl(null);
+            }
             dvrState.vodId = vod.id;
             if (vod.file_path) {
                 dvrState.vodFile = `/api/vods/${Number(vod.id)}/file`;
@@ -3128,31 +3141,32 @@ async function pollDVR(streamId) {
             // Fetch live-info for seekable status and duration
             try {
                 const info = await api(`/vods/${vod.id}/live-info`);
+                if (dvrState.pollEpoch !== epoch || dvrState.vodId !== vod.id) return;
                 dvrState.duration = info.duration || 0;
                 dvrState.seekable = info.seekable || false;
                 const hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
                 if (hlsUrl !== dvrState.hlsUrl) dvrState.recorded = null;   // another recording part: its playlist starts again
                 dvrState.hlsUrl = hlsUrl;
+                const framesUrl = _dvrFrameIndexUrl(info.frames_url)?.href || null;
+                if (framesUrl !== dvrState.framesUrl) _setDvrFramesUrl(framesUrl);
+                else if (framesUrl && !document.hidden && !dvrState.framesRetry && Date.now() - dvrState.framesReadAt >= 19000) {
+                    _loadDvrFrames();   // same physical VOD, a newer public index; use this existing 20s poll
+                }
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
-                const framesUrl = typeof info.frames_url === 'string' && /^https:\/\//.test(info.frames_url) ? info.frames_url : null;
-                if (framesUrl !== dvrState.framesUrl) {
-                    dvrState.framesUrl = framesUrl;
-                    dvrState.frames = null;
-                    dvrState.ranges = null;
-                    dvrState.gaps = null;
-                    dvrState.markers = null;
-                    dvrState.framesPreloaded = new Set();
-                    dvrState.framesRetry = null;
-                    if (framesUrl) _loadDvrFrames();
-                }
-            } catch {}
-
-        }
-    } catch {
-        // No live VOD yet — normal for first ~30-60s
+            } catch (err) {
+                if (dvrState.pollEpoch !== epoch || dvrState.vodId !== vod.id) return;
+                if (dvrState.framesUrl && [401, 403, 404].includes(err?.status)) _setDvrFramesUrl(null);
+            }
+        } else if (dvrState.framesUrl) _setDvrFramesUrl(null);
+    } catch (err) {
+        if (dvrState.pollEpoch !== epoch) return;
+        // No live VOD yet — normal for first ~30-60s; a once-visible one can be withdrawn.
+        if (dvrState.framesUrl && [401, 403, 404].includes(err?.status)) _setDvrFramesUrl(null);
     }
+    if (dvrState.pollEpoch !== epoch) return;
     if (recording) await _pollDvrParts(streamId);   // an ended stream (its live recording a 404) asks nothing more
+    if (dvrState.pollEpoch !== epoch) return;
     // Show DVR controls when we have a seekable copy (or the recording's own playlist), or earlier parts to rewind into
     if ((dvrState.seekable && (dvrState.vodFile || dvrState.hlsUrl)) || dvrState.earlier.length) {
         dvrState.active = true;
@@ -3172,23 +3186,32 @@ async function pollDVR(streamId) {
  * cannot be verified, is on the bar with nothing to play.
  */
 async function _pollDvrParts(streamId) {
+    const epoch = dvrState.pollEpoch;
     let h = null;
-    try { h = await api(`/streams/${streamId}/history`); } catch { return; }
+    try { h = await api(`/streams/${streamId}/history`); } catch {
+        if (dvrState.pollEpoch === epoch) { dvrState.framesPartAt = null; if (dvrState.framesUrl) _dvrPreviewHide(true); }
+        return;
+    }
+    if (dvrState.pollEpoch !== epoch) return;
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
     // The stream's own clock (seconds since it started), so the bar's live edge does not rest on the viewer's.
     if (h && Number.isFinite(h.now_sec)) { dvrState.serverNow = h.now_sec; dvrState.serverNowAt = Date.now(); }
     const rec = parts.find((p) => p.recording) || null;
     dvrState.activeAt = rec ? rec.at : null;
+    const matched = rec && rec.vod_id != null && String(rec.vod_id) === String(dvrState.vodId) ? rec.at : null;
+    if (matched !== dvrState.framesPartAt && dvrState.framesUrl) _dvrPreviewHide(true);
+    dvrState.framesPartAt = matched;
     const before = rec ? parts.filter((p) => !p.recording && p.at < rec.at) : [];
-    dvrState.earlier = await Promise.all(before.map(async (p) => {
+    const earlier = await Promise.all(before.map(async (p) => {
         const src = typeof p.src === 'string' && /^https:\/\//.test(p.src) ? p.src : null;
         let end = Number.isFinite(p.end) && p.end > p.at + 1 ? Math.min(p.end, rec.at) : null;
         if (src && end == null) {
             end = dvrState.partEnds[p.vod_id] ?? await _dvrPartEnd(p.vod_id, p.at, rec.at);
-            if (end != null) dvrState.partEnds[p.vod_id] = end;
+            if (end != null && dvrState.pollEpoch === epoch) dvrState.partEnds[p.vod_id] = end;
         }
         return { vodId: p.vod_id || null, at: p.at, end, src, hls: !!(src && p.hls), playable: !!(src && end != null) };
     }));
+    if (dvrState.pollEpoch === epoch) dvrState.earlier = earlier;
 }
 
 /**
@@ -3226,13 +3249,14 @@ function _dvrRecorded() {
 
 /** Read the recording's DVR playlist for its own total (Media serves it CORS-open and never cached). */
 async function _probeDvrPlaylist() {
+    const epoch = dvrState.pollEpoch;
     const url = dvrState.hlsUrl;
     if (!url) return;
     try {
         const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok || dvrState.hlsUrl !== url) return;   // the recording rolled to another part meanwhile
+        if (!res.ok || dvrState.hlsUrl !== url || dvrState.pollEpoch !== epoch) return;   // the recording rolled to another part meanwhile
         const p = OVDvrTime.playlist(await res.text());
-        if (p.total > 0 && dvrState.hlsUrl === url) dvrState.recorded = p.total;
+        if (p.total > 0 && dvrState.hlsUrl === url && dvrState.pollEpoch === epoch) dvrState.recorded = p.total;
     } catch { /* the last measurement stands */ }
 }
 
@@ -3422,8 +3446,8 @@ function updateDVRUI() {
 function _dvrObjectElapsedMs(barTimeSec) {
     const span = _dvrSpan();
     const t = span.start + Math.max(0, Math.min(barTimeSec, span.total));
-    const base = dvrState.activeAt != null ? dvrState.activeAt : span.start;
-    const sec = t - base;
+    if (!Number.isFinite(dvrState.framesPartAt)) return null;
+    const sec = t - dvrState.framesPartAt;
     return sec >= 0 ? sec * 1000 : null;
 }
 
@@ -3431,17 +3455,13 @@ function _dvrObjectElapsedMs(barTimeSec) {
 function _dvrFramesCell(elapsedMs, paused) {
     const fr = dvrState.frames;
     const OT = window.OpenVibeTimeline;
-    if (!fr || !OT || elapsedMs == null) return null;
-    // The snapshot's own ranges when Media sent them (a restarted recording is parts with gaps
-    // between: a moment in a gap must not resolve to a frame across it); the whole-object span
-    // only as the fallback for an older snapshot.
-    // Confirmed-empty ranges (the snapshot sent ranges: []) stay empty — the whole-object span is
-    // only the fallback for an UNKNOWN snapshot (null), never a licence to resolve across gaps.
-    const ranges = Array.isArray(dvrState.ranges) ? dvrState.ranges
-        : dvrState.duration > 0 ? [{ from: 0, to: dvrState.duration * 1000 }] : undefined;
-    // Confirmed-empty snapshot: ov-timeline's resolver treats [] as unrestricted, so an empty
-    // ranges list must short-circuit HERE, before any frame lookup (paused still included).
-    if (Array.isArray(dvrState.ranges) && dvrState.ranges.length === 0) return null;
+    if (!fr || !OT || elapsedMs == null || !(dvrState.framesExpiresAt > performance.now())) return null;
+    // Media's physical-object ranges preserve separate verified ingest epochs, even when
+    // two touch. The pinned Shared resolver uses an inclusive end, so pass only this
+    // range with its exclusive integral upper bound translated to the last valid ms.
+    const range = Array.isArray(dvrState.ranges) && dvrState.ranges.find((r) => r.from <= elapsedMs && elapsedMs < r.to);
+    if (!range) return null;  // unknown, explicitly empty, the end edge, and gaps are time-only
+    const ranges = [{ from: range.from, to: range.to - 1 }];
     if (paused && OT.frameUrlFor) {
         const u = OT.frameUrlFor(fr, elapsedMs, ranges);
         if (u) return { url: u, cover: true };
@@ -3468,16 +3488,69 @@ function _dvrPreloadFrames(elapsedMs) {
     (fr.recent || []).forEach((f) => { if (f && f.url && Math.abs(+f.at_ms - elapsedMs) <= maxD) load(f.url); });
 }
 
-function _dvrAbsolutizeFrames(frames, base) {
-    if (!frames || !base) return frames;
-    const fix = (u) => {
-        if (!u || /^(https?:|data:|blob:)/i.test(u)) return u;
-        try { return new URL(u, base).toString(); } catch { return u; }
-    };
-    (frames.sheets || []).forEach((sh) => { sh.url = fix(sh.url); });
-    (frames.recent || []).forEach((fr) => { fr.url = fix(fr.url); });
-    frames.frame_url_template = fix(frames.frame_url_template);
-    return frames;
+function _dvrFrameIndexUrl(raw) {
+    if (typeof raw !== 'string' || !raw.startsWith('https://')) return null;
+    try {
+        const url = new URL(raw);
+        const match = /^\/v1\/timelines\/(med_[0-9A-HJKMNP-TV-Z]{26})$/.exec(url.pathname);
+        if (!match || url.username || url.password || url.search || url.hash) return null;
+        return { href: url.href, origin: url.origin, object: match[1] };
+    } catch { return null; }
+}
+
+function _dvrFrameSpans(rows) {
+    if (!Array.isArray(rows)) return null;
+    const spans = [];
+    let edge = 0;
+    for (const r of rows) {
+        const from = r?.from_ms, to = r?.to_ms;
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < edge || from >= to) return null;
+        spans.push({ from, to, ...(typeof r.reason === 'string' ? { reason: r.reason } : {}) });
+        edge = to;
+    }
+    return spans;
+}
+
+function _dvrAbsolutizeFrames(frames, index, ranges) {
+    if (!frames || !index || !ranges) return null;
+    if (frames.status === 'pending' || frames.status === 'unavailable') return { status: frames.status };
+    if (frames.status !== 'ready' || !Number.isSafeInteger(frames.max_distance_ms)
+        || frames.max_distance_ms < 1 || frames.max_distance_ms > 30000 || !Array.isArray(frames.sheets)
+        || frames.sheets.length > 64 || !Array.isArray(frames.recent) || frames.recent.length > 64) return null;
+    const root = `/v1/frames/${index.object}`;
+    const template = `${root}/image?at_ms={at_ms}`;
+    if (frames.frame_url_template !== template) return null;
+    const prefix = `${root}/assets/`;
+    const asset = (u) => typeof u === 'string' && u.startsWith(prefix)
+        && /^[A-Za-z0-9_-]{1,128}\.(?:jpg|jpeg|webp|avif)$/.test(u.slice(prefix.length))
+        ? index.origin + u : null;
+    const positive = (n, hi) => Number.isSafeInteger(n) && n >= 1 && n <= hi;
+    const sheets = [], recent = [];
+    for (const sh of frames.sheets) {
+        const url = asset(sh?.url);
+        if (!url || !Number.isSafeInteger(sh.from_ms) || !Number.isSafeInteger(sh.to_ms)
+            || sh.from_ms >= sh.to_ms || !ranges.some((r) => r.from <= sh.from_ms && sh.to_ms <= r.to)
+            || !positive(sh.cols, 16) || !positive(sh.rows, 16) || !positive(sh.tile_w, 160) || !positive(sh.tile_h, 160)
+            || !Array.isArray(sh.tiles) || !positive(sh.tiles.length, sh.cols * sh.rows)) return null;
+        const indices = new Set();
+        let previous = -1;
+        for (const t of sh.tiles) {
+            if (!Number.isSafeInteger(t?.index) || t.index < 0 || t.index >= sh.cols * sh.rows || indices.has(t.index)
+                || !Number.isSafeInteger(t?.at_ms) || t.at_ms <= previous || t.at_ms < sh.from_ms || t.at_ms >= sh.to_ms) return null;
+            indices.add(t.index);
+            previous = t.at_ms;
+        }
+        sheets.push({ ...sh, url });
+    }
+    let previous = -1;
+    for (const fr of frames.recent) {
+        const url = asset(fr?.url), at = fr?.at_ms;
+        if (!url || !Number.isSafeInteger(at) || at <= previous || !ranges.some((r) => r.from <= at && at < r.to)) return null;
+        recent.push({ at_ms: at, url });
+        previous = at;
+    }
+    if (!sheets.length && !recent.length) return null;
+    return { status: 'ready', sheets, recent, max_distance_ms: frames.max_distance_ms, frame_url_template: index.origin + template };
 }
 
 /** ov-timeline rides in lazily (the pin carries it from 4.464.0); before that previews stay time-only. */
@@ -3491,6 +3564,29 @@ function _ensureOvTimeline() {
     document.head.appendChild(sc);
 }
 
+function _clearDvrFrameView() {
+    clearTimeout(dvrState.framesExpiryTimer);
+    dvrState.framesExpiryTimer = null;
+    dvrState.framesExpiresAt = 0;
+    dvrState.frames = null;
+    dvrState.ranges = null;
+    dvrState.gaps = null;
+    dvrState.markers = null;
+    dvrState.framesPreloaded = new Set();
+    _dvrPreviewHide(true);
+}
+
+function _setDvrFramesUrl(url) {
+    dvrState.framesEpoch++;
+    dvrState.framesFlight?.abort();
+    dvrState.framesFlight = null;
+    dvrState.framesUrl = url;
+    dvrState.framesReadAt = 0;
+    dvrState.framesRetry = null;
+    _clearDvrFrameView();
+    if (url) _loadDvrFrames();
+}
+
 const _DVR_FRAMES_BACKOFF = [2000, 5000, 15000, 30000, 60000];
 
 /**
@@ -3499,43 +3595,80 @@ const _DVR_FRAMES_BACKOFF = [2000, 5000, 15000, 30000, 60000];
  * active object's — switching recordings resets the tracker with the rest of the frames state.
  */
 function _scheduleDvrFramesRetry(url) {
+    const epoch = dvrState.framesEpoch;
     if (!dvrState.framesRetry || dvrState.framesRetry.url !== url) dvrState.framesRetry = { url, n: 0 };
     const cur = dvrState.framesRetry;
     if (cur.n >= _DVR_FRAMES_BACKOFF.length) return;
     const delay = _DVR_FRAMES_BACKOFF[cur.n++];
-    setTimeout(() => { if (dvrState.framesUrl === url) _loadDvrFrames(); }, delay);
+    setTimeout(() => { if (dvrState.framesUrl === url && dvrState.framesEpoch === epoch) _loadDvrFrames(); }, delay);
 }
 
 async function _loadDvrFrames() {
     const url = dvrState.framesUrl;
-    if (!url) return;
+    const index = _dvrFrameIndexUrl(url);
+    if (!index || dvrState.framesFlight) return;
+    const epoch = dvrState.framesEpoch;
+    const isCurrent = () => dvrState.framesUrl === url && dvrState.framesEpoch === epoch;
+    const controller = new AbortController();
+    const expiresAt = performance.now() + 20000;
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    dvrState.framesFlight = controller;
+    dvrState.framesReadAt = Date.now();
     _ensureOvTimeline();
     try {
-        const r = await fetch(url, { headers: { accept: 'application/json' } });
-        if (dvrState.framesUrl !== url) return;
-        if (!r.ok) { _scheduleDvrFramesRetry(url); return; }
+        const r = await fetch(url, { credentials: 'omit', cache: 'no-store', redirect: 'error',
+            headers: { accept: 'application/json' }, signal: controller.signal });
+        if (!isCurrent()) return;
+        if ([401, 403, 404].includes(r.status)) { _setDvrFramesUrl(null); return; }
+        if (!r.ok) { _clearDvrFrameView(); _scheduleDvrFramesRetry(url); return; }
         const body = await r.json();
-        if (dvrState.framesUrl !== url || !body) return;
-        if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
-        // The D17 snapshot fields ride the same answer (M27): ranges, gaps and markers in elapsed
-        // ms on the object, for the preview naming and the reconnecting chip.
-        if (Array.isArray(body.ranges)) {
-            dvrState.ranges = body.ranges.map((r) => ({ from: +r.from_ms, to: +r.to_ms }))
-                .filter((r) => Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from);
+        if (!isCurrent()) return;
+        const ranges = _dvrFrameSpans(body?.ranges);
+        const gaps = _dvrFrameSpans(body?.gaps);
+        let nextRange = 0;
+        const disjoint = ranges && gaps && gaps.every((g) => {
+            while (nextRange < ranges.length && ranges[nextRange].to <= g.from) nextRange++;
+            return !(ranges[nextRange]?.from < g.to);
+        });
+        if (body?.object_id !== index.object || !disjoint) {
+            _clearDvrFrameView();
+            _scheduleDvrFramesRetry(url);
+            return;
         }
-        if (Array.isArray(body.gaps)) {
-            dvrState.gaps = body.gaps.map((g) => ({ from: +g.from_ms, to: +g.to_ms, ...(g.reason ? { reason: String(g.reason) } : {}) }))
-                .filter((g) => Number.isFinite(g.from) && Number.isFinite(g.to) && g.to > g.from);
+        // Do not merge touching ranges. The trusted Media physical-object snapshot
+        // keeps separate ingest epochs as separate spans (and not a joined VOD clock).
+        const frames = _dvrAbsolutizeFrames(body.frames, index, ranges);
+        if (body.frames && !frames) {
+            _clearDvrFrameView();
+            _scheduleDvrFramesRetry(url);
+            return;
         }
-        if (Array.isArray(body.markers)) {
-            dvrState.markers = body.markers.filter((m) => m && Number.isFinite(+m.at_ms))
-                .map((m) => ({ at_ms: +m.at_ms, ...(m.kind ? { kind: String(m.kind) } : {}), ...(m.label || m.title ? { label: String(m.label || m.title) } : {}) }));
+        clearTimeout(dvrState.framesExpiryTimer);
+        dvrState.framesExpiryTimer = null;
+        dvrState.framesExpiresAt = 0;
+        const ready = frames?.status === 'ready' && expiresAt > performance.now();
+        dvrState.frames = ready ? frames : null;
+        if (ready) {
+            dvrState.framesExpiresAt = expiresAt;
+            dvrState.framesExpiryTimer = setTimeout(() => {
+                if (isCurrent() && dvrState.framesExpiresAt === expiresAt) _clearDvrFrameView();
+            }, Math.max(0, expiresAt - performance.now()));
         }
-        if (dvrState.frames && dvrState.frames.status === 'pending') _scheduleDvrFramesRetry(url);
-        else if (dvrState.framesRetry && dvrState.framesRetry.url === url) dvrState.framesRetry = null;
+        dvrState.ranges = ranges;
+        dvrState.gaps = gaps;
+        dvrState.markers = Array.isArray(body.markers) ? body.markers.filter((m) => Number.isSafeInteger(m?.at_ms) && m.at_ms >= 0)
+            .map((m) => ({ at_ms: m.at_ms, ...(m.kind ? { kind: String(m.kind) } : {}), ...(m.label || m.title ? { label: String(m.label || m.title) } : {}) })) : null;
+        const currentAssets = new Set([...(frames?.sheets || []), ...(frames?.recent || [])].map((a) => a.url));
+        for (const seen of dvrState.framesPreloaded) if (!currentAssets.has(seen)) dvrState.framesPreloaded.delete(seen);
+        if (!ready) _dvrPreviewHide(true);
+        if (frames?.status === 'pending') _scheduleDvrFramesRetry(url);
+        else dvrState.framesRetry = null;
     } catch {
-        // Transient failure: bounded-backoff retry on the same active URL, never a dead end.
-        if (dvrState.framesUrl === url) _scheduleDvrFramesRetry(url);
+        // A cross-origin network error can also be a denial without CORS headers.
+        if (isCurrent()) { _clearDvrFrameView(); _scheduleDvrFramesRetry(url); }
+    } finally {
+        clearTimeout(timeout);
+        if (dvrState.framesFlight === controller) dvrState.framesFlight = null;
     }
 }
 
@@ -3589,9 +3722,14 @@ function _dvrGapPaint() {
     chip.hidden = false;
 }
 
-function _dvrPreviewHide() {
+function _dvrPreviewHide(clear = false) {
     const prev = document.getElementById('dvr-preview');
-    if (prev) prev.hidden = true;
+    if (!prev) return;
+    prev.hidden = true;
+    if (clear) {
+        const thumb = prev.querySelector('.dvr-preview-thumb');
+        if (thumb) { thumb.classList.add('is-empty'); thumb.style.backgroundImage = ''; }
+    }
 }
 
 /** Paint the hover/scrub preview for a pointer x over the bar. */
@@ -3984,6 +4122,9 @@ function jumpToLive() {
  * Clean up DVR state and timers.
  */
 function destroyDVR() {
+    dvrState.pollEpoch++;
+    dvrState.framesPartAt = null;
+    if (dvrState.framesUrl) _setDvrFramesUrl(null);
     if (dvrState.pollTimer) { clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; }
     if (dvrState.updateTimer) { clearInterval(dvrState.updateTimer); dvrState.updateTimer = null; }
     _destroyDvrHls();

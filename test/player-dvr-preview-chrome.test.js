@@ -102,7 +102,7 @@ function updateDVRUI() {}
 var dvrState = ${JSON.stringify({
     active: true, isLive: false, seekable: true, vodFile: '/api/vods/6026/file', hlsUrl: null,
     duration: 900, earlier: [{ vodId: 6025, at: 28, end: 706, src: 'https://media.test/o/med_1/master.m3u8', hls: true }],
-    activeAt: 709, playingPart: null, seeking: false, frames: FRAMES, framesUrl: null,
+    activeAt: 709, framesPartAt: 709, framesExpiresAt: Number.MAX_SAFE_INTEGER, playingPart: null, seeking: false, frames: FRAMES, framesUrl: null, ranges: [{ from: 0, to: 900000 }],
 })};
 dvrState.framesPreloaded = new Set();
 ${DVR_FNS}
@@ -175,7 +175,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         await wait(400);
         t = await p.evaluate(`window.__thumb()`);
         assert.ok(!t.hidden && t.empty && !t.bg.includes('/frames/'), `confirmed-empty ranges show no frame against real Shared (${JSON.stringify(t)})`);
-        await p.evaluate(`dvrState.ranges = null`);
+        await p.evaluate(`dvrState.ranges = [{ from: 0, to: 900000 }]`);
 
         // Leaving the bar hides the preview.
         await p.evaluate(`document.getElementById('dvr-progress-wrap').dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }))`);

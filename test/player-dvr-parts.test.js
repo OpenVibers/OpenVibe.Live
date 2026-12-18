@@ -65,7 +65,7 @@ vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_d
 vm.runInContext(src.slice(src.indexOf('const _DVR_GAP_WORDS'), src.indexOf('\n', src.indexOf('const _DVR_GAP_WORDS')) + 1), ctx);
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, a + ' is not ' + b);
-const set = (state) => vm.runInContext('var dvrState = ' + JSON.stringify({ partEnds: {}, ...state }) + ';', ctx);
+const set = (state) => vm.runInContext('var dvrState = ' + JSON.stringify({ partEnds: {}, framesUrl: null, ...state }) + ';', ctx);
 
 // Stream 2795's shape: part 1 (VOD 6025) from 28 s to 706 s, part 2 recording since 709 s and 900 s long so far.
 const part1 = { vodId: 6025, at: 28, end: 706, src: 'https://media.test/o/med_1/master.m3u8', hls: true };
@@ -254,7 +254,7 @@ assert.deepStrictEqual(calls.pop(), [0, 6030], 'a click there goes on to the nex
 // part's playlist starts again: its own total is what the bar may offer, and until it can be read the old part's
 // length is not the new part's. An answer for a part that is no longer the current one is not stored either.
 (async () => {
-    vm.runInContext(['pollDVR', '_probeDvrPlaylist', '_pollDvrParts', '_dvrPartEnd'].map(extract).join('\n'), ctx);
+    vm.runInContext(['pollDVR', '_dvrFrameIndexUrl', '_probeDvrPlaylist', '_pollDvrParts', '_dvrPartEnd'].map(extract).join('\n'), ctx);
     ctx.setTimeout = () => 0;
     ctx.showDVRControls = () => {};
     ctx.window = { dispatchEvent: () => {} };
