@@ -867,6 +867,41 @@ const path = require('path');
         assert.strictEqual(providerRuns, 0, 'the provider request never starts after the preflight stop');
     }
 
+    // The fold guard reads Pause before Kill and rechecks Kill, fold-disabling stop and ownership after the awaits.
+    {
+        const fold = require('../server/ai/viewers/fold');
+        const origFoldAll = fold.foldAll, origProvider = engine._providerFor, origKill = engine._killActive;
+        const origPaused = engine._pausedFor, origLog = poster.log;
+        const fw = mkWorker(9637, bots.slice(0, 1));
+        fw.foldDisabled = false;
+        engine.workers.set(9637, fw);
+        let killOn = false, dispatched = 0, inFoldAll = false;
+        engine._providerFor = async () => null;
+        poster.log = async () => {};
+        engine._pausedFor = async () => { if (inFoldAll) killOn = true; return false; };
+        engine._killActive = async () => killOn;
+        fold.foldAll = async (_w, { guard }) => { inFoldAll = true; if (await guard()) dispatched++; inFoldAll = false; return null; };
+        await engine._fold(fw);
+        assert.strictEqual(dispatched, 0, 'Kill enabled during the fold Pause read dispatches no fold run');
+
+        killOn = false; inFoldAll = false; dispatched = 0;
+        engine._pausedFor = async () => { if (inFoldAll) fw.foldDisabled = true; return false; };
+        fold.foldAll = async (_w, { guard }) => { const ok = await guard(); if (ok) dispatched++; return null; };
+        // Simulate a no-fold stop arriving during the final guard await before any provider run.
+        engine._pausedFor = async () => { if (foldCallsArmed) fw.foldDisabled = true; return false; };
+        var foldCallsArmed = true;
+        fold.foldAll = async (_w, { guard }) => { foldCallsArmed = false; const ok = await guard(); if (ok) dispatched++; return null; };
+        // Turn the stop on inside the foldAll guard's awaited pause read.
+        let guardCalls = 0;
+        engine._pausedFor = async () => { guardCalls++; if (guardCalls >= 3) fw.foldDisabled = true; return false; };
+        await engine._fold(fw);
+        assert.strictEqual(dispatched, 0, 'a fold-disabling stop during the Pause read dispatches no fold run');
+
+        engine.workers.delete(9637);
+        engine._pausedFor = origPaused; engine._killActive = origKill; engine._providerFor = origProvider;
+        fold.foldAll = origFoldAll; poster.log = origLog;
+    }
+
     // Pause intent blocks delayed AI dispatches: guard + actual tick and fast-reply paths.
     {
         const director = require('../server/ai/viewers/director');

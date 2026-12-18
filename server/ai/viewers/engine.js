@@ -813,11 +813,15 @@ class AiViewersEngineV3 {
         const allowed = async () => {
             if (!w || w.foldDisabled) return false;
             if (requireCurrent && !this._isCurrent(w)) return false;
+            // Read Pause before the final Kill check and recheck every synchronous stop after the awaits: a Kill or
+            // an explicit fold-disabling stop arriving while either is in flight must not dispatch the fold run.
             if (await this._pausedFor(w)) return false;
             if (await this._killActive()) return false;
-            if (!w || w.foldDisabled) return false;   // a no-fold stop during the Kill read wins
+            if (!w || w.foldDisabled) return false;
             if (requireCurrent && !this._isCurrent(w)) return false;
-            if (await this._pausedFor(w)) return false;   // a Pause during the Kill read wins
+            const ctrl = this.channelControl.get(Number(w.userId));
+            if (ctrl && ctrl.paused === true) return false;
+            if (w.paused && !(ctrl && ctrl.paused === false)) return false;
             return true;
         };
         try {
