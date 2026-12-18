@@ -43,7 +43,7 @@ const seenOpts = { vod: [], clip: [] };
         http.get({ port: server.address().port, path, headers: { 'cf-connecting-ip': ip, 'x-forwarded-for': ip } }, (res) => {
             let body = '';
             res.on('data', (c) => { body += c; });
-            res.on('end', () => resolve({ status: res.statusCode, body }));
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
         }).on('error', reject);
     });
     const views = async (kind, id) => Number((await db.get('SELECT COUNT(*) AS n FROM content_views WHERE content_type = ? AND content_id = ?', [kind, id])).n);
@@ -58,6 +58,7 @@ const seenOpts = { vod: [], clip: [] };
     vodBacking.visibility = 'private'; vodBacking.is_public = 0;
     r = await get('/api/vods/300?fresh=1', '203.0.113.2');
     assert.strictEqual(r.status, 404, 'fresh read after revocation: the missing-VOD answer');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh 404 is never stored by any cache');
     assert.strictEqual(await views('vod', 300), 1, 'the authority read recorded no view');
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the authority read opts out of the shared Media read');
 
@@ -65,6 +66,7 @@ const seenOpts = { vod: [], clip: [] };
     vodBacking.visibility = 'public'; vodBacking.is_public = 1;
     r = await get('/api/vods/300?fresh=1', '203.0.113.3');
     assert.strictEqual(r.status, 200, 'fresh read serves the public recording');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh 200 is never stored by any cache');
     assert.strictEqual(await views('vod', 300), 1, 'still no authority-read view row');
 
     // Clips likewise.
@@ -74,6 +76,7 @@ const seenOpts = { vod: [], clip: [] };
     clipBacking.visibility = 'private'; clipBacking.is_public = 0;
     r = await get('/api/clips/400?fresh=1', '203.0.113.5');
     assert.strictEqual(r.status, 404, 'fresh clip read after revocation: 404');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh clip 404 is never stored either');
     assert.strictEqual(await views('clip', 400), 1, 'the clip authority read recorded no view');
     assert.deepStrictEqual(seenOpts.clip.at(-1) && seenOpts.clip.at(-1).headers, { 'x-ov-fresh-read': '1' });
 

@@ -316,6 +316,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         let clip;
         // ?fresh=1: the authority read (see vods.js) -- bypasses the shared Media read, records no view.
         const authority = req.query && req.query.fresh === '1';
+        if (authority) res.set('Cache-Control', 'no-store');
         try { clip = await media.getClip(req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined); }
         catch (err) {
             if (err && err.name === 'MediaApiError' && err.status === 404) return clipNotFound(res);
