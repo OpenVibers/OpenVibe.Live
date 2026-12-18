@@ -135,6 +135,14 @@ vm.runInContext('dvrState.serverNow = 300; _dvrApplyLinkSeek()', ctx);   // stre
 assert.strictEqual(calls.length, 0, 'a timestamp the recording has not yet is kept pending');
 vm.runInContext('dvrState.recorded = 240; _dvrApplyLinkSeek()', ctx);   // recording now through 271
 assert.deepStrictEqual(calls.pop(), [229, 'rec'], 'once it enters the playable window the future moment lands exactly');
+
+// An ISO timestamp exactly at the exclusive recording end stays pending (dvrEnd is not playable yet) instead of Go Live.
+set({ linkSeek: new Date(start + 131 * 1000).toISOString(), serverNow: 200, clockChecked: true });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.strictEqual(calls.length, 0, 'a timestamp exactly at the recording end does not jump to live');
+assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), false);
+vm.runInContext('dvrState.recorded = 105; _dvrApplyLinkSeek()', ctx);   // recording now through 136
+assert.deepStrictEqual(calls.pop(), [100, 'rec'], 'it lands once the recording extends past that timestamp');
 probes = 0;
 
 // A moment in the first earlier part plays that part at its own time; before the earliest moment clamps to the start.
@@ -210,18 +218,28 @@ const btn = (() => {
         setAttribute(k, v) { this.attrs[k] = v; }, querySelector: () => icon, icon,
     };
 })();
+let pendingSharePromise = null;
 els['dvr-share-btn'] = btn;
 set({ streamStartTime: 0 });
 vm.runInContext('_dvrSyncShareButton()', ctx);
 assert.strictEqual(btn.title, 'Moment link unavailable: the stream start time is unknown.');
-set({ streamStartTime: start });
+// A known stream start without the server's now_sec is not authoritative time yet: Share stays disabled and copies
+// no browser-clock timestamp.
+set({ streamStartTime: start, serverNow: null });
 vm.runInContext('_dvrSyncShareButton()', ctx);
-assert.strictEqual(btn.disabled, false, 'Share re-enables once the verified clock arrives');
+assert.strictEqual(btn.disabled, true, 'Share waits for the server clock');
+assert.match(btn.title, /stream clock is not verified/i);
+assert.strictEqual(vm.runInContext('_dvrMomentMs()', ctx), null, 'no browser-clock moment is computed before server time');
+pendingSharePromise = vm.runInContext('_dvrShareMoment(btn)', Object.assign(ctx, { btn }));
+set({ streamStartTime: start, serverNow: 200 });
+vm.runInContext('_dvrSyncShareButton()', ctx);
+assert.strictEqual(btn.disabled, false, 'Share re-enables once the verified server clock arrives');
 assert.strictEqual(btn.title, 'Copy link to this moment', 'and restores its normal accessible name');
 assert.strictEqual(btn.attrs['aria-label'], 'Copy link to this moment');
 set({});
 assert.strictEqual(vm.runInContext('_dvrMomentMs()', ctx), start + 200000, 'while live the shared moment is the live edge');
 (async () => {
+    assert.strictEqual(await pendingSharePromise, null, 'sharing waits for authoritative time before server now_sec');
     const link = await vm.runInContext(`_dvrShareMoment(__btn)`, Object.assign(ctx, { __btn: btn }));
     assert.strictEqual(link, 'https://openvibe.live/@alex/irl?foo=1&t=2026-12-17T09:03:20Z#chat', 'the share link is the page URL with this moment\'s ISO t');
     assert.strictEqual(copied[copied.length - 1], link);

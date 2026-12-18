@@ -3436,8 +3436,9 @@ function _dvrApplyLinkSeek() {
         }
         return;
     }
-    if (target > m.dvrEnd) {
-        // The stream has reached the moment, but the recording has not yet: wait for it to enter the playable window.
+    if (target >= m.dvrEnd) {
+        // The stream has reached the moment, but the recording has not yet: wait for it to enter the playable window
+        // (dvrEnd is exclusive, so a timestamp exactly there still has to wait instead of resolving as Go Live).
         dvrState.linkSeekProbeAt = dvrState.linkSeekProbeAt || 0;
         if (dvrState.hlsUrl && Date.now() - dvrState.linkSeekProbeAt > 1500) {
             dvrState.linkSeekProbeAt = Date.now();
@@ -3453,7 +3454,7 @@ function _dvrApplyLinkSeek() {
 /** The wall-clock moment (epoch ms) the picture is showing: the live edge while live, the rewound stream time otherwise. */
 function _dvrMomentMs() {
     const start = Number(dvrState.streamStartTime) || 0;
-    if (!start) return null;
+    if (!start || dvrState.serverNow == null) return null;   // wait for the server's verified clock, never the browser's
     let streamSec;
     if (dvrState.isLive) streamSec = _dvrLiveEdge();
     else {
@@ -3488,14 +3489,16 @@ function _dvrCopyText(text) {
 function _dvrSyncShareButton() {
     const btn = document.getElementById('dvr-share-btn');
     if (!btn) return;
-    if (Number(dvrState.streamStartTime) > 0) {
+    if (Number(dvrState.streamStartTime) > 0 && dvrState.serverNow != null) {
         const copied = !!(btn.classList && typeof btn.classList.contains === 'function' && btn.classList.contains('is-copied'));
         btn.disabled = false;
         if (btn.classList && typeof btn.classList.remove === 'function') btn.classList.remove('is-unavailable');
         dvrState.momentUnavailable = null;
         if (!copied) { btn.title = 'Copy link to this moment'; btn.setAttribute('aria-label', 'Copy link to this moment'); }
     } else {
-        const why = 'Moment link unavailable: the stream start time is unknown.';
+        const why = Number(dvrState.streamStartTime) > 0
+            ? 'Moment link unavailable: the stream clock is not verified yet.'
+            : 'Moment link unavailable: the stream start time is unknown.';
         dvrState.momentUnavailable = why;
         btn.disabled = true;
         if (btn.classList && typeof btn.classList.add === 'function') btn.classList.add('is-unavailable');
@@ -3509,7 +3512,9 @@ function _dvrShareMoment(btn) {
     const href = (typeof location !== 'undefined' && location.href) ? location.href : '';
     const link = ms == null ? null : OVDvrTime.momentLink(href, ms);
     if (!link) {
-        const why = 'Moment link unavailable: the stream start time is unknown.';
+        const why = Number(dvrState.streamStartTime) > 0
+            ? 'Moment link unavailable: the stream clock is not verified yet.'
+            : 'Moment link unavailable: the stream start time is unknown.';
         dvrState.momentUnavailable = why;
         if (btn) {
             btn.disabled = true;
