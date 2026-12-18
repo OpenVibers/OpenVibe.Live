@@ -6,7 +6,9 @@
 //   - not a word for a private recording, one that is not a stream's, or one under two minutes;
 //   - an 18+ stream's recording goes to its channel only;
 //   - global chat hears a channel at most once in 30 minutes, and six recordings an hour in all;
-//   - a failed channel line does not stop the global one.
+//   - a failed channel line does not stop the global one;
+//   - a recording waits for its closed receipt, every part's own VOD detail to be final-ready, and the card link to be
+//     public, deferring on lookup errors instead of locking in a short or private card.
 //   node test/vod-notify.test.js
 const assert = require('assert');
 const { createVodNotify, length, GLOBAL_GAP_MS } = require('../server/media-proxy/vod-notify');
@@ -18,6 +20,29 @@ const streams = {
 for (let i = 20; i < 30; i++) streams[i] = { id: i, user_id: 100 + i, title: `Stream ${i}`, is_nsfw: 0 };
 const users = { 1: { id: 1, username: 'maticus', display_name: 'Maticus' }, 2: { id: 2, username: 'night' } };
 const db = { getStreamById: async (id) => streams[id] || null, getUserById: async (id) => users[id] || null };
+const readyVod = (id, extra = {}) => ({
+    id: Number(id), status: 'ready', visibility: 'public', is_public: true, is_recording: false, duration_seconds: 600, ...extra,
+});
+
+/** A joined recording whose part VOD details are looked up per id (the joined-recording DTO has no readiness fields). */
+function recLookup(recId, firstVodId, key) {
+    const vods = new Map();
+    function set(partsCount, durationMs, state, seq) {
+        const each = Math.round(durationMs / partsCount);
+        const parts = Array.from({ length: partsCount }, (_, i) => ({
+            seq: i + 1, vod_id: firstVodId + i, start_ms: each * i, duration_ms: each,
+        }));
+        for (const p of parts) vods.set(p.vod_id, readyVod(p.vod_id, { duration_seconds: p.duration_ms / 1000 }));
+        const recording = {
+            id: recId, key, state, vod_id: firstVodId, duration_ms: durationMs, parts,
+            this_part: { seq, vod_id: firstVodId + seq - 1 },
+        };
+        const detail = { ...vods.get(firstVodId + seq - 1), recording };
+        vods.set(firstVodId + seq - 1, detail);
+        return detail;
+    }
+    return { set, vods, recordingOf: async (id) => vods.get(Number(id)) || null };
+}
 
 (async () => {
     let t = 1_800_000_000_000;
@@ -25,7 +50,8 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     const keys = new Set();
     // Chat keeps a line's key: the same key twice is one line.
     const deliver = async (b) => { if (keys.has(b.key)) return null; keys.add(b.key); sent.push(b); return sent.length; };
-    const n = createVodNotify({ db, deliver, base: 'https://openvibe.live/', now: () => t, log: { warn() {} } });
+    const lookup = (id) => readyVod(id);
+    const n = createVodNotify({ db, deliver, recordingOf: async (id) => lookup(id), partCountOf: async () => 1, base: 'https://openvibe.live/', now: () => t, log: { warn() {} } });
 
     let r = await n.announce({ id: 501, stream_id: 10, visibility: 'public', title: 'Robot rally: the final', duration_seconds: 3725 });
     assert.deepStrictEqual(r.posted, ['channel', 'global']);
@@ -72,7 +98,8 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
 
     // A failed channel line does not stop the global one.
     t += 2 * 3600_000;
-    const flaky = createVodNotify({ db, deliver: async (b) => { if (!b.is_global) throw new Error('Chat away'); return 1; }, now: () => t, log: { warn() {} } });
+    const flaky = createVodNotify({ db, recordingOf: async (id) => lookup(id), partCountOf: async () => 1,
+        deliver: async (b) => { if (!b.is_global) throw new Error('Chat away'); return 1; }, now: () => t, log: { warn() {} } });
     r = await flaky.announce({ id: 700, stream_id: 10, visibility: 'public', duration_seconds: 600 });
     assert.deepStrictEqual(r.posted, ['global']);
 
@@ -83,7 +110,7 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     streams[40] = { id: 40, user_id: 1, title: 'Days ago', is_live: 0, ended_at: at(t - 5 * 3600 * 1000) };
     streams[41] = { id: 41, user_id: 1, title: 'An hour ago', is_live: 0, ended_at: at(t - 3600 * 1000) };
     streams[42] = { id: 42, user_id: 1, title: 'Still live', is_live: 1, ended_at: null };
-    const late = createVodNotify({ db, deliver, now: () => t, log: { warn() {} } });
+    const late = createVodNotify({ db, deliver, recordingOf: async (id) => lookup(id), partCountOf: async () => 1, now: () => t, log: { warn() {} } });
     r = await late.announce({ id: 940, stream_id: 40, visibility: 'public', duration_seconds: 4000 });
     assert.deepStrictEqual(r.posted, [], 'a recording ready 5 h after its stream ended is not said');
     assert.ok(/^late: the stream ended 5 h before it was ready$/.test(r.why), r.why);
@@ -97,29 +124,25 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
     {
         streams[50] = { id: 50, user_id: 1, title: 'Robot stream', is_live: 1 };
         const recId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W';
-        const detail = (seq, parts = 3, durationMs = 5_400_000, state = 'open') => ({ id: 801 + seq, recording: {
-            id: recId, key: 'stream:50', state, vod_id: 801, duration_ms: durationMs,
-            parts: Array.from({ length: parts }, (_, i) => ({ seq: i + 1, vod_id: 801 + i, start_ms: i * 1000, duration_ms: 1000 })),
-            this_part: { seq, vod_id: 801 + seq - 1, start_ms: seq * 1000, duration_ms: 1000 },
-        } });
         const recSent = [];
         const recKeys = new Set();
         const recDeliver = async (b) => { if (recKeys.has(b.key)) return null; recKeys.add(b.key); recSent.push(b); return recSent.length; };
-        let currentDetail = detail(1);
-        const recNotify = createVodNotify({ db, deliver: recDeliver, recordingOf: async () => currentDetail, now: () => t, log: { warn() {} } });
+        const rec = recLookup(recId, 801, 'stream:50');
+        rec.set(3, 5_400_000, 'open', 1);
+        const recNotify = createVodNotify({ db, deliver: recDeliver, recordingOf: rec.recordingOf, now: () => t, log: { warn() {} } });
         r = await recNotify.announce({ id: 801, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording part not last yet'], 'an earlier part does not post its own card');
         assert.strictEqual(recSent.length, 0);
-        currentDetail = detail(2);
+        rec.set(3, 5_400_000, 'open', 2);
         r = await recNotify.announce({ id: 802, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording part not last yet']);
         // The closed recording posts the one card; an open snapshot is only a stale part list (even after the stream ended).
         streams[50].is_live = 0;
-        currentDetail = detail(3);
+        rec.set(3, 5_400_000, 'open', 3);
         r = await recNotify.announce({ id: 803, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording not finalized yet'], 'an open snapshot after the stream ended waits for the closed recording');
         assert.strictEqual(recSent.length, 0);
-        currentDetail = detail(3, 3, 5_400_000, 'closed');
+        rec.set(3, 5_400_000, 'closed', 3);
         r = await recNotify.announce({ id: 803, stream_id: 50, visibility: 'public', title: 'Robot stream', duration_seconds: 1800 });
         assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the closed recording posts the one broadcast card');
         assert.strictEqual(recSent.length, 2, 'one channel line and one global line, not one per part');
@@ -139,22 +162,18 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
         const growSent = [];
         const growKeys = new Set();
         const growDeliver = async (b) => { if (growKeys.has(b.key)) return null; growKeys.add(b.key); growSent.push(b); return growSent.length; };
-        const growRec = (parts, state = 'open') => ({ id: 951, recording: {
-            id: growId, key: 'stream:51', state, vod_id: 951, duration_ms: parts * 60_000,
-            parts: Array.from({ length: parts }, (_, i) => ({ seq: i + 1, vod_id: 951 + i, start_ms: i * 60_000, duration_ms: 60_000 })),
-            this_part: { seq: parts, vod_id: 951 + parts - 1, start_ms: (parts - 1) * 60_000, duration_ms: 60_000 },
-        } });
-        let growDetail = growRec(1);
-        const growNotify = createVodNotify({ db, deliver: growDeliver, recordingOf: async () => growDetail, now: () => t, log: { warn() {} } });
+        const grow = recLookup(growId, 951, 'stream:51');
+        grow.set(1, 60_000, 'open', 1);
+        const growNotify = createVodNotify({ db, deliver: growDeliver, recordingOf: grow.recordingOf, now: () => t, log: { warn() {} } });
         r = await growNotify.announce({ id: 951, stream_id: 51, visibility: 'public', title: 'Growing stream', duration_seconds: 60 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording not finalized yet'], 'a one-part open recording waits, not posts short');
         assert.strictEqual(growSent.length, 0);
-        growDetail = growRec(2);
+        grow.set(2, 120_000, 'open', 2);
         streams[51].is_live = 0;
         r = await growNotify.announce({ id: 952, stream_id: 51, visibility: 'public', title: 'Growing stream', duration_seconds: 60 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording not finalized yet'], 'an open two-part snapshot after stream end still waits');
         assert.strictEqual(growSent.length, 0);
-        growDetail = growRec(2, 'closed');
+        grow.set(2, 120_000, 'closed', 2);
         r = await growNotify.announce({ id: 952, stream_id: 51, visibility: 'public', title: 'Growing stream', duration_seconds: 60 });
         assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the closed grown recording posts one full card');
         assert.strictEqual(growSent.length, 2);
@@ -175,19 +194,15 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
         const lateRecId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7Z';
         const reconnectSent = [];
         const reconnectKeys = new Set();
-        let reconnectDetail = null;
-        const reconnectNotify = createVodNotify({ db, recordingOf: async () => reconnectDetail,
+        const reconnect = recLookup(lateRecId, 960, 'stream:52');
+        const reconnectNotify = createVodNotify({ db, recordingOf: reconnect.recordingOf,
             deliver: async (b) => { if (reconnectKeys.has(b.key)) return null; reconnectKeys.add(b.key); reconnectSent.push(b); return reconnectSent.length; },
             now: () => t, log: { warn() {} } });
         r = await reconnectNotify.announce({ id: 960, stream_id: 52, visibility: 'public', title: 'Reconnect', duration_seconds: 180 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'stream still live'], 'first VOD-ready during reconnect grace posts no standalone card');
         assert.strictEqual(reconnectSent.length, 0);
         streams[52].is_live = 0;
-        reconnectDetail = { id: 960 + 1, recording: {
-            id: lateRecId, key: 'stream:52', state: 'closed', vod_id: 960, duration_ms: 540_000,
-            parts: [{ seq: 1, vod_id: 960, start_ms: 0, duration_ms: 180_000 }, { seq: 2, vod_id: 961, start_ms: 180_000, duration_ms: 360_000 }],
-            this_part: { seq: 2, vod_id: 961, start_ms: 180_000, duration_ms: 360_000 },
-        } };
+        reconnect.set(2, 540_000, 'closed', 2);
         r = await reconnectNotify.announce({ id: 961, stream_id: 52, visibility: 'public', title: 'Reconnect', duration_seconds: 180 });
         assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the closed two-part recording posts the one card');
         assert.strictEqual(reconnectSent.length, 2);
@@ -205,20 +220,15 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
         const lateId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W';
         const lateSent = [];
         const lateKeys = new Set();
-        let lateDetail = { id: 971, recording: {
-            id: lateId, key: 'stream:53', state: 'open', vod_id: 970, duration_ms: 120_000,
-            parts: [{ seq: 1, vod_id: 970 }, { seq: 2, vod_id: 971 }], this_part: { seq: 2, vod_id: 971 },
-        } };
-        const lateNotify = createVodNotify({ db, recordingOf: async () => lateDetail,
+        const lateRec = recLookup(lateId, 970, 'stream:53');
+        lateRec.set(2, 120_000, 'open', 2);
+        const lateNotify = createVodNotify({ db, recordingOf: lateRec.recordingOf,
             deliver: async (b) => { if (lateKeys.has(b.key)) return null; lateKeys.add(b.key); lateSent.push(b); return lateSent.length; },
             now: () => t, log: { warn() {} } });
         r = await lateNotify.announce({ id: 971, stream_id: 53, visibility: 'public', title: 'Late part', duration_seconds: 60 });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording not finalized yet'], 'an open stale snapshot after Live ends posts nothing');
         assert.strictEqual(lateSent.length, 0);
-        lateDetail = { id: 972, recording: {
-            id: lateId, key: 'stream:53', state: 'closed', vod_id: 970, duration_ms: 180_000,
-            parts: [{ seq: 1, vod_id: 970 }, { seq: 2, vod_id: 971 }, { seq: 3, vod_id: 972 }], this_part: { seq: 3, vod_id: 972 },
-        } };
+        lateRec.set(3, 180_000, 'closed', 3);
         r = await lateNotify.announce({ id: 972, stream_id: 53, visibility: 'public', title: 'Late part', duration_seconds: 60 });
         assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the closed three-part recording publishes the full card');
         assert.strictEqual(lateSent.length, 2);
@@ -226,33 +236,71 @@ const db = { getStreamById: async (id) => streams[id] || null, getUserById: asyn
             [`vod:link:rec:${lateId}`, 3, 2, 180]);
     }
 
-    // A closed recording whose final part is still processing must wait for the ready snapshot instead of posting
-    // a short card that the dedupe key would then keep forever.
+    // A closed recording whose final part is still growing (even with a positive duration in the joined DTO) must wait
+    // for each part's own VOD detail to be final-ready; the card length comes from the final part details, not a stale
+    // short recording duration.
     {
         streams[54] = { id: 54, user_id: 1, title: 'Still processing', is_live: 0 };
         const procRecId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7V';
         const procSent = [];
         const procKeys = new Set();
-        const procNotify = createVodNotify({ db, recordingOf: async () => null,
+        const procVods = new Map([
+            [980, readyVod(980, { duration_seconds: 1800 })],
+            [981, readyVod(981, { status: 'recording', is_recording: true, duration_seconds: 1800 })],
+        ]);
+        const procNotify = createVodNotify({ db, recordingOf: async (id) => procVods.get(Number(id)) || null,
             deliver: async (b) => { if (procKeys.has(b.key)) return null; procKeys.add(b.key); procSent.push(b); return procSent.length; },
             now: () => t, log: { warn() {} } });
-        r = await procNotify.announce({ id: 980, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
-            recording: { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 1_800_000,
-                parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 0 }] } });
-        assert.deepStrictEqual([r.posted, r.why], [[], 'recording part still processing'], 'a closed recording with a processing part waits');
-        assert.strictEqual(procSent.length, 0);
+        const shortRec = { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 1_800_000,
+            parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 1_800_000 }] };
         r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
-            recording: { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 3_600_000,
-                parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 1_800_000 }] } });
+            recording: shortRec });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'recording part still processing'], 'a growing part with a positive joined duration still waits');
+        assert.strictEqual(procSent.length, 0);
+        procVods.set(981, readyVod(981, { duration_seconds: 1800 }));
+        r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
+            recording: shortRec });
         assert.deepStrictEqual(r.posted, ['channel', 'global'], 'the ready full recording posts the one full card');
         assert.strictEqual(procSent.length, 2);
         assert.deepStrictEqual([procSent[0].key, procSent[0].metadata.parts, procSent[0].metadata.resumed, procSent[0].metadata.duration],
-            [`vod:link:rec:${procRecId}`, 2, 1, 3600]);
+            [`vod:link:rec:${procRecId}`, 2, 1, 3600], 'the full length comes from the final lookups, not the stale 30-minute snapshot');
         assert.match(procSent[0].message, /\(1h 00m\)/);
         r = await procNotify.announce({ id: 981, stream_id: 54, visibility: 'public', title: 'Still processing', duration_seconds: 1800,
-            recording: { id: procRecId, key: 'stream:54', state: 'closed', vod_id: 980, duration_ms: 3_600_000,
-                parts: [{ seq: 1, vod_id: 980, duration_ms: 1_800_000 }, { seq: 2, vod_id: 981, duration_ms: 1_800_000 }] } });
+            recording: shortRec });
         assert.deepStrictEqual(r.posted, [], 'the ready update does not duplicate the posted card');
+    }
+
+    // Lookup errors defer rather than publish on stale data, and the actual card link must be public.
+    {
+        streams[55] = { id: 55, user_id: 1, title: 'Lookup', is_live: 0 };
+        let mode = 'error';
+        const lookupSent = [];
+        const lookupKeys = new Set();
+        const lookupRecordingOf = async (id) => {
+            if (mode === 'error') throw new Error('Media down');
+            if (mode === 'private') return readyVod(id, { visibility: 'private', is_public: false });
+            if (mode === 'part-error') return Number(id) === 990 ? readyVod(id) : (() => { throw new Error('part down'); })();
+            return readyVod(id);
+        };
+        const lookupNotify = createVodNotify({ db, partCountOf: async () => 1, recordingOf: lookupRecordingOf,
+            deliver: async (b) => { if (lookupKeys.has(b.key)) return null; lookupKeys.add(b.key); lookupSent.push(b); return lookupSent.length; },
+            now: () => t, log: { warn() {} } });
+        r = await lookupNotify.announce({ id: 990, stream_id: 55, visibility: 'public', title: 'Lookup', duration_seconds: 600 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'recording lookup failed'], 'a recording lookup error defers');
+        mode = 'private';
+        r = await lookupNotify.announce({ id: 990, stream_id: 55, visibility: 'public', title: 'Lookup', duration_seconds: 600 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'card link not public'], 'the actual card link must still be public');
+        assert.strictEqual(lookupSent.length, 0);
+
+        streams[56] = { id: 56, user_id: 1, title: 'Part error', is_live: 0 };
+        const partRecId = 'med_01JQ8Z6K6M0V8Y2Q3R4S5T6V7T';
+        const partNotify = createVodNotify({ db, recordingOf: lookupRecordingOf, deliver: async (b) => { lookupSent.push(b); return 1; }, now: () => t, log: { warn() {} } });
+        mode = 'part-error';
+        r = await partNotify.announce({ id: 990, stream_id: 56, visibility: 'public', title: 'Part error', duration_seconds: 600,
+            recording: { id: partRecId, key: 'stream:56', state: 'closed', vod_id: 990, duration_ms: 1_200_000,
+                parts: [{ seq: 1, vod_id: 990, duration_ms: 600_000 }, { seq: 2, vod_id: 991, duration_ms: 600_000 }] } });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'recording part lookup failed'], 'a part lookup error defers');
+        assert.strictEqual(lookupSent.length, 0);
     }
 
     assert.deepStrictEqual([length(125), length(3600), length(59)], ['2 min', '1h 00m', '1 min']);

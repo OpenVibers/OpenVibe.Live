@@ -166,6 +166,29 @@ async function check(name, fn) {
         }
     });
 
+    await check('a close without a real closed receipt or a lookup error publishes no card', async () => {
+        const before = announced.length;
+        const origPut = media.putRecording, origGet = media.getVod, origClose = media.closeRecording;
+        try {
+            media.putRecording = async (key, body) => ({ id: 'med_REC', key, state: 'open', vod_id: 7025, duration_ms: 1899000, parts: body.parts });
+            media.getVod = async (id) => ({ id: Number(id), stream_id: sid, title: 'BIRD DRAMA', visibility: 'public', is_public: 1, duration_seconds: 678,
+                recording: { id: 'med_REC', state: 'open', vod_id: 7025, duration_ms: 1899000, parts: [] } });
+            media.closeRecording = async () => ({ id: 'med_REC', state: 'open' });
+            await recordings.sync(sid, { close: true });
+            assert.strictEqual(announced.length, before, 'an open close receipt never publishes');
+            media.closeRecording = async () => { throw new Error('close lookup down'); };
+            await recordings.sync(sid, { close: true });
+            assert.strictEqual(announced.length, before, 'a close lookup error defers');
+            media.closeRecording = async () => ({ id: 'med_REC', state: 'closed', vod_id: 7025, duration_ms: 1899000, parts: [] });
+            media.getVod = async () => { throw new Error('Media down'); };
+            await recordings.sync(sid, { close: true });
+            assert.strictEqual(announced.length, before, 'a VOD lookup error defers');
+        } finally {
+            media.putRecording = origPut; media.getVod = origGet;
+            if (origClose === undefined) delete media.closeRecording; else media.closeRecording = origClose;
+        }
+    });
+
     vodNotify.announce = origAnnounce;
     server.close();
     if (failures) { quiet(`recordings-live: ${failures} failed`); process.exit(1); }

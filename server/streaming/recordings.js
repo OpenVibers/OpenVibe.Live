@@ -49,19 +49,29 @@ async function partsOf(streamId) {
 async function publishSaved(streamId, media, stream, vodId, rec) {
     if (!vodId) return;
     try {
-        const vod = await media.getVod(vodId);
+        let vod;
+        try { vod = await media.getVod(vodId); } catch { return; } // defer on lookup errors; the next close retries
         if (!vod) return;
         let detail = vod.recording && typeof vod.recording === 'object' ? vod.recording : null;
-        if (!rec && detail && detail.state !== 'closed' && typeof media.closeRecording === 'function') {
-            try {
-                const closed = await media.closeRecording(keyOf(streamId));
-                if (closed && closed.id) detail = { ...detail, ...closed, state: 'closed' };
-            } catch { /* the next durable close retries */ }
+        // Require a real close receipt: a PUT answer that says closed, a closed Media read, or a close-endpoint
+        // answer that says closed. An open snapshot or a lookup error never publishes.
+        let closed = rec && rec.id && rec.state === 'closed' ? rec : null;
+        if (!closed && detail) {
+            if (detail.state === 'closed') {
+                closed = detail;
+            } else {
+                if (typeof media.closeRecording !== 'function') return;
+                let receipt;
+                try { receipt = await media.closeRecording(keyOf(streamId)); } catch { return; }
+                if (!receipt || !receipt.id || receipt.state !== 'closed') return;
+                detail = receipt;
+                closed = receipt;
+            }
         }
-        const recording = rec ? {
-            ...(detail || {}), ...rec, state: 'closed',
-            ...(Array.isArray(rec.parts) && rec.parts.length ? { parts: rec.parts } : detail && Array.isArray(detail.parts) ? { parts: detail.parts } : {}),
-        } : (detail ? { ...detail } : null);
+        const recording = closed ? {
+            ...(detail || {}), ...closed,
+            ...(Array.isArray(closed.parts) && closed.parts.length ? { parts: closed.parts } : detail && Array.isArray(detail.parts) ? { parts: detail.parts } : {}),
+        } : null;
         await require('../media-proxy/vod-notify').announce({
             ...vod, id: Number(vodId), stream_id: Number(streamId),
             ...(stream && stream.title && !vod.title ? { title: stream.title } : {}),
