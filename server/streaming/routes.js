@@ -32,6 +32,7 @@ const { requireAuth, requireStreamer, optionalAuth } = require('../auth/auth');
 const jsmpegRelay = require('./jsmpeg-relay');
 const streamOffers = require('./offers');
 const webrtcSFU = require('./webrtc-sfu');
+const attachPlaybackOffers = streamOffers.createPlaybackProjection({ db, sfu: webrtcSFU, contracts: require('openvibe-contracts') });
 const { viewerPlaces } = require('./viewer-places');
 const recorder = require('./recorder');
 const utcTimeline = require('../media-proxy/utc-timeline');
@@ -309,10 +310,9 @@ async function channelPage(req, res) {
             // Use managed stream key from the JOIN, else fall back to user key
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
-            // The endpoint today's player reads, and the same as a streaming.offer@1 document for the shared one.
+            // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
             const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
-            liveStream.playback = streamOffers.offersFor(liveStream, endpoint, { baseUrl: config.baseUrl });
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
             try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
@@ -320,6 +320,7 @@ async function channelPage(req, res) {
             delete liveStream.stream_key;
             delete liveStream.managed_stream_key;
         }
+        await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
         // The one view store's numbers for the live cards (Media, GET /api/v1/views/counts); a watcher sees a
         // card even when Media is down, so a failure is an absent count, never an error.
         try {
@@ -819,16 +820,17 @@ router.get('/channel/:username/live', async (req, res) => {
             // Use managed stream key from the JOIN, else fall back to user key
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
-            // The endpoint today's player reads, and the same as a streaming.offer@1 document for the shared one.
+            // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
             const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
-            liveStream.playback = streamOffers.offersFor(liveStream, endpoint, { baseUrl: config.baseUrl });
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
             try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
             delete liveStream.stream_key;
             delete liveStream.managed_stream_key;
         }
+        await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
+        if (liveStreams.some(stream => stream.playback)) res.set('Cache-Control', 'private, no-store');
 
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
@@ -2447,7 +2449,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
         if (stream.is_live) {
             const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint });
             if (endpoint !== undefined) stream.endpoint = endpoint;
-            stream.playback = streamOffers.offersFor(stream, endpoint, { baseUrl: config.baseUrl });
+            await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
+            if (stream.playback) res.set('Cache-Control', 'private, no-store');
         }
 
         stream.cameras = await db.all('SELECT * FROM cameras WHERE stream_id = ?', [stream.id]);
