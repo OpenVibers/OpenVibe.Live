@@ -1597,7 +1597,7 @@ function _renderHomePulse(p) {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
-        card.className = 'pulse-card pulse-fact-card';
+        card.className = 'pulse-card pulse-fact-card' + (opts.compact ? ' is-compact' : '');
         card.href = href;
         const k = document.createElement('span');
         k.className = 'pulse-kicker';
@@ -1715,7 +1715,7 @@ function _renderHomePulse(p) {
     }
     const days = p.mostDaysLive;
     if (days && days.username && Number(days.days) >= 2) {
-        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7`, compact: true });
     }
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
