@@ -110,6 +110,22 @@ const aiService = require('../server/ai/ai-service');
         assert.strictEqual(Number(afterMany.summary_takes), 30, 'watermark counts only the 30 sent takes, not all 35');
         assert.strictEqual(afterMany.headline, 'Many takes');
         assert.strictEqual(afterMany.summary, 'The newest 30 takes say hello.');
+        const coverage = await db.all('SELECT take_id, included FROM rundown_topic_summary_takes WHERE topic_id = ? ORDER BY take_id', [many]);
+        assert.strictEqual(coverage.length, 35, 'all 35 takes are accounted for (covered or intentionally skipped)');
+        assert.strictEqual(coverage.filter((r) => r.included).length, 30, '30 covered');
+        assert.strictEqual(coverage.filter((r) => !r.included).length, 5, '5 older takes intentionally skipped');
+        assert.deepStrictEqual(coverage.filter((r) => !r.included).map((r) => Number(r.take_id)).length, 5);
+        // A second refresh with no new input sends the same newest 30 and must not advance the watermark.
+        const secondCalls = [];
+        aiService.structured = async (workflow, input) => { secondCalls.push({ workflow, input }); return { headline: 'Many takes', summary: 'The newest 30 takes say hello.' }; };
+        try { await desk.refreshTopic(many); } finally { aiService.structured = oldTopicStructured; }
+        assert.strictEqual(secondCalls[0].input.takes.length, 30);
+        assert.deepStrictEqual(secondCalls[0].input.takes.map((t) => t.what), Array.from({ length: 30 }, (_, i) => `Take ${i + 6}`));
+        const afterAgain = await db.get('SELECT summary_takes FROM rundown_topics WHERE id = ?', [many]);
+        assert.strictEqual(Number(afterAgain.summary_takes), 30, 'no-new-input refresh keeps watermark at 30, never jumps to 35');
+        await db.run("UPDATE rundown_topics SET summary_at = '2026-12-17 09:00:00' WHERE id = ?", [many]);
+        const staleAgain = await desk.staleTopics(10, topicNow);
+        assert.ok(!staleAgain.some((r) => Number(r.id) === many), 'skipped backlog is not new input: not due two hours later');
 
         // ── 3. Known topics: 20 most relevant, this streamer's recent first then newest ──
         await db.run('DELETE FROM rundown_topics');

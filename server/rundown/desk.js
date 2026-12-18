@@ -453,21 +453,35 @@ async function announce(stream, user, title) {
 }
 
 // ── Topic pages ──────────────────────────────────────────────
+/** Record which takes the latest prompt covered (included) and which oldest ones were intentionally skipped by the
+ *  30-take bound. Re-sending the same newest takes with no new input leaves the coverage and watermark unchanged. */
+async function saveTopicCoverage(topicId, sentIds) {
+    const sent = new Set(sentIds.map(Number));
+    const live = await db.all("SELECT id FROM rundown_segments WHERE topic_id = ? AND status = 'live'", [topicId]);
+    await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [topicId]);
+    for (const row of live) {
+        const id = Number(row.id);
+        await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, ?) ON CONFLICT (topic_id, take_id) DO UPDATE SET included = excluded.included',
+            [topicId, id, sent.has(id)]);
+    }
+    return sent.size;
+}
+
 async function refreshTopic(topicId) {
     const topic = await db.get('SELECT id, title, takes, summary_takes FROM rundown_topics WHERE id = ?', [topicId]);
     if (!topic) return { called: false };
     // The workflow takes at most 30 takes: send the newest ones, not the oldest 30, so a busy topic's page is written
     // from what was just said (12-17). Keep them in time order for the model.
-    const takes = await db.all(`SELECT s.what, s.take, s.quotes_json, s.said_at, u.username, u.display_name FROM rundown_segments s JOIN users u ON u.id = s.user_id
+    const takes = await db.all(`SELECT s.id, s.what, s.take, s.quotes_json, s.said_at, u.username, u.display_name FROM rundown_segments s JOIN users u ON u.id = s.user_id
         WHERE s.topic_id = ? AND s.status = 'live' ORDER BY s.said_at DESC, s.id DESC LIMIT 30`, [topicId]);
     if (!takes.length) return { called: false };
+    const sentIds = takes.map((t) => Number(t.id));
     takes.reverse();
-    const prior = Math.max(0, Number(topic.summary_takes) || 0);
-    const takeCount = Number(topic.takes) || takes.length;
-    // Advance the watermark only through the takes actually sent: a 35-take topic marks 30 sent, never all 35.
-    const watermark = Math.min(takeCount, prior + takes.length);
+    // The watermark advances only for the takes actually sent (30 of 35), never for the older skipped backlog.
+    const watermark = sentIds.length;
     const out = await ai('live.rundown.topic', { topic: topic.title, takes: takes.map((t) => ({ streamer: t.display_name || t.username, when: String(t.said_at).slice(0, 10), what: t.what, take: t.take || null, quote: (parseJson(t.quotes_json, [])[0] || {}).text || null })) }, null);
     const source = takes.map((t) => `${t.what} ${t.take || ''} ${parseJson(t.quotes_json, []).map((q) => q.text).join(' ')}`).join('\n');
+    await saveTopicCoverage(topicId, sentIds);
     if (!out || !out.summary || filters.addsAccusation(`${out.headline || ''} ${out.summary}`, source) || filters.privateDetail(`${out.headline || ''} ${out.summary}`)) {
         await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [watermark, topicId]);
         return { called: true, failed: true };
@@ -475,11 +489,20 @@ async function refreshTopic(topicId) {
     await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), watermark, topicId]);
     return { called: true };
 }
-/** Topics with 2+ new takes since their page was written, rewritten at most every 2 h; the busiest first. */
+/** Topics with 2+ live takes not covered/skipped by the latest summary (or legacy count fallback), rewritten at most every 2 h. */
 async function staleTopics(limit, now = Date.now()) {
-    return await db.all(`SELECT id FROM rundown_topics WHERE status = 'live' AND takes >= 2 AND takes - summary_takes >= ?
-        AND (summary_at IS NULL OR summary_at <= ?) ORDER BY streamers DESC, takes DESC, last_seen_at DESC LIMIT ?`,
-    [TOPIC_REFRESH_TAKES, sqlTime(now - TOPIC_REFRESH_MS), limit]);
+    const cutoff = sqlTime(now - TOPIC_REFRESH_MS);
+    return await db.all(`SELECT t.id FROM rundown_topics t
+        WHERE t.status = 'live' AND t.takes >= 2 AND (t.summary_at IS NULL OR t.summary_at <= ?)
+          AND (
+            (EXISTS (SELECT 1 FROM rundown_topic_summary_takes c WHERE c.topic_id = t.id)
+              AND (SELECT COUNT(*) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live'
+                   AND NOT EXISTS (SELECT 1 FROM rundown_topic_summary_takes c WHERE c.topic_id = t.id AND c.take_id = s.id)) >= ?)
+            OR (NOT EXISTS (SELECT 1 FROM rundown_topic_summary_takes c WHERE c.topic_id = t.id)
+              AND t.takes - t.summary_takes >= ?)
+          )
+        ORDER BY t.streamers DESC, t.takes DESC, t.last_seen_at DESC LIMIT ?`,
+    [cutoff, TOPIC_REFRESH_TAKES, TOPIC_REFRESH_TAKES, limit]);
 }
 
 // ── The tick ─────────────────────────────────────────────────
