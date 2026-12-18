@@ -136,6 +136,7 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(r.status, 200, 'the fresh read serves the public episode again');
     assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh episode 200 is never stored');
     assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh episode 200 carries the proof');
+    assert.strictEqual(JSON.parse(r.body).episode.audience, 'public', 'the fresh decision and the proof come from the same read (06:26)');
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh episode read bypasses the shared Media read');
     vodDown = true;
     r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.15');

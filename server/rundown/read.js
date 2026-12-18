@@ -355,7 +355,22 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     // Until Media's event lands, the episode page re-checks the recording (cached 60 s). The same Media row carries
     // the watch id the episode's chapters and Report's links are addressed by.
     const recheck = await visibility.recheck(id, { fresh });
-    const eff = await visibility.effective(id);
+    // One read decides and proves (06:26): when the fresh recheck answered, the access
+    // decision is built from THAT audience and membership, combined with the episode's
+    // own share -- not from a second effective() read a concurrent normal read could
+    // have re-cached in between. The normal path keeps effective() as before.
+    let eff;
+    if (fresh && recheck && recheck.audience != null) {
+        const own = await visibility.ownAudience(id);
+        const rank = { public: 0, link: 1, private: 2 };
+        const audience = (own.audience === 'people' || recheck.audience === 'people')
+            ? (own.audience === 'people' && recheck.audience === 'people' ? 'people' : 'private')
+            : (rank[own.audience] >= rank[recheck.audience] ? own.audience : recheck.audience);
+        eff = { audience, members: recheck.members || [], member_count: (recheck.members || []).length,
+            following_vod: audience !== own.audience, vod: recheck.audience };
+    } else {
+        eff = await visibility.effective(id);
+    }
     const ownerUserId = e ? e.user_id : stream.user_id;
     if (!sharing.maySee(eff, { ownerUserId, viewer: v })) return null;
     const mine = v.userId != null && Number(v.userId) === Number(ownerUserId);
