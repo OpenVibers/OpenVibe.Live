@@ -390,6 +390,40 @@ const segments = (from, to, file, t0, stream, notify) => {
     }
 
 } finally {
+    const flush = async () => { await Promise.resolve(); await new Promise((r) => setImmediate(r)); };
+    const runSilent = async (stream, opts) => { const t0 = Date.parse('2026-12-11T15:12:00Z'); for (let i = 0; i <= 7; i++) health.noteSegment(stream, { path: silent, endedAtMs: t0 + i * 10000 }, opts); await flush(); };
+    // Ended while the keyed send is in flight, then it fails (07:11): no legacy bell may
+    // land after the end; the settle reconciles the ambiguous send instead.
+    {
+        health._reset();
+        let releaseSend;
+        const hangingFailUpsert = async () => { await new Promise((r) => { releaseSend = r; }); return false; };
+        const legacy = [];
+        let settles = 0;
+        const opts = { upsert: hangingFailUpsert, legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: async () => { settles++; return true; } };
+        const run = runSilent({ id: 9611, user_id: 790, protocol: 'rtmp' }, opts);
+        await flush(); await flush();
+        assert.ok(releaseSend, 'the keyed send is in flight');
+        health.streamEnded(9611, { resolve: opts.resolve });
+        releaseSend();
+        await run; await flush(); await flush();
+        assert.strictEqual(legacy.length, 0, 'no legacy bell after the stream ended');
+        assert.ok(settles >= 1, 'the settle reconciled the ambiguous send');
+        const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(!(store.warned && store.warned[9611]), 'the reconciled settle forgot the warned marker');
+    }
+    // Ambiguous double failure while live (07:11): the pending remnant is reconciled by a
+    // resolve before it clears (a timed-out write may have landed), then re-armed.
+    {
+        health._reset();
+        let settles = 0;
+        const opts = { upsert: async () => false, legacyNotify: async () => false, resolve: async () => { settles++; return true; } };
+        await runSilent({ id: 9621, user_id: 791, protocol: 'rtmp' }, opts);
+        await flush(); await flush();
+        assert.ok(settles >= 1, 'double failure resolves to reconcile before clearing');
+        const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(!(store.warned && store.warned[9621]), 'the reconciled settle forgot the warned marker');
+    }
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
 }

@@ -319,17 +319,34 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         // when delivery finally fails everywhere (unburn below).
         noteWarned(stream.id, stream.user_id, at);
         stampSendPending(stream.user_id);
+        const settleMine = () => {
+            const key = payload.key;
+            settleKeyedRow(stream.user_id, key, resolve || defaultResolve,
+                { user_id: stream.user_id, key, expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() });
+        };
         const unburn = () => {
             const box = loadSent();
             if (prevSent) box.sent[stream.user_id] = prevSent; else delete box.sent[stream.user_id];
             persistSent();
             clearSendPending(stream.user_id);
-            forgetWarned(stream.id);
             if (state.get(stream.id) === s) { s.alerted = false; s.told = false; }
+            // Reconcile BEFORE clearing the pending remnant (07:11): a keyed write that
+            // timed out may have landed anyway, so forgetting the marker here would strand
+            // its row active. A resolve clears such a row (404 when it never landed), and
+            // the settle's success -- not this failure -- forgets the warned marker.
+            if (!otherToldStream(stream.user_id, stream.id)) settleMine();
         };
         let attempt;
         try { attempt = sendUpsert(payload); } catch (err) { attempt = Promise.reject(err); }
         const legacyAttempt = () => {
+            // The stream ended while the keyed send was in flight (07:11): a legacy bell
+            // now would land after the end, for a stream that no longer exists. Skip the
+            // fallback; the (already queued) settle reconciles the ambiguous send instead.
+            if (state.get(stream.id) !== s) {
+                clearSendPending(stream.user_id);
+                if (!otherToldStream(stream.user_id, stream.id)) settleMine();
+                return;
+            }
             let lr;
             try {
                 lr = (legacyNotify || ((p) => require('../utils/notify').pushNotification(p)))(
