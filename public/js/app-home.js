@@ -462,7 +462,7 @@ function _renderHeroStats(stats) {
         };
         const clickable = !!r.metric;
         const aiNow = Number(r.ai) || 0;
-        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
+        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
         const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
         return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">0</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
@@ -651,7 +651,7 @@ function _startHeroStatsLive() {
                 chip.classList.toggle('hero-stat--live', n > 0);
                 if (chip.dataset.stat !== 'viewersNow') return;
                 const ai = chip.querySelector('.hero-stat-ai');
-                if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.hidden = !(aiNow > 0); }
+                if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.hidden = !(aiNow > 0); }
                 let tip = null; try { tip = JSON.parse(chip.dataset.tip || 'null'); } catch { tip = null; }
                 if (tip) {
                     tip.title = `Viewers watching right now${aiNow > 0 ? ` · includes ${aiNow} AI viewers` : ''}`;

@@ -1998,17 +1998,21 @@ async function getHomeStatSeries(metric, days = 30) {
  * Unlike counters they do not add up across a day, so each bucket carries the average reading
  * and the peak. Up to a week is shown per hour, longer ranges per day. Buckets with no samples
  * (before the sampler existed, or while the server was down) are null, not zero.
+ * Viewers totals include AI viewers, so each viewersNow bucket also carries the AI part (ai_avg,
+ * ai_peak) and the response its range ai_avg/ai_peak: Stats for Nerds can show the split openly.
  */
 const READING_SERIES = { liveNow: 'live_streams', viewersNow: 'viewers' };
 async function getReadingSeries(metric, days = 7) {
     const col = READING_SERIES[metric];
     if (!col) return null;
+    const viewers = metric === 'viewersNow';
     days = Math.max(1, Math.min(365, parseInt(days, 10) || 7));
     const hourly = days <= 7;
     const fmt = hourly ? 'YYYY-MM-DD"T"HH24:00:00"Z"' : 'YYYY-MM-DD';
     let rows = [];
     try {
-        rows = await all(`SELECT to_char(ov_ts(sampled_at), '${fmt}') AS b, AVG(${col})::float8 AS avg, MAX(${col}) AS peak, COUNT(*) AS n
+        rows = await all(`SELECT to_char(ov_ts(sampled_at), '${fmt}') AS b, AVG(${col})::float8 AS avg, MAX(${col}) AS peak,
+                ${viewers ? 'AVG(COALESCE(ai_viewers,0))::float8 AS ai_avg, MAX(COALESCE(ai_viewers,0)) AS ai_peak' : 'NULL::float8 AS ai_avg, NULL::float8 AS ai_peak'}, COUNT(*) AS n
             FROM viewer_samples WHERE sampled_at >= datetime('now', ?) GROUP BY b`, [hourly ? `-${days * 24 - 1} hours` : `-${days - 1} days`]);
     } catch { rows = []; }
     const byB = new Map(rows.map(r => [r.b, r]));
@@ -2019,15 +2023,26 @@ async function getReadingSeries(metric, days = 7) {
         const d = new Date(now - i * (hourly ? 3600000 : 86400000));
         const key = hourly ? d.toISOString().slice(0, 13) + ':00:00Z' : d.toISOString().slice(0, 10);
         const r = byB.get(key);
-        points.push({ t: key, value: r ? Math.round(Number(r.avg) * 10) / 10 : null, peak: r ? Number(r.peak) : null });
+        const p = { t: key, value: r ? Math.round(Number(r.avg) * 10) / 10 : null, peak: r ? Number(r.peak) : null };
+        if (viewers) {
+            p.ai_avg = r && r.ai_avg != null ? Math.round(Number(r.ai_avg) * 10) / 10 : null;
+            p.ai_peak = r && r.ai_peak != null ? Number(r.ai_peak) : null;
+        }
+        points.push(p);
     }
     const have = points.filter(p => p.value != null);
-    return {
+    const aiHave = viewers ? have.filter(p => p.ai_avg != null) : [];
+    const out = {
         metric, kind: 'reading', bucket: hourly ? 'hour' : 'day', days, points,
         peak: have.length ? Math.max(...have.map(p => p.peak)) : 0,
         avg: have.length ? Math.round(have.reduce((a, p) => a + p.value, 0) / have.length * 10) / 10 : 0,
         coverage: Math.round((have.length / points.length) * 100),
     };
+    if (viewers) {
+        out.ai_peak = aiHave.length ? Math.max(...aiHave.map(p => p.ai_peak)) : 0;
+        out.ai_avg = aiHave.length ? Math.round(aiHave.reduce((a, p) => a + p.ai_avg, 0) / aiHave.length * 10) / 10 : 0;
+    }
+    return out;
 }
 
 // Once there is a snapshot, nobody waits for the next one: an expired snapshot is answered at once and recomputed

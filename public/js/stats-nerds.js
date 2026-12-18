@@ -103,7 +103,8 @@
             let tip = {};
             try { tip = JSON.parse(chip.dataset.tip || '{}'); } catch { /* */ }
             const numEl = chip.querySelector('.hero-stat-num');
-            out.push({ metric, label: tip.label || metric, desc: tip.desc || tip.title || '', unit: tip.recent?.unit || (metric === 'hours' || metric === 'hoursWatched' ? 'h' : ''), now: numEl ? Number(numEl.dataset.n) : null });
+            const aiEl = chip.querySelector('.hero-stat-ai');
+            out.push({ metric, label: tip.label || metric, desc: tip.desc || tip.title || '', unit: tip.recent?.unit || (metric === 'hours' || metric === 'hoursWatched' ? 'h' : ''), now: numEl ? Number(numEl.dataset.n) : null, ai: aiEl ? Number(aiEl.dataset.ai) || 0 : 0 });
         });
         return out;
     }
@@ -330,7 +331,9 @@
         }));
 
         if (d.kind === 'reading') {
-            note.textContent = `Sampled every 5 minutes · ${d.bucket === 'hour' ? 'hourly' : 'daily'} ${state.view === 'peak' ? 'peaks' : 'averages'}${d.coverage < 100 ? ` · ${d.coverage}% of this range has samples` : ''}`;
+            const unit = m.unit || '';
+            const aiNote = d.ai_peak != null && Number(d.ai_peak) > 0 ? ` · total includes AI viewers (up to ${exact(d.ai_peak, unit)} AI at peak)` : '';
+            note.textContent = `Sampled every 5 minutes · ${d.bucket === 'hour' ? 'hourly' : 'daily'} ${state.view === 'peak' ? 'peaks' : 'averages'}${d.coverage < 100 ? ` · ${d.coverage}% of this range has samples` : ''}${aiNote}`;
         } else {
             note.textContent = `${d.source === 'media' ? 'From OpenVibe.Media · ' : ''}days in UTC`;
         }
@@ -345,10 +348,19 @@
         if (d.kind === 'reading') {
             let peakAt = null;
             for (const p of d.points) if (p.peak != null && (peakAt == null || p.peak > peakAt.peak)) peakAt = p;
+            const aiOn = d.ai_peak != null && Number(d.ai_peak) > 0;
+            const nowAi = aiOn && Number(m.ai) > 0 ? el('span', 'sn-tile-sub', `· ${exact(m.ai, unit)} AI`) : null;
+            let peakExtra = null;
+            if (peakAt || aiOn) {
+                const bits = [];
+                if (peakAt) bits.push(bucketLabel(peakAt));
+                if (aiOn) bits.push(`includes up to ${exact(d.ai_peak, unit)} AI`);
+                peakExtra = el('span', 'sn-tile-sub', bits.join(' · '));
+            }
             return [
-                ['Right now', exact(m.now, unit)],
-                [`Average · ${rangeName()}`, exact(d.avg, unit)],
-                ['Peak', exact(d.peak, unit), peakAt ? el('span', 'sn-tile-sub', bucketLabel(peakAt)) : null],
+                ['Right now', exact(m.now, unit), nowAi],
+                [`Average · ${rangeName()}`, exact(d.avg, unit), aiOn ? el('span', 'sn-tile-sub', `includes avg ${exact(d.ai_avg, unit)} AI`) : null],
+                ['Peak', exact(d.peak, unit), peakExtra],
             ];
         }
         const best = d.points.reduce((a, p) => (p.value > a.value ? p : a), { value: -1 });
@@ -413,7 +425,8 @@
 
         const svg = svgEl('svg', { class: 'sn-svg', width: W, height: H, viewBox: `0 0 ${W} ${H}` });
         const unit = current().unit || '';
-        plot.setAttribute('aria-label', `${current().label}, ${rangeName()}: ${present.length ? `from ${fmt(present[0], unit)} to ${fmt(present[present.length - 1], unit)}, highest ${fmt(Math.max(...present), unit)}` : 'no data'}. Use the table view for every value.`);
+        const aiNote = reading && d.ai_peak != null && Number(d.ai_peak) > 0 ? ` Includes AI viewers, up to ${exact(d.ai_peak, unit)} at peak.` : '';
+        plot.setAttribute('aria-label', `${current().label}, ${rangeName()}: ${present.length ? `from ${fmt(present[0], unit)} to ${fmt(present[present.length - 1], unit)}, highest ${fmt(Math.max(...present), unit)}` : 'no data'}.${aiNote} Use the table view for every value.`);
 
         // Hairline grid on clean ticks, labels in the muted text colour.
         for (let k = 0; k * tick <= top + 1e-9; k++) {
@@ -497,6 +510,7 @@
             const val = el('div', 'sn-tip-value', v == null ? 'no samples' : exact(v, unit));
             const rows = [val, el('div', 'sn-tip-label', bucketLabel(p))];
             if (reading && state.view === 'avg' && p.peak != null) rows.push(el('div', 'sn-tip-extra', `peak ${exact(p.peak, unit)}`));
+            if (reading && p.ai_peak != null) rows.push(el('div', 'sn-tip-extra', `includes AI: avg ${exact(p.ai_avg, unit)} · peak ${exact(p.ai_peak, unit)}`));
             if (!reading && state.view === 'total') rows.push(el('div', 'sn-tip-extra', `+${exact(p.value, unit)} that day`));
             tip.replaceChildren(...rows);
             tip.hidden = false;
@@ -542,7 +556,8 @@
         const t = el('table');
         const head = el('tr');
         const distinct = DISTINCT.has(current().metric);
-        const cols = d.kind === 'reading' ? [d.bucket === 'hour' ? 'Hour' : 'Day', 'Average', 'Peak'] : distinct ? ['Day', 'People'] : ['Day', 'Added', 'Running total'];
+        const aiCols = d.kind === 'reading' && d.points.some((p) => p.ai_peak != null);
+        const cols = d.kind === 'reading' ? [d.bucket === 'hour' ? 'Hour' : 'Day', 'Average', 'Peak', ...(aiCols ? ['AI average', 'AI peak'] : [])] : distinct ? ['Day', 'People'] : ['Day', 'Added', 'Running total'];
         cols.forEach((c) => head.append(el('th', null, c)));
         const thead = el('thead'); thead.append(head);
         const tbody = el('tbody');
@@ -552,6 +567,7 @@
             tr.append(el('td', null, bucketLabel(p)));
             if (d.kind === 'reading') {
                 tr.append(el('td', 'num', exact(p.value, unit)), el('td', 'num', exact(p.peak, unit)));
+                if (aiCols) tr.append(el('td', 'num', exact(p.ai_avg, unit)), el('td', 'num', exact(p.ai_peak, unit)));
             } else if (distinct) {
                 tr.append(el('td', 'num', exact(p.value, unit)));
             } else {
@@ -569,10 +585,11 @@
         const d = state.data; if (!d || !d.points) return;
         const m = current();
         const distinct = DISTINCT.has(m.metric);
-        const lines = [d.kind === 'reading' ? 'bucket,average,peak' : distinct ? 'day,people' : 'day,value,running_total'];
+        const aiCols = d.kind === 'reading' && d.points.some((p) => p.ai_peak != null);
+        const lines = [d.kind === 'reading' ? `bucket,average,peak${aiCols ? ',ai_average,ai_peak' : ''}` : distinct ? 'day,people' : 'day,value,running_total'];
         let run = Number(d.before) || 0;
         for (const p of d.points) {
-            if (d.kind === 'reading') lines.push(`${p.t},${p.value ?? ''},${p.peak ?? ''}`);
+            if (d.kind === 'reading') lines.push(`${p.t},${p.value ?? ''},${p.peak ?? ''}${aiCols ? `,${p.ai_avg ?? ''},${p.ai_peak ?? ''}` : ''}`);
             else if (distinct) lines.push(`${p.day},${p.value}`);
             else { run += p.value; lines.push(`${p.day},${p.value},${Math.round(run * 100) / 100}`); }
         }

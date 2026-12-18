@@ -141,6 +141,9 @@ const path = require('path');
     assert.ok(!/activeViewerCount/.test(read('server/integrations/powerchat-platform.js')), 'PowerChat keeps its single unlabeled count without AI until the receiver shows the breakdown');
     const dbSrc = read('server/db/database.js');
     assert.ok(/GREATEST\(viewers - COALESCE\(ai_viewers, 0\), 0\)/.test(dbSrc), 'home watch hours and busiest hour subtract the AI part from viewer samples');
+    assert.match(read('public/js/stats-nerds.js'), /total includes AI viewers \(up to \$\{exact\(d\.ai_peak/, 'Stats for Nerds names the AI part in its reading range');
+    assert.match(read('public/js/stats-nerds.js'), /includes AI: avg \$\{exact\(p\.ai_avg/, 'Stats for Nerds tooltips name the AI split per bucket');
+    assert.match(read('server/db/database.js'), /ai_avg.*ai_peak|ai_peak.*ai_avg/s, 'the historical reading series carries the AI split');
 
     // One active-count rule, active → paused → resumed → stopped (and muted slots are not active): the live count and
     // the saved count/peak follow it together.
@@ -238,9 +241,12 @@ const path = require('path');
     const origPeek = require('../server/chat/chat-reads').channelMaxIdPeek, origMax = require('../server/chat/chat-reads').channelMaxId;
     const roster = require('../server/ai/viewers/roster');
     const chatReads = require('../server/chat/chat-reads');
-    let reads = 0;
-    settingsMod.getSettings = async () => {
+    let reads = 0, freshArgs = [];
+    settingsMod.getSettings = async (_userId, cfgRow) => {
         reads++;
+        freshArgs.push(cfgRow);
+        // A stale settings row passed back would hide the pause that landed during startup.
+        if (reads > 1 && cfgRow) return { runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 };
         return { runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 1 };
     };
     db.getChannelAiConfig = async () => ({ enabled: true });
@@ -250,6 +256,7 @@ const path = require('path');
     chatReads.channelMaxId = async () => 0;
     await engine.startForStream({ id: 9599, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
     assert.ok(reads >= 2, 'startForStream re-read the settings before registration');
+    assert.strictEqual(freshArgs[freshArgs.length - 1], undefined, 'the startup recheck reads the current settings row, not the cached cfg row');
     const started = engine.workers.get(9599);
     assert.ok(started && started.paused === true, 'a slot that started while paused registers paused');
     assert.strictEqual(engine.activeViewerCount(9599), 0, 'and does not count as active AI viewers');

@@ -110,7 +110,9 @@ class AiViewersEngineV3 {
             // Recheck the owner's pause state (and slots/roster settings) immediately before registration: a pause command may
             // have landed while roster/cursor reads were in flight, and this worker was not in its worker list yet.
             try {
-                const freshSettings = await settingsMod.getSettings(stream.user_id, cfg);
+                // No cached cfgRow here: getSettings must read the current row so a pause that landed during the
+                // roster/cursor lookup is seen.
+                const freshSettings = await settingsMod.getSettings(stream.user_id);
                 if (freshSettings) settings = freshSettings;
             } catch { /* keep the last read */ }
             if (this.workers.has(stream.id)) return;
