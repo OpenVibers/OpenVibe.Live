@@ -697,6 +697,8 @@ let dvrState = {
     pollTimer: null,     // Interval for polling live-info
     updateTimer: null,   // Interval for UI updates
     streamId: null,      // the stream whose DVR this is
+    epoch: 0,            // increments on every init/destroy: a delayed response from an old stream/player is ignored
+    playerGen: null,     // _playerGen of this DVR session
     streamStartTime: 0,  // verified server stream start timestamp (ms); never a browser-clock estimate
     clockChecked: false, // the server history answered (its started_at is verified, or absent)
     clockUnavailable: false, // history answered without a stream start: wall-clock moments cannot be resolved
@@ -3105,7 +3107,8 @@ function _attachMediaElementLife(kind, video, extra = {}) {
 async function initDVR(stream) {
     destroyDVR();
     const streamId = stream.id;
-
+    dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
+    dvrState.playerGen = typeof _playerGen === 'number' ? _playerGen : null;
     dvrState.streamId = streamId;
     // The stream start is a server fact, never the browser clock: when the stream object has none, ?t=<ISO> and the
     // share link wait for the stream history's verified started_at (see _pollDvrParts).
@@ -3137,9 +3140,15 @@ async function initDVR(stream) {
  * Poll the server for live VOD info and update DVR state.
  */
 async function pollDVR(streamId) {
+    const epoch = dvrState.epoch;
+    const gen = typeof _playerGen === 'number' ? _playerGen : null;
+    const alive = () => (dvrState.streamId === undefined || dvrState.streamId === streamId)
+        && (dvrState.epoch === undefined || dvrState.epoch === epoch)
+        && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     let recording = false;
     try {
         const data = await api(`/vods/stream/${streamId}/live`);
+        if (!alive()) return;
         if (data && data.vod) {
             recording = true;
             const vod = data.vod;
@@ -3151,6 +3160,7 @@ async function pollDVR(streamId) {
             // Fetch live-info for seekable status and duration
             try {
                 const info = await api(`/vods/${vod.id}/live-info`);
+                if (!alive()) return;
                 dvrState.duration = info.duration || 0;
                 dvrState.seekable = info.seekable || false;
                 const hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
@@ -3158,6 +3168,7 @@ async function pollDVR(streamId) {
                 dvrState.hlsUrl = hlsUrl;
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
+                if (!alive()) return;
                 const framesUrl = typeof info.frames_url === 'string' && /^https:\/\//.test(info.frames_url) ? info.frames_url : null;
                 if (framesUrl !== dvrState.framesUrl) {
                     dvrState.framesUrl = framesUrl;
@@ -3175,7 +3186,9 @@ async function pollDVR(streamId) {
     } catch {
         // No live VOD yet — normal for first ~30-60s
     }
+    if (!alive()) return;
     if (recording) await _pollDvrParts(streamId);   // an ended stream (its live recording a 404) asks nothing more
+    if (!alive()) return;
     // Show DVR controls when we have a seekable copy (or the recording's own playlist), or earlier parts to rewind into
     if ((dvrState.seekable && (dvrState.vodFile || dvrState.hlsUrl)) || dvrState.earlier.length) {
         dvrState.active = true;
@@ -3186,7 +3199,7 @@ async function pollDVR(streamId) {
     }
 
     // Continue polling every 20s
-    dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 20000);
+    if (alive()) dvrState.pollTimer = setTimeout(() => pollDVR(streamId), 20000);
 }
 
 /**
@@ -3196,8 +3209,14 @@ async function pollDVR(streamId) {
  * cannot be verified, is on the bar with nothing to play.
  */
 async function _pollDvrParts(streamId) {
+    const epoch = dvrState.epoch;
+    const gen = typeof _playerGen === 'number' ? _playerGen : null;
+    const alive = () => (dvrState.streamId === undefined || dvrState.streamId === streamId)
+        && (dvrState.epoch === undefined || dvrState.epoch === epoch)
+        && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     let h = null;
     try { h = await api(`/streams/${streamId}/history`); } catch { return; }
+    if (!alive()) return;
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
     // The server's stream start (its verified wall clock) and elapsed clock; never the browser's start estimate.
     if (h) {
@@ -3221,15 +3240,18 @@ async function _pollDvrParts(streamId) {
     const rec = parts.find((p) => p.recording) || null;
     dvrState.activeAt = rec ? rec.at : null;
     const before = rec ? parts.filter((p) => !p.recording && p.at < rec.at) : [];
-    dvrState.earlier = await Promise.all(before.map(async (p) => {
+    const earlier = await Promise.all(before.map(async (p) => {
         const src = typeof p.src === 'string' && /^https:\/\//.test(p.src) ? p.src : null;
         let end = Number.isFinite(p.end) && p.end > p.at + 1 ? Math.min(p.end, rec.at) : null;
         if (src && end == null) {
             end = dvrState.partEnds[p.vod_id] ?? await _dvrPartEnd(p.vod_id, p.at, rec.at);
+            if (!alive()) return null;
             if (end != null) dvrState.partEnds[p.vod_id] = end;
         }
         return { vodId: p.vod_id || null, at: p.at, end, src, hls: !!(src && p.hls), playable: !!(src && end != null) };
     }));
+    if (!alive()) return;
+    dvrState.earlier = earlier.filter(Boolean);
 }
 
 /**
@@ -3269,11 +3291,18 @@ function _dvrRecorded() {
 async function _probeDvrPlaylist() {
     const url = dvrState.hlsUrl;
     if (!url) return;
+    const epoch = dvrState.epoch;
+    const streamId = dvrState.streamId;
+    const gen = typeof _playerGen === 'number' ? _playerGen : null;
+    const alive = () => dvrState.hlsUrl === url
+        && (streamId === undefined || dvrState.streamId === streamId)
+        && (dvrState.epoch === undefined || dvrState.epoch === epoch)
+        && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     try {
         const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok || dvrState.hlsUrl !== url) return;   // the recording rolled to another part meanwhile
+        if (!res.ok || !alive()) return;   // the recording rolled to another part or the page moved to another stream
         const p = OVDvrTime.playlist(await res.text());
-        if (p.total > 0 && dvrState.hlsUrl === url) dvrState.recorded = p.total;
+        if (p.total > 0 && alive()) dvrState.recorded = p.total;
     } catch { /* the last measurement stands */ }
 }
 
@@ -3357,9 +3386,12 @@ function _dvrApplyLinkSeek() {
     if (!dvrState.active || dvrState.linkSeek == null || dvrState.linkSeekDone) return;
     const raw = String(dvrState.linkSeek).trim();
     const needsClock = /^\d{4}-\d{2}-\d{2}T/.test(raw);
-    if (needsClock && !(Number(dvrState.streamStartTime) > 0)) {
-        // An ISO moment needs the verified server stream start. Wait for the stream history instead of guessing from
-        // the browser clock; only when the server says there is no start is the moment explicitly unavailable.
+    const needsLiveClock = /^-(\d+(?:\.\d+)?)([smh])$/i.test(raw)
+        && !(dvrState.serverNow != null || Number(dvrState.streamStartTime) > 0);
+    if ((needsClock && !(Number(dvrState.streamStartTime) > 0)) || needsLiveClock) {
+        // An ISO moment needs the verified server stream start, and a relative moment needs the server's live edge:
+        // wait for stream history instead of guessing from the browser clock or the short clip fallback. Only when the
+        // server says the clock is unavailable is the moment explicitly unavailable.
         if (!dvrState.clockChecked && !dvrState.clockUnavailable) {
             dvrState.linkSeekClockProbeAt = dvrState.linkSeekClockProbeAt || 0;
             if (typeof _pollDvrParts === 'function' && dvrState.streamId && Date.now() - dvrState.linkSeekClockProbeAt > 1500) {
@@ -3370,7 +3402,9 @@ function _dvrApplyLinkSeek() {
         }
         dvrState.linkSeekDone = true;
         dvrState.linkSeekUnavailable = true;
-        dvrState.momentUnavailable = 'This shared moment is unavailable: the stream start time is unknown.';
+        dvrState.momentUnavailable = needsClock
+            ? 'This shared moment is unavailable: the stream start time is unknown.'
+            : 'This moment is unavailable: the stream clock is unknown.';
         if (typeof _dvrSyncShareButton === 'function') _dvrSyncShareButton();
         if (typeof toast === 'function') toast(dvrState.momentUnavailable, 'info');
         return;
@@ -4185,6 +4219,8 @@ function jumpToLive() {
  * Clean up DVR state and timers.
  */
 function destroyDVR() {
+    dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
+    dvrState.playerGen = null;
     if (dvrState.pollTimer) { clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; }
     if (dvrState.updateTimer) { clearInterval(dvrState.updateTimer); dvrState.updateTimer = null; }
     _destroyDvrHls();

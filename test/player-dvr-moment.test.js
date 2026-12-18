@@ -111,6 +111,15 @@ set({ linkSeek: '-90s' });
 vm.runInContext('_dvrApplyLinkSeek()', ctx);
 assert.deepStrictEqual(calls.pop(), [79, 'rec'], 'a relative moment lands 90 s before the live edge');
 
+// A relative moment waits while only the short clip-buffer fallback clock is known, then lands once the verified live edge arrives.
+set({ linkSeek: '-90s', streamStartTime: 0, serverNow: null, clockChecked: false });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.strictEqual(calls.length, 0, 'a relative moment is not resolved against the fallback clock');
+assert.strictEqual(vm.runInContext('dvrState.linkSeekDone', ctx), false, 'it stays pending until the server clock is known');
+set({ linkSeek: '-90s', serverNow: 200, clockChecked: true });
+vm.runInContext('_dvrApplyLinkSeek()', ctx);
+assert.deepStrictEqual(calls.pop(), [79, 'rec'], 'the verified clock resolves the waited relative moment');
+
 // A moment in the first earlier part plays that part at its own time; before the earliest moment clamps to the start.
 set({ linkSeek: new Date(start + 12 * 1000).toISOString() });
 vm.runInContext('_dvrApplyLinkSeek()', ctx);
