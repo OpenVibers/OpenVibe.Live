@@ -35,7 +35,7 @@ const server = http.createServer((req, res) => {
     if (url.pathname !== '/' || !['a', 'b', 'c'].includes(mode)) return res.writeHead(404).end();
     res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(`<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<main class="active" id="page-home"><span id="hero-rotate"></span><p id="hero-quip">SSR static copy</p><div id="hero-slogan-timer"></div></main>
+<main class="active" id="page-home"><p id="hero-quip">SSR static copy</p><div id="hero-slogan-timer" aria-hidden="true"></div></main>
 <script>
     const mode = ${JSON.stringify(mode)};
     window.api = () => fetch('/fixture/' + mode).then(r => r.json());

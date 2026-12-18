@@ -341,12 +341,12 @@
         "/js/broadcast-media-setup.js",
         "/shared/ov-capture.js",
         "/js/broadcast-devices.js",
-        "/js/call.js",
-        "/js/broadcast-workspace.js",
+        "/js/call.js", "/js/restream-issue.js", "/js/broadcast-workspace.js", "/js/broadcast-events.js",
         "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",
         "/shared/ov-float.js",
+        "/js/live-captions.js",
         "/js/broadcast-studio.js"
       ]
     },

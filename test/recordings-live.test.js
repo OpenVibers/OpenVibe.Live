@@ -44,16 +44,27 @@ async function check(name, fn) {
 
     const media = require('../server/media-client');
     const puts = [];
-    media.putRecording = async (key, body) => { puts.push({ key, body }); return { id: 'med_REC', key, parts: body.parts }; };
+    media.putRecording = async (key, body) => { puts.push({ key, body }); return { id: 'med_REC', key, state: body.state || 'open', vod_id: 7025, duration_ms: 1899000, parts: body.parts }; };
+    const announced = [];
+    const vodNotify = require('../server/media-proxy/vod-notify');
+    const origAnnounce = vodNotify.announce;
+    vodNotify.announce = async (data) => { announced.push(data); return { posted: [] }; };
+    media.getVod = async (id) => ({ id: Number(id), stream_id: sid, title: 'BIRD DRAMA', visibility: 'public', is_public: 1, duration_seconds: 678 });
     const history = require('../server/streaming/stream-history');
     const recordings = require('../server/streaming/recordings');
     const stream = await db.getStreamById(sid);
     await history.partStarted(stream, { vodId: 7025, part: 1, atMs: startMs + 28000 });
     await history.partEnded(sid, 7025, startMs + 706000);
 
-    await check('one part: nothing is sent (that VOD is the video)', async () => {
+    await check('one part: nothing is sent (that VOD is the video); its durable close publishes the card', async () => {
         assert.strictEqual(await recordings.sync(sid), null);
         assert.strictEqual(puts.length, 0);
+        assert.strictEqual(announced.length, 0, 'an open sync publishes no card');
+        await recordings.sync(sid, { close: true });
+        assert.strictEqual(puts.length, 0, 'a one-part stream sends no recording grouping');
+        assert.strictEqual(announced.length, 1, 'its durable close publishes the saved-broadcast card');
+        assert.deepStrictEqual([announced[0].stream_id, announced[0].id], [sid, 7025]);
+        assert.ok(!announced[0].recording, 'no joined recording for a one-part broadcast');
     });
 
     await history.partStarted(stream, { vodId: 7026, part: 2, atMs: startMs + 709000 });
@@ -72,6 +83,9 @@ async function check(name, fn) {
         assert.ok(!('state' in put.body), 'open while it may go on');
         await recordings.sweep();
         assert.strictEqual(puts.at(-1).body.state, 'closed', 'the sweep closes an ended stream\'s recording');
+        assert.strictEqual(announced.length, 2, 'the durable close publishes the closed two-part recording\'s card');
+        assert.deepStrictEqual([announced[1].stream_id, announced[1].id, announced[1].recording.id, announced[1].recording.state, announced[1].recording.parts.length],
+            [sid, 7025, 'med_REC', 'closed', 2]);
     });
 
     const parts = [{ vod_id: 7025, start_sec: 0, duration_sec: 678, stream_offset_sec: 28 }, { vod_id: 7026, start_sec: 678, duration_sec: 1221, stream_offset_sec: 709 }];
@@ -152,6 +166,30 @@ async function check(name, fn) {
         }
     });
 
+    await check('a close without a real closed receipt or a lookup error publishes no card', async () => {
+        const before = announced.length;
+        const origPut = media.putRecording, origGet = media.getVod, origClose = media.closeRecording;
+        try {
+            media.putRecording = async (key, body) => ({ id: 'med_REC', key, state: 'open', vod_id: 7025, duration_ms: 1899000, parts: body.parts });
+            media.getVod = async (id) => ({ id: Number(id), stream_id: sid, title: 'BIRD DRAMA', visibility: 'public', is_public: 1, duration_seconds: 678,
+                recording: { id: 'med_REC', state: 'open', vod_id: 7025, duration_ms: 1899000, parts: [] } });
+            media.closeRecording = async () => ({ id: 'med_REC', state: 'open' });
+            await recordings.sync(sid, { close: true });
+            assert.strictEqual(announced.length, before, 'an open close receipt never publishes');
+            media.closeRecording = async () => { throw new Error('close lookup down'); };
+            await recordings.sync(sid, { close: true });
+            assert.strictEqual(announced.length, before, 'a close lookup error defers');
+            media.closeRecording = async () => ({ id: 'med_REC', state: 'closed', vod_id: 7025, duration_ms: 1899000, parts: [] });
+            media.getVod = async () => { throw new Error('Media down'); };
+            await recordings.sync(sid, { close: true });
+            assert.strictEqual(announced.length, before, 'a VOD lookup error defers');
+        } finally {
+            media.putRecording = origPut; media.getVod = origGet;
+            if (origClose === undefined) delete media.closeRecording; else media.closeRecording = origClose;
+        }
+    });
+
+    vodNotify.announce = origAnnounce;
     server.close();
     if (failures) { quiet(`recordings-live: ${failures} failed`); process.exit(1); }
     quiet('recordings-live: all passed');

@@ -110,6 +110,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         6026: { id: 6026, user_id: 80, stream_id: sid, title: 'BIRD DRAMA (Part 2)', visibility: 'public', is_public: 1, status: 'recording', is_recording: 1 },
     };
     media.getVod = async (id) => { const v = VODS[Number(id)]; if (!v) throw new media.MediaApiError('VOD not found', 404, { error: 'VOD not found' }); return { ...v }; };
+    const VOD_OBJECTS = { 6025: 'med_01M41V0D6025ABJECT00000001', 6026: 'med_01M41V0D6026ABJECT00000002' };
+    media.getObjectV2 = async (ref) => {
+        const id = VOD_OBJECTS[Number((/^legacy:live:vod:(\d+)$/.exec(String(ref)) || [])[1] || 0)];
+        if (!id) throw new media.MediaApiError('Object not found', 404);
+        return { id };
+    };
+    media.transcriptAccess = async (items) => items.map((it) => {
+        const m = /^legacy:live:vod:(\d+)$/.exec(it.legacy_ref || '');
+        const id = m ? Number(m[1]) : 0;
+        return VODS[id] && (VODS[id].visibility || 'public') === 'public'
+            ? { allowed: true, object_id: VOD_OBJECTS[id], app_id: 'live', kind: 'vod', legacy_ref: it.legacy_ref }
+            : { allowed: false };
+    });
     const made = [];
     media.createClip = async (body) => { made.push(body); return { id: 900 + made.length, status: 'processing' }; };
     media.listVods = async () => ({ vods: [{ id: 6026 }] });

@@ -56,9 +56,12 @@ let _lastProblem = null;
 function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
-async function _fetchJson(method, path, body, timeoutMs, retried = false) {
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null) {
     let headers;
     try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return null; }
+    // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
+    // billable run POST (nor its 401 retry).
+    if (guard && !await guard()) return null;
     let res;
     try {
         res = await fetch(`${baseUrl()}${path}`, {
@@ -70,8 +73,9 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false) {
     } catch (e) { warn(`${method} ${path} failed: ${e.message}`); return null; }
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
+        if (guard && !await guard()) return null;
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true);
+        return await _fetchJson(method, path, body, timeoutMs, true, guard);
     }
     if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); return null; }
     if (!res.ok && res.status !== 202) {
@@ -88,7 +92,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false) {
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
  * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -97,7 +101,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
-    }, wait + 15000);
+    }, wait + 15000, false, guard);
     let r = created && created.run;
     if (!r) return null;
     // Still queued/running after the wait: poll (the service caps a wait at 60 s; pollMs keeps polling longer,

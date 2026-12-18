@@ -67,6 +67,31 @@ How a slot goes live depends on its `streaming_method`.
 - A stream whose broadcaster drops stays live for five minutes, so a phone that loses signal comes back to the same
   stream.
 
+## What this server accepts
+
+`GET /api/v1/streaming/capabilities` is an anonymous, cross-origin capability document
+(`streaming.capabilities@1`); it also supports HEAD and a read-only CORS preflight. Send no credentials. A successful
+answer is public and cacheable for one minute. No descriptor is returned when the contract is unavailable or in a restore
+drill. A capability is based on local service state and configured addresses, not an external reachability probe or a
+promise that a particular stream is online.
+
+**Release gate:** Live must first pin the published Contracts v0.475.0 or newer
+([Live #1521](https://github.com/OpenVibers/OpenVibe.Live/pull/1521)). Before that pin this route returns a
+`503` with `Cache-Control: no-store`, not an unvalidated document. Reverify this route against the actual main and
+published schema after the pin lands, before announcing or consuming it.
+
+- **Ingest:** Live's WebRTC signaling when its local SFU and signaling are ready; WHIP discovery only when the designated
+  public HTTPS origin is enabled and the local WHIP handler/SFU are available; RTMP only when its local listener is up and
+  a safe public ingest address is configured. WHIP's URL is a prefix: the actual publisher uses its authorized stream
+  endpoint as in [WHIP ingest](whip.md). The public URL switch does not disable the legacy authorized same-site WHIP route.
+  A listed RTC codec comes from the router, not a guess about a particular stream; RTMP's codec metadata is not advertised.
+- **Egress:** the verified ordinary Live viewer surface is WebRTC through Live's own SFU. Per-stream availability and access
+  come from separate playback discovery when available. Legacy JSMPEG and RTMP/FLV playback, agent WHEP, DVR and
+  OpenRestream keep their own paths. The JSMPEG relay's local ports do not establish publicly reachable TLS or actual
+  per-port tracks; an RTMP ingress listener does not establish the MSE decoder profile. Neither is promised here.
+- **Transcoding:** `allowed: false` describes this advertised ordinary viewer surface. It does not describe Live's other
+  jobs, such as encoding streams for external restream destinations.
+
 ## Errors
 
 Errors come back as `{ "error": "…" }` in plain words:

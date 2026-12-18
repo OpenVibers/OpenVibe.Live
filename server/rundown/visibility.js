@@ -23,8 +23,9 @@ const AUDIENCES = ['public', 'link', 'people', 'private'];
 const STRICTNESS = { private: 0, people: 1, link: 2, public: 3 };
 /** Nobody chose anything yet: Everyone. */
 const DEFAULT_AUDIENCE = 'public';
-/** Media's visibility vocabulary, mapped onto the four audiences. */
-const MEDIA_AUDIENCE = { public: 'public', unlisted: 'link', people: 'people', private: 'private' };
+/** Media's visibility vocabulary, mapped onto the four audiences. Media's canonical
+ *  share audience says 'link' outright (06:29) -- it must not fall through to public. */
+const MEDIA_AUDIENCE = { public: 'public', link: 'link', unlisted: 'link', people: 'people', private: 'private' };
 /** And back again: what the episode page says when it follows the recording ("Following the VOD: unlisted"). */
 const MEDIA_WORD = { public: 'public', link: 'unlisted', people: 'people', private: 'private' };
 /** The chip a streamer sees on their own non-public items. */
@@ -39,9 +40,11 @@ function stricter(a, b) {
     return x <= y ? a : b;
 }
 
-/** Media's visibility as one of the four audiences. */
+/** Media's visibility as one of the four audiences, or null when unrecognized
+ *  (06:29): an unknown value is never widened to Everyone -- callers keep the last
+ *  heard audience and claim no freshness proof from it. */
 function mediaAudience(visibility) {
-    return MEDIA_AUDIENCE[String(visibility || '').trim().toLowerCase()] || DEFAULT_AUDIENCE;
+    return MEDIA_AUDIENCE[String(visibility || '').trim().toLowerCase()] || null;
 }
 
 /** What the recording is called where the pages speak about it. */
@@ -60,7 +63,7 @@ async function ownAudience(streamId) {
     try {
         const row = await db.get("SELECT audience FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(streamId)]);
         return row && AUDIENCES.includes(row.audience) ? row.audience : DEFAULT_AUDIENCE;
-    } catch { return DEFAULT_AUDIENCE; }
+    } catch { return null; }   // lookup ERROR is not a missing row (06:42): callers fail closed, never public
 }
 
 /** What the recording decides, as the last thing Live heard about it. */
@@ -68,7 +71,7 @@ async function vodAudience(streamId) {
     try {
         const row = await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = ?', [Number(streamId)]);
         return row && AUDIENCES.includes(row.vod_audience) ? row.vod_audience : DEFAULT_AUDIENCE;
-    } catch { return DEFAULT_AUDIENCE; }
+    } catch { return null; }   // lookup error, as above: never widened to Everyone
 }
 
 /** The people the recording is shared with (the other side of "the people on both lists"). */
@@ -93,6 +96,9 @@ async function memberSubjects(streamId) {
 async function effective(streamId) {
     const own = await ownAudience(streamId);
     const vod = await vodAudience(streamId);
+    // A failed local lookup is NOT Everyone (06:42): unknown own/vod visibility
+    // fails closed to private until a read succeeds.
+    if (own == null || vod == null) return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
     const audience = stricter(own, vod);
     let members = [];
     if (audience === 'people') {
@@ -113,6 +119,7 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null) {
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
     const audience = mediaAudience(mediaVisibility);
+    if (!audience) return null;   // unrecognized: keep the last heard audience, write nothing
     const list = audience === 'people'
         ? (Array.isArray(members) ? members : []).map((m) => ({ id: String(m && m.id ? m.id : m) })).filter((m) => m.id)
         : [];
@@ -151,16 +158,19 @@ const _rechecked = new Map();      // stream id → { at, audience }
  * Ask Media what the recording is now, until its event says the same thing (design: "until the event lands, the episode
  * page re-checks the VOD's visibility through media-client when it is opened, cached 60 s").
  */
-async function recheck(streamId) {
+async function recheck(streamId, { fresh = false } = {}) {
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
+    // A fresh authority read (06:13) skips the 60 s cache entirely and asks Media on
+    // the bypass path -- a warmed public answer must not outlive a revocation. The
+    // answer still refreshes the cache and the noted visibility below.
     const hit = _rechecked.get(id);
-    if (hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null };
+    if (!fresh && hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null, members: hit.members || [] };
     const vodId = await vodIdFor(id);
     if (!vodId) return null;
     let audience = null, members = null, watchId = null;
     try {
-        const vod = await require('../media-client').getVod(vodId);
+        const vod = await require('../media-client').getVod(vodId, fresh ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         // Media's `audience` is the share.v1 answer (people included); `visibility` keeps old servers working.
         if (vod && (vod.audience || vod.visibility)) audience = mediaAudience(vod.audience || vod.visibility);
         if (vod && Array.isArray(vod.members)) members = vod.members;
@@ -169,9 +179,12 @@ async function recheck(streamId) {
         if (vod && /^[A-Za-z0-9_-]{11}$/.test(String(vod.watch_id || ''))) watchId = String(vod.watch_id);
     } catch { /* Media unreachable: the last thing we heard stays */ }
     if (!audience && !watchId) return null;
-    _rechecked.set(id, { at: Date.now(), audience, watchId });
-    if (audience) await noteVodVisibility(id, audience, members);
-    return { audience, watchId };
+    _rechecked.set(id, { at: Date.now(), audience, watchId, members: members || [] });
+    if (audience) { try { await noteVodVisibility(id, audience, members); } catch (err) { console.warn('[Rundown] noting the recording audience failed:', err.message); } }
+    // The validated snapshot (06:36): audience AND membership from this one Media
+    // answer, so a fresh access decision never pairs one read's audience with
+    // another read's member list.
+    return { audience, watchId, members: members || [] };
 }
 
 /** Forget the cached re-check (a visibility change Live applied itself). */

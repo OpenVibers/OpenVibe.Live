@@ -101,10 +101,10 @@ function vodNotFound(res) {
  * Load a VOD with the app's authority and apply Live's visibility rule (./access). Resolves to
  * the row, or null after answering: 404 for missing or hidden, 502 when Media is unreachable.
  */
-async function loadVisibleVod(req, res, id) {
+async function loadVisibleVod(req, res, id, readOpts) {
     if (!/^\d+$/.test(String(id))) { vodNotFound(res); return null; }
     let vod;
-    try { vod = await media.getVod(id); } catch (err) {
+    try { vod = await media.getVod(id, readOpts); } catch (err) {
         if (err && err.name === 'MediaApiError' && err.status === 404) vodNotFound(res);
         else mediaErr(res, err, 'Failed to get VOD');
         return null;
@@ -433,7 +433,11 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
 // AI "memory" timeline for a VOD (stream_memories stays in live.db).
 router.get('/:id/memories', optionalAuth, async (req, res) => {
     try {
-        const vod = await loadVisibleVod(req, res, req.params.id);
+        // ?fresh=1 authority read (06:06): the same proof as the detail route, so a
+        // sweep's fresh chapter reads can prove they bypassed every shared cache.
+        const authority = req.query && req.query.fresh === '1';
+        if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
+        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
         const streamId = vod.stream_id || null;
         if (!streamId) return res.json({ memories: [] });
@@ -601,7 +605,10 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
 // recording keeps private steps out of public watch pages.
 router.get('/:id/agent-steps', optionalAuth, async (req, res) => {
     try {
-        const vod = await loadVisibleVod(req, res, req.params.id);
+        // ?fresh=1 authority read (06:06): same proof as the detail route.
+        const authority = req.query && req.query.fresh === '1';
+        if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
+        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
         const row = await db.get('SELECT a.*, m.public_id, m.title FROM agent_streams a JOIN managed_streams m ON m.id = a.managed_stream_id WHERE a.vod_id = ?', [String(vod.id)]);
         if (!row) return res.status(404).json({ error: 'No agent steps for this recording' });
@@ -625,7 +632,12 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // Fetched with the app's authority (no acting user): Live decides who sees what, so staff
         // can open a private VOD, and everyone else gets the missing-VOD answer — never a stub
         // carrying the title and username, which is what anonymous callers used to get.
-        const vod = await loadVisibleVod(req, res, req.params.id);
+        // ?fresh=1 is the authority read other services gate on (serve-time rechecks): any
+        // header opts the Media read out of media-client's shared-read cache, and no view is
+        // recorded. Who may see it is unchanged -- freshness and counting only.
+        const authority = req.query && req.query.fresh === '1';
+        if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
+        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
         if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         // The lookups below do not depend on each other: they run together (they ran one after another, Media's clip
@@ -636,9 +648,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
             vod.stream_id ? db.getStreamById(vod.stream_id).catch(() => null) : null,
             db.getVodAiState(vod.id).catch(() => null),
             media.listClips(vod.stream_id ? { stream_id: vod.stream_id } : { vod_id: vod.id }).catch(() => null),
-            // Unique-view tracking stays local (content_views is a Live table).
-            db.run('INSERT INTO content_views (content_type, content_id, ip) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', ['vod', vod.id, ip]).catch(() => null),
-            commentCount('vod', vod.id, vod.title, req.ip).catch(() => null),   // null when Community is unreachable
+            // Unique-view tracking stays local (content_views is a Live table); an authority read records none.
+            authority ? Promise.resolve(null) : db.run('INSERT INTO content_views (content_type, content_id, ip) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', ['vod', vod.id, ip]).catch(() => null),
+            // An authority read resolves no comment count: resolving can CREATE the thread in Community.
+            authority ? Promise.resolve(null) : commentCount('vod', vod.id, vod.title, req.ip).catch(() => null),   // null when Community is unreachable
         ]);
 
         // Enrich with local stream details for chat replay.

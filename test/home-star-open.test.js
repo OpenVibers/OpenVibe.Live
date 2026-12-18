@@ -1,4 +1,5 @@
 'use strict';
+require('./helpers/no-db-guard.js');
 // The open Star of OpenVibe card (12-15, the owner's shot: "make overall better use of space and redesign nicer … i dont
 // really like the two rect bgs inside eachother here", and the actions alone at the bottom: "move" to the empty top
 // right). Seen on production's data with these files at 1440 and 390 (live-phone-harness/homeshot.js): the card a third

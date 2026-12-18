@@ -14,7 +14,7 @@ const staticCopy = { slogans: { ai: false, audiences: ['static audience'], quips
 const reset = (revision) => ({ slogans: { ...staticCopy.slogans, copy_state: 'reset', copy_revision: revision } });
 const unavailable = { slogans: { ...staticCopy.slogans, copy_state: 'unavailable' } };
 const batch = (label, nextAt, revision = null) => ({ slogans: {
-    ai: true, audiences: [`${label} audience`], quips: [`${label} quip`], next_at: nextAt, copy_state: 'ready', copy_revision: revision,
+    ai: true, audiences: [`${label} audience`], quips: [`${label} quip`], updated_at: nextAt - 5000, next_at: nextAt, copy_state: 'ready', copy_revision: revision,
 } });
 function sharedStorage() {
     const entries = new Map(), subscribers = [], events = [];
@@ -48,7 +48,14 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     const calls = [], writes = [], disposers = [], refreshes = [], arrivals = [], timers = new Map();
     const { tab, storage } = origin.open();
     const count = { textContent: '' };
-    const timer = { hidden: true, textContent: '', querySelector: () => count };
+    const timer = {
+        aria: 'true', textContent: '', querySelector: () => count,
+        get firstChild() { return this.textContent || this.innerHTML || null; },
+        setAttribute(key, value) { assert.equal(key, 'aria-hidden'); this.aria = value; },
+        getAttribute(key) { assert.equal(key, 'aria-hidden'); return this.aria; },
+        hasAttribute(key) { return this.getAttribute(key) !== null; },
+        removeAttribute(key) { this.setAttribute(key, null); },
+    };
     const page = { classList: { contains: (className) => className === 'active' && state.active } };
     const schedule = (fn, delay, repeat) => (timers.set(++id, { fn, delay, repeat }), id);
     const ctx = vm.createContext({
@@ -84,6 +91,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
                     const cacheData = opts.cacheData(data);
                     if (cacheData !== null) writes.push(cacheData);
                     cb(data, false);
+                    opts.onFresh(data);
                     resolve();
                 },
                 reject,
@@ -91,10 +99,9 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
         },
         _swrKey: (key) => key,
         _swrRemember: (key, data) => { assert.equal(key, '/home/hero'); writes.push(data); },
-        startHeroRotation: (a) => calls.push(a?.[0] ?? null),
+        stopHeroQuips() {},
         startHeroQuips: (q) => calls.push(q?.[0] ?? null),
     });
-    vm.runInContext('let _heroRotateTimer = null, _heroQuipTimer = null;', ctx);
     vm.runInContext(src.slice(start, end), ctx);
     if (!delayFeature) vm.runInContext(copySource, ctx);
     return {
@@ -114,6 +121,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
         empty() { assert.equal(timers.size, 0); },
         waits() { return [...timers.values()].map((t) => t.delay); },
         load() { const settled = vm.runInContext('loadHeroData()', ctx); return { ...arrivals.shift(), settled }; },
+        disposeOne() { disposers.shift()?.(); },
         dispose() { for (const d of disposers.splice(0)) d(); },
     };
 }
@@ -123,8 +131,8 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     const loading = cold.load();
     loading.finish(staticCopy);
     await loading.settled;
-    assert.equal(cold.timer.hidden, true);
-    assert.deepEqual(cold.calls, ['static audience', 'static quip']);
+    assert.equal((cold.timer.aria === 'true'), true);
+    assert.deepEqual(cold.calls, [], 'a cold response cannot replace the authored first paint');
     cold.state.hidden = true;
     await cold.fire(60_000);
     assert.equal(cold.refreshes.length, 0, 'a background tab makes no recovery call');
@@ -140,22 +148,33 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     cold.refreshes.shift().resolve(staticCopy);
     await refresh;
     refresh = cold.fire(300_000);
-    cold.refreshes.shift().resolve(batch('recovered', 20_000));
+    cold.refreshes.shift().resolve(batch('recovered', 20_000, 1));
     await refresh;
-    assert.deepEqual(cold.calls, ['static audience', 'static quip', 'recovered audience', 'recovered quip']);
-    assert.equal(cold.timer.hidden, false, 'an open cold/static tab discovers its first working batch');
+    assert.deepEqual(cold.calls, ['recovered quip'], 'only quips use generated copy');
+    assert.equal((cold.timer.aria === 'true'), false, 'an open cold/static tab discovers its first working batch');
     assert.equal(cold.count.textContent, '00:00:10');
     assert.deepEqual(cold.waits(), [1000]);
     cold.state.now = 20_000;
     await cold.fire(1000);
-    assert.equal(cold.timer.hidden, true, 'countdown hides when due without changing the rotating copy');
+    assert.equal((cold.timer.aria === 'true'), true, 'countdown hides when due without changing the rotating copy');
     assert.equal(cold.timer.textContent, '');
     refresh = cold.fire(60_000);
-    cold.refreshes.shift().resolve(batch('late newer', 25_000));
+    cold.refreshes.shift().resolve(batch('late newer', 25_000, 2));
     cold.state.now = 28_000;
     await refresh;
-    assert.equal(cold.timer.hidden, true, 'a newer but itself overdue batch does not show a broken timer');
+    assert.equal((cold.timer.aria === 'true'), true, 'a newer but itself overdue batch does not show a broken timer');
     assert.deepEqual(cold.waits(), [60_000], 'a late newer batch maintains one replacement poll');
+
+    const legacy = fixture();
+    const legacyLoad = legacy.load();
+    legacyLoad.finish(batch('legacy rolling deploy', 9000));
+    await legacyLoad.settled;
+    assert.equal(legacy.timer.aria, null, 'main retains the short grace for freshly confirmed legacy copy');
+    assert.match(legacy.timer.innerHTML, /brewing fresh slogans/);
+    assert.equal(legacy.calls.at(-1), 'legacy rolling deploy quip');
+    legacy.state.now = 609_000;
+    await legacy.fire(599_000);
+    assert.equal(legacy.timer.aria, 'true', 'legacy grace is still bounded');
 
     const reordered = fixture();
     const swr = reordered.load();
@@ -167,6 +186,17 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     await swr.settled;
     assert.equal(reordered.calls.at(-1), 'recovery before swr quip');
     assert.deepEqual(reordered.waits(), [1000], 'slower same-render SWR cannot overwrite recovery');
+
+    const overlap = fixture();
+    const previousView = overlap.load();
+    previousView.finish(staticCopy);
+    await previousView.settled;
+    const viewed = overlap.load();
+    viewed.finish(batch('current after remount', 50_000, 1));
+    await viewed.settled;
+    overlap.disposeOne();
+    assert.equal(overlap.timer.aria, null, 'a delayed old disposer cannot hide the new view’s timer on reused DOM');
+    assert.deepEqual(overlap.waits(), [1000]);
 
     const newerView = fixture();
     const one = newerView.load();
@@ -181,7 +211,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     assert.equal(newerView.refreshes.length, 0, 're-render does not start a second concurrent recovery call');
     slow.resolve(batch('obsolete view', 40_000));
     await pending;
-    assert.equal(newerView.calls.at(-1), 'static quip');
+    assert.deepEqual(newerView.calls, [], 'neither cold copy nor an abandoned reply replaces the authored quip');
     assert.deepEqual(newerView.waits(), [60_000], 'only the current view re-arms');
     const active = newerView.fire(60_000);
     const detached = newerView.refreshes.shift();
@@ -189,7 +219,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     newerView.dispose();
     detached.resolve(batch('unmounted view', 40_000));
     await active;
-    assert.equal(newerView.calls.at(-1), 'static quip');
+    assert.deepEqual(newerView.calls, [], 'neither cold copy nor an abandoned reply replaces the authored quip');
     newerView.empty();
 
     const confirming = fixture();
@@ -205,7 +235,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     confirming.refreshes.shift().resolve(reset(2));
     await check;
     assert.equal(confirming.calls.at(-1), 'static quip', 'a newer explicit reset clears copy on the already open page');
-    assert.equal(confirming.timer.hidden, true);
+    assert.equal((confirming.timer.aria === 'true'), true);
     assert.deepEqual(confirming.origin.versions(), [2]);
 
     inFlight.finish(batch('slow before reset', 40_000, 1));
@@ -276,9 +306,9 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     beforeFeatureLeave.empty();
 
     // A fade queued by the real rotators before a reset must not put old words back.
-    const rotatorSource = src.slice(src.indexOf('const HERO_ROTATE_WORDS ='), src.indexOf('// ── Hero stats bar'));
+    const rotatorSource = src.slice(src.indexOf('const HERO_FALLBACK_QUIPS ='), src.indexOf('// ── Hero stats bar'));
     const rotations = [], fadeCallbacks = [];
-    const elements = ['hero-rotate', 'hero-quip'].map((id) => ({
+    const elements = ['hero-quip'].map((id) => ({
         id, textContent: '', classList: { add() {}, remove() {} },
     }));
     const rotatorContext = vm.createContext({
@@ -288,14 +318,11 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
         setTimeout: (cb) => fadeCallbacks.push(cb),
     });
     vm.runInContext(rotatorSource, rotatorContext);
-    const rotate = vm.runInContext('startHeroRotation', rotatorContext);
     const quips = vm.runInContext('startHeroQuips', rotatorContext);
-    rotate(['old audience A', 'old audience B']);
     quips(['old quip A', 'old quip B']);
     for (const go of rotations.slice()) go();
-    rotate(['static audience']);
     quips(['static quip']);
     for (const go of fadeCallbacks) go();
-    assert.deepEqual(elements.map((el) => el.textContent), ['static audience', 'static quip']);
+    assert.deepEqual(elements.map((el) => el.textContent), ['static quip']);
     console.log('D28 hero countdown: bounded recovery, versioned reset, and no stale cache/animation replay or unmounted re-arm');
 })().catch((err) => { console.error(err); process.exitCode = 1; });

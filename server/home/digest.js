@@ -2,7 +2,10 @@
 
 const { frontPageOk } = require('./front-page-text');
 
-/** Rows arrive best first. Skip unsafe or unlabelled takes before keeping three distinct topics. */
+/** The line a take card actually shows: its headline when it has one, else the streamer's own words. */
+const takeHeadline = (t) => String(t.headline && t.headline.trim() ? t.headline : (t.quote || t.text || '')).trim();
+
+/** Rows arrive best first. Skip unsafe or unlabelled takes and keep distinct topics per streamer; each person's row shows three cards and a +N chip. */
 function selectTopics(rows) {
     const seen = new Set();
     return (rows || []).map((r) => {
@@ -11,10 +14,11 @@ function selectTopics(rows) {
         return { id: r.id, stream_id: r.stream_id, text: quote?.text || r.title, headline: r.title || null, quote: quote?.text || null,
             topic: r.topic, kind: r.kind, said_at: r.said_at, username: r.username, display_name: r.display_name, avatar_url: r.avatar_url };
     }).filter((r) => {
-        if (!frontPageOk(r.text) || !frontPageOk(r.topic) || seen.has(r.topic)) return false;
-        seen.add(r.topic);
+        const key = `${String(r.username || '').toLowerCase()}\u0000${r.topic}`;
+        if (!frontPageOk(r.text) || !frontPageOk(takeHeadline(r)) || !frontPageOk(r.topic) || seen.has(key)) return false;
+        seen.add(key);
         return true;
-    }).slice(0, 3);
+    });
 }
 
 const esc = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -66,16 +70,15 @@ const whole = (s, max = 220) => {
     return esc(t.slice(0, cut > 0 ? cut + 1 : max).replace(/[,;:\s–-]+$/, '').trim());
 };
 
-/** One take under its person: the topic and when, the take's headline and their own words, all whole. */
-function takeRow(t) {
+/** One small take card under its person: the topic chip, the take's headline (two lines on CSS), and when. */
+function takeCard(t) {
     const link = `/rundown/e/${Number(t.stream_id)}#rd-take-${Number(t.id)}`;
-    const headline = t.headline && t.quote && t.headline.trim() !== t.quote.trim() ? t.headline : null;
-    const said = t.quote || t.text;
-    return `<a class="digest-topic-row" href="${link}"><span class="digest-topic-body">`
-        + `<span class="digest-topic-top"><span class="digest-topic-chip digest-topic-chip--${esc(t.kind || 'other')}">${whole(t.topic, 60)}</span><small>${esc(age(t.said_at))}</small></span>`
-        + (headline ? `<strong>${whole(headline, 140)}</strong>` : '')
-        + `<q>${whole(said, headline ? 200 : 240)}</q>`
-        + '</span></a>';
+    const headline = takeHeadline(t);
+    return `<a class="digest-topic-row digest-take-card" href="${link}">`
+        + `<span class="digest-topic-chip digest-topic-chip--${esc(t.kind || 'other')}">${whole(t.topic, 60)}</span>`
+        + `<strong>${whole(headline, 140)}</strong>`
+        + `<small>${esc(age(t.said_at))}</small>`
+        + '</a>';
 }
 
 /**
@@ -91,6 +94,7 @@ function whoWasOn(d) {
         if (had) {
             had.streams += 1;
             had.viewer_count = Number(had.viewer_count || 0) + Number(u.viewer_count || 0);
+            had.ai_viewer_count = Number(had.ai_viewer_count || 0) + Number(u.ai_viewer_count || 0);
             had.total_viewer_count = had.total_viewer_count != null && u.total_viewer_count != null
                 ? Number(had.total_viewer_count) + Number(u.total_viewer_count) : null;
             had.viewer_count_complete = had.viewer_count_complete !== false && u.viewer_count_complete !== false;
@@ -116,16 +120,21 @@ function whoWasOn(d) {
         const details = u.spoke
             ? 'On the Rundown'
             : u.live
-                ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.total_viewer_count != null ? u.total_viewer_count : u.viewer_count || 0)} watching${u.total_viewer_count != null && u.viewer_count_complete !== false ? ' (all platforms)' : ''}`
+                ? `Live now${u.streams > 1 ? ` on ${u.streams} streams` : ''} · ${Number(u.total_viewer_count != null ? u.total_viewer_count : u.viewer_count || 0)} watching${Number(u.ai_viewer_count) > 0 ? ` · ${Number(u.ai_viewer_count)} AI` : ''}${u.total_viewer_count != null && u.viewer_count_complete !== false ? ' (all platforms)' : ''}`
                 : `Streamed ${Number(u.sessions) === 1 ? 'once' : `${Number(u.sessions)} times`} · ${mins >= 90 ? `${Math.round(mins / 6) / 10} h` : `${mins} min`} · peak ${Number(u.peak_viewers || 0)}`;
         // The two ways in are icons with their names on them, so the person's name and line keep the row's width.
         const who = name(u);
         const raw = String((u.live ? u.title : u.last_title) || '').trim();
         // A default title ("Alex's stream") says nothing the name does not.
         const title = /^(.+)'s (live )?stream$/i.test(raw) ? '' : raw;
-        const takes = (takesOf.get(u.username) || []).map(takeRow).join('');
+        const allTakes = takesOf.get(u.username) || [];
+        const cards = allTakes.slice(0, 3).map(takeCard).join('');
+        const over = Math.max(0, allTakes.length - 3);
+        const takes = allTakes.length
+            ? `<div class="digest-takes"><div class="digest-take-cards">${cards}</div>${over ? `<a class="digest-take-more" href="/rundown">+${over} more<span class="sr-only"> takes</span></a>` : ''}</div>`
+            : '';
         const row = `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
-        return `<div class="digest-who">${row}${takes ? `<div class="digest-takes">${takes}</div>` : ''}</div>`;
+        return `<div class="digest-who">${row}${takes}</div>`;
     }).join('');
 }
 

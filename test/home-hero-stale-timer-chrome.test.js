@@ -1,5 +1,5 @@
 'use strict';
-// Task BL (12-17): on the rendered home page, a slogan batch that has just become overdue hides the timer line
+// Task BL (12-17): on the rendered home page, a versioned slogan batch that has just become overdue hides the timer line
 // instead of sitting on "brewing fresh slogans…", and the old slogans keep rotating.
 const assert = require('assert');
 const fs = require('fs');
@@ -13,7 +13,9 @@ const SEED = `(async () => {
     const db = require('./server/db/database');
     await db.initDb();
     const updatedAt = Date.now() - (6 * 60 * 60 * 1000 + 1000);
-    await db.setState('home_hero_slogans', JSON.stringify({
+    await db.setState('home_hero_slogans_v2', JSON.stringify({
+        state: 'ready',
+        revision: 1,
         v: 4,
         audiences: ['stale nerds one', 'stale nerds two', 'stale nerds three', 'stale nerds four'],
         quips: ['Old quip one', 'Old quip two', 'Old quip three', 'Old quip four'],
@@ -30,7 +32,7 @@ const SEED = `(async () => {
         const seeded = await crawl.seed(tmp, SEED, { NODE_ENV: 'test' });
         assert.ok(seeded && seeded.updatedAt, 'seeded a stale slogan batch');
         // Chrome must connect to its DevTools socket before LIVE_DRILL's outbound guards are installed.
-        browser = await h.launch({ tmpDir: browserTmp });
+        browser = await h.launch({ tmpDir: browserTmp, args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
         const srv = await crawl.boot(tmp);
         const hero = await srv.request('GET', '/api/home/hero', { timeoutMs: 15000 });
         assert.strictEqual(hero.status, 200, hero.text.slice(0, 300));
@@ -45,7 +47,7 @@ const SEED = `(async () => {
             const state = await p.evaluate(`(() => {
                 const t = document.getElementById('hero-slogan-timer');
                 const q = document.getElementById('hero-quip');
-                return { timer: !!t, hidden: t ? t.hidden : null, quip: q ? q.textContent : null };
+                return { timer: !!t, hidden: t ? t.getAttribute('aria-hidden') === 'true' : null, quip: q ? q.textContent : null };
             })()`);
             assert.ok(state.timer, 'the timer element rendered');
             assert.strictEqual(state.hidden, true, 'the timer line is hidden as soon as the batch is overdue');
@@ -54,21 +56,22 @@ const SEED = `(async () => {
         }, { timeout: 20000 });
         const before = await p.evaluate(`(() => {
             const t = document.getElementById('hero-slogan-timer');
-            return { hidden: t.hidden, display: getComputedStyle(t).display, text: t.textContent, quip: document.getElementById('hero-quip').textContent };
+            return { hidden: t.getAttribute('aria-hidden') === 'true', visibility: getComputedStyle(t).visibility, height: t.getBoundingClientRect().height, text: t.textContent, quip: document.getElementById('hero-quip').textContent };
         })()`);
         assert.strictEqual(before.hidden, true);
-        assert.strictEqual(before.display, 'none', 'the hidden timer line takes no space');
-        assert.ok(!/brewing fresh slogans/i.test(before.text), 'no brewing line sits in the hidden timer');
+        assert.strictEqual(before.visibility, 'hidden', 'the inactive timer is not drawn');
+        assert.ok(before.height > 0, 'the silent timer slot still holds its layout');
+        assert.strictEqual(before.text, '', 'no stale copy or placeholder sits in the hidden timer');
         // The old slogans keep rotating while the timer is hidden (quips rotate every 5 s).
         await h.eventually(async () => {
             const now = await p.evaluate("document.getElementById('hero-quip').textContent");
             assert.notStrictEqual(now, before.quip, 'the old slogans keep rotating');
             assert.ok(/^Old quip /.test(now), 'the next old slogan is shown');
         }, { timeout: 9000 });
-        const after = await p.evaluate(`(() => { const t = document.getElementById('hero-slogan-timer'); return { hidden: t.hidden, quip: document.getElementById('hero-quip').textContent }; })()`);
+        const after = await p.evaluate(`(() => { const t = document.getElementById('hero-slogan-timer'); return { hidden: t.getAttribute('aria-hidden') === 'true', quip: document.getElementById('hero-quip').textContent }; })()`);
         assert.strictEqual(after.hidden, true, 'the timer stays hidden');
         assert.ok(/^Old quip /.test(after.quip || ''), 'the old quips are still the rotating set');
-        console.log('home-hero-stale-timer-chrome: stale next_at hides the timer line and old slogans keep rotating');
+        console.log('home-hero-stale-timer-chrome: stale next_at hides the timer copy and old slogans keep rotating');
     } finally {
         if (browser) await browser.close().catch(() => {});
         try { fs.rmSync(browserTmp, { recursive: true, force: true }); } catch { /* */ }

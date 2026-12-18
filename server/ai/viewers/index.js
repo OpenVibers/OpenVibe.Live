@@ -9,6 +9,7 @@ module.exports = {
     version: 'v3',
     engineForUser() { return engine; },
     hasWorker: (streamId) => engine.hasWorker(streamId),
+    activeViewerCount: (streamId) => engine.activeViewerCount(streamId),
     startForStream: (stream) => engine.startForStream(stream),
     stopForStream: (streamId) => engine.stopForStream(streamId),
     stopForUser: (userId) => engine.stopForUser(userId),

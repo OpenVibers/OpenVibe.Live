@@ -50,9 +50,11 @@ ok('VOD and clip pages live on OpenVibe.Video');
 // ── Home hero and early widgets ──
 const index = read('public/index.html');
 const homeHtml = read('public/fragments/home.html');
-assert.ok(/<div class="hero-slogan-timer" id="hero-slogan-timer">&nbsp;<\/div>/.test(homeHtml), 'the countdown line is held from the first paint');
+assert.ok(/<div class="hero-slogan-timer" id="hero-slogan-timer" aria-hidden="true"><\/div>/.test(homeHtml), 'the first-paint countdown slot carries no placeholder to announce');
 assert.ok(/<a class="hero-latest" id="hero-latest"[^>]*><\/a>/.test(homeHtml) && !/id="hero-latest"[^>]*\shidden>/.test(homeHtml), 'the shipped line is not hidden (shipped.js would collapse it, then refill it)');
 const home = read('public/css/features/home.css');
+assert.match(home, /\.hero-slogan-timer \{[^}]*min-block-size: 1\.5em;/, 'the empty countdown slot still reserves one line');
+assert.ok(home.includes('.hero-slogan-timer[aria-hidden="true"] { visibility: hidden; }'), 'the inactive timer preserves its layout');
 assert.ok(home.includes('.hero-latest:empty { visibility: hidden; min-height: 33px; }'), 'the empty shipped line keeps its height, invisibly');
 assert.ok(/\.hero-stats \{ margin: 16px 0 10px; gap: 10px; min-height: 120px; \}/.test(home) && home.includes('.hero-stats { min-height: 204px; }') && home.includes('.hero-stats { min-height: 256px; margin-top: 14px; }'),
     'the stats board reserves its loaded height, "Show all" button included');
