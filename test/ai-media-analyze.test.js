@@ -360,6 +360,41 @@ const server = http.createServer((req, res) => {
             media.getVod = realGetVod950;
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
+
+            // Incomplete joined mapping is retryable, never a silent partial (23:01): part 2
+            // has no verified offset yet, so descriptions publish nothing and stay owed;
+            // once the offset lands, recovery publishes at joined times.
+            const joined960 = { id: 960, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000008',
+                recording: { vod_id: 960, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 960 }, { vod_id: 961 }] } };
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (960)');
+            recordings.presentParts = async () => ([
+                { vod_id: 960, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 961, start_sec: 100, duration_sec: 100, stream_offset_sec: null },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 50, end_sec: 55, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 150, end_sec: 155, label: 'Music', confidence: 0.85 },
+            ]);
+            const before960 = calls.length;
+            await remote.analyze('vod', joined960);
+            assert.strictEqual(calls.slice(before960).filter((c) => c && Array.isArray(c.events)).length, 0, 'no partial descriptions from an incomplete mapping');
+            const st960 = await db.getVodAiState(960);
+            assert.ok(Number(st960.caption_publish_attempts) >= 1, 'the incomplete mapping rides the bounded retry');
+            recordings.presentParts = async () => ([
+                { vod_id: 960, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 961, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            const realGetVod960 = media.getVod;
+            media.getVod = async (id) => (Number(id) === 960 ? joined960 : realGetVod960(id));
+            await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 960");
+            const before960r = calls.length;
+            await remote.publishDueRetries('vod');
+            const desc960 = calls.slice(before960r).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc960.length, 1, 'recovery publishes the descriptions once the offset lands');
+            assert.deepStrictEqual(desc960[0].events.map((e) => e.start_sec), [50, 120], 'joined timing on recovery');
+            media.getVod = realGetVod960;
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
         }
 
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");

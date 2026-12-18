@@ -45,10 +45,21 @@ async function clockMapping(vod) {
     if (!vod || vod.id == null) return null;
     if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) {
         const parts = await require('../streaming/recordings').presentParts(vod.recording);
-        return { parts };
+        // Incomplete is not verified (23:01): a part without a finite nonnegative stream
+        // offset (or with unusable timing) would be silently dropped by toRecordingTime,
+        // publishing a partial track -- or skipping an empty one for good. Retry instead,
+        // until the producer/history offsets land.
+        const num = (v) => (v != null && String(v).trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+        const complete = Array.isArray(parts) && parts.length > 1 && parts.every((pt) => {
+            const off = num(pt.stream_offset_sec), start = num(pt.start_sec), dur = num(pt.duration_sec);
+            return off != null && off >= 0 && start != null && start >= 0 && dur != null && dur > 0;
+        });
+        return complete ? { parts } : null;
     }
     const part = await require('../streaming/stream-history').partForVod(vod.id);
-    return part ? { part } : null;
+    if (!part) return null;
+    const at = Number(part.at);
+    return Number.isFinite(at) && at >= 0 ? { part } : null;
 }
 
 module.exports = { inVodTime, mappingVerified, clockMapping };
