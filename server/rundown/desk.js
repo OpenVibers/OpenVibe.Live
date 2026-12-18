@@ -454,19 +454,25 @@ async function announce(stream, user, title) {
 
 // ── Topic pages ──────────────────────────────────────────────
 async function refreshTopic(topicId) {
-    const topic = await db.get('SELECT id, title, takes FROM rundown_topics WHERE id = ?', [topicId]);
+    const topic = await db.get('SELECT id, title, takes, summary_takes FROM rundown_topics WHERE id = ?', [topicId]);
     if (!topic) return { called: false };
+    // The workflow takes at most 30 takes: send the newest ones, not the oldest 30, so a busy topic's page is written
+    // from what was just said (12-17). Keep them in time order for the model.
     const takes = await db.all(`SELECT s.what, s.take, s.quotes_json, s.said_at, u.username, u.display_name FROM rundown_segments s JOIN users u ON u.id = s.user_id
-        WHERE s.topic_id = ? AND s.status = 'live' ORDER BY s.said_at ASC LIMIT 30`, [topicId]);
+        WHERE s.topic_id = ? AND s.status = 'live' ORDER BY s.said_at DESC, s.id DESC LIMIT 30`, [topicId]);
     if (!takes.length) return { called: false };
+    takes.reverse();
+    const prior = Math.max(0, Number(topic.summary_takes) || 0);
     const takeCount = Number(topic.takes) || takes.length;
+    // Advance the watermark only through the takes actually sent: a 35-take topic marks 30 sent, never all 35.
+    const watermark = Math.min(takeCount, prior + takes.length);
     const out = await ai('live.rundown.topic', { topic: topic.title, takes: takes.map((t) => ({ streamer: t.display_name || t.username, when: String(t.said_at).slice(0, 10), what: t.what, take: t.take || null, quote: (parseJson(t.quotes_json, [])[0] || {}).text || null })) }, null);
     const source = takes.map((t) => `${t.what} ${t.take || ''} ${parseJson(t.quotes_json, []).map((q) => q.text).join(' ')}`).join('\n');
     if (!out || !out.summary || filters.addsAccusation(`${out.headline || ''} ${out.summary}`, source) || filters.privateDetail(`${out.headline || ''} ${out.summary}`)) {
-        await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [takeCount, topicId]);
+        await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [watermark, topicId]);
         return { called: true, failed: true };
     }
-    await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), takeCount, topicId]);
+    await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), watermark, topicId]);
     return { called: true };
 }
 /** Topics with 2+ new takes since their page was written, rewritten at most every 2 h; the busiest first. */

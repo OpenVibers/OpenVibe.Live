@@ -91,6 +91,26 @@ const aiService = require('../server/ai/ai-service');
         assert.ok(!stale.some((r) => Number(r.id) === tooSoon), 'one hour waits for the 2 h window');
         assert.ok(!stale.some((r) => Number(r.id) === fewTakes), 'one new take is not enough');
 
+        // A topic with more takes than the 30-take bound sends its newest 30 and marks only those 30 sent (not all 35).
+        const many = await topic('topic-with-35-takes', 35, 0, null);
+        const manyBase = Date.parse('2026-12-17T10:00:00Z');
+        for (let i = 1; i <= 35; i++) {
+            const at = new Date(manyBase + i * 1000).toISOString().slice(0, 19).replace('T', ' ');
+            await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 4, '[]', NULL, ?, 'live')`,
+                [streamId, user.id, many, i, i + 1, `Take ${i}`, `Take ${i}`, at]);
+        }
+        const topicCalls = [];
+        const oldTopicStructured = aiService.structured;
+        aiService.structured = async (workflow, input) => { topicCalls.push({ workflow, input }); return { headline: 'Many takes', summary: 'The newest 30 takes say hello.' }; };
+        try { await desk.refreshTopic(many); } finally { aiService.structured = oldTopicStructured; }
+        assert.strictEqual(topicCalls.length, 1, 'one topic call');
+        assert.deepStrictEqual(topicCalls[0].input.takes.map((t) => t.what), Array.from({ length: 30 }, (_, i) => `Take ${i + 6}`), 'sends the newest 30 takes, in time order');
+        const afterMany = await db.get('SELECT summary_takes, summary, headline FROM rundown_topics WHERE id = ?', [many]);
+        assert.strictEqual(Number(afterMany.summary_takes), 30, 'watermark counts only the 30 sent takes, not all 35');
+        assert.strictEqual(afterMany.headline, 'Many takes');
+        assert.strictEqual(afterMany.summary, 'The newest 30 takes say hello.');
+
         // ── 3. Known topics: 20 most relevant, this streamer's recent first then newest ──
         await db.run('DELETE FROM rundown_topics');
         const topicBase = Date.parse('2026-12-17T23:00:00Z');
