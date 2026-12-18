@@ -3961,43 +3961,78 @@ async function captureScreenCameraOverlay(ss, opts = {}) {
     const forceCamera = opts.cameraId || broadcastState.settings.forceCamera;
     const res = BROADCAST_RES_SIZES[getBroadcastResolution()] || BROADCAST_RES_SIZES['720'];
     const screenStream = ss._screenStream;
-    if (!screenStream) return;
-    const screenTrack = screenStream.getVideoTracks()[0];
-    const finalAudioTrack = _mixOutputTrack(ss);
-    let camStream;
+    const screenTrack = screenStream?.getVideoTracks()[0];
+    const current = () => !!screenTrack && screenTrack.readyState === 'live' && ss._screenStream === screenStream
+        && (!opts.isCurrent || opts.isCurrent());
+    if (!current()) return false;
+
+    let camStream, failure;
     try {
         const camConstraints = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() } };
         if (forceCamera && forceCamera !== 'default') camConstraints.deviceId = { exact: forceCamera };
         camStream = await _getUserMediaWithTimeout({ video: camConstraints, audio: false });
     } catch (err) {
-        // Exact overlay camera constraint rejected — retry soft
-        if ((err.name === 'OverconstrainedError' || err.name === 'NotFoundError') && forceCamera && forceCamera !== 'default') {
+        failure = err;
+        if (current() && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError') && forceCamera && forceCamera !== 'default') {
             try {
                 const softCam = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() }, deviceId: forceCamera };
                 camStream = await _getUserMediaWithTimeout({ video: softCam, audio: false });
-                _warnDeviceMismatch('camera');
-            } catch { camStream = null; }
-        } else {
-            console.warn('[Broadcast] Camera overlay failed, proceeding without:', err.message);
-            camStream = null;
+                if (current()) _warnDeviceMismatch('camera');
+            } catch (softErr) { failure = softErr; }
         }
     }
-    ss._cameraOverlayStream = camStream;
+    const releaseCamera = () => camStream?.getTracks().forEach(t => t.stop());
+    if (!current()) { releaseCamera(); return false; }
+    if (camStream?.getVideoTracks()[0]?.readyState !== 'live') {
+        releaseCamera();
+        ss._cameraOverlayEnabled = false;
+        toast(`${_deviceProblemWords(failure || { name: 'NotFoundError' }, 'camera_only')} Your screen share is still live.`, 'warning');
+        return false;
+    }
 
-    if (camStream && window.OVCamPip && OVCamPip.wanted(ss) && await OVCamPip.prepare(ss)) {
-        // The camera as a stream of its own (broadcast-cam-pip.js): the screen share goes out alone, and the camera
-        // goes live on its own slot, this slot's picture-in-picture, with its own VOD. When its slot or its
-        // go-live fails (prepare), it is drawn into the screen share below, as before.
-        const combined = new MediaStream();
-        screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
-        if (finalAudioTrack) combined.addTrack(finalAudioTrack);
-        ss.localStream = combined;
-        ss._cameraOverlayStream = null;   // OVCamPip owns it now, and stops it
-        OVCamPip.start(ss, camStream);
-    } else if (camStream) {
-        _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudioTrack, res);
-    } else {
-        toast('Your camera could not be turned on: the screen goes out without it', 'warning');
+    const pip = window.OVCamPip;
+    if (pip && pip.wanted(ss)) {
+        const prepared = await Promise.resolve().then(() => pip.prepare(ss)).catch(() => false);
+        if (!current()) {
+            if (prepared) pip.stop(ss.streamData?.id);
+            releaseCamera();
+            return false;
+        }
+        if (prepared) {
+            // This camera owns its own stream. The screen and its audio/recorder have not changed.
+            const publish = async () => {
+                try {
+                    const started = await pip.start(ss, camStream, { reportFailure: false });
+                    if (started && current()) return true;
+                    if (started) pip.stop(ss.streamData?.id);
+                } catch (err) {
+                    pip.stop(ss.streamData?.id);
+                    console.warn('[Broadcast] Camera overlay did not publish:', err);
+                }
+                releaseCamera();
+                if (current()) {
+                    toast('The camera overlay could not go live. Your screen share is still live.', 'warning');
+                    ss._cameraOverlayEnabled = false;
+                    if (!opts.isCurrent && ss === getActiveStreamState()) _syncScreenShareLiveControls(ss);
+                }
+                return false;
+            };
+            // Starting a whole broadcast must not wait on the optional camera's own transport.
+            if (!opts.isCurrent) { publish(); return true; }
+            return await publish();
+        }
+    }
+
+    ss._cameraOverlayStream = camStream;
+    try {
+        _startPipComposite(ss, screenStream, screenTrack, camStream, _mixOutputTrack(ss), res);
+        return true;
+    } catch (err) {
+        _cleanupCameraOverlay(ss);
+        ss._cameraOverlayEnabled = false;
+        console.warn('[Broadcast] Camera overlay could not be drawn:', err);
+        toast('The camera overlay could not be added. Your screen share is still live.', 'warning');
+        return false;
     }
 }
 
@@ -6275,10 +6310,10 @@ async function _switchActiveAudio(audioId) {
                 newStream = await _getUserMediaWithTimeout({ audio: softConstraints, video: false });
                 _warnDeviceMismatch('mic');
             } catch (softErr) {
-                throw new Error('Could not access microphone: ' + softErr.message);
+                throw Object.assign(new Error('Could not access microphone: ' + softErr.message), { name: softErr.name, cause: softErr });   // the name lets OVCapture.explain say why
             }
         } else {
-            throw new Error('Could not access microphone: ' + err.message);
+            throw Object.assign(new Error('Could not access microphone: ' + err.message), { name: err.name, cause: err });
         }
     }
     const newTrack = newStream.getAudioTracks()[0];
@@ -6687,6 +6722,38 @@ window.addEventListener('online', () => _bcReconnectNow('Network back'));
 window.addEventListener('online', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } });
 try { if (navigator.connection) navigator.connection.addEventListener('change', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }
 
+/**
+ * A camera, screen or microphone that failed while live, in the shared plain words (OVCapture.explain, the same as the
+ * Go live help): what happened and the first thing to do, never the browser's "NotReadableError: Could not start video
+ * source" (the owner, 12-18: errors "better and cleaner and smooth and seamless"). The details stay in the console.
+ */
+function _deviceProblemWords(err, mode) {
+    try { console.warn('[Broadcast] device problem', mode, err); } catch { /* */ }
+    const fallback = mode === 'mic_only' ? 'Your microphone did not start. Press it again to retry.'
+        : mode === 'screen' ? 'Screen sharing did not start. Try again.' : 'Your camera did not start. Try again.';
+    const name = err?.name;
+    // Shared's go-live guide has camera-specific wording for these cases even in mic/screen mode.
+    if (mode === 'mic_only' || mode === 'screen') {
+        if (['NotReadableError', 'TrackStartError', 'AbortError'].includes(name)) {
+            return mode === 'mic_only'
+                ? 'Your microphone could not be opened. Close other apps using the microphone, then try again.'
+                : 'The screen could not be captured. Try another window or tab, or check your screen recording permissions.';
+        }
+        if (name === 'OverconstrainedError') return mode === 'mic_only'
+            ? 'Your microphone could not start with these settings. Select another microphone or use Default, then try again.'
+            : 'This screen could not be shared with these settings. Try another window or tab.';
+        if (mode === 'screen' && ['NotFoundError', 'DevicesNotFoundError'].includes(name)) {
+            return 'No screen, window or tab was available to share. Try again and select one.';
+        }
+        if (name === 'NoApi') return mode === 'mic_only'
+            ? 'This browser cannot use your microphone here. Open OpenVibe in your browser, then try again.'
+            : 'This browser cannot share its screen here. Try a supported desktop browser.';
+        if (!['NotAllowedError', 'PermissionDeniedError', 'SecurityError', 'NotFoundError', 'DevicesNotFoundError', 'TimeoutError'].includes(name)) return fallback;
+    }
+    const fix = window.OVCapture && typeof OVCapture.explain === 'function' ? OVCapture.explain(err || {}, mode) : null;
+    return fix?.title ? `${fix.title}${fix.steps?.[0] ? `. ${fix.steps[0]}` : ''}` : fallback;
+}
+
 async function chooseBroadcastCamera(cameraId, buttonEl = null) {
     const previousCameraId = _getPreferredCameraId();
     const buttons = Array.from(document.querySelectorAll('#bc-camera-sheet .bc-camera-choice'));
@@ -6699,7 +6766,7 @@ async function chooseBroadcastCamera(cameraId, buttonEl = null) {
         closeCameraSwitcher();
     } catch (err) {
         _syncCameraSelectionUI(previousCameraId);
-        toast('Could not switch camera: ' + (err.message || 'Unknown error'), 'error');
+        toast(_deviceProblemWords(err, 'camera_only'), 'error');
     } finally {
         buttons.forEach(btn => btn.classList.remove('is-loading'));
     }
@@ -6710,18 +6777,26 @@ async function flipCamera() {
 }
 
 async function toggleScreenShare() {
-    broadcastState.settings.screenShare = !broadcastState.settings.screenShare; saveBroadcastSettings();
-    _syncScreenShareUI();
     const ss = getActiveStreamState();
+    if (ss?._cameraOverlayChanging) {
+        toast('Wait for the camera overlay to finish changing, then try again.', 'info');
+        return;
+    }
+    const previous = broadcastState.settings.screenShare;
+    broadcastState.settings.screenShare = !previous; saveBroadcastSettings();
+    _syncScreenShareUI();
     const streamId = broadcastState.activeStreamId;
     if (ss && ss.localStream && streamId) {
+        let openingDevice = false;
         try {
             await uploadVodRecording(streamId, { finalizeStream: false });
             ss._suppressRecovery = true;
             // Stop old tracks and composite
             _cleanupComposite(ss);
             ss.localStream.getTracks().forEach(t => t.stop());
+            openingDevice = true;
             await startMediaCapture(streamId);
+            openingDevice = false;
             startVodRecording(streamId);
             _replaceAllViewerTracks(streamId);
             ss._suppressRecovery = false;
@@ -6730,8 +6805,14 @@ async function toggleScreenShare() {
             toast(broadcastState.settings.screenShare ? 'Screen share on' : 'Camera on', 'success');
         } catch (err) {
             ss._suppressRecovery = false;
-            toast('Failed to switch: ' + err.message, 'error');
-            broadcastState.settings.screenShare = !broadcastState.settings.screenShare; saveBroadcastSettings();
+            const s = broadcastState.settings;
+            const mode = s.screenShare ? 'screen' : (s.micOnly || ss._soundOnly) ? 'mic_only' : s.cameraOnly ? 'camera_only' : 'camera';
+            if (openingDevice) toast(_deviceProblemWords(err, mode), 'error');
+            else {
+                console.warn('[Broadcast] Could not switch the live source:', err);
+                toast('The live source could not be switched. Try again.', 'error');
+            }
+            s.screenShare = previous; saveBroadcastSettings();
             _syncScreenShareUI();
         }
     }
@@ -6745,27 +6826,53 @@ async function toggleCameraOverlay() {
         toast('Camera overlay only works during screen share', 'info');
         return;
     }
-    ss._cameraOverlayEnabled = !ss._cameraOverlayEnabled;
+    if (ss._cameraOverlayChanging) return;
+    const screen = ss._screenStream;
+    const screenTrack = screen?.getVideoTracks()[0];
+    const current = () => getStreamState(streamId) === ss && broadcastState.settings.screenShare
+        && ss._screenStream === screen && screenTrack?.readyState === 'live';
+    if (!streamId || !ss.localStream || !current()) {
+        toast('Start sharing your screen before turning on the camera overlay.', 'warning');
+        return;
+    }
+
     const btn = document.getElementById('bc-btn-cam-overlay');
-    if (btn) btn.classList.toggle('bc-ctrl-btn-active', ss._cameraOverlayEnabled);
-    if (ss.localStream && streamId) {
-        try {
-            await uploadVodRecording(streamId, { finalizeStream: false });
-            ss._suppressRecovery = true;
-            _cleanupComposite(ss);
-            ss.localStream.getTracks().forEach(t => t.stop());
-            if (ss._screenStream) { ss._screenStream.getTracks().forEach(t => t.stop()); ss._screenStream = null; }
-            await startMediaCapture(streamId);
-            startVodRecording(streamId);
-            _replaceAllViewerTracks(streamId);
-            ss._suppressRecovery = false;
-            toast(ss._cameraOverlayEnabled ? 'Camera overlay on' : 'Camera overlay off', 'success');
-        } catch (err) {
-            ss._suppressRecovery = false;
-            ss._cameraOverlayEnabled = !ss._cameraOverlayEnabled;
-            if (btn) btn.classList.toggle('bc-ctrl-btn-active', ss._cameraOverlayEnabled);
-            toast('Failed to toggle camera overlay: ' + err.message, 'error');
+    const wasOn = !!ss._cameraOverlayEnabled;
+    const before = ss.localStream.getVideoTracks()[0];
+    ss._cameraOverlayChanging = true;
+    if (btn) btn.setAttribute('aria-busy', 'true');
+    try {
+        if (wasOn) {
+            // Remove only the camera. Leave the screen picker, mic and mixer alone.
+            if (ss._compositeCanvas) {
+                const audio = _mixOutputTrack(ss) || ss.localStream.getAudioTracks()[0];
+                ss.localStream = new MediaStream(audio ? [screenTrack, audio] : [screenTrack]);
+            }
+            _cleanupCameraOverlay(ss);
+            window.OVCamPip?.stop(ss.streamData?.id);
+            ss._cameraOverlayEnabled = false;
+        } else {
+            if (!await captureScreenCameraOverlay(ss, { isCurrent: current }) || !current()) return;
+            ss._cameraOverlayEnabled = true;
         }
+        if (before !== ss.localStream.getVideoTracks()[0]) {
+            // Only a real output-track change needs to roll the recorder or republish.
+            wireMediaCapture(streamId);
+            const replaced = _replaceAllViewerTracks(streamId);
+            if (wasOn && before && before !== screenTrack) Promise.resolve(replaced).finally(() => before.stop()).catch(() => {});
+            try { await uploadVodRecording(streamId, { finalizeStream: false }); }
+            catch (err) { console.warn('[Broadcast] Could not finish the old camera overlay recording segment:', err); }
+            if (!current()) return;
+            startVodRecording(streamId);
+        }
+        toast(ss._cameraOverlayEnabled ? 'Camera overlay on' : 'Camera overlay off', 'success');
+    } catch (err) {
+        console.warn('[Broadcast] Could not update the live camera overlay:', err);
+        if (current()) toast('The live camera overlay could not be updated. Your screen share is still running.', 'warning');
+    } finally {
+        ss._cameraOverlayChanging = false;
+        if (btn) btn.removeAttribute('aria-busy');
+        if (getActiveStreamState() === ss) _syncScreenShareLiveControls(ss);
     }
 }
 
@@ -6773,9 +6880,9 @@ async function toggleCameraOverlay() {
 function _replaceAllViewerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.localStream) return;
-    syncRobotStreamerTracks(streamId).catch(() => {});
-    // Also update the local SFU mediasoup producers so server-side consumers get the new tracks
-    _syncSfuProducerTracks(streamId).catch(() => {});
+    return Promise.all([syncRobotStreamerTracks(streamId).catch(() => {}),
+        // Also update the local SFU mediasoup producers so server-side consumers get the new tracks.
+        _syncSfuProducerTracks(streamId).catch(() => {})]);
 }
 
 /**
@@ -6922,9 +7029,14 @@ function _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudio
 
     // Capture composite as stream
     const compositeStream = canvas.captureStream(fps);
-    if (finalAudioTrack) compositeStream.addTrack(finalAudioTrack);
-    compositeStream.getVideoTracks().forEach(_bcMarkScreenTrack);   // the screen with the camera drawn on it
-    ss.localStream = compositeStream;
+    try {
+        if (finalAudioTrack) compositeStream.addTrack(finalAudioTrack);
+        compositeStream.getVideoTracks().forEach(_bcMarkScreenTrack);   // the screen with the camera drawn on it
+        ss.localStream = compositeStream;
+    } catch (err) {
+        compositeStream.getVideoTracks().forEach(t => t.stop()); // Never stop the original mixed audio.
+        throw err;
+    }
 }
 
 /** Sync screen share live controls (Mic toggle, Camera PiP button) for screen mode */
@@ -6971,7 +7083,7 @@ async function toggleScreenShareMic() {
         try {
             micStream = await _getUserMediaWithTimeout({ audio: buildAudioConstraints(s, s.forceAudio), video: false });
         } catch (err) {
-            toast('Could not access microphone: ' + err.message, 'error');
+            toast(_deviceProblemWords(err, 'mic_only'), 'error');
             return;
         }
         ss._micStream = micStream;
@@ -7031,14 +7143,19 @@ function _republishAudioTrack(streamId, track) {
     })();
 }
 
-/** Cleanup composite canvas + camera overlay resources */
-function _cleanupComposite(ss) {
+/** Release only the camera/composite; screen and microphone may still be live. */
+function _cleanupCameraOverlay(ss) {
     if (ss._compositeAnimFrame) { cancelAnimationFrame(ss._compositeAnimFrame); ss._compositeAnimFrame = null; }
     if (ss._cameraOverlayStream) { ss._cameraOverlayStream.getTracks().forEach(t => t.stop()); ss._cameraOverlayStream = null; }
-    _teardownAudioMixer(ss);
-    if (ss._micStream) { ss._micStream.getTracks().forEach(t => t.stop()); ss._micStream = null; }
     ss._compositeCanvas = null;
     ss._compositeCtx = null;
+}
+
+/** Cleanup the whole capture (screen-mode change or ending the stream). */
+function _cleanupComposite(ss) {
+    _cleanupCameraOverlay(ss);
+    _teardownAudioMixer(ss);
+    if (ss._micStream) { ss._micStream.getTracks().forEach(t => t.stop()); ss._micStream = null; }
 }
 
 /** Sync screen share button UI state */
