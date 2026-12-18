@@ -553,7 +553,10 @@
         const inferred = s.ai_category && s.ai_category === s.category;
         const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
-        const who = '@' + (s.username || s.display_name || 'them');
+        // 12-18 (the owner on stream cards: "the @ is dumb here"): a person is their name; the @handle is the tooltip.
+        const who = s.display_name || s.username || 'them';
+        const nameAttr = typeof _ovNameAttr === 'function' ? _ovNameAttr(s) : '';
+        const nameHtml = `<b${nameAttr}${s.username ? ` title="@${escText(s.username)}"` : ''}>${escText(s.display_name || s.username || '')}</b>`;
         st.lastData = d;
         st.el.innerHTML = `
             <div class="hf" data-stream-id="${escText(s.id)}"${labelAttr}>
@@ -574,7 +577,7 @@
                         <h3 class="hf-title">${escText(s.title || 'Untitled Stream')}</h3>
                         <span class="hf-who">
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
-                            <b>${escText('@' + (s.username || s.display_name || ''))}</b>
+                            ${nameHtml}
                             ${typeof _catChipHtml === 'function' ? _catChipHtml(s.category, inferred, 'hf-tag') : (s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : '')}
                             ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </span>
@@ -586,7 +589,7 @@
                         <h3 class="hf-title">${escText(s.title || 'Untitled Stream')}</h3>
                         <a class="hf-who" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')">
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
-                            <b>${escText('@' + (s.username || s.display_name || ''))}</b>
+                            ${nameHtml}
                             ${s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : ''}
                             ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </a>

@@ -97,7 +97,7 @@ const SEED = `(async () => {
             }, { timeout: 6000 });
             // 12-18 (the owner: "duped text"): what is happening is said once, in the Right now line, never again over the chat.
             const lead = JSON.parse(await p.evaluate(`JSON.stringify({ n: document.querySelectorAll('#home-featured .hf-now').length, text: (document.querySelector('#home-featured .hf-now-v') || {}).textContent || '', old: document.querySelectorAll('.hf-livechat-now').length, say: (document.querySelector('.hf-say-text') || {}).textContent || '', anyone: /Anyone can chat|No account needed/.test(document.getElementById('home-featured').textContent) })`));
-            assert.deepStrictEqual(lead, { n: 1, text: 'Building a small robot and answering questions from chat.', old: 0, say: 'Open chat with @featcarol', anyone: false }, `${width}: one Right now line, a neutral chat link, no second Now line`);
+            assert.deepStrictEqual(lead, { n: 1, text: 'Building a small robot and answering questions from chat.', old: 0, say: 'Open chat with Feat Carol', anyone: false }, `${width}: one Right now line, a neutral chat link, no second Now line`);
 
             // 2. The next poll brings the last lines from the stubbed source.
             chatPhase = 1;
