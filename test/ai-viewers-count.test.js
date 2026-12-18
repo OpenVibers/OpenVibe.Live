@@ -730,6 +730,59 @@ const path = require('path');
         }
     }
 
+    // A failed overlapping owner settings save must not cancel the moderator mute's worker update: once the
+    // overlapping write settles (even without its own applyConfigForUser), the command reconciles the persisted mute.
+    {
+        const sid = 9619;
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+            OVERRIDING SYSTEM VALUE VALUES (?, 950, ?, 'AI viewers failed owner save reconcile', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(sid, ch.id);
+        engine.channelControl.delete(950);
+        runtime = { paused: false, muted: [] };
+        const prevGet = settingsMod.getSettings, prevUpdate = settingsMod.updateSettings, prevRoster = roster.ensureRoster;
+        db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+        db.getLiveStreamsByUserId = async () => [];
+        roster.ensureRoster = async () => bots.slice(0, 2);
+        const w = mkWorker(sid, bots.slice(0, 2));
+        engine.workers.set(sid, w);
+        await engine._syncAiViewerCount(w);
+        const baseGet = async () => ({ runtime: { paused: !!runtime.paused, muted: [...(runtime.muted || [])] }, slots: {}, roster_size: 2 });
+        let holdFresh = false, releaseFresh = null, freshSnap = null;
+        settingsMod.getSettings = async () => {
+            const snap = await baseGet();
+            if (holdFresh) {
+                holdFresh = false;
+                freshSnap = snap;
+                return await new Promise((resolve) => { releaseFresh = () => resolve(freshSnap); });
+            }
+            return snap;
+        };
+        settingsMod.updateSettings = async (_id, patch) => {
+            runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [...((patch.runtime && patch.runtime.muted) || [])] };
+            holdFresh = true;
+        };
+        try {
+            const muting = engine.onModCommand(950, sid, ['mute', '@bot2'], {});
+            for (let i = 0; i < 50 && !releaseFresh; i++) await new Promise((r) => setImmediate(r));
+            assert.ok(releaseFresh, 'the mute post-commit read is held');
+            assert.deepStrictEqual(runtime.muted, ['bot2'], 'storage records the mute');
+            // A newer owner settings write starts and then fails (route finally ends the write, no applyConfigForUser).
+            engine.beginSettingsWrite(950);
+            holdFresh = false;
+            releaseFresh();
+            for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r));
+            assert.deepStrictEqual(engine.activeBots(w).map((x) => x.username), ['bot1', 'bot2'], 'the command waits for the overlapping writer to settle');
+            engine.endSettingsWrite(950);
+            await muting;
+            assert.deepStrictEqual(w.settings.runtime.muted, ['bot2'], 'the persisted mute reaches the worker after the failed save settles');
+            assert.deepStrictEqual(engine.activeBots(w).map((x) => x.username), ['bot1'], 'only bot1 remains active');
+            const r = await db.get('SELECT ai_viewer_count FROM streams WHERE id = ?', [sid]);
+            assert.strictEqual(Number(r.ai_viewer_count), 1, 'the reconciled active count is saved');
+        } finally {
+            settingsMod.getSettings = prevGet; settingsMod.updateSettings = prevUpdate; roster.ensureRoster = prevRoster;
+            engine.workers.delete(sid); engine.channelControl.delete(950);
+        }
+    }
+
     // An old worker generation cannot overwrite the current worker's count or leave a bogus peak.
     const oldWorker = mkWorker(9608, bots.slice(0, 2)); oldWorker.generation = 1;
     const currentWorker = mkWorker(9608, bots.slice(0, 1)); currentWorker.generation = 2;

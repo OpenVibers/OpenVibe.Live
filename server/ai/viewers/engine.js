@@ -478,7 +478,16 @@ class AiViewersEngineV3 {
         const c = this._control(Number(userId));
         if (c.writing > 0) c.writing--;
         c.written = (c.written || 0) + 1;
+        if ((c.writing || 0) === 0 && Array.isArray(c.writeWaiters) && c.writeWaiters.length) {
+            for (const resolve of c.writeWaiters.splice(0)) resolve();
+        }
         return c.written;
+    }
+    /** Resolves once no settings write is in flight (including a write that fails and ends in finally). */
+    _whenWritesSettle(userId) {
+        const c = this._control(Number(userId));
+        if ((c.writing || 0) === 0) return Promise.resolve();
+        return new Promise((resolve) => { (c.writeWaiters || (c.writeWaiters = [])).push(resolve); });
     }
     /** A settings write completed outside the command queue: bump the shared revision. */
     noteSettingsWrite(userId) {
@@ -580,8 +589,14 @@ class AiViewersEngineV3 {
                     const ownStateWins = isPauseState && ctrlNow.seq === controlSeq;
                     // Fence the post-commit snapshot and its worker update on the same revision as every settings
                     // write: a newer owner save or command whose write started/completed while this read was in
-                    // flight owns the workers; applying this older view would reactivate muted bots.
-                    if (!this._settingsStable(channelUserId, myRev)) return;
+                    // flight owns the workers; applying this older view would reactivate muted bots. Reconcile
+                    // once the overlapping writer settles, because a failed owner save never calls applyConfigForUser
+                    // and this command's successful persisted mute must still reach the workers.
+                    if (!this._settingsStable(channelUserId, myRev)) {
+                        await this._whenWritesSettle(channelUserId);
+                        await this.applyConfigForUser(channelUserId).catch(() => {});
+                        return;
+                    }
                     if (ownStateWins) ctrlNow.paused = !!runtime.paused;
                     const pausedValue = ownStateWins ? !!runtime.paused : this._pausedNow(channelUserId, fresh);
                     const freshSettings = pausedValue && !(fresh.runtime && fresh.runtime.paused)
