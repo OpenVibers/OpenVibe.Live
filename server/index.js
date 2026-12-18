@@ -904,6 +904,8 @@ const searchMedia = require('./events/search-media-documents');
 app.use('/api/vods', searchMedia.afterChange('vod'), vodRoutes);
 app.use('/api/clips', searchMedia.afterChange('clip'), clipRoutes);
 app.use('/api/v1/views', require('./media-proxy/view-counts').createViewCounts());
+// What this server accepts and serves (streaming.capabilities@1): ingest kinds, playback techs, codecs. Public, the same for all.
+app.get('/api/v1/streaming/capabilities', require('./streaming/capabilities').route);
 app.use('/api/chat-ai', require('./ai/chat-ai-routes'));
 app.use('/api/rundown', require('./rundown/routes'));        // what streamers talked about, written up (docs/rundown.md)
 app.use('/api/today', require('./today/routes').createTodayRoutes());   // a channel's schedule, read from OpenVibe.Today

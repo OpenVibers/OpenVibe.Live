@@ -67,6 +67,24 @@ How a slot goes live depends on its `streaming_method`.
 - A stream whose broadcaster drops stays live for five minutes, so a phone that loses signal comes back to the same
   stream.
 
+## What this server accepts
+
+`GET /api/v1/streaming/capabilities` answers, without signing in, what Live takes in and what a stream can be played as
+(`streaming.capabilities@1` in openvibe-contracts):
+
+- `ingest`: `webrtc` (Go live in the browser), `whip` (with `enabled` saying whether it is switched on), `rtmp` (with
+  the public ingest URL) and `jsmpeg` (ffmpeg's MPEG-1 pushed to the relay). Each has its codecs.
+- `egress`: `webrtc` (realtime), `mse` (RTMP's FLV, low latency) and `jsmpeg` (low latency, no seeking). A live stream's
+  own choices, best first, are in its `playback` (`streaming.offer@1`) on the channel and stream endpoints.
+- `transcode`: `allowed: false`. Live passes WebRTC through and remuxes RTMP; it does not re-encode.
+
+```json
+{ "service": "live",
+  "ingest": [{ "kind": "rtmp", "codecs": ["h264", "aac"], "url": "rtmp://ingest.openvibe.live/live", "enabled": true }, …],
+  "egress": [{ "tech": "webrtc", "codecs": ["opus", "vp8", "h264"], "latency_class": "realtime", "enabled": true }, …],
+  "transcode": { "allowed": false, "targets": [] } }
+```
+
 ## Errors
 
 Errors come back as `{ "error": "…" }` in plain words:
