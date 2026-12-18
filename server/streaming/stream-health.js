@@ -143,33 +143,59 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
         netCounts[n] = (netCounts[n] || 0) + 1;
     }
     const knownNets = Object.entries(netCounts).filter(([n]) => n !== 'unknown');
-    // Interruptions between recording parts (a broadcast restarted/resumed as another part): count, total and longest,
-    // with the cause when a server reconnect overlaps the break.
+    // Interruptions between recording parts (a broadcast restarted/resumed as another part): count, total and longest.
+    // Coverage uses the furthest end reached so far (overlapping parts are continuous). Causes come from a reconnect
+    // overlapping the gap or a recorded reason we understand; an unproven gap stays `unknown`, never a guessed restart.
     const numOrNull = (v) => { const n = v == null || v === '' ? null : Number(v); return Number.isFinite(n) ? n : null; };
+    const startMs = stream && stream.started_at
+        ? Date.parse(String(stream.started_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(stream.started_at)) ? '' : 'Z'))
+        : NaN;
+    const dropBack = (d) => {
+        const back = numOrNull(d.at);
+        if (back != null) return back;
+        if (d._atMs != null && Number.isFinite(startMs)) return (Number(d._atMs) - startMs) / 1000;
+        return null;
+    };
+    const causeFromWhy = (why) => {
+        if (!why) return 'unknown';
+        const w = String(why).toLowerCase();
+        if (/microphone|camera/.test(w)) return 'source';
+        if (/re-produced video|new transport/.test(w)) return 'transport';
+        if (/reconnect|network|wifi|wi-fi|mobile|signal/.test(w)) return 'network';
+        if (/restart|crash|deploy/.test(w)) return 'restart';
+        if (/\baway\b/.test(w)) return 'away';
+        return 'unknown';
+    };
     const partsAt = (Array.isArray(parts) ? parts : [])
-        .map((p) => ({ at: numOrNull(p && p.at), end: numOrNull(p && p.end), why: cleanText(p && p.why, 60) }))
+        .map((p) => ({ at: numOrNull(p && p.at), end: numOrNull(p && p.end), why: cleanText(p && p.why, 140) }))
         .filter((p) => p.at != null)
         .sort((a, b) => a.at - b.at);
     const breaks = [];
-    for (let i = 0; i < partsAt.length - 1; i++) {
-        const prev = partsAt[i], next = partsAt[i + 1];
-        if (prev.end == null || next.at <= prev.end) continue;
-        const gap_s = Math.round((next.at - prev.end) * 10) / 10;
-        if (!(gap_s > 0)) continue;
-        let cause = 'restart', network = 'unknown';
-        const hit = drops.find((d) => {
-            const back = numOrNull(d.at);
-            if (back == null) return false;
-            const left = back - Math.max(0, Number(d.gap_s) || 0);
-            return left <= next.at + 2 && back >= prev.end - 2;
-        });
-        if (hit) {
-            cause = 'network';
-            if (NETWORKS.has(hit.network) && hit.network !== 'unknown') network = hit.network;
+    let coveredEnd = null;
+    for (const part of partsAt) {
+        if (coveredEnd == null) { coveredEnd = part.end; continue; }
+        if (part.at > coveredEnd) {
+            const gap_s = Math.round((part.at - coveredEnd) * 10) / 10;
+            if (gap_s > 0) {
+                let cause = null, network = 'unknown';
+                const hit = drops.find((d) => {
+                    const back = dropBack(d);
+                    if (back == null) return false;
+                    const left = back - Math.max(0, Number(d.gap_s) || 0);
+                    return left <= part.at + 2 && back >= coveredEnd - 2;
+                });
+                if (hit) {
+                    cause = 'network';
+                    if (NETWORKS.has(hit.network) && hit.network !== 'unknown') network = hit.network;
+                } else cause = causeFromWhy(part.why);
+                breaks.push({ from_s: coveredEnd, to_s: part.at, gap_s, cause, ...(part.why ? { why: part.why } : {}), ...(network !== 'unknown' ? { network } : {}) });
+            }
+            coveredEnd = part.end;
+        } else if (part.end != null) {
+            coveredEnd = Math.max(coveredEnd, part.end);
         }
-        breaks.push({ from_s: prev.end, to_s: next.at, gap_s, cause, ...(network !== 'unknown' ? { network } : {}) });
     }
-    const causeCounts = { restart: 0, network: 0, away: 0 };
+    const causeCounts = { restart: 0, network: 0, away: 0, source: 0, transport: 0, unknown: 0 };
     for (const b of breaks) causeCounts[b.cause] = (causeCounts[b.cause] || 0) + 1;
     const breaksTotal = Math.round(breaks.reduce((n, b) => n + b.gap_s, 0) * 10) / 10;
     const breaksLongest = breaks.reduce((m, b) => Math.max(m, b.gap_s), 0);
@@ -190,7 +216,10 @@ function summarize(stream, { reconnects = [], shapes = [], events = [], parts = 
         const causeBits = [];
         if (causeCounts.network) causeBits.push(`${causeCounts.network} on network`);
         if (causeCounts.restart) causeBits.push(`${causeCounts.restart} on a recording restart`);
+        if (causeCounts.source) causeBits.push(`${causeCounts.source} on a source change`);
+        if (causeCounts.transport) causeBits.push(`${causeCounts.transport} on a new transport`);
         if (causeCounts.away) causeBits.push(`${causeCounts.away} while away`);
+        if (causeCounts.unknown) causeBits.push(`${causeCounts.unknown} with an unknown cause`);
         if (causeBits.length) text += ` · ${causeBits.join(', ')}`;
         lines.push(text);
     }

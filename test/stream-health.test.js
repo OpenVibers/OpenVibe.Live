@@ -69,23 +69,42 @@ assert.strictEqual(s.tip, null);
 // Shapes fill in an orientation turn when the client sent no orientation event.
 s = health.summarize(stream, { shapes: [{ at: 10, width: 1080, height: 1920 }, { at: 20, width: 1920, height: 1080 }] });
 assert.ok(s.lines.some((l) => /^Turned landscape at 20:00/.test(l)), JSON.stringify(s.lines));
-// Interruptions between recording parts (a broadcast resumed/restarted as another part): count, length and causes.
+// Interruptions between recording parts: count, length and causes. Coverage is the furthest end reached, so
+// overlapping parts are continuous; an unproven gap is unknown and a recorded reason is mapped (source change).
 s = health.summarize(stream, {
-    parts: [{ at: 0, end: 100 }, { at: 125, end: 200 }, { at: 205, end: 300 }],
-    reconnects: [{ at: 205, gap_s: 20 }],
-});
-assert.deepStrictEqual(s.interruptions, {
-    count: 2, total_s: 30, longest_s: 25, causes: { restart: 1, network: 1, away: 0 },
-    breaks: [
-        { from_s: 100, to_s: 125, gap_s: 25, cause: 'restart' },
-        { from_s: 200, to_s: 205, gap_s: 5, cause: 'network' },
+    parts: [
+        { at: 0, end: 150 }, { at: 100, end: 115 }, { at: 145, end: 200 },
+        { at: 230, end: 260, why: 'a microphone arrived while the recording had no live one' },
     ],
 });
-assert.ok(s.lines.includes('Interrupted 2 times between parts · total 30 s · longest 25 s · 1 on network, 1 on a recording restart'), JSON.stringify(s.lines));
+assert.deepStrictEqual(s.interruptions, {
+    count: 1, total_s: 30, longest_s: 30,
+    causes: { restart: 0, network: 0, away: 0, source: 1, transport: 0, unknown: 0 },
+    breaks: [
+        { from_s: 200, to_s: 230, gap_s: 30, cause: 'source', why: 'a microphone arrived while the recording had no live one' },
+    ],
+}, 'overlapping rows are continuous and the recorded why maps to a cause');
+assert.ok(s.lines.includes('Interrupted 1 time between parts · total 30 s · longest 30 s · 1 on a source change'), JSON.stringify(s.lines));
 assert.strictEqual(s.has_data, true);
+
+// A Wi-Fi dropout with only a browser reconnect event (no server reconnect rows) is a network interruption, not a
+// restart; a gap with no overlapping reconnect and no recorded why stays unknown.
+s = health.summarize(stream, {
+    parts: [{ at: 0, end: 100 }, { at: 125, end: 200 }, { at: 230, end: 300 }],
+    events: [{ kind: 'reconnect', gap_s: 25, network: 'mobile', timestamp: isoAt(20, 2) }],
+});
+assert.deepStrictEqual(s.interruptions.breaks, [
+    { from_s: 100, to_s: 125, gap_s: 25, cause: 'network', network: 'mobile' },
+    { from_s: 200, to_s: 230, gap_s: 30, cause: 'unknown' },
+]);
+assert.deepStrictEqual(s.interruptions.causes, { restart: 0, network: 1, away: 0, source: 0, transport: 0, unknown: 1 });
+assert.ok(s.lines.some((l) => l.includes('1 on network, 1 with an unknown cause')), JSON.stringify(s.lines));
 // A single-part stream has no inter-part interruptions and no extra line.
 s = health.summarize(stream, { parts: [{ at: 0, end: 100 }] });
-assert.deepStrictEqual(s.interruptions, { count: 0, total_s: 0, longest_s: 0, causes: { restart: 0, network: 0, away: 0 }, breaks: [] });
+assert.deepStrictEqual(s.interruptions, {
+    count: 0, total_s: 0, longest_s: 0,
+    causes: { restart: 0, network: 0, away: 0, source: 0, transport: 0, unknown: 0 }, breaks: [],
+});
 assert.deepStrictEqual(s.lines, []);
 // No facts: hidden.
 s = health.summarize(stream, {});
