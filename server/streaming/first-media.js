@@ -17,6 +17,7 @@
  * publisher is made, and ends by itself.
  */
 const db = require('../db/database');
+const { subscribeInboundMediaPayload } = require('./rtp-trace');
 
 // Streams this process has already noted: nothing to watch for them again.
 const noted = new Set();
@@ -27,10 +28,6 @@ const sfuProbes = new Map();
 const RESIDUAL_PROBE_MS = 2500;
 const MAX_NOTED = 4096;
 const RETRY_MS = [250, 1000];
-
-// Padding-only RTP packets (bandwidth probing, keep-alive) carry this payload type (libwebrtc and most encoders):
-// they are not picture or sound.
-const PADDING_PAYLOAD_TYPE = 127;
 
 // RTMP publishers being watched: session id → { id, sent, session, ... }. 'id' is the stream the watch is for (0 until
 // rtmp-server.js has resolved it), 'sent' what the session has shown so far.
@@ -90,32 +87,20 @@ function watchSfuProducer(roomId, producer) {
     let stopped = false;
     if (!sfuProbes.has(id)) sfuProbes.set(id, new Set());
     const probes = sfuProbes.get(id);
-    const onTrace = (ev) => {
-        if (stopped || ev?.type !== 'rtp' || ev.direction !== 'in') return;
-        const packet = ev.info?.rtpPacket;
-        if (!packet || packet.payloadType === PADDING_PAYLOAD_TYPE || !(Number(packet.payloadSize) > 0)) return;
-        stop();
-        void note(id);
-    };
+    let release;
     const stop = () => {
         if (stopped) return;
         stopped = true;
         probes.delete(stop);
         if (!probes.size) sfuProbes.delete(id);
-        producer.off?.('trace', onTrace);
-        producer.off?.('transportclose', stop);
-        producer.observer?.off?.('close', stop);
-        if (!producer.closed) {
-            try { Promise.resolve(producer.enableTraceEvent([])).catch(() => {}); }
-            catch { /* closed meanwhile */ }
-        }
+        release?.();
     };
     probes.add(stop);
-    producer.on('trace', onTrace);
-    producer.once?.('transportclose', stop);
-    producer.observer?.once?.('close', stop);
-    try { Promise.resolve(producer.enableTraceEvent(['rtp'])).catch(stop); }
-    catch { stop(); }
+    release = subscribeInboundMediaPayload(producer, () => {
+        if (stopped) return;
+        stop();
+        void note(id);
+    }, { onStop: stop });
     return stop;
 }
 

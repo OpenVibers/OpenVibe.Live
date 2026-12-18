@@ -14,6 +14,7 @@ console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 
 const db = require('../server/db/database');
 const first = require('../server/streaming/first-media');
+const { subscribeInboundMediaPayload } = require('../server/streaming/rtp-trace');
 const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
 const { summarizeHistory } = require('../server/home/recent-facts');
 const http = require('http');
@@ -155,6 +156,8 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     const sibling = producer();
     first.watchSfuProducer(`stream-${d}`, quick);
     first.watchSfuProducer(`stream-${d}`, sibling);
+    let recorderPackets = 0;
+    const releaseRecorder = subscribeInboundMediaPayload(quick, () => recorderPackets++);
     assert.deepStrictEqual(quick.asked[0], ['rtp']);
     assert.deepStrictEqual(sibling.asked[0], ['rtp']);
     const trace = (type, direction, rtpPacket) => quick.emit('trace', { type, direction, info: { rtpPacket } });
@@ -166,12 +169,18 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     await sleep(20);
     assert.strictEqual(await seenAt(d), null, 'empty ordinary RTP, padding, missing payload and outbound traces are not media');
     trace('rtp', 'in', { payloadType: 96, size: 1200n, payloadSize: 1180n });
+    assert.ok(await waitFor(() => seenAt(d)), 'the first packet containing media is seen');
+    assert.strictEqual(polls, 0, 'without polling aggregate bytes');
+    assert.strictEqual(quick.listenerCount('trace'), 1, 'the first-media release leaves the recorder observer active');
+    assert.deepStrictEqual(quick.asked, [['rtp']], 'first-media never disables the worker trace needed by the recorder');
+    trace('rtp', 'in', { payloadType: 96, size: 1200n, payloadSize: 1180n });
+    assert.strictEqual(recorderPackets, 2, 'the recorder receives a second packet after first-media completed');
+    releaseRecorder();
+    await Promise.resolve();
+    assert.deepStrictEqual(quick.asked[1], [], 'native tracing stops after the last subscriber releases');
     quick.closed = true;
     quick.observer.emit('close');
-    assert.ok(await waitFor(() => seenAt(d)), 'the first packet containing media is seen before a quick disconnect');
-    assert.strictEqual(polls, 0, 'without polling aggregate bytes');
     assert.strictEqual(quick.listenerCount('trace'), 0);
-    assert.deepStrictEqual(quick.asked[1], [], 'no further packet reports asked for');
     assert.strictEqual(sibling.listenerCount('trace'), 0, 'a successful stamp stops the silent sibling too');
     assert.deepStrictEqual(sibling.asked[1], [], 'the silent sibling releases native trace');
 
@@ -181,6 +190,8 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     first.watchSfuProducer(`stream-${stampedElsewhere}`, lateCam);
     assert.strictEqual(await db.noteStreamMedia(stampedElsewhere), true);
     assert.strictEqual(await first.note(stampedElsewhere), false, 'the other process won the stamp');
+    assert.ok(await waitFor(() => !lateMic.listenerCount('trace') && !lateCam.listenerCount('trace')),
+        'the last native leases drain after the idempotent stamp');
     for (const p of [lateMic, lateCam]) {
         assert.strictEqual(p.listenerCount('trace'), 0, 'an idempotent stamp also stops both producers');
         assert.deepStrictEqual(p.asked[1], []);
@@ -431,7 +442,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
     assert.ok(doneSrc.indexOf('noteRtmpSession(id)') >= 0 && doneSrc.indexOf('noteRtmpSession(id)') < doneSrc.indexOf('if (info)'), 'the last look is made for every publisher, with or without an entry for its key');
-    assert.ok(read('server/streaming/first-media.js').includes("producer.enableTraceEvent(['rtp'])"), 'the SFU watch asks for each packet');
+    assert.ok(read('server/streaming/first-media.js').includes('subscribeInboundMediaPayload(producer,'), 'the SFU watch uses the shared native subscription');
     const mirrorSrc = read('server/openre/mirror.js');
     const mirrorStart = mirrorSrc.slice(mirrorSrc.indexOf("ON CONFLICT(session_id) DO UPDATE SET stream_id"));
     assert.ok(mirrorStart.indexOf("require('../streaming/first-media').note(streamId)") > mirrorStart.indexOf('after: async () => {'), 'only stamp after commit');
