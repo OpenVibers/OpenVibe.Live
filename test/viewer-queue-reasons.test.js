@@ -12,7 +12,7 @@
  *   - a studio's producers seconds old, still connecting: connecting (it used to say nothing at all);
  *   - a WHIP session seconds old: connecting, with the words for a live source that is not a studio;
  *   - producers that are really stale: source-unavailable, never a queue (unchanged);
- *   - every watch-queued the server sends carries a reason, and the player heads the no-source one "Not live right now".
+ *   - every watch-queued the server sends carries a reason, and the real message handler, run with and without the server words, heads the no-source one "Not live right now" and never puts a line saying the stream is live under it.
  *
  *   node test/viewer-queue-reasons.test.js
  */
@@ -30,6 +30,8 @@ const streamId = 9200;
 const roomId = 'stream-' + streamId;
 const NL = String.fromCharCode(10);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// What the server says when nobody is sending, and what the player says for that reason when the server says nothing.
+const NO_SOURCE = 'This stream shows as live, but nobody is sending to it right now. It starts playing as soon as the streamer does.';
 const fakeSocket = () => {
     const sent = [];
     return { readyState: OPEN, bufferedAmount: 0, sent, send: (m) => sent.push(JSON.parse(m)), ping() {}, close() { this.readyState = 3; } };
@@ -131,33 +133,57 @@ const sfuRoom = (entries) => {
         assert.deepStrictEqual(reasons.sort(), ['awaiting_broadcaster', 'connecting', 'sfu_error', 'warming_up'], 'the four reasons a viewer can be queued');
         console.log('✅ every watch-queued carries one of four reasons');
 
-        // ── 7. What the player shows for each (the real expressions from the page, evaluated) ──
+        // ── 7. What the player shows for each (the real signaling message handler, with and without the server words) ──
         const player = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'stream-player.js'), 'utf8');
-        const start = player.indexOf("case 'watch-queued':");
-        assert.ok(start > 0, 'the player handles watch-queued');
-        const text = player.slice(start, player.indexOf("case 'sfu-source-moved':", start))
-            .split(NL).filter((line) => !line.trim().startsWith('//')).join(NL);
-        const between = (from, to) => {
-            const i = text.indexOf(from);
-            const j = text.indexOf(to, i);
-            assert.ok(i >= 0 && j > i, 'found ' + from);
-            return text.slice(i + from.length, j).trim().replace(/,$/, '');
+        const start = player.indexOf('ws.onmessage = async (e) => {');
+        const end = player.indexOf('ws.onerror =', start);
+        assert.ok(start > 0 && end > start, 'the player has its signaling message handler');
+        const handlerSource = player.slice(start, end).trim();
+        assert.ok(handlerSource.startsWith('ws.onmessage = async (e) => {') && handlerSource.endsWith('};'), 'the whole handler, from its assignment to its closing brace');
+        assert.ok(handlerSource.includes("case 'watch-queued':"), 'and it handles watch-queued');
+        // The real handler, with the module names its queue case touches replaced by recorders.
+        const runHandler = async (msg) => {
+            const seen = [];
+            const cleared = [];
+            const env = {
+                console: { log: () => {}, warn: () => {}, error: (...a) => seen.push([String(a[0]), a[1] && a[1].message]) },
+                _updateStatus: (title, opts) => seen.push([title, opts]),
+                _watchOfferTimer: 77,
+                _rewatchCount: 3,
+                clearTimeout: (id) => cleared.push(id),
+            };
+            const made = new Function(...Object.keys(env), 'const ws = {}; ' + handlerSource + ' return { onmessage: ws.onmessage, state: () => ({ rewatch: _rewatchCount, timer: _watchOfferTimer }) };')(...Object.values(env));
+            await made.onmessage({ data: JSON.stringify(msg) });
+            return { seen, cleared, ...made.state() };
         };
-        const notLiveFor = new Function('msg', 'return (' + between('const notLive = ', ';') + ');');
-        const titleFor = new Function('msg', 'notLive', 'return (' + between('_updateStatus(', ', {') + ');');
-        const detailFor = new Function('msg', 'return (' + between('detail:', 'hint:') + ');');
-        const hintFor = new Function('msg', 'notLive', 'return (' + between('hint:', 'showDiagnostics:') + ');');
+        const WARMING = 'The stream is live, but the viewer path is still warming up and waiting for usable media.';
+        const NOT_LIVE_HINT = 'The page keeps checking, and plays the stream as soon as the streamer starts sending.';
+        const WARMING_HINT = 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.';
+        assert.strictEqual(queued(a)[0].detail, NO_SOURCE, 'the server words for no source are the words the player falls back to');
+
+        // No source and no words from the server: the heading and the line under it must agree.
+        let r = await runHandler({ type: 'watch-queued', reason: 'awaiting_broadcaster' });
+        assert.deepStrictEqual(r.seen.map((s) => s[0]), ['Not live right now'], 'no error, one status');
+        assert.strictEqual(r.seen[0][1].detail, NO_SOURCE, 'a no-source frame with no detail says nobody is sending');
+        assert.ok(!/stream is live/i.test(r.seen[0][1].detail), 'and never that the stream is live');
+        assert.deepStrictEqual([r.seen[0][1].phase, r.seen[0][1].hint, r.seen[0][1].showDiagnostics], ['queue', NOT_LIVE_HINT, true]);
+        assert.deepStrictEqual(r.cleared, [77], 'the watch timeout is stopped');
+        assert.deepStrictEqual([r.timer, r.rewatch], [null, 0], 'and the rewatch count starts again');
+
+        // No source with the server words: they are shown as they are. An empty detail is no detail.
+        r = await runHandler({ type: 'watch-queued', reason: 'awaiting_broadcaster', detail: 'words from the server' });
+        assert.deepStrictEqual([r.seen[0][0], r.seen[0][1].detail, r.seen[0][1].hint], ['Not live right now', 'words from the server', NOT_LIVE_HINT]);
+        r = await runHandler({ type: 'watch-queued', reason: 'awaiting_broadcaster', detail: '' });
+        assert.strictEqual(r.seen[0][1].detail, NO_SOURCE, 'an empty detail is no detail');
+
+        // Every other reason: still waiting for the stream, and without words the warm-up line.
         for (const reason of ['warming_up', 'connecting', 'sfu_error', undefined]) {
-            assert.strictEqual(notLiveFor({ reason }), false, String(reason) + ': not a claim that the stream is not live');
+            r = await runHandler({ type: 'watch-queued', reason });
+            assert.deepStrictEqual([r.seen[0][0], r.seen[0][1].detail, r.seen[0][1].hint], ['Waiting for the stream', WARMING, WARMING_HINT], String(reason));
         }
-        assert.strictEqual(notLiveFor({ reason: 'awaiting_broadcaster' }), true);
-        assert.strictEqual(titleFor({}, notLiveFor({ reason: 'awaiting_broadcaster' })), 'Not live right now');
-        assert.strictEqual(titleFor({}, notLiveFor({ reason: 'connecting' })), 'Waiting for the stream');
-        assert.strictEqual(detailFor({ detail: 'the words the server sent' }), 'the words the server sent', 'the server says why, in its own words');
-        assert.strictEqual(detailFor({}), 'The stream is live, but the viewer path is still warming up and waiting for usable media.');
-        assert.match(hintFor({}, true), /as soon as the streamer starts sending/);
-        assert.strictEqual(hintFor({}, false), 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.');
-        console.log('✅ the player heads the no-source queue "Not live right now" and shows the server words otherwise');
+        r = await runHandler({ type: 'watch-queued', reason: 'connecting', detail: 'The studio is still connecting to the server. This viewer gets the picture as soon as it is.' });
+        assert.deepStrictEqual([r.seen[0][0], r.seen[0][1].detail], ['Waiting for the stream', 'The studio is still connecting to the server. This viewer gets the picture as soon as it is.']);
+        console.log('✅ the real message handler: not live only for no source, and never under a line that says the stream is live');
 
         for (const ws of [a, b, c, d, e]) server.handleDisconnect(ws);
     } finally {

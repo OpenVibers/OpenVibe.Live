@@ -1884,9 +1884,14 @@ async function initWebRTC(stream) {
                         _rewatchCount = 0;
                         // Nobody is sending to the stream: whatever the page says, it is not really live.
                         const notLive = msg.reason === 'awaiting_broadcaster';
+                        // A no-source frame that carries no words of its own must not fall back to the stream-is-live
+                        // line under the Not-live heading (12-17): it says what the server says for that reason.
+                        const queueFallback = notLive
+                            ? 'This stream shows as live, but nobody is sending to it right now. It starts playing as soon as the streamer does.'
+                            : 'The stream is live, but the viewer path is still warming up and waiting for usable media.';
                         _updateStatus(notLive ? 'Not live right now' : 'Waiting for the stream', {
                             phase: 'queue',
-                            detail: msg.detail || 'The stream is live, but the viewer path is still warming up and waiting for usable media.',
+                            detail: msg.detail || queueFallback,
                             hint: notLive
                                 ? 'The page keeps checking, and plays the stream as soon as the streamer starts sending.'
                                 : 'If this takes a while, the broadcaster may still be establishing the SFU publish transport or the ingest may be unhealthy.',
