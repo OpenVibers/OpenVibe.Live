@@ -20,7 +20,7 @@ const h = require('openvibe-shared/browser-harness');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('home-featured-chat-chrome: skipped (no Chrome)'); process.exit(0); }
 const crawl = require('./security-crawl');
 
-let calls = 0;
+let calls = 0, chatPhase = 0, phaseCalls = 0;
 const M = (id, name, color, badges, text) => ({ id, name, color, badges, text, timestamp: '2026-12-17T10:00:00.000Z' });
 const LONG_NAME = 'anon2172100000000000000000000000';
 const NEWEST_NAME = 'anon2172199999999999999999999999';
@@ -60,15 +60,19 @@ const SEED = `(async () => {
         assert.strictEqual(featured.status, 200, featured.text.slice(0, 300));
         const featuredJson = JSON.parse(featured.text);
         assert.strictEqual(Number(featuredJson.stream && featuredJson.stream.id), seeded.streamId, 'the real featured API picks the seeded live stream');
-        // Fixture chat on the real endpoint: call 1 empty, call 2 the last six, later calls one fresh line.
+        // Fixture chat on the real endpoint, by phase, not by call count (12-18: on a phone the card can be on screen at
+        // load, so its first polls come before the test scrolls to it): empty until the empty state is checked, then the
+        // last six once, then one fresh line.
         const featuredChat = require('../server/home/featured-chat');
         featuredChat.recent = async () => {
             calls += 1;
-            return { available: true, messages: calls <= 1 ? [] : calls === 2 ? FIRST.slice(0, 6) : FIRST.slice(1) };
+            if (chatPhase === 0) return { available: true, messages: [] };
+            phaseCalls += 1;
+            return { available: true, messages: phaseCalls === 1 ? FIRST.slice(0, 6) : FIRST.slice(1) };
         };
 
         for (const width of [1280, 390]) {
-            calls = 0;
+            calls = 0; chatPhase = 0; phaseCalls = 0;
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height: width <= 860 ? 1100 : 900 });
             await p.goto(`${srv.base}/`, { maxMs: 20000 });
@@ -91,6 +95,7 @@ const SEED = `(async () => {
             assert.strictEqual(await p.evaluate("!!document.querySelector('.hf-livechat-now-v') && document.querySelector('.hf-livechat-now-v').textContent"), 'Building a small robot and answering questions from chat.', `${width}: Now line over the chat`);
 
             // 2. The next 5 s poll brings the last lines from the stubbed source.
+            chatPhase = 1;
             await h.eventually(async () => {
                 const n = await p.evaluate("document.querySelectorAll('.hf-chat-line').length");
                 assert.strictEqual(n, 6, `${width}: six lines fetched (got ${n})`);
