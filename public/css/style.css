@@ -294,9 +294,9 @@ body.ov-nav-overlay .navbar.ovnav-top {
    BUTTONS
    ═══════════════════════════════════════════════════════════════ */
 .btn {
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     padding: 8px 16px; border-radius: var(--radius);
-    font-size: 0.9rem; font-weight: 500;
+    font-size: 0.9rem; font-weight: 500; line-height: 1.2; text-align: center;
     border: 1px solid transparent; transition: all var(--ov-dur-2, 0.2s); cursor: pointer;
     box-shadow: 0 6px 18px rgba(0,0,0,0.14);
 }
