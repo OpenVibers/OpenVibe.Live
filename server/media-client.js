@@ -29,6 +29,8 @@ const MEDIA_URL = (process.env.MEDIA_URL || 'http://127.0.0.1:4100').replace(/\/
 const MEDIA_PUBLIC_URL = (process.env.MEDIA_PUBLIC_URL || 'https://openvibe.media').replace(/\/+$/, '');
 const MEDIA_APP_ID = process.env.MEDIA_APP_ID || 'live';
 const MEDIA_AUDIENCE = 'openvibe.media';
+const TIMELINE_MAX_JSON_BYTES = 256 * 1024;
+const UTC_TIMELINE_OBJECT_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const API_BASE = `${MEDIA_URL}/api/v1/${MEDIA_APP_ID}`;
 const API_V2_BASE = `${MEDIA_URL}/api/v2/${MEDIA_APP_ID}`;   // media jobs (GET /jobs/:id)
@@ -85,6 +87,62 @@ function serviceTokens() {
 
 /** Drop the cached service-token client (tests flip the OAuth env): the next call rebuilds it. */
 function _reset() { tokens = null; sharedReads.clear(); botViewsSeen.clear(); }
+
+/** Resolve a Live broadcast's existing Media recording, then read that canonical object's timeline. */
+async function getUtcTimeline(id, { actingUser = null, timeoutMs = 1500 } = {}) {
+    if (MEDIA_APP_ID !== 'live' || !Number.isSafeInteger(id) || id <= 0 ||
+        (actingUser !== null && (!Number.isSafeInteger(actingUser) || actingUser <= 0))) {
+        throw new MediaApiError('Invalid Live timeline target', 404);
+    }
+    const controller = new AbortController();
+    let timer;
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            controller.abort();
+            reject(new MediaApiError('Media timeline timed out', 503));
+        }, timeoutMs);
+    });
+    const run = async () => {
+        const auth = await _authHeader({ actingUser });
+        if (controller.signal.aborted || !auth.Authorization) throw new MediaApiError('Media timeline unavailable', 503);
+        async function get(path) {
+            const res = await fetch(`${MEDIA_URL}${path}`, {
+                headers: { Accept: 'application/json', ...auth }, signal: controller.signal, redirect: 'error',
+            });
+            if (!res.ok) {
+                if (res.body) await res.body.cancel().catch(() => {});
+                throw new MediaApiError('Media timeline unavailable', res.status);
+            }
+            if (!/^application\/json(?:\s*;|$)/i.test(res.headers.get('content-type') || '') || !res.body ||
+                Number(res.headers.get('content-length')) > TIMELINE_MAX_JSON_BYTES) {
+                if (res.body) await res.body.cancel().catch(() => {});
+                throw new MediaApiError('Invalid Media timeline response', 503);
+            }
+            let bytes = 0;
+            const chunks = [];
+            for await (const chunk of res.body) {
+                bytes += chunk.byteLength;
+                if (bytes > TIMELINE_MAX_JSON_BYTES) throw new MediaApiError('Media timeline is too large', 503);
+                chunks.push(Buffer.from(chunk));
+            }
+            return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
+        }
+
+        // The legacy grouping endpoint already maps the Media tenant's own key to a
+        // recording object. Its DTO (parts/signed URLs) is never returned to the viewer.
+        const key = `stream:${id}`;
+        const recording = await get(`/api/v1/live/recordings/${encodeURIComponent(key)}`);
+        if (recording?.key !== key || typeof recording.id !== 'string' || !UTC_TIMELINE_OBJECT_ID.test(recording.id)) {
+            throw new MediaApiError('Invalid Media recording binding', 503);
+        }
+        const objectId = recording.id;
+        // Media authorizes this specific object and contributing recordings against the
+        // same viewer on every request; do not fall back to a stream-id or part-VOD lookup.
+        return { objectId, snapshot: await get(`/v1/timelines/${objectId}`) };
+    };
+    try { return await Promise.race([deadline, run()]); }
+    finally { clearTimeout(timer); }
+}
 
 function _qs(query) {
     if (!query) return '';
@@ -219,9 +277,10 @@ const sharedReads = new Map();   // base + path + query → { at, promise }
 function _forgetSharedReads() { sharedReads.clear(); }
 
 async function request(method, apiPath, opts = {}) {
-    const { query, actingUser, headers, base = API_BASE } = opts;
+    const { query, actingUser, headers, signal, base = API_BASE } = opts;
     if (method !== 'GET') { sharedReads.clear(); return requestNow(method, apiPath, opts); }
-    if (actingUser || (headers && Object.keys(headers).length) || !SHARED_READ.test(apiPath)) return requestNow(method, apiPath, opts);
+    // A caller with its own authority deadline must never reuse or populate a shared read.
+    if (signal || actingUser || (headers && Object.keys(headers).length) || !SHARED_READ.test(apiPath)) return requestNow(method, apiPath, opts);
     const key = `${base}${apiPath}${_qs(query)}`;
     const hit = sharedReads.get(key);
     let promise = hit && Date.now() - hit.at < SHARED_READ_MS ? hit.promise : null;
@@ -239,8 +298,24 @@ async function request(method, apiPath, opts = {}) {
  * Core request helper. `body` may be a plain object (JSON) or FormData (multipart).
  * Returns parsed JSON (or null for empty responses). Throws MediaApiError on !ok.
  */
-async function requestNow(method, apiPath, { body, query, actingUser, headers = {}, timeoutMs = 30000, base = API_BASE } = {}) {
-    const auth = await _authHeader({ actingUser });
+async function requestNow(method, apiPath, { body, query, actingUser, headers = {}, timeoutMs = 30000, signal, base = API_BASE } = {}) {
+    const canceled = () => new MediaApiError(`Media request canceled (${method} ${apiPath})`, 0, null);
+    if (signal?.aborted) throw canceled();
+    let cancelAuth;
+    let auth;
+    try {
+        // Token refresh may be shared with unrelated requests. Stop waiting at this caller's deadline without
+        // canceling the shared refresh, and never start a Media fetch after that deadline.
+        const authorization = _authHeader({ actingUser });
+        auth = signal ? await Promise.race([authorization, new Promise((_, reject) => {
+            cancelAuth = () => reject(canceled());
+            signal.addEventListener('abort', cancelAuth, { once: true });
+            if (signal.aborted) cancelAuth();
+        })]) : await authorization;
+    } finally {
+        if (cancelAuth) signal.removeEventListener('abort', cancelAuth);
+    }
+    if (signal?.aborted) throw canceled();
     const url = `${base}${apiPath}${_qs(query)}`;
     const opts = {
         method,
@@ -256,7 +331,7 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    opts.signal = ctrl.signal;
+    opts.signal = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;
     let res;
     let text = '';
     try {
@@ -269,8 +344,9 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
         // this handler — and whatever request was waiting on it — indefinitely. Consuming the body
         // inside the same guarded region means one deadline covers the whole exchange.
         text = await res.text().catch(() => '');
+        if (opts.signal.aborted) throw canceled();
     } catch (err) {
-        const aborted = err && (err.name === 'AbortError' || ctrl.signal.aborted);
+        const aborted = err && (err.name === 'AbortError' || opts.signal.aborted);
         throw new MediaApiError(
             aborted
                 ? `Media timed out after ${timeoutMs}ms (${method} ${apiPath})`
@@ -349,6 +425,35 @@ async function finalizeVod(vodId, opts = {}) {
 }
 
 /** GET /vods/:id → { id, title, status, duration, playback_url, thumbnail_url, storage_provider, ... } */
+/**
+ * POST /api/v1/objects/access → the current Media object-access decision for exact physical objects, asked as the
+ * forwarded viewer (Authorization) or anonymously. It is Media's generic verified object-access contract, mounted
+ * independently of the transcript API switch; side-effect free: no view count, no thread, no transcript fetch.
+ * Each input is { legacy_ref } or { object_id }; results align with inputs as
+ * { allowed: true, object_id, app_id, kind, legacy_ref } or { allowed: false }.
+ */
+async function transcriptAccess(objects, { authorization = null, viewer = null, timeoutMs = 5000 } = {}) {
+    const list = Array.isArray(objects) ? objects : [];
+    if (!list.length) return [];
+    const auth = typeof authorization === 'string' && authorization.trim() ? authorization.trim() : '';
+    const delegated = typeof viewer === 'string' && /^(user:)?[a-z]{3}_[0-9A-HJKMNP-TV-Z]{26}$/.test(viewer.trim()) ? viewer.trim() : null;
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/json',
+        ...(auth ? { Authorization: auth } : {}), ...(delegated ? { 'X-OV-Viewer-Subject': delegated } : {}) };
+    let res;
+    try {
+        res = await fetch(`${MEDIA_URL}/api/v1/objects/access`, { method: 'POST', headers, body: JSON.stringify({ objects: list }), signal: AbortSignal.timeout(timeoutMs) });
+    } catch (err) {
+        const timeout = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
+        throw new MediaApiError(timeout ? `Media timed out after ${timeoutMs}ms (object access)` : `Media unreachable (object access): ${err && err.message}`, timeout ? 503 : 0, null);
+    }
+    let body = null;
+    const text = await res.text().catch(() => '');
+    if (text) { try { body = JSON.parse(text); } catch { body = null; } }
+    if (!res.ok) throw new MediaApiError('Media object access failed', res.status, body);
+    if (!body || !Array.isArray(body.results) || body.results.length !== list.length) throw new MediaApiError('Media object access gave an invalid answer', 503, body);
+    return body.results;
+}
+
 async function getVod(vodId, opts = {}) {
     return await request('GET', `/vods/${vodId}`, opts);
 }
@@ -550,6 +655,8 @@ async function uploadThumbnail(kind, id, buffer, { contentType = 'image/jpeg' } 
 function vodPlaybackUrl(id) { return `${MEDIA_PUBLIC_URL}/v/${id}`; }
 /** An MP4 recording's DVR while it is written: Media's EVENT playlist over the file itself (no seekable copy). */
 function vodDvrPlaylistUrl(id) { return `${MEDIA_PUBLIC_URL}/v/${id}/dvr.m3u8`; }
+/** The frames index for hover previews (M24; frames-json-format-1217), keyed by Media object id. */
+function vodTimelineUrl(objectId) { return `${MEDIA_PUBLIC_URL}/v1/timelines/${objectId}`; }
 function clipUrl(id) { return `${MEDIA_PUBLIC_URL}/c/${id}`; }
 function pasteScreenshotUrl(slug) { return `${MEDIA_PUBLIC_URL}/p/${encodeURIComponent(slug)}/screenshot`; }
 function thumbUrl(id) { return `${MEDIA_PUBLIC_URL}/t/${id}`; }
@@ -670,10 +777,11 @@ module.exports = {
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
     MediaApiError,
     request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,
+    getUtcTimeline, UTC_TIMELINE_OBJECT_ID,
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
-    getVod, listVods, wholeVideo, updateVod, deleteVod,
+    transcriptAccess, getVod, listVods, wholeVideo, updateVod, deleteVod,
     // recordings
     putRecording, getRecording, closeRecording,
     // clips
@@ -682,5 +790,5 @@ module.exports = {
     uploadFile, getFileMeta, deleteFile, getObject, listObjects,
     uploadThumbnail, generateThumbnail,
     // URL builders
-    vodPlaybackUrl, vodDvrPlaylistUrl, clipUrl, pasteScreenshotUrl, thumbUrl, fileUrl, publicUrl, setPlaybackUrls,
+    vodPlaybackUrl, vodDvrPlaylistUrl, vodTimelineUrl, clipUrl, pasteScreenshotUrl, thumbUrl, fileUrl, publicUrl, setPlaybackUrls,
 };

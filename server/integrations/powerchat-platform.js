@@ -404,6 +404,8 @@ async function sendViewCount(streamerUserId, count) {
 // (slot_powerchat_count_rs_views) in the Broadcast page — those still show on
 // OpenVibe, they just don't count toward the PowerChat chip.
 async function totalViewersForStream(s) {
+    // PowerChat's receiver takes one unlabeled number, so keep it without AI viewers until it can show the AI
+    // breakdown (Task CO review); the OpenVibe UI and API carry the total including AI.
     let total = s.viewer_count || 0;
     const slotId = s.managed_stream_id || null;
     try {

@@ -41,7 +41,7 @@ const CLIP_LOG_SETTING = 'auto_clip_log';   // rolling log of auto-clips (caps +
 let _timer = null;
 let _busy = false;
 
-async function _aiOn() { return !!(ai.isEnabled && await ai.isEnabled() && ai.withinBudget && await ai.withinBudget()); }
+async function _aiOn() { return !!(ai.isEnabled && await ai.isEnabled() && ai.bulkWithinBudget && await ai.bulkWithinBudget()); }
 // A streamer can turn AI Moments off for their channel (channels.ai_derivation_enabled, dashboard
 // Home → AI Moments from my streams): nothing is cut from their streams, live or from VODs.
 async function _derivationOn(userId) { try { return await db.isAiDerivationEnabled(userId); } catch { return true; } }
@@ -376,6 +376,7 @@ async function _isDuplicateAutoClip(vod, offset, desc, title, speech) {
  */
 async function _verifyMoment({ vod, offset, title, desc, lines, evidence }) {
     try {
+        if (!await ai.bulkWithinBudget()) return { verdict: 'failed', why: 'over the bulk AI budget' };
         const l = lines || {};
         const sp = (evidence && evidence.spike) || {};
         const out = await aiService.structured('live.moments.verify', {

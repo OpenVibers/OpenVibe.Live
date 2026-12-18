@@ -65,7 +65,7 @@ for (const ua of Object.values(UA)) {
 assert.ok(devices.includes('_glShowFix(OVCapture.explain(err, permMode, { instead: GL_SCREEN_INSTEAD }))'), 'a failure fills the card\'s fix box');
 // 12-12 (ui-note #615): while the camera cannot be opened, What viewers will get says nothing is ready yet, and stops
 // saying so once it opens (the fix box is cleared with null).
-assert.ok(/function _glShowFix\(fix\) \{\n    _glMarkPreflight\(fix\);/.test(devices), 'the fix box and the preflight move together');
+assert.ok(/function _glShowFix\(fix, \{ box: boxId = 'gl-fix', actions = \[\], preflight \} = \{\}\) \{\n    _glMarkPreflight\(fix, preflight\);/.test(devices), 'the fix box and the preflight move together');
 assert.ok(devices.includes("line.textContent = `Nothing is ready to send yet: "), 'the preflight says it, as text');
 assert.ok(devices.includes("if (!fix) { pre.removeAttribute('data-blocked'); if (line) line.remove(); return; }"), 'and takes it back when the camera opens');
 assert.ok(!/toast\('Could not access camera\/mic/.test(devices), 'no raw "Could not access camera/mic" toast');
@@ -86,7 +86,7 @@ assert.ok(!/openvibe\.cam\/embed|cam-kit\.js|OpenVibeCam/.test(stripComments(dev
 assert.ok(devices.includes('await OVCapture.open(') && workspace.includes('await OVCapture.open('), 'both the permission and the preview open through OVCapture');
 
 // Go Live turns the camera on first instead of refusing.
-const go = workspace.slice(workspace.indexOf('async function goLiveFromWorkspace()'), workspace.indexOf('await _wsFlushSave();', workspace.indexOf('async function goLiveFromWorkspace()')));
+const go = workspace.slice(workspace.indexOf('async function goLiveFromWorkspace('), workspace.indexOf('await _wsFlushSave();', workspace.indexOf('async function goLiveFromWorkspace(')));
 assert.ok(go.includes('await requestMediaPermissions()') && !go.includes("toast('Turn on camera before going live'"), 'Go Live does step 1 when the camera is off');
 assert.ok(workspace.includes('Turns on your camera first'), 'and says so under its label');
 console.log('golive-camera-help: plain help for every camera failure, a camera that never waits on another site, Go Live that does the next step');

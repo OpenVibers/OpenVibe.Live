@@ -26,6 +26,7 @@
 const db = require('../db/database');
 const ai = require('./ai-analysis');
 const audio = require('./stream-audio');
+const titleSources = require('../streaming/auto-title-sources');
 
 // Poll fast: with 10s segments a 10s poll interval would add as much lag again as the
 // segment itself. The tick is cheap when there is nothing to do (a readdir).
@@ -129,7 +130,16 @@ async function _processSegment(stream, seg) {
     if (!vodId) { try { vodId = await db.getTimelineVodId(stream.id); } catch { /* */ } }
     if (vodId) for (const e of events) e.vod_id = vodId;
 
-    if (events.length) await db.addTimelineEvents(events);
+    if (events.length) {
+        // Only this live writer has the capture run's real observation time. Recovered/ended
+        // spool tails and unanchored segments are not fresh auto-title evidence.
+        if (titleSources.enabled() && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && Number.isSafeInteger(seg.endedAtMs) &&
+            seg.endedAtMs > 0 && events.some((e) => e.kind === 'sound')) {
+            await db.addTimelineEvents(events, { onCommitted: (rows) => titleSources.sounds({
+                streamId: stream.id, observedAtMs: seg.endedAtMs, rows,
+            }) });
+        } else await db.addTimelineEvents(events);
+    }
     audio.discardSegment(stream.id, seg.name);
     // Vibe on stream: the streamer's call word in these phrases wakes Vibe (clip the moment, or answer in chat). Off
     // unless the streamer turned it on; never holds up the timeline.
@@ -150,6 +160,9 @@ async function _processSegment(stream, seg) {
 
 async function tick() {
     if (_busy) return;                       // never overlap; whisper is CPU-bound
+    // Parked no-sound settles drain every tick, even idle (05:27): the last
+    // stream ending must not strand a failed resolve with no trigger left.
+    try { require('../streaming/audio-health').drainPendingSettles(); } catch { /* next tick */ }
     if (!await timelineEnabled()) return;
     if (!ai.transcriptionEnabled || !await ai.transcriptionEnabled()) return;
 
@@ -179,8 +192,13 @@ async function tick() {
             audio.stopContinuousCapture(id);
             const leftovers = audio.pendingSegments(id, { includeLast: true });
             if (!leftovers.length) {
-                audio.purgeSpool(id);
                 _known.delete(id);
+                // The stream is over: settle its keyed no-sound alert (M28) and forget
+                // its health state. Settle BEFORE retiring the spool (06:26): the
+                // settlement intent is persisted synchronously inside streamEnded, so
+                // no restart window can lose it between purge and settle.
+                try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
+                audio.purgeSpool(id);
                 continue;
             }
             // Drain the tail a few segments per tick, same as for a live stream.

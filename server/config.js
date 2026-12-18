@@ -242,6 +242,11 @@ function buildConfig(registryValues) {
             videoPort: parseInt(process.env.JSMPEG_VIDEO_PORT || '9710', 10),
             audioPort: parseInt(process.env.JSMPEG_AUDIO_PORT || '9711', 10),
         },
+        // Live captions (M30): the studio caption engines, the PCM transcription handler and
+        // the cue relay stay OFF unless LIVE_CAPTIONS=1 — a rollout flag, not a default.
+        captions: {
+            enabled: process.env.LIVE_CAPTIONS === '1',
+        },
         robotstreamer: {
             // Raw passthrough relay: forward the source's already-encoded RTP to RobotStreamer
             // with ZERO re-encode (werift + mediasoup), instead of the browser's second encode /

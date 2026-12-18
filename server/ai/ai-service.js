@@ -56,9 +56,12 @@ let _lastProblem = null;
 function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
-async function _fetchJson(method, path, body, timeoutMs, retried = false) {
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null) {
     let headers;
     try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return null; }
+    // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
+    // billable run POST (nor its 401 retry).
+    if (guard && !await guard()) return null;
     let res;
     try {
         res = await fetch(`${baseUrl()}${path}`, {
@@ -70,8 +73,9 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false) {
     } catch (e) { warn(`${method} ${path} failed: ${e.message}`); return null; }
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
+        if (guard && !await guard()) return null;
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true);
+        return await _fetchJson(method, path, body, timeoutMs, true, guard);
     }
     if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); return null; }
     if (!res.ok && res.status !== 202) {
@@ -88,7 +92,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false) {
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
  * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -97,7 +101,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
-    }, wait + 15000);
+    }, wait + 15000, false, guard);
     let r = created && created.run;
     if (!r) return null;
     // Still queued/running after the wait: poll (the service caps a wait at 60 s; pollMs keeps polling longer,
@@ -111,6 +115,33 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
     }
     if (r.error && r.error.code === 'ai.resting') _lastProblem = { ...RESTING, detail: r.error.detail || RESTING.detail };
     return r;
+}
+
+/**
+ * POST one of AI's direct audio routes (M33: registering the source captions track).
+ * Status-aware fire-and-log: { status, body } — status 0 when no request reached AI.
+ * Callers classify transient vs permanent from the status (retry policy lives with them).
+ */
+async function postAudioRoute(path, body, timeoutMs = 30000) {
+    if (!enabled()) return { status: 0, body: null };
+    const onceAudio = async (retried = false) => {
+        let headers;
+        try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return { status: 0, body: null }; }
+        let res;
+        try {
+            res = await fetch(`${baseUrl()}${path}`, {
+                method: 'POST',
+                headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(timeoutMs),
+            });
+        } catch (e) { warn(`${path} failed: ${e.message}`); return { status: 0, body: null }; }
+        if (res.status === 401 && !retried) { principal.invalidate(AUDIENCE); return await onceAudio(true); }
+        const json = await res.json().catch(() => null);
+        if (!res.ok) warn(`${path} returned ${res.status} ${(json && json.code) || ''}${json && json.detail ? `: ${String(json.detail).slice(0, 160)}` : ''}`);
+        return { status: res.status, body: json };
+    };
+    return await onceAudio();
 }
 
 /** A usable (real, finished) output or null. */
@@ -219,10 +250,13 @@ async function imageInput(image, { toVisionJpeg, maxWidth = 1024 } = {}) {
 }
 
 /**
- * llm.complete() over the service. Same argument object; same result shape
- * ({ text, json, usage, model, provider, shared, latencyMs, cost }) or null.
+ * llm.complete() through the service. An optional durable idempotencyKey identifies one run.
+ * Returns { text, json, usage, model, provider, shared, latencyMs, cost } or null.
  */
 async function complete(o = {}, { toVisionJpeg } = {}) {
+    const idempotencyKey = o.idempotencyKey;
+    // An invalid explicit key is not permission to charge for a new unkeyed run.
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey))) return null;
     const role = ROLES.includes(o.role) ? o.role : 'legacy';
     let image = null;
     if (o.image) {
@@ -245,7 +279,8 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
     };
     if (!input.user && !input.messages) input.user = '';
     const started = Date.now();
-    const r = await run(workflowFor(o.kind), input, { attribution: ownerRef(o.ownerUserId), waitMs: Math.max(30000, (o.timeoutMs || 30000) * 2), credentialSubject: o.credentialSubject || null });
+    const r = await run(workflowFor(o.kind), input, { attribution: ownerRef(o.ownerUserId), idempotencyKey,
+        waitMs: Math.max(30000, (o.timeoutMs || 30000) * 2), credentialSubject: o.credentialSubject || null });
     const out = usable(r);
     if (!out) return null;
     const usage = { input: (r.usage && r.usage.tokens_in) || 0, output: (r.usage && r.usage.tokens_out) || 0, cached: 0 };
@@ -264,4 +299,4 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
 }
 
 module.exports = {
-    refusalRule, enabled, run, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };
+    refusalRule, enabled, run, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };

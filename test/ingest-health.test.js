@@ -62,7 +62,8 @@ assert.match(read('public/js/broadcast-studio.js'), /'no picture': \['is-bad', '
 // ── the server's side ──
 const server = read('server/streaming/broadcast-server.js');
 assert.match(server, /room\.broadcaster = ws;[\s\S]{0,200}this\._startIngestHealth\(streamId, room\);/, 'it starts with the broadcaster');
-assert.match(server, /if \(room\.broadcaster === ws\) this\._stopIngestHealth\(room\);/, 'it stops when the broadcaster leaves');
+assert.match(server, /const wasCurrentBroadcaster = room\.broadcaster === ws;\s*\n\s*if \(wasCurrentBroadcaster\) this\._stopIngestHealth\(room\);/, 'it stops when the broadcaster leaves');
+assert.match(server, /if \(wasCurrentBroadcaster\) room\.broadcaster = null;/, 'only the current broadcaster\'s leave clears the slot (a replaced socket\'s late close keeps the new feed)');
 assert.match(server, /this\._stopIngestHealth\(room\);\s*\n\s*\/\/ Notify all viewers\s*\n\s*for \(const \[, viewerWs\] of room\.viewers\) \{\s*\n\s*this\.safeSend\(viewerWs, \{ type: 'stream-ended' \}\);/, 'and when the stream ends');
 assert.match(server, /room\._ingestTimer = setInterval\(async \(\) => \{[\s\S]{0,1600}\}, 5000\);/, 'every 5 s');
 assert.match(server, /type: 'ingest-health',\s*\n\s*video: \{ present: h\.video\.present, kbps: kbps\('video'\), score: h\.video\.score \},/);

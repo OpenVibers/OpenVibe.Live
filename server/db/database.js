@@ -326,6 +326,29 @@ async function getLiveStreamsByUserId(userId) {
     `, [userId]);
 }
 
+/**
+ * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
+ * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
+ */
+async function getPublicLocalPlaybackStreamIds(streamIds) {
+    if (!streamIds.length) return [];
+    const marks = streamIds.map(() => '?').join(', ');
+    const rows = await all(`
+        SELECT s.id
+        FROM streams s
+        JOIN users u ON u.id = s.user_id
+        JOIN channels c ON c.id = s.channel_id AND c.user_id = s.user_id
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        WHERE s.id IN (${marks}) AND s.is_live = 1 AND s.protocol = 'webrtc' AND s.media_seen_at IS NOT NULL
+          AND u.is_banned = 0 AND s.is_nsfw = 0 AND c.force_nsfw = 0
+          AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
+               AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
+          AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
+    `, streamIds);
+    return rows.map(r => r.id);
+}
+
 /** The most viewers a stream ever had on one restream platform (12-16, the owner: viewers by destination),
  *  kept from every numeric platform count a live read saw. A null count keeps no row: nothing was ever seen. */
 async function recordDestinationPeak(streamId, platform, viewers) {
@@ -412,6 +435,26 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
     // ping must never slow or fail going live; the notifier swallows its own errors.
     try { require('../indexnow-notify').pingStreamStarted(user_id); } catch { /* pinging is optional */ }
     return result;
+}
+
+/**
+ * First picture or sound from a stream's source (streams.media_seen_at, migration 0058): stamped once, the first time
+ * anything arrives (server/streaming/first-media.js says who). → true when this call is the one that stamped it.
+ * "already" proves a prior stamp, false is no matching row, and null means retryable database failure.
+ */
+async function noteStreamMedia(streamId) {
+    const id = Number(streamId);
+    if (!Number.isInteger(id) || id <= 0) return false;
+    try {
+        const result = await run('UPDATE streams SET media_seen_at = ov_now() WHERE id = ? AND media_seen_at IS NULL', [id]);
+        if (result?.changes > 0) return true;
+        // Another process may have stamped while the UPDATE was waiting, so check in a fresh statement.
+        const row = await get('SELECT media_seen_at FROM streams WHERE id = ?', [id]);
+        return row?.media_seen_at != null ? 'already' : false;
+    } catch (err) {
+        console.warn('[DB] media_seen_at for stream', id, 'not written:', err.message);
+        return null;
+    }
 }
 
 /** The reasons a stream ends (streams.end_reason, migration 0014). */
@@ -723,6 +766,37 @@ async function getMediaNeedingAiAnalysis(kind, limit = 6) {
 }
 // status setter. On a 'retry', pass retryDelayMin to schedule the next eligible attempt
 // (exponential backoff); any other status clears the schedule.
+// Source-captions registration bookkeeping (M33 Review 7): attempts/next_at drive the
+// backfill sweep's registration-only retries after a transient AI failure.
+async function bumpVodCaptionPublish(id, delayMin, lang) {
+    await _ensureVodAiState(id);
+    const nextExpr = `datetime('now','+${Math.round(delayMin)} minutes')`;
+    await run(`UPDATE vod_ai_state SET caption_publish_attempts = COALESCE(caption_publish_attempts,0)+1, caption_publish_next_at = ${nextExpr}, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE vod_id = ?`, [lang || null, id]);
+    const r = await get('SELECT caption_publish_attempts AS a FROM vod_ai_state WHERE vod_id = ?', [id]);
+    return r ? (r.a || 0) : 0;
+}
+async function bumpClipCaptionPublish(id, delayMin, lang) {
+    await _ensureClipAiState(id);
+    const nextExpr = `datetime('now','+${Math.round(delayMin)} minutes')`;
+    await run(`UPDATE clip_ai_state SET caption_publish_attempts = COALESCE(caption_publish_attempts,0)+1, caption_publish_next_at = ${nextExpr}, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE clip_id = ?`, [lang || null, id]);
+    const r = await get('SELECT caption_publish_attempts AS a FROM clip_ai_state WHERE clip_id = ?', [id]);
+    return r ? (r.a || 0) : 0;
+}
+async function clearVodCaptionPublish(id, lang) {
+    await _ensureVodAiState(id);
+    return await run('UPDATE vod_ai_state SET caption_publish_attempts = 0, caption_publish_next_at = NULL, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE vod_id = ?', [lang || null, id]);
+}
+async function clearClipCaptionPublish(id, lang) {
+    await _ensureClipAiState(id);
+    return await run('UPDATE clip_ai_state SET caption_publish_attempts = 0, caption_publish_next_at = NULL, caption_publish_lang = COALESCE(?, caption_publish_lang) WHERE clip_id = ?', [lang || null, id]);
+}
+async function getMediaCaptionPublishDue(kind, limit = 2) {
+    const clip = kind === 'clip';
+    const table = clip ? 'clip_ai_state' : 'vod_ai_state';
+    const id = clip ? 'clip_id' : 'vod_id';
+    return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang FROM ${table}
+        WHERE caption_publish_next_at IS NOT NULL AND caption_publish_next_at <= ov_now() ORDER BY caption_publish_next_at ASC LIMIT ?`, [limit]);
+}
 async function setVodTranscriptStatus(id, status, error = null, retryDelayMin = 0) {
     await _ensureVodAiState(id);
     const nextExpr = (status === 'retry' && retryDelayMin > 0) ? `datetime('now','+${Math.round(retryDelayMin)} minutes')` : 'NULL';
@@ -894,19 +968,28 @@ async function countStreamMemoriesByUser(userId) {
  * Bulk-insert timeline rows.
  * @param {Array<{stream_id,user_id?,vod_id?,kind,start_sec,end_sec?,text?,label?,confidence?}>} rows
  */
-async function addTimelineEvents(rows) {
+async function addTimelineEvents(rows, { onCommitted = null } = {}) {
     if (!Array.isArray(rows) || !rows.length) return 0;
+    const notify = typeof onCommitted === 'function';
     const stmt = db.prepare(`INSERT INTO stream_timeline_events
         (stream_id, user_id, vod_id, kind, start_sec, end_sec, text, label, confidence, lang, text_en)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${notify ? ' RETURNING id' : ''}`);
     const tx = async (list) => await db.tx(async () => {
+        const soundReceipts = [];
         for (const r of list) {
             if (!r || !r.stream_id || !r.kind || r.start_sec == null) continue;
-            await stmt.run(r.stream_id, r.user_id || null, r.vod_id || null, r.kind,
+            const stored = await stmt.run(r.stream_id, r.user_id || null, r.vod_id || null, r.kind,
                 Number(r.start_sec) || 0, r.end_sec == null ? null : Number(r.end_sec),
                 r.text || null, r.label || null, r.confidence == null ? null : Number(r.confidence),
                 r.lang || null, r.text_en || null);
+            if (notify && stored.changes && r.kind === 'sound') {
+                // Only classifier metadata crosses the optional seam, never speech, text, user IDs or media URLs.
+                soundReceipts.push({ id: stored.lastInsertRowid, kind: r.kind, label: r.label, confidence: r.confidence });
+            }
         }
+        if (soundReceipts.length) db.afterCommit(() => {
+            Promise.resolve().then(() => onCommitted(soundReceipts)).catch(() => {});
+        });
     });
     try { await tx(rows); return rows.length; } catch { return 0; }
 }
@@ -920,7 +1003,7 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
 }
 
 /** Read a stream's timeline, optionally filtered by kind and time window. */
-async function getTimeline(streamId, { kind = null, from = null, to = null, limit = 5000 } = {}) {
+async function getTimeline(streamId, { kind = null, from = null, to = null, limit = 5000, strict = false } = {}) {
     let sql = 'SELECT kind, start_sec, end_sec, text, label, confidence FROM stream_timeline_events WHERE stream_id = ?';
     const params = [streamId];
     if (kind) { sql += ' AND kind = ?'; params.push(kind); }
@@ -928,7 +1011,10 @@ async function getTimeline(streamId, { kind = null, from = null, to = null, limi
     if (to != null) { sql += ' AND start_sec <= ?'; params.push(Number(to)); }
     sql += ' ORDER BY start_sec ASC LIMIT ?';
     params.push(Math.max(1, Math.min(20000, limit)));
-    try { return await all(sql, params); } catch { return []; }
+    // strict (04:36): a failed SQL read THROWS instead of answering [] -- a caller
+    // whose retry bookkeeping reads [] as verified-empty (descriptions publish)
+    // must keep its retry owed on failure, never clear it as a completed empty.
+    try { return await all(sql, params); } catch (e) { if (strict) throw e; return []; }
 }
 
 /** Flat transcript text for a stream, speech rows only, in time order. */
@@ -1207,6 +1293,16 @@ async function updateViewerCount(streamId, count) {
         [count, count, streamId]);
 }
 
+/** Live AI viewer count for a stream (Task CO): kept apart from viewer_count/peak_viewers (which stay human). */
+async function updateAiViewerCount(streamId, count) {
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    await run(`UPDATE streams SET ai_viewer_count = ?, ai_peak_viewers = GREATEST(COALESCE(ai_peak_viewers, 0), ?) WHERE id = ?`,
+        [n, n, streamId]);
+    try {
+        await run(`UPDATE stream_analytics SET ai_peak_viewers = GREATEST(COALESCE(ai_peak_viewers, 0), ?) WHERE stream_id = ?`, [n, streamId]);
+    } catch { /* the analytics row may not exist yet */ }
+}
+
 // ── Managed Stream helpers ───────────────────────────────────
 
 async function createManagedStream({ user_id, channel_id, slug, title, description, category, protocol, streaming_method, stream_key, is_nsfw, content_labels = null }) {
@@ -1462,6 +1558,19 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
     );
 }
 
+/** The last device class recorded for a logical broadcast (Task AA): key is the show's live stream id. */
+async function getBroadcastDevice(broadcastKey) {
+    if (!broadcastKey) return null;
+    const row = await get('SELECT device FROM broadcast_device_state WHERE broadcast_key = ?', [String(broadcastKey)]);
+    return row && ['desktop', 'phone', 'tablet'].includes(row.device) ? row.device : null;
+}
+async function setBroadcastDevice(broadcastKey, device) {
+    if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
+    await run(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at) VALUES (?, ?, ov_now())
+        ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()`, [String(broadcastKey), device]);
+    return true;
+}
+
 async function countManagedStreamsByUser(userId) {
     // Agent streams (kind 'agent') are cards of their own and never take one of the person's normal slots.
     return (await get("SELECT COUNT(*) AS count FROM managed_streams WHERE user_id = ? AND kind = 'normal'", [userId]))?.count || 0;
@@ -1569,11 +1678,16 @@ const _HOME_STATS_TTL = 30 * 1000; // 30s memo for the windowed COUNTs
 
 // ── Viewer trend sampling (home hero sparkline) ──────────────
 // One row every ~5 minutes: total native viewers + live stream count.
-async function recordViewerSample(viewers = null) {
-    const r = await get(`SELECT COALESCE(SUM(viewer_count)::float8,0) AS v, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, n: 0 };
-    // The caller's count of everyone watching, every place counted (viewer-totals.js), when it has one.
+async function recordViewerSample(viewers = null, aiViewers = null) {
+    // Fallback without the live breakdown: streams.viewer_count is people (native) and ai_viewer_count is AI, so the
+    // stored combined total must include the AI part or the human watch-hours queries (viewers - ai_viewers) subtract
+    // it twice.
+    const r = await get(`SELECT COALESCE(SUM(viewer_count + COALESCE(ai_viewer_count,0))::float8,0) AS v, COALESCE(SUM(COALESCE(ai_viewer_count,0))::float8,0) AS a, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, a: 0, n: 0 };
+    // The caller's count of everyone watching, every place counted (viewer-totals.js), when it has one; the AI
+    // part is recorded beside it so people and AI stay separable in the five-minute history.
     if (Number.isFinite(viewers)) r.v = Math.max(0, viewers);
-    await run('INSERT INTO viewer_samples (viewers, live_streams) VALUES (?, ?)', [r.v || 0, r.n || 0]);
+    const ai = Number.isFinite(aiViewers) ? Math.max(0, aiViewers) : (Number(r.a) || 0);
+    await run('INSERT INTO viewer_samples (viewers, live_streams, ai_viewers) VALUES (?, ?, ?)', [r.v || 0, r.n || 0, ai]);
     // A year of five-minute samples is ~105k small rows; it is what the "over time" charts for the
     // two live readings are drawn from.
     await run(`DELETE FROM viewer_samples WHERE sampled_at < datetime('now', '-400 days')`);
@@ -1608,7 +1722,7 @@ async function getConcurrencyBaseline() {
 }
 
 async function getViewerTrend(hours = 24, maxPoints = 48) {
-    const rows = await all(`SELECT extract(epoch FROM ov_ts(sampled_at))::bigint::text AS t, viewers, live_streams FROM viewer_samples
+    const rows = await all(`SELECT extract(epoch FROM ov_ts(sampled_at))::bigint::text AS t, viewers, COALESCE(ai_viewers, 0) AS ai_viewers, live_streams FROM viewer_samples
         WHERE sampled_at >= datetime('now', ?) ORDER BY sampled_at ASC`, [`-${Math.max(1, hours)} hours`]) || [];
     if (rows.length <= maxPoints) return rows;
     const step = rows.length / maxPoints;
@@ -1696,32 +1810,46 @@ async function getHomePulse() {
     // people (and the week before), the hours of live watched (five-minute viewer samples) and the hour most people
     // watch, the week's longest stream, the channel live on the most days and the one that gained the most followers.
     const person = 'COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0';
-    const [newPeople, newestPerson, watched, busiestHour, longestStream, mostDays, rising, peakCounts, peakBest] = await Promise.all([
+    const [newPeople, newestPerson, watched, busiestHour, longestStream, mostDays, rising, newChannelStar, peakCounts, peakBest] = await Promise.all([
         safe(() => get(`SELECT SUM(CASE WHEN u.created_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) AS week,
                 SUM(CASE WHEN u.created_at < datetime('now','-7 days') THEN 1 ELSE 0 END) AS before
             FROM users u WHERE u.created_at >= datetime('now','-14 days') AND ${person}`)),
         safe(() => get(`SELECT u.username, u.display_name, u.avatar_url, u.profile_color FROM users u
             WHERE u.created_at >= datetime('now','-7 days') AND ${person} ORDER BY u.created_at DESC LIMIT 1`)),
-        safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN viewers ELSE 0 END) * 5 / 60.0, 1) AS hours,
-                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN viewers ELSE 0 END) * 5 / 60.0, 1) AS before
+        // Watch hours and the busiest hour count people, not AI: viewer_samples.viewers is the total (people + AI)
+        // and ai_viewers its AI part, so the human part is viewers - ai_viewers (Task CO review).
+        safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS hours,
+                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before
             FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
-        safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(viewers)::numeric, 1)::float8 AS viewers
-            FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers > 0
+        safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0))::numeric, 1)::float8 AS viewers
+            FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers - COALESCE(ai_viewers, 0) > 0
             GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 1`)),
         safe(() => get(`SELECT u.username, u.display_name, u.avatar_url, u.profile_color, s.title, ROUND(${secs}) AS seconds
             FROM streams s JOIN users u ON u.id=s.user_id
             WHERE s.started_at >= datetime('now','-7 days') AND ${shown}
             ORDER BY seconds DESC, s.started_at DESC LIMIT 1`)),
+        // The last seven calendar days including today (UTC): 00:00 of today-6 is the start of the 7th date, so a
+        // stream today and on the six dates before counts seven, never an eighth from the rolling 168-hour edge.
         safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url,
                 COUNT(DISTINCT substr(s.started_at, 1, 10)) AS days
             FROM streams s JOIN users u ON u.id=s.user_id
-            WHERE s.started_at >= datetime('now','-7 days') AND ${shown}
+            WHERE s.started_at >= substr(datetime('now', ?), 1, 10) AND ${shown}
             GROUP BY u.id, u.username HAVING COUNT(DISTINCT substr(s.started_at, 1, 10)) >= 2
-            ORDER BY days DESC, MAX(s.started_at) DESC LIMIT 1`)),
+            ORDER BY days DESC, MAX(s.started_at) DESC LIMIT 1`, ['-6 days'])),
         safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url, COUNT(*) AS follows
             FROM follows f JOIN users u ON u.id=f.streamer_id
             WHERE f.created_at >= datetime('now','-7 days') AND ${person}
             GROUP BY u.id, u.username ORDER BY follows DESC, MAX(f.created_at) DESC LIMIT 1`)),
+        // The most-followed channel that went live for the first time this week (plan views Happening Now): followers
+        // are all-time; a channel with an older stream is not new, and test/banned accounts and 18+ streams stay out.
+        safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url,
+                MAX(u.profile_color) AS profile_color, COUNT(DISTINCT f.follower_id) AS follows, MIN(s.started_at) AS first_at
+            FROM streams s JOIN users u ON u.id = s.user_id
+            LEFT JOIN follows f ON f.streamer_id = u.id
+            WHERE ${shown}
+            GROUP BY u.id, u.username
+            HAVING MIN(s.started_at) >= datetime('now','-7 days') AND COUNT(DISTINCT f.follower_id) > 0
+            ORDER BY follows DESC, MIN(s.started_at) DESC LIMIT 1`)),
         // 12-16 (the owner: "more cool metrics to this"): streams that beat their channel's previous best (a channel's
         // first stream has nothing to beat), this week and the week before, test and banned accounts left out.
         safe(() => get(`SELECT SUM(CASE WHEN q.started_at >= datetime('now','-7 days') THEN 1 ELSE 0 END) AS week,
@@ -1748,6 +1876,7 @@ async function getHomePulse() {
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,
         risingChannel: rising && Number(rising.follows) > 0 ? rising : null,
+        mostFollowedNewChannel: newChannelStar && Number(newChannelStar.follows) > 0 ? { ...newChannelStar, follows: Number(newChannelStar.follows) } : null,
         newPeaks: peakCounts && Number(peakCounts.week) > 0 ? { count: Number(peakCounts.week), before: Number(peakCounts.before) || 0, best: peakBest || null } : null };
 }
 
@@ -1869,17 +1998,24 @@ async function getHomeStatSeries(metric, days = 30) {
  * Unlike counters they do not add up across a day, so each bucket carries the average reading
  * and the peak. Up to a week is shown per hour, longer ranges per day. Buckets with no samples
  * (before the sampler existed, or while the server was down) are null, not zero.
+ * Viewers totals include AI viewers, so each viewersNow bucket also carries the AI part (ai_avg,
+ * ai_peak) and the response its range ai_avg/ai_peak: Stats for Nerds can show the split openly.
  */
 const READING_SERIES = { liveNow: 'live_streams', viewersNow: 'viewers' };
 async function getReadingSeries(metric, days = 7) {
     const col = READING_SERIES[metric];
     if (!col) return null;
+    const viewers = metric === 'viewersNow';
     days = Math.max(1, Math.min(365, parseInt(days, 10) || 7));
     const hourly = days <= 7;
     const fmt = hourly ? 'YYYY-MM-DD"T"HH24:00:00"Z"' : 'YYYY-MM-DD';
     let rows = [];
     try {
-        rows = await all(`SELECT to_char(ov_ts(sampled_at), '${fmt}') AS b, AVG(${col})::float8 AS avg, MAX(${col}) AS peak, COUNT(*) AS n
+        rows = await all(`SELECT to_char(ov_ts(sampled_at), '${fmt}') AS b, AVG(${col})::float8 AS avg, MAX(${col}) AS peak,
+                ${viewers
+                    ? `AVG(COALESCE(ai_viewers,0))::float8 AS ai_avg, MAX(COALESCE(ai_viewers,0)) AS ai_peak,
+                       (ARRAY_AGG(COALESCE(ai_viewers,0) ORDER BY ${col} DESC, sampled_at ASC))[1] AS ai_at_peak`
+                    : 'NULL::float8 AS ai_avg, NULL::float8 AS ai_peak, NULL::float8 AS ai_at_peak'}, COUNT(*) AS n
             FROM viewer_samples WHERE sampled_at >= datetime('now', ?) GROUP BY b`, [hourly ? `-${days * 24 - 1} hours` : `-${days - 1} days`]);
     } catch { rows = []; }
     const byB = new Map(rows.map(r => [r.b, r]));
@@ -1890,15 +2026,28 @@ async function getReadingSeries(metric, days = 7) {
         const d = new Date(now - i * (hourly ? 3600000 : 86400000));
         const key = hourly ? d.toISOString().slice(0, 13) + ':00:00Z' : d.toISOString().slice(0, 10);
         const r = byB.get(key);
-        points.push({ t: key, value: r ? Math.round(Number(r.avg) * 10) / 10 : null, peak: r ? Number(r.peak) : null });
+        const p = { t: key, value: r ? Math.round(Number(r.avg) * 10) / 10 : null, peak: r ? Number(r.peak) : null };
+        if (viewers) {
+            p.ai_avg = r && r.ai_avg != null ? Math.round(Number(r.ai_avg) * 10) / 10 : null;
+            p.ai_peak = r && r.ai_peak != null ? Number(r.ai_peak) : null;           // AI's own separate peak in the bucket
+            // The AI part of the exact sample that produced the bucket's total peak (observations in one bucket differ).
+            p.ai_at_peak = r && r.ai_at_peak != null ? Number(r.ai_at_peak) : null;
+        }
+        points.push(p);
     }
     const have = points.filter(p => p.value != null);
-    return {
+    const aiHave = viewers ? have.filter(p => p.ai_avg != null) : [];
+    const out = {
         metric, kind: 'reading', bucket: hourly ? 'hour' : 'day', days, points,
         peak: have.length ? Math.max(...have.map(p => p.peak)) : 0,
         avg: have.length ? Math.round(have.reduce((a, p) => a + p.value, 0) / have.length * 10) / 10 : 0,
         coverage: Math.round((have.length / points.length) * 100),
     };
+    if (viewers) {
+        out.ai_peak = aiHave.length ? Math.max(...aiHave.map(p => p.ai_peak)) : 0;
+        out.ai_avg = aiHave.length ? Math.round(aiHave.reduce((a, p) => a + p.ai_avg, 0) / aiHave.length * 10) / 10 : 0;
+    }
+    return out;
 }
 
 // Once there is a snapshot, nobody waits for the next one: an expired snapshot is answered at once and recomputed
@@ -2348,20 +2497,21 @@ async function getRestreamDestinationById(id) {
 async function createRestreamDestination(userId, fields) {
     const result = await run(
         `INSERT INTO restream_destinations (user_id, managed_stream_id, platform, name, server_url, stream_key, enabled, auto_start, quality_preset,
-         custom_video_bitrate, custom_audio_bitrate, custom_fps, custom_encoder_preset, srt_latency_ms, srt_passphrase, channel_url, chat_relay, powerchat_relay, powerchat_count_views)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+         custom_video_bitrate, custom_audio_bitrate, custom_fps, custom_encoder_preset, srt_latency_ms, srt_passphrase, channel_url, chat_relay, powerchat_relay, powerchat_count_views, connection_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         [userId, fields.managed_stream_id || null, fields.platform, fields.name || null, fields.server_url || null,
          fields.stream_key || null, fields.enabled ?? 1, fields.auto_start ?? 0,
          fields.quality_preset || 'auto',
          fields.custom_video_bitrate ?? null, fields.custom_audio_bitrate ?? null,
          fields.custom_fps ?? null, fields.custom_encoder_preset || null,
          fields.srt_latency_ms ?? null, fields.srt_passphrase || null,
-         fields.channel_url || null, fields.chat_relay ? 1 : 0, fields.powerchat_relay === 0 ? 0 : 1, fields.powerchat_count_views === 0 ? 0 : 1]
+         fields.channel_url || null, fields.chat_relay ? 1 : 0, fields.powerchat_relay === 0 ? 0 : 1, fields.powerchat_count_views === 0 ? 0 : 1,
+         fields.connection_id ?? null]
     );
     return await get('SELECT * FROM restream_destinations WHERE id = ?', [result.lastInsertRowid]);
 }
 
-async function updateRestreamDestination(id, fields) {
+async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const allowed = new Set(['name', 'server_url', 'stream_key', 'enabled', 'auto_start', 'quality_preset',
         'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps', 'custom_encoder_preset', 'srt_latency_ms', 'srt_passphrase',
         'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id']);
@@ -2369,10 +2519,16 @@ async function updateRestreamDestination(id, fields) {
     if (!filtered.length) return await getRestreamDestinationById(id);
 
     const updates = filtered.map(([key]) => `${key} = ?`);
-    updates.push('updated_at = ov_now()');
+    updates.push('updated_at = ov_now()', 'revision = revision + 1');
     const params = [...filtered.map(([, val]) => val), id];
+    let where = 'id = ?';
+    if (expectedRevision != null) {
+        where += ' AND revision = ?';
+        params.push(Number(expectedRevision));
+    }
 
-    await run(`UPDATE restream_destinations SET ${updates.join(', ')} WHERE id = ?`, params);
+    const res = await run(`UPDATE restream_destinations SET ${updates.join(', ')} WHERE ${where}`, params);
+    if (expectedRevision != null && !res.changes) return null;
     return await getRestreamDestinationById(id);
 }
 
@@ -2495,32 +2651,56 @@ async function getPlatformConnectionsByUserId(userId) {
 /** Insert-or-update a user's connection for a platform (UNIQUE user_id+platform). */
 async function upsertPlatformConnection(userId, platform, fields) {
     const existing = await getPlatformConnection(userId, platform);
+    const liveStatus = Object.prototype.hasOwnProperty.call(fields, 'live_status') ? (fields.live_status || null) : null;
     if (existing) {
+        // A relink to another channel must never keep the previous channel's refresh token, and every relink is a new
+        // generation so an in-flight token refresh for the old link cannot overwrite the new credentials. The channel
+        // comparison is done atomically in the UPDATE against the row being written (never a pre-write read).
+        const nextChannel = fields.platform_user_id || '';
         await run(`UPDATE platform_connections SET
                 platform_user_id = ?, platform_username = ?, channel_url = ?,
-                access_token = ?, refresh_token = COALESCE(?, refresh_token),
-                token_expires_at = ?, scope = ?, updated_at = ov_now()
+                access_token = ?,
+                refresh_token = CASE WHEN COALESCE(platform_user_id, '') <> '' AND COALESCE(platform_user_id, '') = ? THEN COALESCE(?, refresh_token) ELSE ? END,
+                token_expires_at = ?, scope = ?, live_status = ?, generation = generation + 1, updated_at = ov_now()
              WHERE id = ?`,
             [fields.platform_user_id || null, fields.platform_username || null, fields.channel_url || null,
-             fields.access_token || null, fields.refresh_token || null,
-             fields.token_expires_at || null, fields.scope || null, existing.id]);
+             fields.access_token || null, nextChannel, fields.refresh_token || null, fields.refresh_token || null,
+             fields.token_expires_at || null, fields.scope || null, liveStatus, existing.id]);
         return await getPlatformConnectionById(existing.id);
     }
     const res = await run(`INSERT INTO platform_connections
-            (user_id, platform, platform_user_id, platform_username, channel_url, access_token, refresh_token, token_expires_at, scope)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+            (user_id, platform, platform_user_id, platform_username, channel_url, access_token, refresh_token, token_expires_at, scope, live_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         [userId, platform, fields.platform_user_id || null, fields.platform_username || null, fields.channel_url || null,
-         fields.access_token || null, fields.refresh_token || null, fields.token_expires_at || null, fields.scope || null]);
+         fields.access_token || null, fields.refresh_token || null, fields.token_expires_at || null, fields.scope || null, liveStatus]);
     return await getPlatformConnectionById(res.lastInsertRowid);
 }
 
-/** Persist refreshed tokens for a connection. */
-async function updatePlatformConnectionTokens(id, { access_token, refresh_token, token_expires_at, scope }) {
-    await run(`UPDATE platform_connections SET
+/** Mark a linked account's live-streaming status (e.g. YouTube not enabled yet, or cleared). */
+async function updatePlatformConnectionLiveStatus(id, liveStatus) {
+    await run('UPDATE platform_connections SET live_status = ?, updated_at = ov_now() WHERE id = ?', [liveStatus || null, id]);
+    return await getPlatformConnectionById(id);
+}
+/** The same write only while the connection still belongs to the captured channel (never an old channel's retry). */
+async function updatePlatformConnectionLiveStatusIfChannel(id, liveStatus, channelId, expectedGeneration = null) {
+    const params = [liveStatus || null, id, channelId || ''];
+    let where = "id = ? AND COALESCE(platform_user_id, '') = ?";
+    if (expectedGeneration != null) { where += ' AND generation = ?'; params.push(Number(expectedGeneration)); }
+    const res = await run(`UPDATE platform_connections SET live_status = ?, updated_at = ov_now() WHERE ${where}`, params);
+    if (!res.changes) return null;
+    return await getPlatformConnectionById(id);
+}
+
+/** Persist refreshed tokens for a connection, only while it is still the captured generation (never after a relink). */
+async function updatePlatformConnectionTokens(id, { access_token, refresh_token, token_expires_at, scope }, expectedGeneration = null) {
+    const params = [access_token || null, refresh_token || null, token_expires_at || null, scope || null, id];
+    let where = 'id = ?';
+    if (expectedGeneration != null) { where += ' AND generation = ?'; params.push(Number(expectedGeneration)); }
+    const res = await run(`UPDATE platform_connections SET
             access_token = ?, refresh_token = COALESCE(?, refresh_token),
             token_expires_at = ?, scope = COALESCE(?, scope), updated_at = ov_now()
-         WHERE id = ?`,
-        [access_token || null, refresh_token || null, token_expires_at || null, scope || null, id]);
+         WHERE ${where}`, params);
+    if (expectedGeneration != null && !res.changes) return null;
     return await getPlatformConnectionById(id);
 }
 
@@ -3658,17 +3838,17 @@ async function banAllAccountsOnIp(ip, { reason, bannedBy, expires }) {
 
 // ── Stream Analytics helpers ─────────────────────────────────
 
-async function insertViewerSnapshot(streamId, viewerCount, chatMessages5m) {
+async function insertViewerSnapshot(streamId, viewerCount, chatMessages5m, aiViewerCount = 0) {
     return await run(
-        `INSERT INTO viewer_snapshots (stream_id, viewer_count, chat_messages_5m)
-         VALUES (?, ?, ?) RETURNING id`,
-        [streamId, viewerCount, chatMessages5m || 0]
+        `INSERT INTO viewer_snapshots (stream_id, viewer_count, chat_messages_5m, ai_viewer_count)
+         VALUES (?, ?, ?, ?) RETURNING id`,
+        [streamId, viewerCount, chatMessages5m || 0, Math.max(0, Math.floor(Number(aiViewerCount) || 0))]
     );
 }
 
 async function getViewerSnapshots(streamId) {
     return await all(
-        `SELECT viewer_count, chat_messages_5m, recorded_at
+        `SELECT viewer_count, ai_viewer_count, chat_messages_5m, recorded_at
          FROM viewer_snapshots WHERE stream_id = ? ORDER BY recorded_at ASC`,
         [streamId]
     );
@@ -3683,6 +3863,14 @@ async function computeAndCacheStreamAnalytics(streamId) {
         'SELECT AVG(viewer_count)::float8 as avg_vc FROM viewer_snapshots WHERE stream_id = ?', [streamId]
     );
     const avgViewers = avgRow?.avg_vc || 0;
+    const aiAvgRow = await get(
+        'SELECT AVG(COALESCE(ai_viewer_count, 0))::float8 as avg_ai FROM viewer_snapshots WHERE stream_id = ?', [streamId]
+    );
+    const aiAvgViewers = aiAvgRow?.avg_ai || 0;
+    const aiPeakRow = await get(
+        'SELECT COALESCE(MAX(ai_viewer_count), 0) AS peak_ai FROM viewer_snapshots WHERE stream_id = ?', [streamId]
+    );
+    const aiPeakViewers = Math.max(Number(stream.ai_peak_viewers) || 0, Number(aiPeakRow?.peak_ai) || 0);
 
     // Unique chatters + total messages come from OpenVibe.Chat (Live's own tables when Live runs
     // chat). Chat's stream stats count every message type — Live used to keep only message_type='chat'
@@ -3725,12 +3913,14 @@ async function computeAndCacheStreamAnalytics(streamId) {
     // Upsert into stream_analytics
     await run(
         `INSERT INTO stream_analytics
-            (stream_id, avg_viewers, peak_viewers, unique_chatters, total_messages,
+            (stream_id, avg_viewers, peak_viewers, ai_avg_viewers, ai_peak_viewers, unique_chatters, total_messages,
              total_watch_minutes, new_followers, clips_created, coins_earned, computed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ov_now())
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ov_now())
          ON CONFLICT(stream_id) DO UPDATE SET
             avg_viewers = excluded.avg_viewers,
             peak_viewers = excluded.peak_viewers,
+            ai_avg_viewers = excluded.ai_avg_viewers,
+            ai_peak_viewers = excluded.ai_peak_viewers,
             unique_chatters = excluded.unique_chatters,
             total_messages = excluded.total_messages,
             total_watch_minutes = excluded.total_watch_minutes,
@@ -3738,7 +3928,7 @@ async function computeAndCacheStreamAnalytics(streamId) {
             clips_created = excluded.clips_created,
             coins_earned = excluded.coins_earned,
             computed_at = ov_now()`,
-        [streamId, avgViewers, stream.peak_viewers || 0, uniqueChatters, totalMessages,
+        [streamId, avgViewers, stream.peak_viewers || 0, aiAvgViewers, aiPeakViewers, uniqueChatters, totalMessages,
          totalWatchMinutes, newFollowers, clipsCreated, coinsEarned]
     );
 
@@ -3757,6 +3947,8 @@ async function computeAndCacheStreamAnalytics(streamId) {
         stream_id: streamId,
         avg_viewers: avgViewers,
         peak_viewers: stream.peak_viewers || 0,
+        ai_avg_viewers: aiAvgViewers,
+        ai_peak_viewers: aiPeakViewers,
         unique_chatters: uniqueChatters,
         total_messages: totalMessages,
         total_watch_minutes: totalWatchMinutes,
@@ -3998,19 +4190,21 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
+    getBroadcastDevice, setBroadcastDevice,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
+    createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
+    bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
     cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
     addTimelineEvents, getTimeline, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
@@ -4032,7 +4226,7 @@ module.exports = {
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
     createRestreamDestination, updateRestreamDestination, deleteRestreamDestination,
     getPlatformConnection, getPlatformConnectionById, getPlatformConnectionsByUserId,
-    upsertPlatformConnection, updatePlatformConnectionTokens, deletePlatformConnection,
+    upsertPlatformConnection, updatePlatformConnectionTokens, updatePlatformConnectionLiveStatus, updatePlatformConnectionLiveStatusIfChannel, deletePlatformConnection,
     // PowerChat
     getPowerchatConnection, getPowerchatConnectionByUsername, getPowerchatConnectionByPcUserId,
     upsertPowerchatConnection, updatePowerchatTokens, setPowerchatConnectionError,

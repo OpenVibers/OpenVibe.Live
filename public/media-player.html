@@ -111,7 +111,7 @@
                         <fieldset class="mp-fieldset">
                             <legend>Pricing</legend>
                             <label><span>Charge in</span>
-                                <select name="currency" class="mp-select" onchange="onCurrencyChange(this.value)">
+                                <select name="currency" class="mp-select">
                                     <option value="free">Free — no charge</option>
                                     <option value="opencoins">OpenCoins</option>
                                     <option value="vibes">Vibes (paid to you)</option>
@@ -119,13 +119,13 @@
                                 </select>
                             </label>
                             <label><span>Mode</span>
-                                <select name="cost_mode" class="mp-select" onchange="refreshPricingNote()">
+                                <select name="cost_mode" class="mp-select">
                                     <option value="flat">Flat rate</option>
                                     <option value="per_minute">Per minute</option>
                                 </select>
                             </label>
-                            <label><span>Flat cost</span><input type="number" name="request_cost" min="1" max="100000" oninput="refreshPricingNote()"></label>
-                            <label><span>Cost per minute</span><input type="number" name="cost_per_minute" min="1" max="10000" oninput="refreshPricingNote()"></label>
+                            <label><span>Flat cost</span><input type="number" name="request_cost" min="1" max="100000"></label>
+                            <label><span>Cost per minute</span><input type="number" name="cost_per_minute" min="1" max="10000"></label>
                             <p class="mp-muted mp-pricing-note" id="mp-pricing-note"></p>
                         </fieldset>
                         <label><span>Max per viewer</span><input type="number" name="max_per_user" min="1" max="25"></label>

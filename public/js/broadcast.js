@@ -312,6 +312,63 @@ async function maybeStartRsRestream(streamId) {
     }
 }
 
+// M30 step 3: caption transport over the signaling socket for the studio's server engine.
+// Segments ride as base64 PCM16 (320 ms ≈ 10 KB → ~13 KB on the wire); cues ride back and are
+// fanned out ONLY to the caption session bound to that cue's stream (Review 5: listeners are
+// per-stream, never one global set — with two slots live, slot A's words must not preview or
+// forward as slot B's). The sequence counter never resets within a page load and the server
+// forgets it on disconnect, so a reconnect cannot replay stale segments.
+const _captionCueListeners = new Map();   // streamId → Set<cb>
+function _dispatchCaptionCue(streamId, msg) {
+    const set = _captionCueListeners.get(streamId);
+    if (!set) return;
+    for (const cb of [...set]) { try { cb(msg); } catch { /* a listener is gone */ } }
+}
+let _captionSeq = Math.floor(Math.random() * 1000000);
+function _pcm16ToBase64(pcm16) {
+    const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(bin);
+}
+window.OVLiveCaptionsSendCue = function (streamId, cue) {
+    const ss = getStreamState(streamId);
+    if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN || !cue || !cue.text) return false;
+    try {
+        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 } }));
+        return true;
+    } catch { return false; }
+};
+window.OVLiveCaptionsTransport = function (streamId) {
+    return {
+        isOpen() {
+            const ss = getStreamState(streamId);
+            return !!(ss && ss.signalingWs && ss.signalingWs.readyState === WebSocket.OPEN);
+        },
+        sendSegment(pcm16, t0_ms) {
+            const ss = getStreamState(streamId);
+            if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
+            try {
+                ss.signalingWs.send(JSON.stringify({ type: 'caption-segment', seq: ++_captionSeq, t0_ms: Math.round(t0_ms) || 0, pcm16: _pcm16ToBase64(pcm16) }));
+                return true;
+            } catch { return false; }
+        },
+        // Captions off (05:06): tell the server to discard queued transcriptions for
+        // this stream instead of publishing them to viewers after the toggle.
+        sendStop() {
+            const ss = getStreamState(streamId);
+            if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
+            try { ss.signalingWs.send(JSON.stringify({ type: 'caption-segment-stop' })); return true; } catch { return false; }
+        },
+        onCue(cb) {
+            let set = _captionCueListeners.get(streamId);
+            if (!set) { set = new Set(); _captionCueListeners.set(streamId, set); }
+            set.add(cb);
+            return () => { set.delete(cb); if (!set.size) _captionCueListeners.delete(streamId); };
+        },
+    };
+};
+
 function sendBroadcastSignal(ss, msg) {
     if (!ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return false;
     if (ss.signalingWs.bufferedAmount > BROADCAST_SIGNALING_MAX_BUFFERED_AMOUNT) return false;
@@ -321,9 +378,12 @@ function sendBroadcastSignal(ss, msg) {
 
 function _ensureSfuBroadcastReady(streamId, reason = 'startup') {
     const ss = getStreamState(streamId);
-    if (!ss?.localStream || !ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return;
-    _handleSfuProduceRequest(streamId).catch((err) => {
+    if (!ss?.localStream || !ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+    // Answers true only when the studio is producing afterwards: false when producing failed, was skipped, or made
+    // neither a picture nor a sound (so a caller can report what came of a recovery).
+    return _handleSfuProduceRequest(streamId).then((ok) => ok === true).catch((err) => {
         console.warn(`[SFU Produce] Auto-start failed for stream ${streamId} during ${reason}:`, err.message);
+        return false;
     });
 }
 
@@ -1251,6 +1311,11 @@ async function loadExistingStreams(excludeStreamId) {
         const ended = all.filter(s => !s.is_live).slice(0, 4);
         activeListEl.innerHTML = live.map(s => renderStreamItem(s)).join('')
             + (ended.length ? `<div class="bc-last-streams"><h3>Your last streams</h3>${ended.map(_renderEndedStream).join('')}</div>` : '');
+        // The streamer's own recent session health, in plain words (Task AC): the just-ended stream if it
+        // is the one excluded from the list, else the newest ended stream.
+        const healthStream = (excludeStreamId && (data.streams || []).find(s => Number(s.id) === Number(excludeStreamId) && !s.is_live))
+            || (data.streams || []).find(s => !s.is_live);
+        _bcLoadHealthSummary(healthStream ? healthStream.id : null).catch(() => {});
         window._bcMyLive = live;
         window._bcMyLoaded = true;
         _updateBroadcastTopTabs(live.length, live);
@@ -1389,7 +1454,7 @@ function _renderLiveStreamCard(s) {
     const via = { webrtc: 'from a browser', whip: 'from an app (WHIP)', rtmp: 'from OBS or an app (RTMP)', jsmpeg: 'from a command line' }[s.protocol] || '';
     return `<div class="bc-live-card">
         <div class="bc-live-card-top"><span class="bc-live-card-pill"><span class="bc-live-card-dot" aria-hidden="true"></span>Live${forTime ? ` · ${forTime}` : ''}</span>
-            <span class="bc-live-card-watch"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${Number(s.total_viewer_count ?? s.viewer_count) || 0} watching</span></div>
+            <span class="bc-live-card-watch"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${Number(s.total_viewer_count ?? s.viewer_count) || 0} watching${Number(s.ai_viewer_count) > 0 ? ` · ${Number(s.ai_viewer_count)} AI` : ''}</span></div>
         <h3 class="bc-live-card-title">${esc(s.title || 'Untitled')}</h3>
         <p class="bc-live-card-sub">${via ? `Streaming ${esc(via)}` : 'Streaming'}${here ? ' · on this page' : ''}</p>
         <div class="bc-live-card-acts">
@@ -1531,7 +1596,11 @@ function _syncBrowserSourceUI() {
 }
 
 /* ── Create New Stream ───────────────────────────────────────── */
-async function createNewStream() {
+/**
+ * Go live. `accept` is what the streamer already chose when the camera gave nothing: 'sound-only' or 'no-picture'.
+ * A browser stream opens its camera or screen first and makes the stream only once there is a picture to send.
+ */
+async function createNewStream(accept = null) {
     const title = document.getElementById('bc-title')?.value.trim();
     const description = document.getElementById('bc-description')?.value.trim() || '';
     const method = broadcastState.selectedMethod;
@@ -1593,6 +1662,43 @@ async function createNewStream() {
     console.log('[Broadcast] Screen-share devices — mic:', screenMicEnabled ? screenAudio : 'off',
                 '| camera:', screenCamEnabled ? screenCamera : 'off');
 
+    // A browser stream: the picture comes first. The camera or the screen is opened and checked before anything
+    // is made on the server, so nobody is told a stream is live, and no viewer waits for a broadcaster, until there is
+    // something to send. A camera that gives nothing says so here, with what can be pressed.
+    let pending = null;
+    if (isBrowserStream) {
+        const soundOnly = accept === 'sound-only';
+        broadcastState.settings.screenShare = isScreenMode;
+        saveBroadcastSettings();
+        pending = createStreamState(null);
+        pending._cameraOverlayEnabled = isScreenMode && screenCamEnabled;
+        pending._soundOnly = soundOnly;   // stays with the stream when its media is opened again (a recovery)
+        const captureOpts = isScreenMode
+            ? { audioId: screenMicEnabled ? screenAudio : null, cameraId: screenCamEnabled ? screenCamera : null, skipMic: !screenMicEnabled, deferOverlay: true }
+            : { cameraId: createCamera, audioId: createAudio, soundOnly };
+        try {
+            await captureMediaInto(pending, captureOpts);
+            _goLiveMark('capture');
+        } catch (e) {
+            _releaseCapture(pending);
+            _goLiveMediaProblem({ error: e, mode: _goLiveCaptureMode(accept) });
+            return;
+        }
+        const mode = _goLiveCaptureMode(accept);   // what was really opened (a phone asked for a screen gets its camera)
+        const verdict = await _bcMediaVerdict(pending);
+        if (!_bcVerdictAccepted(verdict, accept)) {
+            const audio = pending.localStream && pending.localStream.getAudioTracks()[0];
+            const sound = !!audio && audio.readyState === 'live';
+            _releaseCapture(pending);
+            _goLiveMediaProblem({ verdict, mode, sound });
+            return;
+        }
+        // Camera and microphone were both asked for and the microphone is not there: the picture goes out, and says so.
+        const mic = pending.localStream && pending.localStream.getAudioTracks()[0];
+        if (mode === 'camera' && !(mic && mic.readyState === 'live')) toast('Your microphone did not start, so the stream goes out without sound', 'warning');
+        if (typeof _glShowFix === 'function') _glShowFix(null, { box: 'gl-golive-fix' });   // the picture is there: an old warning goes
+    }
+
     let _diagStreamId = null; // captured in catch for diagnostic logging
     try {
         const selectedManagedStream = document.getElementById('bc-managed-stream')?.value;
@@ -1620,8 +1726,9 @@ async function createNewStream() {
         }
         _diagStreamId = streamData?.id;
 
-        // Create per-stream state
-        const ss = createStreamState(streamData);
+        // Per-stream state: the camera or screen opened above is already in it
+        const ss = pending || createStreamState(streamData);
+        ss.streamData = streamData;
         ss.startedAt = new Date().toISOString();
         broadcastState.streams.set(streamData.id, ss);
         broadcastState.activeStreamId = streamData.id;
@@ -1643,34 +1750,15 @@ async function createNewStream() {
         _goLiveMark('tabs');
 
         if (isBrowserStream) {
-            // Set screen share mode before media capture
-            if (isScreenMode) {
-                broadcastState.settings.screenShare = true;
-                ss._cameraOverlayEnabled = screenCamEnabled;
-                saveBroadcastSettings();
-            } else {
-                broadcastState.settings.screenShare = false;
-                saveBroadcastSettings();
-            }
-
             showBrowserBroadcast(); _bcOptional(populateDeviceLists, populateTTSVoices, syncSettingsUI);
             _syncScreenShareUI();
             ensureBroadcastChat(streamData.id);
 
-            if (isScreenMode) {
-                // Screen share capture options
-                const captureOpts = {
-                    audioId: screenMicEnabled ? screenAudio : null,
-                    cameraId: screenCamEnabled ? screenCamera : null,
-                    skipMic: !screenMicEnabled,
-                };
-                await startMediaCapture(streamData.id, captureOpts);
-            } else {
-                await startMediaCapture(streamData.id, { cameraId: createCamera, audioId: createAudio });
-            }
+            // The camera bubble on a screen share: now that the stream's row exists, so it can be a stream of its own.
+            if (isScreenMode && ss._cameraOverlayEnabled) await captureScreenCameraOverlay(ss, { cameraId: screenCamEnabled ? screenCamera : null });
+            wireMediaCapture(streamData.id);
             // The live view showed before the camera started, which hid the camera buttons.
             syncBroadcastLiveButtonVisibility();
-            _goLiveMark('capture');
 
             connectSignaling(streamData.id);
             maybeStartRsRestream(streamData.id);
@@ -1728,6 +1816,8 @@ async function createNewStream() {
                 ..._goLiveDiag(),
             }),
         }).catch(() => {});
+        // The camera or screen opened above: the row was not made, or cleanupStream has just stopped it
+        if (pending) _releaseCapture(pending);
         // Clean up the orphaned stream state and server record if stream was created
         if (_diagStreamId) {
             cleanupStream(_diagStreamId);
@@ -2201,6 +2291,12 @@ function updateBroadcastSetting(key, value) {
     broadcastState.settings[key] = value; saveBroadcastSettings();
     // Size, frame rate and bitrate apply to a live broadcast at once (no restart).
     if (['broadcastRes', 'broadcastFps', 'broadcastBps'].includes(key) && broadcastState.activeStreamId) applyBroadcastQuality().catch(() => {});
+    if (['screenShare', 'micOnly'].includes(key)) {
+        for (const [, ss] of broadcastState.streams) {
+            try { _bcObserveEvents(ss); } catch { /* optional */ }
+            try { _bcHealthObserve(ss); } catch { /* optional */ }
+        }
+    }
 }
 
 /**
@@ -2435,15 +2531,36 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
     const ws = ss.signalingWs;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try { ws.send(JSON.stringify({ type: 'shape', width: Number(m[1]), height: Number(m[2]), why: how.why || null, kbps: how.kbps || null })); ss._reportedShape = resolution; } catch { /* next tick */ }
+    // A new shape can be an orientation change: the timeline card follows the same moment.
+    try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+    try { _bcHealthObserve(ss); } catch { /* optional */ }
 }
 
 /**
  * How much the camera sees (12-12; VOD 6908: a phone streamed five minutes of black, brightness 0 to 1.3 of 255, and
  * nobody was told). OVCapture.light (openvibe-shared 4.419.0; nothing before) reads the outgoing picture once a second:
  * the studio says so on the preview when it is black or very dark, and tells the server, which tells viewers when the
- * picture is all black. A camera switch is a new stream: the watcher follows it.
+ * picture is all black. A camera switch is a new stream: the watcher follows it. A screen share is not a camera, and
+ * what is black is said as a screen share (12-18).
  */
 const BC_LIGHT_READ = { everyMs: 2500, holdMs: 5000 };   // the light watch: a reading every 2.5 s, a change said once it held 5 s
+/**
+ * The video tracks that carry a screen share: the ones getDisplayMedia gave the studio, and the canvas a screen share is
+ * composited on with a camera overlay. A WeakSet, so a stopped track goes with its stream. Only the outgoing track can
+ * say what the picture is right now: the studio's screen-share setting is one switch for every slot and every moment (a
+ * camera slot beside a screen one, a toggle whose track has not changed hands yet, a phone that cannot share its
+ * screen), and a composite's canvas track reports no displaySurface at all.
+ */
+const _bcScreenTracks = typeof WeakSet === 'function' ? new WeakSet() : null;
+function _bcMarkScreenTrack(track) { if (_bcScreenTracks && track && typeof track === 'object') _bcScreenTracks.add(track); }
+/** Is the picture this outgoing track carries a screen share, not a camera? Where the studio got the track, or what the browser says it shows. */
+function _bcLightIsScreen(track) {
+    try {
+        if (_bcScreenTracks && track && typeof track === 'object' && _bcScreenTracks.has(track)) return true;
+        const st = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+        return !!(st && st.displaySurface);
+    } catch { return false; }
+}
 function _watchBroadcastLight(ss) {
     if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
     const stream = ss.localStream;
@@ -2493,13 +2610,17 @@ function _watchBroadcastLight(ss) {
                 _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
             const now = Date.now();
+            // A screen share that is all black is said as a screen share, not as a camera (12-18): the studio's own note
+            // and the word the server passes to viewers both follow what this outgoing track is, not what the studio's
+            // screen-share switch happens to say.
+            const screen = _bcLightIsScreen(track);
             const changed = state !== ss._lightState;
             if (changed) {
                 ss._lightState = state;
-                if (ss === getActiveStreamState()) _showBroadcastLightNote(state);
+                if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
             } else if (now - (ss._lightSentAt || 0) < 15000) return;
             const ws = ss.signalingWs;
-            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state })); ss._lightSentAt = now; } catch { /* the next tick */ } }
+            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state, screen })); ss._lightSentAt = now; } catch { /* the next tick */ } }
         }, BC_LIGHT_READ);
     } catch { ss._stopLight = null; }
 }
@@ -2524,13 +2645,7 @@ async function _bcCameraLuma(track) {
             const so = x.srcObject;
             return so && typeof so.getVideoTracks === 'function' && so.getVideoTracks().includes(track) && x.readyState >= 2 && x.videoWidth > 0;
         });
-        if (!v) return null;
-        try {
-            const c = document.createElement('canvas'); c.width = 32; c.height = 18;
-            const g = c.getContext('2d', { willReadFrequently: true });
-            g.drawImage(v, 0, 0, 32, 18);
-            return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
-        } catch { return null; }
+        return _bcVideoLuma(v);
     }
     try {
         const grab = new ImageCapture(track).grabFrame();
@@ -2543,6 +2658,17 @@ async function _bcCameraLuma(track) {
         return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
     } catch { return null; }
 }
+/** Read pixels from the same already-decoded frame used for the readiness check. */
+function _bcVideoLuma(video) {
+    if (!_bcProbeHasFrame(video)) return null;
+    try {
+        const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+        const g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(video, 0, 0, 32, 18);
+        return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
+    } catch { return null; }
+}
+
 /** A frame's pixels (RGBA) → { mean, p90, p95 } of their brightness, 0-255. */
 function _bcLumaStats(px) {
     const v = [];
@@ -2624,7 +2750,7 @@ function _bcNotes(make) {
 }
 function _bcNotesTidy() { const box = _bcNotes(false); if (box && !box.children.length) box.remove(); }
 
-function _showBroadcastLightNote(state) {
+function _showBroadcastLightNote(state, screen) {
     let note = document.getElementById('bc-light-note');
     if (state !== 'black' && state !== 'dark') { if (note) { note.remove(); _bcNotesTidy(); } return; }
     if (!note) {
@@ -2642,8 +2768,12 @@ function _showBroadcastLightNote(state) {
     note.dataset.state = state;
     note.querySelector('i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
     note.querySelector('span').textContent = state === 'black'
-        ? 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.'
-        : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.';
+        ? (screen
+            ? 'Your screen share shows only black: viewers see nothing. Is the window you share dark, minimized or on another screen?'
+            : 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.')
+        : (screen
+            ? 'Your screen share is very dark: viewers can hardly see it. Brighten the window you share.'
+            : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.');
 }
 
 /*
@@ -2871,6 +3001,166 @@ function clearGlobalDisplayTimers() {
     _stopViewerPlacesPoll();
 }
 
+/* ── Broadcast timeline events (Task AA) ────────────────────────
+   Device class, orientation, source switch and reconnect-after-drop are detected at the studio
+   (public/js/broadcast-events.js) and posted to /api/streams/:id/broadcast-event, which forwards
+   them to OpenVibe.Chat's timeline (chat_timeline_events, scope 'stream'). One card a minute per
+   kind is enforced in the detector and again on the server. */
+function _bcCurrentOrientation(ss) {
+    const E = window.OVBroadcastEvents;
+    if (!E) return null;
+    const v = document.getElementById('bc-video-preview');
+    if (v && v.videoWidth && v.videoHeight) return E.orientationOf(v.videoWidth, v.videoHeight);
+    const track = ss && ss.localStream && ss.localStream.getVideoTracks()[0];
+    const set = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+    if (set && set.width && set.height) return E.orientationOf(set.width, set.height);
+    if (screen.orientation && /^(portrait|landscape)/.test(screen.orientation.type || '')) return screen.orientation.type.split('-')[0];
+    if (window.innerWidth && window.innerHeight) return E.orientationOf(window.innerWidth, window.innerHeight);
+    return null;
+}
+function _bcCurrentSource(ss) {
+    const E = window.OVBroadcastEvents;
+    if (!E) return null;
+    const ms = (ss && ss.streamData) || {};
+    return E.sourceOf({
+        method: ms.streaming_method || ms.protocol || (typeof broadcastState !== 'undefined' ? broadcastState.selectedMethod : null) || 'browser',
+        screenShare: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.screenShare),
+        micOnly: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.micOnly),
+        browser_mode: ms.browser_mode || (typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.browserMode),
+    });
+}
+/* The last device is persisted server-side against the logical broadcast (the stream slot when there
+   is one, else the live stream): a fresh studio on another device reads it from streamData.broadcast_device
+   and emits the switch, never relying on the other device's browser storage. */
+function _bcRememberedDevice(ss) {
+    const d = ss && ss.streamData;
+    const v = d && d.broadcast_device;
+    return v && ['desktop', 'phone', 'tablet'].includes(v) ? v : null;
+}
+function _bcRememberDevice(ss, device) {
+    const d = ss && ss.streamData;
+    if (!d || !device || ss._bcSavedDevice === device || ss._bcSavingDevice === device) return;
+    // Saved means the server answered ok: until then another observe retries. A failed write must not leave the
+    // local baseline marked saved or the in-flight state stuck, or another device never hears this one's choice.
+    ss._bcSavingDevice = device;
+    const clear = () => { if (ss._bcSavingDevice === device) ss._bcSavingDevice = null; };
+    try {
+        const req = fetch(`/api/streams/${d.id}/broadcast-device`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({ device }),
+            keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') { clear(); return; }
+        req.then((r) => {
+            if (!r || !r.ok) { clear(); return; }
+            ss._bcSavedDevice = device;
+            d.broadcast_device = device;
+            clear();
+        }, clear);
+    } catch { clear(); /* a device never stops the stream */ }
+}
+function _bcPostBroadcastEvent(ss, event) {
+    if (!ss || !ss.streamData || !event) return;
+    const sid = ss.streamData.id;
+    try {
+        fetch(`/api/streams/${sid}/broadcast-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(event),
+            keepalive: true,
+        }).catch(() => {});
+    } catch { /* a card never stops the stream */ }
+}
+function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
+    const E = window.OVBroadcastEvents;
+    if (!E || !ss || !ss.streamData || typeof WebSocket === 'undefined' || !ss.signalingWs) return;
+    if (!ss._bcEvents) ss._bcEvents = E.create({ limitMs: 60000 });
+    const obs = { device: E.deviceClass(navigator), orientation: _bcCurrentOrientation(ss), source: _bcCurrentSource(ss) };
+    if (!ss._bcEvents.snapshot()) {
+        const last = _bcRememberedDevice(ss);
+        ss._bcEvents.init(last && last !== obs.device ? { device: last, orientation: obs.orientation, source: obs.source } : obs);
+    }
+    if (reconnectGapMs != null && reconnectGapMs >= 1000) {
+        const rec = ss._bcEvents.reconnect(reconnectGapMs);
+        if (rec) _bcPostBroadcastEvent(ss, rec);
+    }
+    const events = ss._bcEvents.observe(obs) || [];
+    for (const ev of events) _bcPostBroadcastEvent(ss, ev);
+    if (obs.device) _bcRememberDevice(ss, obs.device);
+}
+
+/* ── Stream health session facts (Task AC) ──────────────────────
+   The streamer's own studio reports device/orientation/source/network/reconnect facts to Live
+   (POST /api/streams/:id/health-event, owner-only, stored in stream_history scope) and, after the
+   stream, shows GET /api/streams/:id/health-summary in plain words. Same facts Task AA reports. */
+function _bcHealthOrientation(ss) {
+    try {
+        const E = window.OVStreamHealthEvents;
+        if (!E) return null;
+        const v = document.getElementById('bc-video-preview');
+        if (v && v.videoWidth && v.videoHeight) return E.orientationOf(v.videoWidth, v.videoHeight);
+        const track = ss && ss.localStream && ss.localStream.getVideoTracks()[0];
+        const set = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+        if (set && set.width && set.height) return E.orientationOf(set.width, set.height);
+        if (screen.orientation && /^(portrait|landscape)/.test(screen.orientation.type || '')) return screen.orientation.type.split('-')[0];
+        if (window.innerWidth && window.innerHeight) return E.orientationOf(window.innerWidth, window.innerHeight);
+    } catch { /* optional */ }
+    return null;
+}
+function _bcHealthSnapshot(ss) {
+    const E = window.OVStreamHealthEvents;
+    if (!E) return null;
+    const ms = (ss && ss.streamData) || {};
+    return {
+        device: E.deviceClass(navigator),
+        orientation: _bcHealthOrientation(ss),
+        source: E.sourceOf({
+            method: ms.streaming_method || ms.protocol || (typeof broadcastState !== 'undefined' ? broadcastState.selectedMethod : null) || 'browser',
+            screenShare: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.screenShare),
+            micOnly: !!(typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.micOnly),
+            browserMode: ms.browser_mode || (typeof broadcastState !== 'undefined' && broadcastState.settings && broadcastState.settings.browserMode),
+        }),
+        network: E.networkKind(typeof navigator !== 'undefined' ? navigator : null),
+    };
+}
+function _bcHealthPost(ss, event) {
+    if (!ss || !ss.streamData || !event) return;
+    try {
+        fetch(`/api/streams/${ss.streamData.id}/health-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(event),
+            keepalive: true,
+        }).catch(() => {});
+    } catch { /* never stops the stream */ }
+}
+function _bcHealthTracker(ss) {
+    if (!window.OVStreamHealthEvents || !ss || !ss.streamData) return null;
+    if (!ss._bcHealth) ss._bcHealth = window.OVStreamHealthEvents.create({ post: (ev) => _bcHealthPost(ss, ev) });
+    return ss._bcHealth;
+}
+function _bcHealthObserve(ss) {
+    const tr = _bcHealthTracker(ss);
+    if (!tr) return;
+    const snap = _bcHealthSnapshot(ss);
+    if (!snap) return;
+    if (!tr.snapshot()) { tr.init(snap); return; }
+    tr.observe(snap);
+}
+function _bcHealthDrop(ss) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.dropped(); } catch { /* optional */ } }
+function _bcHealthReconnect(ss, gapMs) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.reconnect(gapMs); } catch { /* optional */ } }
+async function _bcLoadHealthSummary(streamId) {
+    const el = document.getElementById('bc-stream-health');
+    if (!el) return;
+    if (!streamId) { el.hidden = true; el.replaceChildren(); return; }
+    try {
+        const summary = await api(`/streams/${streamId}/health-summary`);
+        if (window.OVStreamHealthEvents) window.OVStreamHealthEvents.renderSummary(el, summary);
+        else { el.hidden = true; el.replaceChildren(); }
+    } catch { el.hidden = true; el.replaceChildren(); }
+}
+
 /* ── Per-Stream Heartbeat ────────────────────────────────────── */
 
 function startHeartbeat(streamId) {
@@ -2880,12 +3170,17 @@ function startHeartbeat(streamId) {
     const sid = ss.streamData.id;
     ss.heartbeatInterval = setInterval(async () => {
         try {
+            // The mic switch rides along (12-17): a stream that is quiet because its streamer muted their mic is not told
+            // it has no sound. 'none' when there is no audio track at all.
+            const tracks = (ss.localStream && ss.localStream.getAudioTracks) ? ss.localStream.getAudioTracks() : [];
+            const mic = !tracks.length ? 'none' : tracks.every((t) => !t.enabled) ? 'off' : 'on';
             const res = await fetch(`/api/streams/${sid}/heartbeat`, {
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${localStorage.getItem('token')}`,
                     'Content-Type': 'application/json',
                 },
+                body: JSON.stringify({ mic }),
             });
             if (!res.ok) {
                 // Server might be restarting — retry several times before giving up.
@@ -2915,6 +3210,8 @@ function startHeartbeat(streamId) {
         } catch {
             // Network error — don't clean up, server may be restarting
         }
+        try { _bcHealthObserve(ss); } catch { /* optional */ }
+        try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
         // Only capture thumbnail if this is the active stream (has the preview element)
         if (broadcastState.activeStreamId === streamId) captureLiveThumbnail(streamId);
     }, 30000);
@@ -3328,16 +3625,48 @@ function _buildDisplayMediaConstraints(resolution) {
 }
 
 /**
+ * Is this the browser's final answer, whatever else is asked of the camera? A refusal, an unanswered prompt or no camera
+ * API at all: asking again three more ways only delays what the streamer is told (12-13, savita on Android: five go-lives
+ * each spent 1 m 45 s on retries while the stream was already "live" with no picture).
+ */
+function _cameraAnswerIsFinal(err) {
+    const name = err && err.name;
+    return name === 'NotAllowedError' || name === 'SecurityError' || name === 'NotSupportedError' || name === 'TimeoutError';
+}
+
+/**
+ * Is the camera busy (another app has it, or it was only just let go)? A combined request is answered the same however
+ * it is asked: only the picture and the sound on their own can still open, so those are what is tried next (12-17).
+ */
+function _cameraAnswerIsBusy(err) {
+    const name = err && err.name;
+    return name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError';
+}
+
+/**
  * Start media capture for a specific stream.
  * @param {number} streamId
  * @param {object} [opts] - Optional device overrides
  * @param {string} [opts.cameraId] - Camera device ID (overrides global setting)
  * @param {string} [opts.audioId] - Audio device ID (overrides global setting)
  */
+
 async function startMediaCapture(streamId, opts = {}) {
     const ss = getStreamState(streamId);
     if (!ss) return;
+    await captureMediaInto(ss, opts);
+    wireMediaCapture(streamId);
+}
+
+/**
+ * Open the camera or the screen into `ss` (`ss.localStream`, and what goes with it: the screen, the microphone, the
+ * mixer). Nothing here needs the stream's row on the server: going live opens the picture first and makes the stream
+ * only once there is one to send (12-17, the X8 audit: 15 streams in a week were rows with no media at all, some of
+ * them live for 1 m 48 s while viewers waited for a broadcaster who never came).
+ */
+async function captureMediaInto(ss, opts = {}) {
     const s = broadcastState.settings;
+    const soundOnly = !!opts.soundOnly || !!(ss && ss._soundOnly);   // the streamer's own choice stays with the stream
     const forceCamera = opts.cameraId || s.forceCamera;
     const forceAudio = (opts.skipMic) ? null : (opts.audioId || s.forceAudio);
     const res = BROADCAST_RES_SIZES[getBroadcastResolution()] || BROADCAST_RES_SIZES['720'];
@@ -3373,6 +3702,8 @@ async function startMediaCapture(streamId, opts = {}) {
             }
         }
         ss._screenStream = screenStream;
+        // Remembered per track, so what is black is said as a screen share whatever the setting says later.
+        screenStream.getVideoTracks().forEach(_bcMarkScreenTrack);
 
         // Handle user cancelling screen share picker (track ended immediately)
         const screenTrack = screenStream.getVideoTracks()[0];
@@ -3401,28 +3732,31 @@ async function startMediaCapture(streamId, opts = {}) {
 
         // Get mic audio separately (unless skipped). Desktop audio comes from getDisplayMedia.
         let micStream = null;
+        let relaxedMic = false;
         if (forceAudio !== null) {
             audioConstraints = buildAudioConstraints(s, forceAudio); // uses exact for explicit devices
             try {
                 micStream = await _getUserMediaWithTimeout({ audio: audioConstraints, video: false });
-                // Verify the browser attached the requested mic
-                if (forceAudio && forceAudio !== 'default') {
-                    const appliedMic = micStream.getAudioTracks()[0]?.getSettings?.().deviceId;
-                    if (appliedMic && appliedMic !== forceAudio) {
-                        console.warn('[Broadcast] Screen share mic mismatch: requested', forceAudio, 'got', appliedMic);
-                        _warnDeviceMismatch('mic');
-                    }
-                }
             } catch (micErr) {
                 // Exact constraint rejected — retry soft
                 if ((micErr.name === 'OverconstrainedError' || micErr.name === 'NotFoundError') && forceAudio && forceAudio !== 'default') {
                     try {
                         const softAudio = buildAudioConstraints(s, forceAudio, { soft: true });
                         micStream = await _getUserMediaWithTimeout({ audio: softAudio, video: false });
-                        _warnDeviceMismatch('mic');
-                    } catch { micStream = null; }
-                } else {
-                    micStream = null;
+                        relaxedMic = true;
+                    } catch { /* screen sharing can continue without a microphone */ }
+                }
+            }
+        }
+        if (micStream) {
+            // Own the newly opened mic before diagnostics or Web Audio setup can fail.
+            ss._micStream = micStream;
+            if (relaxedMic) _warnDeviceMismatch('mic');
+            else if (forceAudio && forceAudio !== 'default') {
+                const appliedMic = micStream.getAudioTracks()[0]?.getSettings?.().deviceId;
+                if (appliedMic && appliedMic !== forceAudio) {
+                    console.warn('[Broadcast] Screen share mic mismatch: requested', forceAudio, 'got', appliedMic);
+                    _warnDeviceMismatch('mic');
                 }
             }
         }
@@ -3435,58 +3769,18 @@ async function startMediaCapture(streamId, opts = {}) {
         const screenAudioTracks = screenStream.getAudioTracks();
         _ensureAudioMixer(ss);
         if (screenAudioTracks.length > 0) _mixSetSource(ss, 'desktop', new MediaStream(screenAudioTracks));
-        if (micStream) { _mixSetSource(ss, 'mic', micStream); ss._micStream = micStream; }
+        if (micStream) _mixSetSource(ss, 'mic', micStream);
         const finalAudioTrack = _mixOutputTrack(ss);
 
-        // If camera overlay is enabled, capture camera too and composite onto canvas
-        if (ss._cameraOverlayEnabled) {
-            let camStream;
-            try {
-                const camConstraints = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() } };
-                if (forceCamera && forceCamera !== 'default') camConstraints.deviceId = { exact: forceCamera };
-                camStream = await _getUserMediaWithTimeout({ video: camConstraints, audio: false });
-            } catch (err) {
-                // Exact overlay camera constraint rejected — retry soft
-                if ((err.name === 'OverconstrainedError' || err.name === 'NotFoundError') && forceCamera && forceCamera !== 'default') {
-                    try {
-                        const softCam = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() }, deviceId: forceCamera };
-                        camStream = await _getUserMediaWithTimeout({ video: softCam, audio: false });
-                        _warnDeviceMismatch('camera');
-                    } catch { camStream = null; }
-                } else {
-                    console.warn('[Broadcast] Camera overlay failed, proceeding without:', err.message);
-                    camStream = null;
-                }
-            }
-            ss._cameraOverlayStream = camStream;
-
-            if (camStream && window.OVCamPip && OVCamPip.wanted(ss) && await OVCamPip.prepare(ss)) {
-                // The camera as a stream of its own (broadcast-cam-pip.js): the screen share goes out alone, and the camera
-                // goes live on its own slot, this slot's picture-in-picture, with its own VOD. When its slot or its
-                // go-live fails (prepare), it is drawn into the screen share below, as before.
-                const combined = new MediaStream();
-                screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
-                if (finalAudioTrack) combined.addTrack(finalAudioTrack);
-                ss.localStream = combined;
-                ss._cameraOverlayStream = null;   // OVCamPip owns it now, and stops it
-                OVCamPip.start(ss, camStream);
-            } else if (camStream) {
-                _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudioTrack, res);
-            } else {
-                // Camera not available — screen-only
-                const combined = new MediaStream();
-                screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
-                if (finalAudioTrack) combined.addTrack(finalAudioTrack);
-                ss.localStream = combined;
-            }
-        } else {
-            // Screen share without camera overlay (a camera that was its own stream ends with it)
-            if (window.OVCamPip) OVCamPip.stop(streamId);
-            const combined = new MediaStream();
-            screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
-            if (finalAudioTrack) combined.addTrack(finalAudioTrack);
-            ss.localStream = combined;
-        }
+        // The screen and the sound are in. A camera bubble is added once the stream's row exists, because its own
+        // picture-in-picture stream is made from it: captureScreenCameraOverlay(ss, opts), below.
+        const combined = new MediaStream();
+        screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
+        if (finalAudioTrack) combined.addTrack(finalAudioTrack);
+        ss.localStream = combined;
+        // Without a camera overlay, a camera that was its own stream ends with this one.
+        if (!ss._cameraOverlayEnabled && window.OVCamPip) OVCamPip.stop(ss.streamData && ss.streamData.id);
+        if (ss._cameraOverlayEnabled && !opts.deferOverlay) await captureScreenCameraOverlay(ss, opts);
     } else {
         // Hoist these so post-capture verification below can see them regardless of
         // which inner branch ran (micOnly / cameraOnly / standard).
@@ -3494,10 +3788,12 @@ async function startMediaCapture(streamId, opts = {}) {
         let hasExplicitAudio  = forceAudio  && forceAudio  !== 'default' && forceAudio !== null;
         let _captureFellBack = false;
         // Mic-only and camera-only open their own: a preview handed over at Go live is let go first (12-13).
-        if ((s.micOnly || s.cameraOnly) && window._glHandoff) _takeGoLiveHandoff({ hasExplicitCamera: true, forceCamera: null });
+        if ((s.micOnly || s.cameraOnly || soundOnly) && window._glHandoff) _takeGoLiveHandoff({ hasExplicitCamera: true, forceCamera: null });
 
         // ── Mic-only mode: audio only, generate a placeholder video canvas ──
-        if (s.micOnly) {
+        // (also the streamer's own choice, "go live with sound only", when the camera could not be opened: it stays with
+        // the stream, so that a later re-capture is sound only too)
+        if (s.micOnly || soundOnly) {
             audioConstraints = buildAudioConstraints(s, forceAudio);
             try {
                 const audioStream = await _getUserMediaWithTimeout({ video: false, audio: audioConstraints });
@@ -3531,7 +3827,7 @@ async function startMediaCapture(streamId, opts = {}) {
                 ss._micOnlyCanvas = canvas;  // keep reference to prevent GC
             } catch (e) {
                 console.error('[Broadcast] Mic-only capture failed:', e.message);
-                throw new Error('Could not access microphone for audio-only mode');
+                throw e;   // the browser's own error: its name is what the streamer's words are chosen from
             }
         // ── Camera-only mode: video only, no microphone ──
         } else if (s.cameraOnly) {
@@ -3548,7 +3844,7 @@ async function startMediaCapture(streamId, opts = {}) {
                 try {
                     ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: false });
                 } catch (e2) {
-                    throw new Error('Could not access camera for video-only mode');
+                    throw e2;
                 }
             }
         // ── Standard camera + mic mode ──
@@ -3566,9 +3862,12 @@ async function startMediaCapture(streamId, opts = {}) {
         // preview had just let go of hung or failed on some phones).
         const handed = _takeGoLiveHandoff({ forceCamera, forceAudio, hasExplicitCamera, hasExplicitAudio });
         if (handed) { ss.localStream = handed; ss._cameraHandedOver = true; }
+        const tried = [];   // every answer the browser gave, for the report when nothing opens
         if (!ss.localStream) try {
             ss.localStream = await _getUserMediaWithTimeout({ video: videoConstraints, audio: audioConstraints });
         } catch (firstErr) {
+            tried.push(firstErr);
+            if (_cameraAnswerIsFinal(firstErr)) throw firstErr;
             // If exact constraint was the cause (OverconstrainedError / NotFoundError), relax and warn
             const isExactFail = firstErr.name === 'OverconstrainedError' || firstErr.name === 'NotFoundError';
             if (isExactFail && (hasExplicitCamera || hasExplicitAudio)) {
@@ -3580,38 +3879,49 @@ async function startMediaCapture(streamId, opts = {}) {
                 const softAudio = buildAudioConstraints(s, forceAudio, { soft: true });
                 try {
                     ss.localStream = await _getUserMediaWithTimeout({ video: softVideo, audio: softAudio });
-                } catch { /* fall through to facingMode fallback below */ }
-            }
-            if (!ss.localStream) {
-            // Fallback 1: drop deviceId, use facingMode (common mobile fix)
-            console.warn('[Broadcast] getUserMedia failed, trying facingMode fallback:', firstErr.message);
-            try {
-                const fallbackVideo = { facingMode: 'user', width: { ideal: res.w }, height: { ideal: res.h } };
-                const fallbackAudio = buildAudioConstraints(s, 'default', { soft: true });
-                ss.localStream = await _getUserMediaWithTimeout({ video: fallbackVideo, audio: fallbackAudio });
-            } catch (secondErr) {
-                // Fallback 2: bare minimum — just {video: true, audio: true}
-                console.warn('[Broadcast] facingMode fallback failed, trying bare minimum:', secondErr.message);
-                try {
-                    ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: true });
-                } catch (thirdErr) {
-                    // Fallback 3: video and audio separately
-                    console.warn('[Broadcast] Combined bare failed, trying separate:', thirdErr.message);
-                    let vStream, aStream, lastErr = thirdErr;
-                    try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch (e) { lastErr = e; }
-                    try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch (e) { lastErr = e; }
-                    // The browser's own reasons ride along (12-13: the report said only "Could not access any camera"),
-                    // and the words people see follow the real one (blocked, busy, not found).
-                    if (!vStream && !aStream) throw Object.assign(new Error('Could not access any camera or microphone'), {
-                        name: (lastErr && lastErr.name) || 'Error',
-                        causes: [firstErr, secondErr, thirdErr, lastErr].filter(Boolean).map((e) => `${e.name || 'Error'}: ${String(e.message || '').slice(0, 120)}`),
-                    });
-                    ss.localStream = new MediaStream();
-                    if (vStream) vStream.getTracks().forEach(t => ss.localStream.addTrack(t));
-                    if (aStream) aStream.getTracks().forEach(t => ss.localStream.addTrack(t));
+                } catch (softErr) {
+                    tried.push(softErr);
+                    if (_cameraAnswerIsFinal(softErr)) throw softErr;   // the prompt can come on the retry: that is the answer
                 }
             }
-            } // end if (!ss.localStream)
+            // A busy camera answers a combined request the same however it is asked: go straight to the picture and the
+            // sound on their own (12-17).
+            if (!ss.localStream && !_cameraAnswerIsBusy(tried[tried.length - 1])) {
+                // Fallback 1: drop deviceId, use facingMode (common mobile fix)
+                console.warn('[Broadcast] getUserMedia failed, trying facingMode fallback:', firstErr.message);
+                try {
+                    const fallbackVideo = { facingMode: 'user', width: { ideal: res.w }, height: { ideal: res.h } };
+                    const fallbackAudio = buildAudioConstraints(s, 'default', { soft: true });
+                    ss.localStream = await _getUserMediaWithTimeout({ video: fallbackVideo, audio: fallbackAudio });
+                } catch (secondErr) {
+                    tried.push(secondErr);
+                    if (_cameraAnswerIsFinal(secondErr)) throw secondErr;
+                    // Fallback 2: bare minimum — just {video: true, audio: true}
+                    console.warn('[Broadcast] facingMode fallback failed, trying bare minimum:', secondErr.message);
+                    try {
+                        ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: true });
+                    } catch (thirdErr) {
+                        tried.push(thirdErr);
+                        if (_cameraAnswerIsFinal(thirdErr)) throw thirdErr;
+                    }
+                }
+            }
+            if (!ss.localStream) {
+                // Fallback 3: video and audio separately
+                console.warn('[Broadcast] Combined capture failed, trying separate:', tried[tried.length - 1].message);
+                let vStream = null, aStream = null, lastErr = tried[tried.length - 1];
+                try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch (e) { lastErr = e; tried.push(e); }
+                try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch (e) { lastErr = e; tried.push(e); }
+                // The browser's own reasons ride along (12-13: the report said only "Could not access any camera"),
+                // and the words people see follow the real one (blocked, busy, not found).
+                if (!vStream && !aStream) throw Object.assign(new Error('Could not access any camera or microphone'), {
+                    name: (lastErr && lastErr.name) || 'Error',
+                    causes: tried.filter(Boolean).map((e) => `${e.name || 'Error'}: ${String(e.message || '').slice(0, 120)}`),
+                });
+                ss.localStream = new MediaStream();
+                if (vStream) vStream.getTracks().forEach(t => ss.localStream.addTrack(t));
+                if (aStream) aStream.getTracks().forEach(t => ss.localStream.addTrack(t));
+            }
         }
         } // end standard camera+mic mode
 
@@ -3641,7 +3951,60 @@ async function startMediaCapture(streamId, opts = {}) {
             }
         }
     }
+}
 
+/**
+ * The camera on a screen share: a stream of its own (broadcast-cam-pip.js) or drawn into the picture. The screen goes
+ * out alone when the camera cannot be opened, and the streamer is told.
+ */
+async function captureScreenCameraOverlay(ss, opts = {}) {
+    const forceCamera = opts.cameraId || broadcastState.settings.forceCamera;
+    const res = BROADCAST_RES_SIZES[getBroadcastResolution()] || BROADCAST_RES_SIZES['720'];
+    const screenStream = ss._screenStream;
+    if (!screenStream) return;
+    const screenTrack = screenStream.getVideoTracks()[0];
+    const finalAudioTrack = _mixOutputTrack(ss);
+    let camStream;
+    try {
+        const camConstraints = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() } };
+        if (forceCamera && forceCamera !== 'default') camConstraints.deviceId = { exact: forceCamera };
+        camStream = await _getUserMediaWithTimeout({ video: camConstraints, audio: false });
+    } catch (err) {
+        // Exact overlay camera constraint rejected — retry soft
+        if ((err.name === 'OverconstrainedError' || err.name === 'NotFoundError') && forceCamera && forceCamera !== 'default') {
+            try {
+                const softCam = { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: getBroadcastFrameRate() }, deviceId: forceCamera };
+                camStream = await _getUserMediaWithTimeout({ video: softCam, audio: false });
+                _warnDeviceMismatch('camera');
+            } catch { camStream = null; }
+        } else {
+            console.warn('[Broadcast] Camera overlay failed, proceeding without:', err.message);
+            camStream = null;
+        }
+    }
+    ss._cameraOverlayStream = camStream;
+
+    if (camStream && window.OVCamPip && OVCamPip.wanted(ss) && await OVCamPip.prepare(ss)) {
+        // The camera as a stream of its own (broadcast-cam-pip.js): the screen share goes out alone, and the camera
+        // goes live on its own slot, this slot's picture-in-picture, with its own VOD. When its slot or its
+        // go-live fails (prepare), it is drawn into the screen share below, as before.
+        const combined = new MediaStream();
+        screenStream.getVideoTracks().forEach(t => combined.addTrack(t));
+        if (finalAudioTrack) combined.addTrack(finalAudioTrack);
+        ss.localStream = combined;
+        ss._cameraOverlayStream = null;   // OVCamPip owns it now, and stops it
+        OVCamPip.start(ss, camStream);
+    } else if (camStream) {
+        _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudioTrack, res);
+    } else {
+        toast('Your camera could not be turned on: the screen goes out without it', 'warning');
+    }
+}
+
+/** Wire what captureMediaInto opened to the stream that now exists: gain, recovery, the frame watchdog, the preview. */
+function wireMediaCapture(streamId) {
+    const ss = getStreamState(streamId);
+    if (!ss) return;
     optimizeOutgoingStream(streamId);
     applyManualGain(streamId);
     attachLocalStreamRecoveryHandlers(streamId);
@@ -3662,6 +4025,206 @@ async function startMediaCapture(streamId, opts = {}) {
         }
     }
     updateBroadcastMobileChatFab();
+}
+
+/** A fresh video sink proves a frame reached playback; track state and metadata alone do not. */
+function _bcProbeHasFrame(probe) {
+    return !!(probe && probe.readyState >= 2 && probe.videoWidth > 0 && probe.videoHeight > 0);
+}
+
+function _bcCloseFrameProbe(probe) {
+    if (!probe) return;
+    try { probe.pause(); } catch { /* */ }
+    probe.srcObject = null;   // the capture stream owns the track; do not stop it on a successful probe
+    probe.remove();
+}
+
+function _bcOpenFrameProbe(track) {
+    let probe = null;
+    try {
+        probe = document.createElement('video');
+        probe.muted = true;
+        probe.playsInline = true;
+        probe.setAttribute('aria-hidden', 'true');
+        probe.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none';
+        // Attach the same track to a muted inline sink, not a second camera or screen capture.
+        probe.srcObject = new MediaStream([track]);
+        document.body.append(probe);
+        probe.play()?.catch(() => {});   // a refused play still takes the same bounded readiness path
+        return probe;
+    } catch {
+        _bcCloseFrameProbe(probe);
+        return null;
+    }
+}
+
+function _bcTrackHasFrames(track, probe, timeoutMs = 3000) {
+    if (!probe) return Promise.resolve(false);
+    return new Promise((resolve) => {
+        let timer, poll;
+        const finish = (result) => {
+            clearTimeout(timer); clearInterval(poll);
+            resolve(result);
+        };
+        function check() {
+            if (track.readyState !== 'live') return finish(false);
+            // HAVE_CURRENT_DATA (not HAVE_METADATA) means a frame can be read from this playback sink.
+            if (!track.muted && track.enabled !== false && _bcProbeHasFrame(probe)) finish(true);
+        }
+        poll = setInterval(check, 80);
+        timer = setTimeout(() => finish(false), timeoutMs);
+        check();
+    });
+}
+
+/**
+ * What the camera or the screen really gives, once it is open: 'ok', or why there is no picture to send.
+ *   'sound-only'  no camera track, the microphone works
+ *   'ended'       the track ended (the screen share was stopped, the camera was taken)
+ *   'no-frames'   a track, but not one frame since it opened (a busy camera, a window that is hidden)
+ *   'black'       frames, all of them black (a covered lens, a virtual camera that is off)
+ *   'no-sound'    the microphone was the one asked for (an audio-only stream), and there is none
+ * A browser that cannot say (no frame to read) is never called black.
+ */
+async function _bcMediaVerdict(ss, { framesMs = 3000 } = {}) {
+    const stream = ss && ss.localStream;
+    const video = stream && stream.getVideoTracks()[0];
+    const audio = stream && stream.getAudioTracks()[0];
+    const live = (t) => !!t && t.readyState === 'live';
+    if (broadcastState.settings.micOnly || ss._soundOnly) return live(audio) ? 'ok' : 'no-sound';
+    if (!video) return live(audio) ? 'sound-only' : 'nothing';
+    if (!live(video)) return 'ended';
+    const probe = _bcOpenFrameProbe(video);
+    try {
+        if (!await _bcTrackHasFrames(video, probe, framesMs)) return live(video) ? 'no-frames' : 'ended';
+        if (broadcastState.settings.screenShare) return 'ok';
+        // Early camera frames may be dark; only diagnose black if three samples half a second apart agree.
+        for (let i = 0; i < 3; i++) {
+            if (!live(video)) return 'ended';
+            if (video.muted || !_bcProbeHasFrame(probe)) return 'no-frames';
+            const seen = _bcVideoLuma(probe);
+            if (seen == null || _bcLightOf(seen) !== 'black') return 'ok';
+            if (i < 2) await new Promise((r) => setTimeout(r, 500));
+        }
+        return 'black';
+    } finally {
+        _bcCloseFrameProbe(probe);
+    }
+}
+
+/** Did the streamer already say what to do about it? 'no-picture' accepts a confirmed black camera frame, never a missing frame. */
+function _bcVerdictAccepted(verdict, accept) {
+    if (verdict === 'ok') return true;
+    return accept === 'no-picture' && verdict === 'black';
+}
+
+/** Let go of whatever captureMediaInto opened, with no stream to clean up: every track stopped, the mixer closed. */
+function _releaseCapture(ss) {
+    if (!ss) return;
+    ss._suppressRecovery = true;
+    try { _cleanupComposite(ss); } catch { /* */ }
+    for (const stream of [ss.localStream, ss._screenStream, ss._micStream, ss._cameraOverlayStream]) {
+        try { stream && stream.getTracks().forEach((t) => t.stop()); } catch { /* */ }
+    }
+    try { _teardownAudioMixer(ss); } catch { /* */ }
+    ss.localStream = null; ss._screenStream = null; ss._micStream = null; ss._cameraOverlayStream = null;
+}
+
+/** What going live opens: 'screen', 'camera', 'camera_only' or 'mic_only' (the streamer's own choice, "sound only"). */
+function _goLiveCaptureMode(accept = null) {
+    const s = broadcastState.settings;
+    if (s.screenShare) return 'screen';
+    if (s.micOnly || accept === 'sound-only') return 'mic_only';
+    if (s.cameraOnly) return 'camera_only';
+    return 'camera';
+}
+
+/** Press Go Live again, with the streamer's choice: nothing (try again), 'sound-only' or 'no-picture'. */
+function _goLiveAgain(accept = null) {
+    if (typeof goLiveFromWorkspace === 'function') return goLiveFromWorkspace(accept || undefined);
+    return createNewStream(accept);
+}
+
+/**
+ * The camera or the screen gave nothing at Go live: say what happened and what can be pressed, and report it. No stream
+ * was made, so there is nothing to end. The words for a browser's own refusal are OVCapture's (explain); the ones for
+ * a camera or screen that opened and gave nothing are here. `mode` is what was asked for ('screen', 'camera',
+ * 'camera_only' or 'mic_only'): a go-live that asked for no camera is never told to pick another one.
+ */
+function _goLiveMediaProblem({ error = null, verdict = null, mode = 'camera', sound = false }) {
+    const screen = mode === 'screen';
+    const camera = mode === 'camera' || mode === 'camera_only';
+    const again = (label) => ({ label, primary: true, run: () => _goLiveAgain(null) });
+    const otherCamera = { label: 'Pick another camera', run: () => { if (typeof _glPreviewControl === 'function') _glPreviewControl('lens'); } };
+    const otherWays = { label: 'Use a screen or an app instead', run: () => { if (typeof _glOtherWays === 'function') _glOtherWays(); } };
+    const soundOnly = { label: 'Go live with sound only', run: () => _goLiveAgain('sound-only') };
+    const anyway = { label: 'Go live anyway', run: () => _goLiveAgain('no-picture') };
+    let fix = null;
+    let actions = [];
+    let preflight;   // how the "nothing is ready to send yet" line ends, when it is not the usual words
+    if (error) {
+        const instead = screen ? '' : (typeof GL_SCREEN_INSTEAD === 'string' ? GL_SCREEN_INSTEAD : '');
+        fix = window.OVCapture && typeof OVCapture.explain === 'function'
+            ? OVCapture.explain(error, mode, { instead })
+            : { title: _goLiveErrorWords(error), steps: ['Then press Go Live again.'] };
+        actions = screen ? [again('Pick a screen or window again')] : camera ? [again('Try again'), otherCamera, otherWays] : [again('Try again'), otherWays];
+        if (screen) preflight = 'Press Go Live again to pick a screen or window.';
+    } else if (screen) {
+        if (verdict === 'no-frames') {
+            fix = { title: 'The screen you picked is not sending a picture', steps: ['A window that is minimised or hidden may send nothing. Pick it again and keep it open until its picture arrives.'] };
+            actions = [again('Pick a screen or window again')];
+            preflight = 'Press Go Live again to pick another window.';
+        } else {
+            fix = { title: 'Screen sharing stopped before the stream started', steps: ['Press Pick a screen or window again, choose what to share, then press Share.'] };
+            actions = [again('Pick a screen or window again')];
+            preflight = 'Press Go Live again to pick a screen or window.';
+        }
+    } else if (verdict === 'sound-only') {
+        fix = { title: 'Your camera did not start, but your microphone is on', steps: ['Close anything else that uses the camera (a call, the Camera app, another tab), or open its cover.', 'Then press Try again.', 'Or go live with sound only: viewers hear you and see an Audio Only card.'] };
+        actions = [again('Try again'), otherCamera, soundOnly, otherWays];
+        preflight = 'Press Try again above, or go live with sound only.';
+    } else if (verdict === 'ended' || verdict === 'no-frames') {
+        fix = verdict === 'ended'
+            ? { title: 'Your camera stopped before the stream started', steps: ['Close anything else that uses the camera, then press Try again.'] }
+            : { title: 'Your camera is not sending a picture', steps: ['It opened, but no picture came. Close anything else that uses the camera, or check its cover, then press Try again.'] };
+        actions = [again('Try again'), otherCamera, ...(sound ? [soundOnly] : []), otherWays];
+        if (sound) preflight = 'Press Try again above, go live with sound only, or use a screen or an app instead.';
+    } else if (verdict === 'black') {
+        fix = { title: 'Your camera shows only black', steps: ['Check that the lens is not covered and that the camera is switched on.', 'Press Check again, or go live anyway if a black picture is what you want.'] };
+        actions = [again('Check again'), otherCamera, anyway];
+        preflight = 'Press Check again above, or go live anyway if a black picture is what you want.';
+    } else if (verdict === 'no-sound') {
+        fix = { title: 'Your microphone did not start', steps: ['Check that the microphone is allowed for this site and that nothing else is using it.', 'Then press Try again.'] };
+        actions = [again('Try again'), otherWays];
+    } else if (mode === 'camera_only') {
+        fix = { title: 'Your camera did not start', steps: ['Close anything else that uses the camera (a call, the Camera app, another tab), or open its cover.', 'Then press Try again.'] };
+        actions = [again('Try again'), otherCamera, otherWays];
+    } else {
+        fix = { title: 'Your camera and microphone did not start', steps: ['Press Try again. Still stuck? Reload this page, or try Chrome or Safari.'] };
+        actions = [again('Try again'), otherCamera, otherWays];
+    }
+    try {
+        fetch('/api/streams/diag-log', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify({
+                stream_id: null,
+                error_name: verdict ? 'Media' : (error && error.name) || 'Error',
+                error_message: verdict || (error && error.message) || '',
+                causes: Array.isArray(error && error.causes) ? error.causes.slice(0, 6) : undefined,
+                method: broadcastState?.selectedMethod,
+                sub: broadcastState?.selectedWebRTCSub,
+                browser_source: broadcastState?.selectedBrowserSource,
+                ua: navigator.userAgent,
+                ..._goLiveDiag(),
+            }),
+        }).catch(() => {});
+    } catch { /* a report never stops anything */ }
+    const box = typeof _glShowFix === 'function' ? _glShowFix(fix, { box: 'gl-golive-fix', actions, preflight }) : false;
+    const shown = document.getElementById('gl-golive-fix');
+    if (shown) shown.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    else if (typeof toast === 'function') toast(fix.steps && fix.steps.length ? `${fix.title}. ${fix.steps[0]}` : fix.title, 'error');
+    return box;
 }
 
 function buildAudioConstraints(s, forceAudio, { soft = false } = {}) {
@@ -3727,6 +4290,12 @@ async function loadRestreamDestinations() {
     } catch (err) {
         console.warn('[Restream] Failed to load destinations:', err.message);
     }
+}
+
+// An issue belongs to the exact row shown on Go Live, not Studio's selected-slot cache.
+function restreamIssueDestination(destId) {
+    const slot = Number(_restreamPanelSlotId()) || null;
+    return _restreamDestinations.find((d) => Number(d.id) === Number(destId) && (Number(d.managed_stream_id) || null) === slot) || null;
 }
 
 /** Start restream for a specific destination */
@@ -3802,6 +4371,11 @@ function restreamDetailLine(st) {
     if (!st) return '';
     const bits = [];
     const now = Date.now();
+    // 12-18: a problem is one plain issue with its one button (restream-issue.js), not the platform's raw text.
+    if (st.issue && st.status !== 'live' && st.status !== 'starting' && window.ovRestreamIssue) {
+        const retryInSec = st.issue.retry === 'auto' && st.nextRestartAt > now ? Math.max(1, Math.ceil((st.nextRestartAt - now) / 1000)) : null;
+        return window.ovRestreamIssue.html(st.issue, { destId: st.destId, compact: true, retryInSec });
+    }
     if (st.status === 'live') {
         if (st.uptimeMs) bits.push(`up ${fmtUptime(st.uptimeMs)}`);
         const p = st.progress;
@@ -3815,12 +4389,12 @@ function restreamDetailLine(st) {
     } else if (st.status === 'starting') {
         bits.push('connecting to the ingest…');
     } else if (st.status === 'error') {
-        if (st.lastError) bits.push(`<span class="bc-restream-err">${esc(st.lastError)}</span>`);
+        bits.push('The last restream attempt did not complete.');
         if (st.nextRestartAt && st.nextRestartAt > now) bits.push(`retry in ${Math.max(1, Math.round((st.nextRestartAt - now) / 1000))}s (${st.restartAttempts}/${st.maxRestartAttempts || '∞'})`);
     } else if (st.status === 'failed') {
-        bits.push(`<span class="bc-restream-err">${esc(st.lastError || 'gave up after repeated failures')}</span>`);
+        bits.push('Restream stopped after repeated failures.');
     } else if (st.status === 'cooldown') {
-        bits.push(`<span class="bc-restream-err">${esc(st.lastError || 'paused after repeated failures')}</span>`);
+        bits.push('Restream is paused after repeated failures.');
     }
     return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
 }
@@ -3937,18 +4511,21 @@ function updateRestreamControlPanel() {
 
         const isActive = statusLabel === 'live' || statusLabel === 'starting' || statusLabel === 'error';
         const transport = dest.transport === 'srt' ? '<span class="bc-restream-transport" title="SRT (MPEG-TS)">SRT</span>' : '';
+        const cooldown = !status && dest.cooldown_ms > 0;
+        const issue = status?.issue || (cooldown ? dest.issue : null);
         const detail = status ? restreamDetailLine(status)
-            : (dest.cooldown_ms > 0 ? `<div class="bc-restream-detail"><span class="bc-restream-err">${esc(dest.last_error || 'paused after repeated failures')}</span> · retry in ~${Math.max(1, Math.ceil(dest.cooldown_ms / 60000))}m</div>` : '');
+            : (cooldown ? restreamDetailLine({ status: 'cooldown', issue, destId: dest.id }) : '');
+        const issueHasRetry = !!window.ovRestreamIssue && !isActive && issue?.action?.kind === 'retry';
 
         html += `<div class="bc-restream-row" data-dest="${dest.id}">
             <span class="bc-restream-platform-icon" style="color:${meta.color}"><i class="${meta.icon}"></i></span>
             <span class="bc-restream-name">${esc(dest.name || meta.name)}${transport}</span>
             <span class="bc-restream-status-badge ${badgeClass}">${statusIcon(badgeIcon)} ${badgeText}</span>
             <div class="bc-restream-actions">
-                ${isActive
+                ${issueHasRetry ? '' : (isActive
                     ? `<button class="bc-ctrl-btn-sm" onclick="stopRestreamDest(${dest.id})" title="Stop pushing to this destination"><i class="fa-solid fa-stop"></i> Stop</button>`
                     : `<button class="bc-ctrl-btn-sm" onclick="startRestreamDest(${dest.id})" title="${statusLabel === 'failed' || dest.cooldown_ms > 0 ? 'Clear the failure and try again' : 'Start pushing to this destination'}"><i class="fa-solid ${statusLabel === 'failed' || dest.cooldown_ms > 0 ? 'fa-rotate-right' : 'fa-play'}"></i> ${statusLabel === 'failed' || dest.cooldown_ms > 0 ? 'Retry' : 'Start'}</button>`
-                }
+                )}
             </div>
             ${detail}
         </div>`;
@@ -3983,7 +4560,22 @@ function updateRestreamControlPanel() {
         </div>`;
     }
 
-    panel.innerHTML = html;
+    // A poll can change a countdown while the streamer is poised on an action.
+    if (panel._restreamPanelHtml !== html) {
+        const active = document.activeElement;
+        const focused = active?.matches('.ovri-act') && panel.contains(active)
+            ? { id: active.closest('[data-dest]')?.dataset.dest, action: active.dataset.ovri, code: active.closest('.ovri')?.dataset.code }
+            : null;
+        panel.innerHTML = html;
+        panel._restreamPanelHtml = html;
+        if (focused) {
+            const row = [...panel.querySelectorAll('.bc-restream-row')].find((e) => e.dataset.dest === focused.id);
+            const replacement = row && [...row.querySelectorAll('.ovri-act')].find((e) =>
+                e.dataset.ovri === focused.action && e.closest('.ovri')?.dataset.code === focused.code);
+            // Don't focus a different problem's action or steal focus from outside the panel.
+            if (replacement) replacement.focus({ preventScroll: true });
+        }
+    }
     panel.style.display = html ? '' : 'none';
 }
 
@@ -4524,6 +5116,12 @@ function connectSignaling(streamId) {
         console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
         _goLiveMarkOnce('signal', streamId);
         ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
+        const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
+        if (_bcGap != null) ss._bcDropAt = null;
+        try {
+            if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
+        } catch { /* optional */ }
+        try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
         // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
         // so any old producers are invalid and would cause "already-producing" false positives.
         if (_sfuProduceStates.has(streamId)) {
@@ -4580,6 +5178,8 @@ function connectSignaling(streamId) {
         }
 
         if (broadcastState.streams.has(streamId) && ss.streamData) {
+            if (!ss._bcDropAt) ss._bcDropAt = Date.now();
+            try { _bcHealthDrop(ss); } catch { /* optional */ }
             const delay = ss.signalingReconnectDelay;
             // At most 15 s between tries: the server keeps the stream live for five minutes.
             ss.signalingReconnectDelay = Math.min(ss.signalingReconnectDelay * 1.5, 15000);
@@ -4635,7 +5235,8 @@ const SFU_DISCONNECTED_MS = 12000;
  * one, 1 s, 2 s, 4 s … 15 s apart, until one connects. Before 12-16 the page only cleaned up, and produced again only
  * after a whole signaling reconnect: stream 3407 (2026-12-17 03:57, a phone moving from mobile data to Wi-Fi) kept
  * its socket and sent no picture until the streamer reloaded. The server also asks again (broadcast-server
- * _scheduleSfuReproduce); the two cannot double up, as a request while producing is answered "already-producing".
+ * _scheduleSfuReproduce); the two cannot double up: a request that finds an attempt under way waits for that
+ * attempt, and one that finds a live producer is answered "already-producing".
  */
 /**
  * What the phone is really sending, for the server's log (the owner, 12-17: "frozen frames when you first start
@@ -4673,13 +5274,19 @@ function _sfuProduceLost(streamId, why) {
     console.warn(`[SFU Produce] Transport lost for stream ${streamId} (${why}): producing again on a new one`);
     _cleanupSfuProduce(streamId);
     const r = _sfuProduceRetries.get(streamId) || { n: 0, timer: null };
+    // The server's log gets it: why the send transport was lost, and what came of producing again.
+    const lostAt = Date.now();
+    const attempt = r.n + 1;
+    _bcCamDiag(getStreamState(streamId), 'send-lost', { why: String(why || '').slice(0, 80), attempt });
     if (r.timer) clearTimeout(r.timer);
     const delay = Math.min(1000 * 2 ** r.n, 15000);
     r.n += 1;
     r.timer = setTimeout(() => {
         r.timer = null;
         if (!getStreamState(streamId)) { _sfuProduceRetries.delete(streamId); return; }   // the stream ended meanwhile
-        _ensureSfuBroadcastReady(streamId, 'transport-lost');
+        _ensureSfuBroadcastReady(streamId, 'transport-lost').then((ok) => {
+            _bcCamDiag(getStreamState(streamId), ok ? 'send-lost-ok' : 'send-lost-failed', { attempt, after_ms: Date.now() - lostAt });
+        });
     }, delay);
     _sfuProduceRetries.set(streamId, r);
 }
@@ -4721,25 +5328,47 @@ function _waitForSfuMessage(streamId, type, timeoutMs = 15000) {
 // later as soon as it arrives: _syncSfuProducerTracks).
 const SFU_VIDEO_WAIT_MS = 8000;
 
+/**
+ * True only while this state is the stream's current one and has a producer that is still open. A state that was
+ * cleaned up or replaced, or whose producers are closed, is not producing: whoever reports a recovery must not say
+ * "ok" for it.
+ */
+function _sfuStateProducing(streamId, state) {
+    if (!state || !state.active || _sfuProduceStates.get(streamId) !== state) return false;
+    return [state.videoProducer, state.audioProducer].some((p) => !!p && !p.closed);
+}
+
 async function _handleSfuProduceRequest(streamId) {
     const ss = getStreamState(streamId);
     if (!ss?.localStream || !ss?.signalingWs) {
         console.warn('[SFU Produce] No local stream or signaling — cannot produce');
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'skipped', detail: !ss?.localStream ? 'no-localStream' : 'no-signalingWs' });
-        return;
+        return false;   // nothing was produced: a caller that reports a recovery says it failed
     }
 
-    // Already producing?
-    if (_sfuProduceStates.has(streamId)) {
-        console.log('[SFU Produce] Already producing for stream', streamId);
-        sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'already-producing' });
-        return;
+    // Already producing? Only a state that really has a live producer counts. An attempt that is still under way is
+    // waited for and answers with its own outcome; a state left without a live producer answers false. A recovery that
+    // arrived while another produce was starting, or after one that made nothing, used to be told "ok".
+    const existing = _sfuProduceStates.get(streamId);
+    if (existing) {
+        if (_sfuStateProducing(streamId, existing)) {
+            console.log('[SFU Produce] Already producing for stream', streamId);
+            sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'already-producing' });
+            return true;   // the studio is producing
+        }
+        if (existing.outcome) return existing.outcome;   // the attempt under way answers for itself
+        console.warn('[SFU Produce] A produce state without a live producer is left for stream', streamId);
+        return false;   // nothing is being produced
     }
 
     console.log('[SFU Produce] Starting SFU produce for stream', streamId);
-    const state = { active: true, transport: null, videoProducer: null, audioProducer: null };
+    const state = { active: true, transport: null, videoProducer: null, audioProducer: null, outcome: null };
+    // A second request that finds this attempt under way waits on this and hears what became of it.
+    let settleOutcome;
+    state.outcome = new Promise((resolve) => { settleOutcome = resolve; });
     _sfuProduceStates.set(streamId, state);
 
+    let answer = false;
     try {
         // The server's capabilities and a send transport are asked for together, and the media library loads meanwhile
         // (12-14: three waits in a row, each a round trip on a phone's network, were one after another). The answers are
@@ -4771,7 +5400,7 @@ async function _handleSfuProduceRequest(streamId) {
             iceParameters: transportMsg.iceParameters,
             iceCandidates: transportMsg.iceCandidates,
             dtlsParameters: transportMsg.dtlsParameters,
-            iceServers: transportMsg.iceServers || [{ urls: 'stun:stun.l.google.com:19302' }],
+            iceServers: transportMsg.iceServers || [],   // no public STUN (12-18): the media server is reachable directly
         });
         state.transport = transport;
 
@@ -4940,11 +5569,20 @@ async function _handleSfuProduceRequest(streamId) {
             // The streamer must know: their preview may still show the camera while viewers see none.
             toast('Viewers are not getting your camera yet. It will start as soon as the camera does; if it does not, switch the camera off and on.', 'warning');
         }
+        // True only when something is really produced: a run that made neither a picture nor a sound is not a recovery,
+        // and neither is one whose state was cleaned up or replaced while it ran.
+        answer = _sfuStateProducing(streamId, state);
     } catch (err) {
         console.error('[SFU Produce] Failed:', err.message);
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'error', error: err.message });
-        _cleanupSfuProduce(streamId);
+        // Only this attempt's own state is cleaned up: one that replaced it meanwhile keeps producing.
+        if (_sfuProduceStates.get(streamId) === state) _cleanupSfuProduce(streamId);
+    } finally {
+        // Whoever waits on this attempt hears its outcome, whatever became of it.
+        state.outcome = null;
+        settleOutcome(answer);
     }
+    return answer;
 }
 
 function _cleanupSfuProduce(streamId) {
@@ -5197,6 +5835,9 @@ async function handleSignalingMessage(streamId, msg) {
     const ss = getStreamState(streamId);
     if (!ss) return;
     switch (msg.type) {
+        case 'caption-cue':
+            _dispatchCaptionCue(streamId, msg);
+            break;
         case 'ingest-health':
             _applyIngestHealth(streamId, ss, msg);
             break;
@@ -5206,6 +5847,7 @@ async function handleSignalingMessage(streamId, msg) {
             _updateTotalViewerCount();
             break;
         case 'welcome':
+            window.__bcCaptionsEnabled = msg.captions === true;
             console.log(`[Broadcast] Stream ${streamId} welcome:`, msg);
             // Store server-provided ICE servers (includes TURN if configured)
             if (msg.iceServers && Array.isArray(msg.iceServers)) {
@@ -6042,7 +6684,8 @@ function _bcCheckAfterNetworkChange(streamId, ss, reason) {
     }, BC_NET_CHECK_MS);
 }
 window.addEventListener('online', () => _bcReconnectNow('Network back'));
-try { if (navigator.connection) navigator.connection.addEventListener('change', () => { if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }
+window.addEventListener('online', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } });
+try { if (navigator.connection) navigator.connection.addEventListener('change', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }
 
 async function chooseBroadcastCamera(cameraId, buttonEl = null) {
     const previousCameraId = _getPreferredCameraId();
@@ -6082,6 +6725,8 @@ async function toggleScreenShare() {
             startVodRecording(streamId);
             _replaceAllViewerTracks(streamId);
             ss._suppressRecovery = false;
+            try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+            try { _bcHealthObserve(ss); } catch { /* optional */ }
             toast(broadcastState.settings.screenShare ? 'Screen share on' : 'Camera on', 'success');
         } catch (err) {
             ss._suppressRecovery = false;
@@ -6278,6 +6923,7 @@ function _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudio
     // Capture composite as stream
     const compositeStream = canvas.captureStream(fps);
     if (finalAudioTrack) compositeStream.addTrack(finalAudioTrack);
+    compositeStream.getVideoTracks().forEach(_bcMarkScreenTrack);   // the screen with the camera drawn on it
     ss.localStream = compositeStream;
 }
 

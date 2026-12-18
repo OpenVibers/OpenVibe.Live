@@ -23,10 +23,14 @@
     if (window.homeFeatured) return;
 
     const OFF_KEY = 'ov_home_featured_off';
+    const ROTATE_PAUSE_KEY = 'ov_home_featured_pause';
     const POLL_MS = 30000;
     const FRAME_MS = 10000;
+    const CHAT_POLL_MS = 5000;
+    const CHAT_LIMIT = 6;
 
-    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, gen: 0, skip: null, retryTimer: 0, retries: 0, broken: false };
+    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, gen: 0, request: null, retryTimer: 0, retries: 0, broken: false,
+        chat: { id: null, timer: 0, ctrl: null, gen: 0, messages: [], emotes: null, emotesFor: null, loading: false, ready: false } };
     const $ = (sel) => st.el && st.el.querySelector(sel);
     const escText = (v) => (typeof esc === 'function' ? esc(String(v == null ? '' : v)) : String(v == null ? '' : v));
     const constrained = () => {
@@ -119,79 +123,548 @@
         return { pause() { }, resume() { }, setMuted() { }, destroy() { clearInterval(st.frame); st.frame = 0; img.remove(); } };
     }
 
+    // ── Live chat preview ─────────────────────────────────────────────────────
+    // The last 6 chat lines of the featured stream (newest 3 visible) are built as DOM nodes from
+    // text only: names and messages are textContent/text nodes, emotes are <img> elements created with
+    // document.createElement, and nothing a chatter typed can become markup. Polling (every 5 s) runs
+    // only while the card is on screen and the tab is visible.
+    const SAFE_CHAT_COLOR = /^(?:#[0-9a-f]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
+    const CHAT_BADGES = {
+        admin: { icon: 'shield', label: 'Staff' },
+        global_mod: { icon: 'shield', label: 'Global mod' },
+        streamer: { icon: 'live', label: 'Streamer' },
+        moderator: { icon: 'gavel', label: 'Moderator' },
+        subscriber: { icon: 'star', label: 'Subscriber' },
+        twitch: { icon: 'video', label: 'Twitch' },
+        kick: { icon: 'zap', label: 'Kick' },
+        youtube: { icon: 'play', label: 'YouTube' },
+        yt: { icon: 'play', label: 'YouTube' },
+        rs: { icon: 'robot', label: 'RobotStreamer' },
+        robotstreamer: { icon: 'robot', label: 'RobotStreamer' },
+        ai: { icon: 'spark', label: 'AI' },
+        vip: { icon: 'crown', label: 'VIP' },
+    };
+    const safeChatColor = (c) => (typeof c === 'string' && SAFE_CHAT_COLOR.test(c.trim()) ? c.trim() : '');
+    const safeImage = (u) => {
+        const v = String(u == null ? '' : u).trim();
+        return /^https?:\/\//i.test(v) || (v.startsWith('/') && !v.startsWith('//')) ? v : '';
+    };
+    function chatNowText(d, s) {
+        const fromServer = d && d.now && typeof d.now === 'object' ? String(d.now.text || '').trim() : '';
+        if (fromServer) return fromServer;
+        const overview = s ? String(s.ai_overview_short || '').trim() : '';
+        if (overview) return overview;
+        return d && d.topic && typeof d.topic === 'object' ? String(d.topic.title || '').trim() : '';
+    }
+    /** The moment's note alone: the raw speech-to-text after " — heard:" is the AI's context, not something to show. */
+    function momentText(m) {
+        return m && m.description ? String(m.description).replace(/\s+—\s+heard:[\s\S]*$/, '').trim() : '';
+    }
+    /** The card says what is happening once (the owner, 12-18: "duped text"): the fresh moment wins; the stream's
+     *  current summary fills the same "Right now" line only while there is no moment. */
+    function setNowLine(text, capturedAt) {
+        const next = String(text || '').trim();
+        let box = $('.hf-now');
+        // A chat remount can supply a summary, not retract the last authoritative moment.
+        if (capturedAt === undefined && box?.dataset.src === 'moment') return;
+        if (!next) { if (box) box.remove(); return; }
+        if (!box) {
+            const chat = $('.hf-livechat');
+            if (!chat) return;
+            box = document.createElement('div');
+            box.className = 'hf-now';
+            box.innerHTML = '<span class="hf-now-head"><i data-ov-icon="spark" aria-hidden="true"></i> Right now <span></span></span><span class="hf-now-v"></span>';
+            chat.before(box);
+        }
+        box.dataset.src = capturedAt ? 'moment' : 'summary';
+        const body = box.querySelector('.hf-now-v');
+        if (body.textContent !== next) body.textContent = next;
+        const stamp = box.querySelector('.hf-now-head span');
+        const age = capturedAt && typeof timeAgo === 'function' ? timeAgo(capturedAt) : '';
+        if (stamp.textContent !== age) stamp.textContent = age;
+    }
+    function updateNowLine(d) {
+        const text = d.moment?.captured_at ? momentText(d.moment) : '';
+        setNowLine(text || chatNowText(d, d.stream), text ? d.moment.captured_at : null);
+    }
+    function renderChatEmpty(list, state = 'empty') {
+        if (!list || list.firstElementChild?.dataset.previewState === state) return;
+        const li = document.createElement('li');
+        li.className = 'hf-chat-empty';
+        li.dataset.previewState = state;
+        const icon = document.createElement('i');
+        icon.setAttribute('data-ov-icon', 'chat');
+        icon.setAttribute('aria-hidden', 'true');
+        const span = document.createElement('span');
+        span.textContent = { loading: 'Loading chat preview…', empty: 'No messages yet.', withheld: 'Live chat preview unavailable.', retrying: 'Chat preview temporarily unavailable.' }[state];
+        li.append(icon, span);
+        list.replaceChildren(li);
+    }
+    function renderChatText(el, text, emotes) {
+        const raw = String(text == null ? '' : text);
+        if (!emotes || !emotes.size) { el.textContent = raw; return; }
+        const parts = raw.split(/(\s+)/);
+        for (const part of parts) {
+            if (!part) continue;
+            if (!/^\s+$/.test(part) && emotes.has(part)) {
+                const e = emotes.get(part);
+                const src = e && safeImage(e.url);
+                if (src) {
+                    const img = document.createElement('img');
+                    img.className = 'hf-emote' + (e.animated ? ' hf-emote--animated' : '');
+                    img.src = src;
+                    img.alt = part;
+                    img.title = part;
+                    img.loading = 'lazy';
+                    img.decoding = 'async';
+                    img.draggable = false;
+                    el.appendChild(img);
+                    continue;
+                }
+            }
+            el.appendChild(document.createTextNode(part));
+        }
+    }
+    // Resolve the colours the Chat serializer accepts, plus the browser's computed sRGB background.
+    const clamp = (x, max) => Math.min(max, Math.max(0, Number(x)));
+    function rgbaOf(value) {
+        const c = String(value || '').trim().toLowerCase();
+        if (c === 'transparent') return [0, 0, 0, 0];
+        const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(c);
+        if (hex) {
+            const h = hex[1].length < 5 ? hex[1].replace(/./g, '$&$&') : hex[1];
+            return [0, 2, 4, 6].map((i) => i === 6 && h.length === 6 ? 1 : parseInt(h.slice(i, i + 2), 16) / (i === 6 ? 255 : 1));
+        }
+        const tuple = c.match(/^(rgba?|hsla?|color)\((.+)\)$/);
+        if (!tuple || (tuple[1] === 'color' && !tuple[2].startsWith('srgb '))) return null;
+        const parts = tuple[2].replace(/^srgb\s+/, '').split(/(?:\s*[,/]\s*|\s+)/);
+        if (parts.length < 3 || parts.length > 4 || !parts.every((v) => /^-?(?:\d*\.)?\d+(?:e[-+]?\d+)?(?:%|deg)?$/.test(v))) return null;
+        const a = parts[3] == null ? 1 : clamp(parseFloat(parts[3]) / (parts[3].endsWith('%') ? 100 : 1), 1);
+        if (!tuple[1].startsWith('hsl')) {
+            return [...parts.slice(0, 3).map((v) => v.endsWith('%') ? clamp(parseFloat(v), 100) * 2.55
+                : tuple[1] === 'color' ? clamp(v, 1) * 255 : clamp(v, 255)), a];
+        }
+        const h = ((parseFloat(parts[0]) % 360) + 360) % 360;
+        const l = clamp(parseFloat(parts[2]), 100) / 100;
+        const sat = clamp(parseFloat(parts[1]), 100) / 100;
+        const channel = (n) => {
+            const k = (n + h / 30) % 12;
+            return 255 * (l - sat * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1)));
+        };
+        return [channel(0), channel(8), channel(4), a];
+    }
+    function lum(rgb) {
+        const [r, g, b] = rgb.slice(0, 3).map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    const contrast = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    const blend = (a, b, k) => a.slice(0, 3).map((v, i) => Math.round(v + (b[i] - v) * k));
+    const black = [0, 0, 0], white = [255, 255, 255];
+    function chatBackground() {
+        const read = (el) => el && getComputedStyle(el);
+        const panel = $('.hf-livechat');
+        const css = read(panel);
+        const color = rgbaOf(css?.backgroundColor);
+        if (color?.[3] === 1) return color;
+        const card = rgbaOf(read($('.hf'))?.backgroundColor);
+        const base = rgbaOf(read(document.body)?.backgroundColor);
+        const neutral = css?.colorScheme === 'light' ? white : black;
+        const under = card ? blend(base ? blend(neutral, base, base[3]) : neutral, card, card[3]) : (base || neutral);
+        return color ? blend(under, color, color[3]) : under;
+    }
+    function readableColor(color, bg) {
+        const c = rgbaOf(color) || [154, 154, 154, 1];
+        const shown = blend(bg, c, c[3]);
+        const lb = lum(bg);
+        const edge = contrast(0, lb) >= contrast(1, lb) ? black : white;
+        // Small bold text still needs 4.5:1. Keep readable colours, otherwise change only as much as needed.
+        let ink = shown;
+        for (let step = 1; step <= 20 && contrast(lum(ink), lb) < 4.5; step++) ink = blend(shown, edge, step / 20);
+        const li = lum(ink);
+        const initials = contrast(0, li) >= contrast(1, li) ? '#000' : '#fff';
+        return { ink: `rgb(${ink.join(', ')})`, initials };
+    }
+    function paintChatLine(li, bg) {
+        const { ink, initials } = readableColor(li._chatColor, bg);
+        const name = li.querySelector('.hf-chat-name');
+        const dot = li.querySelector('.hf-chat-dot');
+        if (name) name.style.color = ink;
+        if (dot) { dot.style.backgroundColor = ink; dot.style.color = initials; }
+    }
+    function repaintChatInk() {
+        const list = $('.hf-livechat-list');
+        if (!list || !st.chat.messages.length) return;
+        const bg = chatBackground();
+        for (const li of list.querySelectorAll('.hf-chat-line')) paintChatLine(li, bg);
+    }
+    function buildChatLine(m, emotes, isNew) {
+        const li = document.createElement('li');
+        li.className = `hf-chat-line${isNew ? ' is-new' : ''}`;
+        li.dataset.msgId = String(m.id);
+        li._sig = JSON.stringify([m.name, m.color, m.badges, m.text]);
+        const dot = document.createElement('span');
+        dot.className = 'hf-chat-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        dot.textContent = Array.from(String(m.name || 'A').replace(/^@/, '').trim() || 'A')[0].toUpperCase();
+        const body = document.createElement('span');
+        body.className = 'hf-chat-body';
+        const meta = document.createElement('span');
+        meta.className = 'hf-chat-meta';
+        const badges = document.createElement('span');
+        badges.className = 'hf-chat-badges';
+        for (const kind of (Array.isArray(m.badges) ? m.badges : [])) {
+            const metaBadge = CHAT_BADGES[String(kind)];
+            if (!metaBadge) continue;
+            const b = document.createElement('span');
+            b.className = `hf-chat-badge hf-chat-badge--${String(kind).replace(/[^a-z0-9-]/gi, '')}`;
+            b.title = metaBadge.label;
+            b.setAttribute('aria-label', metaBadge.label);
+            b.setAttribute('role', 'img');
+            const icon = document.createElement('i');
+            icon.setAttribute('data-ov-icon', metaBadge.icon);
+            icon.setAttribute('aria-hidden', 'true');
+            b.appendChild(icon);
+            badges.appendChild(b);
+        }
+        if (badges.childNodes.length) meta.appendChild(badges);
+        const name = document.createElement('span');
+        name.className = 'hf-chat-name';
+        name.textContent = String(m.name || 'Anon');
+        li._chatColor = safeChatColor(m.color);
+        meta.appendChild(name);
+        const text = document.createElement('span');
+        text.className = 'hf-chat-text';
+        renderChatText(text, m.text, emotes);
+        body.append(meta, text);
+        // Name on its own small line above the message; the oldest lines are dropped by updateChatList/CSS, never names cut.
+        li.append(dot, body);
+        return li;
+    }
+    async function loadPreviewEmotes(streamId) {
+        if (st.chat.emotesFor === streamId && st.chat.emotes) return st.chat.emotes;
+        const map = new Map();
+        try {
+            const data = await api(`/emotes/all/${encodeURIComponent(String(streamId))}`);
+            if (data && typeof data === 'object') {
+                for (const key of ['bttv', '7tv', 'ffz', 'defaults', 'global', 'channel']) {
+                    for (const e of (Array.isArray(data[key]) ? data[key] : [])) {
+                        if (!e || !e.code || !e.url) continue;
+                        const code = String(e.code);
+                        const url = safeImage(e.url);
+                        if (code && url && !map.has(code)) map.set(code, { url, animated: !!e.animated });
+                    }
+                }
+            }
+        } catch { /* plain text is fine */ }
+        st.chat.emotes = map;
+        st.chat.emotesFor = streamId;
+        return map;
+    }
+    function updateChatList(list, messages, emotes) {
+        if (!list) return;
+        const unique = [];
+        const seen = new Set();
+        for (const m of messages || []) {
+            if (!m || m.id == null || seen.has(String(m.id))) continue;
+            seen.add(String(m.id));
+            unique.push(m);
+        }
+        const clean = unique.slice(-CHAT_LIMIT);
+        if (!clean.length) {
+            renderChatEmpty(list);
+            st.chat.messages = [];
+            st.chat.ready = true;
+            return;
+        }
+        const existing = new Map();
+        for (const li of Array.from(list.querySelectorAll('.hf-chat-line'))) existing.set(li.dataset.msgId, li);
+        const wanted = new Set(clean.map((m) => String(m.id)));
+        for (const li of Array.from(list.children)) {
+            if (li.classList.contains('hf-chat-empty')) li.remove();
+            else if (li.dataset.msgId && !wanted.has(li.dataset.msgId)) li.remove();
+        }
+        for (const m of clean) {
+            const id = String(m.id);
+            let li = existing.get(id);
+            const sig = JSON.stringify([m.name, m.color, m.badges, m.text]);
+            if (li && li._sig !== sig) {
+                const fresh = buildChatLine(m, emotes, false);
+                li.replaceWith(fresh);
+                existing.set(id, fresh);
+                continue;
+            }
+            if (li) continue;
+            li = buildChatLine(m, emotes, st.chat.ready);
+            list.appendChild(li);
+            existing.set(id, li);
+        }
+        // Keep the DOM in the server's order (oldest → newest).
+        let cursor = list.firstElementChild;
+        for (const m of clean) {
+            const li = existing.get(String(m.id));
+            if (!li) continue;
+            if (li !== cursor) list.insertBefore(li, cursor);
+            else cursor = cursor.nextElementSibling;
+        }
+        st.chat.messages = clean;
+        st.chat.ready = true;
+        repaintChatInk();
+    }
+    // The server chooses only the initial card. The local timer counts time spent watching this card.
+    const ROTATE_MS = 14000;
+    const reducedMotion = () => ['off', 'reduced', 'calm'].includes(document.documentElement.dataset.ovMotion)
+        || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const rotationOff = () => !!(st.userPaused || st.keyboardPaused);
+    try { st.userPaused = localStorage.getItem(ROTATE_PAUSE_KEY) === '1'; } catch { /* session only */ }
+    function resetRotate() { st.rotLeft = ROTATE_MS; st.rotLast = Date.now(); }
+    function syncRotateControls(d) {
+        const wasMultiple = st.count > 1;
+        st.count = Number(d?.count) || 0;
+        const multiple = st.count > 1;
+        if (wasMultiple !== multiple) resetRotate();
+        const next = $('.hf-next');
+        const toggle = $('.hf-auto');
+        if (next) {
+            const count = next.querySelector('small');
+            const label = `${st.count} live`;
+            if (count.textContent !== label) count.textContent = label;
+            if (!multiple && document.activeElement === next) $('.hf-watch')?.focus({ preventScroll: true });
+            next.hidden = !multiple;
+        }
+        if (toggle) {
+            const hide = !multiple || reducedMotion();
+            if (hide && document.activeElement === toggle) $('.hf-watch')?.focus({ preventScroll: true });
+            toggle.hidden = hide;
+            const label = rotationOff() ? 'Resume automatic switching' : 'Pause automatic switching';
+            if (toggle.getAttribute('aria-label') !== label) {
+                toggle.setAttribute('aria-label', label);
+                toggle.title = label;
+                toggle.innerHTML = `<i data-ov-icon="${rotationOff() ? 'play' : 'pause'}" aria-hidden="true"></i>`;
+            }
+        }
+        if (multiple && !st.rotTimer) st.rotTimer = setInterval(rotateTick, 500);
+        else if (!multiple) stopRotate();
+        paintRotate();
+    }
+    function armRotate(d) { resetRotate(); syncRotateControls(d); }
+    function rotatePaused() {
+        return (st.count || 0) < 2 || rotationOff() || reducedMotion() || !chatActive() || st.unmuted
+            || !!st.hover || Date.now() < (st.touchUntil || 0) || !!st.el?.matches(':focus-within');
+    }
+    function rotateTick() {
+        const now = Date.now(), dt = Math.max(0, Math.min(600, now - (st.rotLast ?? now)));
+        st.rotLast = now;
+        if (!rotatePaused()) {
+            st.rotLeft = Math.max(0, st.rotLeft - dt);
+            if (!st.rotLeft && !st.request) { resetRotate(); void load('auto'); }
+        }
+        paintRotate();
+    }
+    function paintRotate() {
+        const next = $('.hf-next');
+        if (!next || next.hidden) return;
+        next.style.setProperty('--hf-rot', String(1 - (st.rotLeft ?? ROTATE_MS) / ROTATE_MS));
+        next.classList.toggle('is-paused', rotatePaused());
+    }
+    function stopRotate() { if (st.rotTimer) { clearInterval(st.rotTimer); st.rotTimer = 0; } }
+    function chatActive() {
+        return !!(st.el && !st.el.hidden && st.current && st.visible && !document.hidden && !isOff());
+    }
+    function stopChat() {
+        window.removeEventListener('ov:theme', repaintChatInk);
+        if (st.chat.timer) { clearTimeout(st.chat.timer); st.chat.timer = 0; }
+        if (st.chat.ctrl) { try { st.chat.ctrl.abort(); } catch { /* */ } st.chat.ctrl = null; }
+        st.chat.gen++;
+        st.chat.id = null;
+        st.chat.messages = [];
+        st.chat.emotes = null;
+        st.chat.emotesFor = null;
+        st.chat.loading = false;
+        st.chat.ready = false;
+    }
+    function scheduleChat(delay = CHAT_POLL_MS) {
+        if (st.chat.timer) clearTimeout(st.chat.timer);
+        st.chat.timer = 0;
+        if (!chatActive()) return;
+        st.chat.timer = setTimeout(() => {
+            st.chat.timer = 0;
+            if (chatActive()) pollChat();
+        }, delay);
+    }
+    async function pollChat() {
+        const s = st.current;
+        const list = $('.hf-livechat-list');
+        if (!s || !list || !chatActive() || st.chat.loading) return;
+        const gen = st.chat.gen;
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        st.chat.ctrl = ctrl;
+        st.chat.loading = true;
+        try {
+            const data = await api(`/home/featured/chat?stream_id=${encodeURIComponent(String(s.id))}&limit=${CHAT_LIMIT}`, ctrl ? { signal: ctrl.signal } : {});
+            if (gen !== st.chat.gen || !chatActive() || !st.current || String(st.current.id) !== String(s.id)) return;
+            if (!data || String(data.stream_id) !== String(s.id)) return;
+            // A known policy denial or an ended stream revokes already-rendered lines. An outage is not a denial.
+            if (data.withheld === true || data.live === false) {
+                st.chat.messages = [];
+                st.chat.ready = false;
+                renderChatEmpty(list, 'withheld');
+                return;
+            }
+            if (data.available !== true || !Array.isArray(data.messages)) {
+                if (!st.chat.ready && !list.querySelector('[data-preview-state="withheld"]')) renderChatEmpty(list, 'retrying');
+                return;
+            }
+            const msgs = data.messages;
+            let emotes = st.chat.emotes;
+            if (msgs.length && !emotes) {
+                emotes = await loadPreviewEmotes(s.id);
+                if (gen !== st.chat.gen || !chatActive()) return;
+            }
+            updateChatList(list, msgs, emotes || new Map());
+        } catch {
+            if (gen === st.chat.gen && chatActive() && !st.chat.ready && !list.querySelector('[data-preview-state="withheld"]')) renderChatEmpty(list, 'retrying');
+        } finally {
+            if (gen === st.chat.gen) {
+                st.chat.loading = false;
+                if (st.chat.ctrl === ctrl) st.chat.ctrl = null;
+                scheduleChat();
+            }
+        }
+    }
+    function startChat(s) {
+        stopChat();
+        if (!s) return;
+        st.chat.id = s.id;
+        renderChatEmpty($('.hf-livechat-list'), 'loading');
+        window.addEventListener('ov:theme', repaintChatInk);
+        setNowLine(chatNowText(st.lastData, s));
+        if (chatActive()) scheduleChat(0);
+    }
+
+    // Same-stream identity updates leave the player, chat and link nodes in place.
+    function updateIdentity(s, fresh = false) {
+        const who = s.display_name || s.username || 'the streamer';
+        const handle = s.username ? `@${s.username}` : '';
+        const slot = s.managed_stream_slug || s.managed_stream_id || null;
+        const chan = typeof channelPath === 'function' ? channelPath(s.username, slot) : (s.username ? `/@${encodeURIComponent(s.username)}` : '/');
+        const decoration = typeof _ovNameAttr === 'function' ? _ovNameAttr({ subject: s.creator_subject_id, username: s.username }) : '';
+        const refreshDecoration = fresh || decoration !== st.nameDecoration;
+        st.nameDecoration = decoration;
+        for (const oldName of st.el.querySelectorAll('.hf-who .hf-name')) {
+            let name = oldName;
+            if (refreshDecoration) {
+                // Shared can add decorations next to the bold name. Replace just that name on an identity
+                // mapping change, so delayed work for the old identity cannot decorate the current one.
+                const template = document.createElement('template');
+                template.innerHTML = `<b class="hf-name"${decoration}><span></span></b>`;
+                name = template.content.firstElementChild;
+                const textId = oldName.firstElementChild.id;
+                if (textId) name.firstElementChild.id = textId;
+                for (let prior = oldName.previousElementSibling; prior?.matches('.ov-hat, .ov-badge'); prior = oldName.previousElementSibling) prior.remove();
+                oldName.replaceWith(name);
+            }
+            if (name.firstElementChild.textContent !== who) name.firstElementChild.textContent = who;
+            if (handle) name.title = handle;
+            else name.removeAttribute('title');
+        }
+        for (const link of st.el.querySelectorAll('.hf-media-link, .hf-head .hf-who, .hf-livechat, .hf-watch')) {
+            if (link.getAttribute('href') !== chan) link.setAttribute('href', chan);
+        }
+        $('.hf-media-link').setAttribute('aria-label', `Watch ${s.title || 'the stream'} with ${who}`);
+        const say = $('.hf-say-text');
+        const action = `Open chat with ${who}`;
+        if (say.textContent !== action) say.textContent = action;
+        if (refreshDecoration && typeof homeDecorateNames === 'function') homeDecorateNames(st.el);
+    }
+
     // ── Render ─────────────────────────────────────────────────────────────────
     function render(d) {
         const s = d.stream;
-        const m = d.moment;
-        // The note alone: the raw speech-to-text after " — heard:" is the AI's context, not something to show (it can be
-        // 500 characters of another language; the server strips it too, server/db/database.js publicMemoryText).
-        const now = m && m.description ? String(m.description).replace(/\s+—\s+heard:[\s\S]*$/, '').trim() : '';
-        const chan = typeof channelPath === 'function' ? channelPath(s.username, s.managed_stream_slug || s.managed_stream_id || null) : `/@${s.username}`;
-        const viewers = Number(s.total_viewer_count || s.viewer_count || 0);
+        const viewers = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
+        const aiViewers = Math.max(0, Number(s.ai_viewer_count) || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
         const canPlay = !constrained() && (s.protocol === 'rtmp' || s.protocol === 'jsmpeg');
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
         const inferred = s.ai_category && s.ai_category === s.category;
-        // The session overview only when it says something Right now does not (a young stream's overview is that note).
-        const ovText = String(s.ai_overview_short || s.ai_overview || '').trim();
-        const same = (a, b) => !!a && !!b && a.slice(0, 48) === b.slice(0, 48);
-        const overview = ovText && !same(ovText, now) ? ovText : '';
+        const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
+        const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
+        st.lastData = d;
         st.el.innerHTML = `
-            <div class="hf" data-stream-id="${escText(s.id)}">
+            <div class="hf" data-stream-id="${escText(s.id)}"${labelAttr}>
                 <div class="hf-media">
                     ${s.thumbnail_url ? `<div class="hf-poster" style="background-image:url('${escText(s.thumbnail_url)}')"></div>` : ''}
-                    <a class="hf-media-link" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')" aria-label="Watch ${escText(s.title || 'the stream')} with ${escText(s.display_name || s.username)}"></a>
+                    <a class="hf-media-link"></a>
                     <div class="hf-top">
-                        <span class="hf-live" title="Featured live stream"><i class="fa-solid fa-circle"></i> LIVE</span>
-                        <span class="hf-viewers" title="Watching now"><i class="fa-solid fa-eye"></i> ${viewers.toLocaleString()}</span>
+                        <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
+                        <span class="hf-viewers" title="Watching now${aiViewers > 0 ? ` · includes ${aiViewers} AI viewers` : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
                         ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
-                            ${canPlay ? `<button type="button" class="hf-sound" aria-pressed="${st.unmuted}" aria-label="${st.unmuted ? 'Mute' : 'Unmute'}" title="${st.unmuted ? 'Mute' : 'Unmute'}"><i class="fa-solid ${st.unmuted ? 'fa-volume-high' : 'fa-volume-xmark'}"></i></button>` : ''}
-                            <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i class="fa-solid fa-xmark"></i></button>
+                            <button type="button" class="hf-auto" hidden></button>
+                            ${canPlay ? `<button type="button" class="hf-sound" aria-pressed="${st.unmuted}" aria-label="${st.unmuted ? 'Mute' : 'Unmute'}" title="${st.unmuted ? 'Mute' : 'Unmute'}"><i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i></button>` : ''}
+                            <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i data-ov-icon="close" aria-hidden="true"></i></button>
                         </span>
                     </div>
                     <div class="hf-cap" aria-hidden="true">
                         <h3 class="hf-title">${escText(s.title || 'Untitled Stream')}</h3>
                         <span class="hf-who">
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
-                            <b>${escText('@' + (s.username || s.display_name || ''))}</b>
+                            <b class="hf-name"><span></span></b>
                             ${typeof _catChipHtml === 'function' ? _catChipHtml(s.category, inferred, 'hf-tag') : (s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : '')}
-                            ${up ? `<span class="hf-up"><i class="fa-solid fa-clock"></i> ${escText(up)}</span>` : ''}
+                            ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </span>
+                        ${labelChips}
                     </div>
                 </div>
                 <div class="hf-panel">
                     <div class="hf-head">
                         <h3 class="hf-title">${escText(s.title || 'Untitled Stream')}</h3>
-                        <a class="hf-who" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')">
+                        <a class="hf-who" aria-labelledby="hf-featured-name">
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
-                            <b>${escText('@' + (s.username || s.display_name || ''))}</b>
+                            <b class="hf-name"><span id="hf-featured-name"></span></b>
                             ${s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : ''}
-                            ${up ? `<span class="hf-up"><i class="fa-solid fa-clock"></i> ${escText(up)}</span>` : ''}
+                            ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </a>
+                        ${labelChips}
                     </div>
-                    ${now ? `<div class="hf-now"><span class="hf-now-head"><i class="fa-solid fa-sparkles"></i> Right now <span>${m.captured_at ? escText(typeof timeAgo === 'function' ? timeAgo(m.captured_at) : '') : ''}</span></span>${escText(now)}</div>` : ''}
-                    ${overview ? `<div class="hf-overview">${escText(overview)}</div>` : ''}
+                    <a class="hf-livechat" aria-labelledby="hf-featured-chat-action">
+                        <span class="hf-lc-head"><span class="hf-lc-pulse" aria-hidden="true"></span>Live chat</span>
+                        <ul class="hf-livechat-list" aria-label="Live chat preview"></ul>
+                        <span class="hf-say"><span class="hf-say-text" id="hf-featured-chat-action"></span><span class="hf-say-go" aria-hidden="true"><i data-ov-icon="arrow-right"></i></span></span>
+                    </a>
                     <div class="hf-actions">
-                        <a class="hf-watch" href="${escText(chan)}" onclick="return handleLinkClick(event, '${escText(chan)}')"><i class="fa-solid fa-play"></i> Watch &amp; chat</a>
-                        ${d.count > 1 ? `<button type="button" class="hf-next" title="The next live stream"><i class="fa-solid fa-forward"></i> Next <small>${d.count} live</small></button>` : ''}
+                        <a class="hf-watch"><i data-ov-icon="play" aria-hidden="true"></i> Watch &amp; chat</a>
+                        <button type="button" class="hf-next" title="The next live stream" hidden><i data-ov-icon="fast-forward" aria-hidden="true"></i> Next <small></small></button>
                     </div>
-                    <span class="hf-chat"><i class="fa-solid fa-comments"></i> Anyone can chat, no account needed</span>
                 </div>
             </div>`;
+        updateIdentity(s, true);
+        for (const link of st.el.querySelectorAll('.hf-media-link, .hf-head .hf-who, .hf-livechat, .hf-watch')) {
+            link.addEventListener('click', (event) => {
+                if (typeof handleLinkClick === 'function') handleLinkClick(event, event.currentTarget.getAttribute('href'));
+            });
+        }
         $('.hf-hide').addEventListener('click', () => setOff(true));
         const sound = $('.hf-sound');
         if (sound) sound.addEventListener('click', () => {
             st.unmuted = !st.unmuted;
+            st.rotLast = Date.now();
             if (st.player) st.player.setMuted(!st.unmuted);
             sound.setAttribute('aria-pressed', String(st.unmuted));
             sound.setAttribute('aria-label', st.unmuted ? 'Mute' : 'Unmute'); sound.title = st.unmuted ? 'Mute' : 'Unmute';
-            sound.innerHTML = `<i class="fa-solid ${st.unmuted ? 'fa-volume-high' : 'fa-volume-xmark'}"></i>`;
+            sound.innerHTML = `<i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i>`;
         });
-        const next = $('.hf-next');
-        if (next) next.addEventListener('click', () => { st.skip = s.id; load(true); });
+        $('.hf-next').addEventListener('click', () => { if (st.count > 1) void load('next'); });
+        $('.hf-auto').addEventListener('click', () => {
+            st.userPaused = !rotationOff();
+            st.keyboardPaused = false;
+            try { localStorage.setItem(ROTATE_PAUSE_KEY, st.userPaused ? '1' : '0'); } catch { /* session only */ }
+            syncRotateControls(st.lastData);
+        });
+        armRotate(d);
+        updateNowLine(d);
         startPlayer(s);
+        startChat(s);
     }
 
     async function startPlayer(s) {
@@ -240,53 +713,102 @@
     /** Only the parts that change between polls; the player stays put unless the stream changed. */
     function update(d) {
         const s = d.stream;
+        st.lastData = { ...(st.lastData || {}), ...d };
+        syncRotateControls(d);
         const v = $('.hf-viewers');
-        if (v) v.innerHTML = `<i class="fa-solid fa-eye"></i> ${Number(s.total_viewer_count || s.viewer_count || 0).toLocaleString()}`;
-        for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
-        const now = $('.hf-now');
-        const m = d.moment;
-        if (m && m.description) {
-            const text = m.description;
-            if (now) {
-                const body = now.childNodes[now.childNodes.length - 1];
-                if (body && body.nodeType === 3 && body.textContent !== text) {
-                    now.classList.add('is-updating');
-                    setTimeout(() => { body.textContent = text; const span = now.querySelector('.hf-now-head span'); if (span) span.textContent = typeof timeAgo === 'function' && m.captured_at ? timeAgo(m.captured_at) : ''; now.classList.remove('is-updating'); }, 300);
-                }
-            }
+        if (v) {
+            const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
+            const ai = Math.max(0, Number(s.ai_viewer_count) || 0);
+            v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${total.toLocaleString()}${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
+            v.title = `Watching now${ai > 0 ? ` · includes ${ai} AI viewers` : ''}`;
         }
+        for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
+        updateIdentity(s);
+        updateNowLine(d);
         if (st.player && st.player.video === undefined && s.thumbnail_url && st.current) st.current.thumbnail_url = s.thumbnail_url;
+        if (d.stream) {
+            if (st.chat.id === s.id && !st.chat.timer && !st.chat.loading && chatActive()) scheduleChat(0);
+        }
     }
 
-    async function load(force) {
-        if (!st.el || isOff()) return;
-        let d;
-        try { d = await api('/home/featured' + (st.skip ? `?not=${encodeURIComponent(st.skip)}` : '')); } catch { return; }
-        st.skip = null;
-        if (!d || !d.stream) { stop(); return; }
-        const changed = !st.current || st.current.id !== d.stream.id || force;
-        if (changed) {
+    async function load(reason = 'refresh') {
+        if (!st.el?.isConnected || isOff()) return;
+        if (st.request && (reason !== 'next' || st.request.reason === 'next')) return;
+        const request = st.request = { reason, el: st.el };
+        const id = st.current?.id;
+        const current = () => st.request === request && st.el === request.el && st.el.isConnected && !isOff();
+        try {
+            const query = id == null ? '' : `?${reason === 'refresh' ? 'current' : 'not'}=${encodeURIComponent(id)}`;
+            const d = await api('/home/featured' + query);
+            if (!current() || (reason === 'auto' && rotatePaused())) return;
+            if (!d || !d.stream) { stop(); return; }
+            if (id != null && String(id) === String(d.stream.id)) { update(d); return; }
+            // An older server ignores ?current=. Do not interpret a different default pick as our stream ending.
+            if (id != null && reason === 'refresh' && d.current_live !== false) return;
             const media = $('.hf-media');
-            if (media) { media.classList.add('is-switching'); await new Promise((r) => setTimeout(r, 220)); }
+            if (media && !reducedMotion()) {
+                media.classList.add('is-switching');
+                await new Promise((r) => setTimeout(r, 220));
+                media.classList.remove('is-switching');
+                if (!current() || (reason === 'auto' && rotatePaused())) return;
+            }
+            const focused = document.activeElement;
+            const actions = ['.hf-next', '.hf-auto', '.hf-watch', '.hf-sound', '.hf-hide', '.hf-media-link', '.hf-livechat', '.hf-head .hf-who'];
+            const restore = st.el.contains(focused) && actions.find(sel => focused.matches(sel));
+            if (id != null && reason === 'refresh') st.unmuted = false; // the selected stream ended; never restart audio on its replacement
             st.current = d.stream;
-            st.retries = 0;      // a new stream starts with a clean sheet
+            st.retries = 0;
             render(d);
-        } else update(d);
-        st.el.hidden = false;
-        markGrid();
+            st.el.hidden = false;
+            if (restore) {
+                const control = $(restore);
+                (control && !control.hidden ? control : $('.hf-watch'))?.focus({ preventScroll: true });
+            }
+            if (!st.chat.timer && !st.chat.loading && chatActive()) scheduleChat(0);
+            markGrid();
+        } catch { /* The current stream stays visible on a transient network failure. */ }
+        finally { if (st.request === request) st.request = null; }
     }
 
     function watchVisibility() {
         if (st.io) return;
-        const onVis = () => { if (!st.player) return; (document.hidden || !st.visible) ? st.player.pause() : st.player.resume(); };
-        document.addEventListener('visibilitychange', onVis);
+        if (!st.onVis) {
+            st.onVis = () => {
+                st.rotLast = Date.now();
+                if (st.player) (document.hidden || !st.visible) ? st.player.pause() : st.player.resume();
+                if (chatActive()) {
+                    if (!st.chat.timer && !st.chat.loading) scheduleChat(0);
+                } else {
+                    if (st.chat.timer) { clearTimeout(st.chat.timer); st.chat.timer = 0; }
+                    if (st.chat.ctrl) { try { st.chat.ctrl.abort(); } catch { /* */ } st.chat.ctrl = null; }
+                }
+            };
+            document.addEventListener('visibilitychange', st.onVis);
+            document.addEventListener('ov:page', (e) => { if (!e.detail || e.detail.page !== 'home') stop(); });
+            window.addEventListener('online', () => { if (st.broken) scheduleRetry(500); });
+            window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener?.('change', () => syncRotateControls(st.lastData));
+        }
+        const el = st.el;
+        const vis = st.visibility = new AbortController();
+        const bind = (event, fn) => el.addEventListener(event, fn, { passive: true, signal: vis.signal });
+        const boundary = () => { st.rotLast = Date.now(); paintRotate(); };
+        bind('pointerenter', (e) => { if (e.pointerType === 'mouse') { st.hover = true; boundary(); } });
+        bind('pointerleave', () => { st.hover = false; boundary(); });
+        bind('touchstart', () => { st.touchUntil = Date.now() + 10000; boundary(); });
+        bind('focusin', (e) => {
+            if (!e.target.matches('.hf-auto') && e.target.matches(':focus-visible')) st.keyboardPaused = true;
+            boundary();
+            if (st.keyboardPaused) syncRotateControls(st.lastData);
+        });
+        bind('focusout', boundary);
         try {
-            st.io = new IntersectionObserver((entries) => { st.visible = !!(entries[0] && entries[0].isIntersecting); onVis(); }, { threshold: 0.15 });
-            st.io.observe(st.el);
-        } catch { st.io = { disconnect() { } }; }
-        document.addEventListener('ov:page', (e) => { if (!e.detail || e.detail.page !== 'home') stop(); });
-        // The network came back: a feed that had failed tries again by itself.
-        window.addEventListener('online', () => { if (st.broken) scheduleRetry(500); });
+            st.io = new IntersectionObserver(([entry]) => {
+                if (st.el !== el || vis.signal.aborted) return;
+                st.visible = !!entry?.isIntersecting && entry.intersectionRatio >= 0.15;
+                st.onVis();
+            }, { threshold: 0.15 });
+            st.io.observe(el);
+        } catch { st.io = { disconnect() {} }; }
     }
 
     /**
@@ -304,19 +826,33 @@
         st.hasLive = !!hasLive;
         const t = document.getElementById('home-featured-toggle');
         if (t) { t.hidden = !(isOff() && st.hasLive); t.onclick = () => setOff(false); }
-        st.el = document.getElementById('home-featured');
+        const el = document.getElementById('home-featured');
+        if (st.el && st.el !== el) stop();
+        st.el = el;
         if (!st.el || !st.hasLive || isOff()) { stop(); return; }
         if (st.poll) return; // already running; the live-list poll calls this every 20 s
         watchVisibility();
-        load(false);
+        void load();
         clearInterval(st.poll);
-        st.poll = setInterval(() => { if (!document.hidden) load(false); }, POLL_MS);
+        st.poll = setInterval(() => { if (!document.hidden) void load(); }, POLL_MS);
     }
     function stop() {
         clearInterval(st.poll); st.poll = 0;
+        stopRotate();
+        st.request = null;
+        st.gen++;
+        st.visibility?.abort();
+        st.io?.disconnect();
+        st.io = null;
+        st.visible = true;
+        st.hover = false;
+        st.touchUntil = 0;
+        st.keyboardPaused = false;
         if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }
+        stopChat();
         destroyPlayer();
         st.current = null;
+        st.lastData = null;
         if (st.el) { st.el.hidden = true; st.el.innerHTML = ''; }
         markGrid();
     }

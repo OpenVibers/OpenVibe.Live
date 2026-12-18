@@ -356,6 +356,29 @@ const waitFor = async (pred, what, ms = 3000) => {
         assert.strictEqual(auth.user.subject_id, 'usr_01J9ZZZZZZZZZZZZZZZZZZZZZZ');
         assert.strictEqual(auth.user.auth_source, 'network');
         assert.ok(auth.expires_at);
+        assert.strictEqual(auth.user.identity_revision, null, 'no Network revision has been applied yet');
+        await require('../server/auth/subject-projection').apply({
+            subject: { id: v.subject_id }, network_user_id: 501, revision: 9,
+            username: 'renamedviewer', display_name: 'RenamedViewer', role: 'user', banned: false,
+        });
+        const { rows: afterRename } = (await call('GET', '/internal/chat-context/users', { token: READ })).body;
+        const { users: exactRename } = (await call('POST', '/internal/chat-context/users/lookup', {
+            token: READ, body: { ids: [viewer] },
+        })).body;
+        const { user: authedRename } = (await call('POST', '/internal/chat-context/auth', {
+            token: READ, body: { token: userJwt },
+        })).body;
+        for (const projection of [afterRename.find((u) => u.id === viewer), exactRename[0], authedRename]) {
+            assert.deepStrictEqual(
+                [projection.subject_id, projection.identity_revision, projection.username, projection.display_name],
+                [v.subject_id, 9, 'renamedviewer', 'RenamedViewer'],
+                'each signed projection pairs the latest names with the same subject revision',
+            );
+        }
+        await require('../server/auth/subject-projection').apply({
+            subject: { id: v.subject_id }, network_user_id: 501, revision: 10,
+            username: 'viewer', display_name: 'viewer', role: 'user', banned: false,
+        });
         assert.deepStrictEqual((await call('POST', '/internal/chat-context/auth', { token: READ, body: { token: 'garbage' } })).body, { user: null, reason: 'invalid' });
 
         // 4. Streams, channel policy (language; settings and moderator ids are Chat's now), follows, bans with version.

@@ -294,9 +294,9 @@ body.ov-nav-overlay .navbar.ovnav-top {
    BUTTONS
    ═══════════════════════════════════════════════════════════════ */
 .btn {
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     padding: 8px 16px; border-radius: var(--radius);
-    font-size: 0.9rem; font-weight: 500;
+    font-size: 0.9rem; font-weight: 500; line-height: 1.2; text-align: center;
     border: 1px solid transparent; transition: all var(--ov-dur-2, 0.2s); cursor: pointer;
     box-shadow: 0 6px 18px rgba(0,0,0,0.14);
 }
@@ -791,6 +791,8 @@ body.ov-nav-overlay .navbar.ovnav-top {
     box-shadow: 0 2px 10px color-mix(in srgb, var(--live-red) 45%, transparent);
 }
 .stream-card-live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #fff; animation: ov-live-beat 1.4s ease-in-out infinite; }
+/* Task CO: AI viewers count toward the live number and are said beside it. */
+.stream-card-ai { font-size: .72em; font-weight: 600; letter-spacing: 0; opacity: .92; white-space: nowrap; }
 @keyframes ov-live-beat { 50% { opacity: .35; transform: scale(.75); } }
 /* 286, "live looks live": a live card wears its own frame as a soft backdrop under its words (blurred, tinted by the
    theme's card colour, so text always sits on a scrim), a red hairline and glow, the LIVE pill, and the ring on the
@@ -1028,21 +1030,6 @@ html[data-ov-motion=off] .stream-card-thumb > video.card-preview, html[data-ov-m
    ═══════════════════════════════════════════════════════════════ */
 
 /* ═══════════════════════════════════════════════════════════════
-   HERO ROTATING TAGLINE
-   ═══════════════════════════════════════════════════════════════ */
-.hero-rotate-wrap {
-    display: inline-block;
-    text-align: center;
-    position: relative;
-    min-width: 0;
-    vertical-align: baseline;
-}
-.hero-rotate.visible {
-    opacity: 1;
-    transform: translateY(0);
-}
-
-/* ═══════════════════════════════════════════════════════════════
    HERO 2.0 — floating thumbnail collage, rotating quip, stats bar
    ═══════════════════════════════════════════════════════════════ */
 .hero { min-height: clamp(560px, 78vh, 760px); display: flex; align-items: center; justify-content: center; }
@@ -1151,6 +1138,8 @@ html[data-ov-motion=off] .hero-bg-layer.active{transform: scale(1.08)}
     display: grid; place-items: center; min-height: 2.6em;
     text-wrap: balance; overflow-wrap: break-word;
 }
+/* The authored span keeps the first-paint space when the generated span takes over. */
+.hero-tagline > span { grid-area: 1 / 1; }
 .hero-quip.visible { opacity: 0.92; transform: translateY(0); }
 /* keep the whole content column centered even when a card's nowrap text is wide */
 .hero-content { min-width: 0; max-width: min(860px, 92vw); margin: 0 auto; }
@@ -1755,7 +1744,6 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 }
 
 @media (max-width: 640px) {
-    .hero-rotate-wrap { min-width: 0; }
     .hero-standout { flex: 1 1 100%; max-width: 420px; }
     .founder-timeline { margin-left: 0; padding-left: clamp(16px, 3vw, 24px); padding-right: clamp(16px, 3vw, 24px); }
     .founder-timeline::before { left: clamp(16px, 3vw, 24px); }
@@ -2161,13 +2149,27 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .dvr-progress-wrap {
     width: 100%; padding: 8px 12px;
     cursor: pointer;
+    display: flex; align-items: center; gap: 8px;
 }
 .dvr-progress-bar {
     position: relative;
+    flex: 1 1 auto; min-width: 0;
     height: 4px; background: rgba(255,255,255,0.2);
     border-radius: 2px; overflow: visible;
     transition: height var(--ov-dur-2, 0.15s);
 }
+/* Share at this moment (plan-dvr §1/§4): a small link button at the end of the bar, copying the page URL with ?t=<ISO>. */
+.dvr-share-btn {
+    flex: none; width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center;
+    border: 0; border-radius: 50%; cursor: pointer; color: rgba(255,255,255,.86); background: rgba(255,255,255,.12);
+    font-size: 12px; line-height: 1; transition: background-color var(--ov-dur-1, 0.12s) ease, color var(--ov-dur-1, 0.12s) ease;
+}
+.dvr-share-btn[hidden] { display: none; }
+.dvr-share-btn:hover { background: rgba(255,255,255,.22); color: #fff; }
+.dvr-share-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.dvr-share-btn.is-copied { background: color-mix(in srgb, var(--accent, #3b82f6) 70%, transparent); color: #fff; }
+.dvr-share-btn:disabled, .dvr-share-btn.is-unavailable { opacity: .55; cursor: not-allowed; }
+@media (pointer: coarse) { .dvr-share-btn { width: 32px; height: 32px; } }
 .dvr-progress-fill {
     height: 100%; background: #e53e3e;
     border-radius: 2px; width: 100%;
@@ -2187,6 +2189,25 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     height: 100%; background: rgba(255,255,255,0.15);
     border-radius: 2px; width: 0%;
 }
+/* What the recording does not have yet (its DVR playlist's end → the live edge): drawn apart, never landed in. */
+.dvr-progress-pending {
+    position: absolute; top: 0; bottom: 0; left: 100%; width: 0;
+    border-radius: 0 2px 2px 0;
+    background: repeating-linear-gradient(135deg, rgba(255,255,255,0.62) 0 3px, rgba(255,255,255,0.2) 3px 6px);
+    pointer-events: none;
+}
+.dvr-progress-pending[hidden] { display: none; }
+/* A part of the stream with nothing to play (no URL for this viewer, or no end that can be verified): drawn apart
+   from the fill, never landed in; a seek aimed there goes to the next part that can be played. */
+.dvr-progress-missing {
+    position: absolute; inset: 0;
+    pointer-events: none;
+}
+.dvr-progress-missing > div {
+    position: absolute; top: 0; bottom: 0;
+    background: rgba(0,0,0,0.5);
+}
+.dvr-progress-missing[hidden] { display: none; }
 /* DVR in non-live (rewound) mode: use accent color instead of red */
 
 .dvr-time-display {
@@ -4747,8 +4768,10 @@ html[data-ov-motion="off"] .camera-paused-note { animation: none; }
 /* ── Offline Area ────────────────────────────────────────── */
 .ch-offline-area { padding: 0; }
 /* Offline area reuses .stream-layout (main + chat sidebar). The offline screen fills
-   the main column with small gutters; the header sits above it, mirroring the live page. */
-.ch-offline-area .ch-offline-screen { margin: 14px; width: auto; flex-shrink: 0; }
+   the main column with small gutters; the header sits above it, mirroring the live page.
+   The width is explicit: with width:auto + aspect-ratio + max-height, browsers can size the box from
+   70vh x 16/9 instead of the column, leaving it narrower than the header and the away bar. */
+.ch-offline-area .ch-offline-screen { margin: 14px; width: calc(100% - 28px); align-self: stretch; flex-shrink: 0; }
 /* The name block keeps a real width: with a 0 basis it shrank to nothing whenever the actions fit beside the picture
    (your own channel on a phone: Share and Ask your agent, no Follow), and its text ran under the buttons. Now the
    actions wrap to their own row instead. */
@@ -10012,3 +10035,14 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 
 /* Task 121 (12-16): modal close targets are 44 px on touch (#2325). */
 @media (pointer: coarse) { .modal-close { display: grid; place-items: center; width: 44px; height: 44px; top: 4px; right: 8px; padding: 0; } }
+
+/* S4 (12-17): while the phone chat sheet is open it owns the screen down to the bottom nav; the page footer is not
+   shown behind it, and the sheet grows to the app bar so the chat list reaches the composer. */
+@media (max-width: 1180px) and (orientation: portrait) {
+  body.mobile-chat-visible .chat-sidebar.mobile-chat-open {
+    height: calc(100dvh - var(--navbar-h, 56px) - var(--ovnav-appbar-h, 0px));
+    max-height: none;
+    bottom: var(--ovnav-appbar-h, 0px) !important;
+    transform: none !important;
+  }
+}

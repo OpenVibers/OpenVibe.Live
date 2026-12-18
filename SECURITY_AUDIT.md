@@ -77,13 +77,19 @@ validation, private VOD cache leak, HTTP-FLV bound to loopback, admin bans never
 
 - **Enforced** (helmet, server/index.js): `default-src 'self'` with explicit hosts; scripts still allow
   `'unsafe-inline'` because inline event handlers remain.
-- **Report-only** on every HTML document (server/web/assets.js `cspReportOnly`): inline `<script>`
+- **Report-only** on the SPA and asset-rewritten HTML documents (server/web/assets.js `cspReportOnly`): inline `<script>`
   elements allowed only by SHA-256 hash, `object-src 'none'`, `base-uri 'self'`, restricted
   `form-action` and `frame-ancestors`. Reports go to `POST /api/csp-report` (rate limited, aggregated,
   logged at most once a minute per directive+origin). Verified in Chrome: no report-only violations on
   `/`, `/broadcast`, `/@user`, `/documentation`, `/popout/global`.
-- Next: move inline `onclick=` handlers to delegated handlers per route, then drop
-  `script-src-attr 'unsafe-inline'` and enforce.
+- **Standalone rollout:** the channel embed, stream popouts (not chat popouts), media queue,
+  and hosted WHIP capture demo add a separate script policy with no inline event handlers. It
+  defaults to report-only. The exact `LIVE_CSP_ENFORCE_STANDALONE` names are `embed,popout,media,capture`.
+  Set just the next verified surface, then verify playback/controls and watch `/api/csp-report` counts;
+  remove that value and restart to roll back. Existing framing, media, and connection policies stay
+  in force. The single-file WHIP demo uses one pinned SHA-256 for the checked-in script.
+- Next: move inline handlers in the shared SPA to delegated handlers per route before the site-wide
+  enforced policy changes. A visit to a standalone page does not opt in the SPA, chat, or dashboard.
 
 ## 4. Remaining risks (not fixed)
 

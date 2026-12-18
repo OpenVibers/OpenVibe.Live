@@ -42,6 +42,7 @@ async function _post(path, body, retried = false) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...auth },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),   // a held POST must not stall callers forever (02:47)
     });
     if (res.status === 401 && auth.Authorization && !retried) {
         principal.tokenRejected();
@@ -50,24 +51,80 @@ async function _post(path, body, retried = false) {
     return res;
 }
 
-/**
- * Push a single notification to a (LIVE) user. Fire-and-forget — does not block or throw.
- * Pass `network_user_id` instead of `user_id` to skip translation.
- */
-async function _pushNotification(payload) {
-    if (!payload) return;
+// Translate a Live-id payload into the Network-side body (recipient + sender), or null when the
+// recipient has no linked network account. Shared by push and the keyed upsert/resolve below.
+async function _networkBody(payload, verb) {
     const networkId = payload.network_user_id || await toNetworkId(payload.user_id);
-    if (!networkId) { if (payload.user_id) console.log(`[Notify] user ${payload.user_id} has no linked network account — skipped ${payload.type || 'notification'}`); return; }
+    if (!networkId) { if (payload.user_id) console.log(`[Notify] user ${payload.user_id} has no linked network account — skipped ${payload.type || verb}`); return null; }
     const { user_id, network_user_id, ...rest } = payload;
     void user_id; void network_user_id;
     // sender_id is shown/deduped on the network side — translate it too when it is a Live id.
     if (rest.sender_id != null && !rest.sender_network_id) rest.sender_id = await toNetworkId(rest.sender_id) || null;
     delete rest.sender_network_id;
-    _post('/internal/notifications/push', { ...rest, user_id: networkId, service: rest.service || 'live' })
-        .then(r => { if (r && !r.ok) console.warn(`[Notify] Push failed: ${r.status}`); })
-        .catch(err => console.warn('[Notify] Push error:', err.message));
+    return { networkId, rest };
 }
-function pushNotification(payload) { _pushNotification(payload).catch(err => console.warn('[Notify] Push error:', err.message)); }
+
+/**
+ * Push a single notification to a (LIVE) user. Fire-and-forget — does not block or throw.
+ * Pass `network_user_id` instead of `user_id` to skip translation.
+ */
+async function _pushNotification(payload) {
+    if (!payload) return false;
+    const body = await _networkBody(payload, 'notification');
+    if (!body) return false;
+    try {
+        const r = await _post('/internal/notifications/push', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' });
+        if (r && !r.ok) console.warn(`[Notify] Push failed: ${r.status}`);
+        return Boolean(r && r.ok);   // false = not delivered (callers gating a cooldown must see it, 03:10)
+    } catch (err) { console.warn('[Notify] Push error:', err.message); return false; }
+}
+function pushNotification(payload) { return _pushNotification(payload).catch(err => { console.warn('[Notify] Push error:', err.message); return false; }); }
+
+/**
+ * Keyed notifications (M28; network.notification-upsert-request@1): the same (recipient, key) is ONE
+ * row on Network, updated in place — a repeating condition is one alert with a sightings count, not N
+ * rows. The payload carries `key` (e.g. 'stream-no-sound:alice') plus the push fields, an optional
+ * state ('active'|'resolved'), severity and actions. Fire-and-forget, like push.
+ */
+async function _upsertNotification(payload) {
+    if (!payload || !payload.key) return false;
+    const body = await _networkBody(payload, 'upsert');
+    if (!body) return false;
+    // Awaited (02:05): the returned promise settles only when the POST settles, so a
+    // caller chaining resolve-after-upsert cannot let a slow upsert land afterwards
+    // and resurrect the alert the resolve just settled.
+    try {
+        const r = await _post('/internal/notifications/upsert', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' });
+        if (r && r.ok) return true;
+        if (!r) return false;   // never sent (unconfigured): a definite pre-write refusal
+        console.warn(`[Notify] Upsert failed: ${r.status}`);
+        // A 5xx can follow the commit (07:52): unknown outcome, not a refusal. Only a 4xx
+        // answer is a definite refusal -- the write was rejected before it could land.
+        return r.status >= 500 ? 'unknown' : false;
+    } catch (err) {
+        // No answer at all (timeout/abort/network): the write may still land server-side.
+        // 'unknown' is NOT a refusal (07:42) -- callers must keep the outcome pending
+        // until a late write is ruled out, not fall back as if refused.
+        console.warn('[Notify] Upsert error:', err.message); return 'unknown';
+    }
+}
+function upsertNotification(payload) { return _upsertNotification(payload).catch(err => { console.warn('[Notify] Upsert error:', err.message); return 'unknown'; }); }
+
+/** Settle one keyed row for a (LIVE) user: { user_id | network_user_id, key, expires_at? }. A row that
+ *  was never created answers 404 on Network — that is fine here, not a failure. */
+async function _resolveNotification(payload) {
+    if (!payload || !payload.key) return false;
+    const networkId = payload.network_user_id || await toNetworkId(payload.user_id);
+    if (!networkId) return false;
+    try {
+        const r = await _post('/internal/notifications/resolve', { key: payload.key, user_id: networkId, ...(payload.expires_at ? { expires_at: payload.expires_at } : {}) });
+        if (r && r.ok) return true;
+        if (r && r.status === 404) return true;   // never created: settled by construction
+        console.warn(`[Notify] Resolve failed: ${r && r.status}`);
+        return false;
+    } catch (err) { console.warn('[Notify] Resolve error:', err.message); return false; }
+}
+function resolveNotification(payload) { return _resolveNotification(payload).catch(err => { console.warn('[Notify] Resolve error:', err.message); return false; }); }
 
 // Register this user as having a linked OpenVibe.Live account on openvibe.network so it
 // appears under their Linked Services. Fire-and-forget + deduped per process.
@@ -158,4 +215,4 @@ async function _markNotificationsRead(userId, type, urlPattern) {
 }
 function markNotificationsRead(userId, type, urlPattern) { _markNotificationsRead(userId, type, urlPattern).catch(err => console.warn('[Notify] Mark-read error:', err.message)); }
 
-module.exports = { reportAvatarChange, syncAvatarChange, pushNotification, pushBulkNotification, actorInfo, markNotificationsRead, reportLinkedAccount, toNetworkId, toNetworkIds, OV_NETWORK_INTERNAL_URL };
+module.exports = { reportAvatarChange, syncAvatarChange, pushNotification, pushBulkNotification, upsertNotification, resolveNotification, actorInfo, markNotificationsRead, reportLinkedAccount, toNetworkId, toNetworkIds, OV_NETWORK_INTERNAL_URL };

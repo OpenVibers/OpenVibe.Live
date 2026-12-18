@@ -9,10 +9,11 @@
  * plays them as one video (one HLS playlist over the parts' segments), lists only the first part, which names the
  * recording, and lets a clip cross a join. A stream with one part sends nothing: that VOD is the video.
  *
- *   sync(streamId, { close })   → Media's recording (or null): from the stream's history, idempotent; close: the stream ended
+ *   sync(streamId, { close })   → Media's recording (or null): from the stream's history, idempotent; close: the stream
+ *                               ended, and a durable close publishes the logical recording's saved-broadcast card
  *   soon(streamId)              sync a few seconds after a part started or ended (several changes, one call)
- *   sweep()                     the streams of the last two days with two or more parts: synced, and closed once ended
- *                               (also the backfill of streams recorded in parts before this existed)
+ *   sweep()                     the recorded streams of the last two days: synced, and closed once ended (also the
+ *                               backfill of streams recorded in parts before this existed)
  *   start()                     the sweep every SWEEP_MS (server/index.js's normal boot, so never under LIVE_DRILL)
  *   toRecordingTime(parts, s) / toStreamTime(parts, s)   stream time ↔ the video's time (gaps between parts skipped)
  *   presentParts(recording)     Media's parts as Live answers them: start_sec, duration_sec, stream_offset_sec
@@ -44,13 +45,55 @@ async function partsOf(streamId) {
     return out;
 }
 
+/** Publish the saved-broadcast card from the durable close of the stream's logical recording. */
+async function publishSaved(streamId, media, stream, vodId, rec) {
+    if (!vodId) return;
+    try {
+        let vod;
+        try { vod = await media.getVod(vodId); } catch { return; } // defer on lookup errors; the next close retries
+        if (!vod) return;
+        let detail = vod.recording && typeof vod.recording === 'object' ? vod.recording : null;
+        // Require a real close receipt: a PUT answer that says closed, a closed Media read, or a close-endpoint
+        // answer that says closed. An open snapshot or a lookup error never publishes.
+        let closed = rec && rec.id && rec.state === 'closed' ? rec : null;
+        if (!closed && detail) {
+            if (detail.state === 'closed') {
+                closed = detail;
+            } else {
+                if (typeof media.closeRecording !== 'function') return;
+                let receipt;
+                try { receipt = await media.closeRecording(keyOf(streamId)); } catch { return; }
+                if (!receipt || !receipt.id || receipt.state !== 'closed') return;
+                detail = receipt;
+                closed = receipt;
+            }
+        }
+        const recording = closed ? {
+            ...(detail || {}), ...closed,
+            ...(Array.isArray(closed.parts) && closed.parts.length ? { parts: closed.parts } : detail && Array.isArray(detail.parts) ? { parts: detail.parts } : {}),
+        } : null;
+        await require('../media-proxy/vod-notify').announce({
+            ...vod, id: Number(vodId), stream_id: Number(streamId),
+            ...(stream && stream.title && !vod.title ? { title: stream.title } : {}),
+            ...(recording ? { recording } : {}),
+        });
+    } catch (err) {
+        console.warn(`[Recordings] saved-broadcast card for stream ${streamId}: ${err.message}`);
+    }
+}
+
 async function sync(streamId, { close = false } = {}) {
     try {
         const parts = await partsOf(streamId);
-        if (parts.length < 2) return null;
+        if (!parts.length) return null;
         const media = require('../media-client');
         const stream = await db.getStreamById(streamId).catch(() => null);
+        if (parts.length < 2) {
+            if (close) await publishSaved(streamId, media, stream, parts[0].vod_id, null);
+            return null;
+        }
         const rec = await media.putRecording(keyOf(streamId), { parts, ...(stream && stream.title ? { title: String(stream.title).slice(0, 200) } : {}), ...(close ? { state: 'closed' } : {}) });
+        if (close && rec && rec.id) await publishSaved(streamId, media, stream, Number(rec.vod_id || parts[0].vod_id), rec);
         return rec && rec.id ? rec : null;
     } catch (err) {
         console.warn(`[Recordings] stream ${streamId}: ${err.message}`);
@@ -72,7 +115,7 @@ async function sweep() {
         rows = await db.all(`SELECT h.stream_id, MAX(CASE WHEN s.is_live = 1 THEN 1 ELSE 0 END) AS live
             FROM stream_history h JOIN streams s ON s.id = h.stream_id
             WHERE h.kind = 'part' AND h.vod_id IS NOT NULL AND h.created_at >= ?
-            GROUP BY h.stream_id HAVING COUNT(DISTINCT h.vod_id) >= 2 ORDER BY h.stream_id DESC LIMIT 200`,
+            GROUP BY h.stream_id HAVING COUNT(DISTINCT h.vod_id) >= 1 ORDER BY h.stream_id DESC LIMIT 200`,
         [new Date(Date.now() - SWEEP_DAYS * 86400000).toISOString().replace('T', ' ').slice(0, 19)]);
     } catch (err) { console.warn('[Recordings] sweep:', err.message); return 0; }
     let n = 0;

@@ -2,7 +2,8 @@
  * The live player's bar has one clock (owner, 2026-10-20: "why is there two spots for this and why is one inaccurate").
  * At the live edge the DVR time showed the recorded buffer's length ("1:30:00 [LIVE]"), which trails the stream by a
  * segment or more, next to the uptime ("1:30:17"). Now the bar shows no time of its own at the live edge; rewound, it
- * shows how far behind live you are. The LIVE button is a dot and a word, grey with "Go live" when behind.
+ * shows how far behind live you are, counted from the live edge itself (the stream's own time) and not from the length
+ * of the buffer, which is shorter than the stream. The LIVE button is a dot and a word, grey with "Go live" when behind.
  *
  *   node test/player-live-clock.test.js
  */
@@ -32,13 +33,18 @@ function extract(name) {
 
 const els = {
     'dvr-progress-fill': { style: {} },
+    'dvr-progress-pending': { hidden: false, style: {} },
     'dvr-time-display': { hidden: false, textContent: '0:00 / 0:00', title: '' },
     'video-container': { classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); } } },
     'video-element': { currentTime: 0 },
 };
-const ctx = { document: { getElementById: (id) => els[id] || null }, Date, Math, isNaN, isFinite, String };
+const ctx = {
+    document: { getElementById: (id) => els[id] || null }, Date, Math, Number, isNaN, isFinite, String,
+    OVDvrTime: require('../public/js/dvr-time.js'),
+    getLiveStreamElapsedSeconds: () => 5417,   // the stream is 1:30:17 old
+};
 vm.createContext(ctx);
-vm.runInContext(`${extract('_dvrFmtTime')}\n${extract('_dvrSpan')}\n${extract('_dvrBarTime')}\n${extract('updateDVRUI')}\nthis.run = updateDVRUI;`, ctx);
+vm.runInContext([...['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrGapPaint', '_dvrGapAt', '_dvrObjectElapsedMs', 'updateDVRUI'].map(extract), 'this.run = updateDVRUI;'].join('\n'), ctx);
 
 // At the live edge: no time of its own (the buffer is 1:30:00 while the stream is 1:30:17 old).
 ctx.dvrState = { active: true, isLive: true, duration: 5400, streamStartTime: Date.now() - 5417000, seeking: false, earlier: [], activeAt: null, playingPart: null };
@@ -49,13 +55,14 @@ assert.strictEqual(time.hidden, true, 'no second clock at the live edge');
 assert.strictEqual(time.textContent, '');
 assert.ok(!src.includes('} [LIVE]`'), 'the "[LIVE]" time is gone');
 
-// Rewound 42 s: how far behind live, with the position as the title.
+// Rewound 42 s: how far behind live, with the position in the stream as the title. The recording's buffer is 1:30:00
+// long and the stream is 1:30:17 old: the label counts from the live edge, so the two can never disagree.
 vm.runInContext('dvrState.isLive = false;', ctx);
-els['video-element'].currentTime = 5358;
+els['video-element'].currentTime = 5375;
 ctx.run();
 assert.strictEqual(time.hidden, false);
 assert.strictEqual(time.textContent, '−0:42');
-assert.match(time.title, /^1:29:18 of 1:30:00 recorded; behind live$/);
+assert.match(time.title, /^1:29:35 of 1:30:17; behind live$/);
 assert.ok(els['video-container'].classList.set.has('dvr-rewound'));
 
 // The LIVE button: a dot and a word; grey "Go live" when behind.

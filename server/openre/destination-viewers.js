@@ -17,11 +17,30 @@ const { placeUrl } = require('../streaming/viewer-places');
 const CACHE_MS = 60_000;
 const cache = new Map();   // cache key (stream:<id>, or slot:<id> without one) -> { until, destinations }
 
-/** Epoch ms for a sample/stream timestamp (ISO string or ms number), or null when unreadable. */
+/** Epoch ms for a sample/stream timestamp (ISO string or ms number), or null when unreadable. A
+ * zone-less `YYYY-MM-DD HH:MM:SS` (as Postgres hands back started_at) is read as UTC, never local time:
+ * the broadcast gate must not shift by hours on a server or test machine outside UTC (12-17, M12b). */
+const ZONELESS_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
+const ISO_PARTS_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?/;
+/** Date.parse normalizes impossible calendar dates (2026-02-30 becomes Mar 2); reject them instead
+ *  (batch 7 for the timestamp form, re-check for the date-only form, which the time-requiring
+ *  pattern used to wave through). */
+function calendarValid(s) {
+    const m = ISO_PARTS_RE.exec(s);
+    if (!m) return true;
+    const [y, mo, d] = m.slice(1, 4).map(Number);
+    const [h, mi, sec] = [m[4], m[5], m[6]].map((v) => (v === undefined ? 0 : Number(v)));
+    const dt = new Date(Date.UTC(y, mo - 1, d, h, mi, sec));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d
+        && dt.getUTCHours() === h && dt.getUTCMinutes() === mi && dt.getUTCSeconds() === sec;
+}
 function atMs(v) {
     if (v == null || v === '') return null;
     if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-    const t = Date.parse(String(v));
+    const s = String(v);
+    if (!calendarValid(s)) return null;
+    const zoneless = ZONELESS_RE.exec(s);
+    const t = Date.parse(zoneless ? `${zoneless[1]}T${zoneless[2]}Z` : s);
     return Number.isFinite(t) ? t : null;
 }
 
@@ -54,10 +73,14 @@ function placesFromDestinations(destinations, existingPlatforms = []) {
     return out;
 }
 
+function countsComplete(destinations) {
+    return (destinations || []).every((d) => d && d.viewers != null && Number.isFinite(Number(d.viewers)));
+}
+
 async function destinationsForSlot(managedStreamId, { streamId = null, startedAt = null, injected = null } = {}) {
-    if (!managedStreamId) return [];
+    if (!managedStreamId) return { destinations: [], complete: true };
     const client = injected || require('./openre-client');
-    if (!injected && typeof client.enabled === 'function' && !client.enabled()) return [];
+    if (!injected && typeof client.enabled === 'function' && !client.enabled()) return { destinations: [], complete: true };
     // Keyed by the broadcast (stream id), not the slot: restarting a slot within the minute must fetch
     // fresh, never serve the previous broadcast's cached destinations under the new stream (12-17).
     const key = streamId != null ? `stream:${streamId}` : `slot:${managedStreamId}`;
@@ -67,14 +90,16 @@ async function destinationsForSlot(managedStreamId, { streamId = null, startedAt
     const belongs = (list) => (from == null ? list : list.filter((d) => { const a = atMs(d && d.at); return a == null || a >= from; }));
     const t = Date.now();
     const hit = cache.get(key);
-    if (hit && hit.until > t) return hit.destinations;
+    if (hit && hit.until > t) return { destinations: hit.destinations, complete: hit.complete };
     try {
         const r = await client.destinationViewers(managedStreamId);
-        const destinations = belongs(r && Array.isArray(r.destinations) ? r.destinations : []);
-        cache.set(key, { until: t + CACHE_MS, destinations });
-        return destinations;
+        if (!r || !Array.isArray(r.destinations)) return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
+        const destinations = belongs(r.destinations);
+        const complete = countsComplete(destinations) && destinations.length === r.destinations.length;
+        cache.set(key, { until: t + CACHE_MS, destinations, complete });
+        return { destinations, complete };
     } catch {
-        return hit ? hit.destinations : [];
+        return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
     }
 }
 

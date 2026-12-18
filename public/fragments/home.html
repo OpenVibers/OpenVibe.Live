@@ -5,13 +5,17 @@
     <div class="hero-scrim" aria-hidden="true"></div>
     <div class="hero-content">
         <h1><span class="ov-mark hero-mark" aria-hidden="true"></span> OpenVibe.Live</h1>
-        <!-- The first word and quip ship in the HTML so the hero is complete at first paint; the
-             rotators take over once the page's data arrives. No aria-live: a slogan that changes
-             every few seconds would be read out to screen-reader users over and over. -->
-        <p class="hero-tagline">Live streaming for <span class="hero-rotate-wrap"><span class="hero-rotate visible" id="hero-rotate">stealth campers</span></span></p>
+        <!-- Authored first paint; the optional audience takes its place only after a usable live batch.
+             No aria-live: rotation must not repeatedly interrupt screen-reader users. -->
+        <p class="hero-tagline">
+            <span id="hero-tagline-static">Go live from your browser, watch streams and catch up on recordings from independent creators.</span>
+        </p>
+        <!-- 12-18 (the owner: "Update and expand beyond Live"): the AI audience line under the name is gone; under
+             the go-live promise, what else OpenVibe is, each word its own site (the network home's words), Live marked as here. -->
+        <p class="hero-net" aria-label="OpenVibe is more than Live"><a href="https://openvibe.expert/" style="--c:#8b5cf6">AI.</a><a href="https://openvibe.actor/" style="--c:#a78bfa">Agents.</a><a href="https://openvibe.bot/" style="--c:#22c7c7">Bots.</a><a href="https://openvibe.codes/" style="--c:#4f7cff">Code.</a><a href="https://openvibe.community/" style="--c:#29b6f6">Community.</a><a href="https://openvibe.compare/" style="--c:#2bc4ad">Compare.</a><a href="https://openvibe.games/" style="--c:#ffb347">Games.</a><b class="hn-here" aria-current="page" style="--c:#ff4d6d">Live.</b><a href="https://openvibe.video/" style="--c:#ff8a5c">Video.</a><a href="https://openvibe.services/" style="--c:#c77cf2">Services.</a><a href="https://openvibe.exchange/" style="--c:#d65cd8">Exchange.</a><a class="hn-more" href="https://openvibe.network/#network">+50 more</a></p>
         <p class="hero-quip visible" id="hero-quip">No investors. No suits. Just vibes.</p>
         <!-- Holds its line from the first paint (the countdown fills it with the page's data), so the buttons below do not move. -->
-        <div class="hero-slogan-timer" id="hero-slogan-timer">&nbsp;</div>
+        <div class="hero-slogan-timer" id="hero-slogan-timer" aria-hidden="true"></div>
         <!-- One primary action and its promise, then the other destinations (owner, 2026-10-18: "whole area is kinda
              messy and spacing is weird"; six equal buttons wrapped 5 + 1 with the no-OBS line floating between
              rows). The headline feature stays in the first screen: going live from a browser with no OBS and
@@ -64,7 +68,7 @@
     <div class="section-header" style="--sc:#ef4444">
         <h2><i class="fa-solid fa-circle live-dot"></i> Live Now<small class="section-kicker" title="Sorted by when each stream started, so a channel that just went live is seen">newest first, never by crowd</small></h2>
         <span id="live-count" class="badge">0</span>
-        <button type="button" class="home-featured-toggle" id="home-featured-toggle" hidden><i class="fa-solid fa-satellite-dish"></i> Show featured stream</button>
+        <button type="button" class="home-featured-toggle" id="home-featured-toggle" hidden><i data-ov-icon="live" aria-hidden="true"></i> Show featured stream</button>
     </div>
     <!-- Featured live stream (public/js/home-featured.js): filled only when someone is live. It sits under the Live Now
          header (the owner, 12-11: "header should go above feature"), so the section is named before its first stream. -->
@@ -104,8 +108,6 @@
     <section class="home-feed-glimpse" id="home-feed-glimpse" aria-labelledby="home-feed-glimpse-h">
         <div class="section-header" style="--sc:#38bdf8">
             <h2 id="home-feed-glimpse-h"><i class="fa-solid fa-bolt"></i> On OpenVibe now<small class="section-kicker">the feed</small></h2>
-            <!-- A wide screen's way into the menu's Feed, where every section keeps its "See all" (12-15); a phone's is the pill on the fade. -->
-            <a href="https://openvibe.network/feed" class="section-action home-feed-open" onclick="openHomeFeed(); return false;">Open the feed</a>
         </div>
         <div class="home-feed-glimpse-list" id="home-feed-glimpse-list"><div class="ovsk ovsk-panel" aria-hidden="true"><div class="ovsk-bar" style="height:14px;width:40%"></div><div class="ovsk-bar" style="height:10px;width:85%"></div><div class="ovsk-bar" style="height:10px;width:70%"></div></div></div>
     </section>

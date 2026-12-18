@@ -6,6 +6,7 @@
  *   node test/home-stat-board.test.js
  */
 'use strict';
+require('./helpers/no-db-guard.js');
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
