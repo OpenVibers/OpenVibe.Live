@@ -812,6 +812,10 @@ app.use('/internal/chat-effects', chatLiveContext.effectsRouter);
 app.use('/internal/tips', require('./tips/delivery-routes'));
 // The canonical channel/owner resolver for other services (roadmap D20; service token, live.lineage.resolve).
 app.use('/internal/lineage', require('./lineage/routes'));
+// MediaHub's grant-checked, absence-only check. The ordinary Rundown routes are unchanged.
+app.use('/internal/rundown', require('./rundown/status-routes').createStatusRouter({
+    readCurrentSourcePublic: require('./media-client').rundownSourceAuthority,
+}));
 app.use('/internal', require('./internal/routes'));
 
 
