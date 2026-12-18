@@ -84,7 +84,9 @@ assert.ok(/_CHAT_EV_FOLD_MS/.test(card) && /\$\{when\.text\} · again/.test(card
 // One row a card (the owner, 2026-11-10: the cards took more room than the messages around them).
 assert.ok(/line\.appendChild\(meta\)/.test(card), 'the time is on the line, not under it');
 assert.ok(/\/avatar\/u\/\$\{ev\.subject\}\?s=64/.test(card), "the streamer's picture by subject first (audit B)");
-assert.ok(/avatar\/\$\{encodeURIComponent\(ev\.username \|\| ev\.name\)\}\?s=64/.test(card) && /face\.onerror = \(\) => face\.remove\(\)/.test(card), "the streamer's picture (by stamped username as fallback), and the live dot where there is none");
+assert.ok(!/encodeURIComponent\(ev\.username \|\| ev\.name\)/.test(card), 'a display name never looks up an avatar (02:51)');
+assert.ok(/ev\.username && \/\^\[A-Za-z0-9_\]\{2,32\}\$/.test(card), 'the username fallback needs the stamped username; legacy rows keep the live dot');
+assert.ok(/whoEl\.textContent = ev\.name/.test(src) && /ctaEl\.href = ev\.url/.test(src) && /pic\.src = ev\.thumb/.test(src), 'folding by stable subject refreshes name, Watch link and thumbnail after a rename');
 assert.ok(!/chat-ev-copy/.test(src), 'no copy button: the link has its own menu');
 const evCss = src.slice(src.indexOf('function _chatEvCss('), src.indexOf('function _chatEvTime('));
 assert.ok(/\.chat-ev\{[^}]*flex-shrink:0;[^}]*min-height:36px;margin:6px 0;/.test(evCss), 'a row the height of a message, 6 px from its neighbours, never squeezed by the flex list');

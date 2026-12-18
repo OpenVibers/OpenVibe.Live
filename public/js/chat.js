@@ -3395,6 +3395,27 @@ function renderChatEventCard(ev, opts = {}) {
             let meta = recent.querySelector('.chat-ev-meta');
             if (!meta) { meta = document.createElement('span'); meta.className = 'chat-ev-meta'; recent.querySelector('.chat-ev-line').appendChild(meta); }
             meta.textContent = showTime ? `${when.text} · again` : 'again';
+            // A rename between the two announcements: the folded card takes the new identity's
+            // name, Watch address and picture, not the first announcement's (02:51).
+            const whoEl = recent.querySelector('.chat-ev-line b');
+            if (whoEl) whoEl.textContent = ev.name;
+            const ctaEl = recent.querySelector('.chat-ev-cta');
+            if (ctaEl) { ctaEl.href = ev.url; ctaEl.setAttribute('aria-label', `Watch ${ev.name} live`); }
+            if (ev.thumb) {
+                let pic = recent.querySelector('.chat-ev-thumb');
+                if (!pic) {
+                    pic = document.createElement('img');
+                    pic.className = 'chat-ev-thumb';
+                    pic.alt = ''; pic.loading = 'lazy'; pic.decoding = 'async';
+                    pic.setAttribute('aria-hidden', 'true');
+                    pic.onerror = () => pic.remove();
+                    const actsEl = recent.querySelector('.chat-ev-acts');
+                    if (actsEl) actsEl.insertBefore(pic, ctaEl);
+                }
+                pic.src = ev.thumb;
+            }
+            const faceEl = recent.querySelector('.chat-ev-face');
+            if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
             return;
         }
     }
@@ -3416,13 +3437,14 @@ function renderChatEventCard(ev, opts = {}) {
     icon.setAttribute('aria-hidden', 'true');
     if (ev.kind === 'rundown') icon.innerHTML = '<i class="fa-solid fa-newspaper"></i>';
     if (ev.kind === 'vod') icon.innerHTML = '<i class="fa-solid fa-film"></i>';
-    // The streamer's own picture (by subject where the event carries one, else by name);
-    // the live dot stays where there is none.
-    if (ev.kind === 'live' && (ev.subject || /^[A-Za-z0-9_]{2,32}$/.test(String(ev.username || ev.name || '')))) {
+    // The streamer's own picture: by verified subject, else by the producer-stamped
+    // username. A legacy row with neither keeps the live dot -- a display name is not
+    // a username and must never look up some other person's picture (02:51).
+    if (ev.kind === 'live' && (ev.subject || (ev.username && /^[A-Za-z0-9_]{2,32}$/.test(String(ev.username))))) {
         const face = document.createElement('img');
         face.className = 'chat-ev-face';
         face.alt = ''; face.loading = 'lazy'; face.decoding = 'async';
-        face.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username || ev.name)}?s=64`;
+        face.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
         face.onerror = () => face.remove();
         icon.appendChild(face);
     }
