@@ -1785,12 +1785,14 @@ async function getHomePulse() {
             FROM streams s JOIN users u ON u.id=s.user_id
             WHERE s.started_at >= datetime('now','-7 days') AND ${shown}
             ORDER BY seconds DESC, s.started_at DESC LIMIT 1`)),
+        // The last seven calendar days including today (UTC): 00:00 of today-6 is the start of the 7th date, so a
+        // stream today and on the six dates before counts seven, never an eighth from the rolling 168-hour edge.
         safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url,
                 COUNT(DISTINCT substr(s.started_at, 1, 10)) AS days
             FROM streams s JOIN users u ON u.id=s.user_id
-            WHERE s.started_at >= datetime('now','-7 days') AND ${shown}
+            WHERE s.started_at >= substr(datetime('now', ?), 1, 10) AND ${shown}
             GROUP BY u.id, u.username HAVING COUNT(DISTINCT substr(s.started_at, 1, 10)) >= 2
-            ORDER BY days DESC, MAX(s.started_at) DESC LIMIT 1`)),
+            ORDER BY days DESC, MAX(s.started_at) DESC LIMIT 1`, ['-6 days'])),
         safe(() => get(`SELECT u.username, MAX(u.display_name) AS display_name, MAX(u.avatar_url) AS avatar_url, COUNT(*) AS follows
             FROM follows f JOIN users u ON u.id=f.streamer_id
             WHERE f.created_at >= datetime('now','-7 days') AND ${person}
