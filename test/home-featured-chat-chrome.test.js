@@ -4,7 +4,9 @@
 //     name in its chat colour and its badges; emotes are DOM <img> elements;
 //   - a message typed as markup (<img src=x onerror=alert(1)>) is text, never an element or script;
 //   - a stream with no chat yet shows "Say hi first" instead of an empty box;
-//   - polling every 5 s brings a new message in, sliding in (is-new), only while the card is visible.
+//   - polling every 5 s brings a new message in, sliding in (is-new), only while the card is visible;
+//   - no username is cut with "…" (long names wrap), each name sits on its own line above its message with a
+//     chat dot, the oldest messages fade at the top of the chat text only, and nothing overflows sideways (Task BS).
 // Stubbed source: this test serves /api/home/featured, /api/home/featured/chat and /api/emotes/all/7.
 const assert = require('assert');
 const fs = require('fs');
@@ -19,13 +21,14 @@ const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 let calls = 0;
 const M = (id, name, color, badges, text) => ({ id, name, color, badges, text, timestamp: '2026-12-17T10:00:00.000Z' });
+const LONG_NAME = 'anon2172100000000000000000000000';
 const FIRST = [
     M(101, 'Alice', '#8b5cf6', ['streamer'], 'First line in the preview'),
     M(102, 'Mallory', '#ff0000', [], '<img src=x onerror=alert(1)>'),
     M(103, 'Bob', '#22c55e', ['moderator'], 'Kappa nice emote'),
     M(104, 'Cara', '#38bdf8', ['subscriber'], 'Fourth message'),
     M(105, 'Dan', '#f59e0b', ['twitch'], 'Fifth message'),
-    M(106, 'Eve', '#ec4899', [], 'Sixth message'),
+    M(106, LONG_NAME, '#ec4899', [], 'Sixth message from a long username'),
     M(107, 'Frank', '#14b8a6', ['ai'], 'A fresh line just arrived'),
 ];
 const html = `<!doctype html><html lang="en" data-theme="vibe"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -105,6 +108,8 @@ const server = http.createServer((req, res) => {
                 const badges = lines.map((li) => [...li.querySelectorAll('.hf-chat-badge')].map((b) => b.getAttribute('aria-label')));
                 const mal = lines[1];
                 const emote = lines[2].querySelector('img.hf-emote');
+                const list = document.querySelector('.hf-livechat-list');
+                const videoMask = getComputedStyle(document.querySelector('.hf-media'));
                 return {
                     visible: visible.length,
                     visibleNames: visible.map((li) => li.querySelector('.hf-chat-name').textContent),
@@ -116,9 +121,20 @@ const server = http.createServer((req, res) => {
                     junk: document.querySelectorAll('.hf-livechat img[src="x"]').length,
                     href: document.querySelector('.hf-livechat').getAttribute('href'),
                     oldLineDisplay: getComputedStyle(lines[0]).display,
+                    nameLayout: lines.map((li) => {
+                        const n = li.querySelector('.hf-chat-name');
+                        const t = li.querySelector('.hf-chat-text');
+                        const cs = getComputedStyle(n);
+                        const nr = n.getBoundingClientRect(), tr = t.getBoundingClientRect();
+                        return { text: n.textContent, ellipsis: cs.textOverflow, clipped: n.scrollWidth > n.clientWidth + 1, above: nr.bottom <= tr.top + 1, dot: !!li.querySelector('.hf-chat-dot') };
+                    }),
+                    fade: getComputedStyle(list).maskImage || getComputedStyle(list).webkitMaskImage || '',
+                    videoMask: videoMask.maskImage || videoMask.webkitMaskImage || 'none',
+                    overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+                    listOverflow: list.scrollWidth > list.clientWidth + 1,
                 };
             })()`);
-            assert.deepStrictEqual(state.names, ['Alice', 'Mallory', 'Bob', 'Cara', 'Dan', 'Eve']);
+            assert.deepStrictEqual(state.names, ['Alice', 'Mallory', 'Bob', 'Cara', 'Dan', LONG_NAME]);
             assert.deepStrictEqual(state.colors, ['rgb(139, 92, 246)', 'rgb(255, 0, 0)', 'rgb(34, 197, 94)'], `${width}: names wear their chat colours`);
             assert.deepStrictEqual(state.badges.slice(0, 3), [['Streamer'], [], ['Moderator']], `${width}: badges`);
             assert.ok(state.badges[3].includes('Subscriber') && state.badges[4].includes('Twitch'), `${width}: subscriber and relay badges`);
@@ -129,7 +145,15 @@ const server = http.createServer((req, res) => {
             assert.deepStrictEqual(state.emote, { alt: 'Kappa', src: '/emote.png' }, `${width}: emote is an <img> built with DOM calls`);
             assert.strictEqual(state.href, '/@alex', `${width}: the preview opens Watch & chat`);
             assert.strictEqual(state.visible, width <= 860 ? 3 : 6, `${width}: 6 lines desktop / 3 on a phone`);
-            if (width <= 860) assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', 'Eve'], 'a phone shows the newest three');
+            if (width <= 860) assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a phone shows the newest three');
+            // Owner task BS: no username is ever cut with "…"; each name sits on its own line above its message; a
+            // chat-dot leads each line; the oldest messages fade at the top of the chat text only; no sideways overflow.
+            assert.ok(state.nameLayout.every((l) => !l.text.includes('…')), `${width}: no … in any rendered username`);
+            assert.ok(state.nameLayout.every((l) => l.ellipsis !== 'ellipsis' && !l.clipped), `${width}: names are not clipped by CSS`);
+            assert.ok(state.nameLayout.every((l) => l.above && l.dot), `${width}: name above message with a chat dot`);
+            assert.match(state.fade, /linear-gradient/, `${width}: older chat lines fade at the top`);
+            assert.strictEqual(state.videoMask, 'none', `${width}: the fade stays off the video`);
+            assert.ok(!state.overflow && !state.listOverflow, `${width}: no horizontal overflow`);
 
             // 3. A new message arrives on a later poll, keeps the list at the last 6, and slides in (is-new).
             await h.eventually(async () => {
