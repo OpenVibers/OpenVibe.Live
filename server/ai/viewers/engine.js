@@ -64,7 +64,13 @@ class AiViewersEngineV3 {
         if (alive && !alive()) return false;   // stopped/disabled while the stream row was being read: install no waiter
         const room = `stream-${stream.id}`;
         if (sfu.findProducerByKind(room, 'video') || sfu.findProducerByKind(room, 'audio')) return false;
-        if (this.waiting.has(stream.id)) return true;
+        const prior = this.waiting.get(stream.id);
+        if (prior) {
+            let live = true;
+            try { live = !prior.alive || !!prior.alive(); } catch { live = false; }
+            if (live) return true;
+            try { prior(); } catch { /* clean up a stale fence */ }   // a refresh never inherits a dead owner's waiter
+        }
         let timer = null;
         const onProducer = (ev) => {
             if (!ev || ev.roomId !== room) return;
@@ -72,7 +78,12 @@ class AiViewersEngineV3 {
             if (alive && !alive()) return;     // a stopped stream's late producer never starts a worker
             this.startForStream(stream).catch(() => {});
         };
-        const cleanup = () => { sfu.removeListener('producer-added', onProducer); if (timer) clearTimeout(timer); this.waiting.delete(stream.id); };
+        const cleanup = () => {
+            sfu.removeListener('producer-added', onProducer);
+            if (timer) clearTimeout(timer);
+            if (this.waiting.get(stream.id) === cleanup) this.waiting.delete(stream.id);
+        };
+        cleanup.alive = alive || null;
         timer = setTimeout(cleanup, 30 * 60000);
         if (typeof timer.unref === 'function') timer.unref();
         sfu.on('producer-added', onProducer);
@@ -268,7 +279,7 @@ class AiViewersEngineV3 {
                     streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots, generation,
                     stable: null,                       // cached stable prefix {text,hash,at}
                     lastChatId,                         // Chat's cursor, so the first tick does not replay old lines
-                    lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, ticking: false,
+                    lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, foldDisabled: false, ticking: false,
                     lastRealInputAt: 0, lastStreamerReplyAt: 0, lastSkipLogAt: 0, lastVolatileHash: null,
                     intents: [],                        // [{ kind:'streamer'|'mention'|'sound'|'scene', text, bots:[], at }]
                     botLines: new Map(),                // botId → recent lines (memory fold)
@@ -316,6 +327,7 @@ class AiViewersEngineV3 {
         if (waiting) waiting();
         if (!w) return;
         w.stopped = true;
+        w.foldDisabled = !fold;
         if (w.tickTimer) { clearTimeout(w.tickTimer); w.tickTimer = null; }
         if (w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = null; }
         w.scheduler.stop();
@@ -372,14 +384,20 @@ class AiViewersEngineV3 {
                 : settings;
             w.cfg = cfg; w.settings = commitSettings; w.paused = pausedAtCommit; w.bots = nextBots;
             await this._syncAiViewerCount(w);
+            if (!current()) return;
             if (this.workers.get(sid) !== w || w.stopped) continue;   // a stop during the count write wins
-            if (await this._killActive()) { await this._stopOwn(w, { fold: false }); continue; }
+            const killedNow = await this._killActive();
+            if (!current()) return;   // a newer refresh owns the worker; an old result never stops it
             if (this.workers.get(sid) !== w || w.stopped) continue;
+            if (killedNow) { await this._stopOwn(w, { fold: false }); continue; }
             w.stable = null;  // prefix inputs may have changed
             this._armFoldTimer(w);
             await poster.log(w, { event: 'info', reason: 'settings applied' });
+            if (!current()) return;
         }
-        if (cfg.enabled && !(await this._killSwitch()) && current()) for (const s of live) if (!this.workers.has(s.id)) this.startForStream(s).catch(() => {});
+        const killedAfter = await this._killSwitch();
+        if (!current()) return;
+        if (cfg.enabled && !killedAfter) for (const s of live) if (!this.workers.has(s.id)) this.startForStream(s).catch(() => {});
     }
     reloadForUser(userId) { return this.applyConfigForUser(userId); }
 
@@ -761,14 +779,25 @@ class AiViewersEngineV3 {
     // ── Memory fold ──────────────────────────────────────────
     async _fold(w, { requireCurrent = true } = {}) {
         try {
-            if (!w) return;
+            if (!w || w.foldDisabled) return;
             if (requireCurrent && !this._isCurrent(w)) return;
             if (await this._killActive()) return;   // no provider-facing fold after global Kill
+            if (w.foldDisabled) return;
+            if (requireCurrent && !this._isCurrent(w)) return;
             const provider = await this._providerFor(w);
+            if (w.foldDisabled) return;
             if (requireCurrent && !this._isCurrent(w)) return;
             if (await this._killActive()) return;
+            if (w.foldDisabled) return;             // an explicit no-fold stop during the last await wins
+            if (requireCurrent && !this._isCurrent(w)) return;
             const r = await fold.foldAll(w, { provider });
-            if (r) { w.stats.cost += r.cost || 0; await poster.log(w, { event: 'fold', reason: `memory updated for ${r.updated} viewer(s)`, tokens_in: r.usage && r.usage.input, tokens_cached: r.usage && r.usage.cached, tokens_out: r.usage && r.usage.output, cost_usd: r.cost, model: r.model });
+            if (r) {
+                if (w.foldDisabled) return;
+                if (requireCurrent && !this._isCurrent(w)) return;
+                w.stats.cost += r.cost || 0;
+                await poster.log(w, { event: 'fold', reason: `memory updated for ${r.updated} viewer(s)`, tokens_in: r.usage && r.usage.input, tokens_cached: r.usage && r.usage.cached, tokens_out: r.usage && r.usage.output, cost_usd: r.cost, model: r.model });
+                if (w.foldDisabled) return;
+                if (requireCurrent && !this._isCurrent(w)) return;
                 for (let i = 0; i < w.bots.length; i++) { const fresh = await db.getChannelAiBot(w.bots[i].id); if (fresh) w.bots[i] = fresh; }
                 w.stable = null;
             }

@@ -744,7 +744,77 @@ const path = require('path');
     assert.strictEqual(engine.workers.has(9630), false, 'the killed fold path stops the worker');
     assert.strictEqual(foldCalls, 0, 'the killed fold path calls no provider-facing fold');
     engine._killSwitch = origKill;
-    engine._fold = async () => {};
+    engine._fold = origFold;
+
+    // A refresh never inherits a dead owner's producer waiter: the stale listener is removed and a fresh fence installs one.
+    {
+        const { EventEmitter } = require('events');
+        const sfu = new EventEmitter();
+        sfu.findProducerByKind = () => null;
+        const origStart = engine.startForStream;
+        const startedWaiters = [];
+        engine.startForStream = async (s) => { startedWaiters.push(s.id); };
+        let aliveOld = true, aliveNew = true;
+        assert.strictEqual(engine._waitsForMedia({ id: 9631, protocol: 'webrtc' }, sfu, false, () => aliveOld), true);
+        aliveOld = false;   // the old config/start fence is stale after a refresh
+        assert.strictEqual(engine._waitsForMedia({ id: 9631, protocol: 'webrtc' }, sfu, false, () => aliveNew), true);
+        assert.strictEqual(sfu.listenerCount('producer-added'), 1, 'the stale waiter listener was replaced, not inherited');
+        sfu.emit('producer-added', { roomId: 'stream-9631', kind: 'video' });
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(startedWaiters, [9631], 'the new owner waiter starts the stream once');
+        assert.strictEqual(engine.waiting.has(9631), false, 'the waiter is cleaned after its producer arrives');
+        engine.startForStream = origStart;
+    }
+
+    // An old refresh's delayed kill-switch result must not stop the worker a newer refresh already owns.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9632, 950, ?, 'AI viewers old refresh kill', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    engine.channelControl.delete(950);
+    runtime = { paused: false, muted: [] };
+    db.getLiveStreamsByUserId = async () => [];
+    db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    roster.ensureRoster = async () => bots.slice(0, 1);
+    const refreshedW = mkWorker(9632, bots.slice(0, 1));
+    engine.workers.set(9632, refreshedW);
+    const ordinalKill = engine._killSwitch;
+    let killCalls2 = 0, releaseOldRefreshKill = null;
+    engine._killSwitch = async () => {
+        killCalls2++;
+        if (killCalls2 === 2) return await new Promise((resolve) => { releaseOldRefreshKill = () => resolve(true); });
+        return false;
+    };
+    const oldRefresh = engine.applyConfigForUser(950);
+    for (let i = 0; i < 80 && !releaseOldRefreshKill; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseOldRefreshKill, 'the old refresh is awaiting its kill-switch result');
+    await engine.applyConfigForUser(950);
+    assert.strictEqual(engine.workers.get(9632), refreshedW, 'the newer refresh still owns the worker');
+    releaseOldRefreshKill();
+    await oldRefresh;
+    assert.strictEqual(engine.workers.get(9632), refreshedW, 'the old refresh result leaves the refreshed worker in place');
+    assert.strictEqual(refreshedW.stopped, false, 'and does not stop it');
+    engine._killSwitch = ordinalKill;
+    engine.workers.delete(9632);
+
+    // A no-fold stop during the fold's last await suppresses the provider-facing fold dispatch.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9633, 950, ?, 'AI viewers fold stop race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    const foldStopW = mkWorker(9633, bots.slice(0, 1));
+    engine.workers.set(9633, foldStopW);
+    let releaseFoldKill = null, providerCalls = 0;
+    const beforeFoldKill = engine._killSwitch;
+    const beforeProvider = engine._providerFor;
+    engine._killSwitch = () => new Promise((resolve) => { releaseFoldKill = () => resolve(false); });
+    engine._providerFor = async () => { providerCalls++; return null; };
+    const folding = engine._fold(foldStopW);
+    for (let i = 0; i < 50 && !releaseFoldKill; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseFoldKill, 'the fold is awaiting its kill switch');
+    await engine.stopForStream(9633, { fold: false });
+    releaseFoldKill();
+    await folding;
+    assert.strictEqual(providerCalls, 0, 'the timer-started fold dispatch is suppressed by the explicit no-fold stop');
+    engine._killSwitch = beforeFoldKill;
+    engine._providerFor = beforeProvider;
 
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
