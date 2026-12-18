@@ -111,10 +111,107 @@ for (const t of ['document:pointerover', 'document:pointerout', 'document:focusi
     assert.ok(v, 'video was created');
     v.currentTime = 1.4; for (const f of events.timeupdate || []) f();
     assert.strictEqual(ticks.reduce((a, b) => a + b, 0), 1.4, 'played seconds are ticked');
-    v.currentTime = 0.2; for (const f of events.timeupdate || []) f();   // loop wrapped
+    v.currentTime = 0.5; for (const f of events.timeupdate || []) f();   // backward seek, not a loop
+    assert.strictEqual(ticks.reduce((a, b) => a + b, 0), 1.4, 'a backward seek adds no watched seconds');
+    v.currentTime = 1.5; for (const f of events.timeupdate || []) f();   // played forward from the seek
+    assert.ok(Math.abs(ticks[ticks.length - 1] - 1) < 1e-9, 'playback after a seek resumes from its new place');
+    v.currentTime = 5.9; for (const f of events.timeupdate || []) f();   // forward seek near the end
+    v.currentTime = 0.2; for (const f of events.timeupdate || []) f();   // the 6 s preview looped
     assert.strictEqual(ticks[ticks.length - 1], 0.2, 'playback after a loop wrap ticks from zero again');
     fakeWin.cardPreview.stop();
     assert.strictEqual(stopped, 1, 'leaving the card stops the preview view');
+}
+
+// The shared view client loads lazily: if it arrives after the preview started playing, the next timeupdate
+// attaches the counter instead of missing the whole preview.
+{
+    const events = {};
+    const makeVideo = () => ({
+        className: '', muted: false, defaultMuted: false, playsInline: false, preload: '', disablePictureInPicture: false,
+        tabIndex: 0, duration: 6, currentTime: 0, style: { setProperty() {} },
+        setAttribute() {}, appendChild() {}, removeAttribute() {}, replaceChildren() {}, remove() {},
+        pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+        addEventListener(t, f) { (events[t] = events[t] || []).push(f); },
+    });
+    const fakeDoc = {
+        documentElement: { getAttribute: () => null },
+        addEventListener() {}, querySelectorAll: () => [], head: { appendChild() {} },
+        createElement: () => { const v = makeVideo(); (fakeDoc.created = fakeDoc.created || []).push(v); return v; },
+        body: { classList: { contains: () => false }, style: {} },
+    };
+    const calls = []; const ticks = []; let stopped = 0;
+    const fakeWin = { matchMedia: () => ({ matches: true }), addEventListener() {}, innerHeight: 800 };
+    fakeWin.window = fakeWin;
+    const box = { window: fakeWin, document: fakeDoc, navigator: {}, setTimeout, clearTimeout };
+    vm.createContext(box);
+    vm.runInContext(src, box);
+    const thumb = { querySelector: () => null, insertBefore() {}, appendChild() {} };
+    const card = {
+        isConnected: true, dataset: { preview: 'https://openvibe.media/t/vod-8.mp4' },
+        classList: { add() {}, remove() {} },
+        getAttribute: (n) => (n === 'data-ov-view' ? 'media:vod:8' : null),
+        hasAttribute: () => false,
+        querySelector: (sel) => (sel === '.stream-card-thumb' ? thumb : null),
+    };
+    fakeWin.cardPreview.start(card);
+    for (const f of events.playing || []) f();
+    assert.strictEqual(calls.length, 0, 'no view client yet');
+    const v = (fakeDoc.created || [])[0];
+    assert.ok(v, 'video was created');
+    fakeWin.OpenVibeViews = { preview(ref, of) { calls.push([ref, of]); return { tick(s) { ticks.push(s); }, stop() { stopped++; } }; } };
+    v.currentTime = 0.5; for (const f of events.timeupdate || []) f();
+    assert.strictEqual(calls.length, 1, 'preview attaches when the lazy client arrives');
+    assert.strictEqual(calls[0][1], 6, 'duration goes with the late attach');
+    assert.strictEqual(ticks.length, 0, 'the seconds before attaching are not replayed');
+    v.currentTime = 1.5; for (const f of events.timeupdate || []) f();
+    assert.strictEqual(ticks[ticks.length - 1], 1, 'played seconds are counted after attaching');
+    fakeWin.cardPreview.stop();
+    assert.strictEqual(stopped, 1, 'late preview view is stopped on leave');
+}
+
+// A live HLS preview never loops: a backwards playhead jump is a seek or a stream reset, never played time.
+{
+    const events = {};
+    const makeVideo = () => ({
+        className: '', muted: false, defaultMuted: false, playsInline: false, preload: '', disablePictureInPicture: false,
+        tabIndex: 0, duration: 6, currentTime: 0, style: { setProperty() {} },
+        setAttribute() {}, appendChild() {}, removeAttribute() {}, replaceChildren() {}, remove() {},
+        pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+        canPlayType: () => 'probably',
+        addEventListener(t, f) { (events[t] = events[t] || []).push(f); },
+    });
+    const fakeDoc = {
+        documentElement: { getAttribute: () => null },
+        addEventListener() {}, querySelectorAll: () => [], head: { appendChild() {} },
+        createElement: () => { const v = makeVideo(); (fakeDoc.created = fakeDoc.created || []).push(v); return v; },
+        body: { classList: { contains: () => false }, style: {} },
+    };
+    const calls = []; const ticks = [];
+    const fakeWin = {
+        matchMedia: () => ({ matches: true }), addEventListener() {}, innerHeight: 800,
+        OpenVibeViews: { preview(ref) { calls.push(ref); return { tick(s) { ticks.push(s); }, stop() {} }; } },
+    };
+    fakeWin.window = fakeWin;
+    const box = { window: fakeWin, document: fakeDoc, navigator: {}, setTimeout, clearTimeout };
+    vm.createContext(box);
+    vm.runInContext(src, box);
+    const thumb = { querySelector: () => null, insertBefore() {}, appendChild() {} };
+    const card = {
+        isConnected: true, dataset: { preview: 'https://openvibe.media/v/9/dvr.m3u8' },
+        classList: { add() {}, remove() {} },
+        getAttribute: (n) => (n === 'data-ov-view' ? 'live:stream:9' : null),
+        hasAttribute: (n) => n === 'data-preview-hls',
+        querySelector: (sel) => (sel === '.stream-card-thumb' ? thumb : null),
+    };
+    fakeWin.cardPreview.start(card);
+    for (const f of events.playing || []) f();
+    assert.strictEqual(calls.length, 1, 'live preview view starts');
+    const v = (fakeDoc.created || [])[0];
+    v.currentTime = 2; for (const f of events.timeupdate || []) f();
+    assert.strictEqual(ticks.reduce((a, b) => a + b, 0), 2, 'live playback seconds tick');
+    v.currentTime = 0.1; for (const f of events.timeupdate || []) f();   // HLS reset or seek backward
+    assert.strictEqual(ticks.reduce((a, b) => a + b, 0), 2, 'a backward discontinuity adds nothing');
+    fakeWin.cardPreview.stop();
 }
 
 // Loaded before the files that render cards.

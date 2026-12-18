@@ -79,6 +79,14 @@
         entry.ov = api.preview(ref, Number.isFinite(dur) && dur > 0 ? dur : undefined);
         entry.ovLast = Number(video.currentTime) || 0;
     }
+    /** Only a looping preview jumping from near its end to near its start wrapped; a seek or HLS reset did not play. */
+    function isLoopWrap(video, prev, t) {
+        if (!video.loop) return false;
+        const dur = Number(video.duration);
+        if (!Number.isFinite(dur) || dur <= 0) return false;
+        const slack = Math.min(1, Math.max(0.25, dur * 0.2));
+        return prev >= dur - slack && t <= slack;
+    }
 
     function stop() {
         clearTimeout(restTimer);
@@ -135,10 +143,11 @@
             startPreviewViews(entry, video);
         });
         video.addEventListener('timeupdate', () => {
-            if (current !== entry || !entry.ov) return;
+            if (current !== entry) return;
+            if (!entry.ov) { startPreviewViews(entry, video); if (!entry.ov) return; }
             const t = Number(video.currentTime) || 0;
             let delta = t - entry.ovLast;
-            if (delta < 0) { entry.ovLast = 0; delta = t; }         // the 6 s preview looped
+            if (delta < 0) delta = isLoopWrap(video, entry.ovLast, t) ? t : 0;
             else if (delta > 2) delta = 0;                         // a seek, not played time
             entry.ovLast = t;
             if (delta > 0) { try { entry.ov.tick(delta); } catch { /* counting is optional */ } }
