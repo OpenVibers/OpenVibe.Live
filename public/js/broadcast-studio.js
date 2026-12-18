@@ -20,6 +20,7 @@
     'use strict';
     // A phone held upright, or turned sideways (wide but short, with a touch screen).
     const NARROW = window.matchMedia('(max-width: 760px), (pointer: coarse) and (max-height: 520px)');
+    let studioMountGen = 0;   // bumped at unmount: a captions start still in flight then is abandoned (04:46)
     const st = {
         root: null, micOff: false, camOff: false, torch: false, chatHidden: false, busy: false, viewer: null, viewerMute: 0,
         dismissedFor: null, hadLocal: false, sheet: null, confirm: null, parked: [], cameras: 0, lastFocus: null,
@@ -675,6 +676,7 @@
             if (note) note.textContent = 'No microphone track in this stream. Add a mic above, or use browser built-in voices.';
             return;
         }
+        const gen0 = studioMountGen;
         const sessionStreamId = activeId();   // bound for the session's life (Review 5)
         const bound = {};                      // the session object, once createSession returns it
         st.captionsBusy = true;
@@ -706,6 +708,10 @@
             });
             bound.session = session;
             await session.start();
+            if (gen0 !== studioMountGen) {   // unmounted while starting (04:46): stop, never assign
+                try { session.stop(); } catch { /* already gone */ }
+                return;
+            }
             st.captionsSession = session;
             try { localStorage.setItem(CAPTIONS_KEY, JSON.stringify({ engine: session.engineId })); } catch { /* a private window keeps nothing */ }
             if (captionSessionCurrent(session, sessionStreamId)) {
@@ -744,6 +750,7 @@
         refresh();
     }
     function unmount() {
+        studioMountGen++;
         stopCaptions();
         sideTabsGone();
         if (window.OVViewerPlaces) OVViewerPlaces.close();

@@ -4760,7 +4760,11 @@ function _ensureCaptionAssets() {
     if (_captionAssetsPromise) return _captionAssetsPromise;
     _captionAssetsPromise = new Promise((resolve) => {
         let settled = false;
-        const done = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+        const done = (ok) => {
+            if (settled) return; settled = true;
+            if (!ok) _captionAssetsPromise = null;   // a failed load retries on the next cue (04:46), never cached dark
+            resolve(ok);
+        };
         const load = (src, next) => {
             const el = document.createElement('script');
             el.src = src; el.async = true;

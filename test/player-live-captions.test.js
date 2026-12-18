@@ -21,13 +21,19 @@ function extract(name) {
 }
 
 const container = { id: 'video-container' };
+const scriptLoads = [];
 const ctx = {
     console, Math, Number, String,
-    document: { getElementById: (id) => (id === 'video-container' ? container : null) },
+    setTimeout,
+    document: {
+        getElementById: (id) => (id === 'video-container' ? container : null),
+        createElement: () => { const el = { src: '', onload: null, onerror: null }; scriptLoads.push(el); return el; },
+        head: { appendChild: (el) => { queueMicrotask(() => { if (el.onload) el.onload(); }); } },
+    },
     window: {},
 };
 vm.createContext(ctx);
-vm.runInContext(extract('_pushLiveCaption') + '\nvar player = null;', ctx);
+vm.runInContext(extract('_ensureCaptionAssets') + '\nlet _captionAssetsPromise = null;\n' + extract('_pushLiveCaption') + '\n' + extract('_renderLiveCaption') + '\nvar player = null;', ctx);
 const push = (msg) => vm.runInContext(`_pushLiveCaption(${JSON.stringify(msg)})`, ctx);
 const setPlayer = (v) => vm.runInContext(`player = ${v === null ? 'null' : JSON.stringify(v)};`, ctx);
 
@@ -36,10 +42,12 @@ push({ text: 'hello' });
 setPlayer({});
 push({ text: 'hello', t0_ms: 0, t1_ms: 1000 });
 assert.strictEqual(vm.runInContext('player._ovCaptions', ctx), undefined, 'no attach without OVCaptions (pre-pin)');
+assert.ok(scriptLoads.length >= 1, 'the first cue kicks the lazy asset load');
 
 // With OVCaptions: attaches once to #video-container as live, pushes clamped durations.
 const attaches = [];
 const pushes = [];
+ctx.window.OVPlayerPrefs = {};
 ctx.window.OVCaptions = {
     attach(box, opts) { attaches.push([box === container, opts]); return { push: (c) => pushes.push(c), destroy() {} }; },
 };

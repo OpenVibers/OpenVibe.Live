@@ -315,6 +315,8 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         const onErrorAt = toggle.indexOf('onError:');
         assert.ok(toggle.slice(onErrorAt, onErrorAt + 400).includes('captionSessionCurrent(bound.session, sessionStreamId)'), 'the error note sits behind the guard');
         assert.ok(toggle.includes('bound.session = session;'), 'the bound session is recorded at createSession');
+        assert.ok(toggle.includes('gen0 !== studioMountGen') && toggle.indexOf('session.stop()') > toggle.indexOf('gen0 !== studioMountGen'), 'a start finishing after unmount is stopped, never assigned (04:46)');
+        assert.ok(/function unmount\(\) \{\s*studioMountGen\+\+;/.test(studioSrc), 'unmount bumps the mount generation first');
     });
 
     if (failures) { console.log(`\n${failures} failed`); process.exit(1); }
