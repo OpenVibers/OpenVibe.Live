@@ -1550,12 +1550,15 @@ async function loadHome() {
    feed API pages are time stretches, so we follow a few pages until the cards are filled and never drop a card for
    variety; the last item is the way into the menu's Feed. A feed that does not answer takes the section away. */
 let _feedGlimpseOn = false;
+const HOME_FEED_TIMEOUT_MS = 8000;
 function openHomeFeed() {
     if (window.OpenVibeNavbar && typeof OpenVibeNavbar.openSearch === 'function') { OpenVibeNavbar.openSearch('', 'feed'); return; }
     location.href = 'https://openvibe.network/feed';
 }
 function _homeFgUrl(value) {
-    try { const u = new URL(String(value || ''), 'https://openvibe.network'); return /^https?:$/.test(u.protocol) ? u.href : ''; } catch { return ''; }
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    try { const u = new URL(raw, 'https://openvibe.network'); return /^https?:$/.test(u.protocol) ? u.href : ''; } catch { return ''; }
 }
 function _homeFgHue(value) {
     let h = 0; for (const ch of String(value || 'openvibe')) h = (h * 31 + ch.codePointAt(0)) % 360;
@@ -1609,36 +1612,38 @@ function _homeFgCard(item) {
     if (actor && actor.toLowerCase() !== site.toLowerCase()) { const by = document.createElement('span'); by.className = 'home-fg-by'; by.textContent = actor; card.append(by); }
     return card;
 }
+async function _homeFgFetchJson(url, timeout) {
+    const ms = Math.max(250, Number(timeout) || HOME_FEED_TIMEOUT_MS);
+    const init = { credentials: 'omit', headers: { Accept: 'application/json' } };
+    let ctrl = null, timer = null;
+    if (typeof AbortController === 'function') { ctrl = new AbortController(); init.signal = ctrl.signal; }
+    const work = (async () => {
+        const r = await fetch(url, init);
+        if (!r || !r.ok) throw new Error('feed unavailable');
+        return await r.json();
+    })();
+    try {
+        return await Promise.race([
+            work,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => { try { if (ctrl) ctrl.abort(); } catch { /* */ } reject(new Error('feed timed out')); }, ms);
+            }),
+        ]);
+    } finally { if (timer) clearTimeout(timer); }
+}
 function loadHomeFeedGlimpse() {
     const section = document.getElementById('home-feed-glimpse');
     const list = document.getElementById('home-feed-glimpse-list');
     if (!section || !list || _feedGlimpseOn) return;
-    const want = (window.matchMedia && window.matchMedia('(min-width: 700px)').matches) ? 6 : 3;
-    const draw = async () => {
-        if (_feedGlimpseOn) return;
-        _feedGlimpseOn = true;
-        const feedBase = 'https://openvibe.network/api/frame/feed';
-        const seen = new Set(), got = [];
-        let cursor = null;
-        try {
-            for (let pages = 0; pages < 4 && got.length < want; pages++) {
-                const r = await fetch(`${feedBase}?limit=12${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { credentials: 'omit', headers: { Accept: 'application/json' } });
-                if (!r || !r.ok) { if (!pages) throw new Error('feed unavailable'); break; }
-                const j = await r.json();
-                const items = j && Array.isArray(j.items) ? j.items : [];
-                for (const x of items) {
-                    if (!x || !_homeFgUrl(x.url)) continue;
-                    const key = x.id != null ? `id:${x.id}` : `u:${x.url}|${x.at || ''}`;
-                    if (seen.has(key)) continue;
-                    seen.add(key); got.push(x);
-                }
-                cursor = j && j.next_cursor != null && j.next_cursor !== '' ? String(j.next_cursor) : null;
-                if (!cursor) break;
-            }
-        } catch (err) {
-            if (!got.length) { section.hidden = true; return; }
-        }
-        if (!got.length) { section.hidden = true; return; }
+    _feedGlimpseOn = true;
+    const feedBase = 'https://openvibe.network/api/frame/feed';
+    const wideQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 700px)') : null;
+    const wanted = () => (wideQuery && wideQuery.matches) ? 6 : 3;
+    const seen = new Set(), got = [];
+    let cursor = null, pages = 0, done = false, loading = false, started = false;
+
+    const render = () => {
+        const want = wanted();
         got.sort((a, b) => {
             const ta = Date.parse(String((a && a.at) || '')), tb = Date.parse(String((b && b.at) || ''));
             const fa = Number.isFinite(ta), fb = Number.isFinite(tb);
@@ -1648,7 +1653,7 @@ function loadHomeFeedGlimpse() {
         });
         const grid = document.createElement('div'); grid.className = 'home-fg-list';
         for (const x of got.slice(0, want)) { const c = _homeFgCard(x); if (c) grid.append(c); }
-        if (!grid.children.length) { section.hidden = true; return; }
+        if (!grid.children.length) { if (!got.length) section.hidden = true; return; }
         const more = document.createElement('button'); more.type = 'button'; more.className = 'home-fg-more'; more.textContent = 'Open the feed';
         more.addEventListener('click', openHomeFeed);
         list.textContent = '';
@@ -1656,8 +1661,48 @@ function loadHomeFeedGlimpse() {
         list.append(grid, more);
         if (window.OpenVibeIcons) { try { OpenVibeIcons.mount(list); } catch { /* the marks stay letters */ } }
     };
-    if (typeof IntersectionObserver !== 'function') { draw(); return; }
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); draw(); } }, { rootMargin: '800px 0px' });
+
+    const loadMore = async () => {
+        if (loading || done || !started) return;
+        loading = true;
+        const deadline = Date.now() + HOME_FEED_TIMEOUT_MS;
+        try {
+            while (!done && pages < 4 && got.length < wanted()) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) { done = true; break; }
+                const url = `${feedBase}?limit=12${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+                let j = null;
+                try { j = await _homeFgFetchJson(url, Math.min(6000, remaining)); }
+                catch (err) { done = true; break; }
+                pages++;
+                const items = j && Array.isArray(j.items) ? j.items : [];
+                for (const x of items) {
+                    if (!x || !_homeFgUrl(x.url)) continue;
+                    const key = x.id != null ? `id:${x.id}` : `u:${x.url}|${x.at || ''}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key); got.push(x);
+                }
+                cursor = j && j.next_cursor != null && j.next_cursor !== '' ? String(j.next_cursor) : null;
+                if (!cursor) done = true;
+            }
+        } finally { loading = false; }
+        render();
+    };
+
+    const onWidthChange = () => {
+        if (!started || !got.length) return;
+        if (got.length >= wanted() || done) render();
+        else loadMore();
+    };
+    const start = () => {
+        if (started) return;
+        started = true;
+        if (wideQuery && typeof wideQuery.addEventListener === 'function') wideQuery.addEventListener('change', onWidthChange);
+        else if (wideQuery && typeof wideQuery.addListener === 'function') wideQuery.addListener(onWidthChange);
+        loadMore();
+    };
+    if (typeof IntersectionObserver !== 'function') { start(); return; }
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); } }, { rootMargin: '800px 0px' });
     io.observe(section);
 }
 

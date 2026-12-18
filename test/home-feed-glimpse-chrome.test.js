@@ -28,7 +28,8 @@ const now = Date.now();
 const at = (min) => new Date(now - min * 60000).toISOString();
 const pages = {
     '': { items: [
-        { id: 'a', site: 'deals', site_name: 'OpenVibe.Deals', kind: 'deal', title: 'Deal drop', text: 'A deal worth a look.', url: 'https://openvibe.deals/d1', at: at(10) },
+        { id: 'z', site: 'ghost', site_name: 'OpenVibe.Ghost', kind: 'post', title: 'Blank link', url: '   ', at: at(1) },
+        { id: 'a', site: 'deals', site_name: 'OpenVibe.Deals', kind: 'deal', title: 'Deal drop', text: 'A deal worth a look.', url: 'https://openvibe.deals/d1', at: at(10), media: { thumb: '   ' } },
         { id: 'b', site: 'wiki', site_name: 'OpenVibe.Wiki', kind: 'wiki', title: 'Wiki page', url: 'https://openvibe.wiki/w/b', at: at(70) },
         { id: 'c', site: 'media', site_name: 'OpenVibe.Media', kind: 'video', title: 'Media clip', url: 'https://openvibe.media/v/c', at: at(40) },
         { id: 'd', site: 'chat', site_name: 'OpenVibe.Chat', kind: 'chat', title: 'Chat room', url: 'https://openvibe.chat/c/d', at: at(20) },
@@ -65,11 +66,23 @@ window.fetch = async (url) => {
 loadHomeFeedGlimpse();
 </script></body></html>`;
 
+const hungHtml = `<!doctype html><html data-theme-mode="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/home.css"></head><body><div id="page-home" class="page active" style="display:block"><div class="container">${section}</div></div>
+<script>
+window.__io = null;
+class IO { constructor(cb) { this.cb = cb; window.__io = this; } observe() {} disconnect() {} }
+window.IntersectionObserver = IO;
+const _st = window.setTimeout.bind(window);
+window.setTimeout = (fn, ms, ...args) => _st(fn, ms > 200 ? 40 : ms, ...args);
+window.fetch = () => new Promise(() => {});
+</script>
+<script>${slice}\nwindow.loadHomeFeedGlimpse = loadHomeFeedGlimpse;</script>
+<script>loadHomeFeedGlimpse();</script></body></html>`;
 const server = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/home.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/home.css'))); }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(pageHtml);
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(p === '/hung' ? hungHtml : pageHtml);
 });
 
 (async () => {
@@ -103,6 +116,7 @@ const server = http.createServer((req, res) => {
                     lastText: list.lastElementChild && list.lastElementChild.textContent,
                     overflow: document.documentElement.scrollWidth - innerWidth,
                     fetches: window.__fetches.length,
+                    imgs: list.querySelectorAll('img').length,
                 };
             })())`));
             const want = expect[width];
@@ -115,9 +129,31 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(got.lastClass, 'home-fg-more', `${width}: Open the feed is the last item`);
             assert.strictEqual(got.lastText, 'Open the feed');
             assert.ok(got.overflow <= 0, `${width}: no horizontal overflow (${got.overflow})`);
+            assert.strictEqual(got.imgs, 0, `${width}: a blank thumbnail never loads the Network homepage as an image`);
             await page.close();
         }
-        console.log('home-feed-glimpse-chrome: 3 cards at 390 (1 col) and 6 at 1280 (2 cols), newest first from different sites, Open the feed last');
+        // A viewport change updates the card count live: 3 on a phone, 6 (2 columns) on a computer, and back.
+        const resizing = await h.openPage(browser, await browser.newContext(), { width: 390, height: 900 });
+        await resizing.goto(base, { maxMs: 5000 });
+        await resizing.evaluate(`window.__io.cb([{ isIntersecting: true }])`);
+        await resizing.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { if (document.querySelectorAll('.home-fg-card').length === 3) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('no 3-card phone view')); setTimeout(tick, 30); }; tick(); })`);
+        await resizing.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+        await resizing.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { if (document.querySelectorAll('.home-fg-card').length === 6) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('card count did not grow to 6')); setTimeout(tick, 30); }; tick(); })`);
+        const grown = JSON.parse(await resizing.evaluate(`JSON.stringify({ n: document.querySelectorAll('.home-fg-card').length, cols: getComputedStyle(document.querySelector('.home-fg-list')).gridTemplateColumns.split(' ').filter(Boolean).length, fetches: window.__fetches.length })`));
+        assert.deepStrictEqual([grown.n, grown.cols, grown.fetches], [6, 2, 2], 'widening from 390 to 1280 fetches the next feed page and shows 6 in two columns');
+        await resizing.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 900, deviceScaleFactor: 1, mobile: true });
+        await resizing.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { const list = document.getElementById('home-feed-glimpse-list'); const cards = list && list.querySelectorAll('.home-fg-card'); if (cards && cards.length === 3 && innerWidth <= 500) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('card count did not shrink to 3')); setTimeout(tick, 30); }; tick(); })`);
+        const narrowed = JSON.parse(await resizing.evaluate(`JSON.stringify({ n: document.querySelectorAll('.home-fg-card').length, cols: getComputedStyle(document.querySelector('.home-fg-list')).gridTemplateColumns.split(' ').filter(Boolean).length })`));
+        assert.deepStrictEqual([narrowed.n, narrowed.cols], [3, 1], 'narrowing back to 390 shows 3 in one column');
+        await resizing.close();
+        // A feed that hangs times out and takes the skeleton away (timeouts shortened in the page).
+        const hung = await h.openPage(browser, await browser.newContext(), { width: 390, height: 900 });
+        await hung.goto(base + '/hung', { maxMs: 5000 });
+        await hung.evaluate(`window.__io.cb([{ isIntersecting: true }])`);
+        const cleared = await hung.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { const s = document.getElementById('home-feed-glimpse'); if (s && s.hidden) return resolve(true); if (Date.now() - t0 > 3000) return reject(new Error('skeleton stranded')); setTimeout(tick, 20); }; tick(); })`);
+        assert.strictEqual(cleared, true, 'a hung feed page cannot leave the home skeleton up');
+        await hung.close();
+        console.log('home-feed-glimpse-chrome: 3 cards at 390 (1 col) and 6 at 1280 (2 cols), live viewport count, blank URLs rejected, hung fetch times out, Open the feed last');
     } finally {
         await browser.close();
         server.close();

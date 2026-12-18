@@ -26,9 +26,13 @@ const fn = js.slice(js.indexOf('let _feedGlimpseOn = false;'), js.indexOf('/* â”
 assert.ok(fn.length > 500, 'the loader is there');
 assert.match(fn, /https:\/\/openvibe\.network\/api\/frame\/feed/, 'reads the network feed');
 assert.match(fn, /new IntersectionObserver\([\s\S]*rootMargin: '800px 0px'/, 'asked for when it comes near');
-assert.match(fn, /matchMedia\('\(min-width: 700px\)'\)\.matches\) \? 6 : 3;/, '6 cards on a computer, 3 on a phone');
+assert.match(fn, /matchMedia\('\(min-width: 700px\)'\)[\s\S]{0,80}matches\) \? 6 : 3;/, '6 cards on a computer, 3 on a phone');
 assert.match(fn, /return tb - ta;/, 'newest first');
-assert.match(fn, /for \(let pages = 0; pages < 4 && got\.length < want; pages\+\+\)/, 'follows feed pages until filled, bounded at four');
+assert.match(fn, /while \(!done && pages < 4 && got\.length < wanted\(\)\)/, 'follows feed pages until filled, bounded at four');
+assert.match(fn, /addEventListener\('change', onWidthChange\)/, 'follows the viewport: 3 on a phone, 6 on a computer, live');
+assert.match(fn, /const raw = String\(value == null \? '' : value\)\.trim\(\);[\s\S]{0,40}if \(!raw\) return '';/, 'blank URLs are rejected, never resolved to the Network homepage');
+assert.match(fn, /HOME_FEED_TIMEOUT_MS = 8000/, 'the feed fetch is bounded');
+assert.match(fn, /AbortController[\s\S]*Promise\.race[\s\S]*feed timed out/, 'a hung page times out instead of stranding the skeleton');
 assert.match(fn, /more\.className = 'home-fg-more'; more\.textContent = 'Open the feed'/, 'Open the feed is a real action');
 assert.match(fn, /list\.append\(grid, more\)/, 'Open the feed comes after the cards, as the last item');
 assert.match(fn, /feedMissing|section\.hidden = true/, 'a feed that does not answer takes the section away');
