@@ -42,8 +42,12 @@ function loadSent() {
     if (!sent) {
         try {
             const raw = JSON.parse(fs.readFileSync(sentFile(), 'utf8')) || {};
-            sent = raw && typeof raw === 'object' && raw.sent && typeof raw.sent === 'object' ? { sent: raw.sent, warned: raw.warned || {} } : { sent: raw || {}, warned: {} };
-        } catch { sent = { sent: {}, warned: {} }; }
+            sent = raw && typeof raw === 'object' && raw.sent && typeof raw.sent === 'object' ? { sent: raw.sent, warned: raw.warned || {}, pending: raw.pending || {} } : { sent: raw || {}, warned: {}, pending: {} };
+            // Restart (05:27): parked settles reload -- the queue is not memory-only.
+            for (const [uid, e] of Object.entries(sent.pending)) {
+                if (e && e.key) _pendingSettles.set(Number(uid) || uid, { key: e.key, fn: null, payload: e.payload || null });
+            }
+        } catch { sent = { sent: {}, warned: {}, pending: {} }; }
     }
     return sent;
 }
@@ -82,18 +86,31 @@ const _pendingSettles = new Map();
 const SETTLE_QUEUE_CAP = 200;
 function queuePendingSettle(userId, key, fn, payload) {
     if (!_pendingSettles.has(userId) && _pendingSettles.size >= SETTLE_QUEUE_CAP) {
-        _pendingSettles.delete(_pendingSettles.keys().next().value);
+        const oldest = _pendingSettles.keys().next().value;
+        _pendingSettles.delete(oldest);
+        const box = loadSent();
+        delete box.pending[oldest];
     }
     _pendingSettles.set(userId, { key, fn, payload });
+    const box = loadSent();
+    box.pending[userId] = { key, payload };
+    persistSent();
 }
-function retryPendingSettles() {
+function forgetPendingSettle(userId) {
+    _pendingSettles.delete(userId);
+    const box = loadSent();
+    if (box.pending[userId] !== undefined) { delete box.pending[userId]; persistSent(); }
+}
+function retryPendingSettles(resolveFn) {
     for (const [userId, p] of [..._pendingSettles]) {
         if (_settleInFlight.has(userId)) continue;
         if (otherToldStream(userId, null)) continue;   // a sibling still carries the warning
         const payload = p.payload && p.payload.key ? { ...p.payload, expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() } : p.payload;
-        settleKeyedRow(userId, p.key, p.fn, payload);
+        settleKeyedRow(userId, p.key, resolveFn || p.fn || defaultResolve, payload);
     }
 }
+/** Periodic-job drain (05:27): parked settles retry even when no stream is live. */
+function drainPendingSettles({ resolve = null } = {}) { retryPendingSettles(resolve); }
 function settleKeyedRow(userId, key, fn, payload) {
     if (_settleInFlight.has(userId)) return false;
     _settleInFlight.add(userId);
@@ -102,7 +119,7 @@ function settleKeyedRow(userId, key, fn, payload) {
     Promise.resolve(p).then(
         (r) => {
             _settleInFlight.delete(userId);
-            if (r !== false) { _pendingSettles.delete(userId); forgetWarnedForUser(userId); }
+            if (r !== false) { forgetPendingSettle(userId); forgetWarnedForUser(userId); }
             else queuePendingSettle(userId, key, fn, payload);   // false = resolve did not land (04:46)
         },
         () => { _settleInFlight.delete(userId); queuePendingSettle(userId, key, fn, payload); }).catch(() => {});
@@ -216,7 +233,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
     if (!stream || stream.id == null || peakDb == null) return null;
     const sendUpsert = (payload) => chained(payload && payload.key, upsert || notify || defaultUpsert, payload);
     const sendResolve = (payload) => chained(payload && payload.key, resolve || defaultResolve, payload);
-    retryPendingSettles();
+    retryPendingSettles(resolve || defaultResolve);
     forgetOld(at, sendResolve);
     const s = state.get(stream.id) || { peakDb: null, at, silentSince: null, lastSoundAt: null, soundSince: null, alerted: false, told: false, user_id: stream.user_id, username: stream.username || null };
     if (stream.username) s.username = stream.username;
@@ -347,4 +364,4 @@ function stateOf(streamId, now = Date.now()) {
     return out;
 }
 
-module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; _settleInFlight.clear(); _pendingSettles.clear(); } };
+module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, drainPendingSettles, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; _settleInFlight.clear(); const box = loadSent(); box.pending = {}; persistSent(); _pendingSettles.clear(); } };

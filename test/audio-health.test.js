@@ -253,6 +253,26 @@ const segments = (from, to, file, t0, stream, notify) => {
         await flush();
         assert.ok(settleAttempts >= 2, `a later note retries the parked settle (got ${settleAttempts})`);
     }
+    // Parked settles persist and drain idle (05:27): no note needed, and the
+    // store file carries the entry across a restart.
+    {
+        health._reset();
+        let settleAttempts = 0;
+        const falseResolve = async () => { settleAttempts++; return false; };
+        await silentRun({ id: 9340, user_id: 783, protocol: 'rtmp' }, { upsert: async () => true, resolve: falseResolve }, t0);
+        assert.strictEqual(health.streamEnded(9340, { resolve: falseResolve }), true, 'end issues the settle');
+        await flush();
+        assert.strictEqual(settleAttempts, 1, 'the failed settle parked');
+        const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.pending && store.pending[783], 'the parked settle persisted to the store');
+        const okResolve = async () => { settleAttempts++; return true; };
+        health.drainPendingSettles({ resolve: okResolve });
+        await flush();
+        assert.strictEqual(settleAttempts, 2, 'the idle drain retried the parked settle');
+        health.drainPendingSettles({ resolve: okResolve });
+        await flush();
+        assert.strictEqual(settleAttempts, 2, 'a landed settle leaves the queue');
+    }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles
     // from the persisted warned map.

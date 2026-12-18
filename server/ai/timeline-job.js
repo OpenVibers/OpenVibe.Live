@@ -160,6 +160,9 @@ async function _processSegment(stream, seg) {
 
 async function tick() {
     if (_busy) return;                       // never overlap; whisper is CPU-bound
+    // Parked no-sound settles drain every tick, even idle (05:27): the last
+    // stream ending must not strand a failed resolve with no trigger left.
+    try { require('../streaming/audio-health').drainPendingSettles(); } catch { /* next tick */ }
     if (!await timelineEnabled()) return;
     if (!ai.transcriptionEnabled || !await ai.transcriptionEnabled()) return;
 
