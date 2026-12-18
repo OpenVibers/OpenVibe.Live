@@ -42,6 +42,7 @@ async function _post(path, body, retried = false) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...auth },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),   // a held POST must not stall callers forever (02:47)
     });
     if (res.status === 401 && auth.Authorization && !retried) {
         principal.tokenRejected();
@@ -84,16 +85,17 @@ function pushNotification(payload) { _pushNotification(payload).catch(err => con
  * state ('active'|'resolved'), severity and actions. Fire-and-forget, like push.
  */
 async function _upsertNotification(payload) {
-    if (!payload || !payload.key) return;
+    if (!payload || !payload.key) return false;
     const body = await _networkBody(payload, 'upsert');
-    if (!body) return;
+    if (!body) return false;
     // Awaited (02:05): the returned promise settles only when the POST settles, so a
     // caller chaining resolve-after-upsert cannot let a slow upsert land afterwards
     // and resurrect the alert the resolve just settled.
     try {
         const r = await _post('/internal/notifications/upsert', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' });
         if (r && !r.ok) console.warn(`[Notify] Upsert failed: ${r.status}`);
-    } catch (err) { console.warn('[Notify] Upsert error:', err.message); }
+        return Boolean(r && r.ok);   // false = Network did not take it (callers may fall back / retry)
+    } catch (err) { console.warn('[Notify] Upsert error:', err.message); return false; }
 }
 function upsertNotification(payload) { return _upsertNotification(payload).catch(err => console.warn('[Notify] Upsert error:', err.message)); }
 

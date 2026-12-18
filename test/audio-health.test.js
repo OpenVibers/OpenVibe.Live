@@ -119,6 +119,50 @@ const segments = (from, to, file, t0, stream, notify) => {
     await new Promise((r) => setTimeout(r, 200));
     assert.deepStrictEqual(order, ['upsert', 'resolve'], 'the upsert lands first, then its resolve');
 
+    // Delivery-gated cooldown (02:47): a keyed write Network did not take falls back to the
+    // legacy immediate alert and burns the cooldown; if that also fails, the episode
+    // re-arms and the next segment retries (no 6 h silence for an undelivered warning).
+    const flush = async () => { await Promise.resolve(); await new Promise((r) => setImmediate(r)); };
+    const silentRun = async (stream, opts, t0) => { for (let i = 0; i <= 7; i++) health.noteSegment(stream, { path: silent, endedAtMs: t0 + i * 10000 }, opts); await flush(); };
+    {
+        health._reset();
+        let attempts = 0; const legacy = [];
+        const opts = { upsert: async () => { attempts++; return false; }, legacyNotify: (pl) => legacy.push(pl), resolve: resolveLog };
+        await silentRun({ id: 9101, user_id: 700, protocol: 'rtmp' }, opts, t0);
+        assert.strictEqual(attempts, 1, 'one keyed attempt for the episode');
+        assert.strictEqual(legacy.length, 1, 'the legacy immediate alert is preserved when Network does not take the keyed write');
+        assert.ok(/no sound/i.test(legacy[0].title));
+        await silentRun({ id: 9102, user_id: 700, protocol: 'rtmp' }, opts, t0 + 120000);
+        assert.strictEqual(attempts, 1, 'a delivered legacy alert still earns the cooldown');
+    }
+    {
+        health._reset();
+        let attempts = 0;
+        const opts = { upsert: async () => { attempts++; return false; }, legacyNotify: () => { throw new Error('legacy down'); }, resolve: resolveLog };
+        await silentRun({ id: 9201, user_id: 701, protocol: 'rtmp' }, opts, t0);
+        for (let i = 8; i <= 14; i++) health.noteSegment({ id: 9201, user_id: 701, protocol: 'rtmp' }, { path: silent, endedAtMs: t0 + i * 10000 }, opts);
+        await flush();
+        assert.ok(attempts >= 2, `an undelivered warning retries on later segments (got ${attempts} attempts)`);
+        await silentRun({ id: 9202, user_id: 701, protocol: 'rtmp' }, opts, t0 + 120000);
+        assert.ok(attempts >= 3, 'the failed delivery did not burn the 6 h cooldown');
+    }
+    // Overlapping slots: ending one stream must not settle the row the other still needs;
+    // a restart still settles it from the persisted warned map.
+    {
+        health._reset();
+        const okUpsert = async () => true;
+        await silentRun({ id: 9301, user_id: 777, protocol: 'rtmp' }, { upsert: okUpsert, resolve: resolveLog }, t0);
+        await silentRun({ id: 9302, user_id: 777, protocol: 'rtmp' }, { upsert: okUpsert, resolve: resolveLog }, t0);
+        const beforeOverlap = resolved.length;
+        assert.strictEqual(health.streamEnded(9301, { resolve: resolveLog }), true);
+        assert.strictEqual(resolved.length, beforeOverlap, 'ending one slot does not settle the row while the other slot is still alerted');
+        assert.strictEqual(health.streamEnded(9302, { resolve: resolveLog }), true);
+        assert.strictEqual(resolved.length, beforeOverlap, 'the last in-memory slot settles via the persisted warning next (restart path below)');
+        health._reset();   // restart: in-memory state gone, persisted warned map remains
+        assert.strictEqual(health.streamEnded(9301, { resolve: resolveLog }), true, 'a restarted process still settles from the persisted warning');
+        assert.strictEqual(resolved.length, beforeOverlap + 1, 'the row settles once, at the last slot');
+    }
+
 } finally {
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });

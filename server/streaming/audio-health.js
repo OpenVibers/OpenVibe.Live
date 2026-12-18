@@ -32,17 +32,39 @@ const REARM_MS = 60 * 1000;                  // sound has to last this long befo
 const USER_COOLDOWN_MS = 6 * 60 * 60 * 1000; // at most one alert per streamer in this long
 const state = new Map();   // stream id → { peakDb, at, silentSince, lastSoundAt, soundSince, alerted, user_id, micOff }
 
-// When each streamer was last told, kept across restarts (DATA_DIR/audio-health-alerts.json).
+// When each streamer was last told, kept across restarts (DATA_DIR/audio-health-alerts.json):
+// { sent: {userId: ts}, warned: {streamId: {user_id, at}} }. The warned map lets a stream
+// that ends after a restart still settle its keyed row (02:47). The pre-02:47 flat
+// {userId: ts} shape still reads.
 let sent = null;
 function sentFile() { return require('../paths').data('audio-health-alerts.json'); }
-function lastSent(userId) {
-    if (!sent) { try { sent = JSON.parse(fs.readFileSync(sentFile(), 'utf8')) || {}; } catch { sent = {}; } }
-    return Number(sent[userId]) || 0;
+function loadSent() {
+    if (!sent) {
+        try {
+            const raw = JSON.parse(fs.readFileSync(sentFile(), 'utf8')) || {};
+            sent = raw && typeof raw === 'object' && raw.sent && typeof raw.sent === 'object' ? { sent: raw.sent, warned: raw.warned || {} } : { sent: raw || {}, warned: {} };
+        } catch { sent = { sent: {}, warned: {} }; }
+    }
+    return sent;
 }
-function markSent(userId, at) {
-    lastSent(userId); sent[userId] = at;
-    for (const [k, v] of Object.entries(sent)) if (at - Number(v) > USER_COOLDOWN_MS * 4) delete sent[k];
+function persistSent() {
     try { fs.writeFileSync(sentFile() + '.new', JSON.stringify(sent)); fs.renameSync(sentFile() + '.new', sentFile()); } catch { /* best effort */ }
+}
+function lastSent(userId) { return Number(loadSent().sent[userId]) || 0; }
+function markSent(userId, at) {
+    const box = loadSent(); box.sent[userId] = at;
+    for (const [k, v] of Object.entries(box.sent)) if (at - Number(v) > USER_COOLDOWN_MS * 4) delete box.sent[k];
+    persistSent();
+}
+function noteWarned(streamId, userId, at) { loadSent().warned[streamId] = { user_id: userId, at }; persistSent(); }
+function forgetWarned(streamId) { const w = loadSent().warned; if (w[streamId] !== undefined || w[Number(streamId)] !== undefined) { delete w[streamId]; delete w[Number(streamId)]; persistSent(); } }
+/** Another live stream of the same streamer still carries the told alert: settling this
+ * stream's row would silence the warning the other stream still needs (02:47). */
+function otherToldStream(userId, exceptId) {
+    // alerted (not just told): a slot silenced into the cooldown still leans on this
+    // user's row, so settling it from a sibling slot would clear a live warning.
+    for (const [id, o] of state) if (String(id) !== String(exceptId) && o.user_id === userId && o.alerted) return true;
+    return false;
 }
 
 /**
@@ -72,7 +94,7 @@ function chained(key, fn, payload) {
         try { result = fn(payload); } catch { result = undefined; }
         if (result && typeof result.then === 'function') {
             const entry = { done: false, promise: null };
-            entry.promise = result.then(() => settle(entry), () => settle(entry));
+            entry.promise = result.then((v) => { settle(entry); return v; }, (e) => { settle(entry); throw e; });
             _writeChains.set(k, entry);
             return entry.promise;
         }
@@ -80,7 +102,7 @@ function chained(key, fn, payload) {
         return Promise.resolve(result);
     }
     const entry = { done: false, promise: null };
-    entry.promise = cur.promise.then(() => fn(payload)).then(() => settle(entry), () => settle(entry));
+    entry.promise = cur.promise.then(() => fn(payload)).then((v) => { settle(entry); return v; }, (e) => { settle(entry); throw e; });
     _writeChains.set(k, entry);
     return entry.promise;
 }
@@ -133,7 +155,7 @@ function forgetOld(now, resolveFn) {
  * One measured segment of a live stream. `at` is when the segment's audio ended (the job runs behind live).
  * Returns the stream's state after it; tells the streamer once when it has been silent for a minute.
  */
-function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, resolve = null } = {}) {
+function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, resolve = null, legacyNotify = null } = {}) {
     if (!stream || stream.id == null || peakDb == null) return null;
     const sendUpsert = (payload) => chained(payload && payload.key, upsert || notify || defaultUpsert, payload);
     const sendResolve = (payload) => chained(payload && payload.key, resolve || defaultResolve, payload);
@@ -152,7 +174,12 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             s.alerted = false;   // real sound for a minute, not a blip
             if (wasTold) {
                 s.told = false;
-                try { sendResolve({ user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() }); } catch { /* */ }
+                // Another slot of the same streamer may still be silent under the same
+                // keyed row: settling it here would clear their warning (02:47).
+                if (!otherToldStream(s.user_id, stream.id)) {
+                    try { sendResolve({ user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() }); } catch { /* */ }
+                    forgetWarned(stream.id);
+                }
             }
         }
     }
@@ -167,20 +194,42 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             console.log(`[AudioHealth] stream ${stream.id}: no sound, the streamer was told less than ${USER_COOLDOWN_MS / 3600000} h ago: not told again`);
             return s;
         }
-        markSent(stream.user_id, at);
         console.log(`[AudioHealth] stream ${stream.id}: no sound for ${Math.round((at - s.silentSince) / 1000)} s (peak ${peakDb} dBFS), the streamer is told`);
-        s.told = true;
-        try {
-            sendUpsert({
-                user_id: stream.user_id, key: keyOf(stream, s), type: 'STREAM_SUMMARY', category: 'stream', severity: 'warning',
-                actions: [{ label: 'Open your studio', url: 'https://openvibe.live/broadcast' }],
-                title: 'Your stream has no sound',
-                message: /^(webrtc|whip)$/.test(String(stream.protocol || ''))
-                    ? 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: check the mic button in your studio and that your browser may use the microphone.'
-                    : 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: in OBS, check that a microphone or desktop audio source is on and its meter moves (Settings → Audio, and the Audio Mixer).',
-                url: 'https://openvibe.live/broadcast',
-            });
-        } catch { /* a notification never stops the timeline */ }
+        s.told = true;   // gates resolve/rearm sync, as before; the 6 h cooldown below waits for delivery
+        const payload = {
+            user_id: stream.user_id, key: keyOf(stream, s), type: 'STREAM_SUMMARY', category: 'stream', severity: 'warning',
+            actions: [{ label: 'Open your studio', url: 'https://openvibe.live/broadcast' }],
+            title: 'Your stream has no sound',
+            message: /^(webrtc|whip)$/.test(String(stream.protocol || ''))
+                ? 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: check the mic button in your studio and that your browser may use the microphone.'
+                : 'OpenVibe has heard only silence from your stream for a minute. If that is on purpose, all is well and you will not hear this again for a while. If not: in OBS, check that a microphone or desktop audio source is on and its meter moves (Settings → Audio, and the Audio Mixer).',
+            url: 'https://openvibe.live/broadcast',
+        };
+        // The cooldown is earned by DELIVERY, not by trying (02:47): a keyed write
+        // Network did not take falls back to the legacy immediate alert (preserved
+        // until Network ships keyed upserts everywhere); if that also fails the
+        // episode re-arms so the next segment retries instead of a 6 h silence.
+        // Provisional cooldown mark at issue (sync, as before), rolled back unless
+        // delivery lands: a failed write must not burn the 6 h (02:47).
+        const prevSent = lastSent(stream.user_id);
+        markSent(stream.user_id, at);
+        const unburn = () => {
+            const box = loadSent();
+            if (prevSent) box.sent[stream.user_id] = prevSent; else delete box.sent[stream.user_id];
+            persistSent();
+            if (state.get(stream.id) === s) { s.alerted = false; s.told = false; }
+        };
+        let attempt;
+        try { attempt = sendUpsert(payload); } catch (err) { attempt = Promise.reject(err); }
+        Promise.resolve(attempt).then((r) => {
+            if (r === false) {
+                try {
+                    (legacyNotify || ((p) => require('../utils/notify').pushNotification(p)))(
+                        { user_id: payload.user_id, type: payload.type, title: payload.title, message: payload.message, url: payload.url });
+                } catch { unburn(); return; }
+            }
+            noteWarned(stream.id, stream.user_id, at);
+        }, () => unburn()).catch(() => {});
     }
     return s;
 }
@@ -192,8 +241,15 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
  */
 function streamEnded(streamId, { resolve = null } = {}) {
     const s = state.get(Number(streamId)) || state.get(streamId);
-    if (!s) return false;
-    if (s.told) { try { chained(keyOf(null, s), resolve || defaultResolve, { user_id: s.user_id, key: keyOf(null, s), expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } }
+    const settle = (userId) => { try { chained(keyOf(null, { user_id: userId }), resolve || defaultResolve, { user_id: userId, key: keyOf(null, { user_id: userId }), expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } };
+    if (!s) {
+        // Restarted since the warning: the persisted warned map still settles the row.
+        const w = loadSent().warned[streamId] || loadSent().warned[Number(streamId)];
+        if (!w) return false;
+        if (!otherToldStream(w.user_id, streamId)) { settle(w.user_id); forgetWarned(streamId); }
+        return true;
+    }
+    if (s.told && !otherToldStream(s.user_id, streamId)) { settle(s.user_id); forgetWarned(streamId); }
     state.delete(Number(streamId)); state.delete(streamId);
     return true;
 }
