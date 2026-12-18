@@ -93,7 +93,7 @@ function createCaptionSessions(opts) {
                         for (const g of segs) {
                             const text = String((g && g.text) || '').trim();
                             if (!text) continue;
-                            if (sessions.get(key) !== s) break;   // discard callbacks after this session ended/was replaced
+                            if (sessions.get(key) !== s || s.discarded) break;   // discard callbacks after this session ended/was replaced/discarded
                             s.stats.cues++;
                             if (s.onCue) s.onCue({
                                 text, final: true, engine: 'server',
@@ -156,12 +156,20 @@ function createCaptionSessions(opts) {
         /** Flush the partial window and forget the stream (socket gone / captions off).
          *  The session stays mapped until its flush drains, so the flush cue still lands;
          *  a restart replaces it, and the old session's late callbacks are discarded. */
-        end(key) {
+        end(key, { discard = false } = {}) {
             const k = String(key);
             const s = sessions.get(k);
             if (!s || s.ended) return;
             s.ended = true;
-            if (s.samples) enqueue(k, s);
+            if (discard) {
+                s.discarded = true;
+                // Replacement (04:36): the old feed's buffered and queued work dies
+                // with it -- no flush cue from a broadcaster that no longer owns
+                // the stream may reach viewers after ownership changes.
+                s.buf = []; s.samples = 0; s.queue.length = 0; s.stats.dropped++;
+                if (sessions.get(k) === s && !s.running) sessions.delete(k);
+            }
+            else if (s.samples) enqueue(k, s);
             else if (sessions.get(k) === s) sessions.delete(k);
         },
         stats(key) {

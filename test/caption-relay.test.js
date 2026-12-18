@@ -91,7 +91,8 @@ function fakeSocket() {
         const repl = bsSrc.indexOf("'Replaced by new broadcaster'");
         assert.ok(repl >= 0, 'replacement block present');
         const after = bsSrc.slice(repl, repl + 600);
-        assert.ok(after.includes('captionSessions.end(String(streamId))'), 'replacement retires the caption session immediately');
+        assert.ok(after.includes('captionSessions.end(String(streamId), { discard: true })'), 'replacement discards the old feed work, no flush');
+        assert.ok(bsSrc.includes('if (room.broadcaster !== ws) return;'), 'cue forwarding re-checks broadcaster ownership');
         assert.ok(bsSrc.includes('if (wasCurrentBroadcaster) {'), 'the close handler retires captions only for the current broadcaster');
     }
 

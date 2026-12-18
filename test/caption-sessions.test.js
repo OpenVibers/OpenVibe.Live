@@ -135,5 +135,21 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
         assert.ok(files.length >= 2, 'both sessions reached the runner');
     }
 
+    // Discard on replacement (04:36): queued work of the replaced feed never
+    // delivers, even after its runner unblocks.
+    {
+        const gates = [];
+        const sessions = createCaptionSessions({
+            dir, log: { warn() {} },
+            transcribeDetailed: () => new Promise((resolve) => gates.push(() => resolve({ ok: true, segments: [{ start: 0, end: 1, text: 'stale words' }] }))),
+        });
+        const cues = [];
+        const seg = (seq, t0) => ({ seq, t0_ms: t0, pcm16: Buffer.alloc(10240, 7) });
+        for (let i = 0; i < 7; i++) sessions.feed('s10', seg(i + 1, i * 320), (c) => cues.push(c));
+        sessions.end('s10', { discard: true });
+        for (let round = 0; round < 8 && gates.length; round++) { while (gates.length) gates.shift()(); await tick(40); }
+        assert.strictEqual(cues.length, 0, 'discarded work on replacement delivers no cue');
+    }
+
     console.log('caption-sessions: wav header, windowing + rebased cues, temp cleanup, order/shape refusal, blocked-runner drops, end flush, drill refusal');
 })().catch((e) => { console.error(e); process.exit(1); });
