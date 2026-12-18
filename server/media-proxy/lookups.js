@@ -200,7 +200,9 @@ const RECORDING_READ_MS = 1500;
 async function freshPublicParts(sid, limit, opts) {
     if (!opts || !Number.isSafeInteger(sid) || sid <= 0) return [];
     const list = await media.listVods({ stream_id: sid, limit, order: 'oldest', include_parts: 1 }, opts);
-    return rowsOf(list, 'vods').filter((v) => Number(v?.stream_id) === sid && isPublic(v) && finished(v))
+    // share.v1 can restrict the effective audience to named people independently of the legacy visibility column.
+    return rowsOf(list, 'vods').filter((v) => Number(v?.stream_id) === sid && isPublic(v) && finished(v)
+        && (v.audience == null || v.audience === 'public'))
         .sort((a, b) => Number(a.id) - Number(b.id));
 }
 

@@ -243,6 +243,9 @@ async function check(name, fn) {
             two[0].visibility = 'public';
             const [partOnly] = await lookups.attachPublicVods([{ id: SID }]);
             assert.deepStrictEqual([partOnly.vod_id, partOnly.vod_duration], [8001, 20], 'a nonpublic second part cannot lend duration');
+            two[0].audience = 'people';
+            const [restricted] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.deepStrictEqual(replayFacts(restricted), Array(6).fill(null), 'named-person sharing is not public even with the legacy visibility bit');
             const saved = media.listVods;
             media.listVods = async () => { throw new media.MediaApiError('Public authority unavailable', 0); };
             try {
