@@ -56,8 +56,23 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.strictEqual(after.calls, 1, 'one preview view opened');
         assert.ok(after.sum >= expected - 0.12, `the full loop time is counted: ${after.sum.toFixed(3)} s vs expected ~${expected.toFixed(3)} s`);
         assert.ok(after.sum <= expected + 0.12, `no extra time is counted: ${after.sum.toFixed(3)} s vs expected ~${expected.toFixed(3)} s`);
+        // An explicit seek from near the end to exactly zero is not a loop and must credit no unplayed tail.
+        const seekBefore = await until(async () => {
+            const cur = await state();
+            return cur && cur.t > cur.d - 0.25 && cur.t < cur.d - 0.02 ? cur : null;
+        }, 6000);
+        assert.ok(seekBefore, 'the preview is near the end before the seek');
+        const seeked = await p.evaluate(`(async () => {
+            const v = document.querySelector('.card-preview');
+            v.pause();
+            const before = window.__ticks.reduce((a, b) => a + b, 0);
+            v.currentTime = 0;
+            await new Promise((r) => setTimeout(r, 250));
+            return { before, sum: window.__ticks.reduce((a, b) => a + b, 0), t: v.currentTime };
+        })()`);
+        assert.ok(seeked.sum <= seeked.before + 0.03, `an explicit near-end seek to exactly zero credits no unplayed tail (${seeked.sum.toFixed(3)} vs ${seeked.before.toFixed(3)})`);
         await p.evaluate('window.cardPreview.stop()');
-        console.log(`card-preview-loop-chrome: ${after.loops} real loops in Chromium counted ${after.sum.toFixed(3)} s (expected ~${expected.toFixed(3)} s)`);
+        console.log(`card-preview-loop-chrome: ${after.loops} real loops in Chromium counted ${after.sum.toFixed(3)} s (expected ~${expected.toFixed(3)} s), exact-zero seek credits no tail`);
     } finally {
         await browser.close().catch(() => {});
         server.close();

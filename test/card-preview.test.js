@@ -136,6 +136,10 @@ for (const t of ['document:pointerover', 'document:pointerout', 'document:focusi
     seekTo(5.9);
     v.currentTime = 0.2; for (const f of events.timeupdate || []) f();   // the 6 s preview actually looped
     assert.ok(Math.abs(ticks[ticks.length - 1] - 0.2) < 1e-9, 'an actual loop wrap ticks the new loop from zero');
+    seekTo(5.9);
+    const beforeZero = sum();
+    seekTo(0);                                      // exact-zero seek from near the end: not a loop tail
+    assert.strictEqual(sum(), beforeZero, 'a seek from near the end to exactly zero credits no unplayed tail');
     fakeWin.cardPreview.stop();
     assert.strictEqual(stopped, 1, 'leaving the card stops the preview view');
 }
