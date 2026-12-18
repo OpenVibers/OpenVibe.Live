@@ -232,7 +232,7 @@ const server = http.createServer((req, res) => {
                 VALUES (${histStream}, 'part', 0, 30, 910, '{"part":1}', '2026-01-01 00:00:00')`);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (910)');
             const before910 = calls.length;
-            await remote.analyze('vod', { id: 910, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: 55, object_id: 'med_desc000000000000000001' });
+            await remote.analyze('vod', { id: 910, status: 'ready', user_id: 7, duration_seconds: 30, stream_id: histStream, object_id: 'med_desc000000000000000001' });
             const descCalls = calls.slice(before910).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(descCalls.length, 1, 'one descriptions registration');
             assert.strictEqual(descCalls[0].object_id, 'med_desc000000000000000001');
@@ -266,7 +266,7 @@ const server = http.createServer((req, res) => {
             ]);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (920)');
             const before920 = calls.length;
-            await remote.analyze('vod', { id: 920, status: 'ready', user_id: 7, duration_seconds: 100, stream_id: 55, object_id: 'med_desc000000000000000004' });
+            await remote.analyze('vod', { id: 920, status: 'ready', user_id: 7, duration_seconds: 100, stream_id: histStream, object_id: 'med_desc000000000000000004' });
             const desc920 = calls.slice(before920).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc920.length, 1, 'the later part publishes its in-window event');
             assert.deepStrictEqual(desc920[0].events.map((e) => [e.start_sec, e.label]), [[50, 'Laughter']], 'mapped by part offset; outside event dropped');
@@ -283,7 +283,7 @@ const server = http.createServer((req, res) => {
             ]);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (990)');
             const before990 = calls.length;
-            await remote.analyze('vod', { id: 990, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 55, object_id: 'med_desc000000000000000011' });
+            await remote.analyze('vod', { id: 990, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: histStream, object_id: 'med_desc000000000000000011' });
             const desc990 = calls.slice(before990).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc990.length, 1, 'the direct-part fixture publishes');
             assert.deepStrictEqual(desc990[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
@@ -302,7 +302,7 @@ const server = http.createServer((req, res) => {
             ]);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (991)');
             const before991 = calls.length;
-            await remote.analyze('vod', { id: 991, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 55, object_id: 'med_desc000000000000000012' });
+            await remote.analyze('vod', { id: 991, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: histStream, object_id: 'med_desc000000000000000012' });
             const desc991 = calls.slice(before991).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc991.length, 1, 'the open-row fixture publishes');
             assert.deepStrictEqual(desc991[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
@@ -318,7 +318,7 @@ const server = http.createServer((req, res) => {
             ]);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (993)');
             const before993 = calls.length;
-            await remote.analyze('vod', { id: 993, status: 'ready', user_id: 7, stream_id: 55, object_id: 'med_desc000000000000000013' });
+            await remote.analyze('vod', { id: 993, status: 'ready', user_id: 7, stream_id: histStream, object_id: 'med_desc000000000000000013' });
             const desc993 = calls.slice(before993).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc993.length, 0, 'no finite positive bound: no descriptions publish');
             db.getTimeline = realGetTimeline;
@@ -337,6 +337,20 @@ const server = http.createServer((req, res) => {
             } finally {
                 await db.run('ALTER TABLE stream_timeline_events_hidden RENAME TO stream_timeline_events');
             }
+
+            // Another stream's history part is not this VOD's mapping (04:46): the
+            // part row names a different stream, so nothing publishes.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, 60, 997, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 5, end_sec: 7, label: 'OtherStream', confidence: 0.99 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (997)');
+            const before997 = calls.length;
+            await remote.analyze('vod', { id: 997, status: 'ready', user_id: 7, duration_seconds: 60, stream_id: 424242, object_id: 'med_desc000000000000000015' });
+            const desc997 = calls.slice(before997).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc997.length, 0, 'a history part from another stream supplies no mapping');
+            db.getTimeline = realGetTimeline;
 
             // Joined recording with a gap (Review 8): part1 event keeps its time, the gap
             // event drops, the part2 event lands at joined time (100 + elapsed in part 2).
@@ -358,6 +372,28 @@ const server = http.createServer((req, res) => {
             const desc919 = calls.slice(before919).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc919.length, 1, 'the joined recording publishes');
             assert.deepStrictEqual(desc919[0].events.map((e) => e.start_sec), [50, 120], 'gap dropped, part 2 at joined time');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Rounding revalidation (04:46): a short cue at a part join must not round
+            // into a zero-length cue on the boundary; a cue surviving rounding keeps
+            // its place.
+            recordings.presentParts = async () => ([
+                { vod_id: 923, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+                { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 99.996, end_sec: 99.999, label: 'Edge', confidence: 0.99 },
+                { start_sec: 98.2, end_sec: 99.4, label: 'NearEdge', confidence: 0.9 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (923)');
+            const before923 = calls.length;
+            await remote.analyze('vod', { id: 923, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000016',
+                recording: { vod_id: 923, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 923 }, { vod_id: 921 }] } });
+            const desc923 = calls.slice(before923).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc923.length, 1, 'the join-rounding fixture publishes');
+            assert.deepStrictEqual(desc923[0].events.map((e) => [e.start_sec, e.end_sec, e.label]), [[98.2, 99.4, 'NearEdge']],
+                'the edge cue rounds to zero-length on the boundary and drops; the near-edge cue keeps its place');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 

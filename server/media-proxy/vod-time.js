@@ -14,6 +14,14 @@
  */
 'use strict';
 
+// A history part belongs to ONE stream (04:46): a part row from another stream
+// (vod_id reused/re-pointed) must never supply this VOD's clock mapping.
+function partMatchesVod(part, vod) {
+    if (!part) return false;
+    const ps = Number(part.stream_id), vs = Number(vod && vod.stream_id);
+    return !(Number.isFinite(ps) && Number.isFinite(vs) && vs > 0 && ps !== vs);
+}
+
 async function inVodTime(vod, rows, key, { round = true, mapping = undefined } = {}) {
     const fix = (v) => (round ? Math.round(v) : Math.round(v * 100) / 100);
     if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) {
@@ -36,16 +44,20 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
             // Clipped to the part boundary (23:21): a cue starting before a recording gap
             // must not play/display across it -- its end stops where its part stops.
             let end = null;
+            const partEnd = part.start_sec + part.duration_sec;
             if (r.end != null) {
-                const partEnd = part.start_sec + part.duration_sec;
                 end = Math.min(at + (Number(r.end) - s), partEnd);
                 if (!(end > at)) return null;
             }
-            return { ...r, [key]: fix(at), ...(end != null ? { end: fix(end) } : {}) };
+            const rs = fix(at), re = end != null ? fix(end) : null;
+            // Revalidate AFTER rounding (04:46): a short cue at a join must not round
+            // into a zero-length cue sitting on the boundary (the wrong side).
+            if (rs >= partEnd || (re != null && !(re > rs))) return null;
+            return { ...r, [key]: rs, ...(re != null ? { end: re } : {}) };
         }).filter(Boolean);
     }
     const part = mapping && 'part' in mapping ? mapping.part : await require('../streaming/stream-history').partForVod(vod.id);
-    if (!part) return rows;
+    if (!part || !partMatchesVod(part, vod)) return rows;
     // The shorter VERIFIED playable bound (03:51): an open history row (no end) must not
     // bypass the finalized VOD's own duration -- a 60 s VOD accepts no cue past 60 s.
     const vodLen = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
@@ -62,7 +74,9 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
             end = Math.min(Number(r.end) - part.at, len);
             if (!(end > rel)) return null;
         }
-        return { ...r, [key]: fix(rel), ...(end != null ? { end: fix(end) } : {}) };
+        const rs = fix(rel), re = end != null ? fix(end) : null;
+        if (rs >= len || (re != null && !(re > rs))) return null;   // revalidated after rounding (04:46)
+        return { ...r, [key]: rs, ...(re != null ? { end: re } : {}) };
     }).filter(Boolean);
 }
 
@@ -95,7 +109,7 @@ async function clockMapping(vod) {
         return complete ? { parts } : null;
     }
     const part = await require('../streaming/stream-history').partForVod(vod.id);
-    if (!part) return null;
+    if (!part || !partMatchesVod(part, vod)) return null;
     const at = Number(part.at);
     if (!Number.isFinite(at) || at < 0) return null;
     // A verified playable bound must exist (03:51): the history row's end, or the
