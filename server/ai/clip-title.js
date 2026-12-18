@@ -112,7 +112,7 @@ let running = false;
 async function titleClips({ ids = null } = {}) {
     if (running) return 0;
     const ai = require('./ai-analysis');
-    if (!(await ai.isEnabled()) || !(await ai.withinBudget())) return 0;
+    if (!(await ai.isEnabled()) || !(await ai.bulkWithinBudget())) return 0;
     running = true;
     try {
         // A clip waits for its overview; one whose analysis gave up (failed, or nothing heard) is named from what was said in

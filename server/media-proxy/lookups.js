@@ -136,7 +136,12 @@ async function attachPublicVods(streams) {
     const list = Array.isArray(streams) ? streams : [];
     const parts = await module.exports.publicPartsForStreams(list.map((s) => s && s.id));
     const firsts = list.map((s) => (parts.get(Number(s.id)) || [])[0] || null);
-    const lengths = await Promise.all(list.map((s, i) => playableSeconds(Number(s.id), firsts[i])));
+    // A page of joined streams must not fan out one request per tile. Share one deadline across the pool.
+    const lengths = [];
+    const recordingDeadline = Date.now() + RECORDING_READ_MS;
+    await pool(list, 6, async (s, i) => {
+        lengths[i] = await playableSeconds(Number(s.id), firsts[i], recordingDeadline);
+    });
     list.forEach((s, i) => {
         const v = firsts[i];
         s.vod_id = v ? v.id : null;
@@ -162,15 +167,20 @@ const RECORDING_READ_MS = 1500;
  * show (its parts' timelines, not their rows). A stream with one part, a part that is not the recording's first, a
  * recording that is not joined and a Media that does not answer all give the part's own length.
  */
-async function playableSeconds(streamId, part) {
+async function playableSeconds(streamId, part, deadline) {
     if (!part) return null;
     const own = Number(part.duration_seconds ?? part.duration) || 0;
     const listed = part.recording;
     if (!listed || !(Number(listed.parts) > 1) || Number(listed.first_vod_id) !== Number(part.id)) return own;
+    const left = deadline - Date.now();
+    if (left <= 0 || !listed.recording_id) return own;
     try {
-        const whole = await media.getRecording(require('../streaming/recordings').keyOf(streamId), { timeoutMs: RECORDING_READ_MS });
-        const len = Number(whole && (whole.duration_seconds ?? whole.duration_ms / 1000));
-        return whole && whole.hls_url && Number.isFinite(len) && len > 0 ? len : own;
+        const key = require('../streaming/recordings').keyOf(streamId);
+        const whole = await media.getRecording(key, { timeoutMs: Math.min(RECORDING_READ_MS, left) });
+        // The parts list may be five minutes old. Joining, splitting or reordering can change which VOD plays whole.
+        if (!whole || whole.key !== key || whole.id !== listed.recording_id || Number(whole.vod_id) !== Number(part.id)) return own;
+        const len = Number(whole.duration_seconds ?? whole.duration_ms / 1000);
+        return whole.hls_url && Number.isFinite(len) && len > 0 ? len : own;
     } catch { return own; }
 }
 

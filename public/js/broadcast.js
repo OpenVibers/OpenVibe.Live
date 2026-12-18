@@ -321,9 +321,12 @@ function sendBroadcastSignal(ss, msg) {
 
 function _ensureSfuBroadcastReady(streamId, reason = 'startup') {
     const ss = getStreamState(streamId);
-    if (!ss?.localStream || !ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return;
-    _handleSfuProduceRequest(streamId).catch((err) => {
+    if (!ss?.localStream || !ss?.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+    // Answers true only when the studio is producing afterwards: false when producing failed, was skipped, or made
+    // neither a picture nor a sound (so a caller can report what came of a recovery).
+    return _handleSfuProduceRequest(streamId).then((ok) => ok === true).catch((err) => {
         console.warn(`[SFU Produce] Auto-start failed for stream ${streamId} during ${reason}:`, err.message);
+        return false;
     });
 }
 
@@ -2448,9 +2451,27 @@ function _reportBroadcastShape(ss, resolution, how = {}) {
  * How much the camera sees (12-12; VOD 6908: a phone streamed five minutes of black, brightness 0 to 1.3 of 255, and
  * nobody was told). OVCapture.light (openvibe-shared 4.419.0; nothing before) reads the outgoing picture once a second:
  * the studio says so on the preview when it is black or very dark, and tells the server, which tells viewers when the
- * picture is all black. A camera switch is a new stream: the watcher follows it.
+ * picture is all black. A camera switch is a new stream: the watcher follows it. A screen share is not a camera, and
+ * what is black is said as a screen share (12-18).
  */
 const BC_LIGHT_READ = { everyMs: 2500, holdMs: 5000 };   // the light watch: a reading every 2.5 s, a change said once it held 5 s
+/**
+ * The video tracks that carry a screen share: the ones getDisplayMedia gave the studio, and the canvas a screen share is
+ * composited on with a camera overlay. A WeakSet, so a stopped track goes with its stream. Only the outgoing track can
+ * say what the picture is right now: the studio's screen-share setting is one switch for every slot and every moment (a
+ * camera slot beside a screen one, a toggle whose track has not changed hands yet, a phone that cannot share its
+ * screen), and a composite's canvas track reports no displaySurface at all.
+ */
+const _bcScreenTracks = typeof WeakSet === 'function' ? new WeakSet() : null;
+function _bcMarkScreenTrack(track) { if (_bcScreenTracks && track && typeof track === 'object') _bcScreenTracks.add(track); }
+/** Is the picture this outgoing track carries a screen share, not a camera? Where the studio got the track, or what the browser says it shows. */
+function _bcLightIsScreen(track) {
+    try {
+        if (_bcScreenTracks && track && typeof track === 'object' && _bcScreenTracks.has(track)) return true;
+        const st = track && typeof track.getSettings === 'function' ? track.getSettings() : null;
+        return !!(st && st.displaySurface);
+    } catch { return false; }
+}
 function _watchBroadcastLight(ss) {
     if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
     const stream = ss.localStream;
@@ -2500,13 +2521,17 @@ function _watchBroadcastLight(ss) {
                 _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
             const now = Date.now();
+            // A screen share that is all black is said as a screen share, not as a camera (12-18): the studio's own note
+            // and the word the server passes to viewers both follow what this outgoing track is, not what the studio's
+            // screen-share switch happens to say.
+            const screen = _bcLightIsScreen(track);
             const changed = state !== ss._lightState;
             if (changed) {
                 ss._lightState = state;
-                if (ss === getActiveStreamState()) _showBroadcastLightNote(state);
+                if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
             } else if (now - (ss._lightSentAt || 0) < 15000) return;
             const ws = ss.signalingWs;
-            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state })); ss._lightSentAt = now; } catch { /* the next tick */ } }
+            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state, screen })); ss._lightSentAt = now; } catch { /* the next tick */ } }
         }, BC_LIGHT_READ);
     } catch { ss._stopLight = null; }
 }
@@ -2631,7 +2656,7 @@ function _bcNotes(make) {
 }
 function _bcNotesTidy() { const box = _bcNotes(false); if (box && !box.children.length) box.remove(); }
 
-function _showBroadcastLightNote(state) {
+function _showBroadcastLightNote(state, screen) {
     let note = document.getElementById('bc-light-note');
     if (state !== 'black' && state !== 'dark') { if (note) { note.remove(); _bcNotesTidy(); } return; }
     if (!note) {
@@ -2649,8 +2674,12 @@ function _showBroadcastLightNote(state) {
     note.dataset.state = state;
     note.querySelector('i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
     note.querySelector('span').textContent = state === 'black'
-        ? 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.'
-        : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.';
+        ? (screen
+            ? 'Your screen share shows only black: viewers see nothing. Is the window you share dark, minimized or on another screen?'
+            : 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.')
+        : (screen
+            ? 'Your screen share is very dark: viewers can hardly see it. Brighten the window you share.'
+            : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.');
 }
 
 /*
@@ -3457,6 +3486,8 @@ async function startMediaCapture(streamId, opts = {}) {
             }
         }
         ss._screenStream = screenStream;
+        // Remembered per track, so what is black is said as a screen share whatever the setting says later.
+        screenStream.getVideoTracks().forEach(_bcMarkScreenTrack);
 
         // Handle user cancelling screen share picker (track ended immediately)
         const screenTrack = screenStream.getVideoTracks()[0];
@@ -4726,7 +4757,8 @@ const SFU_DISCONNECTED_MS = 12000;
  * one, 1 s, 2 s, 4 s … 15 s apart, until one connects. Before 12-16 the page only cleaned up, and produced again only
  * after a whole signaling reconnect: stream 3407 (2026-12-17 03:57, a phone moving from mobile data to Wi-Fi) kept
  * its socket and sent no picture until the streamer reloaded. The server also asks again (broadcast-server
- * _scheduleSfuReproduce); the two cannot double up, as a request while producing is answered "already-producing".
+ * _scheduleSfuReproduce); the two cannot double up: a request that finds an attempt under way waits for that
+ * attempt, and one that finds a live producer is answered "already-producing".
  */
 /**
  * What the phone is really sending, for the server's log (the owner, 12-17: "frozen frames when you first start
@@ -4764,13 +4796,19 @@ function _sfuProduceLost(streamId, why) {
     console.warn(`[SFU Produce] Transport lost for stream ${streamId} (${why}): producing again on a new one`);
     _cleanupSfuProduce(streamId);
     const r = _sfuProduceRetries.get(streamId) || { n: 0, timer: null };
+    // The server's log gets it: why the send transport was lost, and what came of producing again.
+    const lostAt = Date.now();
+    const attempt = r.n + 1;
+    _bcCamDiag(getStreamState(streamId), 'send-lost', { why: String(why || '').slice(0, 80), attempt });
     if (r.timer) clearTimeout(r.timer);
     const delay = Math.min(1000 * 2 ** r.n, 15000);
     r.n += 1;
     r.timer = setTimeout(() => {
         r.timer = null;
         if (!getStreamState(streamId)) { _sfuProduceRetries.delete(streamId); return; }   // the stream ended meanwhile
-        _ensureSfuBroadcastReady(streamId, 'transport-lost');
+        _ensureSfuBroadcastReady(streamId, 'transport-lost').then((ok) => {
+            _bcCamDiag(getStreamState(streamId), ok ? 'send-lost-ok' : 'send-lost-failed', { attempt, after_ms: Date.now() - lostAt });
+        });
     }, delay);
     _sfuProduceRetries.set(streamId, r);
 }
@@ -4812,25 +4850,47 @@ function _waitForSfuMessage(streamId, type, timeoutMs = 15000) {
 // later as soon as it arrives: _syncSfuProducerTracks).
 const SFU_VIDEO_WAIT_MS = 8000;
 
+/**
+ * True only while this state is the stream's current one and has a producer that is still open. A state that was
+ * cleaned up or replaced, or whose producers are closed, is not producing: whoever reports a recovery must not say
+ * "ok" for it.
+ */
+function _sfuStateProducing(streamId, state) {
+    if (!state || !state.active || _sfuProduceStates.get(streamId) !== state) return false;
+    return [state.videoProducer, state.audioProducer].some((p) => !!p && !p.closed);
+}
+
 async function _handleSfuProduceRequest(streamId) {
     const ss = getStreamState(streamId);
     if (!ss?.localStream || !ss?.signalingWs) {
         console.warn('[SFU Produce] No local stream or signaling — cannot produce');
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'skipped', detail: !ss?.localStream ? 'no-localStream' : 'no-signalingWs' });
-        return;
+        return false;   // nothing was produced: a caller that reports a recovery says it failed
     }
 
-    // Already producing?
-    if (_sfuProduceStates.has(streamId)) {
-        console.log('[SFU Produce] Already producing for stream', streamId);
-        sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'already-producing' });
-        return;
+    // Already producing? Only a state that really has a live producer counts. An attempt that is still under way is
+    // waited for and answers with its own outcome; a state left without a live producer answers false. A recovery that
+    // arrived while another produce was starting, or after one that made nothing, used to be told "ok".
+    const existing = _sfuProduceStates.get(streamId);
+    if (existing) {
+        if (_sfuStateProducing(streamId, existing)) {
+            console.log('[SFU Produce] Already producing for stream', streamId);
+            sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'already-producing' });
+            return true;   // the studio is producing
+        }
+        if (existing.outcome) return existing.outcome;   // the attempt under way answers for itself
+        console.warn('[SFU Produce] A produce state without a live producer is left for stream', streamId);
+        return false;   // nothing is being produced
     }
 
     console.log('[SFU Produce] Starting SFU produce for stream', streamId);
-    const state = { active: true, transport: null, videoProducer: null, audioProducer: null };
+    const state = { active: true, transport: null, videoProducer: null, audioProducer: null, outcome: null };
+    // A second request that finds this attempt under way waits on this and hears what became of it.
+    let settleOutcome;
+    state.outcome = new Promise((resolve) => { settleOutcome = resolve; });
     _sfuProduceStates.set(streamId, state);
 
+    let answer = false;
     try {
         // The server's capabilities and a send transport are asked for together, and the media library loads meanwhile
         // (12-14: three waits in a row, each a round trip on a phone's network, were one after another). The answers are
@@ -5031,11 +5091,20 @@ async function _handleSfuProduceRequest(streamId) {
             // The streamer must know: their preview may still show the camera while viewers see none.
             toast('Viewers are not getting your camera yet. It will start as soon as the camera does; if it does not, switch the camera off and on.', 'warning');
         }
+        // True only when something is really produced: a run that made neither a picture nor a sound is not a recovery,
+        // and neither is one whose state was cleaned up or replaced while it ran.
+        answer = _sfuStateProducing(streamId, state);
     } catch (err) {
         console.error('[SFU Produce] Failed:', err.message);
         sendBroadcastSignal(ss, { type: 'sfu-produce-status', status: 'error', error: err.message });
-        _cleanupSfuProduce(streamId);
+        // Only this attempt's own state is cleaned up: one that replaced it meanwhile keeps producing.
+        if (_sfuProduceStates.get(streamId) === state) _cleanupSfuProduce(streamId);
+    } finally {
+        // Whoever waits on this attempt hears its outcome, whatever became of it.
+        state.outcome = null;
+        settleOutcome(answer);
     }
+    return answer;
 }
 
 function _cleanupSfuProduce(streamId) {
@@ -6371,6 +6440,7 @@ function _startPipComposite(ss, screenStream, screenTrack, camStream, finalAudio
     // Capture composite as stream
     const compositeStream = canvas.captureStream(fps);
     if (finalAudioTrack) compositeStream.addTrack(finalAudioTrack);
+    compositeStream.getVideoTracks().forEach(_bcMarkScreenTrack);   // the screen with the camera drawn on it
     ss.localStream = compositeStream;
 }
 

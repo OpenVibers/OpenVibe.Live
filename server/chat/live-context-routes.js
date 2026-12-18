@@ -50,7 +50,10 @@ const fail = (res, status, error) => res.status(status).json({ error });
 
 const SUBJECT_SQL = "(SELECT la.subject_id FROM linked_accounts la WHERE la.user_id = u.id AND la.service = 'network' AND la.subject_id IS NOT NULL ORDER BY la.id DESC LIMIT 1)";
 const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color, u.role, u.is_banned, u.ban_reason,
-        COALESCE(u.is_owner, 0) AS is_owner, u.created_at, ${SUBJECT_SQL} AS subject_id FROM users u`;
+        COALESCE(u.is_owner, 0) AS is_owner, u.created_at, linked.subject_id, p.revision AS identity_revision
+    FROM users u
+    LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
+    LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
 const STREAM_SQL = 'SELECT id, user_id, channel_id, managed_stream_id, title, is_live, started_at, ended_at, created_at FROM streams';
 const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
@@ -58,12 +61,15 @@ const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 /** The chat projection of a user row (no secrets: no email, password, stream key, balances). */
 async function userProjection(user, subjectId) {
     if (!user) return null;
-    let subject = subjectId || user.subject_id || null;
-    if (!subject) {
-        try { subject = (await db.get("SELECT subject_id FROM linked_accounts WHERE user_id = ? AND service = 'network' AND subject_id IS NOT NULL ORDER BY id DESC LIMIT 1", [user.id]))?.subject_id || null; } catch { subject = null; }
-    }
+    // Read names, linked subject, and revision in one snapshot; never stamp an
+    // older auth result's names with a revision read after a concurrent rename.
+    const projected = await db.get(`${USER_SQL} WHERE u.id = ?`, [user.id]);
+    const subject = subjectId || projected?.subject_id || user.subject_id || null;
+    const sameSubject = projected && (projected.subject_id || null) === subject;
     return {
-        id: user.id, username: user.username, display_name: user.display_name, avatar_url: user.avatar_url || null,
+        id: user.id, username: sameSubject ? projected.username : user.username,
+        display_name: sameSubject ? projected.display_name : user.display_name,
+        identity_revision: sameSubject ? projected.identity_revision : null, avatar_url: user.avatar_url || null,
         profile_color: user.profile_color || null, role: user.role, is_banned: user.is_banned ? 1 : 0, ban_reason: user.ban_reason || null,
         is_owner: user.is_owner ? 1 : 0, created_at: user.created_at, subject_id: subject,
     };

@@ -205,6 +205,39 @@ async function check(name, fn) {
         });
     });
 
+    await check('a warm parts list cannot lend the card another first VOD or recording’s duration', async () => {
+        await withParts(partsOf(2, 20), async () => {
+            const joined = { id: 'rec_1', key: `stream:${SID}`, vod_id: 8001, duration_seconds: 79, hls_url: '/joined.m3u8' };
+            recordingAnswer = () => joined;
+            const [warm] = await lookups.attachPublicVods([{ id: SID }]);
+            assert.strictEqual(warm.vod_duration, 79);
+            for (const change of [{ vod_id: 8002 }, { id: 'rec_replacement' }, { key: 'stream:1' }, { vod_id: null }]) {
+                recordingAnswer = () => ({ ...joined, ...change });
+                const [card] = await lookups.attachPublicVods([{ id: SID }]);
+                assert.deepStrictEqual([card.vod_id, card.vod_duration], [8001, 20]);
+            }
+            assert.strictEqual(asked.filter((q) => q.kind === 'vods' && q.stream_id === SID).length, 1, 'the original list stayed warm');
+        });
+    });
+
+    await check('recording lookups for a page are bounded and retain the right duration for each card', async () => {
+        const rows = Array.from({ length: 14 }, (_, i) => ({ ...partsOf(2, 20)[0], stream_id: SID + i, id: 8001 + i,
+            recording: { recording_id: `rec_${i}`, parts: 2, first_vod_id: 8001 + i } }));
+        await withParts(rows, async () => {
+            let active = 0, peak = 0;
+            recordingAnswer = async (key) => {
+                const i = Number(key.split(':')[1]) - SID;
+                peak = Math.max(++active, peak);
+                await new Promise((resolve) => setImmediate(resolve));
+                active--;
+                return { key, id: `rec_${i}`, vod_id: 8001 + i, duration_seconds: 70 + i, hls_url: '/joined.m3u8' };
+            };
+            const cards = await lookups.attachPublicVods(rows.map((r) => ({ id: r.stream_id })));
+            assert.ok(peak > 1 && peak <= 6, `peak recording reads: ${peak}`);
+            assert.deepStrictEqual(cards.map((c) => c.vod_duration), rows.map((_, i) => 70 + i));
+        });
+    });
+
     await check('the tile length is the first part\'s own until Media has joined the parts', async () => {
         const two = partsOf(2, 20);
         // Grouped, but not joined yet (a part Media has not cut): the first part plays alone.

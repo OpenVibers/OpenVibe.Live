@@ -15,10 +15,12 @@
  *     but the media is flowing, so the fault is in the decode or the display, not in the network;
  *   • the player's own freezeCount went up — the player saw it too.
  *
- * A freeze is logged once (one line: the stream, the peer, the codec) and counted, per stream and
+ * A freeze is logged once (one line: the stream, the peer, the codec, the browser) and counted, per stream and
  * per codec, so /metrics can show it as live_viewer_freezes_total{codec,hold} (hold says whether the
  * source was paused, black, gone or sending nothing at the time).
  */
+const { browserOf } = require('../web/rum');
+
 const FREEZE_MS = 2000;
 
 /** The per-stream rolling count and the last freezes (a ring, so a long night cannot grow). */
@@ -61,6 +63,21 @@ function bufferMs(sample) {
     const count = num(s.jitterBufferEmittedCount);
     if (delay === null || count === null || !(count > 0)) return null;
     return Math.round((delay / count) * 1000);
+}
+
+/**
+ * The browser a viewer's socket comes from, for the freeze line: a family and its major version (`chrome/131`,
+ * `safari-ios/26`), or `none` for a socket that sends no User-Agent (an automated one). The whole User-Agent is not
+ * logged: it carries the device model and the OS build. The family is the site's own (server/web/rum.js), so a freeze
+ * and a script error are read the same way.
+ *
+ * The line needs it because the players' samples carry no decoder: every freeze line since 12-17 reads decoder=unknown,
+ * and which browser froze is what is left to tell one decoder from another.
+ */
+function socketBrowser(ua) {
+    const u = typeof ua === 'string' ? ua.trim() : '';
+    if (!u) return 'none';
+    return browserOf(u).replace(/\s+/g, '/');
 }
 
 /** A telemetry sample, cleaned up: the browser is not a trusted source of numbers. */
@@ -199,6 +216,7 @@ module.exports = {
     freezeCounter,
     normalize,
     bufferMs,
+    socketBrowser,
     noteFreeze,
     streamFreezes,
     allStreamFreezes,

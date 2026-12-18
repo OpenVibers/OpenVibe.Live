@@ -108,7 +108,7 @@ async function titleFromOverviews() {
     }
     if (!todo.length) return out;
     const ai = require('../ai/ai-analysis');   // AI off or over its budget: asked again on a later run
-    if (!(await ai.isEnabled()) || !(await ai.withinBudget())) { out.skipped += todo.length; return out; }
+    if (!(await ai.isEnabled()) || !(await ai.bulkWithinBudget())) { out.skipped += todo.length; return out; }
     const summaries = todo.map(({ s }) => String(s.ai_overview_short || s.ai_overview || '').replace(/\s+/g, ' ').slice(0, 200));
     const answer = await Promise.resolve(require('../ai/ai-service').structured('live.stream.titles', { summaries },
         { meter: { kind: 'recording_titles', role: 'legacy' } })).catch(() => null);
