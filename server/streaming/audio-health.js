@@ -180,7 +180,9 @@ function chained(key, fn, payload) {
         // A synchronous THROW is a failed write, never a silent success (03:48): it
         // surfaces as a rejection so callers gating on delivery can fall back/retry.
         let result;
-        try { result = fn(payload); } catch (err) { result = Promise.reject(err); }
+        // Tagged: a synchronous throw happened before anything was sent -- a confirmed
+        // pre-write refusal, unlike an async rejection whose write may have landed (07:52).
+        try { result = fn(payload); } catch (err) { try { err.syncThrow = true; } catch { /* frozen error: untagged stays ambiguous */ } result = Promise.reject(err); }
         if (result && typeof result.then === 'function') {
             const entry = { done: false, promise: null };
             entry.promise = result.then((v) => { settle(entry); return v; }, (e) => { settle(entry); throw e; });
@@ -365,12 +367,19 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
         // But a rejection (timeout/exception, not a synchronous local failure) is
         // AMBIGUOUS (07:26): the write may land late, so the stamp stays and the
         // outcome stays pending until the in-flight window ages out.
+        // Unknown outcome (07:52): NO legacy fallback -- beside a possibly-landed keyed
+        // row it doubles the alert. Stay pending instead: the stamp keeps settles
+        // requeueing until the window ages out, and end/rearm reconciles by resolve.
+        // The fallback fires only after a confirmed pre-write refusal (definite false).
+        const ambiguousPending = () => {
+            if (state.get(stream.id) !== s && !otherToldStream(stream.user_id, stream.id)) settleMine();
+        };
         Promise.resolve(attempt).then((r) => {
-            if (r === 'unknown') { legacyAttempt(true); return; }   // adapter timeout: ambiguous (07:42)
+            if (r === 'unknown') { ambiguousPending(); return; }
             if (r === false) { legacyAttempt(false); return; }
             clearSendPending(stream.user_id);
             noteWarned(stream.id, stream.user_id, at);
-        }, () => legacyAttempt(!syncFailed)).catch(() => {});
+        }, (err) => { if (syncFailed || (err && err.syncThrow)) legacyAttempt(false); else ambiguousPending(); }).catch(() => {});
     }
     return s;
 }

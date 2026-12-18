@@ -177,16 +177,17 @@ const segments = (from, to, file, t0, stream, notify) => {
         await flush();
         assert.ok(attempts >= 2, `a sync-throwing keyed write re-arms (got ${attempts} attempts)`);
     }
-    // A REJECTED keyed write falls back to legacy delivery (04:46), earning the cooldown.
+    // A REJECTED keyed write is AMBIGUOUS (07:52, superseding 04:46): it may have landed,
+    // so no legacy bell beside it -- the outcome stays pending (stamp kept) instead.
     {
         health._reset();
         let attempts = 0; const legacy = [];
         const opts = { upsert: async () => { attempts++; throw new Error('keyed down'); }, legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: resolveLog };
         await silentRun({ id: 9291, user_id: 706, protocol: 'rtmp' }, opts, t0);
         assert.strictEqual(attempts, 1, 'one keyed attempt for the episode');
-        assert.strictEqual(legacy.length, 1, 'a rejected keyed write still tries the legacy alert');
-        await silentRun({ id: 9292, user_id: 706, protocol: 'rtmp' }, opts, t0 + 120000);
-        assert.strictEqual(attempts, 1, 'the delivered legacy alert earns the cooldown');
+        assert.strictEqual(legacy.length, 0, 'no legacy bell on an ambiguous rejection (07:52)');
+        const store9291 = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store9291.warned && store9291.warned[9291], 'the outcome stays pending, warned marker kept');
     }
     // A settle that LANDED false keeps the marker too (04:46): the real helper now
     // reports delivery explicitly, so false means Network did not take the resolve.
@@ -454,6 +455,25 @@ const segments = (from, to, file, t0, stream, notify) => {
         store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
         assert.ok(!(store.pending && store.pending[792]), 'after the window the settle lands and leaves the queue');
         assert.ok(!(store.warned && store.warned[9631]), 'after the window the warned marker clears');
+    }
+    // Adapter 'unknown' while live (07:52): NO legacy bell beside the possibly-landed
+    // keyed row; the outcome stays pending until the stamp ages out.
+    {
+        health._reset();
+        const legacy = [];
+        let settles = 0;
+        const opts = { upsert: async () => 'unknown', legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: async () => { settles++; return true; } };
+        await runSilent({ id: 9641, user_id: 793, protocol: 'rtmp' }, opts);
+        await flush(); await flush();
+        assert.strictEqual(legacy.length, 0, 'no legacy fallback on an unknown outcome');
+        let store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.warned && store.warned[9641], 'the warned marker stays while the outcome is unknown');
+        assert.ok(store.sendPending && store.sendPending[793], 'the send stamp stays (not cleared as a refusal)');
+        health.streamEnded(9641, { resolve: opts.resolve });
+        await flush(); await flush();
+        store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.pending && store.pending[793], 'the end settle stays pending inside the in-flight window');
+        assert.ok(!(store.warned && store.warned[9641]) === false, 'the marker is not discarded on the temporary settle');
     }
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });

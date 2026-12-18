@@ -26,6 +26,7 @@ global.fetch = async (url, opts = {}) => {
     if (u.includes('/internal/notifications/upsert')) {
         if (upsertMode === 'throw') throw new Error('request timed out');
         if (upsertMode === 'refuse') return { ok: false, status: 500, json: async () => ({}) };
+        if (upsertMode === 'refuse400') return { ok: false, status: 400, json: async () => ({}) };
         await held;
     }
     if (u.includes('/internal/notifications/push') && failPush) return { ok: false, status: 500, json: async () => ({}) };
@@ -65,7 +66,9 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
     upsertMode = 'throw';
     assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), 'unknown', 'a timed-out upsert reports unknown, not refused');
     upsertMode = 'refuse';
-    assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), false, 'an answered refusal reports false');
+    assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), 'unknown', 'a 500 after possible commit reports unknown, not refused (07:52)');
+    upsertMode = 'refuse400';
+    assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), false, 'a 4xx refusal reports false');
     upsertMode = 'ok';
     assert.strictEqual(await notify.upsertNotification({ network_user_id: 5, key: 'k', type: 'T', title: 't' }), true, 'a taken upsert reports true');
     global.fetch = realFetch;

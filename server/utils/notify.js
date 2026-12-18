@@ -95,8 +95,12 @@ async function _upsertNotification(payload) {
     // and resurrect the alert the resolve just settled.
     try {
         const r = await _post('/internal/notifications/upsert', { ...body.rest, user_id: body.networkId, service: body.rest.service || 'live' });
-        if (r && !r.ok) console.warn(`[Notify] Upsert failed: ${r.status}`);
-        return Boolean(r && r.ok);   // false = Network answered and refused (definite)
+        if (r && r.ok) return true;
+        if (!r) return false;   // never sent (unconfigured): a definite pre-write refusal
+        console.warn(`[Notify] Upsert failed: ${r.status}`);
+        // A 5xx can follow the commit (07:52): unknown outcome, not a refusal. Only a 4xx
+        // answer is a definite refusal -- the write was rejected before it could land.
+        return r.status >= 500 ? 'unknown' : false;
     } catch (err) {
         // No answer at all (timeout/abort/network): the write may still land server-side.
         // 'unknown' is NOT a refusal (07:42) -- callers must keep the outcome pending
