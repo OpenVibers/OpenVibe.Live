@@ -308,6 +308,19 @@ const server = http.createServer((req, res) => {
             assert.deepStrictEqual(desc991[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
                 [[50, 60, 'Straddle']],
                 'open history row: the finalized VOD duration caps the part (past-60 cues drop)');
+
+            // No finite bound at all (04:08): open history row AND a durationless VOD --
+            // Infinity must not pass as verified timing; nothing publishes.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 500, NULL, 993, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 550, end_sec: 560, label: 'Unbounded', confidence: 0.99 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (993)');
+            const before993 = calls.length;
+            await remote.analyze('vod', { id: 993, status: 'ready', user_id: 7, stream_id: 55, object_id: 'med_desc000000000000000013' });
+            const desc993 = calls.slice(before993).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc993.length, 0, 'no finite positive bound: no descriptions publish');
             db.getTimeline = realGetTimeline;
 
             // Joined recording with a gap (Review 8): part1 event keeps its time, the gap

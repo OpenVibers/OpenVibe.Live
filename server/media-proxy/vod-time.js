@@ -50,6 +50,7 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
     // bypass the finalized VOD's own duration -- a 60 s VOD accepts no cue past 60 s.
     const vodLen = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
     const len = Math.min(part.end != null ? part.end - part.at : Infinity, vodLen);
+    if (!Number.isFinite(len) || !(len > 0)) return []; // no finite bound: expose no cues (04:08)
     // Same half-open bounds as the joined branch (03:27): a start at the part's exact
     // end instant is outside it, and an end past the part clamps to the part end --
     // a direct 60 s part must not accept a 60 s start or return a 70 s end.
@@ -101,7 +102,10 @@ async function clockMapping(vod) {
     // finalized VOD's duration -- an open row on a durationless vod waits, never maps.
     const endBound = part.end != null && Number.isFinite(Number(part.end)) ? Number(part.end) - at : Infinity;
     const vodBound = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
-    return Math.min(endBound, vodBound) > 0 ? { part } : null;
+    // Finite AND positive (04:08): both bounds missing must not pass as a verified
+    // bound -- Infinity > 0 is not timing a publisher may expose cues against.
+    const bound = Math.min(endBound, vodBound);
+    return Number.isFinite(bound) && bound > 0 ? { part } : null;
 }
 
 module.exports = { inVodTime, mappingVerified, clockMapping };
