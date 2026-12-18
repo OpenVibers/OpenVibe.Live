@@ -504,6 +504,8 @@ function applyChatSettings() {
     document.documentElement.classList.toggle('chat-alt-bg', chatSettings.alternateBackground);
     // System messages
     document.documentElement.classList.toggle('chat-hide-system', !chatSettings.showSystemMessages);
+    // Broadcast timeline cards (Task AA)
+    document.documentElement.classList.toggle('chat-hide-stream-events', chatSettings.showStreamEvents === false);
     // Cross-slot chat visibility ("Show All Chats Under This Streamer")
     document.documentElement.classList.toggle('chat-hide-otherslots', chatSettings.showOtherSlotsInStream === false);
     // Compact mode (used by popout and any surface that renders .pc-msgs or .chat-messages)
@@ -1123,11 +1125,17 @@ const _idle = (fn) => (window.requestIdleCallback ? requestIdleCallback(fn, { ti
 function _historyPieces(p, n, first = n) {
     if (!p || !p.data) return [p];
     const t = (m) => { const d = Date.parse(String(m.timestamp || '').replace(' ', 'T')); return isNaN(d) ? 0 : d; };
-    const all = (p.data.messages || []).map((m) => [m, 0]).concat((p.globalMsgs || []).map((m) => [m, 1])).sort((a, b) => t(a[0]) - t(b[0]));
+    const all = (p.data.messages || []).map((m) => [m, 0])
+        .concat((p.globalMsgs || []).map((m) => [m, 1]))
+        .concat((p.data.events || []).map((e) => [e, 2]))
+        .sort((a, b) => t(a[0]) - t(b[0]));
     const out = [];
     for (let end = all.length, k = first; end > 0; end -= k, k = n) {
         const part = all.slice(Math.max(0, end - k), end);
-        out.push({ ...p, data: { ...p.data, messages: part.filter((x) => !x[1]).map((x) => x[0]) }, globalMsgs: part.filter((x) => x[1]).map((x) => x[0]) });
+        out.push({ ...p, data: { ...p.data,
+            messages: part.filter((x) => x[1] === 0).map((x) => x[0]),
+            events: part.filter((x) => x[1] === 2).map((x) => x[0]) },
+            globalMsgs: part.filter((x) => x[1] === 1).map((x) => x[0]) });
     }
     return out.length ? out : [p];
 }
@@ -2200,6 +2208,9 @@ function handleChatMessage(msg) {
             break;
         case 'system':
             addSystemMessage(msg.message || msg.text);
+            break;
+        case 'stream-event':
+            renderStreamEventCard(msg);
             break;
         case 'donation':
             addDonationMessage(msg);
@@ -3545,6 +3556,106 @@ function renderChatEventCard(ev, opts = {}) {
     if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
 }
 
+/* ── Broadcast timeline cards (Task AA) ──────────────────────────
+ * Quiet cards in stream chat when the broadcast changes: device class, orientation, source switch,
+ * or coming back after a drop. Facts come from the studio via OpenVibe.Chat's chat_timeline_events
+ * (scope 'stream'); strings are built from a fixed vocabulary and set with textContent, never markup.
+ * Consecutive events within a minute share one compact card; viewers can hide them with the
+ * persisted "Show stream events" setting (.chat-hide-stream-events). */
+function _streamEvCss() {
+    if (document.getElementById('chat-stream-ev-css')) return;
+    const st = document.createElement('style'); st.id = 'chat-stream-ev-css';
+    st.textContent = `.chat-msg.system.chat-stream-ev,.chat-msg.system.chat-stream-ev *{font-style:normal}
+.chat-stream-ev{container-type:inline-size;flex-shrink:0;display:flex;flex-direction:column;gap:2px;margin:4px 0;padding:4px 9px;border-radius:12px;border:1px solid color-mix(in srgb,var(--accent,#3b82f6) 18%,transparent);background:color-mix(in srgb,var(--accent,#3b82f6) 4%,transparent);color:var(--text-secondary,#a8b3c4);font-size:.78rem;line-height:1.35}
+.chat-stream-ev-row{display:flex;align-items:center;gap:6px;min-width:0}
+.chat-stream-ev-ico{flex:none;font-size:.8rem;line-height:1}
+.chat-stream-ev-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-stream-ev-text b{color:var(--text-primary,#e6edf7);font-weight:650}
+.chat-stream-ev-meta{flex:none;margin-left:auto;padding-left:6px;font-size:.7rem;color:var(--text-muted,#7d8aa0);font-variant-numeric:tabular-nums}
+.chat-stream-ev.chat-msg-new{animation:chatEvIn .32s var(--ov-ease-out,cubic-bezier(.2,.8,.2,1)) both}
+html.chat-hide-stream-events .chat-stream-ev{display:none !important}
+@container (max-width:200px){.chat-stream-ev-meta{display:none}}`;
+    document.head.appendChild(st);
+}
+function _streamEventView(ev) {
+    if (!ev || typeof ev !== 'object') return null;
+    const name = typeof ev.name === 'string' ? ev.name.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    const label = { camera: 'Camera', screen: 'screen share', audio: 'Audio', app: 'App' };
+    switch (ev.kind) {
+        case 'device': {
+            if (ev.device !== 'desktop' && ev.device !== 'phone' && ev.device !== 'tablet') return null;
+            if (ev.device === 'desktop') return { icon: '\u{1F5A5}', text: 'Back on desktop' };
+            const who = name ? `${name} switched to ${ev.device}` : `Switched to ${ev.device}`;
+            const ori = ev.orientation === 'portrait' || ev.orientation === 'landscape' ? ` · ${ev.orientation}` : '';
+            return { icon: ev.device === 'tablet' ? '\u{1F4F2}' : '\u{1F4F1}', text: who + ori };
+        }
+        case 'orientation':
+            if (ev.orientation !== 'portrait' && ev.orientation !== 'landscape') return null;
+            return { icon: '\u{1F504}', text: name ? `${name} · now ${ev.orientation}` : `Now ${ev.orientation}` };
+        case 'source': {
+            if (!Object.hasOwn(label, ev.from_source) || !Object.hasOwn(label, ev.to_source)) return null;
+            return { icon: '\u{1F3A5}', text: `${label[ev.from_source]} → ${label[ev.to_source]}` };
+        }
+        case 'reconnect': {
+            const s = Math.max(1, Math.round(Number(ev.gap_s) || 0));
+            if (!s) return null;
+            return { icon: '\u{21A9}', text: `Back after ${s} s` };
+        }
+        default: return null;
+    }
+}
+function renderStreamEventCard(ev, opts = {}) {
+    const view = _streamEventView(ev);
+    if (!view) return;
+    const { messages: container } = getChatEl();
+    if (!container) return;
+    _streamEvCss();
+    const id = ev.id != null ? String(ev.id) : '';
+    if (id && container.querySelector(`[data-stream-ev-id="${CSS.escape(id)}"]`)) return;
+    const when = ev.timestamp ? _parseMsgTime(ev.timestamp) : new Date();
+    const at = when instanceof Date && !isNaN(when) ? when.getTime() : Date.now();
+    const showTime = !!chatSettings.showTimestamps || !!opts.isGlobal;
+    const timeText = () => { const d = new Date(at); const o = chatSettings.timestampFormat === '24h' ? { hour: 'numeric', minute: '2-digit', hour12: false } : { hour: 'numeric', minute: '2-digit' }; try { return ovDateText(d, [], o); } catch { return d.toLocaleTimeString([], o); } };
+    const last = container.lastElementChild;
+    let card = null;
+    if (last && last.classList && last.classList.contains('chat-stream-ev')) {
+        const lastAt = Number(last.dataset.lastAt || 0);
+        const rows = last.querySelectorAll('.chat-stream-ev-row').length;
+        if (last.querySelector('[data-stream-ev-id]') && Math.abs(at - lastAt) <= 60000 && rows < 6) card = last;
+    }
+    const makeRow = () => {
+        const row = document.createElement('div');
+        row.className = 'chat-stream-ev-row';
+        row.setAttribute('role', 'listitem');
+        if (id) row.dataset.streamEvId = id;
+        const ico = document.createElement('span'); ico.className = 'chat-stream-ev-ico'; ico.setAttribute('aria-hidden', 'true'); ico.textContent = view.icon;
+        const txt = document.createElement('span'); txt.className = 'chat-stream-ev-text'; txt.textContent = view.text;
+        row.append(ico, txt);
+        if (showTime) { const meta = document.createElement('time'); meta.className = 'chat-stream-ev-meta'; meta.textContent = timeText(); if (when instanceof Date && !isNaN(when)) meta.dateTime = when.toISOString(); row.appendChild(meta); }
+        return row;
+    };
+    if (card) {
+        card.appendChild(makeRow());
+        card.dataset.lastAt = String(at);
+    } else {
+        card = document.createElement('div');
+        card.className = 'chat-msg system chat-stream-ev';
+        card.setAttribute('role', 'list');
+        card.setAttribute('aria-label', 'Stream events');
+        card.dataset.lastAt = String(at);
+        if (!_loadingHistory) card.classList.add('chat-msg-new');
+        card.appendChild(makeRow());
+        container.appendChild(card);
+    }
+    if (!_loadingHistory) {
+        if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
+        if (chatSettings.showStreamEvents !== false && typeof queueFullscreenChatEntry === 'function') queueFullscreenChatEntry({ kind: 'system', html: `<div class="fullscreen-chat-text">${esc(view.text)}</div>` });
+    }
+    if (chatSettings.autoScroll) {
+        if (_loadingHistory) scrollChatToBottom(); else { scrollChat(); if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp(); }
+    }
+}
+
 /* ── Deploy notices ─────────────────────────────────────────────
  * One card for a run of deploys: "🚀 5 updates shipped", the time range, the commit subjects (each
  * listed once), a link to the full notes. Rendered from data (metadata.kind === 'deploy'), so times
@@ -4353,11 +4464,13 @@ function _renderChatHistoryData(data, globalMsgs = []) {
     }
 
     // Interleave by timestamp so the reloaded timeline reads chronologically.
-    const combined = msgs.map(m => ({ m, cf: false })).concat(cross.map(m => ({ m, cf: true })));
-    const tOf = (x) => { const d = Date.parse(String(x.m.timestamp || '').replace(' ', 'T')); return isNaN(d) ? 0 : d; };
+    const evs = (data.events || []).map((ev) => ({ ev, m: { __streamEvent: ev, timestamp: ev.timestamp } }));
+    const combined = msgs.map(m => ({ m, cf: false })).concat(cross.map(m => ({ m, cf: true }))).concat(evs);
+    const tOf = (x) => { const d = Date.parse(String(x.m && x.m.timestamp || '').replace(' ', 'T')); return isNaN(d) ? 0 : d; };
     combined.sort((a, b) => tOf(a) - tOf(b));
 
     for (const it of combined) {
+        if (it.ev) { renderStreamEventCard(it.ev, { isGlobal: !!chatSettings.showTimestamps }); continue; }
         if (it.cf) {
             // Global's copy of a go-live / recording / Rundown notice is the same card as the channel's (one per key)
             const ev = _chatEventOf(it.m);
@@ -6552,6 +6665,10 @@ function buildSettingsPanelHTML() {
             <label class="csp-row">
                 <span>Show System Messages</span>
                 <input type="checkbox" data-setting="showSystemMessages" onchange="onChatSettingChange(this)">
+            </label>
+            <label class="csp-row">
+                <span>Show stream events</span>
+                <input type="checkbox" data-setting="showStreamEvents" onchange="onChatSettingChange(this)">
             </label>
             <label class="csp-row">
                 <span>Highlight @Mentions</span>
