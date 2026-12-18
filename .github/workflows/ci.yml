@@ -12,6 +12,31 @@ jobs:
     with:
       syntax-dirs: server scripts public/js
       contracts-service: live
+  # Required execution for the real DVR hover proof on every PR: no missing-browser skip.
+  dvr-frames-chrome:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.1
+          cache: npm
+      - id: chrome
+        uses: browser-actions/setup-chrome@v2
+        with:
+          chrome-version: 159.0.8154.112
+          install-dependencies: true
+      - run: npm ci --no-audit --no-fund
+      - name: Real Chrome DVR frame and authority fixture
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          OV_REQUIRE_BROWSER: '1'
+        run: |
+          "$CHROME_BIN" --version
+          openssl version
+          node test/live-dvr-frame-index-chrome.test.js
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@7c966dc32fe1177520c6f495839c481c11ca3c8d

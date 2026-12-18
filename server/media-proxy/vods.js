@@ -324,7 +324,24 @@ router.get('/stream/:streamId/live', optionalAuth, async (req, res) => {
     }
 });
 
+// The current ID comes only from Media's exact public physical-VOD projection,
+// never a stale VOD DTO, an alias, or a parent recording clock.
+async function publicLiveFramesUrl(vod, requestedId) {
+    if (vod.app_id !== 'live' || vod.visibility !== 'public' || vod.audience !== 'public'
+        || vod.audio_only || vod.clips_only || !Number.isSafeInteger(vod.id) || vod.id !== Number(requestedId)) return null;
+    try {
+        const object = await media.getPublicVodFrameIdentity(vod.id);
+        if (!object) return null;
+        const url = new URL(media.vodTimelineUrl(object));
+        if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
+            || url.pathname !== `/v1/timelines/${object}`) return null;
+        return url.href; // Media still rechecks access for the public index and every image.
+    } catch { return null; } // Optional discovery never affects ordinary DVR playback.
+}
+
 router.get('/:id/live-info', optionalAuth, async (req, res) => {
+    const framesEnabled = process.env.LIVE_DVR_FRAMES_ENABLED === '1' && media.MEDIA_APP_ID === 'live' && !require('../drill').enabled;
+    if (framesEnabled) res.set('Cache-Control', 'private, no-store');
     try {
         const vod = await loadVisibleVod(req, res, req.params.id);
         if (!vod) return;
@@ -344,9 +361,8 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
             // no copy of the recording per pass. Public and unlisted only: an HLS player sends no credentials.
             dvr_hls: recording && /\.mp4$/i.test(String(vod.file_path || '')) && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private'
                 ? media.vodDvrPlaylistUrl(vod.id) : null,
-            // Hover-preview frames index (M24): only when Media's row names the object (the endpoint lands with D15).
-            frames_url: recording && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(vod.object_id || '')) && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private'
-                ? media.vodTimelineUrl(vod.object_id) : null,
+            // No private/unlisted discovery: the player fetches the public index without credentials.
+            frames_url: framesEnabled && recording ? await publicLiveFramesUrl(vod, req.params.id) : null,
         });
     } catch (err) {
         mediaErr(res, err, 'Failed to get live info');

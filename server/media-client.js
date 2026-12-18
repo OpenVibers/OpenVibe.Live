@@ -298,7 +298,7 @@ async function request(method, apiPath, opts = {}) {
  * Core request helper. `body` may be a plain object (JSON) or FormData (multipart).
  * Returns parsed JSON (or null for empty responses). Throws MediaApiError on !ok.
  */
-async function requestNow(method, apiPath, { body, query, actingUser, headers = {}, timeoutMs = 30000, signal, base = API_BASE } = {}) {
+async function requestNow(method, apiPath, { body, query, actingUser, headers = {}, timeoutMs = 30000, signal, base = API_BASE, withMeta = false, redirect } = {}) {
     const canceled = () => new MediaApiError(`Media request canceled (${method} ${apiPath})`, 0, null);
     if (signal?.aborted) throw canceled();
     let cancelAuth;
@@ -320,6 +320,7 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
     const opts = {
         method,
         headers: { Accept: 'application/json', ...auth, ...headers },
+        ...(redirect ? { redirect } : {}),
     };
     if (body !== undefined && body !== null) {
         if (typeof FormData !== 'undefined' && body instanceof FormData) {
@@ -361,7 +362,7 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
         const msg = (json && (json.error || json.message)) || `Media API ${res.status} on ${method} ${apiPath}`;
         throw new MediaApiError(msg, res.status, json);
     }
-    return json;
+    return withMeta ? { body: json, headers: res.headers } : json;
 }
 
 /** Build a FormData with a file part + extra fields. `file` = Buffer | {buffer, filename, contentType}. */
@@ -456,6 +457,29 @@ async function transcriptAccess(objects, { authorization = null, viewer = null, 
 
 async function getVod(vodId, opts = {}) {
     return await request('GET', `/vods/${vodId}`, opts);
+}
+
+// Read-time Media projection of a public physical VOD. Coalesce concurrent requests
+// only; never cache a successful authorization after its promise settles.
+const activeFrameReads = new Map();
+function getPublicVodFrameIdentity(vodId) {
+    const id = Number(vodId);
+    if (MEDIA_APP_ID !== 'live' || !Number.isSafeInteger(id) || id < 1) return Promise.resolve(null);
+    const shared = activeFrameReads.get(id);
+    if (shared) return shared;
+    if (activeFrameReads.size >= 128) return Promise.resolve(null);
+    const read = request('GET', `/vods/${id}`, {
+        query: { fresh: 1, frames: 1 }, withMeta: true, redirect: 'error', timeoutMs: 2000, signal: AbortSignal.timeout(2000),
+    }).then(({ body, headers }) => {
+        // Older Media may ignore both parameters. Require proof of its frame
+        // response even if an older body happened to contain object_id.
+        if (headers.get('x-ov-fresh-read') !== '1' || !/(?:^|,\s*)no-store(?:$|,)/i.test(headers.get('cache-control') || '')
+            || body?.id !== id || body.is_recording !== true || body.visibility !== 'public'
+            || typeof body.object_id !== 'string' || !UTC_TIMELINE_OBJECT_ID.test(body.object_id)) return null;
+        return body.object_id;
+    }).catch(() => null).finally(() => activeFrameReads.delete(id));
+    activeFrameReads.set(id, read);
+    return read;
 }
 
 /**
@@ -781,7 +805,7 @@ module.exports = {
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
-    transcriptAccess, getVod, listVods, wholeVideo, updateVod, deleteVod,
+    transcriptAccess, getVod, getPublicVodFrameIdentity, listVods, wholeVideo, updateVod, deleteVod,
     // recordings
     putRecording, getRecording, closeRecording,
     // clips
