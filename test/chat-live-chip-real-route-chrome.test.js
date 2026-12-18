@@ -13,15 +13,23 @@ if (!h.findChrome()) throw new Error('Chrome is required for chat-live-chip-real
         browser = await h.launch({ tmpDir: dir });
         srv = await crawl.boot(tmp);
         const page = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+        // Seed a real chat message over the app's chat WebSocket: the app renders the live chip
+        // itself; the test never builds chip markup or calls hopToStreamSlot directly.
+        const seed = `(() => { const Native = window.WebSocket; function W(url) { if (!/\\/ws\\/chat/.test(String(url))) return new Native(url); const self = this; self.url = url; self.readyState = 0; setTimeout(() => { self.readyState = 1; if (self.onopen) self.onopen({}); setTimeout(() => { if (self.onmessage) self.onmessage({ data: JSON.stringify({ type: 'chat', id: 9001, user_id: 2, username: 'alex', display_name: 'Alex', message: 'hello from the channel', stream_channel: 'alex', stream_username: 'alex', source_stream_title: 'Alex · ai mission control', source_slug: 'irl', source_is_live: true }) }); }, 400); }, 20); } W.prototype.send = function () {}; W.prototype.close = function () { this.readyState = 3; if (this.onclose) this.onclose({}); }; window.WebSocket = W; })();`;
+        await page.send('Page.addScriptToEvaluateOnNewDocument', { source: seed });
         await page.goto(srv.base + '/chat', { maxMs: 20000 });
         await page.evaluate('new Promise(r=>setTimeout(r,1200))');
         const ready = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length,handler:typeof hopToStreamSlot})`));
         assert.strictEqual(ready.path, '/chat');
         assert.strictEqual(ready.navbars, 1, 'the real /chat page has one navbar');
         assert.strictEqual(ready.handler, 'function', 'the real chat handler is loaded');
-        // Seed the live chip into the real chat DOM, then tap it.
-        await page.evaluate(`(() => { const chip=document.createElement('button'); chip.id='seeded-live-chip'; chip.type='button'; chip.dataset.channel='alex'; chip.dataset.ref='irl'; chip.textContent='● Alex · ai mission control'; chip.addEventListener('click', () => hopToStreamSlot(chip)); document.body.appendChild(chip); })()`);
-        await page.evaluate("document.getElementById('seeded-live-chip').click()");
+        await page.evaluate('initChat(null)');
+        await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=() => { const chip=document.querySelector('.chat-stream-badge-live'); if (chip) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the app never rendered a live chip')); setTimeout(wait,50); }; wait(); })`);
+        const chip = JSON.parse(await page.evaluate(`(() => { const c=document.querySelector('.chat-stream-badge-live'); return JSON.stringify({text:c.textContent,channel:c.dataset.channel,ref:c.dataset.ref}); })()`));
+        assert.strictEqual(chip.channel, 'alex');
+        assert.strictEqual(chip.ref, 'irl');
+        assert.match(chip.text, /Alex/);
+        await page.evaluate("document.querySelector('.chat-stream-badge-live').click()");
         await page.evaluate('new Promise(r=>setTimeout(r,1200))');
         const after = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length,main:document.querySelectorAll('main').length})`));
         assert.strictEqual(after.path, '/@alex/irl', 'the chip goes to the channel page');
