@@ -347,18 +347,21 @@ function _renderHeroStats(stats) {
     const trend = Array.isArray(stats.viewerTrend) ? stats.viewerTrend : [];
     if (trend.length >= 2 && trend.some(t => (t.viewers || 0) > 0)) {
         const max = Math.max(...trend.map(t => t.viewers || 0), 1);
+        const aiPeak = Math.max(0, ...trend.map(t => Number(t.ai_viewers) || 0));
+        const aiNow = Math.max(0, Number(trend[trend.length - 1].ai_viewers) || 0);
+        const aiNote = aiPeak > 0 ? ` · includes up to ${aiPeak} AI viewers` : '';
         const W = 220, H = 34;
         const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
         const line = xy.map(p => p.join(',')).join(' ');
         const area = `M0,${H} L${xy.map(p => p.join(',')).join(' L')} L${W},${H} Z`;
-        const tip = { label: 'Viewers, last 24 hours', title: `People watching over the last 24 hours, sampled every 5 minutes · peak ${max}`, metric: 'viewersNow' };
+        const tip = { label: 'Viewers, last 24 hours', title: `Viewers watching over the last 24 hours, sampled every 5 minutes · peak ${max}${aiNote}`, metric: 'viewersNow' };
         now.push({
             spark: true,
-            html: `<div class="hero-stat hero-stat--spark hero-stat--clickable" data-metric="viewersNow" data-days="1" data-tip="${esc(JSON.stringify(tip))}" role="button" tabindex="0" aria-label="Viewers over the last 24 hours, peak ${max} — show over time">
+            html: `<div class="hero-stat hero-stat--spark hero-stat--clickable" data-metric="viewersNow" data-days="1" data-tip="${esc(JSON.stringify(tip))}" role="button" tabindex="0" aria-label="Viewers over the last 24 hours, peak ${max}${aiPeak > 0 ? `, includes up to ${aiPeak} AI viewers` : ''} — show over time">
                 <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
                     <path d="${area}" class="hero-spark-area"/>
                     <polyline points="${line}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-                </svg><span class="hero-stat-label">Viewers · 24h · peak ${max}</span></div>`,
+                </svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`,
         });
     }
     groups.push({ kicker: 'Right now', icon: 'fa-bolt', rows: now });

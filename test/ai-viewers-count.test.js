@@ -122,6 +122,9 @@ const path = require('path');
     assert.match(read('public/js/home-featured.js'), /hf-ai/, 'featured card shows · N AI');
     assert.match(read('public/kiosk.html'), /watching\$\{ai>0\?/, 'kiosk cards show · N AI');
     assert.match(read('public/js/channel-embed.js'), /aiViewers/, 'embed state carries the AI viewers');
+    assert.match(read('public/obs/viewers.html'), /· \$\{fmt\(ai\)\} AI/, 'OBS overlay shows the AI breakdown visibly');
+    assert.match(read('public/js/app-home.js'), /includes up to \$\{aiPeak\} AI viewers/, 'home 24h chart names the AI viewers');
+    assert.ok(!/People watching over the last/.test(read('public/js/app-home.js')), 'home 24h chart no longer calls the AI-inclusive total people watching');
     assert.match(read('server/menu-card.js'), /ai_viewer_count/, 'menu card shows watching · N AI');
     assert.match(read('server/home/digest.js'), /ai_viewer_count/, 'digest shows · N AI');
 
@@ -142,34 +145,46 @@ const path = require('path');
     poster.log = async () => {};
     engine._scheduleTick = () => {};
     engine._fold = async () => {};
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at) OVERRIDING SYSTEM VALUE VALUES (9501, 950, ?, 'AI viewers second slot', 'irl', 'rtmp', 1, 2, ov_now()) ON CONFLICT (id) DO NOTHING`).run(ch.id);
     const bots = Array.from({ length: 13 }, (_, i) => ({ username: `bot${i + 1}` }));
-    const worker = {
-        streamId: 9500, userId: 950, stream: { id: 9500, is_live: 1 }, bots,
+    const mkWorker = (streamId, list) => ({
+        streamId, userId: 950, stream: { id: streamId, is_live: 1 }, bots: list,
         settings: { runtime: { paused: false, muted: [] } }, paused: false, stopped: false, stable: null, mode: 'normal',
         scheduler: { clear() {}, stop() {}, pending() { return 0; }, botShare() { return 0; }, linesLastMinute() { return 0; } },
         stats: { lines: 0, ticks: 0, skips: 0, cost: 0 }, foldTimer: null, tickTimer: null, intents: [],
-    };
-    engine.workers.set(9500, worker);
+    });
+    const worker = mkWorker(9500, bots);
+    const worker2 = mkWorker(9501, bots.slice(0, 4));
+    engine.workers.set(9500, worker);      // first in the map, not the stream a command may name
+    engine.workers.set(9501, worker2);
     await engine._syncAiViewerCount(worker);
+    await engine._syncAiViewerCount(worker2);
     assert.strictEqual(engine.activeViewerCount(9500), 13, 'active: every roster slot counts');
+    assert.strictEqual(engine.activeViewerCount(9501), 4, 'the second live slot has its own active count');
     row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
     assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [13, 13], 'active count saved and peak recorded');
-    await engine.onModCommand(950, 9500, ['pause'], {});
-    assert.strictEqual(engine.activeViewerCount(9500), 0, 'paused: roster slots are not active');
+    // Pause names the second stream (the requested stream), not merely the first worker in the map.
+    await engine.onModCommand(950, 9501, ['pause'], {});
+    assert.strictEqual(engine.activeViewerCount(9501), 0, 'paused: the requested stream is not active');
+    assert.strictEqual(engine.activeViewerCount(9500), 0, 'the channel-wide pause reaches every live slot');
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9501');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 4], 'paused clears the requested stream count, keeping its peak');
     row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
-    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 13], 'paused clears the live AI count, keeping its peak');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 13], 'paused clears the other stream count, keeping its peak');
     await engine.onModCommand(950, 9500, ['resume'], {});
     assert.strictEqual(engine.activeViewerCount(9500), 13, 'resumed: all active again');
-    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
-    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [13, 13], 'resumed count saved again');
-    await engine.onModCommand(950, 9500, ['mute', '@bot1'], {});
-    assert.strictEqual(engine.activeViewerCount(9500), 12, 'a muted roster slot is not active');
-    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9500');
-    assert.strictEqual(Number(row.ai_viewer_count), 12, 'muted slot updates the saved count');
-    await engine.onModCommand(950, 9500, ['unmute', '@bot1'], {});
-    assert.strictEqual(engine.activeViewerCount(9500), 13);
+    assert.strictEqual(engine.activeViewerCount(9501), 4, 'both live slots active again');
+    await engine.onModCommand(950, 9501, ['mute', '@bot1'], {});
+    assert.strictEqual(engine.activeViewerCount(9501), 3, 'a muted roster slot is not active');
+    assert.strictEqual(engine.activeViewerCount(9500), 12, 'mute is channel-wide too');
+    await engine.onModCommand(950, 9501, ['unmute', '@bot1'], {});
+    assert.strictEqual(engine.activeViewerCount(9501), 4);
+    await engine.stopForStream(9501);
+    assert.strictEqual(engine.activeViewerCount(9501), 0, 'stopped: no worker, no active AI viewers');
+    assert.strictEqual(engine.activeViewerCount(9500), 13, 'stopping one slot leaves the other active');
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9501');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 4], 'stopped clears the live count and keeps the AI peak');
     await engine.stopForStream(9500);
-    assert.strictEqual(engine.activeViewerCount(9500), 0, 'stopped: no worker, no active AI viewers');
     row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
     assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [0, 13], 'stopped clears the live count and keeps the AI peak');
     settingsMod.getSettings = origSettings.get; settingsMod.updateSettings = origSettings.update;

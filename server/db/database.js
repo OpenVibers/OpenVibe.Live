@@ -1719,7 +1719,7 @@ async function getConcurrencyBaseline() {
 }
 
 async function getViewerTrend(hours = 24, maxPoints = 48) {
-    const rows = await all(`SELECT extract(epoch FROM ov_ts(sampled_at))::bigint::text AS t, viewers, live_streams FROM viewer_samples
+    const rows = await all(`SELECT extract(epoch FROM ov_ts(sampled_at))::bigint::text AS t, viewers, COALESCE(ai_viewers, 0) AS ai_viewers, live_streams FROM viewer_samples
         WHERE sampled_at >= datetime('now', ?) ORDER BY sampled_at ASC`, [`-${Math.max(1, hours)} hours`]) || [];
     if (rows.length <= maxPoints) return rows;
     const step = rows.length / maxPoints;

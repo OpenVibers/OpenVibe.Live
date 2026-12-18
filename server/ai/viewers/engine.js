@@ -219,10 +219,20 @@ class AiViewersEngineV3 {
     // ── Mod commands: /ai … or !ai … ─────────────────────────
     async onModCommand(channelUserId, streamId, args = [], { by = null } = {}) {
         const [cmd, ...rest] = (args || []).map(a => String(a || '').trim()).filter(Boolean);
-        const w = this.workerForUser(channelUserId);
+        const workerList = [...this.workers.values()].filter((x) => Number(x.userId) === Number(channelUserId));
+        const w = streamId != null ? (this.workers.get(Number(streamId)) || null) : this.workerForUser(channelUserId);
         const settings = await settingsMod.getSettings(channelUserId);
         const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
-        const save = async () => { await settingsMod.updateSettings(channelUserId, { runtime }); if (w) { w.settings = await settingsMod.getSettings(channelUserId); w.paused = runtime.paused; w.stable = null; await this._syncAiViewerCount(w); } };
+        const save = async () => {
+            await settingsMod.updateSettings(channelUserId, { runtime });
+            const fresh = await settingsMod.getSettings(channelUserId);
+            // The runtime settings are the channel's: update every running worker of this channel, including the one
+            // for the requested stream (a two-stream channel has one worker per live stream).
+            for (const x of workerList.length ? workerList : (w ? [w] : [])) {
+                x.settings = fresh; x.paused = runtime.paused; x.stable = null;
+                await this._syncAiViewerCount(x);
+            }
+        };
         switch ((cmd || 'status').toLowerCase()) {
             case 'pause': runtime.paused = true; await save(); if (w) { w.scheduler.clear(); await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` }); } return 'AI viewers paused.';
             case 'resume': runtime.paused = false; await save(); if (w) { await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` }); this._scheduleTick(w, 3000); } return 'AI viewers resumed.';
