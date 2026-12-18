@@ -708,9 +708,14 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 try {
                     const freshOpts = { headers: { 'x-ov-fresh-read': '1' }, signal: ctl.signal };
                     const fresh = await media.getVod(vod.id, freshOpts).catch(() => null);
+                    // Equivalent source fields only: Media's detail carries its content
+                    // revision and the part's own duration, never Live's stream start
+                    // (that comes from Live's stream row on the presented vod). Compare
+                    // stream_started_at only when the fresh read actually carries it.
                     const sameSnapshot = !!fresh
                         && fresh.content_revision === vod.content_revision
-                        && String(fresh.stream_started_at ?? '') === String(vod.stream_started_at ?? '');
+                        && Number(fresh.duration_seconds) === Number(vod.part_duration_seconds ?? vod.duration_seconds)
+                        && (fresh.stream_started_at == null || String(fresh.stream_started_at) === String(vod.stream_started_at ?? ''));
                     if (sameSnapshot) {
                         const stampVod = { ...vod, content_revision: fresh.content_revision };
                         const partStamps = new Map();
