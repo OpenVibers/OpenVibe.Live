@@ -361,13 +361,20 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     // have re-cached in between. The normal path keeps effective() as before.
     let eff;
     if (fresh && recheck && recheck.audience != null) {
+        // ownAudience returns the audience STRING (06:36). Apply the episode owner's
+        // rule to the validated snapshot: stricter wins, and restricted lists
+        // intersect -- exactly as effective() composes the noted state.
         const own = await visibility.ownAudience(id);
-        const rank = { public: 0, link: 1, private: 2 };
-        const audience = (own.audience === 'people' || recheck.audience === 'people')
-            ? (own.audience === 'people' && recheck.audience === 'people' ? 'people' : 'private')
-            : (rank[own.audience] >= rank[recheck.audience] ? own.audience : recheck.audience);
-        eff = { audience, members: recheck.members || [], member_count: (recheck.members || []).length,
-            following_vod: audience !== own.audience, vod: recheck.audience };
+        const audience = visibility.stricter(own, recheck.audience);
+        let members = [];
+        if (audience === 'people') {
+            const ownList = own === 'people' ? await visibility.memberSubjects(id) : null;
+            const vodList = recheck.audience === 'people'
+                ? (recheck.members || []).map((m) => String(m && m.id ? m.id : m)).filter(Boolean) : null;
+            members = ownList && vodList ? ownList.filter((x) => vodList.includes(x)) : (vodList || ownList || []);
+        }
+        eff = { audience, members, member_count: members.length,
+            following_vod: audience !== own, vod: recheck.audience };
     } else {
         eff = await visibility.effective(id);
     }

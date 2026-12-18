@@ -162,7 +162,7 @@ async function recheck(streamId, { fresh = false } = {}) {
     // the bypass path -- a warmed public answer must not outlive a revocation. The
     // answer still refreshes the cache and the noted visibility below.
     const hit = _rechecked.get(id);
-    if (!fresh && hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null };
+    if (!fresh && hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null, members: hit.members || [] };
     const vodId = await vodIdFor(id);
     if (!vodId) return null;
     let audience = null, members = null, watchId = null;
@@ -176,9 +176,12 @@ async function recheck(streamId, { fresh = false } = {}) {
         if (vod && /^[A-Za-z0-9_-]{11}$/.test(String(vod.watch_id || ''))) watchId = String(vod.watch_id);
     } catch { /* Media unreachable: the last thing we heard stays */ }
     if (!audience && !watchId) return null;
-    _rechecked.set(id, { at: Date.now(), audience, watchId });
+    _rechecked.set(id, { at: Date.now(), audience, watchId, members: members || [] });
     if (audience) await noteVodVisibility(id, audience, members);
-    return { audience, watchId };
+    // The validated snapshot (06:36): audience AND membership from this one Media
+    // answer, so a fresh access decision never pairs one read's audience with
+    // another read's member list.
+    return { audience, watchId, members: members || [] };
 }
 
 /** Forget the cached re-check (a visibility change Live applied itself). */

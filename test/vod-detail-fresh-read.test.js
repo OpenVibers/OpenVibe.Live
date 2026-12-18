@@ -156,6 +156,14 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(JSON.parse(r.body).episode.audience, 'link', 'the unrecognized value does not overwrite the last heard audience');
     assert.ok(!r.headers['x-ov-fresh-read'], 'an unrecognized audience emits no freshness proof');
     delete vodBacking.audience; vodBacking.visibility = 'public'; vodBacking.is_public = 1;
+    // The episode's own audience rule applies to the fresh snapshot (06:36):
+    // ownAudience is a string, and own Private must win over a public recording.
+    await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(epStream)]);
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.18');
+    assert.strictEqual(r.status, 404, 'own Private wins over the fresh public recording for a guest');
+    await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(epStream)]);
+    r = await get(`/api/rundown/e/${epStream}?fresh=1`, '203.0.113.19');
+    assert.strictEqual(r.status, 200, 'without the own share row the fresh public episode serves again');
 
     server.close();
     console.log('vod-detail-fresh-read: authority reads bypass the shared cache, record no view, visibility unchanged');
