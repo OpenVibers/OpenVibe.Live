@@ -173,15 +173,6 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .streamer-group-stream.is-live .streamer-group-stream-thumb { box-shadow: 0 0 0 2px #ef4444; border-radius: 8px; }
 .streamer-group-stream-title { font-size: 0.88rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .streamer-group-stream-time { font-size: 0.75rem; }
-.hero-rotate {
-    display: inline-block;
-    opacity: 0;
-    transform: translateY(6px);
-    transition: opacity var(--ov-dur-3, 0.35s) var(--ov-ease-out, ease), transform var(--ov-dur-3, 0.35s) var(--ov-ease-out, ease);
-    color: var(--accent);
-    font-weight: 650;
-    white-space: nowrap;
-}
 .hero-float-title { font-size: .75rem; font-weight: 650; color: #fff; line-height: 1.2; overflow: hidden;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; text-shadow: 0 1px 3px rgba(0,0,0,0.8); }
 .hero-float-badge {
@@ -659,14 +650,36 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 @media (max-width: 640px) {
     .hero-stats { min-height: 182px; }
 }
-.hero-rotate-wrap { display: inline; }
 .hero-tagline { text-wrap: balance; overflow-wrap: break-word; }
+/* 12-18 (the owner: "Update and expand beyond Live"): what else OpenVibe is, under the go-live promise. Each word is its
+   own site in its own colour (the network home's words, the same order); Live is marked as the one you are on. */
+.hero-net {
+    display: flex; flex-wrap: wrap; justify-content: center; align-items: baseline; gap: 2px 13px;
+    margin: 8px auto 2px; max-width: 660px;
+    font-size: clamp(0.98rem, 1.6vw, 1.1rem); font-weight: 760; letter-spacing: .01em; line-height: 1.55;
+}
+.hero-net a, .hero-net b {
+    color: color-mix(in oklab, var(--c) 78%, #fff); text-decoration: none; border-radius: 6px; padding: 2px 1px;
+    background: none;   /* not the site's gradient link underline: only Live, the page you are on, is underlined */
+    text-shadow: 0 1px 12px rgba(0, 0, 0, .55);
+    transition: color var(--ov-dur-2, .2s) var(--ov-ease-out, ease), transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease);
+}
+.hero-net a:hover { color: var(--c); transform: translateY(calc(-1px * var(--ov-move, 1))); }
+.hero-net a:focus-visible { outline: 2px solid var(--c); outline-offset: 2px; }
+.hero-net .hn-here { position: relative; color: var(--c); }
+.hero-net .hn-here::before {
+    content: ""; position: absolute; left: 1px; right: 6px; bottom: 0; height: 2px; border-radius: 2px;
+    background: var(--c); box-shadow: 0 0 10px var(--c);
+}
+.hero-net .hn-more {
+    padding: 1px 11px; border-radius: 999px; color: #fff; text-shadow: none; font-weight: 800;
+    background: linear-gradient(90deg, #8b5cf6, #ff4d6d);
+    box-shadow: 0 4px 16px -6px #ff4d6d;
+}
+@media (pointer: coarse) { .hero-net a, .hero-net b { padding: 7px 1px; } }
+@media (max-width: 760px) { .hero-net { gap: 0 11px; max-width: 23rem; font-size: 1rem; margin-top: 10px; } }
 @media (max-width: 760px) {
     .hero-tagline { font-size: clamp(1.15rem, 6vw, 1.7rem); line-height: 1.25; }
-    /* Its own box on phones too, wrapping inside the line (2026-11-19): as display:inline every new word was a new paint
-       of the tagline's text, and with the glow's shadow it outgrew the first paint, so the browser called the 3rd or
-       6th second the largest paint (lab: LCP 4.6 s at 390, 0.8 s as its own box; field p95 4.9 s on phones). */
-    .hero-rotate { display: inline-block; white-space: normal; max-width: 100%; }
 }
 .hero-stats { margin-bottom: 8px; }
 @media (max-width: 380px) { .hero-stats { min-height: 224px; } }

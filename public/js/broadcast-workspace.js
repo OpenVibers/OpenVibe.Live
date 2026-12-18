@@ -4262,6 +4262,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
             api(`/restream/destinations?managed_stream_id=${managedStreamId}`),
             api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`).catch(() => null),
             api('/restream/places').catch(() => null),
+            _wsLoadOAuthStatus(),
         ]);
         _wsRestreamDests = data.destinations || [];
         _wsSlotRsIntegration = (rsData && rsData.exists) ? rsData.integration : null;
@@ -4334,6 +4335,14 @@ function _wsRenderRestreamList(container) {
                 <span>Paused after repeated failures.</span>
                 <button class="btn btn-small btn-outline" onclick="_wsRetryRestreamDest(${d.id})">Try now</button>
             </div>`) : '';
+        const oauthSt = (_wsOAuthStatus && _wsOAuthStatus[d.platform]) || null;
+        // Retry is per linked slot: only a destination this link owns and that has no key yet shows it; manual rows never do.
+        const linkedNeedsKey = !!(d.platform === 'youtube' && d.connection_id != null && !d.has_key);
+        const liveBanner = (linkedNeedsKey && oauthSt && oauthSt.connected) ? `
+            <div class="bc-ws-restream-cooldown" style="background:rgba(255,193,7,0.08);border-color:rgba(255,193,7,0.35)">
+                <span><i class="fa-solid fa-triangle-exclamation"></i> ${esc(oauthSt.live_message || (oauthSt.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</span>
+                <button class="btn btn-small btn-primary" onclick="_wsRetryPlatform('${d.platform}', ${d.id})"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+            </div>` : '';
         return `
         <div class="bc-ws-restream-card${statusClass}${coolMs > 0 ? ' cooling' : ''}" data-restreamid="${d.id}">
             <div class="bc-ws-restream-card-hd">
@@ -4360,7 +4369,7 @@ function _wsRenderRestreamList(container) {
                 <span class="muted" style="font-size:0.78rem">${esc(d.server_url || '')} · ${d.transport === 'srt' ? 'Stream ID' : 'Key'}: ****${esc(d.stream_key ? d.stream_key.slice(-4) : '')}</span>
                 <span class="muted" style="font-size:0.78rem">${d.transport === 'srt' ? `SRT · ${d.srt_latency_ms || 120} ms latency${d.has_srt_passphrase ? ' · encrypted' : ''} · ` : ''}Quality: ${esc(d.quality_preset || 'auto')}${d.custom_encoder_preset ? ` · ${esc(d.custom_encoder_preset)}` : ''}</span>
             </div>
-            ${coolBanner}
+            ${coolBanner}${liveBanner}
         </div>`;
     }).join('');
 }
@@ -4545,6 +4554,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     if (document.getElementById('ws-rs-platform')) return false;
     const isRsEdit = !!existing?.__rs;
     if (isRsEdit) existing = null; // RS config comes from _wsSlotRsIntegration, not a destination row
+    _wsRestreamEditDestId = existing ? existing.id : null;
     const isEdit = !!existing;
     const overlay = document.createElement('div');
     overlay.className = 'bc-ws-confirm-overlay';
@@ -4813,9 +4823,10 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     return true;
 }
 
-// ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 let _wsOAuthStatus = null; // { platform: { configured, connected, username, providesKey, ... } }
+let _wsRestreamEditDestId = null; // the destination the edit form is changing, for Retry
 
+// ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 async function _wsLoadOAuthStatus() {
     try {
         const data = await api('/restream/oauth/status');
@@ -4843,6 +4854,22 @@ function _wsRenderRestreamConnect(platform) {
     if (!st) {
         box.innerHTML = `<div style="background:rgba(255,255,255,0.04);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:0 0 12px">
             <p class="muted" style="font-size:0.78rem;margin:0"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Checking ${esc(plat.name)} connection…</p></div>`;
+        return;
+    }
+
+    const editDest = _wsRestreamEditDestId != null ? (_wsRestreamDests || []).find(d => Number(d.id) === Number(_wsRestreamEditDestId)) : null;
+    const linkedPending = !!(st.connected && platform === 'youtube' && editDest && editDest.connection_id != null && !editDest.has_key);
+    if (linkedPending) {
+        box.innerHTML = `
+        <div style="background:rgba(255,193,7,0.1);border:1px solid rgba(255,193,7,0.4);border-radius:8px;padding:10px 12px;margin:0 0 12px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Linked${st.username ? ' as ' + esc(st.username) : ''}</span>
+                <span style="flex:1"></span>
+                <button class="btn btn-small btn-primary" type="button" onclick="_wsRetryPlatform('${platform}', ${Number(_wsRestreamEditDestId) || 'null'})" title="Fetch the stream key again"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                <button class="btn btn-small btn-outline" type="button" style="color:var(--danger-text, var(--danger))" onclick="_wsDisconnectPlatform('${platform}')"><i class="fa-solid fa-link-slash"></i> Disconnect</button>
+            </div>
+            <p class="muted" style="font-size:0.78rem;margin:6px 0 0">${esc(st.live_message || (st.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</p>
+        </div>`;
         return;
     }
 
@@ -4913,6 +4940,7 @@ function _wsConnectPlatform(platform) {
 
     const cleanup = () => {
         try { window.removeEventListener('message', onMsg); } catch { /* */ }
+        try { window.removeEventListener('storage', onStorage); } catch { /* */ }
         try { if (bc) bc.close(); } catch { /* */ }
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         const hint = document.getElementById('ws-rs-connecting');
@@ -4934,7 +4962,15 @@ function _wsConnectPlatform(platform) {
         await _wsLoadOAuthStatus();
         await _wsLoadRestreamDests(_wsState.selectedId);
         const dest = _wsRestreamDests.find(x => x.platform === platform);
-        const uname = (payload && payload.username) || (_wsOAuthStatus?.[platform]?.username) || '';
+        const oauthNow = _wsOAuthStatus?.[platform] || {};
+        if ((payload && payload.live_status === 'not_enabled') || oauthNow.live_status === 'not_enabled') {
+            const msg = (payload && payload.notice) || oauthNow.live_message || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
+            document.querySelectorAll('.bc-ws-confirm-overlay').forEach(o => o.remove());
+            toast(msg, 'info');
+            _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value || platform);
+            return;
+        }
+        const uname = (payload && payload.username) || oauthNow.username || '';
         const needsKey = payload ? payload.needsManualKey : !!(dest && !dest.stream_key);
         document.querySelectorAll('.bc-ws-confirm-overlay').forEach(o => o.remove());
         toast(`Connected ${platform}${uname ? ' as ' + uname : ''}${needsKey ? ' — add your stream key to finish' : ''}`, needsKey ? 'info' : 'success');
@@ -4949,7 +4985,12 @@ function _wsConnectPlatform(platform) {
         if (!d || d.type !== 'restream-oauth' || d.platform !== platform) return;
         finalize(d);
     };
+    const onStorage = (e) => {
+        if (e.key !== 'restream-oauth' || !e.newValue) return;
+        try { const d = JSON.parse(e.newValue); if (d && d.type === 'restream-oauth' && d.platform === platform) finalize(d); } catch { /* ignore */ }
+    };
     window.addEventListener('message', onMsg);
+    window.addEventListener('storage', onStorage);
 
     // 2) BroadcastChannel (survives COOP severing window.opener on cross-origin nav)
     try {
@@ -4974,10 +5015,30 @@ function _wsConnectPlatform(platform) {
             finalize(null);
             return;
         }
-        // Popup closed without a new connection (cancel) → stop waiting.
-        if (popup && popup.closed && polls >= 2 && !finished) { cleanup(); finished = true; return; }
-        if (polls >= 120 && !finished) { cleanup(); finished = true; } // ~4 min safety cap
+        // Popup closed without a new connection (cancel or an error the message channels missed) → stop waiting and say so.
+        if (popup && popup.closed && polls >= 2 && !finished) { cleanup(); finished = true; toast('The sign-in window closed before it finished — try again.', 'error'); return; }
+        if (polls >= 120 && !finished) { cleanup(); finished = true; toast('The sign-in window timed out — try again.', 'error'); } // ~4 min safety cap
     }, 2000);
+}
+
+/** Re-run the linked account's stream-key fetch without a new login (e.g. after enabling YouTube live streaming). */
+async function _wsRetryPlatform(platform, destId = null) {
+    try {
+        const r = await api(`/restream/oauth/${platform}/retry`, { method: 'POST', body: destId != null ? { destination_id: destId } : {} });
+        await _wsLoadOAuthStatus();
+        await _wsLoadRestreamDests(_wsState.selectedId);
+        const sel = document.getElementById('ws-rs-platform')?.value;
+        if (sel) _wsRenderRestreamConnect(sel);
+        if (r && r.live_status === 'not_enabled') {
+            toast(r.notice || r.message || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry', 'info');
+            return;
+        }
+        const dest = destId ? _wsRestreamDests.find(x => Number(x.id) === Number(destId)) : _wsRestreamDests.find(x => x.platform === platform);
+        if (dest && document.querySelector('.bc-ws-confirm-overlay')) _wsShowRestreamForm(dest);
+        toast(`${platform === 'youtube' ? 'YouTube' : platform} stream key updated`, 'success');
+    } catch (err) {
+        toast(err?.message || 'Could not fetch the stream key', 'error');
+    }
 }
 
 async function _wsDisconnectPlatform(platform) {

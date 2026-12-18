@@ -44,6 +44,10 @@ assert.strictEqual(v.total, 11, 'the total adds every number; YouTube without a 
 assert.strictEqual(v.places[1].url, 'https://robotstreamer.com/robot/r%201');
 assert.strictEqual(viewerPlaces({ native: -2, platforms: [{ platform: 'openvibe', count: 9 }] }).places[1].key, 'custom', 'a destination cannot pose as OpenVibe');
 assert.strictEqual(viewerPlaces({ native: -2 }).total, 0);
+const withAi = viewerPlaces({ native: 4, ai: 12, platforms: [{ platform: 'twitch', name: 'Twitch', count: 5, url: null }] });
+assert.deepStrictEqual(withAi.places.map((p) => [p.key, p.name, p.count]), [['openvibe', 'OpenVibe', 4], ['ai', 'AI viewers', 12], ['twitch', 'Twitch', 5]], 'AI viewers are listed beside OpenVibe and the platforms');
+assert.strictEqual(withAi.total, 21, 'total is native + external + ai');
+assert.deepStrictEqual(viewerPlaces({ native: 4, ai: 0 }).places.map((p) => p.key), ['openvibe'], 'no AI place when none are running');
 
 assert.strictEqual(placeUrl('youtube', 'https://www.youtube.com/@goosely/'), 'https://www.youtube.com/@goosely/live', 'YouTube goes to the live stream');
 assert.strictEqual(placeUrl('youtube', 'https://www.youtube.com/watch?v=abc'), 'https://www.youtube.com/watch?v=abc');
@@ -52,7 +56,7 @@ for (const bad of ['javascript:alert(1)', 'twitch.tv/x', '', null, 'https://x.tv
 
 // ── The channel route ──
 const routes = read('server/streaming/routes.js');
-assert.match(routes, /ls\.viewer_places = viewerPlaces\(\{ native: Math\.max\(ls\.viewer_count \|\| 0, sockets\), rs: rsInfo\[ls\.id\] \|\| null, platforms: ext\.breakdown \}\);/);
+assert.match(routes, /ls\.viewer_places = viewerPlaces\(\{ native: Math\.max\(ls\.viewer_count \|\| 0, sockets\), rs: rsInfo\[ls\.id\] \|\| null, platforms: ext\.breakdown, ai: ls\.ai_viewer_count \}\);/);
 assert.match(routes, /ls\.total_viewer_count = ls\.viewer_places\.total;/);
 
 // ── The broadcaster: one poll of the channel's answer, merged over its streams ──

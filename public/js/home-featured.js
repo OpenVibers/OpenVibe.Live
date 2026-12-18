@@ -580,7 +580,8 @@
     // ── Render ─────────────────────────────────────────────────────────────────
     function render(d) {
         const s = d.stream;
-        const viewers = Number(s.total_viewer_count || s.viewer_count || 0);
+        const viewers = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
+        const aiViewers = Math.max(0, Number(s.ai_viewer_count) || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
         const canPlay = !constrained() && (s.protocol === 'rtmp' || s.protocol === 'jsmpeg');
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
@@ -596,7 +597,7 @@
                     <a class="hf-media-link"></a>
                     <div class="hf-top">
                         <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
-                        <span class="hf-viewers" title="Watching now"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}</span>
+                        <span class="hf-viewers" title="Watching now${aiViewers > 0 ? ` · includes ${aiViewers} AI viewers` : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
                         ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
                             <button type="button" class="hf-auto" hidden></button>
@@ -715,7 +716,12 @@
         st.lastData = { ...(st.lastData || {}), ...d };
         syncRotateControls(d);
         const v = $('.hf-viewers');
-        if (v) v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${Number(s.total_viewer_count || s.viewer_count || 0).toLocaleString()}`;
+        if (v) {
+            const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
+            const ai = Math.max(0, Number(s.ai_viewer_count) || 0);
+            v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${total.toLocaleString()}${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
+            v.title = `Watching now${ai > 0 ? ` · includes ${ai} AI viewers` : ''}`;
+        }
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
         updateIdentity(s);
         updateNowLine(d);

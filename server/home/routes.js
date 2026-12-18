@@ -233,7 +233,12 @@ async function heroStats(timing) {
     let a = Date.now();
     const stats = { ...await db.getHomeStats() };
     // Everyone watching, every place counted: the same number as the studio and the live cards (viewer-totals.js).
-    try { stats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
+    try {
+        const vt = require('../streaming/viewer-totals');
+        const b = await vt.liveBreakdown();
+        stats.viewersNow = b.total;
+        stats.aiViewersNow = b.ai;
+    } catch { /* keep the stored sum */ }
     mark('db', a);
     // Media stats and the network coin ledger are independent upstream calls; they used to be awaited
     // one after the other, so a cold cache paid for both in sequence.
@@ -392,9 +397,14 @@ router.get('/stats-live', async (req, res) => {
         res.set('Cache-Control', 'public, max-age=5');
         if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json(_liveStats.data);
         const s = { ...await db.getHomeStats() };
-        try { s.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* keep the stored sum */ }
+        try {
+            const vt = require('../streaming/viewer-totals');
+            const b = await vt.liveBreakdown();
+            s.viewersNow = b.total;
+            s.aiViewersNow = b.ai;
+        } catch { /* keep the stored sum */ }
         const data = {
-            liveNow: s.liveNow, viewersNow: s.viewersNow, weeklyActive: s.weeklyActive,
+            liveNow: s.liveNow, viewersNow: s.viewersNow, aiViewersNow: s.aiViewersNow, weeklyActive: s.weeklyActive,
             users: s.users, weeklyVisitors: s.weeklyVisitors, anons: s.anons, chatMessages: s.chatMessages,
             streamers: s.streamers, hoursWatched: s.hoursWatched, liveSessions: s.liveSessions,
             // The 7-day deltas the hero chips show under their numbers. Same shape as the full
@@ -552,8 +562,11 @@ async function buildPulse() {
             const totals = await require('../streaming/viewer-totals').totalsInfoById();
             for (const c of channels) {
                 const t = totals.get(Number(c.stream_id));
+                c.external_viewer_count = t ? t.external : 0;
+                c.ai_viewer_count = t ? t.ai : 0;
                 c.total_viewer_count = t && t.total != null ? t.total : Number(c.viewer_count) || 0;
                 c.viewer_count_complete = !!(t && t.complete);
+                c.viewer_counts = t ? { native: t.native, external: t.external, ai: t.ai, total: t.total } : null;
             }
             channels.sort((x, y) => Number(y.total_viewer_count || 0) - Number(x.total_viewer_count || 0));
         } catch { /* the stored counts */ }
@@ -893,9 +906,9 @@ async function startViewerSampler() {
     if (_samplerTimer) return;
     // The samples are the baseline "Watching" is compared with, so they count the same way (viewer-totals.js).
     const sample = async () => {
-        let viewers = null;
-        try { viewers = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ }
-        try { await db.recordViewerSample(viewers); } catch { /* */ }
+        let viewers = null, ai = null;
+        try { const b = await require('../streaming/viewer-totals').liveBreakdown(); viewers = b.total; ai = b.ai; } catch { /* the stored sum */ }
+        try { await db.recordViewerSample(viewers, ai); } catch { /* */ }
     };
     await sample();
     _samplerTimer = setInterval(sample, 5 * 60 * 1000);

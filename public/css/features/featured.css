@@ -27,6 +27,7 @@
 .hf-live-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; flex: none; animation: hfBlink 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes hfBlink { 50% { opacity: 0.35; } }
 .hf-viewers { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: .75rem; color: #fff; background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(6px); }
+.hf-ai { font-size: .9em; font-weight: 600; opacity: .88; white-space: nowrap; }
 .hf-auto, .hf-sound, .hf-hide {
     display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 50%; cursor: pointer;
     border: 1px solid rgba(255, 255, 255, 0.22); background: rgba(0, 0, 0, 0.55); color: #fff; font: inherit; font-size: 0.82rem;
