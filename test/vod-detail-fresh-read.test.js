@@ -29,7 +29,8 @@ const seenOpts = { vod: [], clip: [] };
     const media = require('../server/media-client');
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     let vodDown = false;
-    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) !== 300) throw notFound('VOD'); return { ...vodBacking }; };
+    let slowPart = false;
+    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) === 301) { if (slowPart && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') await new Promise((r) => setTimeout(r, 3000)); return { id: 301, content_revision: 'b'.repeat(64) }; } if (Number(id) !== 300) throw notFound('VOD'); return { ...vodBacking }; };
     media.getClip = async (id, opts) => { seenOpts.clip.push(opts); if (Number(id) !== 400) throw notFound('Clip'); return { ...clipBacking }; };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
@@ -175,6 +176,31 @@ const seenOpts = { vod: [], clip: [] };
     }
     r = await get(`/api/rundown/e/${epStream}`, '203.0.113.21');
     assert.strictEqual(r.status, 200, 'the episode serves again once the lookup works');
+
+    // Caption-source stamp (13:41): short-circuit, fresh authority, deadline.
+    const readsBefore = seenOpts.vod.length;
+    r = await get('/api/vods/300', '203.0.113.30');
+    assert.strictEqual(r.status, 200);
+    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'no primary revision on the presented read: no stamp');
+    assert.strictEqual(seenOpts.vod.length, readsBefore + 1, 'no fresh stamp reads are spent without primary proof');
+    vodBacking.content_revision = 'a'.repeat(64);
+    vodBacking.stream_started_at = '2026-10-26 11:00:00';
+    r = await get('/api/vods/300', '203.0.113.31');
+    assert.match(JSON.parse(r.body).vod.source_revision || '', /^[0-9a-f]{64}$/, 'a complete bare VOD stamps from the fresh authority read');
+    assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the stamp read the primary fresh, never the cached copy');
+    vodBacking.recording = { id: 'med_REC300', vod_id: 300, joined: true, duration_ms: 120000, parts: [
+        { vod_id: 300, start_sec: 0, duration_sec: 60, stream_offset_sec: 0, gap_before_sec: 0 },
+        { vod_id: 301, start_sec: 60, duration_sec: 60, stream_offset_sec: 60, gap_before_sec: 0 },
+    ] };
+    slowPart = true;
+    const t0 = Date.now();
+    r = await get('/api/vods/300', '203.0.113.32');
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(r.status, 200, 'a slow part read never breaks the detail');
+    assert.ok(elapsed < 2900, `the stamp deadline bounds the wait (took ${elapsed}ms)`);
+    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'the timed-out stamp is omitted, not half-proven');
+    slowPart = false;
+    delete vodBacking.recording;
 
     server.close();
     console.log('vod-detail-fresh-read: authority reads bypass the shared cache, record no view, visibility unchanged');

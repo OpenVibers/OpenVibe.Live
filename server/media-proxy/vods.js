@@ -695,21 +695,36 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // One video over a stream recorded in parts (streaming/recordings.js; OpenVibe.Media docs/recordings.md).
         try { await presentRecording(vod); } catch (err) { console.warn('[VOD] recording:', err.message); }
         // The caption-source revision (Live contract for generated tracks): bound to
-        // Media's content revision for this file and every joined part, gathered from the
-        // same presented snapshot. Incomplete proof omits the stamp entirely.
+        // Media's content revision for this file and every joined part, gathered from ONE
+        // fresh authority snapshot -- never a cached primary mixed with later part reads.
+        // Short-circuit: without a well-formed primary revision on the presented read, no
+        // fresh reads are spent and a slow part cannot delay playable detail. The whole
+        // stamp is deadline-bound: on timeout only the stamp is omitted. Incomplete proof
+        // omits the stamp entirely.
         try {
-            const partStamps = new Map();
-            if (vod.recording && Array.isArray(vod.recording.parts)) {
-                await Promise.all(vod.recording.parts.map(async (pt) => {
-                    const pid = Number(pt && pt.vod_id);
-                    if (!Number.isSafeInteger(pid) || partStamps.has(pid)) return;
-                    if (pid === Number(vod.id)) { partStamps.set(pid, vod); return; }
-                    const pv = await media.getVod(pid, { headers: { 'x-ov-fresh-read': '1' } }).catch(() => null);   // part stamps are always fresh reads: a cached part revision is stale proof
-                    if (pv) partStamps.set(pid, pv);
-                }));
+            if (typeof vod.content_revision === 'string' && /^[0-9a-f]{64}$/.test(vod.content_revision)) {
+                const stampP = (async () => {
+                    const fresh = await media.getVod(vod.id, { headers: { 'x-ov-fresh-read': '1' } }).catch(() => null);
+                    if (!fresh) return null;
+                    const stampVod = !fresh.recording && vod.recording ? { ...fresh, recording: vod.recording } : fresh;
+                    const partStamps = new Map();
+                    if (stampVod.recording && Array.isArray(stampVod.recording.parts)) {
+                        await Promise.all(stampVod.recording.parts.map(async (pt) => {
+                            const pid = Number(pt && pt.vod_id);
+                            if (!Number.isSafeInteger(pid) || partStamps.has(pid)) return;
+                            if (pid === Number(stampVod.id)) { partStamps.set(pid, stampVod); return; }
+                            const pv = await media.getVod(pid, { headers: { 'x-ov-fresh-read': '1' } }).catch(() => null);   // part stamps are always fresh reads: a cached part revision is stale proof
+                            if (pv) partStamps.set(pid, pv);
+                        }));
+                    }
+                    return require('./source-revision').sourceRevisionOf(stampVod, partStamps);
+                })();
+                stampP.catch(() => {});
+                let timer;
+                const rev = await Promise.race([stampP, new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); })]);
+                clearTimeout(timer);
+                if (rev) vod.source_revision = rev;
             }
-            const rev = require('./source-revision').sourceRevisionOf(vod, partStamps);
-            if (rev) vod.source_revision = rev;
         } catch { /* no complete proof: no stamp */ }
         // The streams that were drawn over it, to play over it again (streaming/pip-history.js).
         try { vod.pips = await pipsForVod(vod, stream); } catch (err) { console.warn('[VOD] pips:', err.message); vod.pips = []; }
