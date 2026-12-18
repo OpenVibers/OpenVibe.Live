@@ -4339,7 +4339,7 @@ function _wsRenderRestreamList(container) {
         const linkedNeedsKey = !!(d.platform === 'youtube' && d.connection_id != null && !d.has_key);
         const liveBanner = (linkedNeedsKey && oauthSt && oauthSt.connected) ? `
             <div class="bc-ws-restream-cooldown" style="background:rgba(255,193,7,0.08);border-color:rgba(255,193,7,0.35)">
-                <span><i class="fa-solid fa-triangle-exclamation"></i> ${esc(oauthSt.live_message || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry')}</span>
+                <span><i class="fa-solid fa-triangle-exclamation"></i> ${esc(oauthSt.live_message || (oauthSt.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</span>
                 <button class="btn btn-small btn-primary" onclick="_wsRetryPlatform('${d.platform}', ${d.id})"><i class="fa-solid fa-rotate-right"></i> Retry</button>
             </div>` : '';
         return `
@@ -4849,7 +4849,7 @@ function _wsRenderRestreamConnect(platform) {
                 <button class="btn btn-small btn-primary" type="button" onclick="_wsRetryPlatform('${platform}', ${Number(_wsRestreamEditDestId) || 'null'})" title="Fetch the stream key again"><i class="fa-solid fa-rotate-right"></i> Retry</button>
                 <button class="btn btn-small btn-outline" type="button" style="color:var(--danger-text, var(--danger))" onclick="_wsDisconnectPlatform('${platform}')"><i class="fa-solid fa-link-slash"></i> Disconnect</button>
             </div>
-            <p class="muted" style="font-size:0.78rem;margin:6px 0 0">${esc(st.live_message || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry')}</p>
+            <p class="muted" style="font-size:0.78rem;margin:6px 0 0">${esc(st.live_message || (st.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</p>
         </div>`;
         return;
     }

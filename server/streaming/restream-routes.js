@@ -807,6 +807,19 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
     try {
         const conn = await db.getPlatformConnection(req.user.id, platform);
         if (!conn) return res.status(404).json({ error: `Sign in with ${name} first to link it` });
+        // Validate the chosen linked destination before asking the provider: a manual/other-slot row never causes
+        // a Google request (or toggles channel eligibility).
+        const requestedDest = (req.body && (req.body.destination_id ?? req.body.destId))
+            ?? (req.query && req.query.destination_id) ?? null;
+        const destId = requestedDest != null && requestedDest !== '' ? Number(requestedDest) : null;
+        if (destId == null || !Number.isFinite(destId)) {
+            return res.status(422).json({ error: `Pick the linked ${name} destination to update`, live_status: conn.live_status || null });
+        }
+        const dest = await db.getRestreamDestinationById(destId);
+        if (!dest || Number(dest.user_id) !== Number(req.user.id) || dest.platform !== platform
+            || dest.connection_id == null || Number(dest.connection_id) !== Number(conn.id)) {
+            return res.status(422).json({ error: `That destination is not linked to this ${name} account`, live_status: conn.live_status || null });
+        }
         const token = await platformOAuth.getValidAccessToken(conn);
         if (!token) return res.status(401).json({ error: `${name} sign-in expired — sign in again to relink` });
         let ingest = null, liveStatus = null, notice = null;
@@ -824,22 +837,11 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
         }
         if (!ingest || !ingest.stream_key) {
             await db.updatePlatformConnectionLiveStatus(conn.id, 'not_enabled');
-            return res.json({ ok: false, linked: true, live_status: 'not_enabled', notice, updated: 0, destination_id: null });
+            return res.json({ ok: false, linked: true, live_status: 'not_enabled', notice, updated: 0, destination_id: dest.id });
         }
         // Only the destination the person chose (the linked one on that slot) is refreshed. Manual entries,
         // destinations on other slots and other accounts' rows are never touched. The pending mark stays until
         // the chosen destination passes the normal ingest validation and is actually saved.
-        const requestedDest = (req.body && (req.body.destination_id ?? req.body.destId))
-            ?? (req.query && req.query.destination_id) ?? null;
-        const destId = requestedDest != null && requestedDest !== '' ? Number(requestedDest) : null;
-        if (destId == null || !Number.isFinite(destId)) {
-            return res.status(422).json({ error: `Pick the linked ${name} destination to update`, live_status: conn.live_status || null });
-        }
-        const dest = await db.getRestreamDestinationById(destId);
-        if (!dest || Number(dest.user_id) !== Number(req.user.id) || dest.platform !== platform
-            || dest.connection_id == null || Number(dest.connection_id) !== Number(conn.id)) {
-            return res.status(422).json({ error: `That destination is not linked to this ${name} account`, live_status: conn.live_status || null });
-        }
         const checkedUrl = ingest.server_url ? validateIngestUrl(ingest.server_url) : { ok: false, error: 'missing ingest URL' };
         if (!checkedUrl.ok) {
             return res.status(422).json({ error: `${name} returned an ingest URL we will not use: ${checkedUrl.error}`, live_status: conn.live_status || null });
@@ -852,11 +854,10 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
         if (!saved || saved.stream_key !== ingest.stream_key) {
             return res.status(500).json({ error: `Could not save the ${name} destination`, live_status: conn.live_status || null });
         }
-        // Retry is tracked per linked slot: the connection stays marked pending while any OTHER destination created
-        // by this link still has no stream key; a success on one slot never hides Retry on another.
-        const stillMissing = await db.all(`SELECT id FROM restream_destinations WHERE user_id = ? AND platform = ? AND connection_id = ? AND (stream_key IS NULL OR stream_key = '')`,
-            [req.user.id, platform, conn.id]);
-        await db.updatePlatformConnectionLiveStatus(conn.id, stillMissing && stillMissing.length ? 'not_enabled' : null);
+        // Channel eligibility is one thing (Google answered with a key: the channel is enabled) and each linked
+        // slot's key state is another (destination.has_key); another slot still missing its key never keeps
+        // "live streaming isn't enabled" showing for an enabled channel.
+        await db.updatePlatformConnectionLiveStatus(conn.id, null);
         return res.json({ ok: true, linked: true, live_status: null, updated: 1, destination_id: dest.id });
     } catch (err) {
         console.error(`[Restream OAuth] ${platform} retry error:`, err.message);

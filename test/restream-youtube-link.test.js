@@ -155,8 +155,10 @@ let server;
 
     // 4) The channel turns live streaming on, but pending stays until the selected linked destination validates and saves.
     ytEnabled = true;
+    const liveBeforeInvalid = liveCalls;
     const rNoDest = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: {} });
     assert.strictEqual(rNoDest.status, 422, rNoDest.text);
+    assert.strictEqual(liveCalls, liveBeforeInvalid, 'destination validation comes before asking the provider');
     assert.strictEqual((await db.getPlatformConnection(901, 'youtube')).live_status, 'not_enabled', 'no chosen destination leaves the pending mark');
     assert.ok(!(await db.getRestreamDestinationById(destId)).stream_key, 'and the destination unfilled');
     ytIngestUrl = 'http://not-an-ingest.example/live';
@@ -173,7 +175,13 @@ let server;
     assert.strictEqual(Number(r2.json.destination_id), Number(destId));
     assert.strictEqual(tokenCalls, 1, 'still just the one sign-in');
     const conn2 = await db.getPlatformConnection(901, 'youtube');
-    assert.strictEqual(conn2.live_status, 'not_enabled', 'another linked slot still without a key keeps the pending mark (Retry not hidden on it)');
+    assert.strictEqual(conn2.live_status, null, 'channel eligibility clears once YouTube returns a key; another slot missing a key is a slot state, not channel ineligibility');
+    const otherPendingStill = await db.getRestreamDestinationById(otherPending.id);
+    assert.ok(!otherPendingStill.stream_key, 'the other linked slot still has its own missing key (its Retry stays visible)');
+    const stOther = await call('GET', '/api/restream/oauth/status', { user: 901 });
+    const ytOther = stOther.json.platforms.find((p) => p.platform === 'youtube');
+    assert.strictEqual(ytOther.live_status, null);
+    assert.strictEqual(ytOther.live_message, null, 'an enabled channel never says live streaming is not enabled because of another slot');
     const dest2 = await db.getRestreamDestinationById(destId);
     assert.strictEqual(dest2.stream_key, 'yt-key-abc');
     assert.strictEqual(dest2.server_url, 'rtmp://a.rtmp.youtube.com/live2');
@@ -185,7 +193,7 @@ let server;
     assert.strictEqual(rPending.json.updated, 1);
     assert.strictEqual(Number(rPending.json.destination_id), Number(otherPending.id));
     assert.strictEqual((await db.getRestreamDestinationById(otherPending.id)).stream_key, 'yt-key-abc');
-    assert.strictEqual((await db.getPlatformConnection(901, 'youtube')).live_status, null, 'cleared after the last linked slot has a key');
+    assert.strictEqual((await db.getPlatformConnection(901, 'youtube')).live_status, null, 'still eligible after another linked slot gets its key');
     // Manual entries and destinations on other slots (or not the selected one) are left alone.
     const manualAfter = await db.getRestreamDestinationById(manual.id);
     assert.strictEqual(manualAfter.stream_key, 'manual-key-xyz', 'manual entry untouched by a linked Retry');
@@ -195,8 +203,10 @@ let server;
     assert.strictEqual(otherAfter.stream_key, 'old-key-abc', 'another slot\'s linked destination is not rewritten');
     assert.strictEqual(otherAfter.server_url, 'rtmp://old.example/live');
     // Even when a manual destination id is passed, the manual entry is never rewritten.
+    const liveBeforeManual = liveCalls;
     const r3 = await call('POST', '/api/restream/oauth/youtube/retry', { user: 901, body: { destination_id: manual.id } });
     assert.strictEqual(r3.status, 422, r3.text);
+    assert.strictEqual(liveCalls, liveBeforeManual, 'a manual destination never asks YouTube');
     assert.strictEqual((await db.getRestreamDestinationById(manual.id)).stream_key, 'manual-key-xyz');
     const st2 = await call('GET', '/api/restream/oauth/status', { user: 901 });
     const yt2 = st2.json.platforms.find((p) => p.platform === 'youtube');

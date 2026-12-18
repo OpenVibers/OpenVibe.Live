@@ -56,7 +56,7 @@
             const dest = D.dests.find(x => x.platform === platform);
             const linkedNeedsKey = !!(dest && dest.connection_id != null && !dest.has_key);
             if ((payload && payload.live_status === 'not_enabled') || linkedNeedsKey) {
-                say((payload && payload.notice) || st.live_message || LIVE_PENDING, 'info');
+                say((payload && payload.notice) || st.live_message || (st.live_status === 'not_enabled' ? LIVE_PENDING : 'Linked. Press Retry to fetch the stream key.'), 'info');
                 onDone(true, true);
                 return;
             }
@@ -205,7 +205,7 @@
                         const slotDest = id !== 'custom' ? (D.dests || []).find(d => d.platform === id) : null;
                         const linkedNeedsKey = !!(id === 'youtube' && slotDest && slotDest.connection_id != null && !slotDest.has_key);
                         const sub = id === 'custom' ? 'server URL + key'
-                            : linkedNeedsKey ? 'linked — live streaming not enabled yet'
+                            : linkedNeedsKey ? (o && o.live_status === 'not_enabled' ? 'linked — live streaming not enabled yet' : 'linked — stream key still needed')
                             : (o && o.connected) ? `signed in as ${esc(o.username || name)}`
                             : (o && o.configured) ? 'sign in — or paste a key'
                             : 'paste your stream key';
@@ -250,7 +250,7 @@
         // Retry belongs to a linked slot whose destination still has no key; a manual row never shows it.
         const slotDest = (D.dests || []).find(d => d.platform === plat);
         const livePending = !!(oauth && oauth.connected && plat === 'youtube' && slotDest && slotDest.connection_id != null && !slotDest.has_key);
-        const liveNotice = (oauth && oauth.live_message) || 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
+        const liveNotice = (oauth && oauth.live_message) || (oauth && oauth.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.');
         const connectBlock = !canConnect ? `<p class="muted ovg-fine ovg-nooauth"><i class="fa-solid fa-circle-info"></i> One-tap sign-in isn't set up for ${esc(name)} on this server yet — paste a key instead.</p>`
             : livePending ? `
             <div class="ovg-connect">
