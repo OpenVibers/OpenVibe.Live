@@ -27,6 +27,7 @@ const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
 const { inVodTime } = require('./vod-time');
+const { mediaPlanOf, verifiedSourceRevision } = require('./source-revision');
 const purge = require('./purge');
 const { commentCount } = require('./comments');
 const contentLabels = require('../labels');
@@ -639,6 +640,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
         const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
+        // Capture the raw Media presentation before Live enriches/mutates the row.
+        const presentedMediaPlan = mediaPlanOf(vod);
+        delete vod.source_revision; // only Live issues this field
+
         if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         // The lookups below do not depend on each other: they run together (they ran one after another, Media's clip
         // list and Community's comment count included).
@@ -694,72 +699,23 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
         // One video over a stream recorded in parts (streaming/recordings.js; OpenVibe.Media docs/recordings.md).
         try { await presentRecording(vod); } catch (err) { console.warn('[VOD] recording:', err.message); }
-        // The caption-source revision (Live contract for generated tracks): bound to
-        // Media's content revision for this file and every joined part, gathered from ONE
-        // fresh authority snapshot -- never a cached primary mixed with later part reads.
-        // Short-circuit: without a well-formed primary revision on the presented read, no
-        // fresh reads are spent and a slow part cannot delay playable detail. The whole
-        // stamp is deadline-bound and abortable: on timeout only the stamp is omitted and
-        // unfinished part reads are cancelled. Incomplete proof omits the stamp entirely.
-        try {
-            if (typeof vod.content_revision === 'string' && /^[0-9a-f]{64}$/.test(vod.content_revision)) {
-                const ctl = new AbortController();
-                const timer = setTimeout(() => ctl.abort(), 1500);
-                try {
-                    const freshOpts = { headers: { 'x-ov-fresh-read': '1' }, signal: ctl.signal };
-                    const fresh = await media.getVod(vod.id, freshOpts).catch(() => null);
-                    // Equivalent source fields only: Media's detail carries its content
-                    // revision and the part's own duration, never Live's stream start
-                    // (that comes from Live's stream row on the presented vod). Compare
-                    // stream_started_at only when the fresh read actually carries it.
-                    const planMs = (v, alt, dflt = null) => (v != null ? Math.round(Number(v)) : (alt != null ? Math.round(Number(alt) * 1000) : dflt));
-                    const planOf = (rec) => {
-                        if (!rec || !Array.isArray(rec.parts) || !rec.parts.length) return null;
-                        return JSON.stringify({
-                            id: rec.id != null ? String(rec.id) : null,
-                            parts: rec.parts.map(p => ({
-                                vod_id: Number(p && p.vod_id),
-                                start_ms: planMs(p && p.start_ms, p && p.start_sec),
-                                duration_ms: planMs(p && p.duration_ms, p && p.duration_sec),
-                                gap_before_ms: planMs(p && p.gap_before_ms, p && p.gap_before_sec, 0),
-                                stream_offset_ms: planMs(p && p.stream_offset_ms, p && p.stream_offset_sec),
-                            })).sort((a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0) || a.vod_id - b.vod_id),
-                        });
-                    };
-                    const presentedPlan = planOf(vod.recording);
-                    const sameSnapshot = !!fresh
-                        && fresh.content_revision === vod.content_revision
-                        && Number(fresh.duration_seconds) === Number(vod.part_duration_seconds ?? vod.duration_seconds)
-                        && (fresh.stream_started_at == null || String(fresh.stream_started_at) === String(vod.stream_started_at ?? ''))
-                        && (presentedPlan == null || presentedPlan === planOf(fresh.recording));
-                    if (sameSnapshot) {
-                        const stampVod = { ...vod, content_revision: fresh.content_revision };
-                        const partStamps = new Map();
-                        const queue = [];
-                        const seenParts = new Set();
-                        for (const pt of (vod.recording && Array.isArray(vod.recording.parts) ? vod.recording.parts : [])) {
-                            const pid = Number(pt && pt.vod_id);
-                            if (!Number.isSafeInteger(pid) || seenParts.has(pid)) continue;
-                            seenParts.add(pid);
-                            if (pid === Number(vod.id)) { partStamps.set(pid, stampVod); continue; }
-                            queue.push(pid);
-                        }
-                        const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-                            while (queue.length && !ctl.signal.aborted) {
-                                const pid = queue.shift();
-                                const pv = await media.getVod(pid, freshOpts).catch(() => null);   // part stamps are always fresh reads: a cached part revision is stale proof
-                                if (pv) partStamps.set(pid, pv);
-                            }
-                        });
-                        await Promise.all(workers);
-                        if (!ctl.signal.aborted) {
-                            const rev = require('./source-revision').sourceRevisionOf(stampVod, partStamps);
-                            if (rev) vod.source_revision = rev;
-                        }
-                    }
-                } finally { clearTimeout(timer); }
-            }
-        } catch { /* no complete proof: no stamp */ }
+        // Only a complete bounded VOD proof is emitted. Keep Live’s local time mapping
+        // separate from raw Media fields and never substitute this stamp for viewer access.
+        const sourceRevision = await verifiedSourceRevision(vod, presentedMediaPlan, {
+            readVod: (id, signal) => media.getVod(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
+            presentCurrent: (raw) => db.tx(async () => {
+                if (!raw.stream_id) return null;
+                const history = require('../streaming/stream-history');
+                const streamNow = await db.getStreamById(raw.stream_id);
+                if (!streamNow) return null;
+                const partNow = await history.partForVod(raw.id, { strict: true });
+                const current = { ...raw, stream_started_at: streamNow.started_at, stream_ended_at: streamNow.ended_at };
+                if (partNow) current.stream_offset_sec = partNow.at;
+                await presentRecordingShape(current, { strict: true });
+                return current;
+            }, { isolation: 'repeatable read', readOnly: true, retries: 0 }),
+        });
+        if (sourceRevision) vod.source_revision = sourceRevision;
         // The streams that were drawn over it, to play over it again (streaming/pip-history.js).
         try { vod.pips = await pipsForVod(vod, stream); } catch (err) { console.warn('[VOD] pips:', err.message); vod.pips = []; }
         // The robot's stage game, played over it again (OpenVibe.Bot keeps it on tape; ./stage-tape.js).
@@ -1219,13 +1175,14 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
 async function clipPlace(stream, startTime, endTime) {
     const history = require('../streaming/stream-history');
     let part = await history.partAt(stream.id, endTime);
-    if (!part) {
-        const rec = recorder.getActiveRecording(stream.id);
-        const at = rec && rec.vodId ? history.streamSeconds(stream, rec.mediaStartedAt || rec.startedAt) : null;
-        if (at == null || at > endTime) return null;
+    const rec = stream.is_live && recorder.getActiveRecording(stream.id);
+    const at = rec?.vodId ? history.streamSeconds(stream, rec.mediaStartedAt || rec.startedAt) : null;
+    // An active OpenRestream file may not have durable history yet. A closed part before it cannot
+    // take a clip whose end is inside the active file; gaps and earlier windows still use history.
+    if (at != null && at <= endTime && (!part || (rec.type === 'external' && part.at <= at && part.end != null && part.end <= at))) {
         part = { vod_id: rec.vodId, part: rec.part || 1, at, end: null };
     }
-    if (!part.vod_id) return null;
+    if (!part?.vod_id) return null;
     let end = endTime - part.at;
     if (part.end != null) end = Math.min(end, part.end - part.at);
     // A window that begins before its part did (the reconnect's gap): the part's own seconds only, at most as long as asked.
@@ -1307,23 +1264,29 @@ async function pipsForVod(vod, stream) {
     return out.slice(0, 200);
 }
 
-async function presentRecording(vod) {
+async function presentRecordingShape(vod, opts) {
     const rec = vod.recording;
-    if (!rec || !Array.isArray(rec.parts) || rec.parts.length < 2) { delete vod.recording; return; }
+    if (!rec || !Array.isArray(rec.parts) || rec.parts.length < 2) { delete vod.recording; return null; }
     const recordings = require('../streaming/recordings');
-    const parts = await recordings.presentParts(rec);
+    const parts = await recordings.presentParts(rec, opts);
     const mine = parts.find((p) => p.vod_id === Number(vod.id)) || null;
     const joined = !!rec.hls_url;
     const first = Number(rec.vod_id) === Number(vod.id);
     vod.recording = { id: rec.id, vod_id: Number(rec.vod_id), joined, duration_seconds: Math.round(Number(rec.duration_ms) / 1000),
         start_sec: mine ? mine.start_sec : 0, parts };
-    if (!first || !joined) return;
+    if (!first || !joined) return null;
     vod.part_duration_seconds = vod.duration_seconds;
     vod.duration_seconds = vod.recording.duration_seconds;
     vod.duration = vod.recording.duration_seconds;
     vod.hls_url = rec.hls_url;
     if (rec.hls_expires_at) vod.hls_expires_at = rec.hls_expires_at;
     delete vod.part;
+    return parts;
+}
+
+async function presentRecording(vod) {
+    const parts = await presentRecordingShape(vod);
+    if (!parts) return;
     const segs = [];
     let live = false;
     for (const p of parts) {

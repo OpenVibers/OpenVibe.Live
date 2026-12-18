@@ -30,10 +30,28 @@ const seenOpts = { vod: [], clip: [] };
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     let vodDown = false;
     let slowPart = false;
-    let freshRevMismatch = false;
-    let freshDurMismatch = false;
-    let freshPlanMismatch = false;
-    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) === 301) { if (slowPart && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') await new Promise((resolve, reject) => { const t = setTimeout(resolve, 3000); if (opts.signal) opts.signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true }); }); return { id: 301, content_revision: 'b'.repeat(64) }; } if (Number(id) !== 300) throw notFound('VOD'); if (freshRevMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, content_revision: 'c'.repeat(64) }; if (freshDurMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, duration_seconds: 61 }; if (freshPlanMismatch && opts && opts.headers && opts.headers['x-ov-fresh-read'] === '1') return { ...vodBacking, recording: { ...vodBacking.recording, parts: vodBacking.recording.parts.map((p) => p.vod_id === 301 ? { ...p, stream_offset_ms: 61000 } : p) } }; return { ...vodBacking }; };
+    let sketchFresh = null;
+    let onPartRead = null;
+    let partReadAborted = false;
+    media.getVod = async (id, opts) => {
+        seenOpts.vod.push(opts);
+        if (vodDown) throw new Error('Media is down');
+        if (Number(id) === 301) {
+            if (onPartRead) await onPartRead();
+            if (slowPart && opts?.signal) await new Promise((resolve, reject) => {
+                const timer = setTimeout(resolve, 3000);
+                opts.signal.addEventListener('abort', () => {
+                    partReadAborted = true;
+                    clearTimeout(timer);
+                    reject(new Error('aborted'));
+                }, { once: true });
+            });
+            return { id: 301, stream_id: 910, duration_seconds: 60, content_revision: 'b'.repeat(64) };
+        }
+        if (Number(id) !== 300) throw notFound('VOD');
+        const payload = structuredClone(vodBacking);
+        return sketchFresh && opts?.signal ? sketchFresh(payload) : payload;
+    };
     media.getClip = async (id, opts) => { seenOpts.clip.push(opts); if (Number(id) !== 400) throw notFound('Clip'); return { ...clipBacking }; };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
@@ -195,36 +213,79 @@ const seenOpts = { vod: [], clip: [] };
     assert.match(JSON.parse(r.body).vod.source_revision || '', /^[0-9a-f]{64}$/, 'a complete bare VOD stamps from the fresh authority read');
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the stamp read the primary fresh, never the cached copy');
     // A changed snapshot (fresh primary revision moved since the presented read) withholds.
-    freshRevMismatch = true;
+    sketchFresh = (v) => ({ ...v, content_revision: 'c'.repeat(64) });
     r = await get('/api/vods/300', '203.0.113.33');
     assert.strictEqual(r.status, 200);
     assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a snapshot that changed mid-read stamps nothing');
-    freshRevMismatch = false;
-    freshDurMismatch = true;
+    sketchFresh = (v) => ({ ...v, duration_seconds: 61 });
     r = await get('/api/vods/300', '203.0.113.34');
     assert.strictEqual(r.status, 200);
     assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a duration that moved since the presented read stamps nothing');
-    freshDurMismatch = false;
-    // Media's actual joined shape: millisecond fields (Live presents seconds).
-    vodBacking.recording = { id: 'med_REC300', vod_id: 300, joined: true, duration_ms: 120000, parts: [
-        { vod_id: 300, start_ms: 0, duration_ms: 60000, stream_offset_ms: 0, gap_before_ms: 0 },
-        { vod_id: 301, start_ms: 60000, duration_ms: 60000, stream_offset_ms: 60000, gap_before_ms: 0 },
-    ] };
-    r = await get('/api/vods/300', '203.0.113.35');
+    sketchFresh = null;
+    // Real Media shape: geometry in ms, readiness through the master URL, and
+    // absent raw offsets for older parts. Live resolves those from stream_history.
+    const joined = { id: 'med_REC300', vod_id: 300, duration_ms: 120000,
+        hls_url: 'https://openvibe.media/o/med_REC300/master.m3u8?signature=initial',
+        parts: [
+            { vod_id: 300, start_ms: 0, duration_ms: 60000, stream_offset_ms: 0, gap_before_ms: 0 },
+            { vod_id: 301, start_ms: 60000, duration_ms: 60000, gap_before_ms: 0 },
+        ] };
+    await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (910, 'part', 60, 120, 301)");
+    async function stamp(suffix) {
+        const response = await get('/api/vods/300', '203.0.113.' + suffix);
+        assert.strictEqual(response.status, 200, 'stamp refusal must not make the VOD unavailable');
+        return JSON.parse(response.body).vod;
+    }
+    sketchFresh = (v) => ({ ...v, recording: joined });
+    assert.strictEqual((await stamp(35)).source_revision, undefined,
+        'joining a standalone response before the fresh proof withholds that now-bare presentation');
+    sketchFresh = null;
+    vodBacking.recording = structuredClone(joined);
+    const original = await stamp(36);
+    assert.strictEqual(original.recording.joined, true, 'the fixture presents the actual ready HLS master');
+    assert.strictEqual(original.part_duration_seconds, 60, 'fresh Media reports the physical primary duration');
+    assert.strictEqual(original.duration_seconds, 120, 'Live projects the full joined duration');
+    assert.strictEqual(original.recording.parts[1].stream_offset_sec, 60, 'Live history fills the omitted Media offset');
+    assert.match(original.source_revision || '', /^[0-9a-f]{64}$/, 'complete joined source using the history fallback stamps');
+    sketchFresh = (v) => ({ ...v, recording: { ...v.recording, hls_url: v.recording.hls_url.replace('initial', 'new-url-token') } });
+    assert.strictEqual((await stamp(37)).source_revision, original.source_revision,
+        'an equivalent ready master with a regenerated signature keeps its stamp');
+    sketchFresh = (v) => ({ ...v, recording: { ...v.recording, hls_url: null } });
+    assert.strictEqual((await stamp(38)).source_revision, undefined, 'losing the master changes the primary playback mode');
+    sketchFresh = (v) => ({ ...v, recording: { ...v.recording, vod_id: 301 } });
+    assert.strictEqual((await stamp(39)).source_revision, undefined, 'changing the primary changes what this VOD plays');
+    sketchFresh = (v) => ({ ...v, recording: null });
+    assert.strictEqual((await stamp(40)).source_revision, undefined, 'detaching a joined response withholds its prior presentation');
+    sketchFresh = null;
+    onPartRead = async () => {
+        vodBacking.recording.parts[1].stream_offset_ms = 61000;
+    };
+    assert.strictEqual((await stamp(41)).source_revision, undefined,
+        'a changed Media map during the part read is caught by the closing primary read');
+    onPartRead = null;
+    delete vodBacking.recording.parts[1].stream_offset_ms;
+    onPartRead = async () => {
+        await db.run("UPDATE stream_history SET at_sec = 61 WHERE stream_id = 910 AND kind = 'part' AND vod_id = 301");
+    };
+    assert.strictEqual((await stamp(42)).source_revision, undefined,
+        'a changed Live history fallback during the part read also invalidates the proof');
+    onPartRead = null;
+    const after = await stamp(43);
+    assert.match(after.source_revision || '', /^[0-9a-f]{64}$/, 'a later stable read stamps the real current plan');
+    assert.notStrictEqual(after.source_revision, original.source_revision, 'the retime produces another revision');
+    const viewsBeforeFreshStamp = await views('vod', 300);
+    r = await get('/api/vods/300?fresh=1', '203.0.113.44');
     assert.strictEqual(r.status, 200);
-    assert.match(JSON.parse(r.body).vod.source_revision || '', /^[0-9a-f]{64}$/, 'a healthy joined recording stamps (normalized plans agree)');
-    freshPlanMismatch = true;
-    r = await get('/api/vods/300', '203.0.113.36');
-    assert.strictEqual(r.status, 200);
-    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a mid-read recording-plan change (offset moved in the fresh read) withholds');
-    freshPlanMismatch = false;
+    assert.strictEqual(JSON.parse(r.body).vod.source_revision, after.source_revision);
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1');
+    assert.strictEqual(r.headers['cache-control'], 'no-store');
+    assert.strictEqual(await views('vod', 300), viewsBeforeFreshStamp, 'fresh proof still records no views');
+
     slowPart = true;
     const t0 = Date.now();
-    r = await get('/api/vods/300', '203.0.113.32');
+    assert.strictEqual((await stamp(45)).source_revision, undefined, 'a timed-out stamp is not half-proven');
     const elapsed = Date.now() - t0;
-    assert.strictEqual(r.status, 200, 'a slow part read never breaks the detail');
-    assert.ok(elapsed < 2900, `the stamp deadline bounds the wait (took ${elapsed}ms)`);
-    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'the timed-out stamp is omitted, not half-proven');
+    assert.ok(partReadAborted && elapsed < 2900, `the stamp cancels the slow part (took ${elapsed}ms)`);
     slowPart = false;
     delete vodBacking.recording;
 

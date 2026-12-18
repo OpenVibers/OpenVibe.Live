@@ -5,7 +5,7 @@ const crypto = require('crypto');
  * The source revision of a recording as presented on the VOD detail read: a content hash
  * over Media's issued content_revision for the primary file and every joined part, plus
  * the presented timeline and joined-part mapping. Binding to Media's per-object revision
- * (its recorded bytes facts: content hash, size, canonical location) means replacing a
+ * (its verified content hash, size and object identity) means replacing a
  * file at the same path still moves the stamp, and a part replaced under the recording
  * moves it too.
  *
@@ -117,4 +117,89 @@ function sourceRevisionOf(vod, partStamps) {
     return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
-module.exports = { sourceRevisionOf };
+const wholeOf = (v) => {
+    if (typeof v !== 'number' && (typeof v !== 'string' || !/^\d+$/.test(v))) return null;
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
+const idOf = (v) => wholeOf(v) || null;
+
+/** Compare Media detail responses to Media detail responses. Preserve raw missing offsets
+ * (Live may fill these from history), exact ms geometry, and the presentation mode. A
+ * standalone VOD (including a one-part recording) is not interchangeable with a join. */
+function mediaPlanOf(vod) {
+    const id = idOf(vod?.id);
+    const content = revOf(vod?.content_revision);
+    const duration = num(vod?.duration_seconds ?? vod?.duration);
+    const stream = vod?.stream_id == null ? null : idOf(vod.stream_id);
+    if (!id || !content || duration == null || duration <= 0 || (vod.stream_id != null && !stream)) return null;
+    const rec = vod.recording;
+    let joined = null;
+    if (rec != null) {
+        if (!Array.isArray(rec.parts) || !rec.parts.length || rec.parts.length > 200) return null;
+        if (rec.parts.length > 1) {
+            const first = idOf(rec.vod_id);
+            const length = wholeOf(rec.duration_ms);
+            if (!first || !length || typeof rec.id !== 'string' || !rec.id) return null;
+            const ids = new Set();
+            const parts = [];
+            for (const p of rec.parts) {
+                const part = idOf(p?.vod_id);
+                const start = wholeOf(p?.start_ms);
+                const duration = wholeOf(p?.duration_ms);
+                const gap = p?.gap_before_ms == null ? 0 : wholeOf(p.gap_before_ms);
+                const offset = p?.stream_offset_ms == null ? null : wholeOf(p.stream_offset_ms);
+                if (!part || ids.has(part) || start == null || !duration || gap == null || (p.stream_offset_ms != null && offset == null)) return null;
+                ids.add(part);
+                parts.push({ part, start, duration, gap, offset });
+            }
+            if (!ids.has(first) || !ids.has(id)) return null;
+            parts.sort((a, b) => a.start - b.start || a.part - b.part);
+            // Signed HLS URLs can differ between reads; master availability, not a token,
+            // changes whether the primary presents a joined recording or its physical part.
+            joined = { id: rec.id, first, length, hasMaster: Boolean(rec.hls_url), parts };
+        }
+    }
+    return JSON.stringify({ id, stream, content, duration, joined });
+}
+
+/** Bounded corroboration, not a transactional Media/Live snapshot or audience proof.
+ * Keep the ordinary detail playable when any dependency fails or the request expires. */
+async function verifiedSourceRevision(vod, mediaPlan, { readVod, presentCurrent, timeoutMs = 1500 }) {
+    if (!mediaPlan) return null;
+    const ctl = new AbortController();
+    let timer;
+    const deadline = new Promise((resolve) => {
+        timer = setTimeout(() => { ctl.abort(); resolve(null); }, timeoutMs);
+    });
+    const prove = async () => {
+        const before = await readVod(vod.id, ctl.signal);
+        if (ctl.signal.aborted || mediaPlanOf(before) !== mediaPlan) return null;
+        const id = idOf(vod.id);
+        const partStamps = new Map([[id, before]]);
+        const queue = [...new Set((vod.recording?.parts || []).map((p) => idOf(p?.vod_id)))].filter((part) => part !== id);
+        if (queue.includes(null)) return null;
+        const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+            while (queue.length && !ctl.signal.aborted) {
+                const part = queue.shift();
+                const read = await readVod(part, ctl.signal).catch(() => null);
+                if (idOf(read?.id) === part && revOf(read?.content_revision)) partStamps.set(part, read);
+            }
+        });
+        await Promise.all(workers);
+        if (ctl.signal.aborted) return null;
+        const expected = sourceRevisionOf(vod, partStamps);
+        if (!expected) return null;
+        // After the part reads, apply the current local stream/history projection to the
+        // Media plan already observed. The last Media read must still verify that plan;
+        // no work after it can stamp a plan that changed during the local lookup.
+        const current = await presentCurrent(before);
+        if (ctl.signal.aborted || sourceRevisionOf(current, partStamps) !== expected) return null;
+        const after = await readVod(vod.id, ctl.signal);
+        return !ctl.signal.aborted && mediaPlanOf(after) === mediaPlan ? expected : null;
+    };
+    try { return await Promise.race([prove().catch(() => null), deadline]); }
+    finally { clearTimeout(timer); }
+}
+
+module.exports = { sourceRevisionOf, mediaPlanOf, verifiedSourceRevision };

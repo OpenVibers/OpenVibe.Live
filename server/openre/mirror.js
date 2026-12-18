@@ -196,10 +196,35 @@ async function ownsStream(streamId) {
     return Boolean(await sessionForStream(streamId));
 }
 
+// A session that ended before OpenRestream named its recording (the ended event can beat OpenRestream's own
+// recording row) is asked again for a quarter of an hour, so its replay is linked without waiting for a restart.
+const RELINK_MIN = 15;
+const RELINK_BATCH = 50;
+const relinkAsked = new Map();
+let relinking = false;
+async function relinkRecent() {
+    if (relinking) return;
+    relinking = true;
+    try {
+        const link = require('./recording-link');
+        const rows = await db.all(`SELECT session_id, stream_id FROM openre_sessions WHERE stream_id IS NOT NULL
+            AND state IN ('ended', 'failed', 'detached') AND updated_at > datetime('now', '-${RELINK_MIN} minutes') ORDER BY updated_at DESC LIMIT 2000`);
+        const pending = rows.filter(r => !link.linked(r.session_id))
+            .sort((a, b) => (relinkAsked.get(a.session_id) || 0) - (relinkAsked.get(b.session_id) || 0));
+        const stillPending = new Set(pending.map(r => r.session_id));
+        for (const id of relinkAsked.keys()) if (!stillPending.has(id)) relinkAsked.delete(id);
+        for (const r of pending.slice(0, RELINK_BATCH)) {
+            relinkAsked.set(r.session_id, Date.now());
+            await link.linkSession(r);
+        }
+    } catch (err) { console.warn('[OpenRestream] recording relink failed:', err.message); }
+    finally { relinking = false; }
+}
+
 async function reconcileOnce() {
+    if (!client.enabled()) return 0;
     let rows = [];
-    try { rows = await db.all("SELECT * FROM openre_sessions WHERE state = 'live'"); } catch { return 0; }
-    if (!rows.length || !client.enabled()) return 0;
+    try { rows = await db.all("SELECT * FROM openre_sessions WHERE state = 'live'"); } catch { rows = []; }
     let n = 0;
     for (const r of rows) {
         // Live ended the row itself (End Stream, or stale cleanup while OpenRestream was unreachable):
@@ -226,6 +251,7 @@ async function reconcileOnce() {
             n++;
         }
     }
+    await relinkRecent();
     return n;
 }
 
@@ -239,6 +265,6 @@ function start() {
 }
 
 function stop() { if (timer) clearInterval(timer); timer = null; if (backfillTimer) clearTimeout(backfillTimer); backfillTimer = null; }
-function _reset() { stop(); inbox = null; }
+function _reset() { stop(); inbox = null; relinkAsked.clear(); }
 
 module.exports = { apply, webhookHandler, sessionForStream, signalingFor, hasLiveSession, ownsStream, reconcileOnce, start, stop, CONSUMER, _reset };
