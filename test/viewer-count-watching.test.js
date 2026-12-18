@@ -41,6 +41,7 @@ const NEWLINE = String.fromCharCode(10);
 const NUL = String.fromCharCode(0);
 const ESC = String.fromCharCode(27);
 const SQ = String.fromCharCode(39);
+const nextTurn = () => new Promise((done) => setImmediate(done));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fakeSocket = () => {
     const sent = [];
@@ -146,6 +147,7 @@ const fakeTransport = (id) => {
         assert.strictEqual(count(), 1, 'ICE alone is not a finished handshake');
         assert.strictEqual(told().length, before);
         vtransport.dtls('connected');
+        await nextTurn();
         assert.strictEqual(count(), 2, 'transport up and an open consumer: watching');
         assert.strictEqual(told().length, before + 1, 'the studio is told at once');
         assert.strictEqual(last(), 2);
@@ -176,22 +178,27 @@ const fakeTransport = (id) => {
 
         // The consumer goes (its producer closed): a connected transport with no consumer is not a picture.
         vtransport.consumers[0].emit('producerclose');
+        await nextTurn();
         assert.strictEqual(count(), 1, 'the consumer closed: not watching');
         assert.strictEqual(last(), 1, 'and the studio is told at once');
 
         // It consumes again; then its connection really drops, and comes back.
         await server._handleSfuViewerConsume(viewer, vclient, { transportId: 'vt-3', producerId: 'v1', rtpCapabilities: {} });
+        await nextTurn();
         assert.strictEqual(count(), 2);
         assert.strictEqual(last(), 2);
         vtransport.ice('disconnected');
+        await nextTurn();
         assert.strictEqual(count(), 1, 'ICE dropped: not watching');
         assert.strictEqual(last(), 1, 'and the studio is told at once');
         vtransport.ice('connected');
+        await nextTurn();
         assert.strictEqual(count(), 2, 'ICE back: watching again');
         assert.strictEqual(last(), 2);
 
         // The transport closes (the viewer asked for a fresh one, or the server cleaned up).
         vtransport.close();
+        await nextTurn();
         assert.strictEqual(count(), 1, 'the transport closed: not watching');
         assert.strictEqual(last(), 1, 'and the studio is told at once');
         assert.strictEqual(vtransport.listenerCount('icestatechange') + vtransport.listenerCount('dtlsstatechange'), 2, 'a closed transport is followed no more (the SFU keeps its own two listeners)');
@@ -215,6 +222,7 @@ const fakeTransport = (id) => {
 
         // ── 4. A socket sent sfu-viewer-ready that never connects: the count is told again without it ──
         const ghost = join('peer-4');
+        server.broadcastViewerCount(streamId); // the provisional count was sent with its welcome
         await server._tryCreateSfuViewer(ghost, server.clients.get(ghost));
         assert.strictEqual(count(), 1);
         const beforeGhost = told().length;
@@ -237,6 +245,7 @@ const fakeTransport = (id) => {
         assert.strictEqual(told().length, beforeQuick, 'the handshake finishing is not watching yet: nothing is told');
         await server._handleSfuViewerConsume(quick, qclient, { transportId: 'vt-5', producerId: 'v1', rtpCapabilities: {} });
         assert.strictEqual(count(), 2);
+        await nextTurn();
         assert.strictEqual(told().length, beforeQuick + 1, 'and the studio is told once it consumes');
         await wait(3300);
         assert.strictEqual(told().length, beforeQuick + 1, 'nothing more is said when the grace passes: it is watching');
@@ -280,8 +289,6 @@ const fakeTransport = (id) => {
         const player = fs.readFileSync(path.join(__dirname, '..', 'public/js/stream-player.js'), 'utf8');
         assert.ok(player.includes('sendPlayerSignal({ type: ' + SQ + 'sfu-viewer-setup' + SQ + ', outcome: ' + SQ + 'failed' + SQ + ', step: setupStep'), 'the player says why its set-up threw');
         assert.ok(player.includes('sendPlayerSignal({ type: ' + SQ + 'sfu-viewer-setup' + SQ + ', outcome: ' + SQ + 'timeout' + SQ + ', step: ' + SQ + 'connect' + SQ), 'and when its transport does not connect in 15 s');
-        const source = fs.readFileSync(path.join(__dirname, '..', 'server/streaming/broadcast-server.js'), 'utf8');
-        assert.ok(source.includes('viewerCount: this._watchingViewers(room),'), 'the welcome says the same number');
         console.log('✅ the player report is logged: short, one line, at most three per socket');
 
         server.handleDisconnect(reporter);

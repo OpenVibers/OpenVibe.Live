@@ -460,18 +460,18 @@ class BroadcastServer extends EventEmitter {
             this.safeSend(ws, { type: 'picture-dark', black: !!room._pictureBlack, screen: !!room._pictureScreen });
         }
 
-        // Send welcome
+        // The welcome and the separate count (used by older players) must agree.
+        const viewerCount = this._watchingViewers(room);
         this.safeSend(ws, {
             type: 'welcome',
             peerId,
             role,
             streamId,
-            viewerCount: this._watchingViewers(room),
+            viewerCount,
             iceServers: this._getIceServers(),
         });
 
-        // Broadcast viewer count
-        this.broadcastViewerCount(streamId);
+        this.broadcastViewerCount(streamId, ws, viewerCount);
 
         // Handle messages
         const onMessage = (data) => {
@@ -864,12 +864,31 @@ class BroadcastServer extends EventEmitter {
         return true;
     }
 
-    broadcastViewerCount(streamId) {
+    // Several transports, consumers or setup timers can change in the same event-loop turn.
+    // Only their final room count matters. A direct join/leave recount supersedes queued work.
+    _queueViewerCount(streamId) {
+        const room = this.rooms.get(streamId);
+        if (!room || room._viewerCountPending) return;
+        room._viewerCountPending = setImmediate(() => {
+            room._viewerCountPending = null;
+            if (this.rooms.get(streamId) === room) this.broadcastViewerCount(streamId);
+        });
+    }
+
+    broadcastViewerCount(streamId, joinedWs, knownCount) {
         const room = this.rooms.get(streamId);
         if (!room) return;
-
-        const count = this._watchingViewers(room);
+        if (room._viewerCountPending) {
+            clearImmediate(room._viewerCountPending);
+            room._viewerCountPending = null;
+        }
+        const count = knownCount ?? this._watchingViewers(room);
         const msg = { type: 'viewer-count', count };
+        if (room._lastViewerCount === count) {
+            if (joinedWs) this.safeSend(joinedWs, msg);
+            return;
+        }
+        room._lastViewerCount = count;
 
         if (room.broadcaster && room.broadcaster.readyState === WebSocket.OPEN) {
             this.safeSend(room.broadcaster, msg);
@@ -951,19 +970,21 @@ class BroadcastServer extends EventEmitter {
 
     /**
      * Something a viewer's watching depends on changed: its transport's DTLS or ICE state, the transport closing, a
-     * consumer made or closed. While it is watching, the count is told at once. While its set-up grace is still
-     * running, nothing is told: the number it was last told holds, so a real viewer joining does not make it dip, and
-     * the grace tells the truth when it ends. After that, every change is told.
+     * consumer made or closed. Once it is watching, coalesce changes by the end of this turn. While it is still
+     * setting up, hold its last announced count so a real viewer joining does not make it dip. Reconcile when
+     * the grace ends; only a change in the announced room total goes to existing sockets.
      */
     _viewerCountChanged(ws, client) {
         if (this.clients.get(ws) !== client || client._sfuViewerLeaving) return;   // it is leaving: its disconnect tells the count, once
-        if (this._sfuViewerWatching(client)) {
-            if (client._sfuViewerCountTimer) { clearTimeout(client._sfuViewerCountTimer); client._sfuViewerCountTimer = null; }
-            this.broadcastViewerCount(client.streamId);
-            return;
+        const watching = this._sfuViewerWatching(client);
+        if (client._sfuViewerCountTimer) {
+            if (!watching) return;                                      // still inside its set-up grace
+            clearTimeout(client._sfuViewerCountTimer);
+            client._sfuViewerCountTimer = null;
         }
-        if (client._sfuViewerCountTimer) return;                        // still inside its set-up grace
-        this.broadcastViewerCount(client.streamId);
+        if (client._sfuCountObserved === watching) return;
+        client._sfuCountObserved = watching;
+        this._queueViewerCount(client.streamId);
     }
 
     /** Follow what a viewer's transport really does: for the count, and for the line a set-up that never got a picture leaves. */
@@ -1001,10 +1022,10 @@ class BroadcastServer extends EventEmitter {
      */
     _scheduleViewerCountAfterSetup(ws, client) {
         if (client._sfuViewerCountTimer) clearTimeout(client._sfuViewerCountTimer);
+        client._sfuCountObserved = undefined;                            // fresh setup, including after a rewatch
         const timer = setTimeout(() => {
             client._sfuViewerCountTimer = null;
-            if (this.clients.get(ws) !== client) return;                  // it left (watching clears the timer)
-            this.broadcastViewerCount(client.streamId);
+            this._viewerCountChanged(ws, client);
         }, VIEWER_SETUP_GRACE_MS);
         if (timer.unref) timer.unref();
         client._sfuViewerCountTimer = timer;
