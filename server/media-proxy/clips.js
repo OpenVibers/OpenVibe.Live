@@ -314,7 +314,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // the clipped channel's streamer can open a private clip and everyone else gets the
         // missing-clip answer.
         let clip;
-        try { clip = await media.getClip(req.params.id); }
+        // ?fresh=1: the authority read (see vods.js) -- bypasses the shared Media read, records no view.
+        const authority = req.query && req.query.fresh === '1';
+        try { clip = await media.getClip(req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined); }
         catch (err) {
             if (err && err.name === 'MediaApiError' && err.status === 404) return clipNotFound(res);
             return mediaErr(res, err, 'Failed to get clip');
@@ -325,8 +327,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
         const ip = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
         const [, inserted, stream, st, comments] = await Promise.all([
             withUserFields(clip),
-            // Unique-view tracking (content_views stays in live.db).
-            db.run('INSERT INTO content_views (content_type, content_id, ip) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', ['clip', clip.id, ip]).catch(() => null),
+            // Unique-view tracking (content_views stays in live.db); an authority read records none.
+            authority ? Promise.resolve(null) : db.run('INSERT INTO content_views (content_type, content_id, ip) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', ['clip', clip.id, ip]).catch(() => null),
             clip.stream_id ? db.getStreamById(clip.stream_id).catch(() => null) : null,
             db.getClipAiState(clip.id).catch(() => null),
             commentCount('clip', clip.id, clip.title, req.ip).catch(() => null),   // null when Community is unreachable
