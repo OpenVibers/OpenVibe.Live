@@ -251,7 +251,7 @@ function forgetOld(now, resolveFn) {
  * One measured segment of a live stream. `at` is when the segment's audio ended (the job runs behind live).
  * Returns the stream's state after it; tells the streamer once when it has been silent for a minute.
  */
-function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, resolve = null, legacyNotify = null } = {}) {
+function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, resolve = null, legacyNotify = null, retryDelays: retryDelaysOpt = null } = {}) {
     if (!stream || stream.id == null || peakDb == null) return null;
     const sendUpsert = (payload) => chained(payload && payload.key, upsert || notify || defaultUpsert, payload);
     retryPendingSettles(resolve || defaultResolve);
@@ -341,9 +341,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             // the settle's success -- not this failure -- forgets the warned marker.
             if (!otherToldStream(stream.user_id, stream.id)) settleMine();
         };
-        let attempt;
-        let syncFailed = false;
-        try { attempt = sendUpsert(payload); } catch (err) { syncFailed = true; attempt = Promise.reject(err); }
+        const retryDelays = retryDelaysOpt || [1000, 3000, 9000];
         const legacyAttempt = (ambiguous = false) => {
             // The stream ended while the keyed send was in flight (07:11): a legacy bell
             // now would land after the end, for a stream that no longer exists. Skip the
@@ -362,24 +360,40 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             // cooldown must not burn -- a returned false or a rejection re-arms.
             Promise.resolve(lr).then((ok) => { if (ok === false) unburn(ambiguous); else { if (!ambiguous) clearSendPending(stream.user_id); noteWarned(stream.id, stream.user_id, at); } }, () => unburn(ambiguous)).catch(() => {});
         };
-        // A keyed write that REJECTS falls back to legacy exactly like one Network
-        // refused (04:46): rejection is undelivered, not a reason to skip the fallback.
-        // But a rejection (timeout/exception, not a synchronous local failure) is
-        // AMBIGUOUS (07:26): the write may land late, so the stamp stays and the
-        // outcome stays pending until the in-flight window ages out.
         // Unknown outcome (07:52): NO legacy fallback -- beside a possibly-landed keyed
-        // row it doubles the alert. Stay pending instead: the stamp keeps settles
+        // row it doubles the alert. The fallback fires only after a confirmed pre-write
+        // refusal (definite false / synchronous throw).
+        // Ambiguous while LIVE (08:00): retry the SAME keyed send with a bound -- if the
+        // timed-out write never committed, the retry is the warning's only way out while
+        // the stream stays silent (the key coalesces server-side, so no double alert).
+        // Bound exhausted (or the stream ended): stay pending -- the stamp keeps settles
         // requeueing until the window ages out, and end/rearm reconciles by resolve.
-        // The fallback fires only after a confirmed pre-write refusal (definite false).
         const ambiguousPending = () => {
             if (state.get(stream.id) !== s && !otherToldStream(stream.user_id, stream.id)) settleMine();
         };
-        Promise.resolve(attempt).then((r) => {
-            if (r === 'unknown') { ambiguousPending(); return; }
-            if (r === false) { legacyAttempt(false); return; }
-            clearSendPending(stream.user_id);
-            noteWarned(stream.id, stream.user_id, at);
-        }, (err) => { if (syncFailed || (err && err.syncThrow)) legacyAttempt(false); else ambiguousPending(); }).catch(() => {});
+        const onAmbiguous = (retriesLeft) => {
+            if (state.get(stream.id) !== s) { ambiguousPending(); return; }
+            if (!s.told || retriesLeft <= 0) return;
+            const delay = retryDelays[Math.min(retryDelays.length - retriesLeft, retryDelays.length - 1)] || 0;
+            s.retryTimer = setTimeout(() => {
+                if (state.get(stream.id) !== s || !s.told) return;
+                attemptSend(retriesLeft - 1);
+            }, delay);
+            if (s.retryTimer.unref) s.retryTimer.unref();
+        };
+        const attemptSend = (retriesLeft) => {
+            stampSendPending(stream.user_id);
+            let attempt;
+            let syncFailed = false;
+            try { attempt = sendUpsert(payload); } catch (err) { syncFailed = true; attempt = Promise.reject(err); }
+            Promise.resolve(attempt).then((r) => {
+                if (r === 'unknown') { onAmbiguous(retriesLeft); return; }
+                if (r === false) { legacyAttempt(false); return; }
+                clearSendPending(stream.user_id);
+                noteWarned(stream.id, stream.user_id, at);
+            }, (err) => { if (syncFailed || (err && err.syncThrow)) legacyAttempt(false); else onAmbiguous(retriesLeft); }).catch(() => {});
+        };
+        attemptSend(retryDelays.length);
     }
     return s;
 }

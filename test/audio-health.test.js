@@ -475,6 +475,34 @@ const segments = (from, to, file, t0, stream, notify) => {
         assert.ok(store.pending && store.pending[793], 'the end settle stays pending inside the in-flight window');
         assert.ok(!(store.warned && store.warned[9641]) === false, 'the marker is not discarded on the temporary settle');
     }
+    // Ambiguous outcomes retry the SAME key with a bound (08:00): unknown, unknown, then
+    // landed -- three keyed attempts, no legacy bell, stamp cleared by the success.
+    {
+        health._reset();
+        let attempts = 0; const legacy = [];
+        const seq = ['unknown', 'unknown', true];
+        const opts = { upsert: async () => seq[Math.min(attempts++, seq.length - 1)], legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: resolveLog, retryDelays: [0, 0, 0] };
+        await runSilent({ id: 9651, user_id: 794, protocol: 'rtmp' }, opts);
+        for (let i = 0; i < 40 && attempts < 3; i++) { await flush(); await new Promise((r) => setTimeout(r, 5)); }
+        process.stderr.write('DEBUG attempts=' + attempts + '\n'); assert.strictEqual(attempts, 3, 'the same keyed send retried until it landed');
+        assert.strictEqual(legacy.length, 0, 'still no legacy bell on uncertain results');
+        const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.warned && store.warned[9651], 'the landed retry earned the warned marker');
+        assert.ok(!(store.sendPending && store.sendPending[794]), 'success cleared the send stamp');
+    }
+    // Bound exhausted while still silent: no legacy, no infinite retry -- the outcome
+    // stays pending for the end/rearm settle to reconcile (08:00).
+    {
+        health._reset();
+        let attempts = 0; const legacy = [];
+        const opts = { upsert: async () => { attempts++; return 'unknown'; }, legacyNotify: (pl) => { legacy.push(pl); return true; }, resolve: resolveLog, retryDelays: [0, 0] };
+        await runSilent({ id: 9661, user_id: 795, protocol: 'rtmp' }, opts);
+        for (let i = 0; i < 40 && attempts < 3; i++) { await flush(); await new Promise((r) => setTimeout(r, 5)); }
+        assert.strictEqual(attempts, 3, 'one send plus two bounded retries, then it stops');
+        assert.strictEqual(legacy.length, 0, 'no fallback on an uncertain result, ever');
+        const store = JSON.parse(fs.readFileSync(require('../server/paths').data('audio-health-alerts.json'), 'utf8'));
+        assert.ok(store.warned && store.warned[9661], 'still-silent stream keeps its warned marker pending reconcile');
+    }
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
 }
