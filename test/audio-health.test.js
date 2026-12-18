@@ -166,6 +166,30 @@ const segments = (from, to, file, t0, stream, notify) => {
         await silentRun({ id: 9262, user_id: 703, protocol: 'rtmp' }, opts, t0 + 120000);
         assert.ok(attempts >= 2, 'a rejecting legacy path also re-arms (no burned cooldown)');
     }
+    // A synchronous throw from the keyed write is a failed delivery (03:48), not a
+    // success: it falls back and, with legacy down too, re-arms instead of burning.
+    {
+        health._reset();
+        let attempts = 0;
+        const opts = { upsert: () => { attempts++; throw new Error('keyed down'); }, legacyNotify: () => { throw new Error('legacy down'); }, resolve: resolveLog };
+        await silentRun({ id: 9271, user_id: 704, protocol: 'rtmp' }, opts, t0);
+        for (let i = 8; i <= 14; i++) health.noteSegment({ id: 9271, user_id: 704, protocol: 'rtmp' }, { path: silent, endedAtMs: t0 + i * 10000 }, opts);
+        await flush();
+        assert.ok(attempts >= 2, `a sync-throwing keyed write re-arms (got ${attempts} attempts)`);
+    }
+    // A failed settle keeps the warned marker (03:48): the next end retries it.
+    {
+        health._reset();
+        let settleAttempts = 0;
+        const flakyResolve = () => { settleAttempts++; return settleAttempts === 1 ? Promise.reject(new Error('resolve down')) : Promise.resolve(true); };
+        await silentRun({ id: 9281, user_id: 705, protocol: 'rtmp' }, { upsert: async () => true, resolve: flakyResolve }, t0);
+        assert.strictEqual(health.streamEnded(9281, { resolve: flakyResolve }), true, 'first end issues the settle');
+        await flush();
+        assert.strictEqual(health.streamEnded(9281, { resolve: flakyResolve }), true, 'the kept marker lets a later end retry the settle');
+        await flush();
+        assert.strictEqual(settleAttempts, 2, 'the settle was retried after its failure');
+        assert.strictEqual(health.streamEnded(9281, { resolve: flakyResolve }), false, 'a landed settle forgets the marker');
+    }
     // Overlapping slots (03:10): ending one stream must not settle the row the other still
     // needs, and ending the LAST one settles it -- in either order. A restart still settles
     // from the persisted warned map.

@@ -62,6 +62,24 @@ function warnedHasUser(userId) { return Object.values(loadSent().warned).some((w
 /** One keyed row per streamer: settling it forgets EVERY warned slot of theirs, or a
  *  sibling's stale entry would settle an already-resolved (or a future) row again. */
 function forgetWarnedForUser(userId) { const w = loadSent().warned; let changed = false; for (const k of Object.keys(w)) if (w[k] && w[k].user_id === userId) { delete w[k]; changed = true; } if (changed) persistSent(); }
+
+/**
+ * Settle one keyed row and forget its warned marker only once the resolve LANDS
+ * (03:48): a failed resolve keeps the marker, so a later end/rearm retries instead
+ * of leaving the alert standing with nothing left to settle it. While a settle is
+ * in flight for the user, repeat ends are no-ops (the marker is already spoken for).
+ */
+const _settleInFlight = new Set();
+function settleKeyedRow(userId, key, fn, payload) {
+    if (_settleInFlight.has(userId)) return false;
+    _settleInFlight.add(userId);
+    let p;
+    try { p = chained(key, fn, payload); } catch { _settleInFlight.delete(userId); return true; }
+    Promise.resolve(p).then(
+        () => { _settleInFlight.delete(userId); forgetWarnedForUser(userId); },
+        () => { _settleInFlight.delete(userId); /* marker kept: a later end/rearm retries the settle */ }).catch(() => {});
+    return true;
+}
 /** Another live stream of the same streamer still carries the told alert: settling this
  * stream's row would silence the warning the other stream still needs (02:47). */
 function otherToldStream(userId, exceptId) {
@@ -94,8 +112,10 @@ function chained(key, fn, payload) {
     const settle = (entry) => { entry.done = true; if (_writeChains.get(k) === entry) _writeChains.delete(k); };
     if (!cur || cur.done) {
         // Idle key: send now, synchronously as before. A synchronous finisher leaves no chain behind.
+        // A synchronous THROW is a failed write, never a silent success (03:48): it
+        // surfaces as a rejection so callers gating on delivery can fall back/retry.
         let result;
-        try { result = fn(payload); } catch { result = undefined; }
+        try { result = fn(payload); } catch (err) { result = Promise.reject(err); }
         if (result && typeof result.then === 'function') {
             const entry = { done: false, promise: null };
             entry.promise = result.then((v) => { settle(entry); return v; }, (e) => { settle(entry); throw e; });
@@ -181,8 +201,7 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
                 // Another slot of the same streamer may still be silent under the same
                 // keyed row: settling it here would clear their warning (02:47).
                 if (!otherToldStream(s.user_id, stream.id)) {
-                    try { sendResolve({ user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() }); } catch { /* */ }
-                    forgetWarnedForUser(s.user_id);
+                    settleKeyedRow(s.user_id, keyOf(stream, s), resolve || defaultResolve, { user_id: s.user_id, key: keyOf(stream, s), expires_at: new Date(at + 24 * 3600 * 1000).toISOString() });
                 }
             }
         }
@@ -250,12 +269,12 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
  */
 function streamEnded(streamId, { resolve = null } = {}) {
     const s = state.get(Number(streamId)) || state.get(streamId);
-    const settle = (userId) => { try { chained(keyOf(null, { user_id: userId }), resolve || defaultResolve, { user_id: userId, key: keyOf(null, { user_id: userId }), expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() }); } catch { /* */ } };
+    const settle = (userId) => settleKeyedRow(userId, keyOf(null, { user_id: userId }), resolve || defaultResolve, { user_id: userId, key: keyOf(null, { user_id: userId }), expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() });
     if (!s) {
         // Restarted since the warning: the persisted warned map still settles the row.
         const w = loadSent().warned[streamId] || loadSent().warned[Number(streamId)];
         if (!w) return false;
-        if (!otherToldStream(w.user_id, streamId)) { settle(w.user_id); forgetWarnedForUser(w.user_id); }
+        if (!otherToldStream(w.user_id, streamId)) return settle(w.user_id);
         return true;
     }
     const userId = s.user_id;
@@ -266,7 +285,7 @@ function streamEnded(streamId, { resolve = null } = {}) {
     // warned entry as the pending-settle marker; ending the last slot settles from it.
     // Settling at neither end left the alert standing forever.
     const siblingAlerted = [...state.values()].some((o) => o.user_id === userId && o.alerted);
-    if (!siblingAlerted && (hadWarn || warnedHasUser(userId))) { settle(userId); forgetWarnedForUser(userId); }
+    if (!siblingAlerted && (hadWarn || warnedHasUser(userId))) { settle(userId); }
     return true;
 }
 
@@ -287,4 +306,4 @@ function stateOf(streamId, now = Date.now()) {
     return out;
 }
 
-module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; } };
+module.exports = { peakDbOfWav, note, noteSegment, stateOf, setMic, streamEnded, keyOf, SILENT_DB, ALERT_AFTER_MS, REARM_MS, USER_COOLDOWN_MS, _reset: () => { state.clear(); sent = null; _settleInFlight.clear(); } };

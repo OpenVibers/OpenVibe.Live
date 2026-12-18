@@ -99,7 +99,7 @@ async function _upsertNotification(payload) {
         return Boolean(r && r.ok);   // false = Network did not take it (callers may fall back / retry)
     } catch (err) { console.warn('[Notify] Upsert error:', err.message); return false; }
 }
-function upsertNotification(payload) { return _upsertNotification(payload).catch(err => console.warn('[Notify] Upsert error:', err.message)); }
+function upsertNotification(payload) { return _upsertNotification(payload).catch(err => { console.warn('[Notify] Upsert error:', err.message); return false; }); }
 
 /** Settle one keyed row for a (LIVE) user: { user_id | network_user_id, key, expires_at? }. A row that
  *  was never created answers 404 on Network — that is fine here, not a failure. */
