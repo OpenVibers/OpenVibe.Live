@@ -6087,10 +6087,10 @@ async function _switchActiveAudio(audioId) {
                 newStream = await _getUserMediaWithTimeout({ audio: softConstraints, video: false });
                 _warnDeviceMismatch('mic');
             } catch (softErr) {
-                throw new Error('Could not access microphone: ' + softErr.message);
+                throw Object.assign(new Error('Could not access microphone: ' + softErr.message), { name: softErr.name, cause: softErr });   // the name lets OVCapture.explain say why
             }
         } else {
-            throw new Error('Could not access microphone: ' + err.message);
+            throw Object.assign(new Error('Could not access microphone: ' + err.message), { name: err.name, cause: err });
         }
     }
     const newTrack = newStream.getAudioTracks()[0];
@@ -6499,6 +6499,18 @@ window.addEventListener('online', () => _bcReconnectNow('Network back'));
 window.addEventListener('online', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } });
 try { if (navigator.connection) navigator.connection.addEventListener('change', () => { try { for (const [, ss] of broadcastState.streams) _bcHealthObserve(ss); } catch { /* optional */ } if (navigator.onLine !== false) _bcReconnectNow('Network changed'); }); } catch { /* */ }
 
+/**
+ * A camera, screen or microphone that failed while live, in the shared plain words (OVCapture.explain, the same as the
+ * Go live help): what happened and the first thing to do, never the browser's "NotReadableError: Could not start video
+ * source" (the owner, 12-18: errors "better and cleaner and smooth and seamless"). The details stay in the console.
+ */
+function _deviceProblemWords(err, mode) {
+    try { console.warn('[Broadcast] device problem', mode, err); } catch { /* */ }
+    const fix = window.OVCapture && typeof OVCapture.explain === 'function' ? OVCapture.explain(err || {}, mode) : null;
+    if (fix && fix.title) return fix.steps && fix.steps[0] ? `${fix.title}. ${fix.steps[0]}` : fix.title;
+    return mode === 'mic_only' ? 'Your microphone did not start. Press it again to retry.' : mode === 'screen' ? 'Screen sharing did not start. Try again.' : 'Your camera did not start. Try again.';
+}
+
 async function chooseBroadcastCamera(cameraId, buttonEl = null) {
     const previousCameraId = _getPreferredCameraId();
     const buttons = Array.from(document.querySelectorAll('#bc-camera-sheet .bc-camera-choice'));
@@ -6511,7 +6523,7 @@ async function chooseBroadcastCamera(cameraId, buttonEl = null) {
         closeCameraSwitcher();
     } catch (err) {
         _syncCameraSelectionUI(previousCameraId);
-        toast('Could not switch camera: ' + (err.message || 'Unknown error'), 'error');
+        toast(_deviceProblemWords(err, 'camera_only'), 'error');
     } finally {
         buttons.forEach(btn => btn.classList.remove('is-loading'));
     }
@@ -6541,7 +6553,7 @@ async function toggleScreenShare() {
             toast(broadcastState.settings.screenShare ? 'Screen share on' : 'Camera on', 'success');
         } catch (err) {
             ss._suppressRecovery = false;
-            toast('Failed to switch: ' + err.message, 'error');
+            toast(_deviceProblemWords(err, broadcastState.settings.screenShare ? 'screen' : 'camera'), 'error');
             broadcastState.settings.screenShare = !broadcastState.settings.screenShare; saveBroadcastSettings();
             _syncScreenShareUI();
         }
@@ -6575,7 +6587,7 @@ async function toggleCameraOverlay() {
             ss._suppressRecovery = false;
             ss._cameraOverlayEnabled = !ss._cameraOverlayEnabled;
             if (btn) btn.classList.toggle('bc-ctrl-btn-active', ss._cameraOverlayEnabled);
-            toast('Failed to toggle camera overlay: ' + err.message, 'error');
+            toast(_deviceProblemWords(err, 'camera_only'), 'error');
         }
     }
 }
@@ -6782,7 +6794,7 @@ async function toggleScreenShareMic() {
         try {
             micStream = await _getUserMediaWithTimeout({ audio: buildAudioConstraints(s, s.forceAudio), video: false });
         } catch (err) {
-            toast('Could not access microphone: ' + err.message, 'error');
+            toast(_deviceProblemWords(err, 'mic_only'), 'error');
             return;
         }
         ss._micStream = micStream;
