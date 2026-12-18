@@ -617,7 +617,7 @@ async function buildPulse() {
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
-        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.newPeaks && pulse.newPeaks.best, pulse.watchingNow && pulse.watchingNow.busiest]);
+        pulse.newPeople && pulse.newPeople.newest, pulse.longestStream, pulse.mostDaysLive, pulse.risingChannel, pulse.mostFollowedNewChannel, pulse.newPeaks && pulse.newPeaks.best, pulse.watchingNow && pulse.watchingNow.busiest]);
     _pulseCache = { at: Date.now(), data: pulse };
     return pulse;
 }

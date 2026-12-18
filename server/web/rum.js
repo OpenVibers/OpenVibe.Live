@@ -43,8 +43,10 @@ const STEPS_PER_MINUTE = 30; // channel visits' step lines logged per minute (lo
 /** The browser family and major version of a beacon (12-11: an error count without where it happened could not be placed). */
 function browserOf(ua) {
     const u = String(ua || '');
-    const m = /Edg\/(\d+)/.exec(u) || null;
-    if (m) return `edge ${m[1]}`;
+    // Edge on Android (EdgA) and on iOS (EdgiOS) say Chrome or Safari too, so Edge's own tokens are read first. They keep
+    // their platform in the name, as Chrome and Safari do: Edge on iOS is WebKit under the hood, and a different decoder.
+    const m = /Edg(A|iOS)?\/(\d+)/.exec(u) || null;
+    if (m) return `edge${m[1] === 'A' ? '-android' : m[1] === 'iOS' ? '-ios' : ''} ${m[2]}`;
     const f = /Firefox\/(\d+)/.exec(u); if (f) return `firefox ${f[1]}`;
     const c = /(?:Chrome|CriOS)\/(\d+)/.exec(u); if (c) return `${/Android/.test(u) ? 'chrome-android' : /CriOS/.test(u) ? 'chrome-ios' : 'chrome'} ${c[1]}`;
     const s = /Version\/(\d+)[^ ]* (?:Mobile\/\S+ )?Safari/.exec(u); if (s) return `${/iPhone|iPad/.test(u) ? 'safari-ios' : 'safari'} ${s[1]}`;

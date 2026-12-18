@@ -22,14 +22,19 @@ const tokensSeen = [];
 const mediaCalls = [];
 const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', r));
 
+let holdTokenReply = null;
 const tokenStub = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
         const f = new URLSearchParams(raw);
         tokensSeen.push({ url: req.url, grant: f.get('grant_type'), audience: f.get('audience'), scope: f.get('scope') });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ access_token: `svc-token-for-${f.get('audience')}`, token_type: 'Bearer', expires_in: 300, scope: 'media.object.read media.object.list' }));
+        const reply = () => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ access_token: `svc-token-for-${f.get('audience')}`, token_type: 'Bearer', expires_in: 300, scope: 'media.object.read media.object.list' }));
+        };
+        if (holdTokenReply) holdTokenReply(reply);
+        else reply();
     });
 });
 const mediaStub = http.createServer((req, res) => {
@@ -107,6 +112,24 @@ const mediaStub = http.createServer((req, res) => {
         await media.request('GET', '/vods');
         assert.strictEqual(mediaCalls[0].headers.authorization, 'Bearer svc-token-for-openvibe.media');
         assert.notStrictEqual(mediaCalls[0].headers.authorization, 'Bearer retired-per-app-key');
+    });
+    await check('an authoritative read aborts during auth without making a late Media request', async () => {
+        media._reset();
+        mediaCalls.length = 0;
+        const authInFlight = new Promise((resolve) => { holdTokenReply = resolve; });
+        const ctrl = new AbortController();
+        const pending = media.listVods({ stream_id: 27 }, { signal: ctrl.signal });
+        const releaseAuth = await authInFlight;
+        try {
+            ctrl.abort();
+            await assert.rejects(pending, /Media request canceled/);
+            assert.strictEqual(mediaCalls.length, 0, 'still waiting on the shared token, not calling Media');
+        } finally {
+            holdTokenReply = null;
+            releaseAuth();
+        }
+        await media.getRecording('test');
+        assert.deepStrictEqual(mediaCalls.map((c) => c.url), ['/api/v1/live/recordings/test'], 'late auth did not restart the canceled read');
     });
     await check('the client is off under LIVE_DRILL', () => {
         const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'media-client.js'), 'utf8');

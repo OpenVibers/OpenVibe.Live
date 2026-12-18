@@ -133,7 +133,11 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
         const b = read('public/js/broadcast.js');
         assert.ok(/if \(camStream && window\.OVCamPip && OVCamPip\.wanted\(ss\) && await OVCamPip\.prepare\(ss\)\) \{[\s\S]{0,900}OVCamPip\.start\(ss, camStream\);\n\s+\} else if \(camStream\) \{\n\s+_startPipComposite\(/.test(b),
             'its own stream when its slot and go-live are ready, drawn in as before otherwise');
-        assert.ok(/\/\/ Screen share without camera overlay \(a camera that was its own stream ends with it\)\n\s+if \(window\.OVCamPip\) OVCamPip\.stop\(streamId\);/.test(b), 'turning the camera off ends its stream');
+        assert.ok(/\/\/ Without a camera overlay, a camera that was its own stream ends with this one\.\n\s+if \(!ss\._cameraOverlayEnabled && window\.OVCamPip\) OVCamPip\.stop\(ss\.streamData && ss\.streamData\.id\);/.test(b), 'turning the camera off ends its stream');
+        // Going live opens the screen first and makes the stream only once there is a picture: the camera's own stream is
+        // made from that row, so the camera bubble is added after it (12-17); a re-capture of a live stream adds it at once.
+        assert.ok(/if \(ss\._cameraOverlayEnabled && !opts\.deferOverlay\) await captureScreenCameraOverlay\(ss, opts\);/.test(b), 'a re-capture adds the camera at once');
+        assert.ok(/if \(isScreenMode && ss\._cameraOverlayEnabled\) await captureScreenCameraOverlay\(ss, \{/.test(b), 'going live adds it once the stream exists');
         assert.ok(/_cleanupComposite\(ss\);\n\s+if \(window\.OVCamPip\) OVCamPip\.stop\(streamId\);/.test(b), 'ending the stream ends the camera');
         const feats = JSON.parse(read('public/features.json')).features.broadcast.js;
         assert.ok(feats.indexOf('/js/broadcast-cam-pip.js') === feats.indexOf('/js/broadcast.js') + 1, 'loads right after broadcast.js (its helpers)');

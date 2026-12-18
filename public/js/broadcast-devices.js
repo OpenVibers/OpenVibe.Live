@@ -305,7 +305,7 @@ function _bcSyncPicks() {
  * Sound from your microphone"): while the camera cannot be opened, What viewers will get says that nothing is ready to
  * send yet and why; its rows wait, dimmed, until the camera comes on.
  */
-function _glMarkPreflight(fix) {
+function _glMarkPreflight(fix, tail = 'Press Try again above, or use a screen or an app instead.') {
     document.querySelectorAll('.bc-preflight').forEach((pre) => {
         let line = pre.querySelector('.bc-preflight-blocked');
         if (!fix) { pre.removeAttribute('data-blocked'); if (line) line.remove(); return; }
@@ -317,15 +317,21 @@ function _glMarkPreflight(fix) {
             const head = pre.querySelector('.bc-preflight-h');
             if (head) head.after(line); else pre.prepend(line);
         }
-        line.textContent = `Nothing is ready to send yet: ${String(fix.title || 'the camera is not on').replace(/\.$/, '').toLowerCase()}. Press Try again above, or use a screen or an app instead.`;
+        line.textContent = `Nothing is ready to send yet: ${String(fix.title || 'the camera is not on').replace(/\.$/, '').toLowerCase()}. ${tail}`;
     });
 }
 
-function _glShowFix(fix) {
-    _glMarkPreflight(fix);
-    const box = document.getElementById('gl-fix');
-    if (!box) return;
-    if (!fix) { box.hidden = true; box.replaceChildren(); return; }
+/**
+ * The fix box: what went wrong and what to tap. `box` is which one ('gl-fix' for the camera step, 'gl-golive-fix' when
+ * Go Live was pressed); `actions` are buttons under the steps, each { label, primary, run } — pressing one clears the box
+ * and runs it (Try again, Go live with sound only, Pick another camera …); `preflight` is how the "nothing is ready
+ * to send yet" line ends, when it is not the usual "Press Try again above, or use a screen or an app instead."
+ */
+function _glShowFix(fix, { box: boxId = 'gl-fix', actions = [], preflight } = {}) {
+    _glMarkPreflight(fix, preflight);
+    const box = document.getElementById(boxId) || document.getElementById('gl-fix');
+    if (!box) return false;
+    if (!fix) { box.hidden = true; box.replaceChildren(); return true; }
     const title = document.createElement('p');
     title.className = 'gl-fix-title';
     const icon = document.createElement('i');
@@ -335,8 +341,26 @@ function _glShowFix(fix) {
     const list = document.createElement('ol');
     list.className = 'gl-fix-steps';
     for (const s of fix.steps) { const li = document.createElement('li'); li.textContent = s; list.append(li); }
-    box.replaceChildren(title, list);
+    const parts = [title, list];
+    if (actions.length) {
+        const row = document.createElement('div');
+        row.className = 'gl-fix-actions';
+        for (const a of actions) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = a.primary ? 'btn btn-primary' : 'btn btn-secondary';
+            b.textContent = a.label;
+            b.addEventListener('click', () => {
+                box.hidden = true; box.replaceChildren();
+                try { a.run(); } catch (e) { console.warn('[Broadcast] fix action failed:', e && e.message); }
+            });
+            row.append(b);
+        }
+        parts.push(row);
+    }
+    box.replaceChildren(...parts);
     box.hidden = false;
+    return true;
 }
 
 /**
