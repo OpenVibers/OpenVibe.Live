@@ -37,7 +37,11 @@ const old = _chatEventOf({ message_type: 'system', message: '\u{1F534} AmberFier
 assert.strictEqual(old.kind, 'live'); assert.strictEqual(old.name, 'AmberFieraGames37');
 
 const fromMeta = _chatEventOf({ message_type: 'system', message: 'something else', metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One' } });
-assert.strictEqual(fromMeta.name, 'iZoR_One', 'the name comes from the link when the text is not the usual one');
+assert.strictEqual(fromMeta.name, 'Someone', 'a person is never read back out of the link (audit D)');
+const SUBJ = 'usr_0123456789ABCDEFGHJKMNPQRS';
+const fromFields = _chatEventOf({ message_type: 'system', message: 'something else', display_name: 'Izo R', username: 'iZoR_One', sender_subject_id: SUBJ, metadata: { kind: 'live_link', url: 'https://openvibe.live/@iZoR_One' } });
+assert.strictEqual(fromFields.name, 'Izo R', 'the name comes from the message fields');
+assert.strictEqual(fromFields.subject, SUBJ, 'the subject rides on the event for the avatar');
 
 const rd = _chatEventOf({ message_type: 'system', message: '\u{1F4F0} goosely: “Second McDoanld\'s Run: Bug Fix Later” at https://openvibe.live/rundown/e/2891',
     metadata: { rundown_episode: 2891, url: 'https://openvibe.live/rundown/e/2891' } });
@@ -63,7 +67,8 @@ assert.ok(/showTime = !!opts\.isGlobal \|\| !!chatSettings\.showTimestamps/.test
 assert.ok(/_CHAT_EV_FOLD_MS/.test(card) && /\$\{when\.text\} · again/.test(card), 'the same person within 15 minutes updates the card');
 // One row a card (the owner, 2026-11-10: the cards took more room than the messages around them).
 assert.ok(/line\.appendChild\(meta\)/.test(card), 'the time is on the line, not under it');
-assert.ok(/face\.src = `https:\/\/openvibe\.network\/avatar\/\$\{encodeURIComponent\(ev\.name\)\}\?s=64`/.test(card) && /face\.onerror = \(\) => face\.remove\(\)/.test(card), "the streamer's picture, and the live dot where there is none");
+assert.ok(/\/avatar\/u\/\$\{ev\.subject\}\?s=64/.test(card), "the streamer's picture by subject first (audit B)");
+assert.ok(/avatar\/\$\{encodeURIComponent\(ev\.name\)\}\?s=64/.test(card) && /face\.onerror = \(\) => face\.remove\(\)/.test(card), "the streamer's picture (by name as fallback), and the live dot where there is none");
 assert.ok(!/chat-ev-copy/.test(src), 'no copy button: the link has its own menu');
 const evCss = src.slice(src.indexOf('function _chatEvCss('), src.indexOf('function _chatEvTime('));
 assert.ok(/\.chat-ev\{[^}]*flex-shrink:0;[^}]*min-height:36px;margin:6px 0;/.test(evCss), 'a row the height of a message, 6 px from its neighbours, never squeezed by the flex list');

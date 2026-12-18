@@ -3135,9 +3135,11 @@ function _chatEventOf(m) {
     if ((meta && meta.kind === 'live_link') || live) {
         const url = _chatEvSafeUrl((meta && meta.url) || (live && live[2]));
         if (!url) return null;
-        const handle = (url.match(/\/@([^/?#]+)/) || [])[1];
-        const name = (live && live[1]) || (handle ? decodeURIComponent(handle) : 'Someone');
-        return { kind: 'live', id: m.id, name, url, at, key: `live:${name.toLowerCase()}`, thumb: _chatEvThumb(meta && meta.thumb) };
+        // Audit D: the person comes from the message fields, never back out of the link.
+        const subject = [m.subject, m.subject_id, m.sender_subject_id, m.user_subject, m.author_subject, m.owner_subject]
+            .find((v) => typeof v === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(v)) || null;
+        const name = (live && live[1]) || m.display_name || m.username || 'Someone';
+        return { kind: 'live', id: m.id, name, url, subject, at, key: `live:${name.toLowerCase()}`, thumb: _chatEvThumb(meta && meta.thumb) };
     }
     const rd = text.match(_CHAT_EV_RUNDOWN_RE);
     if ((meta && meta.rundown_episode) || rd) {
@@ -3410,12 +3412,13 @@ function renderChatEventCard(ev, opts = {}) {
     icon.setAttribute('aria-hidden', 'true');
     if (ev.kind === 'rundown') icon.innerHTML = '<i class="fa-solid fa-newspaper"></i>';
     if (ev.kind === 'vod') icon.innerHTML = '<i class="fa-solid fa-film"></i>';
-    // The streamer's own picture (the network's address for it, by name); the live dot stays where there is none.
-    if (ev.kind === 'live' && /^[A-Za-z0-9_]{2,32}$/.test(String(ev.name || ''))) {
+    // The streamer's own picture (by subject where the event carries one, else by name);
+    // the live dot stays where there is none.
+    if (ev.kind === 'live' && (ev.subject || /^[A-Za-z0-9_]{2,32}$/.test(String(ev.name || '')))) {
         const face = document.createElement('img');
         face.className = 'chat-ev-face';
         face.alt = ''; face.loading = 'lazy'; face.decoding = 'async';
-        face.src = `https://openvibe.network/avatar/${encodeURIComponent(ev.name)}?s=64`;
+        face.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.name)}?s=64`;
         face.onerror = () => face.remove();
         icon.appendChild(face);
     }
