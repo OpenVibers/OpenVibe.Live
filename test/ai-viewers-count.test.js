@@ -634,7 +634,12 @@ const path = require('path');
             if (reads === 1) return await new Promise((resolve) => { releaseLockRead = () => resolve(snap); });
             if (reads === 2) return snap;   // the refresh initial snapshot, before the mute write commits
             if (reads === 3) return await new Promise((resolve) => { releaseCommitRead = () => resolve(snap); });
-            if (holdNew) return await new Promise((resolve) => { held.push({ snap, resolve }); });
+            if (holdNew) {
+                // Resolve the refresh retry and the mute post-commit read independently: their microtask order is not
+                // part of the contract, so tag which caller holds each entry.
+                const fromRefresh = new Error().stack.includes('applyConfigForUser');
+                return await new Promise((resolve) => { held.push({ snap, resolve, fromRefresh }); });
+            }
             return snap;
         };
         settingsMod.updateSettings = async (_id, patch) => {
@@ -653,8 +658,10 @@ const path = require('path');
             for (let i = 0; i < 50 && held.length < 2; i++) await new Promise((r) => setImmediate(r));
             assert.ok(held.length >= 2, 'the refresh retry read and the mute post-commit read are held');
             holdNew = false;
-            const commandFresh = held.pop();
-            for (const h of held) h.resolve(h.snap);
+            const commandFresh = held.find((h) => !h.fromRefresh);
+            const refreshHeld = held.filter((h) => h.fromRefresh);
+            assert.ok(commandFresh && refreshHeld.length >= 1, 'both the refresh retry and the mute post-commit read are held');
+            for (const h of refreshHeld) h.resolve(h.snap);
             await refreshing;
             assert.deepStrictEqual(w.settings.runtime.muted, ['bot1'], 'the refresh publishes the committed muted state, not the held stale snapshot');
             assert.deepStrictEqual(engine.activeBots(w).map((x) => x.username), ['bot2'], 'only bot2 is active after the refresh');
