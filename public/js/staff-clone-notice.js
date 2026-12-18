@@ -2,9 +2,11 @@
 (() => {
     'use strict';
     const path = '/api/ai-viewers/clone-notice';
+    const sessionKeys = new Set(['token', 'ov_token', 'openvibe_active_account', 'ov_live_session_epoch']);
     let active = null;
     let expected = '';
     let parked = false;
+    let storageRefreshQueued = false;
 
     function clear() {
         // Discard the old DOM and abort the request even if the browser is about to freeze this page.
@@ -83,6 +85,18 @@
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) clear();
         else revalidate();
+    });
+    window.addEventListener('storage', event => {
+        // Other Live tabs can finish signing in without taking this tab's focus.
+        // Keys (including clear()) are invalidation only. Never read either stored value.
+        if (event.key !== null && !sessionKeys.has(event.key)) return;
+        clear();
+        if (storageRefreshQueued || !foreground()) return;
+        storageRefreshQueued = true;
+        requestAnimationFrame(() => {
+            storageRefreshQueued = false;
+            revalidate();
+        });
     });
     window.addEventListener('blur', clear);
     window.addEventListener('focus', revalidate);

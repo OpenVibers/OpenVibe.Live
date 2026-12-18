@@ -14,9 +14,21 @@ if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) {
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const client = read('public/js/staff-clone-notice.js');
 const css = read('public/css/staff-clone-notice.css');
-const authHook = read('public/js/app.js').split('function onAuthChange() {')[1]?.split('// Older notification links')[0];
+const app = read('public/js/app.js');
+const authHook = app.split('function onAuthChange() {')[1]?.split('// Older notification links')[0];
 assert.match(authHook, /LiveStaffCloneNotice\.sync\(currentUser\?\.id\)/, 'the real SPA attaches/clears the private notice from its auth change hook');
 assert.match(authHook, /loadScript\('\/js\/staff-clone-notice\.js'\)/);
+const logout = app.split('function logout() {')[1]?.split('async function loadUser()')[0];
+assert.match(logout, /document\.cookie = 'ov_token=;[^']+';[\s\S]*localStorage\.removeItem\('token'\)/,
+    'legacy logout clears the cookie before announcing storage-key removals to peers');
+assert.match(app, /localStorage\.setItem\('ov_live_session_epoch', crypto\.randomUUID\(\)\)/,
+    'the epoch producer writes random data, not credentials or identity');
+assert.match(logout, /\.then\(res => \{ if \(res\.ok\) _signalLiveSessionChange\(\)/,
+    'logout signals cookie-only peers only after the server responds successfully');
+assert.match(app, /fedcmLogin: '\/api\/auth\/fedcm'[\s\S]*?if \(r && r\.ok\) \{[\s\S]*?_signalLiveSessionChange\(\);[\s\S]*?location\.reload\(\)/,
+    'FedCM signals peers after the cookie-setting response and before reload');
+assert.doesNotMatch(client, /document\.cookie|\b(?:oldValue|newValue)\b|(?:localStorage|sessionStorage)\.(?:getItem|setItem)/,
+    'notice uses storage event keys only and never reads or publishes credentials');
 const html = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>:root{--navbar-h:56px} body{margin:0} .container{box-sizing:border-box;padding-inline:16px}
 #fixture-page{padding-top:var(--navbar-h)}</style>
@@ -193,9 +205,45 @@ const until = async (fn, message = 'browser assertion timed out') => {
         assert.equal(await shown(), false, 'cache restore waits for fresh authorization');
         hold(); hold = null;
         await until(shown);
+        // Stay focused after the preceding revalidation: a background SSO callback can now set the
+        // new cookie and change an existing auth storage key without a visibility/focus event here.
+        let beforeStorage = reads.length;
+        await tab.evaluate(`window.noticeDuringStorage = null;
+            window.addEventListener('storage', event => {
+                if (event.key === 'token') window.noticeDuringStorage = !!document.querySelector('#live-staff-clone-notice');
+            });`);
+        await other.evaluate("fetch('/test-session?id=5').then(() => localStorage.setItem('token', 'opaque-test-signal'))");
+        await until(() => tab.evaluate('window.noticeDuringStorage !== null'), 'the focused page must receive the real cross-tab storage event');
+        assert.equal(await tab.evaluate('window.noticeDuringStorage'), false, 'invalidate the DOM synchronously before revalidating a background switch');
+        assert.ok(await tab.evaluate('!document.hidden && document.hasFocus()'), 'no foreground change was needed to invalidate it');
+        await until(() => reads.length > beforeStorage);
+        assert.deepEqual(reads.at(-1), { owner: 5, expected: '4' });
+        assert.equal(await shown(), false, 'the peer changed the cookie after the last foreground fetch');
+
+        // Cookie-only auth may provide just a non-sensitive epoch hint. It authorizes nothing by itself.
+        await other.evaluate("fetch('/test-session?id=4').then(() => localStorage.setItem('ov_live_session_epoch', 'test-epoch-1'))");
+        await until(shown);
+        await tab.evaluate("window.unrelatedSeen = false; window.addEventListener('storage', event => { if (event.key === 'theme') window.unrelatedSeen = true; })");
+        beforeStorage = reads.length;
+        await other.evaluate("localStorage.setItem('theme', 'light')");
+        await until(() => tab.evaluate('window.unrelatedSeen'));
+        assert.equal(reads.length, beforeStorage, 'an unrelated storage change does not request a notice');
+        assert.ok(await shown());
+
+        // A response already on the wire must not resurrect a notice after clear() from a peer logout.
+        holdNext = true;
+        await tab.evaluate('void (window.delayedPeerLogout = LiveStaffCloneNotice.sync(4))');
+        await until(() => hold);
+        beforeStorage = reads.length;
+        await other.evaluate("fetch('/test-session?id=0').then(() => localStorage.clear())");
+        await until(() => reads.length > beforeStorage, 'clear() emits key=null and still invalidates');
+        assert.deepEqual(reads.at(-1), { owner: 0, expected: '4' });
+        hold(); hold = null;
+        await tab.evaluate('window.delayedPeerLogout');
+        assert.equal(await shown(), false, 'stale progress never redraws the notification after a peer logout');
         await other.close();
         await tab.close();
-        console.log('ai-clone-notice-chrome: 390px, cookie auth without JS token, dismissal, auth races and cross-tab/lifecycle revalidation passed');
+        console.log('ai-clone-notice-chrome: 390px, cookie auth without JS token, dismissal, auth races and foreground/background cross-tab revalidation passed');
     } finally {
         hold?.();
         await browser?.close();
