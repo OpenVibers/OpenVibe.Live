@@ -591,6 +591,20 @@ check('E8 a transport that is starting is not frozen: not the packet-free sample
     assert.equal(old.observe({ framesDecoded: 0, packetsReceived: 40 }, 6000).freeze, true);
 });
 
+check('E9 a later inferred freeze cannot inherit the client\'s startup marker', () => {
+    const tracker = new viewerHealth.ViewerTracker();
+    const startup = tracker.observe({ framesDecoded: 0, packetsReceived: 40, freezeCount: 1, fresh: true }, 1000);
+    assert.equal(startup.first, true);
+    assert.equal(startup.fresh, true, 'a new freeze reported by the client retains its startup marker');
+
+    const playing = tracker.observe({ framesDecoded: 30, packetsReceived: 120, freezeCount: 1, fresh: true }, 6000);
+    assert.equal(playing.freeze, false, 'decoded frames clear the prior freeze');
+    const later = tracker.observe({ framesDecoded: 30, packetsReceived: 180, freezeCount: 1, fresh: true }, 11000);
+    assert.equal(later.first, true, 'packets without new frames are a different, inferred freeze');
+    assert.match(later.reason, /no new frame/);
+    assert.equal(later.fresh, false, 'the unchanged client counter makes fresh describe an older freeze');
+});
+
 // ── F: the server's keyframe asks, and what it answers when there is nothing to ask ────────
 // (The handler answers after a moment, so these checks run in the async part below.)
 const broadcastServer = require('../server/streaming/broadcast-server');

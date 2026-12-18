@@ -137,7 +137,7 @@ class ViewerTracker {
      */
     observe(sample, now = Date.now()) {
         const s = normalize(sample);
-        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, fresh: s.fresh, bufferMs: bufferMs(s), delayMs: s.delayMs };
+        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, fresh: false, bufferMs: bufferMs(s), delayMs: s.delayMs };
         const prev = this.last;
         this.last = { ...s, at: now };
         // What tells a decoder waiting for a keyframe (no keyframe decoded) from one that cannot keep up (keyframes
@@ -150,6 +150,8 @@ class ViewerTracker {
             this.clientFreezeCount = cf;
             out.freeze = true;
             out.first = true;
+            // This marker describes the client's most recent freeze, not a newly inferred stall.
+            out.fresh = s.fresh;
             // A freeze that began before the transport showed a frame is a start-up that never got its first frame, not
             // a picture that stopped (12-17: six of the week's freezes began within 15 s of a fresh transport).
             out.reason = s.fresh ? 'the player saw the picture freeze before this transport showed a frame' : 'the player saw the picture freeze';
