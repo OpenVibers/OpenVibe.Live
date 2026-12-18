@@ -5,19 +5,15 @@ const express = require('express');
 
 const db = require('../server/db/database');
 const auth = require('../server/auth/auth');
-const principal = require('../server/net/network-principal');
 const chat = require('../server/chat/chat-reads');
 const insights = require('../server/chat/insight-client');
 const budget = require('../server/ai/viewers/budget');
 const engine = require('../server/ai/viewers/index');
-const { OV_NETWORK_INTERNAL_URL } = require('../server/utils/notify');
-const audit = require('../server/ai/viewers/clone-audit');
 
 const SUBJECT = n => 'usr_' + String(n).padStart(26, '0');
 const sample = 'synthetic chat sample not for the audit or notice';
 const noticeCalls = [];
 const history = [], local = [];
-let networkOutcome = 'sent';
 const realFetch = global.fetch;
 
 auth.requireAuth = (req, res, next) => {
@@ -27,19 +23,9 @@ auth.requireAuth = (req, res, next) => {
         return next();
     }).catch(next);
 };
-principal.configured = () => true;
-principal.headersFor = async path => {
-    assert.equal(path, '/internal/notifications/push');
-    return { Authorization: 'Bearer test-only' };
-};
-global.fetch = async (url, options) => {
-    assert.equal(url, OV_NETWORK_INTERNAL_URL + '/internal/notifications/push', 'no real service calls from this fixture');
-    assert.equal(options.method, 'POST');
-    assert.equal(options.redirect, 'error');
-    noticeCalls.push(JSON.parse(options.body));
-    if (networkOutcome === 'unknown') throw new Error('simulated lost outcome');
-    if (networkOutcome === 'skipped') return Response.json({ ok: true, skipped: true });
-    return Response.json({ ok: true, notification: { id: 'fake-receipt' } });
+global.fetch = async url => {
+    noticeCalls.push(String(url));
+    throw new Error('No network call is authorized in this fixture');
 };
 chat.userHistory = async (id) => { history.push(id); return { messages: [{ message: sample }] }; };
 chat.relayHistory = async () => assert.fail('a relay handle is not a cross-channel target');
@@ -67,11 +53,6 @@ async function row(botId) {
 async function count(table) {
     const r = await db.get('SELECT COUNT(*) AS n FROM ' + table);
     return Number(r.n);
-}
-const actor = { id: 2, role: 'global_mod', isOwner: false };
-async function makePending(targetId, n) {
-    return audit.commitClone({ channel_user_id: actor.id, username: 'audit-fixture-' + n, source: 'clone',
-        cloned_from_kind: 'user', cloned_from_ref: String(targetId) }, { actor, targetId });
 }
 
 (async () => {
@@ -103,24 +84,17 @@ async function makePending(targetId, n) {
         return { status: res.status, headers: res.headers, body: await res.json() };
     };
     try {
-        // A staff cross-channel clone uses the normal history, commits one audit, and delivers a private, minimal bell item.
+        // A staff cross-channel clone uses the normal history and commits one audit with a pending notice intent.
         const created = await call('/clone', 2, { kind: 'user', ref: 4 });
         assert.equal(created.status, 201, JSON.stringify(created.body));
         const botId = created.body.bot.id;
         const saved = await row(botId);
         assert.deepEqual([Number(saved.actor_user_id), saved.actor_role, saved.actor_is_owner, saved.actor_subject_id,
             Number(saved.target_user_id), saved.target_subject_id, Number(saved.channel_user_id), saved.scope, saved.outcome, saved.notice_state],
-        [2, 'global_mod', false, SUBJECT(102), 4, SUBJECT(204), 2, 'site_wide_chat', 'created', 'sent']);
-        assert.ok(saved.created_at && saved.notice_at);
+        [2, 'global_mod', false, SUBJECT(102), 4, SUBJECT(204), 2, 'site_wide_chat', 'created', 'pending']);
+        assert.ok(saved.created_at);
         assert.deepEqual(history, [4]);
-        assert.deepEqual(Object.keys(noticeCalls[0]).sort(),
-            ['category', 'message', 'service', 'silent', 'subject', 'title', 'type', 'url'].sort());
-        assert.equal(noticeCalls[0].subject, SUBJECT(204));
-        assert.equal(noticeCalls[0].silent, true);
-        assert.equal(noticeCalls[0].service, 'live');
-        assert.equal(JSON.stringify(noticeCalls[0]).includes(sample), false);
-        await Promise.all([audit.notifyClone(botId), audit.notifyClone(botId)]);
-        assert.equal(noticeCalls.length, 1, 'the submitted clone does not notify twice');
+        assert.deepEqual(noticeCalls, [], 'a resolved recipient must not reach the general Network push endpoint');
 
         assert.equal((await call('/clone-audit')).status, 401);
         assert.equal((await call('/clone-audit', 2)).status, 403);
@@ -145,7 +119,7 @@ async function makePending(targetId, n) {
             assert.equal(changed.target_subject_id, null);
             assert.equal(changed.notice_state, 'unresolved');
         }
-        assert.equal(noticeCalls.length, 1);
+        assert.equal(noticeCalls.length, 0);
 
         // Existing self and local-channel policy remains; staff relay is confined to the verified channel.
         const beforeLocal = await count('ai_clone_staff_audit');
@@ -168,43 +142,16 @@ async function makePending(targetId, n) {
             assert.equal((await call('/clone', 2, { kind: 'user', ref: 4 })).status, 500);
             assert.equal(await count('channel_ai_bots'), beforeBots);
             assert.equal(await count('ai_clone_staff_audit'), beforeLocal);
-            assert.equal(noticeCalls.length, 1);
+            assert.equal(noticeCalls.length, 0);
         } finally { db.run = run; }
 
-        // A lost acknowledgement never retries. Category choices are honored and reported distinctly.
-        for (const disposition of ['unknown', 'skipped']) {
-            networkOutcome = disposition;
-            const r = await call('/clone', 2, { kind: 'user', ref: 4 });
-            assert.equal(r.status, 201, 'an audited bot does not pretend not to exist after a notice failure');
-            assert.equal((await row(r.body.bot.id)).notice_state, disposition);
-            const sentBefore = noticeCalls.length;
-            await audit.notifyClone(r.body.bot.id);
-            assert.equal(noticeCalls.length, sentBefore);
-        }
-
-        const pending = await makePending(4, 1);
-        let delivered = 0;
-        const send = async subject => { assert.equal(subject, SUBJECT(204)); delivered++; return 'sent'; };
-        await Promise.all([audit.notifyClone(pending.id, { send }), audit.notifyClone(pending.id, { send })]);
-        assert.equal(delivered, 1, 'concurrent delivery attempts acquire one durable claim');
-        const rebind = await makePending(4, 2);
-        await db.run("UPDATE linked_accounts SET subject_id = ? WHERE user_id = 4 AND service = 'network'", [SUBJECT(205)]);
-        await audit.notifyClone(rebind.id, { send });
-        assert.equal((await row(rebind.id)).notice_state, 'unresolved');
-        assert.equal(delivered, 1, 'do not send to the old account or its replacement');
-
-        // A token lookup that finishes after the overall deadline can never start a late request.
-        let release;
-        const token = new Promise(resolve => { release = resolve; });
-        const result = await audit.sendNotice(SUBJECT(204), {
-            auth: { configured: () => true, headersFor: () => token },
-            fetchImpl: () => { delivered++; }, timeoutMs: 5,
-        });
-        assert.equal(result, 'not_sent');
-        release({ Authorization: 'Bearer test-only' });
-        await new Promise(resolve => setImmediate(resolve));
-        assert.equal(delivered, 1);
-        console.log('staff AI clone: transactional audit, owner-only reads, canonical notice, dedupe, and fail-safe relay passed');
+        // Another audited clone for this target stores another intent but still cannot use any transport.
+        const second = await call('/clone', 2, { kind: 'user', ref: 4 });
+        assert.equal(second.status, 201);
+        assert.notEqual(second.body.bot.id, botId);
+        assert.equal((await row(second.body.bot.id)).notice_state, 'pending');
+        assert.deepEqual(noticeCalls, [], 'no notification or mail request, even after repeated successful clones');
+        console.log('staff AI clone: atomic audit, owner-only reads, pending canonical notices and no outbound delivery passed');
     } finally {
         global.fetch = realFetch;
         await new Promise(resolve => server.close(resolve));

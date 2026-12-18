@@ -11,11 +11,13 @@ private and never cached. It lists actor/target Live IDs, known canonical Networ
 created outcome and timestamps. It contains no samples, descriptions, handles, messages, model/provider details, keys,
 or prompt output. Deleting a bot does not erase its audit evidence; this PR adds no automated audit retention job.
 
-For a singly-linked target, Live verifies the current canonical binding again and attempts one bell-only Network
-notice using its existing notification grant. It sends no chat contents, staff identity or public mention. An unlinked,
-ambiguous, changed or missing recipient is `unresolved`; Live does not guess a destination. Network can honor a
-disabled notification category (`skipped`). `not_sent` means there was no accepted send; `unknown` means a reply could
-not establish the outcome. An interruption can leave a row `pending` (before the claim) or `attempting` (after it).
-There is no automatic retry: the existing Network push interface does not deduplicate this notification type, and
-replaying a lost response could send a second notice. The owner audit is the source of truth for these outcomes.
-Distinct newly created bots have distinct audit rows and notices.
+**Target notice delivery is pending and disabled in this PR.** A singly linked target's canonical subject is retained
+with a pending notice intent; an unlinked or ambiguous target is marked unresolved. Live sends no notification, email,
+digest, browser push, or other outbound message about these clones. Network's current push API uses `silent` to prevent
+browser push only; the stored notification can still reach the immediate email queue or a digest. Selecting a low
+priority or another category is not a durable, fail-closed delivery restriction.
+
+Before enabling delivery, Network needs a capability-scoped write that durably opts a notification into the bell only
+and excludes it from **both** immediate email and digests as well as browser push. The receiver must provide an
+idempotent receipt per clone; Live must recheck the target's immutable identity before any authorized dispatch. No
+worker or retry is enabled here, and a pending row must never be reported as delivered.

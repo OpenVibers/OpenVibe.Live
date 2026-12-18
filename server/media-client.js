@@ -279,6 +279,7 @@ function _forgetSharedReads() { sharedReads.clear(); }
 async function request(method, apiPath, opts = {}) {
     const { query, actingUser, headers, signal, base = API_BASE } = opts;
     if (method !== 'GET') { sharedReads.clear(); return requestNow(method, apiPath, opts); }
+    // A caller with its own authority deadline must never reuse or populate a shared read.
     if (signal || actingUser || (headers && Object.keys(headers).length) || !SHARED_READ.test(apiPath)) return requestNow(method, apiPath, opts);
     const key = `${base}${apiPath}${_qs(query)}`;
     const hit = sharedReads.get(key);
@@ -303,10 +304,13 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
     let cancelAuth;
     let auth;
     try {
+        // Token refresh may be shared with unrelated requests. Stop waiting at this caller's deadline without
+        // canceling the shared refresh, and never start a Media fetch after that deadline.
         const authorization = _authHeader({ actingUser });
         auth = signal ? await Promise.race([authorization, new Promise((_, reject) => {
             cancelAuth = () => reject(canceled());
             signal.addEventListener('abort', cancelAuth, { once: true });
+            if (signal.aborted) cancelAuth();
         })]) : await authorization;
     } finally {
         if (cancelAuth) signal.removeEventListener('abort', cancelAuth);
@@ -340,6 +344,7 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
         // this handler — and whatever request was waiting on it — indefinitely. Consuming the body
         // inside the same guarded region means one deadline covers the whole exchange.
         text = await res.text().catch(() => '');
+        if (opts.signal.aborted) throw canceled();
     } catch (err) {
         const aborted = err && (err.name === 'AbortError' || opts.signal.aborted);
         throw new MediaApiError(

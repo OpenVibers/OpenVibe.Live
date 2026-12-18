@@ -12,8 +12,7 @@ CREATE TABLE ai_clone_staff_audit (
     scope text NOT NULL DEFAULT 'site_wide_chat' CHECK (scope = 'site_wide_chat'),
     outcome text NOT NULL DEFAULT 'created' CHECK (outcome = 'created'),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    notice_state text NOT NULL CHECK (notice_state IN ('pending', 'attempting', 'unresolved', 'not_sent', 'unknown', 'skipped', 'sent')),
-    notice_at timestamptz,
+    notice_state text NOT NULL CHECK (notice_state IN ('pending', 'unresolved')),
     CHECK (channel_user_id = actor_user_id AND actor_user_id <> target_user_id),
-    CHECK (target_subject_id IS NOT NULL OR notice_state = 'unresolved')
+    CHECK ((target_subject_id IS NULL) = (notice_state = 'unresolved'))
 );

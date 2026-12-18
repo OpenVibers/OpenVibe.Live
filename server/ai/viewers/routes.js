@@ -305,7 +305,6 @@ router.post('/clone', requireAuth, async (req, res) => {
         }
         const bot = await roster.createCloneBot(req.user.id, src,
             audit ? (fields) => cloneAudit.commitClone(fields, audit) : undefined);
-        if (audit) await cloneAudit.notifyClone(bot.id);
         try { engine.applyConfigForUser(req.user.id); } catch { /* */ }
         res.status(201).json({ bot: botSummary(bot) });
     } catch {
