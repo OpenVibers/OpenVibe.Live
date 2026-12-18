@@ -18,6 +18,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db/database');
 const insights = require('../chat/insight-client');
+const { optionalAuth } = require('../auth/auth');
 
 router.get('/user/:id', async (req, res) => {
     try {
@@ -230,25 +231,34 @@ router.get('/live-captions/:username', async (req, res) => {
  * openvibe.media/live/:sel/transcript.json served null for every post-cutover VOD.
  * This is the endpoint Media reads instead of its own dead column.
  */
-router.get('/vod-transcripts', async (req, res) => {
+router.get('/vod-transcripts', optionalAuth, async (req, res) => {
     try {
         const ids = String(req.query.ids || '')
             .split(',').map(x => parseInt(x, 10)).filter(Number.isFinite).slice(0, 50);
         if (!ids.length) return res.json({ transcripts: {} });
 
-        // Public, unauthenticated endpoint: a private VOD's transcript and overview are left out,
-        // exactly like an id with no VOD. Media is asked for each VOD's visibility; an id it cannot
+        // Side-effect-free, physical-part transcripts: a private VOD's transcript and overview are left out for an
+        // anonymous or unauthorised caller (exactly like an id with no VOD), and included for a verified owner/staff
+        // caller whose Authorization header reached Live. Media is asked for each VOD's visibility; an id it cannot
         // vouch for (missing, or Media unreachable) is left out too.
         const media = require('../media-client');
-        const { isPrivate } = require('../media-proxy/access');
-        const shown = await Promise.all(ids.map((id) => media.getVod(id).then((v) => (v && !isPrivate(v) ? id : null), () => null)));
+        const { isPrivate, canView } = require('../media-proxy/access');
+        const rows = await Promise.all(ids.map((id) => media.getVod(id).then(async (v) => (v && await canView(req.user, v) ? { id, v } : null), () => null)));
+        const shown = rows.map((x) => x && x.id).filter((id) => id != null);
 
         const out = {};
         // Timeline rows are in stream time; a VOD that is one part of a stream (the broadcaster reconnected) starts
         // later than the stream did, so its rows are moved to its own time (streaming/stream-history.js).
         const history = require('../streaming/stream-history');
-        const offsets = await history.vodOffsets(shown.filter((id) => id != null));
-        for (const vodId of shown.filter((id) => id != null)) {
+        const offsets = await history.vodOffsets(shown);
+        const objectIdOf = async (vodId) => {
+            try {
+                const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vodId}`, { timeoutMs: 2000 });
+                const id = obj && (obj.id || obj.object_id);
+                return typeof id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(id) ? id : null;
+            } catch { return null; }
+        };
+        for (const vodId of shown) {
             let segments = [];
             let events = [];
             const at = (sec) => (sec == null ? sec : offsets.has(vodId) ? history.vodTime(sec, offsets.get(vodId)) : sec);
@@ -284,13 +294,14 @@ router.get('/vod-transcripts', async (req, res) => {
 
             const text = segments.map(s => String(s.text || '').trim()).filter(Boolean).join(' ');
             out[vodId] = {
+                object_id: await objectIdOf(vodId),
                 transcript: text || null,
                 segments,
                 events,
                 ai_overview_short: overviewShort,
             };
         }
-        res.set('Cache-Control', 'public, max-age=15');
+        res.set('Cache-Control', rows.some((x) => x && isPrivate(x.v)) ? 'private, no-store' : 'public, max-age=15');
         res.json({ transcripts: out });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load transcripts' });

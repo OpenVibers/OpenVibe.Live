@@ -341,7 +341,23 @@ async function check(name, fn) {
         const r = await call('GET', '/api/chat-ai/vod-transcripts?ids=100,101,102,999');
         assert.strictEqual(r.status, 200);
         assert.deepStrictEqual(Object.keys(r.json.transcripts), ['100']);
+        assert.strictEqual(r.json.transcripts['100'].object_id, 'med_01M41V0D100ABJECT000000001', 'the physical part carries its Media object id');
+        assert.strictEqual(r.headers['cache-control'], 'public, max-age=15');
         assert.ok(!/secret/.test(r.text));
+    });
+
+    await check('batch transcripts: the verified owner and staff read private parts; others do not', async () => {
+        const owner = await call('GET', '/api/chat-ai/vod-transcripts?ids=100,101,102,999', 3);
+        assert.strictEqual(owner.status, 200);
+        assert.deepStrictEqual(Object.keys(owner.json.transcripts), ['100', '101', '102'], 'the owner may see their own private and legacy-private VODs');
+        assert.strictEqual(owner.json.transcripts['101'].object_id, 'med_01M41V0D101ABJECT000000002', 'each physical part keeps its own object id');
+        assert.deepStrictEqual(owner.json.transcripts['101'].segments.map((s) => s.text), ['secret words']);
+        assert.strictEqual(owner.headers['cache-control'], 'private, no-store', 'an owner-only transcript is never publicly cached');
+        const staff = await call('GET', '/api/chat-ai/vod-transcripts?ids=101', 6);
+        assert.deepStrictEqual(Object.keys(staff.json.transcripts), ['101'], 'staff read private transcripts');
+        const stranger = await call('GET', '/api/chat-ai/vod-transcripts?ids=100,101,102,999', 7);
+        assert.deepStrictEqual(Object.keys(stranger.json.transcripts), ['100'], 'another person still sees only the public part');
+        assert.ok(!/secret/.test(stranger.text));
     });
 
     await check('/vod/:id and /clip/:id are OpenVibe.Video\'s pages: Live renders none of them, private or public', async () => {
