@@ -8,9 +8,8 @@
  *   - the SFU (browser studio, WHIP, agent streams): mediasoup reports every RTP packet a producer receives
  *     (Producer 'trace' events, asked for until the first one), so a source that sends and leaves within a second is
  *     seen. Aggregate stats cannot prove media: their transport bytes include padding-only packets;
- *   - RTMP: the publisher's session has its audio or video codec set (node-media-server does that on the first
- *     packet); watched from the moment it connects, before its stream is known, read every 200 ms, and once more as
- *     the publisher leaves;
+ *   - RTMP: a complete audio or video message with a media body arrives on the publisher's RTMP stream.
+ *     The watch starts before the database has resolved the stream. Codec configuration and control aren't media;
  *   - JSMPEG: the first data of each encoder request for the key;
  *   - a mirrored OpenRestream session: it is live when Live is told (the note is made in server/openre/).
  * Nothing starts at boot or at module load (drill mode, test/drill-mode.test.js): a watch begins when a producer or a
@@ -18,6 +17,7 @@
  */
 const db = require('../db/database');
 const { subscribeInboundMediaPayload } = require('./rtp-trace');
+const { watchRtmpMediaPayload } = require('./rtmp-media-payload');
 
 // Streams this process has already noted: nothing to watch for them again.
 const noted = new Set();
@@ -29,12 +29,8 @@ const RESIDUAL_PROBE_MS = 2500;
 const MAX_NOTED = 4096;
 const RETRY_MS = [250, 1000];
 
-// RTMP publishers being watched: session id → { id, sent, session, ... }. 'id' is the stream the watch is for (0 until
-// rtmp-server.js has resolved it), 'sent' what the session has shown so far.
+// Keep evidence by publisher session id until its stream is resolved. An abandoned setup must not retain a session.
 const watching = new Map();
-
-// How long a publisher's evidence waits for a stream that never comes (a setup that threw on the way): after it the
-// entry goes, so nothing keeps a session in memory.
 const RTMP_EVIDENCE_WAIT_MS = 5 * 60 * 1000;
 
 /**
@@ -105,91 +101,63 @@ function watchSfuProducer(roomId, producer) {
 }
 
 /**
- * Watch an RTMP publisher's session from the moment it connects, before its stream is known: node-media-server sets
- * audioCodec and videoCodec on the session's first packet of each kind, and what the session has sent is kept here
- * until rtmp-server.js has resolved the stream. A publisher that sends media and disconnects while that is still being
- * set up is then still evidence for its stream (12-17: the watch used to start after the setup's database calls, and
- * a publisher that was gone by then left no trace at all).
- * → { bind(streamId), forget() }: bind gives the evidence its stream and goes on watching for the first packet;
- * forget drops it (a publisher that was refused). Calling it again for a session returns the same watch.
+ * Observe the publisher before its stream is known. A real packet followed by an immediate disconnect is evidence
+ * even if stream setup is still awaiting the database. Refusing the publisher discards any unbound evidence.
  */
-function watchRtmpSession(nms, sessionId, { everyMs = 200 } = {}) {
+function watchRtmpSession(nms, sessionId) {
     const idle = { bind() {}, forget() {} };
-    if (!nms || typeof nms.getSession !== 'function') return idle;
     const key = String(sessionId);
-    const already = watching.get(key);
-    if (already) return { bind: already.bind, forget: already.forget };
-    const entry = { id: 0, sent: false, gone: false, session: null, timer: null, expiry: null, bind: null, forget: null };
-    const current = () => { try { return nms.getSession(sessionId) || null; } catch { return null; } };
-    const stopTimer = () => { if (entry.timer) { clearInterval(entry.timer); entry.timer = null; } };
-    const drop = () => {
-        stopTimer();
-        if (entry.expiry) { clearTimeout(entry.expiry); entry.expiry = null; }
+    const existing = watching.get(key);
+    if (existing) return existing;
+    const session = nms?.getSession?.(sessionId);
+    if (!session) return idle;
+
+    let id = 0;
+    let sent = false;
+    const stop = () => {
+        unwatch();
+        session.socket?.removeListener('close', end);
+    };
+    const forget = () => {
+        stop();
+        clearTimeout(expiry);
         if (watching.get(key) === entry) watching.delete(key);
-        entry.gone = true;
-        entry.session = null;
     };
-    // What the session shows now. Its own object is kept, so it can still be read after node-media-server let go of it.
-    const look = () => {
-        const now = current();
-        if (now) entry.session = now; else entry.gone = true;
-        const s = entry.session;
-        if (s && (s.videoCodec || s.audioCodec)) entry.sent = true;
-    };
-    entry.look = look;   // the last look as the publisher leaves (noteRtmpSession)
     const stamp = () => {
-        if (!entry.sent || !entry.id) return;
-        const id = entry.id;
-        drop();
-        note(id);
+        forget();
+        return note(id);
     };
-    const tick = () => {
-        look();
-        if (!entry.gone && !entry.sent) return;   // nothing yet: keep watching
-        stopTimer();   // it has sent, or it has left: nothing more will arrive
-        if (entry.sent && entry.id) stamp();
-        else if (!entry.sent) drop();   // it left without sending anything
-        // else: it sent, and its stream is not known yet: bind() stamps it
+    const end = () => {
+        stop();
+        if (sent && id) return stamp();
+        if (!sent) forget();
+        return Promise.resolve(false);
     };
-    entry.bind = (streamId) => {
-        const id = Number(streamId);
-        if (watching.get(key) !== entry || entry.id) return;
-        if (!Number.isInteger(id) || id <= 0 || noted.has(id)) return drop();
-        entry.id = id;
-        look();
-        if (entry.sent) stamp();
-        else if (entry.gone) drop();
+    const unwatch = watchRtmpMediaPayload(session, () => {
+        sent = true;
+        stop();
+        if (id) void stamp();
+    });
+    const entry = {
+        bind(streamId) {
+            if (watching.get(key) !== entry || id) return;
+            id = Number(streamId);
+            if (!Number.isInteger(id) || id <= 0 || noted.has(id)) return forget();
+            clearTimeout(expiry);
+            return sent ? stamp() : undefined;
+        },
+        forget,
+        end,
     };
-    entry.forget = drop;
+    const expiry = setTimeout(forget, RTMP_EVIDENCE_WAIT_MS).unref();
     watching.set(key, entry);
-    entry.expiry = setTimeout(() => { entry.expiry = null; if (!entry.id) drop(); }, RTMP_EVIDENCE_WAIT_MS);
-    if (entry.expiry.unref) entry.expiry.unref();
-    tick();
-    if (!entry.gone && !entry.sent) {
-        entry.timer = setInterval(tick, everyMs);
-        if (entry.timer.unref) entry.timer.unref();
-    }
-    return { bind: entry.bind, forget: entry.forget };
+    session.socket?.once('close', end); // Also covers a disconnect with no donePublish event.
+    return entry;
 }
 
-/**
- * The publisher's session as it leaves (node-media-server's donePublish): the last look, for one that sent media and
- * disconnected between two checks, or while its stream was still being set up. The stream is stamped when it is known;
- * when it is not yet, what the session sent stays for bind(). → true when this call stamped the stream. Never rejects.
- */
 async function noteRtmpSession(sessionId) {
     const entry = watching.get(String(sessionId));
-    if (!entry) return false;
-    entry.look();
-    if (entry.timer) { clearInterval(entry.timer); entry.timer = null; }   // it is leaving: nothing more will arrive
-    if (!entry.id) {
-        if (!entry.sent) entry.forget();
-        return false;
-    }
-    const id = entry.id;
-    entry.forget();
-    if (!entry.sent || noted.has(id)) return false;
-    return await note(id);
+    return entry ? await entry.end() : false;
 }
 
 /**

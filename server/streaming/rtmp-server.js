@@ -275,9 +275,8 @@ class RTMPServer extends EventEmitter {
         this.nms.on('donePublish', async (id, streamPath, args) => {
             const parts = streamPath.split('/');
             const streamKey = parts[parts.length - 1];
-            // A publisher that sent media and left between two checks, or while its stream was still being set up (the
-            // key has no entry yet): its session's last look, made now, while node-media-server still has it
-            // (first-media.js). By session id: the key's entry may be a newer publisher's.
+            // End the packet watch even if this publisher's stream setup hasn't finished. Evidence already received
+            // is kept for binding. Use the session id: the stream key may point to a newer publisher.
             require('./first-media').noteRtmpSession(id).catch(() => {});
 
             const info = this.activeStreams.get(streamKey);

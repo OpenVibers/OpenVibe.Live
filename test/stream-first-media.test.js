@@ -212,118 +212,12 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
         assert.ok(await seenAt(slowStamp), 'cleanup never discards the evidence already queued for writing');
     } finally { db.noteStreamMedia = realNote; }
 
-    // RTMP: the publisher's session has a codec once its first packet of that kind is in. The watch starts before the
-    // stream is known and is given it with bind().
-    const e = await stream(u1, { protocol: 'rtmp' });
-    const sessions = new Map([['sess-1', { audioCodec: 0, videoCodec: 0 }]]);
-    const nms = { getSession: (id) => sessions.get(id) || null };
-    first.watchRtmpSession(nms, 'sess-1', { everyMs: 10 }).bind(e);
-    await sleep(50);
-    assert.strictEqual(await seenAt(e), null, 'a publisher that has sent nothing is not media');
-    sessions.get('sess-1').audioCodec = 7;
-    await sleep(50);
-    assert.ok(await seenAt(e), 'the first audio packet: the stream is a stream');
-    // A publisher that leaves without sending is let go of: the watch ends when node-media-server no longer has it.
-    const f = await stream(u1, { protocol: 'rtmp' });
-    let asks = 0;
-    const leaving = new Map([['sess-2', { audioCodec: 0, videoCodec: 0 }]]);
-    const nmsLeaving = { getSession: (id) => { asks++; return leaving.get(id) || null; } };
-    first.watchRtmpSession(nmsLeaving, 'sess-2', { everyMs: 10 }).bind(f);
-    await sleep(50);
-    assert.strictEqual(await seenAt(f), null);
-    leaving.delete('sess-2');
-    await sleep(30);
-    const askedAt = asks;
-    await sleep(40);
-    assert.strictEqual(asks, askedAt, 'the watch ends when the publisher is gone');
-    assert.strictEqual(first._watching.size, 0);
-
-    // RTMP, on ingress: a publisher that sends and leaves between two checks is seen by the last look as it leaves.
-    const i2 = await stream(u1, { protocol: 'rtmp' });
-    const one = new Map([['sess-3', { audioCodec: 0, videoCodec: 0 }]]);
-    const nmsOne = { getSession: (id) => one.get(id) || null };
-    first.watchRtmpSession(nmsOne, 'sess-3', { everyMs: 5000 }).bind(i2);
-    one.get('sess-3').videoCodec = 7;   // its first video packet arrives and it disconnects at once
-    assert.strictEqual(await first.noteRtmpSession('sess-3'), true, 'the last look as the publisher leaves sees it');
-    assert.ok(await seenAt(i2));
-    assert.strictEqual(await first.noteRtmpSession('sess-3'), false, 'once');
-    assert.strictEqual(await first.noteRtmpSession('nobody'), false, 'a session nobody watches');
-    // ...and with no donePublish at all: the next check reads the session the watch kept, and sees what it sent.
-    const q2 = await stream(u1, { protocol: 'rtmp' });
-    const quick2 = new Map([['sess-3b', { audioCodec: 0, videoCodec: 0 }]]);
-    first.watchRtmpSession({ getSession: (id) => quick2.get(id) || null }, 'sess-3b', { everyMs: 10 }).bind(q2);
-    await sleep(20);
-    quick2.get('sess-3b').videoCodec = 7;
-    quick2.delete('sess-3b');
-    assert.ok(await waitFor(() => seenAt(q2)), 'a publisher that leaves between two checks is seen by the next one');
-    // A publisher that already sent its first packet is noted at once.
-    const j2 = await stream(u1, { protocol: 'rtmp' });
-    first.watchRtmpSession({ getSession: () => ({ audioCodec: 10, videoCodec: 0 }) }, 'sess-4', { everyMs: 5000 }).bind(j2);
-    assert.ok(await waitFor(() => seenAt(j2)), 'a publisher that already sent its first packet');
-    // An encoder that reconnects: the first publisher sent nothing and left, the next one sends.
-    const k2 = await stream(u1, { protocol: 'rtmp' });
-    const two = new Map([['sess-5', { audioCodec: 0, videoCodec: 0 }]]);
-    const nmsTwo = { getSession: (id) => two.get(id) || null };
-    first.watchRtmpSession(nmsTwo, 'sess-5', { everyMs: 10 }).bind(k2);
-    await sleep(30);
-    assert.strictEqual(await first.noteRtmpSession('sess-5'), false, 'the first publisher sent nothing');
-    two.delete('sess-5');
-    await sleep(30);
-    two.set('sess-6', { audioCodec: 7, videoCodec: 0 });
-    first.watchRtmpSession(nmsTwo, 'sess-6', { everyMs: 10 }).bind(k2);
-    assert.ok(await waitFor(() => seenAt(k2)), 'the next publisher of the stream: the stream is a stream');
-    assert.strictEqual(first._watching.size, 0, 'no publisher is left being watched');
-
-    // RTMP, while the stream is still being set up (the dot, 12-17): a publisher that sends its first packets and
-    // disconnects before its stream is known is still evidence for that stream.
-    const p1 = await stream(u1, { protocol: 'rtmp' });
-    const pend = new Map([['sess-7', { audioCodec: 0, videoCodec: 0 }]]);
-    const nmsPend = { getSession: (id) => pend.get(id) || null };
-    const w1 = first.watchRtmpSession(nmsPend, 'sess-7', { everyMs: 5000 });
-    pend.get('sess-7').audioCodec = 10;   // its first sound arrives...
-    pend.delete('sess-7');                // ...and it disconnects, all before the stream is known
-    assert.strictEqual(await first.noteRtmpSession('sess-7'), false, 'no stream to stamp yet');
-    assert.strictEqual(await seenAt(p1), null);
-    assert.strictEqual(first._watching.size, 1, 'what it sent is kept until the stream is known');
-    w1.bind(p1);
-    assert.ok(await waitFor(() => seenAt(p1)), 'the evidence is attached to the stream once it is known');
-    assert.strictEqual(first._watching.size, 0);
-    w1.bind(p1); w1.forget();   // nothing left to do, and no throw
-    // ...and without a donePublish to say so: the watch reads the session it kept when it finds it gone.
-    const p2 = await stream(u1, { protocol: 'rtmp' });
-    const pend2 = new Map([['sess-8', { audioCodec: 0, videoCodec: 0 }]]);
-    const w2 = first.watchRtmpSession({ getSession: (id) => pend2.get(id) || null }, 'sess-8', { everyMs: 10 });
-    await sleep(20);
-    pend2.get('sess-8').videoCodec = 7;
-    pend2.delete('sess-8');
-    await sleep(40);
-    assert.strictEqual(await seenAt(p2), null, 'nothing is stamped while the stream is unknown');
-    w2.bind(p2);
-    assert.ok(await waitFor(() => seenAt(p2)), 'and it counts once the stream is known');
-    // A publisher that leaves during the setup without sending anything leaves nothing behind.
-    const pend3 = new Map([['sess-9', { audioCodec: 0, videoCodec: 0 }]]);
-    const w3 = first.watchRtmpSession({ getSession: (id) => pend3.get(id) || null }, 'sess-9', { everyMs: 10 });
-    await sleep(20);
-    pend3.delete('sess-9');
-    await sleep(40);
-    assert.strictEqual(first._watching.size, 0, 'a publisher that left without sending is not kept');
-    w3.bind(p1);
-    // A refused publisher is forgotten; a stream already noted, or an id that is none, needs no watch.
-    const w4 = first.watchRtmpSession({ getSession: () => ({ audioCodec: 0, videoCodec: 0 }) }, 'sess-10', { everyMs: 10 });
-    assert.strictEqual(first._watching.size, 1);
-    w4.forget();
-    assert.strictEqual(first._watching.size, 0, 'a refused publisher is forgotten');
-    const w5 = first.watchRtmpSession({ getSession: () => ({ audioCodec: 0, videoCodec: 0 }) }, 'sess-11', { everyMs: 10 });
-    w5.bind(0); w5.bind('x');
-    assert.strictEqual(first._watching.size, 0, 'an id that is no stream drops the watch');
-    first.watchRtmpSession({ getSession: () => ({ audioCodec: 0, videoCodec: 0 }) }, 'sess-12', { everyMs: 10 }).bind(i2);
-    assert.strictEqual(first._watching.size, 0, 'nothing to watch for a stream that is already noted');
-    const idleWatch = first.watchRtmpSession(null, 'sess-13');
-    idleWatch.bind(p1); idleWatch.forget();   // no node-media-server: nothing to watch, and no throw
-
-    // The real rtmp-server.js handlers, with node-media-server and what would call out of the process replaced: a
-    // publisher that sends and disconnects while its stream is still being set up (its first database call is held).
+    // The pinned library's packet parser, classification and standalone watcher lifecycle are exercised in
+    // rtmp-first-media.test.js. Here the same parser is wired through Live's prePublish setup and the real database.
+    // No RTMP listeners or external calls: fake server orchestration with real per-session packet parsing. A
+    // publisher sends and disconnects while its stream is being set up (its first database call is held).
     {
+        const { createPublisher, video } = require('./helpers/rtmp-first-media-session');
         const stub = (rel, exports) => { const f = require.resolve(path.join(__dirname, '..', rel)); require.cache[f] = { id: f, filename: f, loaded: true, exports }; };
         class FakeNMS {
             constructor() { this.handlers = {}; this.sessions = new Map(); }
@@ -341,18 +235,21 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
         rtmp.start();
         const u3 = await mk('firstmedia3');
         const key = 'firstmedia3'.padEnd(32, '0');
-        const session = { audioCodec: 0, videoCodec: 0, rejected: false, reject() { this.rejected = true; } };
-        rtmp.nms.sessions.set('sess-setup', session);
+        const publisher = createPublisher();
+        const id = publisher.session.id;
+        rtmp.nms.sessions.set(id, publisher.session);
         const realLookup = db.getUserByStreamKey;
         let release = null;
         db.getUserByStreamKey = (k) => new Promise((resolve) => { release = () => resolve(realLookup.call(db, k)); });
         let publishing;
         try {
-            publishing = rtmp.nms.handlers.prePublish('sess-setup', `/live/${key}`, {});
+            publishing = rtmp.nms.handlers.prePublish(id, `/live/${key}`, {});
             assert.ok(await waitFor(() => release), 'the setup is waiting on its first database call');
-            session.videoCodec = 7;   // its first picture arrives...
-            await rtmp.nms.handlers.donePublish('sess-setup', `/live/${key}`, {});   // ...and it disconnects, before the stream exists
-            rtmp.nms.sessions.delete('sess-setup');   // node-media-server drops the session right after
+            publisher.send(9, video.config);
+            publisher.send(9, video.frame); // First picture, before disconnect and before the stream row exists.
+            await rtmp.nms.handlers.donePublish(id, `/live/${key}`, {});
+            publisher.close();
+            rtmp.nms.sessions.delete(id);
         } finally {
             db.getUserByStreamKey = realLookup;
             if (release) release();
@@ -360,7 +257,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
         await publishing;
         const made = await db.get('SELECT id, media_seen_at FROM streams WHERE user_id = ? ORDER BY id DESC LIMIT 1', [u3]);
         assert.ok(made && made.id, 'the setup made the stream');
-        assert.ok(made.media_seen_at, 'and the publisher that left during it is counted as one that sent media');
+        assert.ok(await waitFor(() => seenAt(made.id)), 'and the publisher that left during it is counted as one that sent media');
         // A publisher refused before anything is awaited is not watched.
         const bad = { rejected: false, reject() { this.rejected = true; } };
         rtmp.nms.sessions.set('sess-bad', bad);
@@ -441,7 +338,7 @@ const listening = (server) => (server.listening ? null : new Promise((resolve) =
     assert.strictEqual(relaySrc.split("require('./first-media').jsmpegRequestNotifier(streamKey)").length - 1, 2, 'each encoder request, picture or sound, has its own notifier');
     assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
-    assert.ok(doneSrc.indexOf('noteRtmpSession(id)') >= 0 && doneSrc.indexOf('noteRtmpSession(id)') < doneSrc.indexOf('if (info)'), 'the last look is made for every publisher, with or without an entry for its key');
+    assert.ok(doneSrc.indexOf('noteRtmpSession(id)') >= 0 && doneSrc.indexOf('noteRtmpSession(id)') < doneSrc.indexOf('if (info)'), 'the receiver watch ends for every publisher, with or without an entry for its key');
     assert.ok(read('server/streaming/first-media.js').includes('subscribeInboundMediaPayload(producer,'), 'the SFU watch uses the shared native subscription');
     const mirrorSrc = read('server/openre/mirror.js');
     const mirrorStart = mirrorSrc.slice(mirrorSrc.indexOf("ON CONFLICT(session_id) DO UPDATE SET stream_id"));
