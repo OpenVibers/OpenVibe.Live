@@ -124,9 +124,10 @@ class BroadcastServer extends EventEmitter {
         return result;
     }
 
-    /** Build ICE servers array from config (STUN + optional TURN) */
+    /** Build ICE servers array from config: TURN only (12-18, the owner: "it shouldn't show any IPs": no public STUN,
+     *  which learns every viewer's and streamer's address; the media server is reachable directly). */
     _getIceServers(tag = 'sfu') {
-        const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
+        const servers = [];
         if (config.turn?.url) {
             const turnUrl = this._normalizeTurnUrl(config.turn.url);
             if (turnUrl) {

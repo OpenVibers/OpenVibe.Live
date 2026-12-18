@@ -90,7 +90,7 @@
         send({ type: 'sfu-create-transport' });
         const tp = await waitFor(ws, 'sfu-transport-created');
         const transport = device.createSendTransport({ id: tp.id, iceParameters: tp.iceParameters, iceCandidates: tp.iceCandidates,
-            dtlsParameters: tp.dtlsParameters, iceServers: tp.iceServers || [{ urls: 'stun:stun.l.google.com:19302' }] });
+            dtlsParameters: tp.dtlsParameters, iceServers: tp.iceServers || [] });
         sess.transport = transport;
         transport.on('connect', ({ dtlsParameters }, cb, errb) => { send({ type: 'sfu-connect-transport', transportId: transport.id, dtlsParameters }); waitFor(ws, 'sfu-transport-connected').then(() => cb()).catch(errb); });
         transport.on('produce', ({ kind, rtpParameters }, cb, errb) => { send({ type: 'sfu-produce', transportId: transport.id, kind, rtpParameters }); waitFor(ws, 'sfu-produced').then((m) => cb({ id: m.id })).catch(errb); });
