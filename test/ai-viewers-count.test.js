@@ -412,6 +412,81 @@ const path = require('path');
     assert.strictEqual(Number(row.ai_viewer_count), 1, 'an old stop cannot clear the current worker count');
     engine.workers.delete(9608);
 
+    // A delayed refresh that computed its paused state before a completed Pause cannot reactivate the worker at commit.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9610, 950, ?, 'AI viewers delayed refresh', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9611, 950, ?, 'AI viewers resume race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9612, 950, ?, 'AI viewers roster drift', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    engine.channelControl.delete(950);
+    runtime = { paused: false, muted: [] };
+    settingsMod.getSettings = async () => ({ runtime: { paused: !!runtime.paused, muted: [] }, slots: {}, roster_size: 2 });
+    settingsMod.updateSettings = async (_id, patch) => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [] }; };
+    const w10 = mkWorker(9610, bots.slice(0, 2));
+    engine.workers.set(9610, w10);
+    await engine._syncAiViewerCount(w10);
+    db.getLiveStreamsByUserId = async () => {
+        // The owner completes a pause while the refresh is between its settings read and its worker commit.
+        await engine.onModCommand(950, 9610, ['pause'], {});
+        return [];
+    };
+    await engine.applyConfigForUser(950);
+    assert.strictEqual(w10.paused, true, 'a delayed refresh cannot reactivate the completed pause');
+    assert.strictEqual(engine.activeViewerCount(9610), 0, 'nor count its roster after the pause');
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9610');
+    assert.strictEqual(Number(row.ai_viewer_count), 0, 'the persisted count stays zero after the delayed refresh');
+    engine.workers.delete(9610);
+    db.getLiveStreamsByUserId = liveStub;
+    engine.channelControl.delete(950);
+
+    // A delayed Resume cannot overwrite a newer completed Pause: settings commands are serialized and fenced by seq.
+    const w11 = mkWorker(9611, bots.slice(0, 2));
+    engine.workers.set(9611, w11);
+    await engine._syncAiViewerCount(w11);
+    runtime = { paused: false, muted: [] };
+    await engine.onModCommand(950, 9611, ['pause'], {});   // completed pause: worker paused, count 0
+    assert.strictEqual(w11.paused, true);
+    const writes = [];
+    settingsMod.updateSettings = (_id, patch) => new Promise((resolve) => {
+        writes.push({ release: () => { runtime = { paused: !!(patch.runtime && patch.runtime.paused), muted: [] }; resolve(); } });
+    });
+    const resumeP = engine.onModCommand(950, 9611, ['resume'], {});
+    for (let i = 0; i < 50 && writes.length < 1; i++) await new Promise((r) => setImmediate(r));
+    assert.strictEqual(writes.length, 1, 'the resume write started');
+    const pauseP = engine.onModCommand(950, 9611, ['pause'], {});   // newer pause starts while resume write is pending
+    assert.strictEqual(w11.paused, true, 'the newer pause takes effect synchronously');
+    writes[0].release(); await resumeP;
+    assert.strictEqual(w11.paused, true, 'the older resume commit cannot reactivate the completed pause');
+    for (let i = 0; i < 50 && writes.length < 2; i++) await new Promise((r) => setImmediate(r));
+    assert.strictEqual(writes.length, 2, 'the newer pause write is serialized after the resume');
+    writes[1].release(); await pauseP;
+    assert.strictEqual(runtime.paused, true, 'the persisted intent is the completed pause');
+    assert.strictEqual(w11.paused, true);
+    assert.strictEqual(engine.activeViewerCount(9611), 0);
+    engine.workers.delete(9611);
+    engine.channelControl.delete(950);
+
+    // Roster drift during startup retries the snapshot and registers the new roster/count, never the old count.
+    runtime = { paused: false, muted: [] };
+    let rosterSize = 1, ensureCalls = 0;
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: rosterSize });
+    roster.ensureRoster = async (_u, size) => {
+        ensureCalls++;
+        const list = bots.slice(0, size);
+        if (ensureCalls === 3) rosterSize = 2;   // the roster grows between the first fresh roster read and its confirmation
+        return list;
+    };
+    await engine.startForStream({ id: 9612, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    const w12 = engine.workers.get(9612);
+    assert.ok(w12, 'the slot starts after retrying the drifted roster');
+    assert.strictEqual(w12.bots.length, 2, 'the worker carries the new roster count, not the old one');
+    assert.strictEqual(engine.activeViewerCount(9612), 2);
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9612');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [2, 2], 'the saved count is the new roster count');
+    assert.ok(ensureCalls > 3, 'the drift triggered a snapshot retry');
+    await engine.stopForStream(9612);
+
     db.getLiveStreamsByUserId = liveStub;
     db.getChannelAiConfig = origCfg; db.getStreamById = origGetStream;
     roster.ensureRoster = origEnsure;

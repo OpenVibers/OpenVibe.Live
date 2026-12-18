@@ -34,6 +34,16 @@ class AiViewersEngineV3 {
         this.countSyncs = new Map();        // one ordered count write per stream: pause/stop can never be overtaken by an earlier nonzero write
         this.streamGenerations = new Map(); // current worker generation per stream: an old worker's count write is ignored
         this.channelControl = new Map();    // per channel: synchronous pause intent + generation of pending settings commands
+        this.channelOps = new Map();        // one ordered settings-command queue per channel (persisted intent is compare-and-set by seq)
+        this.configGenerations = new Map(); // newest applyConfig per channel owns the worker/roster commit
+    }
+    _withChannelLock(userId, fn) {
+        const id = Number(userId);
+        const prev = this.channelOps.get(id);
+        const run = Promise.resolve(prev ? prev.catch(() => {}).then(fn) : fn());
+        this.channelOps.set(id, run);
+        run.finally(() => { if (this.channelOps.get(id) === run) this.channelOps.delete(id); }).catch(() => {});
+        return run;
     }
 
     /**
@@ -108,11 +118,11 @@ class AiViewersEngineV3 {
         if (!c) { c = { paused: null, seq: 0, pending: 0 }; this.channelControl.set(id, c); }
         return c;
     }
-    /** The owner's synchronous pause intent (including a pending command) or the fresh persisted runtime state. */
+    /** The owner's authoritative command intent, else the fresh persisted runtime state. */
     _pausedNow(userId, settings) {
         const c = this.channelControl.get(Number(userId));
         if (c && c.paused === true) return true;
-        if (c && c.pending > 0 && c.paused === false) return false;
+        if (c && c.paused === false) return false;
         return !!(settings && settings.runtime && settings.runtime.paused);
     }
     workerForUser(userId) { for (const w of this.workers.values()) if (w.userId === userId) return w; return null; }
@@ -172,58 +182,78 @@ class AiViewersEngineV3 {
             }
             if (this._waitsForMedia(full, null, openreLive)) return;
             const lastChatId = await chatReads.channelMaxIdPeek(stream.user_id);   // Chat's cursor, so the first tick does not replay old lines
-            const snap = await this._startSnapshot(stream.user_id, full);
-            if (!snap) return;
-            if (this.workers.has(stream.id)) return;
-            // Fresh config, kill switch, then fresh settings immediately before registration: a pause, disable or
-            // disabled slot that landed after the snapshot agreed is caught by the synchronous intent / final read.
-            // There is no await between these final checks and workers.set, so a pause/disable after them finds the
-            // worker and clears it.
-            let freshCfg;
-            try { freshCfg = await db.getChannelAiConfig(stream.user_id); } catch { return; }
-            if (!freshCfg || !freshCfg.enabled) return;
-            if (await this._killSwitch()) return;
-            let freshSettings;
-            try { freshSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
-            if (!freshSettings) return;
-            if (this.workers.has(stream.id)) return;
-            if (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false) return;
-            const pausedNow = this._pausedNow(stream.user_id, freshSettings);
-            const { cfg, bots } = snap;
-            const settings = pausedNow && !(freshSettings.runtime && freshSettings.runtime.paused)
-                ? { ...freshSettings, runtime: { ...(freshSettings.runtime || {}), paused: true } }
-                : freshSettings;
-            const generation = (this.streamGenerations.get(Number(stream.id)) || 0) + 1;
-            this.streamGenerations.set(Number(stream.id), generation);
-            const worker = {
-                streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots, generation,
-                stable: null,                       // cached stable prefix {text,hash,at}
-                lastChatId,                         // Chat's cursor, so the first tick does not replay old lines
-                lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, ticking: false,
-                lastRealInputAt: 0, lastStreamerReplyAt: 0, lastSkipLogAt: 0, lastVolatileHash: null,
-                intents: [],                        // [{ kind:'streamer'|'mention'|'sound'|'scene', text, bots:[], at }]
-                botLines: new Map(),                // botId → recent lines (memory fold)
-                recentLines: [],                    // normalized last 30 bot lines (dedupe)
-                lastSeenMemoryId: null, lastPeriodicVisionAt: 0,
-                paused: pausedNow,
-                mode: 'normal',
-                stats: { ticks: 0, lines: 0, skips: 0, cost: 0 },
-                startedAt: Date.now(), stopped: false,
-            };
-            worker.scheduler = new Scheduler(worker, {
-                post: (line) => this._post(worker, line),
-                dropped: async (line, why) => await poster.log(worker, { event: 'skip', bot_username: line.bot, text: line.text, reason: why }),
-            });
-            this.workers.set(stream.id, worker);
-            if (pausedNow && worker.scheduler) worker.scheduler.clear();
-            await this._syncAiViewerCount(worker);
-            // The peek above may have answered Live's mirror while Chat's cache was cold; refresh the
-            // cursor from Chat before the first tick (4 s away) so it cannot replay lines from earlier.
-            chatReads.channelMaxId(stream.user_id).then((id) => { if (!worker.stopped) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
-            await poster.log(worker, { event: 'info', reason: `engine v3 started — ${bots.length} viewer(s), ${settings.activity} activity, director every ${settings.director_interval_sec}s` });
-            console.log(`[AI-Viewers v3] started for stream ${stream.id} (user ${stream.user_id}, ${bots.length} bots)`);
-            this._scheduleTick(worker, 4000);
-            worker.foldTimer = setInterval(() => this._fold(worker).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000);
+            for (let attempt = 0; attempt < 3; attempt++) {
+                if (this.workers.has(stream.id)) return;
+                const snap = await this._startSnapshot(stream.user_id, full);
+                if (!snap) return;
+                if (this.workers.has(stream.id)) return;
+                // Fresh config, kill switch, then fresh settings and roster immediately before registration: a pause,
+                // disable, disabled slot or roster drift during startup retries/declines instead of registering stale
+                // viewers. There is no await between the final checks and workers.set, so a later pause finds the worker.
+                let freshCfg;
+                try { freshCfg = await db.getChannelAiConfig(stream.user_id); } catch { return; }
+                if (!freshCfg || !freshCfg.enabled) return;
+                if (await this._killSwitch()) return;
+                let freshSettings;
+                try { freshSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
+                if (!freshSettings) return;
+                if (this.workers.has(stream.id)) return;
+                if (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false) return;
+                let freshBots;
+                try { freshBots = await roster.ensureRoster(stream.user_id, freshSettings.roster_size); } catch { return; }
+                if (!freshBots || !freshBots.length) return;
+                let confirmSettings;
+                try { confirmSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
+                if (!confirmSettings) return;
+                if (this.workers.has(stream.id)) return;
+                if (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (Number(confirmSettings.roster_size) !== Number(freshSettings.roster_size)
+                    || Number(confirmSettings.roster_size) !== Number(snap.settings.roster_size)
+                    || this._rosterSig(freshBots) !== this._rosterSig(snap.bots)) continue;
+                let confirmBots;
+                try { confirmBots = await roster.ensureRoster(stream.user_id, confirmSettings.roster_size); } catch { return; }
+                if (!confirmBots || !confirmBots.length) return;
+                if (this.workers.has(stream.id)) return;
+                if (this._rosterSig(confirmBots) !== this._rosterSig(freshBots)) continue;
+                const pausedNow = this._pausedNow(stream.user_id, confirmSettings);
+                const { cfg } = snap;
+                const bots = confirmBots;
+                const settings = pausedNow && !(confirmSettings.runtime && confirmSettings.runtime.paused)
+                    ? { ...confirmSettings, runtime: { ...(confirmSettings.runtime || {}), paused: true } }
+                    : confirmSettings;
+                const generation = (this.streamGenerations.get(Number(stream.id)) || 0) + 1;
+                this.streamGenerations.set(Number(stream.id), generation);
+                const worker = {
+                    streamId: stream.id, userId: stream.user_id, stream: full, cfg, settings, bots, generation,
+                    stable: null,                       // cached stable prefix {text,hash,at}
+                    lastChatId,                         // Chat's cursor, so the first tick does not replay old lines
+                    lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, ticking: false,
+                    lastRealInputAt: 0, lastStreamerReplyAt: 0, lastSkipLogAt: 0, lastVolatileHash: null,
+                    intents: [],                        // [{ kind:'streamer'|'mention'|'sound'|'scene', text, bots:[], at }]
+                    botLines: new Map(),                // botId → recent lines (memory fold)
+                    recentLines: [],                    // normalized last 30 bot lines (dedupe)
+                    lastSeenMemoryId: null, lastPeriodicVisionAt: 0,
+                    paused: pausedNow,
+                    mode: 'normal',
+                    stats: { ticks: 0, lines: 0, skips: 0, cost: 0 },
+                    startedAt: Date.now(), stopped: false,
+                };
+                worker.scheduler = new Scheduler(worker, {
+                    post: (line) => this._post(worker, line),
+                    dropped: async (line, why) => await poster.log(worker, { event: 'skip', bot_username: line.bot, text: line.text, reason: why }),
+                });
+                this.workers.set(stream.id, worker);
+                if (pausedNow && worker.scheduler) worker.scheduler.clear();
+                await this._syncAiViewerCount(worker);
+                // The peek above may have answered Live's mirror while Chat's cache was cold; refresh the
+                // cursor from Chat before the first tick (4 s away) so it cannot replay lines from earlier.
+                chatReads.channelMaxId(stream.user_id).then((id) => { if (!worker.stopped) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
+                await poster.log(worker, { event: 'info', reason: `engine v3 started — ${bots.length} viewer(s), ${settings.activity} activity, director every ${settings.director_interval_sec}s` });
+                console.log(`[AI-Viewers v3] started for stream ${stream.id} (user ${stream.user_id}, ${bots.length} bots)`);
+                this._scheduleTick(worker, 4000);
+                worker.foldTimer = setInterval(() => this._fold(worker).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000);
+                return;
+            }
         } catch (e) { console.warn('[AI-Viewers v3] start failed:', e.message); }
     }
 
@@ -247,33 +277,46 @@ class AiViewersEngineV3 {
 
     /** Hot-apply config: reload settings/roster on live workers; start/stop as needed. */
     async applyConfigForUser(userId) {
-        const ctrlBefore = this.channelControl.get(Number(userId));
+        const uid = Number(userId);
+        const generation = (this.configGenerations.get(uid) || 0) + 1;
+        this.configGenerations.set(uid, generation);
+        const current = () => this.configGenerations.get(uid) === generation;
+        const ctrlBefore = this.channelControl.get(uid);
         const seqBefore = ctrlBefore ? ctrlBefore.seq : 0;
         const pendingBefore = ctrlBefore ? ctrlBefore.pending : 0;
         const cfg = await db.getChannelAiConfig(userId);
+        if (!current()) return;
         const settings = await settingsMod.getSettings(userId, cfg);
-        if (!settings) return;
+        if (!settings || !current()) return;
         // A refresh reading stale settings must not overwrite an owner pause/resume intent or a command in flight.
-        const ctrl = this._control(userId);
+        const ctrl = this._control(uid);
         if (ctrl.pending === 0 && pendingBefore === 0 && ctrl.seq === seqBefore) {
             ctrl.paused = !!(settings.runtime && settings.runtime.paused);
         }
-        const pausedNow = this._pausedNow(userId, settings);
-        const effectiveSettings = pausedNow && !(settings.runtime && settings.runtime.paused)
-            ? { ...settings, runtime: { ...(settings.runtime || {}), paused: true } }
-            : settings;
         const live = await (async () => { try { return await db.getLiveStreamsByUserId(userId) || []; } catch { return []; } })();
-        for (const [sid, w] of this.workers) {
-            if (w.userId !== userId) continue;
+        if (!current()) return;
+        for (const [sid, w] of [...this.workers]) {
+            if (w.userId !== uid) continue;
+            if (this.configGenerations.get(uid) !== generation) return;
             if (!cfg.enabled || (await this._killSwitch()) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) { this.stopForStream(sid); continue; }
-            w.cfg = cfg; w.settings = effectiveSettings; w.paused = pausedNow;
-            try { w.bots = await roster.ensureRoster(userId, settings.roster_size); } catch { /* */ }
+            if (this.configGenerations.get(uid) !== generation) return;
+            let nextBots = w.bots;
+            try { nextBots = await roster.ensureRoster(userId, settings.roster_size); } catch { /* keep current roster */ }
+            // Fence at commit: a newer refresh owns the roster/count; a pause/resume completed while the roster was
+            // loading stays the authoritative state and is never overwritten by the refresh's stale snapshot.
+            if (this.configGenerations.get(uid) !== generation) return;
+            if (w.stopped) continue;
+            const pausedAtCommit = this._pausedNow(uid, settings);
+            const commitSettings = pausedAtCommit && !(settings.runtime && settings.runtime.paused)
+                ? { ...settings, runtime: { ...(settings.runtime || {}), paused: true } }
+                : settings;
+            w.cfg = cfg; w.settings = commitSettings; w.paused = pausedAtCommit; w.bots = nextBots;
             await this._syncAiViewerCount(w);
             w.stable = null;  // prefix inputs may have changed
             if (w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = setInterval(() => this._fold(w).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000); }
             await poster.log(w, { event: 'info', reason: 'settings applied' });
         }
-        if (cfg.enabled && !(await this._killSwitch())) for (const s of live) if (!this.workers.has(s.id)) this.startForStream(s).catch(() => {});
+        if (cfg.enabled && !(await this._killSwitch()) && current()) for (const s of live) if (!this.workers.has(s.id)) this.startForStream(s).catch(() => {});
     }
     reloadForUser(userId) { return this.applyConfigForUser(userId); }
 
@@ -342,47 +385,51 @@ class AiViewersEngineV3 {
             for (const x of targetList) { x.paused = true; if (x.scheduler) x.scheduler.clear(); }
         }
         try {
-            const settings = await settingsMod.getSettings(channelUserId);
-            const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
-            const save = async () => {
-                await settingsMod.updateSettings(channelUserId, { runtime });
-                const fresh = await settingsMod.getSettings(channelUserId);
-                const ctrlNow = this._control(channelUserId);
-                const ownStateWins = isPauseState && ctrlNow.seq === controlSeq;
-                if (ownStateWins) ctrlNow.paused = !!runtime.paused;
-                const pausedValue = ownStateWins ? !!runtime.paused : this._pausedNow(channelUserId, fresh);
-                const freshSettings = pausedValue && !(fresh.runtime && fresh.runtime.paused)
-                    ? { ...fresh, runtime: { ...(fresh.runtime || {}), paused: true } }
-                    : fresh;
-                // The runtime settings are the channel's: update every running worker of this channel, including the one
-                // for the requested stream and any slot that registered while the settings write was in flight.
-                for (const x of channelWorkers()) {
-                    x.settings = freshSettings; x.paused = pausedValue; x.stable = null;
-                    if (pausedValue && x.scheduler) x.scheduler.clear();
-                    await this._syncAiViewerCount(x);
+            // Serialize settings-writing commands per channel: an older Resume can never overwrite a newer Pause's
+            // persisted runtime, and each command's commit is fenced by its seq against a newer owner intent.
+            return await this._withChannelLock(channelUserId, async () => {
+                const settings = await settingsMod.getSettings(channelUserId);
+                const runtime = { paused: !!(settings.runtime && settings.runtime.paused), muted: (settings.runtime && settings.runtime.muted) || [] };
+                const save = async () => {
+                    await settingsMod.updateSettings(channelUserId, { runtime });
+                    const fresh = await settingsMod.getSettings(channelUserId);
+                    const ctrlNow = this._control(channelUserId);
+                    const ownStateWins = isPauseState && ctrlNow.seq === controlSeq;
+                    if (ownStateWins) ctrlNow.paused = !!runtime.paused;
+                    const pausedValue = ownStateWins ? !!runtime.paused : this._pausedNow(channelUserId, fresh);
+                    const freshSettings = pausedValue && !(fresh.runtime && fresh.runtime.paused)
+                        ? { ...fresh, runtime: { ...(fresh.runtime || {}), paused: true } }
+                        : fresh;
+                    // The runtime settings are the channel's: update every running worker of this channel, including the one
+                    // for the requested stream and any slot that registered while the settings write was in flight.
+                    for (const x of channelWorkers()) {
+                        x.settings = freshSettings; x.paused = pausedValue; x.stable = null;
+                        if (pausedValue && x.scheduler) x.scheduler.clear();
+                        await this._syncAiViewerCount(x);
+                    }
+                };
+                switch (command) {
+                    case 'pause': {
+                        runtime.paused = true;
+                        await save();
+                        if (w) await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` });
+                        return 'AI viewers paused.';
+                    }
+                    case 'resume': {
+                        runtime.paused = false; await save();
+                        if (w) await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` });
+                        if (this._control(channelUserId).seq === controlSeq) for (const x of channelWorkers()) this._scheduleTick(x, 3000);
+                        return 'AI viewers resumed.';
+                    }
+                    case 'mute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); if (!n) return 'Usage: /ai mute <viewer>'; if (!runtime.muted.includes(n)) runtime.muted.push(n); await save(); return `Muted ${n}.`; }
+                    case 'unmute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); runtime.muted = runtime.muted.filter(x => x !== n); await save(); return `Unmuted ${n}.`; }
+                    case 'nudge': if (w) { this._scheduleTick(w, 500); return 'Nudged the director.'; } return 'AI viewers are not running right now.';
+                    default: {
+                        if (!w) return `AI viewers: ${runtime.paused ? 'paused' : 'not running for a live stream'}${runtime.muted.length ? `, muted: ${runtime.muted.join(', ')}` : ''}.`;
+                        return `AI viewers: ${w.paused ? 'paused' : 'running'} · ${this.activeViewerCount(w.streamId)} viewers · mode ${w.mode} · ${w.stats.lines} lines this stream${runtime.muted.length ? ` · muted: ${runtime.muted.join(', ')}` : ''}. Commands: pause, resume, mute <name>, unmute <name>, nudge.`;
+                    }
                 }
-            };
-            switch (command) {
-                case 'pause': {
-                    runtime.paused = true;
-                    await save();
-                    if (w) await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` });
-                    return 'AI viewers paused.';
-                }
-                case 'resume': {
-                    runtime.paused = false; await save();
-                    if (w) await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` });
-                    for (const x of channelWorkers()) this._scheduleTick(x, 3000);
-                    return 'AI viewers resumed.';
-                }
-                case 'mute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); if (!n) return 'Usage: /ai mute <viewer>'; if (!runtime.muted.includes(n)) runtime.muted.push(n); await save(); return `Muted ${n}.`; }
-                case 'unmute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); runtime.muted = runtime.muted.filter(x => x !== n); await save(); return `Unmuted ${n}.`; }
-                case 'nudge': if (w) { this._scheduleTick(w, 500); return 'Nudged the director.'; } return 'AI viewers are not running right now.';
-                default: {
-                    if (!w) return `AI viewers: ${runtime.paused ? 'paused' : 'not running for a live stream'}${runtime.muted.length ? `, muted: ${runtime.muted.join(', ')}` : ''}.`;
-                    return `AI viewers: ${w.paused ? 'paused' : 'running'} · ${this.activeViewerCount(w.streamId)} viewers · mode ${w.mode} · ${w.stats.lines} lines this stream${runtime.muted.length ? ` · muted: ${runtime.muted.join(', ')}` : ''}. Commands: pause, resume, mute <name>, unmute <name>, nudge.`;
-                }
-            }
+            });
         } finally {
             if (controlSeq != null) {
                 if (ctrl.pending > 0) ctrl.pending--;
