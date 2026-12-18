@@ -234,8 +234,22 @@ class AiViewersEngineV3 {
             }
         };
         switch ((cmd || 'status').toLowerCase()) {
-            case 'pause': runtime.paused = true; await save(); if (w) { w.scheduler.clear(); await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` }); } return 'AI viewers paused.';
-            case 'resume': runtime.paused = false; await save(); if (w) { await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` }); this._scheduleTick(w, 3000); } return 'AI viewers resumed.';
+            case 'pause': {
+                runtime.paused = true; await save();
+                // Clear every worker of this channel, not just the requested stream: a line already queued in the
+                // other live slot's scheduler must not post after the channel is paused.
+                const pausedList = workerList.length ? workerList : (w ? [w] : []);
+                for (const x of pausedList) x.scheduler.clear();
+                if (w) await poster.log(w, { event: 'pause', reason: `paused by ${by || 'mod'}` });
+                return 'AI viewers paused.';
+            }
+            case 'resume': {
+                runtime.paused = false; await save();
+                const resumedList = workerList.length ? workerList : (w ? [w] : []);
+                if (w) await poster.log(w, { event: 'pause', reason: `resumed by ${by || 'mod'}` });
+                for (const x of resumedList) this._scheduleTick(x, 3000);
+                return 'AI viewers resumed.';
+            }
             case 'mute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); if (!n) return 'Usage: /ai mute <viewer>'; if (!runtime.muted.includes(n)) runtime.muted.push(n); await save(); return `Muted ${n}.`; }
             case 'unmute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); runtime.muted = runtime.muted.filter(x => x !== n); await save(); return `Unmuted ${n}.`; }
             case 'nudge': if (w) { this._scheduleTick(w, 500); return 'Nudged the director.'; } return 'AI viewers are not running right now.';
@@ -385,7 +399,7 @@ class AiViewersEngineV3 {
     }
 
     async _post(w, line) {
-        if (w.stopped) return;
+        if (w.stopped || w.paused) return;
         const bot = line.botRow || w.bots.find(b => b.username === line.bot);
         if (!bot) return;
         const id = await poster.post(w, bot, line.text, { threadId: line.threadId, replyToId: line.replyToId });

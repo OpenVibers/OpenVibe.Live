@@ -129,6 +129,8 @@ const path = require('path');
     assert.match(read('server/home/digest.js'), /ai_viewer_count/, 'digest shows · N AI');
 
     assert.ok(!/activeViewerCount/.test(read('server/integrations/powerchat-platform.js')), 'PowerChat keeps its single unlabeled count without AI until the receiver shows the breakdown');
+    const dbSrc = read('server/db/database.js');
+    assert.ok(/GREATEST\(viewers - COALESCE\(ai_viewers, 0\), 0\)/.test(dbSrc), 'home watch hours and busiest hour subtract the AI part from viewer samples');
 
     // One active-count rule, active → paused → resumed → stopped (and muted slots are not active): the live count and
     // the saved count/peak follow it together.
@@ -179,6 +181,20 @@ const path = require('path');
     assert.strictEqual(engine.activeViewerCount(9500), 12, 'mute is channel-wide too');
     await engine.onModCommand(950, 9501, ['unmute', '@bot1'], {});
     assert.strictEqual(engine.activeViewerCount(9501), 4);
+    // A line already queued in either stream's scheduler is dropped on pause, and _post refuses a paused worker.
+    let cleared = 0;
+    worker.scheduler.clear = () => { cleared++; };
+    worker2.scheduler.clear = () => { cleared++; };
+    let posted = 0;
+    const origPost = poster.post;
+    poster.post = async () => { posted++; return 1; };
+    await engine.onModCommand(950, 9501, ['pause'], {});
+    assert.strictEqual(cleared, 2, 'pause clears the pending scheduler of every stream of the channel');
+    await engine._post(worker, { bot: 'bot1', text: 'should not post', botRow: bots[0] });
+    await engine._post(worker2, { bot: 'bot1', text: 'should not post', botRow: bots[0] });
+    assert.strictEqual(posted, 0, 'a paused worker never posts a queued line');
+    poster.post = origPost;
+    await engine.onModCommand(950, 9501, ['resume'], {});
     await engine.stopForStream(9501);
     assert.strictEqual(engine.activeViewerCount(9501), 0, 'stopped: no worker, no active AI viewers');
     assert.strictEqual(engine.activeViewerCount(9500), 13, 'stopping one slot leaves the other active');
