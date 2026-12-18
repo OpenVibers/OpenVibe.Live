@@ -425,6 +425,32 @@ async function finalizeVod(vodId, opts = {}) {
 }
 
 /** GET /vods/:id → { id, title, status, duration, playback_url, thumbnail_url, storage_provider, ... } */
+/**
+ * POST /api/v1/transcripts/access → the current Media access decision for exact physical objects, asked as the
+ * forwarded viewer (Authorization) or anonymously. Side-effect free: no view count, no thread, no transcript fetch.
+ * Each input is { legacy_ref } or { object_id }; results align with inputs as
+ * { allowed: true, object_id, app_id, kind, legacy_ref } or { allowed: false }.
+ */
+async function transcriptAccess(objects, { authorization = null, timeoutMs = 5000 } = {}) {
+    const list = Array.isArray(objects) ? objects : [];
+    if (!list.length) return [];
+    const auth = typeof authorization === 'string' && authorization.trim() ? authorization.trim() : '';
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) };
+    let res;
+    try {
+        res = await fetch(`${MEDIA_URL}/api/v1/transcripts/access`, { method: 'POST', headers, body: JSON.stringify({ objects: list }), signal: AbortSignal.timeout(timeoutMs) });
+    } catch (err) {
+        const timeout = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
+        throw new MediaApiError(timeout ? `Media timed out after ${timeoutMs}ms (transcript access)` : `Media unreachable (transcript access): ${err && err.message}`, timeout ? 503 : 0, null);
+    }
+    let body = null;
+    const text = await res.text().catch(() => '');
+    if (text) { try { body = JSON.parse(text); } catch { body = null; } }
+    if (!res.ok) throw new MediaApiError('Media transcript access failed', res.status, body);
+    if (!body || !Array.isArray(body.results) || body.results.length !== list.length) throw new MediaApiError('Media transcript access gave an invalid answer', 503, body);
+    return body.results;
+}
+
 async function getVod(vodId, opts = {}) {
     return await request('GET', `/vods/${vodId}`, opts);
 }
@@ -752,7 +778,7 @@ module.exports = {
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
-    getVod, listVods, wholeVideo, updateVod, deleteVod,
+    transcriptAccess, getVod, listVods, wholeVideo, updateVod, deleteVod,
     // recordings
     putRecording, getRecording, closeRecording,
     // clips

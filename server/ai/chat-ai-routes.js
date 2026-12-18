@@ -233,32 +233,43 @@ router.get('/live-captions/:username', async (req, res) => {
  */
 router.get('/vod-transcripts', optionalAuth, async (req, res) => {
     try {
-        const ids = String(req.query.ids || '')
-            .split(',').map(x => parseInt(x, 10)).filter(Number.isFinite).slice(0, 50);
+        const ids = [...new Set(String(req.query.ids || '')
+            .split(',').map(x => parseInt(x, 10)).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 50);
+        res.set('Cache-Control', 'private, no-store');
         if (!ids.length) return res.json({ transcripts: {} });
 
-        // Side-effect-free, physical-part transcripts: a private VOD's transcript and overview are left out for an
-        // anonymous or unauthorised caller (exactly like an id with no VOD), and included for a verified owner/staff
-        // caller whose Authorization header reached Live. Media is asked for each VOD's visibility; an id it cannot
-        // vouch for (missing, or Media unreachable) is left out too.
+        // Side-effect-free, physical-part transcripts: Media decides who may read each exact VOD object for the
+        // forwarded viewer (Authorization) under its current sharing policy, and returns the immutable object id. A
+        // private, missing, withdrawn or unverifiable part is left out exactly like an id with no VOD; Live never
+        // counts a view or creates a Community thread here. No-store because a forwarded person's answer must not be
+        // shared by any cache.
         const media = require('../media-client');
-        const { isPrivate, canView } = require('../media-proxy/access');
-        const rows = await Promise.all(ids.map((id) => media.getVod(id).then(async (v) => (v && await canView(req.user, v) ? { id, v } : null), () => null)));
-        const shown = rows.map((x) => x && x.id).filter((id) => id != null);
+        const items = ids.map((id) => ({ legacy_ref: `legacy:${media.MEDIA_APP_ID}:vod:${id}` }));
+        let results;
+        let expectedIds;
+        try {
+            [results, expectedIds] = await Promise.all([
+                media.transcriptAccess(items, { authorization: req.get('Authorization') || null }),
+                Promise.all(ids.map((id) => media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${id}`, { timeoutMs: 5000 })
+                    .then((obj) => (obj && typeof obj.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(obj.id) ? obj.id : null), () => null))),
+            ]);
+        } catch { return res.status(503).json({ error: 'Transcript access is unavailable' }); }
+        const allowed = [];
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i], r = results[i], ref = items[i].legacy_ref, expected = expectedIds[i];
+            if (!expected || !r || r.allowed !== true || r.app_id !== media.MEDIA_APP_ID || r.kind !== 'vod' || r.legacy_ref !== ref) continue;
+            if (typeof r.object_id !== 'string' || r.object_id !== expected) continue;
+            allowed.push({ id, objectId: r.object_id });
+        }
+        if (!allowed.length) return res.json({ transcripts: {} });
+        const shown = allowed.map((x) => x.id);
 
         const out = {};
         // Timeline rows are in stream time; a VOD that is one part of a stream (the broadcaster reconnected) starts
         // later than the stream did, so its rows are moved to its own time (streaming/stream-history.js).
         const history = require('../streaming/stream-history');
         const offsets = await history.vodOffsets(shown);
-        const objectIdOf = async (vodId) => {
-            try {
-                const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vodId}`, { timeoutMs: 2000 });
-                const id = obj && (obj.id || obj.object_id);
-                return typeof id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(id) ? id : null;
-            } catch { return null; }
-        };
-        for (const vodId of shown) {
+        for (const { id: vodId, objectId } of allowed) {
             let segments = [];
             let events = [];
             const at = (sec) => (sec == null ? sec : offsets.has(vodId) ? history.vodTime(sec, offsets.get(vodId)) : sec);
@@ -294,14 +305,13 @@ router.get('/vod-transcripts', optionalAuth, async (req, res) => {
 
             const text = segments.map(s => String(s.text || '').trim()).filter(Boolean).join(' ');
             out[vodId] = {
-                object_id: await objectIdOf(vodId),
+                object_id: objectId,
                 transcript: text || null,
                 segments,
                 events,
                 ai_overview_short: overviewShort,
             };
         }
-        res.set('Cache-Control', rows.some((x) => x && isPrivate(x.v)) ? 'private, no-store' : 'public, max-age=15');
         res.json({ transcripts: out });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load transcripts' });
