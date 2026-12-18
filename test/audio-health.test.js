@@ -529,6 +529,40 @@ const segments = (from, to, file, t0, stream, notify) => {
         assert.strictEqual(legacy.length, 0, 'no legacy bell');
         assert.ok(settles >= 1, 'the late write is still reconciled by settle');
     }
+    // Mic Off after the timeout: the muted slot must not count as still needing the alert
+    // (08:26) -- its parked settle (requeued while the send stamp is fresh) retries on the
+    // next note instead of being blocked by its own alerted flag forever.
+    {
+        health._reset();
+        let attempts = 0; let settles = 0;
+        const opts = { upsert: async () => { attempts++; return 'unknown'; }, legacyNotify: () => true, resolve: async () => { settles++; return true; }, retryDelays: [25, 25] };
+        await runSilent({ id: 9691, user_id: 798, protocol: 'rtmp' }, opts);
+        health.setMic(9691, 'off', 798);
+        await new Promise((r) => setTimeout(r, 60));
+        await flush(); await flush();
+        assert.strictEqual(attempts, 1, 'no resend after Mic Off');
+        const settlesAfterVeto = settles;
+        assert.ok(settlesAfterVeto >= 1, 'the veto settles the ambiguous send');
+        await runSilent({ id: 9691, user_id: 798, protocol: 'rtmp' }, opts);
+        await flush(); await flush();
+        assert.ok(settles > settlesAfterVeto, 'the parked settle retries: the muted slot does not block itself');
+    }
+    // Muting one slot must not clear the shared warning while an unmuted sibling is still
+    // silent under it (08:26): the veto settles only when no unmuted silent slot remains.
+    {
+        health._reset();
+        let calls = 0; let settles = 0;
+        const opts = { upsert: async () => { calls++; return calls === 1 ? 'unknown' : true; }, legacyNotify: () => true, resolve: async () => { settles++; return true; }, retryDelays: [25, 25] };
+        await runSilent({ id: 9701, user_id: 799, protocol: 'rtmp' }, opts);
+        await runSilent({ id: 9702, user_id: 799, protocol: 'rtmp' }, opts);
+        health.setMic(9701, 'off', 799);
+        await new Promise((r) => setTimeout(r, 60));
+        await flush(); await flush();
+        assert.strictEqual(settles, 0, 'the muted slot does not settle while its unmuted sibling still needs the warning');
+        health.streamEnded(9702, { resolve: opts.resolve });
+        await flush(); await flush();
+        assert.ok(settles >= 1, 'the sibling end settles once only the muted slot remains');
+    }
     [silent, loud, hiss].forEach((f) => fs.rmSync(f, { force: true }));
     fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
 }

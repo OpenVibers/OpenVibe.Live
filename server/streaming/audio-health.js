@@ -145,12 +145,13 @@ function settleKeyedRow(userId, key, fn, payload) {
         () => { _settleInFlight.delete(userId); queuePendingSettle(userId, key, fn, payload); }).catch(() => {});
     return true;
 }
-/** Another live stream of the same streamer still carries the told alert: settling this
- * stream's row would silence the warning the other stream still needs (02:47). */
+/** Does this slot still need the channel's no-sound warning standing -- the ONE predicate
+ * for immediate and delayed cleanup alike (08:26). alerted (not just told): a slot silenced
+ * into the cooldown still leans on the row. A MIC-OFF slot never needs it: the streamer chose
+ * silence there on purpose, so it neither blocks a sibling's cleanup nor its own settle retry. */
+function stillNeedsAlert(o) { return !!(o && o.alerted && !o.micOff); }
 function otherToldStream(userId, exceptId) {
-    // alerted (not just told): a slot silenced into the cooldown still leans on this
-    // user's row, so settling it from a sibling slot would clear a live warning.
-    for (const [id, o] of state) if (String(id) !== String(exceptId) && o.user_id === userId && o.alerted) return true;
+    for (const [id, o] of state) if (String(id) !== String(exceptId) && o.user_id === userId && stillNeedsAlert(o)) return true;
     return false;
 }
 
@@ -325,6 +326,14 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             settleKeyedRow(stream.user_id, key, resolve || defaultResolve,
                 { user_id: stream.user_id, key, expires_at: new Date(Date.now() + 24 * 3600 * 1000).toISOString() });
         };
+        // Mic Off cleanup (08:26): the muted slot stops counting as needing the alert --
+        // its own flags clear, and only an unmuted silent sibling keeps the row standing.
+        // (An unguarded settle here cleared a sibling's warning; uncleared flags made the
+        // muted slot block its own parked settle retry forever.)
+        const micOffSettle = () => {
+            if (state.get(stream.id) === s) { s.alerted = false; s.told = false; }
+            if (!otherToldStream(stream.user_id, stream.id)) settleMine();
+        };
         // Ambiguous = the keyed request REJECTED (timeout/exception): its write may still
         // land server-side after this process gave up (07:26). The send stamp then stays
         // until it ages out, so a settle landing inside the window requeues instead of
@@ -380,12 +389,12 @@ function note(stream, peakDb, at = Date.now(), { notify = null, upsert = null, r
             if (state.get(stream.id) !== s) { ambiguousPending(); return; }
             // Mic Off vetoes a resend (08:21) -- but a late-landed write still gets
             // reconciled by settle, not abandoned.
-            if (s.micOff) { settleMine(); return; }
+            if (s.micOff) { micOffSettle(); return; }
             if (!s.told || retriesLeft <= 0) return;
             const delay = retryDelays[Math.min(retryDelays.length - retriesLeft, retryDelays.length - 1)] || 0;
             s.retryTimer = setTimeout(() => {
                 if (state.get(stream.id) !== s || !s.told) return;
-                if (s.micOff) { settleMine(); return; }
+                if (s.micOff) { micOffSettle(); return; }
                 attemptSend(retriesLeft - 1);
             }, delay);
             if (s.retryTimer.unref) s.retryTimer.unref();
@@ -429,7 +438,7 @@ function streamEnded(streamId, { resolve = null } = {}) {
     // told) still leans on this user's one row. Ending the told slot first keeps its
     // warned entry as the pending-settle marker; ending the last slot settles from it.
     // Settling at neither end left the alert standing forever.
-    const siblingAlerted = [...state.values()].some((o) => o.user_id === userId && o.alerted);
+    const siblingAlerted = [...state.values()].some((o) => o.user_id === userId && stillNeedsAlert(o));
     if (!siblingAlerted && (hadWarn || warnedHasUser(userId))) { settle(userId); }
     return true;
 }
