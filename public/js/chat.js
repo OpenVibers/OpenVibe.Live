@@ -3389,6 +3389,9 @@ function renderChatEventCard(ev, opts = {}) {
     // The same person going live again within 15 minutes: the card they already have is brought up to date.
     if (ev.kind === 'live') {
         const recent = [...container.children].slice(-12).reverse().find((c) => c.dataset && c.dataset.evKey === ev.key);
+        // A delayed pre-rename row arriving AFTER the rename fold must not rewrite the card
+        // back to the old identity (03:10): older same-subject rows are ignored wholesale.
+        if (recent && Number(recent.dataset.evAt || 0) > when.date.getTime()) return;
         if (recent && Math.abs(when.date - Number(recent.dataset.evAt || 0)) < _CHAT_EV_FOLD_MS) {
             if (!recent.classList.contains('chat-ev--here')) _chatEvFreshen(recent, when.date.getTime());
             recent.dataset.evAt = String(when.date.getTime());

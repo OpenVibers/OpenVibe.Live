@@ -3,7 +3,8 @@
  * A folded go-live card follows a rename end to end (02:58): the second announcement
  * (same streamer subject, new name/handle) refreshes the card's name and Watch href,
  * and the Watch click handler reads the anchor's CURRENT href -- in real Chrome it
- * opens /@newname, never the first announcement's /@oldname.
+ * opens /@newname, never the first announcement's /@oldname. A delayed pre-rename row
+ * landing after the fold is ignored (03:10): it must not rewrite card or href back.
  *   node test/chat-event-click-chrome.test.js
  */
 const assert = require('node:assert/strict');
@@ -63,6 +64,8 @@ const server = http.createServer((req, res) => {
             const t0 = Date.parse('2026-12-17T10:00:00Z');
             renderChatEventCard(_chatEventOf(msg('Old Name', 'oldname', t0)), { isGlobal: true });
             renderChatEventCard(_chatEventOf(msg('New Name', 'newname', t0 + 60000)), { isGlobal: true });
+            // A delayed copy of the pre-rename announcement (its own row, older time) lands now.
+            renderChatEventCard(_chatEventOf(msg('Old Name', 'oldname', t0 + 1000)), { isGlobal: true });
             const cta = document.querySelector('.chat-ev-cta');
             const shown = document.querySelector('.chat-ev-line b')?.textContent;
             const hrefBefore = cta.getAttribute('href');
@@ -73,6 +76,8 @@ const server = http.createServer((req, res) => {
         assert.strictEqual(out.shown, 'New Name', 'the card shows the renamed owner');
         assert.match(out.hrefBefore, /@newname$/, 'the Watch link was refreshed to the new handle');
         assert.strictEqual(out.clicked, '/@newname', 'the click opens the CURRENT handle, not the first announcement\'s');
+        assert.strictEqual(out.shown, 'New Name', 'a delayed pre-rename row does not rewrite the name back');
+        assert.match(out.hrefBefore, /@newname$/, 'a delayed pre-rename row does not rewrite the href back');
         console.log('chat-event-click-chrome: folded rename refreshes the Watch click to the new handle');
     } finally {
         await browser.close().catch(() => {});
