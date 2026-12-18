@@ -189,8 +189,16 @@ const server = http.createServer((req, res) => {
             const realPost = aiService.postAudioRoute;
             const unitSegs = [{ start: 0, end: 1, text: 'x' }];
             const unitItem = { id: 900, object_id: 'med_unit000000000000000009' };
-            aiService.postAudioRoute = async () => ({ status: 200, body: {} });
+            let sentBody = null;
+            aiService.postAudioRoute = async (path, body) => { sentBody = body; return { status: 200, body: {} }; };
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { ...unitItem, source_revision: 'e'.repeat(64) }, unitSegs, 'en'), 'done');
+            assert.strictEqual(sentBody.source_revision, 'e'.repeat(64), 'the generation snapshot stamp rides the registration');
+            sentBody = null;
             assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'done');
+            assert.ok(!('source_revision' in sentBody), 'no stamp on the snapshot: none sent (AI stores unstamped)');
+            sentBody = null;
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { ...unitItem, source_revision: 'not-a-stamp' }, unitSegs, 'en'), 'done');
+            assert.ok(!('source_revision' in sentBody), 'a malformed stamp is never sent');
             aiService.postAudioRoute = async () => ({ status: 503, body: {} });
             assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'retry', 'a 503 is transient');
             aiService.postAudioRoute = async () => ({ status: 0, body: null });

@@ -71,7 +71,7 @@ async function publishSourceCaptions(kind, item, segments, language) {
     }
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return item && item.id != null ? 'retry' : 'skip';
-    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs }).catch(() => ({ status: 0 }));
+    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...stampBody(item) }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -83,6 +83,16 @@ async function publishSourceCaptions(kind, item, segments, language) {
  *  backed-off retry the backfill sweep re-attempts WITHOUT rerunning transcription;
  *  success/permanent outcomes clear it. Bookkeeping never throws into the analysis. */
 const MAX_DESCRIPTION_EVENTS = 5000;   // AI's /v1/audio/descriptions events cap
+
+// The generation snapshot's stamp (Live source_revision, #692): when the item
+// snapshot being transcribed carries one, it rides the registration so AI stores
+// it on the track row (CAS-bound there). No stamp on the snapshot -> none sent
+// (AI stores unstamped and the reader withholds); a malformed one is never sent.
+const REV_RE = /^[0-9a-f]{64}$/;
+function stampBody(item) {
+    const rev = item && typeof item.source_revision === 'string' && REV_RE.test(item.source_revision) ? item.source_revision : null;
+    return rev ? { source_revision: rev } : {};
+}
 
 /**
  * Register the VOD's sound events as its descriptions track in OpenVibe.AI (M34): the
@@ -119,7 +129,7 @@ async function publishDescriptions(kind, item, lang) {
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return 'retry';
     const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
-    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts }).catch(() => ({ status: 0 }));
+    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts, ...stampBody(item) }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
