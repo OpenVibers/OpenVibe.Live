@@ -395,6 +395,7 @@ async function getValidAccessToken(connection) {
         }, expectedGeneration);
         // The connection was relinked while refreshing: do not write or hand back the old channel's refreshed token.
         if (!saved) return null;
+        if (expectedGeneration != null && Number(saved.generation) !== expectedGeneration) return null;
         return tok.accessToken;
     } catch (e) {
         console.warn('[PlatformOAuth] token refresh failed for', connection.platform, e.message);

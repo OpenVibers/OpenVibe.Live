@@ -365,6 +365,26 @@ let server;
         assert.ok(conn5.id !== undefined && conn5After.id === conn5.id);
     }
 
+    // A relink can appear between a guarded token write and the follow-up read: discard the old token.
+    {
+        const expConn = await db.upsertPlatformConnection(904, 'youtube', {
+            platform_user_id: 'UC_POST_READ', platform_username: 'Post Read', channel_url: null,
+            access_token: 'old-access', refresh_token: 'old-refresh', token_expires_at: Date.now() - 1000,
+            scope: 'youtube', live_status: null,
+        });
+        const realUpdateTokens = db.updatePlatformConnectionTokens;
+        let bumped = false;
+        db.updatePlatformConnectionTokens = async (...args) => {
+            const row = await realUpdateTokens(...args);
+            if (row && !bumped) { bumped = true; return { ...row, generation: Number(row.generation) + 1 }; }
+            return row;
+        };
+        try {
+            const raced = await platformOAuth.getValidAccessToken(expConn);
+            assert.strictEqual(raced, null, 'a newer link generation in the follow-up read discards the refreshed token');
+        } finally { db.updatePlatformConnectionTokens = realUpdateTokens; }
+    }
+
     // The opener UI has the pending message, the Retry action, and surfaces callback errors on every channel.
     const guide = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'guides-live.js'), 'utf8');
     const studio = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
