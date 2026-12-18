@@ -523,6 +523,31 @@ const path = require('path');
     engine.workers.delete(9620); engine.workers.delete(9621);
     engine.channelControl.delete(950);
 
+    // Ending the stream while startup awaits its final roster invalidates the pending start: no worker, no AI count.
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)
+        OVERRIDING SYSTEM VALUE VALUES (9623, 950, ?, 'AI viewers stop race', 'irl', 'rtmp', 1, 1, ov_now(), 0, 0) ON CONFLICT (id) DO NOTHING`).run(ch.id);
+    db.getChannelAiConfig = async () => ({ enabled: true, updated_at: '1' });
+    db.getLiveStreamsByUserId = async () => [];
+    settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
+    let releaseStopRoster = null;
+    let stopRosterCalls = 0;
+    roster.ensureRoster = async () => {
+        stopRosterCalls++;
+        if (stopRosterCalls === 2) {   // the final confirmation roster read, after both snapshots agreed
+            return await new Promise((resolve) => { releaseStopRoster = () => resolve(bots.slice(0, 1)); });
+        }
+        return bots.slice(0, 1);
+    };
+    const startingThenStopped = engine.startForStream({ id: 9623, user_id: 950, protocol: 'rtmp', managed_stream_id: null });
+    for (let i = 0; i < 50 && !releaseStopRoster; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(releaseStopRoster, 'the startup is waiting for its final roster');
+    await engine.stopForStream(9623);
+    releaseStopRoster();
+    await startingThenStopped;
+    assert.strictEqual(engine.workers.has(9623), false, 'the stopped stream registers no worker from the pending startup');
+    row = await db.get('SELECT ai_viewer_count FROM streams WHERE id = 9623');
+    assert.strictEqual(Number(row.ai_viewer_count), 0, 'and writes no nonzero AI count after stop');
+
     // A completed disable refresh fences an in-flight enabled startup: when its roster read finishes after the
     // refresh, it must not register a worker from the stale enabled config.
     await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at, ai_viewer_count, ai_peak_viewers)

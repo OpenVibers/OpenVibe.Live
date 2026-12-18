@@ -36,6 +36,7 @@ class AiViewersEngineV3 {
         this.channelControl = new Map();    // per channel: synchronous pause intent + generation of pending settings commands
         this.channelOps = new Map();        // one ordered settings-command queue per channel (persisted intent is compare-and-set by seq)
         this.configGenerations = new Map(); // newest applyConfig per channel owns the worker/roster commit
+        this.startFences = new Map();       // bumped by stopForStream: a pending startup for that stream must not register
     }
     _withChannelLock(userId, fn) {
         const id = Number(userId);
@@ -176,8 +177,11 @@ class AiViewersEngineV3 {
             // A refresh (enable/disable/roster) that completes while this startup awaits its snapshots owns the channel:
             // the older startup must not register a worker from its stale enabled config after the refresh finished.
             const uid = Number(stream.user_id);
+            const sid = Number(stream.id);
             const configGeneration = this.configGenerations.get(uid) || 0;
             const configCurrent = () => (this.configGenerations.get(uid) || 0) === configGeneration;
+            const startFence = this.startFences.get(sid) || 0;
+            const startCurrent = () => (this.startFences.get(sid) || 0) === startFence;
             if (await this._killSwitch()) return;
             let full = stream;
             try { full = await db.getStreamById(stream.id) || stream; } catch { /* */ }
@@ -189,9 +193,9 @@ class AiViewersEngineV3 {
             const lastChatId = await chatReads.channelMaxIdPeek(stream.user_id);   // Chat's cursor, so the first tick does not replay old lines
             for (let attempt = 0; attempt < 3; attempt++) {
                 if (this.workers.has(stream.id)) return;
-                if (!configCurrent()) return;
+                if (!configCurrent() || !startCurrent()) return;
                 const snap = await this._startSnapshot(stream.user_id, full);
-                if (!snap || !configCurrent()) return;
+                if (!snap || !configCurrent() || !startCurrent()) return;
                 if (this.workers.has(stream.id)) return;
                 // Fresh config, kill switch, then fresh settings and roster immediately before registration: a pause,
                 // disable, disabled slot or roster drift during startup retries/declines instead of registering stale
@@ -211,7 +215,7 @@ class AiViewersEngineV3 {
                 let confirmSettings;
                 try { confirmSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!confirmSettings) return;
-                if (this.workers.has(stream.id) || !configCurrent()) return;
+                if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
                 if (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false) return;
                 if (Number(confirmSettings.roster_size) !== Number(freshSettings.roster_size)
                     || Number(confirmSettings.roster_size) !== Number(snap.settings.roster_size)
@@ -219,7 +223,7 @@ class AiViewersEngineV3 {
                 let confirmBots;
                 try { confirmBots = await roster.ensureRoster(stream.user_id, confirmSettings.roster_size); } catch { return; }
                 if (!confirmBots || !confirmBots.length) return;
-                if (this.workers.has(stream.id) || !configCurrent()) return;
+                if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
                 if (this._rosterSig(confirmBots) !== this._rosterSig(freshBots)) continue;
                 const pausedNow = this._pausedNow(stream.user_id, confirmSettings);
                 const { cfg } = snap;
@@ -264,6 +268,10 @@ class AiViewersEngineV3 {
     }
 
     async stopForStream(streamId) {
+        const sid = Number(streamId);
+        // Ending a stream invalidates any startup still awaiting a snapshot/roster: its fence no longer matches, so it
+        // cannot register a worker or write a nonzero count after the stop.
+        this.startFences.set(sid, (this.startFences.get(sid) || 0) + 1);
         const waiting = this.waiting.get(streamId);
         if (waiting) waiting();
         const w = this.workers.get(streamId);
