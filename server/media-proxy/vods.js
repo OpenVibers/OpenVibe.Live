@@ -629,7 +629,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // header opts the Media read out of media-client's shared-read cache, and no view is
         // recorded. Who may see it is unchanged -- freshness and counting only.
         const authority = req.query && req.query.fresh === '1';
-        if (authority) res.set('Cache-Control', 'no-store');
+        if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
         const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
         if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));

@@ -66,6 +66,7 @@ const seenOpts = { vod: [], clip: [] };
     r = await get('/api/vods/300?fresh=1', '203.0.113.2');
     assert.strictEqual(r.status, 404, 'fresh read after revocation: the missing-VOD answer');
     assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh 404 is never stored by any cache');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh 404 carries the freshness proof header');
     assert.strictEqual(await views('vod', 300), 1, 'the authority read recorded no view');
     assert.strictEqual(commentCalls, 1, 'the authority read resolved no comment count (no thread-creation path)');
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the authority read opts out of the shared Media read');
@@ -75,6 +76,7 @@ const seenOpts = { vod: [], clip: [] };
     r = await get('/api/vods/300?fresh=1', '203.0.113.3');
     assert.strictEqual(r.status, 200, 'fresh read serves the public recording');
     assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh 200 is never stored by any cache');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh 200 carries the freshness proof header');
     assert.strictEqual(await views('vod', 300), 1, 'still no authority-read view row');
 
     // Clips likewise.
@@ -86,6 +88,7 @@ const seenOpts = { vod: [], clip: [] };
     r = await get('/api/clips/400?fresh=1', '203.0.113.5');
     assert.strictEqual(r.status, 404, 'fresh clip read after revocation: 404');
     assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh clip 404 is never stored either');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh clip 404 carries the proof header too');
     assert.strictEqual(await views('clip', 400), 1, 'the clip authority read recorded no view');
     assert.strictEqual(commentCalls, 2, 'the clip authority read resolved no comment count');
     assert.deepStrictEqual(seenOpts.clip.at(-1) && seenOpts.clip.at(-1).headers, { 'x-ov-fresh-read': '1' });
