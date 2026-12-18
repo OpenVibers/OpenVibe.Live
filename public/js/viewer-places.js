@@ -14,6 +14,7 @@
     'use strict';
     const LOOK = {
         openvibe: { mark: true },
+        ai: { icon: 'fa-solid fa-robot', color: '#a78bfa' },
         robotstreamer: { icon: 'fa-solid fa-robot', color: '#4fc3f7' },
         twitch: { icon: 'fa-brands fa-twitch', color: '#a970ff' },
         kick: { icon: 'fa-brands fa-kickstarter-k', color: '#53fc18' },

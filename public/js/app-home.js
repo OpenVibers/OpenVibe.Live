@@ -338,7 +338,7 @@ function _renderHeroStats(stats) {
     // anon name) shown twice, so they are one chip; the weekly figures say only how they compare with the week before.
     const now = [
         { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
-        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', title: 'Viewers watching right now' },
+        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', title: Number(stats.aiViewersNow) > 0 ? `Viewers watching right now · includes ${stats.aiViewersNow} AI viewers` : 'Viewers watching right now' },
         { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anonymous chatters and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
@@ -472,7 +472,7 @@ function _renderHeroStats(stats) {
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', title: 'Viewers watching right now', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', title: Number(stats.aiViewersNow) > 0 ? `Viewers watching right now · includes ${stats.aiViewersNow} AI viewers` : 'Viewers watching right now', deltaHTML: _baselineDeltaHTML(stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -1769,7 +1769,7 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, 'viewers watching', '/@' + encodeURIComponent(p.liveNow.username));
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2541,10 +2541,12 @@ function _homeTopicsApply() {
  * Live now"): the beating live dot and how many are watching; the words are for a screen reader.
  */
 function _liveWatching(s) { return Math.max(0, Number(s.total_viewer_count || s.viewer_count || 0) || 0); }
+function _liveAi(s) { return Math.max(0, Number(s.ai_viewer_count) || 0); }
 function _livePill(s) {
     const n = _liveWatching(s);
-    const words = `Live, ${n} watching`;
-    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b></span>`;
+    const ai = _liveAi(s);
+    const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
+    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
 }
 
 /**
@@ -2692,11 +2694,18 @@ function _updateLiveCard(card, s) {
     const pill = card.querySelector('.stream-card-live');
     if (pill) {
         const n = _liveWatching(s);
-        const words = `Live, ${n} watching`;
+        const ai = _liveAi(s);
+        const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
         pill.setAttribute('aria-label', words);
         pill.title = words;
         const vc = pill.querySelector('.stream-card-vcount');
         if (vc) vc.textContent = ovNumber(n);
+        let aiEl = pill.querySelector('.stream-card-ai');
+        if (ai > 0) {
+            if (!aiEl) { aiEl = document.createElement('span'); aiEl.className = 'stream-card-ai'; pill.appendChild(aiEl); }
+            const aiText = `· ${ovNumber(ai)} AI`;
+            if (aiEl.textContent !== aiText) aiEl.textContent = aiText;
+        } else if (aiEl) aiEl.remove();
     }
     const up = card.querySelector('.stream-card-uptime');
     if (up && s.started_at) { up.innerHTML = `<i class="fa-solid fa-clock"></i> ${formatUptime(s.started_at)}`; up.dataset.since = s.started_at; }

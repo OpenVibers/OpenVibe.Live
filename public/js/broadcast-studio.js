@@ -686,13 +686,15 @@
         viewers.textContent = text('bc-viewer-count') || '0';
         const places = viewerPlaces();
         const where = places.length > 1 && window.OVViewerPlaces ? `: ${OVViewerPlaces.summary(places)}` : '';
-        $('bcs-viewers').title = `${viewers.textContent} watching now${where}`;
-        $('bcs-viewers').setAttribute('aria-label', `${viewers.textContent} watching now${where}. Show where`);
+        const aiN = places.filter((p) => p.key === 'ai').reduce((n, p) => n + (Number(p.count) || 0), 0);
+        const aiWords = aiN > 0 ? ` · ${aiN} AI` : '';
+        $('bcs-viewers').title = `${viewers.textContent} watching now${aiWords}${where}`;
+        $('bcs-viewers').setAttribute('aria-label', `${viewers.textContent} watching now${aiWords}${where}. Show where`);
 
         // A restream connecting or failed marks the viewers pill; its list is in the pill's panel.
         const rs = restreamSummary();
         $('bcs-viewers').dataset.rs = rs ? rs.cls.replace('is-', '') : '';
-        if (rs && rs.cls !== 'is-ok') $('bcs-viewers').setAttribute('aria-label', `${viewers.textContent} watching now${where}. ${rs.text}. Show where`);
+        if (rs && rs.cls !== 'is-ok') $('bcs-viewers').setAttribute('aria-label', `${viewers.textContent} watching now${aiWords}${where}. ${rs.text}. Show where`);
         if (window.OVViewerPlaces && OVViewerPlaces.isOpen()) OVViewerPlaces.update();
 
         const conn = $('bc-connection-status');

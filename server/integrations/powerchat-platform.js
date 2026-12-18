@@ -405,6 +405,7 @@ async function sendViewCount(streamerUserId, count) {
 // OpenVibe, they just don't count toward the PowerChat chip.
 async function totalViewersForStream(s) {
     let total = s.viewer_count || 0;
+    try { total += require('../ai/viewers/engine').activeViewerCount(s.id) || 0; } catch { /* no AI viewers */ }
     const slotId = s.managed_stream_id || null;
     try {
         const restreamManager = require('../streaming/restream-manager');

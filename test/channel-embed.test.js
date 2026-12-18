@@ -100,9 +100,11 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
         await new Promise((resolve) => setImmediate(resolve));
         return { elements, playerCalls, sent, listeners, timers, message, browser };
     };
-    const liveResult = await simulate({ channel: { username: 'alice', display_name: 'Alice' }, streams: [{ id: 2, is_live: true, title: 'Public show' }] });
+    const liveResult = await simulate({ channel: { username: 'alice', display_name: 'Alice' }, streams: [{ id: 2, is_live: true, title: 'Public show', viewer_count: 10, external_viewer_count: 2, ai_viewer_count: 5, total_viewer_count: 17 }] });
     assert.strictEqual(liveResult.playerCalls.length, 1, 'live channel starts the shared player');
     assert.strictEqual(liveResult.sent.at(-1).data.live, true, 'live state is announced to the parent');
+    assert.strictEqual(liveResult.sent.at(-1).data.viewers, 17, 'the embed state gives the parent the total including AI');
+    assert.strictEqual(liveResult.sent.at(-1).data.aiViewers, 5, 'and the AI viewers beside it');
     const carried = await simulate({ channel: { username: 'alice' }, streams: [{ id: 4, is_live: true }] }, true);
     assert.strictEqual(carried.playerCalls[0].forceMuted, false, 'sound intent received before the new stream starts is preserved');
     assert.strictEqual(carried.playerCalls[0].muted, false, 'the carried stream starts with sound when allowed');

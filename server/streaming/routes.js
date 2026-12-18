@@ -439,7 +439,7 @@ async function channelPage(req, res) {
         const restreamManager = require('./restream-manager');
         const rsInfo = {};
         for (const ls of liveStreams) {
-            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets } = await liveCounts(ls);
+            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets, ai } = await liveCounts(ls);
             if (rsActive) {
                 const integration = await db.getRobotStreamerIntegrationForStream(ls.user_id, slotId);
                 rsInfo[ls.id] = {
@@ -457,10 +457,13 @@ async function channelPage(req, res) {
             ls.rs_viewers = rsActive ? rsVc : 0;
             ls.platform_viewers = ext.breakdown;
             ls.external_viewer_count = ext.total + ls.rs_viewers;
+            ls.ai_viewer_count = Math.max(0, Number(ai) || 0);
             // Where it is watched, OpenVibe first (viewer-places.js): the player's count and the broadcaster's add these
-            // up and list them on a tap. OpenVibe's own is the larger of Chat's count and the player sockets'.
-            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown });
+            // up and list them on a tap. OpenVibe's own is the larger of Chat's count and the player sockets'; AI
+            // viewers are their own place beside it (Task CO), so the total is native + external + ai.
+            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown, ai: ls.ai_viewer_count });
             ls.total_viewer_count = ls.viewer_places.total;
+            ls.viewer_counts = { native: Math.max(ls.viewer_count || 0, sockets), external: ls.external_viewer_count, ai: ls.ai_viewer_count, total: ls.total_viewer_count };
         }
 
         // Include restream destination links (Twitch/Kick/YouTube) for live streams.
@@ -785,7 +788,7 @@ router.get('/channel/:username/viewers', async (req, res) => {
         const byKey = new Map();
         for (const ls of liveStreams) {
             const c = await liveCounts(ls);
-            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown });
+            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown, ai: c.ai });
             for (const p of places) {
                 const k = p.key === 'custom' ? `custom:${p.name}` : p.key;
                 const had = byKey.get(k);
@@ -1345,7 +1348,9 @@ router.get('/', optionalAuth, async (req, res) => {
                 channel: channel || null,
                 viewer_count: counts.native,
                 external_viewer_count: counts.external,
+                ai_viewer_count: counts.ai,
                 total_viewer_count: counts.total,
+                viewer_counts: { native: counts.native, external: counts.external, ai: counts.ai, total: counts.total },
                 ...(stageLive ? { stage_live: stageLive } : {}),
             });
         }));
@@ -1423,12 +1428,15 @@ router.get('/mine', requireAuth, async (req, res) => {
             for (const s of streams.filter((x) => x.is_live)) {
                 const c = await require('./viewer-totals').liveCounts(s).catch(() => null);
                 if (!c) continue;
+                s.ai_viewer_count = Math.max(0, Number(c.ai) || 0);
                 s.viewer_places = viewerPlaces({
                     native: Math.max(s.viewer_count || 0, c.sockets),
                     rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null,
                     platforms: c.ext.breakdown || [],
+                    ai: s.ai_viewer_count,
                 });
                 s.total_viewer_count = s.viewer_places.total;
+                s.viewer_counts = { native: Math.max(s.viewer_count || 0, c.sockets), external: (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? (Number(c.rsVc) || 0) : 0), ai: s.ai_viewer_count, total: s.total_viewer_count };
                 const fresh = await db.getDestinationPeaks([s.id]);
                 if (fresh[s.id]) s.destination_peaks = fresh[s.id];
             }
@@ -2471,6 +2479,24 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // nothing is configured or the camera slot is not currently live, so the player
         // simply renders no overlay.
         await attachPips(stream);
+
+        // One count everywhere (viewer-totals.js): live streams carry native, external, ai and their sum,
+        // plus the places list so the watch page and taps agree.
+        if (stream.is_live) {
+            try {
+                const vt = require('./viewer-totals');
+                const c = await vt.liveCounts(stream);
+                const native = Math.max(Number(stream.viewer_count) || 0, Number(c.sockets) || 0);
+                const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
+                const ai = Math.max(0, Number(c.ai) || 0);
+                stream.ai_viewer_count = ai;
+                stream.viewer_places = viewerPlaces({ native, rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null, platforms: (c.ext && c.ext.breakdown) || [], ai });
+                stream.total_viewer_count = stream.viewer_places.total;
+                stream.viewer_count = native;
+                stream.external_viewer_count = external;
+                stream.viewer_counts = { native, external, ai, total: stream.total_viewer_count };
+            } catch { /* stored counts */ }
+        }
 
         const networkFollows = require('../social/network-follows');
         if (req.user) stream.isFollowing = await networkFollows.isFollowing(req.user.id, stream.user_id);

@@ -1,0 +1,130 @@
+'use strict';
+// Task CO (the owner): AI chat viewers count toward the live viewer total, shown openly, while humans and AI stay
+// separate where counts are stored.
+//   - viewer-totals: forStream returns { native, external, ai, total } (total = native + external + ai); attach sets
+//     viewer_count (native), external_viewer_count, ai_viewer_count, total_viewer_count and viewer_counts;
+//     liveTotal and liveBreakdown include AI; viewerPlaces lists AI viewers beside OpenVibe and adds it to the total.
+//   - storage: streams.peak_viewers and viewer_snapshots.viewer_count remain human-only; ai_viewer_count,
+//     ai_peak_viewers, viewer_snapshots.ai_viewer_count, stream_analytics.ai_* and viewer_samples.ai_viewers keep
+//     the AI count apart so nothing is lost.
+//   - the public API (/api/streams, /api/streams/channel/:username, /api/streams/channel/:username/viewers) returns
+//     the AI count and the total includes it.
+//   node --import ./test/helpers/pg-preload.mjs test/ai-viewers-count.test.js
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+(async () => {
+    const restream = require('../server/streaming/restream-manager');
+    const rs = require('../server/integrations/robotstreamer-service');
+    const bs = require('../server/streaming/broadcast-server');
+    restream.getExternalViewerCountsForUser = async () => ({ total: 3, breakdown: [{ platform: 'twitch', count: 3 }] });
+    rs.getRsViewerCount = () => 0;
+    rs.chatBridges = new Map();
+    rs._activePublish = new Set();
+    bs.getViewerCount = () => 0;
+    const engine = require('../server/ai/viewers/engine');
+    engine.activeViewerCount = (id) => (Number(id) === 9500 ? 12 : 0);
+
+    for (const f of ['../server/streaming/viewer-totals', '../server/streaming/viewer-places']) delete require.cache[require.resolve(f)];
+    const vt = require('../server/streaming/viewer-totals');
+    const { viewerPlaces } = require('../server/streaming/viewer-places');
+    const a = { id: 9500, user_id: 950, managed_stream_id: 95, viewer_count: 5 };
+    const b = { id: 9501, user_id: 950, managed_stream_id: 96, viewer_count: 2 };
+    assert.deepStrictEqual(await vt.forStream(a), { native: 5, external: 3, ai: 12, total: 20, complete: true },
+        'native + external + ai; total includes the running AI viewers');
+    assert.deepStrictEqual(await vt.forStream(b), { native: 2, external: 3, ai: 0, total: 5, complete: true }, 'no worker, no AI');
+    assert.strictEqual(await vt.liveTotal([a, b]), 25, 'site-wide live total counts AI viewers');
+    assert.deepStrictEqual(await vt.liveBreakdown([a, b]), { native: 7, external: 6, ai: 12, total: 25 }, 'breakdown keeps native/external/ai apart');
+    const rows = [{ ...a }, { ...b }];
+    await vt.attach(rows);
+    assert.deepStrictEqual(rows.map((r) => [r.viewer_count, r.external_viewer_count, r.ai_viewer_count, r.total_viewer_count]),
+        [[5, 3, 12, 20], [2, 3, 0, 5]], 'attached rows keep human and AI counts apart and expose the total');
+    assert.deepStrictEqual(rows[0].viewer_counts, { native: 5, external: 3, ai: 12, total: 20 });
+    const places = viewerPlaces({ native: 5, ai: 12, platforms: [{ platform: 'twitch', name: 'Twitch', count: 3, url: null }] });
+    assert.deepStrictEqual(places.places.map((p) => [p.key, p.count]), [['openvibe', 5], ['ai', 12], ['twitch', 3]]);
+    assert.strictEqual(places.total, 20, 'viewer_places total includes AI viewers');
+
+    const db = require('../server/db/database');
+    await db.initDb();
+    const raw = db.getDb();
+    await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (950, 'aitest', 'AI Test', ?)`)
+        .run('aitest'.padEnd(32, 'k'));
+    await db.ensureChannel(950);
+    const ch = await db.getChannelByUserId(950);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at) OVERRIDING SYSTEM VALUE VALUES (9500, 950, ?, 'AI viewers live', 'irl', 'rtmp', 1, 5, ov_now())`).run(ch.id);
+
+    // Humans and AI are recorded apart: updateViewerCount / peak_viewers stay human; ai_* columns hold AI.
+    await db.run('UPDATE streams SET viewer_count = 0, peak_viewers = 0 WHERE id = 9500');
+    await db.updateViewerCount(9500, 5);
+    await db.updateAiViewerCount(9500, 12);
+    let row = await db.get('SELECT viewer_count, peak_viewers, ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
+    assert.deepStrictEqual([row.viewer_count, row.peak_viewers, row.ai_viewer_count, row.ai_peak_viewers].map(Number), [5, 5, 12, 12],
+        'human peak and AI peak are stored apart');
+    await db.updateAiViewerCount(9500, 4);
+    row = await db.get('SELECT ai_viewer_count, ai_peak_viewers FROM streams WHERE id = 9500');
+    assert.deepStrictEqual([row.ai_viewer_count, row.ai_peak_viewers].map(Number), [4, 12], 'AI peak keeps its high-water mark');
+    await db.insertViewerSnapshot(9500, 5, 1, 12);
+    await db.insertViewerSnapshot(9500, 5, 0, 4);
+    const snaps = await db.all('SELECT viewer_count, ai_viewer_count FROM viewer_snapshots WHERE stream_id = 9500 ORDER BY id');
+    assert.deepStrictEqual(snaps.map((s) => [Number(s.viewer_count), Number(s.ai_viewer_count)]), [[5, 12], [5, 4]],
+        'snapshots keep human viewer_count and ai_viewer_count in separate columns');
+    const analytics = await db.computeAndCacheStreamAnalytics(9500);
+    assert.strictEqual(analytics.avg_viewers, 5, 'human average uses human snapshots');
+    assert.strictEqual(analytics.peak_viewers, 5, 'human peak stays human');
+    assert.strictEqual(analytics.ai_peak_viewers, 12, 'AI peak recorded separately');
+    assert.strictEqual(analytics.ai_avg_viewers, 8, 'AI average recorded separately');
+    const sa = await db.get('SELECT avg_viewers, peak_viewers, ai_avg_viewers, ai_peak_viewers FROM stream_analytics WHERE stream_id = 9500');
+    assert.deepStrictEqual([sa.avg_viewers, sa.peak_viewers, sa.ai_avg_viewers, sa.ai_peak_viewers].map(Number), [5, 5, 8, 12]);
+    await db.recordViewerSample(20, 12);
+    const sample = await db.get('SELECT viewers, ai_viewers FROM viewer_samples WHERE ai_viewers = 12 ORDER BY sampled_at DESC LIMIT 1');
+    assert.deepStrictEqual([Number(sample.viewers), Number(sample.ai_viewers)], [20, 12], 'five-minute sample keeps the total and its AI part');
+
+    // The public API: the streams list and channel endpoints carry the AI count and include it in the total.
+    const express = require('express');
+    const http = require('http');
+    const app = express();
+    app.use('/api/streams', require('../server/streaming/routes'));
+    const server = http.createServer(app).listen(0);
+    if (!server.listening) await new Promise((r) => server.once('listening', r));
+    const getJson = (p) => new Promise((resolve, reject) => {
+        http.get({ port: server.address().port, path: p }, (res) => {
+            let body = '';
+            res.on('data', (c) => { body += c; });
+            res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(body), text: body }); } catch (e) { reject(new Error(`${p}: ${res.statusCode} ${body.slice(0, 200)}`)); } });
+        }).on('error', reject);
+    });
+    const list = await getJson('/api/streams');
+    assert.strictEqual(list.status, 200, list.text.slice(0, 300));
+    const listed = list.body.streams.find((s) => Number(s.id) === 9500);
+    assert.ok(listed, 'fixture live stream is listed');
+    assert.strictEqual(Number(listed.ai_viewer_count), 12, 'list carries ai_viewer_count');
+    assert.strictEqual(Number(listed.total_viewer_count), 20, 'list total includes AI');
+    assert.deepStrictEqual(listed.viewer_counts, { native: 5, external: 3, ai: 12, total: 20 }, 'list exposes native/external/ai/total');
+    const chan = await getJson('/api/streams/channel/aitest?pollOnly=1');
+    assert.strictEqual(chan.status, 200, chan.text.slice(0, 300));
+    const live = (chan.body.streams || []).find((s) => Number(s.id) === 9500);
+    assert.ok(live, 'channel answer carries the live stream');
+    assert.strictEqual(Number(live.ai_viewer_count), 12);
+    assert.strictEqual(Number(live.total_viewer_count), 20);
+    assert.ok(live.viewer_places.places.some((p) => p.key === 'ai' && Number(p.count) === 12), 'channel viewer_places lists AI viewers');
+    assert.strictEqual(Number(live.viewer_places.total), 20);
+    const overlay = await getJson('/api/streams/channel/aitest/viewers');
+    assert.strictEqual(overlay.status, 200, overlay.text.slice(0, 300));
+    assert.ok(overlay.body.places.some((p) => p.key === 'ai' && Number(p.count) === 12), 'overlay places include AI viewers');
+    assert.strictEqual(Number(overlay.body.total), 20, 'overlay total includes AI viewers');
+    server.close();
+
+    // Every live-count surface reads the shared fields and shows the AI label.
+    const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+    assert.match(read('public/js/app-channel.js'), /vc-ai[\s\S]*· \$\{ai\} AI|`· \$\{ai\} AI`/, 'watch page shows · N AI');
+    assert.match(read('public/js/app-home.js'), /stream-card-ai/, 'home cards show · N AI');
+    assert.match(read('public/js/home-featured.js'), /hf-ai/, 'featured card shows · N AI');
+    assert.match(read('public/kiosk.html'), /watching\$\{ai>0\?/, 'kiosk cards show · N AI');
+    assert.match(read('public/js/channel-embed.js'), /aiViewers/, 'embed state carries the AI viewers');
+    assert.match(read('server/menu-card.js'), /ai_viewer_count/, 'menu card shows watching · N AI');
+    assert.match(read('server/home/digest.js'), /ai_viewer_count/, 'digest shows · N AI');
+
+    console.log('ai-viewers-count: totals, label surfaces, separate storage, API and embed all carry AI viewers');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

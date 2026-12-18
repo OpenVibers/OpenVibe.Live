@@ -64,6 +64,11 @@ class AiViewersEngineV3 {
     }
 
     hasWorker(streamId) { return this.workers.has(streamId); }
+    /** Active roster slots in this live stream's running AI viewer worker (Task CO: counted as `ai`). */
+    activeViewerCount(streamId) {
+        const w = this.workers.get(Number(streamId));
+        return w && !w.stopped && Array.isArray(w.bots) ? w.bots.length : 0;
+    }
     workerForUser(userId) { for (const w of this.workers.values()) if (w.userId === userId) return w; return null; }
 
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
@@ -111,6 +116,7 @@ class AiViewersEngineV3 {
                 dropped: async (line, why) => await poster.log(worker, { event: 'skip', bot_username: line.bot, text: line.text, reason: why }),
             });
             this.workers.set(stream.id, worker);
+            db.updateAiViewerCount(stream.id, bots.length).catch(() => {});
             // The peek above may have answered Live's mirror while Chat's cache was cold; refresh the
             // cursor from Chat before the first tick (4 s away) so it cannot replay lines from earlier.
             chatReads.channelMaxId(stream.user_id).then((id) => { if (!worker.stopped) worker.lastChatId = Math.max(worker.lastChatId || 0, id); }).catch(() => {});
@@ -131,6 +137,7 @@ class AiViewersEngineV3 {
         if (w.foldTimer) clearInterval(w.foldTimer);
         w.scheduler.stop();
         this.workers.delete(streamId);
+        db.updateAiViewerCount(streamId, 0).catch(() => {});
         try { await db.closeAllAiViewerThreads(w.userId); } catch { /* */ }
         this._fold(w).catch(() => {});
         await poster.log(w, { event: 'info', reason: `stopped — ${w.stats.lines} line(s), ${w.stats.ticks} pass(es), $${w.stats.cost.toFixed(4)}` });
@@ -148,6 +155,7 @@ class AiViewersEngineV3 {
             if (!cfg.enabled || (await this._killSwitch()) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) { this.stopForStream(sid); continue; }
             w.cfg = cfg; w.settings = settings; w.paused = !!(settings.runtime && settings.runtime.paused);
             try { w.bots = await roster.ensureRoster(userId, settings.roster_size); } catch { /* */ }
+            db.updateAiViewerCount(w.streamId, w.bots.length).catch(() => {});
             w.stable = null;  // prefix inputs may have changed
             if (w.foldTimer) { clearInterval(w.foldTimer); w.foldTimer = setInterval(() => this._fold(w).catch(() => {}), Math.max(3, settings.memory_fold_min) * 60000); }
             await poster.log(w, { event: 'info', reason: 'settings applied' });

@@ -1293,6 +1293,16 @@ async function updateViewerCount(streamId, count) {
         [count, count, streamId]);
 }
 
+/** Live AI viewer count for a stream (Task CO): kept apart from viewer_count/peak_viewers (which stay human). */
+async function updateAiViewerCount(streamId, count) {
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    await run(`UPDATE streams SET ai_viewer_count = ?, ai_peak_viewers = GREATEST(COALESCE(ai_peak_viewers, 0), ?) WHERE id = ?`,
+        [n, n, streamId]);
+    try {
+        await run(`UPDATE stream_analytics SET ai_peak_viewers = GREATEST(COALESCE(ai_peak_viewers, 0), ?) WHERE stream_id = ?`, [n, streamId]);
+    } catch { /* the analytics row may not exist yet */ }
+}
+
 // ── Managed Stream helpers ───────────────────────────────────
 
 async function createManagedStream({ user_id, channel_id, slug, title, description, category, protocol, streaming_method, stream_key, is_nsfw, content_labels = null }) {
@@ -1668,11 +1678,13 @@ const _HOME_STATS_TTL = 30 * 1000; // 30s memo for the windowed COUNTs
 
 // ── Viewer trend sampling (home hero sparkline) ──────────────
 // One row every ~5 minutes: total native viewers + live stream count.
-async function recordViewerSample(viewers = null) {
-    const r = await get(`SELECT COALESCE(SUM(viewer_count)::float8,0) AS v, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, n: 0 };
-    // The caller's count of everyone watching, every place counted (viewer-totals.js), when it has one.
+async function recordViewerSample(viewers = null, aiViewers = null) {
+    const r = await get(`SELECT COALESCE(SUM(viewer_count)::float8,0) AS v, COALESCE(SUM(COALESCE(ai_viewer_count,0))::float8,0) AS a, COUNT(*) AS n FROM streams WHERE is_live = 1`) || { v: 0, a: 0, n: 0 };
+    // The caller's count of everyone watching, every place counted (viewer-totals.js), when it has one; the AI
+    // part is recorded beside it so people and AI stay separable in the five-minute history.
     if (Number.isFinite(viewers)) r.v = Math.max(0, viewers);
-    await run('INSERT INTO viewer_samples (viewers, live_streams) VALUES (?, ?)', [r.v || 0, r.n || 0]);
+    const ai = Number.isFinite(aiViewers) ? Math.max(0, aiViewers) : (Number(r.a) || 0);
+    await run('INSERT INTO viewer_samples (viewers, live_streams, ai_viewers) VALUES (?, ?, ?)', [r.v || 0, r.n || 0, ai]);
     // A year of five-minute samples is ~105k small rows; it is what the "over time" charts for the
     // two live readings are drawn from.
     await run(`DELETE FROM viewer_samples WHERE sampled_at < datetime('now', '-400 days')`);
@@ -3770,17 +3782,17 @@ async function banAllAccountsOnIp(ip, { reason, bannedBy, expires }) {
 
 // ── Stream Analytics helpers ─────────────────────────────────
 
-async function insertViewerSnapshot(streamId, viewerCount, chatMessages5m) {
+async function insertViewerSnapshot(streamId, viewerCount, chatMessages5m, aiViewerCount = 0) {
     return await run(
-        `INSERT INTO viewer_snapshots (stream_id, viewer_count, chat_messages_5m)
-         VALUES (?, ?, ?) RETURNING id`,
-        [streamId, viewerCount, chatMessages5m || 0]
+        `INSERT INTO viewer_snapshots (stream_id, viewer_count, chat_messages_5m, ai_viewer_count)
+         VALUES (?, ?, ?, ?) RETURNING id`,
+        [streamId, viewerCount, chatMessages5m || 0, Math.max(0, Math.floor(Number(aiViewerCount) || 0))]
     );
 }
 
 async function getViewerSnapshots(streamId) {
     return await all(
-        `SELECT viewer_count, chat_messages_5m, recorded_at
+        `SELECT viewer_count, ai_viewer_count, chat_messages_5m, recorded_at
          FROM viewer_snapshots WHERE stream_id = ? ORDER BY recorded_at ASC`,
         [streamId]
     );
@@ -3795,6 +3807,14 @@ async function computeAndCacheStreamAnalytics(streamId) {
         'SELECT AVG(viewer_count)::float8 as avg_vc FROM viewer_snapshots WHERE stream_id = ?', [streamId]
     );
     const avgViewers = avgRow?.avg_vc || 0;
+    const aiAvgRow = await get(
+        'SELECT AVG(COALESCE(ai_viewer_count, 0))::float8 as avg_ai FROM viewer_snapshots WHERE stream_id = ?', [streamId]
+    );
+    const aiAvgViewers = aiAvgRow?.avg_ai || 0;
+    const aiPeakRow = await get(
+        'SELECT COALESCE(MAX(ai_viewer_count), 0) AS peak_ai FROM viewer_snapshots WHERE stream_id = ?', [streamId]
+    );
+    const aiPeakViewers = Math.max(Number(stream.ai_peak_viewers) || 0, Number(aiPeakRow?.peak_ai) || 0);
 
     // Unique chatters + total messages come from OpenVibe.Chat (Live's own tables when Live runs
     // chat). Chat's stream stats count every message type — Live used to keep only message_type='chat'
@@ -3837,12 +3857,14 @@ async function computeAndCacheStreamAnalytics(streamId) {
     // Upsert into stream_analytics
     await run(
         `INSERT INTO stream_analytics
-            (stream_id, avg_viewers, peak_viewers, unique_chatters, total_messages,
+            (stream_id, avg_viewers, peak_viewers, ai_avg_viewers, ai_peak_viewers, unique_chatters, total_messages,
              total_watch_minutes, new_followers, clips_created, coins_earned, computed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ov_now())
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ov_now())
          ON CONFLICT(stream_id) DO UPDATE SET
             avg_viewers = excluded.avg_viewers,
             peak_viewers = excluded.peak_viewers,
+            ai_avg_viewers = excluded.ai_avg_viewers,
+            ai_peak_viewers = excluded.ai_peak_viewers,
             unique_chatters = excluded.unique_chatters,
             total_messages = excluded.total_messages,
             total_watch_minutes = excluded.total_watch_minutes,
@@ -3850,7 +3872,7 @@ async function computeAndCacheStreamAnalytics(streamId) {
             clips_created = excluded.clips_created,
             coins_earned = excluded.coins_earned,
             computed_at = ov_now()`,
-        [streamId, avgViewers, stream.peak_viewers || 0, uniqueChatters, totalMessages,
+        [streamId, avgViewers, stream.peak_viewers || 0, aiAvgViewers, aiPeakViewers, uniqueChatters, totalMessages,
          totalWatchMinutes, newFollowers, clipsCreated, coinsEarned]
     );
 
@@ -3869,6 +3891,8 @@ async function computeAndCacheStreamAnalytics(streamId) {
         stream_id: streamId,
         avg_viewers: avgViewers,
         peak_viewers: stream.peak_viewers || 0,
+        ai_avg_viewers: aiAvgViewers,
+        ai_peak_viewers: aiPeakViewers,
         unique_chatters: uniqueChatters,
         total_messages: totalMessages,
         total_watch_minutes: totalWatchMinutes,
@@ -4119,7 +4143,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount,
+    createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
