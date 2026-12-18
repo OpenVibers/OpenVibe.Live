@@ -10,13 +10,23 @@ if (!h.findChrome()) throw new Error('Chrome is required for chat-app-navigate-c
         await crawl.seed(tmp, `(async()=>{const db=require('./server/db/database');await db.initDb();await db.run("INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (2, 'alex', 'Alex', 'alex@x', 'x', 'user')");await db.ensureChannel(2);return {};})()`);
         browser = await h.launch({ tmpDir: dir });
         srv = await crawl.boot(tmp);
+        srv.app.get('/embed/app', (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/html' }); res.end(`<!doctype html><html><body style="margin:0"><a id="live-link" href="https://openvibe.live/@alex/irl" style="display:block;width:160px;height:44px">Alex is live</a><script>
+document.addEventListener('click', function (e) { var a = e.target && e.target.closest ? e.target.closest('a[href]') : null; if (!a) return; var u = new URL(a.href, location.href); if (u.hostname !== 'openvibe.live') return; e.preventDefault(); window.parent.postMessage({ type: 'ov-chat-navigate', href: u.href }, ${JSON.stringify(srv.base)}); }, true);
+</script></body></html>`);
+        });
+        const stack = srv.app._router.stack; stack.unshift(stack.pop());
         const page = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
         // The default route asks Chat for the app; point it at this test server and serve an embed that sends the real
         // host navigation message after hello (the same contract Chat's embed uses).
         await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.OV_CHAT_APP_ORIGIN = ${JSON.stringify(srv.base)};` });
         await page.goto(srv.base + '/chat', { maxMs: 20000 });
         await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ const f=document.querySelector('.chat-app-frame iframe'); if (f && f.contentWindow) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the default route never mounted the Chat frame')); setTimeout(wait,50); }; wait(); })`);
-        await page.evaluate(`(() => { const f=document.querySelector('.chat-app-frame iframe'); _chatAppOnMessage({ origin: CHAT_APP_ORIGIN, source: f.contentWindow, data: { type: 'ov-chat-navigate', href: 'https://openvibe.live/@alex/irl' } }); })()`);
+        await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ const f=document.querySelector('.chat-app-frame iframe'); const a=f && f.contentDocument && f.contentDocument.getElementById('live-link'); if (a) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the embedded Chat page never rendered its Live link')); setTimeout(wait,50); }; wait(); })`);
+        const point = JSON.parse(await page.evaluate(`(() => { const f=document.querySelector('.chat-app-frame iframe'); const a=f.contentDocument.getElementById('live-link'); const fr=f.getBoundingClientRect(), ar=a.getBoundingClientRect(); return JSON.stringify({ x: fr.left + ar.left + ar.width/2, y: fr.top + ar.top + ar.height/2 }); })()`));
+        assert.ok(point, 'the real embedded page rendered its Live link');
+        await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+        await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 });
         await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ if (location.pathname === '/@alex/irl') return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the host did not navigate from the embedded chat')); setTimeout(wait,50); }; wait(); })`);
         await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=()=>{ if (document.querySelectorAll('.openvibe-navbar').length >= 1) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the top-level channel page never rendered its navbar')); setTimeout(wait,50); }; wait(); })`);
         const after = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,navbars:document.querySelectorAll('.openvibe-navbar').length})`));
