@@ -58,15 +58,25 @@ async function resolveObjectId(kind, item) {
  * stamp send source_revision -- a replaced clip object (same window), a re-trim, a
  * replaced source, or any missing proof publishes unstamped (AI stores it
  * unstamped and the reader withholds), never a wrong-snapshot stamp. The proof
- * rides the persisted publish retries in-module; a restart loses it and fails
- * closed (unstamped). Service context only: no viewer gate here -- the reader
+ * is bound to ONE transcript generation (clip id + transcript attempt) and frozen
+ * at that run's first submission: a rejoined queued run never recaptures, so an
+ * old run's transcript can never publish under a replacement clip's revision,
+ * and a failed capture freezes the generation unstamped rather than letting a
+ * later retry borrow another run's proof. It rides the persisted publish retries
+ * in-module; a restart loses it and fails closed (unstamped). Service context
+ * only: no viewer gate here -- the reader
  * re-checks access against fresh detail when it matches the stamp.
  */
-const clipProofs = new Map();   // clip id -> { plan, stamp }, bounded in rememberClipProof
-function rememberClipProof(id, proof) {
-    clipProofs.delete(id);
-    clipProofs.set(id, proof);
-    while (clipProofs.size > 1000) clipProofs.delete(clipProofs.keys().next().value);
+const clipGenerations = new Map();   // `${clipId}:${attemptNo}` -> { proof|null }, frozen at first submission
+function clipGenerationKey(id, attemptNo) { return `${Number(id)}:${Number(attemptNo) || 0}`; }
+function rememberClipGeneration(key, proof) {
+    clipGenerations.delete(key);
+    clipGenerations.set(key, { proof: proof || null });
+    while (clipGenerations.size > 1000) clipGenerations.delete(clipGenerations.keys().next().value);
+}
+function clipProofFor(id, attemptNo) {
+    const rec = clipGenerations.get(clipGenerationKey(id, attemptNo));
+    return rec ? rec.proof : null;
 }
 function clipProofReads() {
     return {
@@ -86,25 +96,32 @@ function clipProofReads() {
         }, { isolation: 'repeatable read', readOnly: true, retries: 0 }),
     };
 }
-async function captureClipProof(item) {
+async function captureClipProof(item, attemptNo) {
+    const key = item && item.id != null ? clipGenerationKey(item.id, attemptNo) : null;
+    if (key) {
+        const existing = clipGenerations.get(key);
+        if (existing) return existing.proof;   // frozen at first submission: a rejoined run never recaptures
+    }
+    let proof = null;
     try {
-        if (!item || item.id == null) return null;
-        const clip = await media.getClip(item.id).catch(() => null);
-        if (!clip) return null;
-        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null);
-        const plan = clipPlanOf(clip, clipObjectBinding(obj));
-        if (!plan) return null;
-        const stamp = await verifiedClipSourceRevision(clip, plan, clipProofReads());
-        if (!stamp) return null;
-        const proof = { plan, stamp };
-        rememberClipProof(Number(item.id), proof);
-        return proof;
-    } catch { return null; }
+        if (item && item.id != null) {
+            const clip = await media.getClip(item.id).catch(() => null);
+            const binding = clip ? clipObjectBinding(await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null)) : null;
+            const plan = clip ? clipPlanOf(clip, binding) : null;
+            if (plan) {
+                const stamp = await verifiedClipSourceRevision(clip, plan, clipProofReads());
+                if (stamp) proof = { plan, stamp, objectId: binding.id };
+            }
+        }
+    } catch { proof = null; }
+    if (key) rememberClipGeneration(key, proof);   // frozen even when null: this generation never stamps
+    return proof;
 }
-async function clipStampBody(item) {
+async function clipStampBody(item, proof, objectId) {
     try {
-        const proof = clipProofs.get(Number(item && item.id));
-        if (!proof) return {};
+        // The registration destination resolved separately must be the proven
+        // object itself, or the stamp stays off however fresh the reads are.
+        if (!proof || !proof.objectId || objectId !== proof.objectId) return {};
         const clip = await media.getClip(item.id).catch(() => null);
         if (!clip) return {};
         const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null);
@@ -124,7 +141,7 @@ async function clipStampBody(item) {
  * outcome may fail the analysis. The owning-app service authority for this write is
  * AI #917's pipelineTrack rule.
  */
-async function publishSourceCaptions(kind, item, segments, language) {
+async function publishSourceCaptions(kind, item, segments, language, proof = null) {
     if (!aiService.enabled()) return 'skip';
     const lang = String(language || '').trim();
     if (lang.toLowerCase() === 'auto' || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang)) return 'skip';
@@ -139,7 +156,7 @@ async function publishSourceCaptions(kind, item, segments, language) {
     }
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return item && item.id != null ? 'retry' : 'skip';
-    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...(kind === 'clip' ? await clipStampBody(item) : {}) }).catch(() => ({ status: 0 }));
+    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...(kind === 'clip' ? await clipStampBody(item, proof, objectId) : {}) }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -198,8 +215,8 @@ async function publishDescriptions(kind, item, lang) {
 /** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:
  *  a transient failure of either schedules the bounded retry (both re-register
  *  idempotently); a permanent skip of one does not block the other's landed state. */
-async function publishTracks(kind, item, segments, language) {
-    const captions = await publishSourceCaptions(kind, item, segments, language);
+async function publishTracks(kind, item, segments, language, proof = null) {
+    const captions = await publishSourceCaptions(kind, item, segments, language, proof);
     const lang = String(language || '').trim();
     const descriptions = await publishDescriptions(kind, item, lang).catch(() => 'skip');
     if (captions === 'retry' || descriptions === 'retry') return 'retry';
@@ -244,16 +261,21 @@ async function publishDueRetries(kind) {
                 else vodReadFailed = true;
             } catch { vodReadFailed = true; }
         }
+        // The proof of the generation that produced the stored transcript (its
+        // transcript_attempts), never a later run's: missing or mismatched proof
+        // publishes unstamped.
+        const genKey = kind === 'clip' ? clipGenerationKey(row.id, row.transcript_attempts) : null;
+        const proof = genKey ? clipProofFor(row.id, row.transcript_attempts) : null;
         // Empty stored speech skips only the captions registration (22:21): descriptions
         // still owe their attempt on the same bounded retry.
         const tracksOutcome = Array.isArray(segments) && segments.length
-            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang)
+            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang, proof)
             : await publishDescriptions(kind, dueItem, row.caption_publish_lang).catch(() => 'retry');
         // Descriptions were never even attempted without the full Media view (21:53): a
         // captions success this round must not clear the owed retry.
         const outcome = vodReadFailed ? 'retry' : tracksOutcome;
         await recordCaptionPublish(kind, row.id, outcome, row.caption_publish_lang);
-        if (kind === 'clip' && outcome !== 'retry') clipProofs.delete(Number(row.id));
+        if (kind === 'clip' && outcome !== 'retry') clipGenerations.delete(genKey);
         tried++;
     }
     return tried;
@@ -281,7 +303,8 @@ async function analyze(kind, item) {
         // Capture the clip generation proof tightest to the byte source the run is
         // about to read (#692): optional throughout -- missing proof stamps nothing
         // and never fails the analysis.
-        if (kind === 'clip') await captureClipProof(item);
+        let genProof = null;
+        if (kind === 'clip') genProof = await captureClipProof(item, attemptNo);
         // The channel's language (C11): AI hears a Japanese recording as Japanese.
         const language = await require('./transcribe').speechLanguage(item.user_id, { local: false });
         const run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false }, {
@@ -325,8 +348,9 @@ async function analyze(kind, item) {
             // Tracks publish whenever the transcript landed (22:21): captions skip on empty
             // speech internally, but descriptions still owe their attempt -- gating on
             // hasSpeech used to lose the descriptions retry entirely on a silent replay.
-            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language);
+            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language, genProof);
             await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
+            if (kind === 'clip' && publishOutcome !== 'retry') clipGenerations.delete(clipGenerationKey(item.id, attemptNo));
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {
             if (!state || !state.ai_transcript_json) {

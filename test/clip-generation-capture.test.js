@@ -16,6 +16,7 @@ const http = require('http');
 
 process.env.NODE_ENV = 'test';
 process.env.LIVE_MEDIA_ANALYSIS = 'ai';
+process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS = '0';   // a held fake run rejoins at once instead of polling
 console.warn = () => {};
 
 const REV = (c) => c.repeat(64);
@@ -48,6 +49,7 @@ function answer(body) {
     if (body && body.workflow === 'media.analyze') {
         const targetId = Number(body.target && body.target.id);
         const c = byClip(targetId);
+        if (c && c.holdRun) return { status: 202, body: { run: { id: `run_${targetId}`, status: 'running' } } };
         if (c && c.duringRun) { const fn = c.duringRun; c.duringRun = null; fn(c); }
         return { status: 201, body: { run: {
             id: `run_${targetId}`, status: 'succeeded', synthetic: false,
@@ -77,7 +79,7 @@ const aiServer = http.createServer((req, res) => {
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`).run(3, 'alice', 'alice', 'a'.repeat(32));
 
-    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6)];
+    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9)];
     for (const c of all) {
         await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (?, 3, 'capture stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')", [c.streamId]);
         await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (?)', [c.clipId]);
@@ -180,6 +182,38 @@ const aiServer = http.createServer((req, res) => {
         const retried7 = bodiesFor(all[6]).slice(before7);
         assert.strictEqual(retried7.length, 1);
         assert.ok(!('source_revision' in retried7[0]), 'changed object on retry: unstamped');
+
+        // 8. Replacement while the run is QUEUED: the proof froze at first
+        // submission, so the rejoined (old) transcript never stamps as the new clip.
+        all[7].holdRun = true;
+        const queued = await remote.analyze('clip', { ...all[7].clip });
+        assert.strictEqual(queued, null, 'queued case: rejoin later, nothing returned yet');
+        assert.strictEqual(bodiesFor(all[7]).length, 0, 'queued case: no registration while running');
+        all[7].hash = REV('e');
+        all[7].holdRun = false;
+        const done8 = await analyzeCase(all[7]);
+        assert.ok(!('source_revision' in done8), 'queued case: replacement during queue publishes unstamped');
+
+        // 9. Interleaved retry of the same generation: a second analyze after the
+        // clip changed reuses the frozen proof (never recaptures), so it unstamps.
+        refuseNextTranslate = true;
+        const first9 = await analyzeCase(all[8]);
+        assert.strictEqual(first9.source_revision, await detailStamp(all[8].clipId), 'interleave case: first generation stamped');
+        const st9 = await db.getClipAiState(all[8].clipId);
+        assert.ok(st9.caption_publish_next_at, 'interleave case: refusal owed a retry');
+        all[8].hash = REV('e');
+        const second9 = await analyzeCase(all[8]);
+        assert.ok(!('source_revision' in second9), 'interleave case: frozen generation proof does not follow the replacement');
+
+        // 10. Destination mismatch: registration resolves a different object than
+        // the proven one (item carries a wrong object_id) -> stamp withheld.
+        const wrongId = 'med_' + '9'.repeat(26);
+        const before10 = translateBodies.filter((b) => b.object_id === wrongId).length;
+        const out10 = await remote.analyze('clip', { ...all[9].clip, object_id: wrongId });
+        assert.ok(out10, 'destination case: analysis ran');
+        const bodies10 = translateBodies.filter((b) => b.object_id === wrongId).slice(before10);
+        assert.strictEqual(bodies10.length, 1, 'destination case: registration went to the resolved destination');
+        assert.ok(bodies10[0].object_id === wrongId && !('source_revision' in bodies10[0]), 'destination case: mismatched destination withholds the stamp');
 
         console.log('clip-generation-capture: all cases pass');
     } finally {

@@ -794,7 +794,7 @@ async function getMediaCaptionPublishDue(kind, limit = 2) {
     const clip = kind === 'clip';
     const table = clip ? 'clip_ai_state' : 'vod_ai_state';
     const id = clip ? 'clip_id' : 'vod_id';
-    return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang FROM ${table}
+    return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang, transcript_attempts FROM ${table}
         WHERE caption_publish_next_at IS NOT NULL AND caption_publish_next_at <= ov_now() ORDER BY caption_publish_next_at ASC LIMIT ?`, [limit]);
 }
 async function setVodTranscriptStatus(id, status, error = null, retryDelayMin = 0) {
