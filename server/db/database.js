@@ -701,7 +701,20 @@ async function getVodTranscriptProgress(vodId) {
 }
 async function setClipTranscript(clipId, transcript, segments) {
     await _ensureClipAiState(clipId);
-    return await run('UPDATE clip_ai_state SET ai_transcript_json = ? WHERE clip_id = ?', [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), clipId]);
+    // An unrelated transcript replacement clears generation provenance: a proof
+    // captured for the replaced transcript must never describe this one.
+    return await run('UPDATE clip_ai_state SET ai_transcript_json = ?, ai_transcript_generation = NULL, ai_proof_attempt = NULL, ai_proof_plan = NULL, ai_proof_stamp = NULL, ai_proof_object_id = NULL WHERE clip_id = ?', [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), clipId]);
+}
+/** Transcript + generation provenance in ONE attempt-guarded write (#692): the
+ *  transcript lands only while transcript_attempts still equals the producing
+ *  attempt, with its proof (or NULLs) and generation tag in the same statement --
+ *  rows affected tell the caller whether a newer attempt superseded it. */
+async function setClipTranscriptWithProof(clipId, transcript, segments, attemptNo, proof) {
+    await _ensureClipAiState(clipId);
+    return await run(`UPDATE clip_ai_state SET ai_transcript_json = ?, ai_proof_attempt = ?, ai_proof_plan = ?, ai_proof_stamp = ?, ai_proof_object_id = ?, ai_transcript_generation = ?
+        WHERE clip_id = ? AND COALESCE(transcript_attempts, 0) = ?`,
+        [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null),
+            attemptNo, proof ? proof.plan : null, proof ? proof.stamp : null, proof ? proof.objectId : null, attemptNo, clipId, attemptNo]);
 }
 /** Persist the generation proof captured for one transcript attempt (#692): the
  *  plan/stamp/proven object frozen at first submission, or NULLs for a generation
@@ -712,12 +725,7 @@ async function setClipGenerationProof(clipId, attemptNo, proof) {
     return await run('UPDATE clip_ai_state SET ai_proof_attempt = ?, ai_proof_plan = ?, ai_proof_stamp = ?, ai_proof_object_id = ? WHERE clip_id = ?',
         [attemptNo, proof ? proof.plan : null, proof ? proof.stamp : null, proof ? proof.objectId : null, clipId]);
 }
-/** Record which attempt produced the stored transcript (#692): publication stamps
- *  only while this equals ai_proof_attempt, binding proof to the stored generation. */
-async function markClipTranscriptGeneration(clipId, attemptNo) {
-    await _ensureClipAiState(clipId);
-    return await run('UPDATE clip_ai_state SET ai_transcript_generation = ? WHERE clip_id = ?', [attemptNo, clipId]);
-}
+/** (Generation tagging lives in setClipTranscriptWithProof's single guarded write.) */
 async function getStreamMemoriesInRange(streamId, startSec, endSec) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? AND offset_seconds BETWEEN ? AND ? ORDER BY offset_seconds ASC', [streamId, startSec, endSec]);
 }
@@ -4220,7 +4228,7 @@ module.exports = {
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
-    setClipGenerationProof, markClipTranscriptGeneration,
+    setClipGenerationProof, setClipTranscriptWithProof,
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
     cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,

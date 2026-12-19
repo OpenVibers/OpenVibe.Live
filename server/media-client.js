@@ -506,7 +506,14 @@ async function signedMediaUrl(kind, id, ttlS = 3600, opts = {}) {
  * (or public) address -- bound to the immutable object id, never to a mutable
  * clip/vod id. For byte sources whose identity must pin (generation proofs). */
 async function signedObjectUrl(objectId, ttlS = 3600, opts = {}) {
-    return await request('GET', `/objects/${encodeURIComponent(objectId)}/download`, { query: { ttl: ttlS }, ...opts, base: API_V2_BASE });
+    // format=json keeps Media from 302-redirecting (its JSON client cannot use a
+    // redirect), and a PRIVATE object's answer carries the signed /o/:id URL.
+    // A PUBLIC object's answer names the mutable legacy /c/:id URL -- never a
+    // byte-pinned source -- so it is replaced with the unsigned public OBJECT
+    // address, which names the immutable object id either way.
+    const out = await request('GET', `/objects/${encodeURIComponent(objectId)}/download`, { query: { ttl: ttlS, format: 'json' }, ...opts, base: API_V2_BASE });
+    if (out && out.public === false && out.url) return out;
+    return { url: publicUrl(`/o/${encodeURIComponent(objectId)}`), expires_at: null, public: true };
 }
 
 /**

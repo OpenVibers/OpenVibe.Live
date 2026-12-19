@@ -147,11 +147,11 @@ async function captureClipProof(item, attemptNo, binding, stateRow) {
         }
     } catch { proof = null; }
     if (key) rememberClipGeneration(key, proof);   // frozen even when null: this generation never stamps
-    // Persist with the attempt so a restart/rejoin loads exactly this proof.
-    // Bookkeeping only: a failed write keeps the in-module freeze and fails
-    // closed after a restart, never failing the analysis.
+    // Persist BEFORE the run is submitted (capture runs pre-submission): a failed
+    // write throws into analyze's retry path, so no run is ever submitted under
+    // an identity a restart could recapture. Never swallowed (#692 round 3).
     if (item && item.id != null) {
-        try { await db.setClipGenerationProof(item.id, attemptNo, proof); } catch { /* in-module freeze still holds */ }
+        await db.setClipGenerationProof(item.id, attemptNo, proof);
     }
     return proof;
 }
@@ -343,6 +343,17 @@ async function analyze(kind, item) {
         // One AI run per attempt: a retry after a failure starts a new run, while a run still going when the poll
         // budget ends is re-joined later by the same key (never a second analysis of the same recording at once).
         attemptNo = Number(state && state.transcript_attempts) || 0;
+        if (kind === 'clip') {
+            // Freeze-before-submission identity: with no in-module or persisted
+            // proof for this attempt, never rejoin a legacy/unproven run under a
+            // recapture -- mint a fresh attempt identity whose proof is captured
+            // and persisted before submission, so the run AI executes is the run
+            // the proof describes.
+            const key0 = clipGenerationKey(item.id, attemptNo);
+            if (!clipGenerations.has(key0) && persistedClipProof(state, attemptNo) === undefined) {
+                attemptNo = await db.bumpClipTranscriptAttempt(item.id);
+            }
+        }
         const src = await source(kind, item);
         const mediaUrl = src && src.url;
         if (!mediaUrl) throw new Error('Media did not provide a readable URL');
@@ -389,8 +400,12 @@ async function analyze(kind, item) {
             const hasSpeech = !!(segments.length || String(out.transcript.text || '').trim());
             if (hasSpeech || !state || !state.ai_transcript_json) {
                 if (kind === 'vod') await db.setVodTranscript(item.id, out.transcript.text || ' ', segments);
-                else await db.setClipTranscript(item.id, out.transcript.text || ' ', segments);
-                if (kind === 'clip') await db.markClipTranscriptGeneration(item.id, attemptNo).catch(() => {});
+                else {
+                    // Transcript + provenance in ONE attempt-guarded write: if a
+                    // newer attempt owns the row by now, store nothing (superseded).
+                    const stored = await db.setClipTranscriptWithProof(item.id, out.transcript.text || ' ', segments, attemptNo, genProof);
+                    if (!stored || Number(stored.changes) !== 1) return null;
+                }
             }
             // Tracks publish whenever the transcript landed (22:21): captions skip on empty
             // speech internally, but descriptions still owe their attempt -- gating on

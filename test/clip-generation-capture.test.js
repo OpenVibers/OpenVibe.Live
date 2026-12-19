@@ -82,7 +82,7 @@ const aiServer = http.createServer((req, res) => {
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`).run(3, 'alice', 'alice', 'a'.repeat(32));
 
-    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9)];
+    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10)];
     for (const c of all) {
         await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (?, 3, 'capture stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')", [c.streamId]);
         await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (?)', [c.clipId]);
@@ -238,6 +238,61 @@ const aiServer = http.createServer((req, res) => {
         const bodies12 = bodiesFor(c12).slice(before12);
         assert.strictEqual(bodies12.length, 1, 'generation case: retry still registers');
         assert.ok(!('source_revision' in bodies12[0]), 'generation case: proof attempt != transcript generation publishes unstamped');
+
+        // 13. Proof write failure BEFORE submission: no run is submitted under
+        // the unpersisted identity; the next attempt mints a fresh one and stamps.
+        const origSetProof = db.setClipGenerationProof;
+        let failProofOnce = true;
+        db.setClipGenerationProof = async (...a) => { if (failProofOnce) { failOnceReset(); throw new Error('proof write failed'); } return origSetProof(...a); };
+        function failOnceReset() { failProofOnce = false; }
+        const runsBefore13 = runUrls.length;
+        const out13a = await remote.analyze('clip', { ...all[10].clip });
+        db.setClipGenerationProof = origSetProof;
+        assert.strictEqual(out13a, null, 'persist case: proof write failure aborts the analysis');
+        assert.strictEqual(runUrls.length, runsBefore13, 'persist case: no run submitted under an unpersisted identity');
+        const body13 = await analyzeCase(all[10]);
+        assert.match(body13.source_revision || '', /^[0-9a-f]{64}$/, 'persist case: fresh attempt identity captures and stamps');
+
+        // 14. An unrelated transcript replacement clears generation provenance.
+        await db.setClipTranscript(all[6].clipId, 'replaced elsewhere', [{ start: 0, end: 1, text: 'x' }]);
+        const st14 = await db.getClipAiState(all[6].clipId);
+        assert.strictEqual(st14.ai_transcript_generation, null, 'clear case: unrelated replacement clears transcript generation');
+        assert.strictEqual(st14.ai_proof_attempt, null, 'clear case: unrelated replacement clears the generation proof');
+
+        // 15. signedObjectUrl against faithful Media download shapes: a public
+        // object's mutable legacy /c/:id answer is replaced with the object
+        // address; a private object's signed /o/:id URL passes through.
+        const seenFormats = [];
+        const fakeMediaServer = http.createServer((req, res) => {
+            const u = new URL(req.url, 'http://x');
+            seenFormats.push(u.searchParams.get('format'));
+            const m = /^\/api\/v2\/[^/]+\/objects\/(med_[^/]+)\/download$/.exec(u.pathname);
+            res.setHeader('Content-Type', 'application/json');
+            if (m && m[1].includes('priv')) res.end(JSON.stringify({ url: 'http://public.test/o/med_priv_000000000000000001?exp=1&sig=abc', expires_at: '2026-01-01T00:00:00.000Z', public: false }));
+            else if (m) res.end(JSON.stringify({ url: 'http://public.test/c/401', expires_at: null, public: true }));
+            else { res.statusCode = 404; res.end('{}'); }
+        });
+        await new Promise((r) => fakeMediaServer.listen(0, '127.0.0.1', r));
+        const mediaPath = require.resolve('../server/media-client');
+        const originalMediaModule = require.cache[mediaPath];
+        const prevMediaUrl = process.env.MEDIA_URL, prevPublicUrl = process.env.MEDIA_PUBLIC_URL;
+        try {
+            process.env.MEDIA_URL = `http://127.0.0.1:${fakeMediaServer.address().port}`;
+            process.env.MEDIA_PUBLIC_URL = 'http://public.test';
+            delete require.cache[mediaPath];
+            const freshMedia = require('../server/media-client');
+            const priv = await freshMedia.signedObjectUrl('med_priv_000000000000000001');
+            assert.match(priv.url, /\/o\/med_priv_000000000000000001\?exp=1&sig=abc/, 'private shape: signed object URL passes through');
+            const pub = await freshMedia.signedObjectUrl('med_pub_0000000000000000001');
+            assert.strictEqual(pub.url, 'http://public.test/o/med_pub_0000000000000000001', 'public shape: mutable legacy URL replaced with the object address');
+            assert.ok(seenFormats.length >= 2 && seenFormats.every((f) => f === 'json'), 'download always requested as JSON (no redirect)');
+        } finally {
+            if (prevMediaUrl === undefined) delete process.env.MEDIA_URL; else process.env.MEDIA_URL = prevMediaUrl;
+            if (prevPublicUrl === undefined) delete process.env.MEDIA_PUBLIC_URL; else process.env.MEDIA_PUBLIC_URL = prevPublicUrl;
+            delete require.cache[mediaPath];
+            if (originalMediaModule) require.cache[mediaPath] = originalMediaModule;
+            fakeMediaServer.close();
+        }
 
         console.log('clip-generation-capture: all cases pass');
     } finally {
