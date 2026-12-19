@@ -51,7 +51,7 @@ _mirrorChannelState();
    (viewer-places.js; owner, 2026-10-26: on a phone it left out Twitch, Kick, YouTube and RobotStreamer). The server's
    places (GET /streams/channel, on load and every poll) give the platforms. OpenVibe's own count also comes live from
    the player's socket ('viewer-count', stream-player.js) and from chat ('user-count', chat.js): the larger one shows. */
-const _viewerCount = { streamId: null, places: [], socket: 0, chat: 0 };
+const _viewerCount = { streamId: null, places: [], socket: 0, chat: 0, aiCounted: true };
 const _viewerAi = (places) => (places || []).filter((p) => p.key === 'ai').reduce((n, p) => n + (Number(p.count) || 0), 0);
 
 /** The watched stream's places, OpenVibe first with its live count. */
@@ -68,19 +68,22 @@ function setLiveViewerCount(source, count, streamId) {
 }
 
 function _setWatchedViewerPlaces(stream) {
-    if (String(stream.id) !== String(_viewerCount.streamId)) Object.assign(_viewerCount, { streamId: stream.id, places: [], socket: 0, chat: 0 });
+    if (String(stream.id) !== String(_viewerCount.streamId)) Object.assign(_viewerCount, { streamId: stream.id, places: [], socket: 0, chat: 0, aiCounted: true });
     const places = stream.viewer_places && Array.isArray(stream.viewer_places.places) ? stream.viewer_places.places.slice() : null;
     const ai = Math.max(0, Number(stream.ai_viewer_count) || 0);
+    _viewerCount.aiCounted = stream.ai_counted !== false;
     if (places) {
         // A server that predates the AI place still carries ai_viewer_count: keep the AI viewers beside OpenVibe.
-        if (ai > 0 && !places.some((p) => p.key === 'ai')) places.splice(1, 0, { key: 'ai', name: 'AI viewers', count: ai });
+        if (ai > 0 && !places.some((p) => p.key === 'ai')) places.splice(1, 0, { key: 'ai', name: 'AI viewers', count: ai, ...(_viewerCount.aiCounted ? {} : { counted: false }) });
+        const aiPlace = places.find((p) => p.key === 'ai');
+        if (aiPlace && aiPlace.counted === false) _viewerCount.aiCounted = false;
         _viewerCount.places = places;
         const here = places.find((p) => p.key === 'openvibe');
         if (here) _viewerCount.chat = Number(here.count) || 0;
     } else {
         // A server from before viewer_places (a deploy in progress): its own count, and one line for the rest.
         _viewerCount.places = [
-            ...(ai > 0 ? [{ key: 'ai', name: 'AI viewers', count: ai }] : []),
+            ...(ai > 0 ? [{ key: 'ai', name: 'AI viewers', count: ai, ...(_viewerCount.aiCounted ? {} : { counted: false }) }] : []),
             ...(stream.external_viewer_count ? [{ key: 'custom', name: 'Other platforms', count: stream.external_viewer_count }] : []),
         ];
         _viewerCount.chat = stream.viewer_count || 0;
@@ -90,7 +93,7 @@ function _setWatchedViewerPlaces(stream) {
 
 function _paintViewerCount() {
     const places = _watchedViewerPlaces();
-    const total = places.reduce((n, p) => n + (Number(p.count) || 0), 0);
+    const total = places.reduce((n, p) => n + (p.counted === false ? 0 : (Number(p.count) || 0)), 0);
     const ai = _viewerAi(places);
     const el = document.getElementById('vc-viewers');
     if (el) el.textContent = total;
@@ -103,7 +106,7 @@ function _paintViewerCount() {
     if (badge) {
         const where = places.length > 1 && window.OVViewerPlaces ? `: ${OVViewerPlaces.summary(places)}` : '';
         const aiWords = ai > 0 ? ` · ${ai} AI` : '';
-        badge.title = `${total} watching now${aiWords}${where}${ai > 0 ? ` (includes ${ai} AI viewers)` : ''}`;
+        badge.title = `${total} watching now${aiWords}${where}${ai > 0 ? (_viewerCount.aiCounted ? ` (includes ${ai} AI viewers)` : ` (${ai} AI viewers not counted)`) : ''}`;
         badge.setAttribute('aria-label', `${total} watching now${aiWords}${where}. Show where`);
         if (!badge.dataset.bound) {
             badge.dataset.bound = '1';
@@ -2008,9 +2011,10 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
 
     const hsNative = liveStreams.reduce((sum, s) => sum + (Number(s.viewer_count) || 0), 0);
     const hsAi = liveStreams.reduce((sum, s) => sum + (Number(s.ai_viewer_count) || 0), 0);
-    const hsTotal = liveStreams.reduce((sum, s) => sum + (s.total_viewer_count != null ? Number(s.total_viewer_count) : (Number(s.viewer_count) || 0) + (Number(s.ai_viewer_count) || 0)), 0);
+    const hsAiCounted = liveStreams.reduce((sum, s) => sum + (s.ai_counted === false ? 0 : (Number(s.ai_viewer_count) || 0)), 0);
+    const hsTotal = liveStreams.reduce((sum, s) => sum + (s.total_viewer_count != null ? Number(s.total_viewer_count) : (Number(s.viewer_count) || 0) + (s.ai_counted === false ? 0 : (Number(s.ai_viewer_count) || 0))), 0);
     const externalTotal = externalViewers?.total || 0;   // channel-wide (cumulative line only)
-    const combinedTotal = Math.max(hsTotal, hsNative + externalTotal + hsAi);
+    const combinedTotal = Math.max(hsTotal, hsNative + externalTotal + hsAiCounted);
     const streamCount = liveStreams.length;
 
     // The stream slot actually being watched — its counts/links drive the main badge.
@@ -2031,8 +2035,9 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
     // OpenVibe.Live-native viewer badge — styled like the platform restream badges, in brand
     // green, so it reads as "this is the count HERE" alongside the RS/Twitch/etc badges.
     if (liveStreams.length > 0) {
-        const ovTotal = hsNative + hsAi;
-        html += `<span class="ch-restream-badge" style="color:var(--accent)" title="Watching live on OpenVibe.Live${hsAi > 0 ? ` · includes ${hsAi} AI viewer${hsAi === 1 ? '' : 's'}` : ''}${streamCount > 1 ? ` (across ${streamCount} streams)` : ''}"><span class="ov-mark" data-size="14" data-static="1"></span> OV <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${ovTotal}${hsAi > 0 ? ` <small class="ch-ai-count">· ${hsAi} AI</small>` : ''}</span>`;
+        const ovTotal = hsNative + hsAiCounted;
+        const aiNote = hsAi <= 0 ? '' : hsAiCounted === hsAi ? ` · includes ${hsAi} AI viewer${hsAi === 1 ? '' : 's'}` : ` · ${hsAi} AI viewer${hsAi === 1 ? '' : 's'} not counted`;
+        html += `<span class="ch-restream-badge" style="color:var(--accent)" title="Watching live on OpenVibe.Live${aiNote}${streamCount > 1 ? ` (across ${streamCount} streams)` : ''}"><span class="ov-mark" data-size="14" data-static="1"></span> OV <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${ovTotal}${hsAi > 0 ? ` <small class="ch-ai-count">· ${hsAi} AI</small>` : ''}</span>`;
     }
 
     // RS restream badge — reflect the WATCHED slot's robot only (not the first slot's).

@@ -35,7 +35,8 @@
         for (const kid of kids) if (kid != null && kid !== false) n.append(kid);
         return n;
     }
-    const total = (places) => (places || []).reduce((n, p) => n + (Number(p.count) || 0), 0);
+    // A place marked counted:false (AI viewers when the streamer turned them off) stays listed but adds nothing.
+    const total = (places) => (places || []).reduce((n, p) => n + (p.counted === false ? 0 : (Number(p.count) || 0)), 0);
     const fmt = (n) => Number(n).toLocaleString();
     function summary(places) {
         return (places || []).map((p) => (p.count == null ? `live on ${p.name}` : `${fmt(p.count)} on ${p.name}`)).join(', ');

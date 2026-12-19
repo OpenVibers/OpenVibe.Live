@@ -14,6 +14,8 @@ const db = require('../../db/database');
 const SCHEMA = {
     // Roster
     roster_size:           { def: 3,         type: 'int',    min: 0, max: 12, help: 'How many ambient AI viewers hang out in chat' },
+    // Viewer number
+    count_ai_viewers:      { def: true,      type: 'bool',   help: 'Count AI viewers in your viewer number (the AI share stays shown beside it)' },
     // Activity
     activity:              { def: 'normal',  type: 'enum',   values: ['quiet', 'normal', 'lively', 'chaos', 'custom'], help: 'Preset for how chatty the bots are' },
     lines_per_min:         { def: 3,         type: 'num',    min: 0.5, max: 12, help: 'Max bot lines per minute (admin ceiling applies)' },
@@ -142,15 +144,31 @@ async function getSettings(userId, cfgRow = null) {
     return s;
 }
 
-/** Persist a partial update (merged into the stored JSON). Returns the resolved settings. */
+/** Whether a channel counts its AI viewers in the public viewer number (default: counted). */
+async function countAiViewers(userId) {
+    if (userId == null) return true;
+    try {
+        const cfg = await db.getChannelAiConfig(userId);
+        const row = _parseJson(cfg && cfg.settings_json);
+        if (Object.prototype.hasOwnProperty.call(row, 'count_ai_viewers')) {
+            const c = coerce('count_ai_viewers', row.count_ai_viewers);
+            if (c !== undefined) return c;
+        }
+        const admin = sanitize(await adminDefaults());
+        if (admin.count_ai_viewers !== undefined) return admin.count_ai_viewers;
+        return true;
+    } catch { return true; }
+}
+
+/** Persist a partial update (atomically merged into the stored JSON). Returns the resolved settings. */
 async function updateSettings(userId, partial) {
-    const cfg = await db.getChannelAiConfig(userId) || {};
-    const current = _parseJson(cfg.settings_json);
     const clean = sanitize(partial, await adminLimits());
-    const merged = { ...current, ...clean };
-    if (partial && partial.byo && current.byo) merged.byo = { ...current.byo, ...clean.byo };
-    if (partial && partial.slots && current.slots) merged.slots = { ...current.slots, ...clean.slots };
-    await db.upsertChannelAiConfig(userId, { settings_json: JSON.stringify(merged) });
+    await db.mergeChannelAiConfigSettings(userId, (current) => {
+        const merged = { ...current, ...clean };
+        if (partial && partial.byo && current.byo) merged.byo = { ...current.byo, ...clean.byo };
+        if (partial && partial.slots && current.slots) merged.slots = { ...current.slots, ...clean.slots };
+        return merged;
+    });
     return await getSettings(userId);
 }
 
@@ -174,4 +192,4 @@ function isQuietNow(s, at = new Date()) {
     return from <= to ? (cur >= from && cur < to) : (cur >= from || cur < to);
 }
 
-module.exports = { SCHEMA, ACTIVITY_PRESETS, getSettings, updateSettings, sanitize, describe, adminLimits, isQuietNow };
+module.exports = { SCHEMA, ACTIVITY_PRESETS, getSettings, updateSettings, countAiViewers, sanitize, describe, adminLimits, isQuietNow };

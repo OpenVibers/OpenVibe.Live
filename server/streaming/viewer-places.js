@@ -28,10 +28,11 @@ function placeUrl(platform, channelUrl) {
  *   rs         the RobotStreamer restream when it is on: { viewer_count, robot_id }
  *   platforms  restream-manager's breakdown for the slot: [{ platform, name, count, url }]
  */
-function viewerPlaces({ native = 0, rs = null, platforms = [], ai = 0 } = {}) {
+function viewerPlaces({ native = 0, rs = null, platforms = [], ai = 0, countAi = true } = {}) {
     const places = [{ key: 'openvibe', name: NAMES.openvibe, count: count(native) || 0, url: null }];
     const aiCount = count(ai) || 0;
-    if (aiCount > 0) places.push({ key: 'ai', name: 'AI viewers', count: aiCount, url: null });
+    // The AI place stays listed either way (the AI share stays visible); countAi=false marks it not part of the total.
+    if (aiCount > 0) places.push({ key: 'ai', name: 'AI viewers', count: aiCount, url: null, ...(countAi === false ? { counted: false } : {}) });
     if (rs) {
         places.push({
             key: 'robotstreamer', name: NAMES.robotstreamer, count: count(rs.viewer_count) || 0,
@@ -42,7 +43,7 @@ function viewerPlaces({ native = 0, rs = null, platforms = [], ai = 0 } = {}) {
         const key = NAMES[p.platform] && p.platform !== 'openvibe' && p.platform !== 'robotstreamer' ? p.platform : 'custom';
         places.push({ key, name: NAMES[key] || String(p.name || 'Restream').slice(0, 40), count: count(p.count), url: p.url || null });
     }
-    return { total: places.reduce((n, p) => n + (p.count || 0), 0), places };
+    return { total: places.reduce((n, p) => n + (p.counted === false ? 0 : (p.count || 0)), 0), places };
 }
 
 module.exports = { viewerPlaces, placeUrl };

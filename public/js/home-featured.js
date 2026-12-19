@@ -599,7 +599,7 @@
                     <a class="hf-media-link"></a>
                     <div class="hf-top">
                         <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
-                        <span class="hf-viewers" title="Watching now${aiViewers > 0 ? ` · includes ${aiViewers} AI viewers` : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
+                        <span class="hf-viewers" title="Watching now${aiViewers > 0 ? (s.ai_counted === false ? ` · ${aiViewers} AI viewers not counted` : ` · includes ${aiViewers} AI viewers`) : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
                         ${viewsBadge}
                         ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
@@ -723,7 +723,7 @@
             const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
             const ai = Math.max(0, Number(s.ai_viewer_count) || 0);
             v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${total.toLocaleString()}${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
-            v.title = `Watching now${ai > 0 ? ` · includes ${ai} AI viewers` : ''}`;
+            v.title = `Watching now${ai > 0 ? (s.ai_counted === false ? ` · ${ai} AI viewers not counted` : ` · includes ${ai} AI viewers`) : ''}`;
         }
         const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
         if (viewsBadge) {

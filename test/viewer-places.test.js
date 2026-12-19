@@ -56,7 +56,7 @@ for (const bad of ['javascript:alert(1)', 'twitch.tv/x', '', null, 'https://x.tv
 
 // ── The channel route ──
 const routes = read('server/streaming/routes.js');
-assert.match(routes, /ls\.viewer_places = viewerPlaces\(\{ native: Math\.max\(ls\.viewer_count \|\| 0, sockets\), rs: rsInfo\[ls\.id\] \|\| null, platforms: ext\.breakdown, ai: ls\.ai_viewer_count \}\);/);
+assert.match(routes, /ls\.viewer_places = viewerPlaces\(\{ native: Math\.max\(ls\.viewer_count \|\| 0, sockets\), rs: rsInfo\[ls\.id\] \|\| null, platforms: ext\.breakdown, ai: ls\.ai_viewer_count, countAi: ls\.ai_counted \}\);/);
 assert.match(routes, /ls\.total_viewer_count = ls\.viewer_places\.total;/);
 
 // ── The broadcaster: one poll of the channel's answer, merged over its streams ──

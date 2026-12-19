@@ -16,6 +16,7 @@ const path = require('path');
 const h = require('openvibe-shared/browser-harness');
 const sharp = require('sharp');
 const crawl = require('./security-crawl');
+const { afterPaint, gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('channel-offline-box-chrome: skipped (no Chrome)'); process.exit(0); }
 
@@ -38,7 +39,6 @@ const SEED = `(async () => {
 })()`;
 
 const near = (a, b, eps = 1.5) => Math.abs(a - b) <= eps;
-const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 async function facts(p) {
     return p.evaluate(`(() => {
@@ -85,8 +85,8 @@ async function verify(p, width, closed) {
         })()`);
         assert.ok(s.ready && s.img && s.away && s.cyc && s.cards === 2, `${label}: the real offline channel page rendered (${JSON.stringify(s)})`);
     }, { timeout: 15000 });
-    await p.evaluate('window.scrollTo(0, 0)');
-    await wait(250);
+    await p.evaluate("window.scrollTo({ top: 0, left: 0, behavior: 'instant' })");
+    await afterPaint(p);
     const f = await facts(p);
 
     assert.strictEqual(f.path, '/@maticus', `${label}: real channel route`);
@@ -115,17 +115,22 @@ async function verify(p, width, closed) {
     assert.ok(!f.screenScroll || f.screenScroll.sw <= f.screenScroll.cw + 1, `${label}: the box itself does not overflow sideways`);
 
     // Pixel check: both sides of the box at the banner's upper quarter are the banner colour (not the dark stage).
-    const shot = await p.send('Page.captureScreenshot', { format: 'png' });
+    const lx = Math.round(f.screen.left + 12), rx = Math.round(f.screen.right - 12);
+    const py = Math.round(f.media.top + f.media.height * 0.25);
+    const saveFull = process.env.OV_OFFLINE_SHOTS_DIR;
+    // The assertion needs one raster row, not a nearly two-million-pixel PNG.
+    // Preserve the full viewport artifact when explicitly requested.
+    const capture = saveFull ? {} : { clip: { x: lx, y: py, width: rx - lx + 1, height: 1, scale: 1 } };
+    const shot = await p.send('Page.captureScreenshot', { format: 'png', ...capture });
     const shotBuf = Buffer.from(shot.data, 'base64');
-    if (process.env.OV_OFFLINE_SHOTS_DIR) {
-        fs.mkdirSync(process.env.OV_OFFLINE_SHOTS_DIR, { recursive: true });
-        fs.writeFileSync(path.join(process.env.OV_OFFLINE_SHOTS_DIR, `after-${width}-${closed ? 'closed' : 'open'}.png`), shotBuf);
+    if (saveFull) {
+        fs.mkdirSync(saveFull, { recursive: true });
+        fs.writeFileSync(path.join(saveFull, `after-${width}-${closed ? 'closed' : 'open'}.png`), shotBuf);
     }
     const raw = await sharp(shotBuf).raw().toBuffer({ resolveWithObject: true });
-    const px = (x, y) => { const i = (Math.round(y) * raw.info.width + Math.round(x)) * raw.info.channels; return [raw.data[i], raw.data[i + 1], raw.data[i + 2]]; };
-    const py = f.media.top + f.media.height * 0.25;
-    const leftPx = px(f.screen.left + 12, py);
-    const rightPx = px(f.screen.right - 12, py);
+    const px = (x, y) => { const i = (y * raw.info.width + x) * raw.info.channels; return [raw.data[i], raw.data[i + 1], raw.data[i + 2]]; };
+    const leftPx = saveFull ? px(lx, py) : px(0, 0);
+    const rightPx = saveFull ? px(rx, py) : px(rx - lx, 0);
     const isBanner = ([r, g, b]) => b > 140 && g > 70 && r < 160;
     assert.ok(isBanner(leftPx) && isBanner(rightPx), `${label}: banner fills the box edge to edge with no letterbox (left ${leftPx}, right ${rightPx})`);
 
@@ -152,12 +157,16 @@ async function verify(p, width, closed) {
         // The banner: a 4:3 picture (the upload's 1632 x 1216 shape), solid blue so a letterbox bar is unmistakable.
         const offlineDir = path.join(tmp.DATA_DIR, 'offline');
         fs.mkdirSync(offlineDir, { recursive: true });
-        const base = path.join(offlineDir, 'off-maticus.webp');
-        await sharp({ create: { width: 1600, height: 1200, channels: 3, background: BANNER } }).webp().toFile(base);
-        for (const w of [480, 828, 1280]) await sharp(base).resize({ width: w }).webp().toFile(path.join(offlineDir, `off-maticus.w${w}.webp`));
+        // A solid-colour fixture needs no image decoding/resizing round trip.
+        // Give Chrome the same 4:3 sources at every srcset width.
+        for (const w of [1600, 480, 828, 1280]) {
+            const name = w === 1600 ? 'off-maticus.webp' : `off-maticus.w${w}.webp`;
+            await sharp({ create: { width: w, height: w * 3 / 4, channels: 3, background: BANNER } })
+                .webp().toFile(path.join(offlineDir, name));
+        }
 
         // Chrome must connect to its DevTools socket before LIVE_DRILL's outbound guards are installed.
-        browser = await h.launch({ tmpDir: browserTmp });
+        browser = await h.launch({ tmpDir: browserTmp, args: localChromeArgs });
         const srv = await crawl.boot(tmp);
 
         // Fixture most-watched content (Media is unreachable in the drill): a VOD and a clip for /popular.
@@ -178,7 +187,7 @@ async function verify(p, width, closed) {
         for (const [width, height, states] of [[1900, 1000, [false, true]], [1280, 900, [false, true]], [390, 844, [false]]]) {
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height });
-            await p.goto(`${srv.base}/@maticus`, { maxMs: 20000 });
+            await gotoReady(p, srv.base + '/@maticus', { timeout: 20000 });
             for (const closed of states) {
                 if (closed) {
                     await p.evaluate('toggleChannelChat(true)');
@@ -186,7 +195,7 @@ async function verify(p, width, closed) {
                         const s = await p.evaluate(`(() => ({ display: getComputedStyle(document.getElementById('offline-global-chat')).display, width: document.getElementById('ch-offline-screen').getBoundingClientRect().width }))()`);
                         assert.strictEqual(s.display, 'none', 'the chat sidebar closed');
                     }, { timeout: 4000 });
-                    await wait(350);
+                    await afterPaint(p, ['#offline-global-chat', '#ch-offline-area .stream-main', '#ch-offline-screen']);
                 }
                 await verify(p, width, closed);
             }
