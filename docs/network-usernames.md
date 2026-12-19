@@ -71,6 +71,12 @@ same-named account. Legacy collisions require manual identity verification.
 
 ## Temporary Live-first upgrade (before any rename or reuse)
 
+A pasted `/%40name` is the encoded spelling of a single channel profile.
+Live checks it through the same existing authority before its temporary
+`/@name` redirect. The spelling-only hop keeps the original query, including
+any subject pin; alias/case changes keep the normal subject-bound hop.
+Encoded nested paths (slots, popouts, agents) are not changed.
+
 Live may roll out first with no new settings while Network renames/reuse have
 never been enabled. This is the default when `LIVE_NETWORK_HANDLES` and
 `LIVE_LEGACY_PROFILE_STRICT` are both unset or `0`. Any other value for either
