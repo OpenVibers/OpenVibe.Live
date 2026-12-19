@@ -12,8 +12,9 @@ const feeds = require('./feeds');
 function register(app) {
     discovery.register(app);
     feeds.register(app);
+    require('./glossary').register(app);
     app.use(pages.middleware);
-    console.log('[SEO] per-route meta + sitemap.xml + robots.txt + llms.txt + llms-full.txt + feeds registered');
+    console.log('[SEO] per-route meta + glossary + sitemap.xml + robots.txt + llms.txt + llms-full.txt + feeds registered');
 }
 
 module.exports = {
@@ -21,4 +22,5 @@ module.exports = {
     middleware: pages.middleware, shellHtml: pages.shellHtml, render: pages.render, _pageMeta: pages._pageMeta,
     sitemapHandler: discovery.sitemapHandler, buildSitemap: discovery.buildSitemap, setReleasedAt: discovery.setReleasedAt,
     robotsTxt: discovery.robotsTxt, llmsTxt: discovery.llmsTxt, llmsFullTxt: discovery.llmsFullTxt,
+    glossary: require('./glossary'),
 };

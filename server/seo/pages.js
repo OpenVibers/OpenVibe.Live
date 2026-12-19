@@ -203,6 +203,7 @@ async function _pageMeta(routePath, { page = 1, query = null, identity = null } 
 
     // Home
     if (p === '/') return await _homeMeta();
+    if (p === '/glossary') return await _glossaryMeta();
     // List pages (content sourced from OpenVibe.Media, canonical URLs stay on openvibe.live)
     if (p === '/vods') return await _listMeta('vods', 'VODs', 'Browse recorded live streams (VODs) on OpenVibe.Live — auto-recorded broadcasts with AI overviews and searchable transcripts.', async () => (await _vodList(30) || []).map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: v.display_name || v.username, meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
     if (p === '/clips') return await _listMeta('clips', 'Clips', 'Watch the best clips from OpenVibe.Live live streams — the moments viewers clipped.', async () => (await _clipList(30) || []).map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: c.display_name || c.username || c.streamer_username, meta: _fmtDur(c.duration_seconds || c.duration), desc: c.ai_overview_short })));
@@ -737,6 +738,38 @@ async function _homeMeta() {
     return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
+/** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
+async function _glossaryMeta() {
+    const glossary = require('./glossary');
+    const g = await glossary.get();
+    const terms = Array.isArray(g && g.terms) ? g.terms : [];
+    const fallbackSummary = glossary.DEFAULT_SUMMARY || 'Official page on the OpenVibe network.';
+    const b = baseUrl();
+    const description = 'OpenVibe.Live glossary: the OpenVibe sites, tools and streaming terms linked across the network, each with a plain summary and its official page.';
+    const ld = {
+        '@context': 'https://schema.org', '@type': 'DefinedTermSet', '@id': `${b}/glossary#termset`,
+        name: 'OpenVibe.Live glossary', url: `${b}/glossary`, description,
+        ...(terms.length ? { hasDefinedTerm: terms.map((t) => ({
+            '@type': 'DefinedTerm', '@id': `${b}/glossary#${encodeURIComponent(t.id)}`, name: clean(t.label, 120),
+            description: clean(t.summary || fallbackSummary, 240), url: t.url, ...(t.sameAs ? { sameAs: t.sameAs } : {}),
+        })) } : {}),
+    };
+    const items = terms.map((t) => `<div class="glossary-term"><dt><a href="${esc(t.url)}" rel="noopener">${esc(t.label)}</a></dt>`
+        + `<dd>${esc(t.summary || fallbackSummary)}</dd></div>`).join('');
+    const snapshot = `<article class="glossary-page"><h1>OpenVibe.Live glossary</h1>`
+        + `<p>${esc(description)}</p>`
+        + (terms.length ? `<dl class="glossary-list">${items}</dl>` : '<p>The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.</p>')
+        + '<p>Every term links to its official page on the OpenVibe network. See also the <a href="https://openvibe.network/agents">OpenVibe network for agents</a> and <a href="/llms.txt">llms.txt</a>.</p>'
+        + '</article>';
+    const remaining = typeof glossary.cacheTtlMs === 'function' ? glossary.cacheTtlMs(g) : CACHE_TTL_MS;
+    const cacheTtlMs = terms.length ? Math.min(CACHE_TTL_MS, Math.max(0, remaining)) : 0;
+    return {
+        title: `Glossary — ${SITE_NAME}`, description, canonicalPath: '/glossary', ogType: 'website', robots: 'index,follow',
+        jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'Glossary', url: '/glossary' }])],
+        snapshot, cacheTtlMs,
+    };
+}
+
 /**
  * A list page. `itemsFn` gives an array, or { items, more } for a paged list (page N of it: ?page=N,
  * self-canonical, with newer/older links; a page past the end is not rendered here).
@@ -1204,7 +1237,7 @@ function _cacheSet(key, html, ttl = CACHE_TTL_MS) {
     _cache.set(key, { html, at: Date.now(), ttl });
 }
 
-const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
+const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|glossary$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
 
 /** ?page=N on a channel, Content, Moments or the Rundown; 1 on other pages. */
 function _pageParam(p, query) {
@@ -1242,7 +1275,7 @@ async function middleware(req, res, next) {
     const noStore = req.liveIdentity || req.liveLocalProfile;
     const send = (html, ttl) => {
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
+        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(ttl / 1000))}, must-revalidate`);
         res.set('Link', seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
@@ -1255,15 +1288,15 @@ async function middleware(req, res, next) {
         _base();
         const cached = noStore ? null : _cacheGet(key);
         if (cached) {
-            if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, cached.ttl);
+            if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, Math.max(0, cached.ttl - (Date.now() - cached.at)));
             _cache.delete(key);
         }
         const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
         const html = render(meta, p);
         if (!html) return next();
-        const ttl = meta.cacheTtlMs || CACHE_TTL_MS;
-        if (!noStore) _cacheSet(key, html, ttl);
+        const ttl = meta.cacheTtlMs ?? CACHE_TTL_MS;
+        if (!noStore && ttl > 0) _cacheSet(key, html, ttl);
         return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl);
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);
