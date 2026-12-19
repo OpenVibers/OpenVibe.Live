@@ -10,11 +10,11 @@
     }
     function render(terms) {
         const host = document.getElementById('glossary-list');
-        if (!host) return;
+        if (!host) return 0;
         host.replaceChildren();
         if (!Array.isArray(terms) || !terms.length) {
             host.appendChild(el('p', 'glossary-empty', 'The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.'));
-            return;
+            return 0;
         }
         const dl = el('dl', 'glossary-list');
         for (const t of terms) {
@@ -30,8 +30,9 @@
             card.appendChild(el('dd', null, String(t.summary || FALLBACK_DEFINITION)));
             dl.appendChild(card);
         }
-        if (dl.children.length) host.appendChild(dl);
-        else host.appendChild(el('p', 'glossary-empty', 'The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.'));
+        if (dl.children.length) { host.appendChild(dl); return dl.children.length; }
+        host.appendChild(el('p', 'glossary-empty', 'The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.'));
+        return 0;
     }
     async function loadGlossaryPage() {
         const host = document.getElementById('glossary-list');
@@ -44,8 +45,9 @@
             if (!res || !res.ok) throw new Error('glossary unavailable');
             const data = await res.json();
             if (!data || !Array.isArray(data.terms)) throw new Error('glossary malformed');
-            render(data.terms);
-            host.dataset.loaded = '1';
+            const shown = render(data.terms);
+            if (shown > 0) host.dataset.loaded = '1';
+            else delete host.dataset.loaded;
         } catch {
             // A failed visit must stay retryable from the SPA (no reload needed).
             delete host.dataset.loaded;

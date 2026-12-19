@@ -120,15 +120,29 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
         return await refresh();
     }
 
+    /** How long this answer may be cached without crossing the registry stale limit (or the fallback retry). */
+    function cacheTtlMs(g) {
+        if (!g) return 0;
+        const t = now();
+        if (g.fallback) {
+            const until = g.retryAt ? g.retryAt : g.at + ttlMs;
+            return Math.max(0, Math.min(ttlMs, until - t));
+        }
+        return Math.max(0, g.at + staleMs - t);
+    }
+
     function register(app) {
         app.get('/api/glossary', async (req, res) => {
             const g = await get();
-            res.set('Cache-Control', 'public, max-age=300');
-            res.json({ version: g.version, terms: g.terms.map(({ id, label, summary, url, site, kind, sameAs }) => ({ id, label, summary, url, site, kind, ...(sameAs ? { sameAs } : {}) })) });
+            const terms = Array.isArray(g && g.terms) ? g.terms : [];
+            const ttl = cacheTtlMs(g);
+            if (!terms.length || ttl <= 0) res.set('Cache-Control', 'no-store');
+            else res.set('Cache-Control', `public, max-age=${Math.floor(Math.min(300000, ttl) / 1000)}`);
+            res.json({ version: g.version, terms: terms.map(({ id, label, summary, url, site, kind, sameAs }) => ({ id, label, summary, url, site, kind, ...(sameAs ? { sameAs } : {}) })) });
         });
     }
 
-    return { get, refresh, register, url };
+    return { get, refresh, register, url, cacheTtlMs };
 }
 
 const singleton = createGlossary();

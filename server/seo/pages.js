@@ -761,10 +761,12 @@ async function _glossaryMeta() {
         + (terms.length ? `<dl class="glossary-list">${items}</dl>` : '<p>The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.</p>')
         + '<p>Every term links to its official page on the OpenVibe network. See also the <a href="https://openvibe.network/agents">OpenVibe network for agents</a> and <a href="/llms.txt">llms.txt</a>.</p>'
         + '</article>';
+    const remaining = typeof glossary.cacheTtlMs === 'function' ? glossary.cacheTtlMs(g) : CACHE_TTL_MS;
+    const cacheTtlMs = terms.length ? Math.min(CACHE_TTL_MS, Math.max(0, remaining)) : 0;
     return {
         title: `Glossary — ${SITE_NAME}`, description, canonicalPath: '/glossary', ogType: 'website', robots: 'index,follow',
         jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'Glossary', url: '/glossary' }])],
-        snapshot,
+        snapshot, cacheTtlMs,
     };
 }
 
@@ -1293,8 +1295,8 @@ async function middleware(req, res, next) {
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
         const html = render(meta, p);
         if (!html) return next();
-        const ttl = meta.cacheTtlMs || CACHE_TTL_MS;
-        if (!noStore) _cacheSet(key, html, ttl);
+        const ttl = meta.cacheTtlMs ?? CACHE_TTL_MS;
+        if (!noStore && ttl > 0) _cacheSet(key, html, ttl);
         return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl);
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);
