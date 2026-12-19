@@ -29,7 +29,7 @@ function fn(name) {
     return src.slice(start, end);
 }
 
-function load({ streaming = false } = {}) {
+function load({ streaming = false, overrides = {} } = {}) {
     const sent = [];
     class FakeWS {
         constructor(url) { this.url = url; this.readyState = FakeWS.CONNECTING; FakeWS.last = this; }
@@ -49,6 +49,7 @@ function load({ streaming = false } = {}) {
         CHAT_RECONNECT_BASE: 1000,
         _chatGuard: (ws) => ws,   // the connect timeout (12-10): a pass-through here
         console,
+        ...overrides,
     };
     const names = ['chatWs', 'chatStreamId', 'chatChannelUserId', 'chatRenderTargetId', '_chatActive',
         '_chatIntentionalClose', '_chatReconnectDelay', '_chatReconnectTimer', '_bgBroadcastWs', '_bgBroadcastStreamId',
@@ -103,6 +104,40 @@ function load({ streaming = false } = {}) {
     initChat(2628, 1);
     assert.strictEqual(state.chatWs, bg, 'the background socket is reused');
     assert.strictEqual(state.chatChannelUserId, 1);
+}
+
+// Same channel, new live part: the rendered scrollback is transplanted to the new surface and the new
+// part's history/events are caught up (without clearing or refetching the old lines).
+{
+    const calls = [];
+    const makeBox = (children = []) => {
+        const box = {
+            innerHTML: '', children: [],
+            get firstChild() { return this.children[0] || null; },
+            appendChild(n) {
+                if (n._parent) { const i = n._parent.children.indexOf(n); if (i >= 0) n._parent.children.splice(i, 1); }
+                n._parent = box; box.children.push(n);
+            },
+        };
+        for (const n of children) box.appendChild(n);
+        return box;
+    };
+    const oldBox = makeBox([{ kind: 'old-row' }]);
+    const newBox = makeBox();
+    const { initChat, state, sent, FakeWS } = load({ overrides: {
+        getChatRenderTargetId: () => 'new-chat',
+        document: { getElementById: (id) => (id === 'old-chat' ? oldBox : id === 'new-chat' ? newBox : null) },
+        getChatEl: () => ({ messages: newBox }),
+        _catchUpRejoinedStream: (sid, box) => { calls.push([sid, box]); return Promise.resolve(); },
+    } });
+    const ws = new FakeWS('wss://same-channel');
+    ws.readyState = FakeWS.OPEN;
+    Object.assign(state, { chatWs: ws, chatStreamId: 501, chatChannelUserId: 1, chatRenderTargetId: 'old-chat', _chatActive: true });
+    initChat(502, 1);
+    assert.strictEqual(state.chatStreamId, 502, 'rejoined the same channel on the same socket');
+    assert.strictEqual(newBox.children[0] && newBox.children[0].kind, 'old-row', 'rendered scrollback was transplanted');
+    assert.deepStrictEqual(calls, [[502, newBox]], 'the new part history/events are caught up after rejoin');
+    assert.deepStrictEqual(sent.at(-1), { type: 'join', streamId: 502, channelUserId: 1, token: 'tok' });
 }
 
 // The callers that reopen a chat pass its channel on: the broadcast page (its own channel), the re-auth reconnect and

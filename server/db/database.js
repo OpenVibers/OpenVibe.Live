@@ -510,7 +510,27 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
  * toast and chat-line a second time (continuity round 3).
  */
 async function claimBroadcastAnnounce(streamId) {
-    return await get('UPDATE streams SET broadcast_announced_at = ov_now() WHERE id = ? AND broadcast_announced_at IS NULL RETURNING id', [streamId]);
+    return await get(`UPDATE streams SET broadcast_announced_at = ov_now(),
+        broadcast_resume_pending = CASE WHEN broadcast_id IS NOT NULL AND broadcast_id <> id THEN 1 ELSE broadcast_resume_pending END
+        WHERE id = ? AND broadcast_announced_at IS NULL RETURNING id`, [streamId]);
+}
+
+/** Mark a resumed part's quiet card acknowledged by Chat; clears the durable retry marker. */
+async function markBroadcastResumeSent(streamId) {
+    return await run(`UPDATE streams SET broadcast_resume_pending = 0, broadcast_resume_sent_at = ov_now()
+        WHERE id = ? AND broadcast_resume_pending = 1`, [streamId]);
+}
+
+/** A pending resume card whose predecessor/gap can never be derived is dropped instead of retried forever. */
+async function clearBroadcastResumePending(streamId) {
+    return await run('UPDATE streams SET broadcast_resume_pending = 0 WHERE id = ? AND broadcast_resume_pending = 1', [streamId]);
+}
+
+/** A bounded page of resumed parts whose quiet card has not been acknowledged by Chat yet. */
+async function pendingBroadcastResumeIds(limit = 50) {
+    const n = Math.max(1, Math.min(200, Number(limit) || 50));
+    const rows = await all('SELECT id FROM streams WHERE broadcast_resume_pending = 1 AND broadcast_resume_sent_at IS NULL ORDER BY id ASC LIMIT ?', [n]);
+    return (rows || []).map((r) => Number(r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
 async function resolveStreamBroadcastId(stream) {
@@ -4303,7 +4323,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, claimBroadcastAnnounce, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

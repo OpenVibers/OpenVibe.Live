@@ -217,7 +217,67 @@ const path = require('path');
         assert.strictEqual(broadcasts().at(-1).repeat, true, 'same slot resumes; intervening unbound stream does not break the chain');
         assert.strictEqual(Number((await rowOf(D10)).broadcast_id), B10);
 
-        console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
+        // 12. Resume card delivery is tracked separately from the announcement claim and retried
+        // with the same Chat idempotency key until Chat acknowledges the persisted event id.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (11, 'ria', 'Ria', ?)`, ['e'.repeat(32)]);
+        const ria = { id: 11, username: 'ria', display_name: 'Ria', subject_id: 'usr_' + 'E'.repeat(26) };
+        const evBeforeR0 = events.length;
+        const R0 = await mkStream(11);
+        await liveEvents.announceGoLive(await rowOf(R0), ria);
+        assert.strictEqual(events.length, evBeforeR0, 'the resumed-part fixture starts with a fresh stream (no resume card)');
+        await db.endStream(R0, 'heartbeat_lost');
+        const R1 = await mkStream(11);
+        const rEnd = new Date(Date.now() - 50000); rEnd.setMilliseconds(0);
+        const rStart = new Date(rEnd.getTime() + 12000);
+        await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sqlTime(rEnd), R0]);
+        await db.run('UPDATE streams SET started_at = ? WHERE id = ?', [sqlTime(rStart), R1]);
+
+        // (a) The card's predecessor lookup fails: the claim persists and the card stays pending.
+        const realGet = db.get;
+        let lookupFailed = 0;
+        db.get = async (...args) => {
+            if (String(args[0]).includes('FROM streams') && String(args[0]).includes('ended_at IS NOT NULL') && lookupFailed++ === 0) {
+                throw new Error('fixture lookup failed');
+            }
+            return realGet.apply(db, args);
+        };
+        try { await liveEvents.announceGoLive(await rowOf(R1), ria); } finally { db.get = realGet; }
+        assert.strictEqual(lookupFailed, 1, 'the failed lookup ran once');
+        let r1 = await rowOf(R1);
+        assert.ok(r1.broadcast_announced_at, 'the announcement claim persisted despite the failed card lookup');
+        assert.strictEqual(Number(r1.broadcast_resume_pending), 1, 'the resume card stays pending after a failed lookup');
+        assert.ok(!r1.broadcast_resume_sent_at, 'no sent marker before Chat acknowledgement');
+        assert.strictEqual(events.length, evBeforeR0, 'no card was delivered on the failed lookup');
+
+        // (b) Re-announcing the same row retries the pending card (claim already held); a Chat
+        // failure leaves it pending rather than losing it.
+        const evBeforeRetry = events.length;
+        delivery.event = () => null;
+        await liveEvents.announceGoLive(await rowOf(R1), ria);
+        assert.strictEqual(events.length, evBeforeRetry, 'failed Chat delivery is not an acknowledgement');
+        r1 = await rowOf(R1);
+        assert.strictEqual(Number(r1.broadcast_resume_pending), 1, 'pending survives failed Chat delivery');
+
+        // (c) After a module reload (restart), the bounded retry job sends the same key and clears pending on ack.
+        delivery.event = (target, frame, opts) => { events.push({ target, frame, opts }); return { ok: true, id: events.length }; };
+        delete require.cache[liveEventsPath];
+        liveEvents = require(liveEventsPath);
+        assert.ok(await liveEvents.retryPendingResumeCards() >= 1, 'the retry page delivers the pending card');
+        assert.strictEqual(events.length, evBeforeRetry + 1, 'the retry delivered once');
+        const retried = events.at(-1);
+        assert.deepStrictEqual(retried.target, { kind: 'stream', id: R1 });
+        assert.strictEqual(retried.opts.key, `live:resume:${R0}:${R1}`, 'the retry uses the same Chat idempotency key');
+        assert.strictEqual(retried.frame.kind, 'reconnect');
+        assert.strictEqual(retried.frame.gap_s, 12, 'gap measured from previous ended_at to this part started_at');
+        r1 = await rowOf(R1);
+        assert.strictEqual(Number(r1.broadcast_resume_pending), 0, 'Chat acknowledgement clears pending');
+        assert.ok(r1.broadcast_resume_sent_at, 'acknowledgement records when Chat persisted it');
+
+        // (d) An acknowledged card is never sent again.
+        await liveEvents.retryPendingResumeCards();
+        assert.strictEqual(events.length, evBeforeRetry + 1, 'an acknowledged card is never resent');
+
+        console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry, resume retry all pass');
     } finally {
         delivery.message = origMessage; delivery.after = origAfter; delivery.event = origEvent;
         for (const fn of closeHandlers) fn();

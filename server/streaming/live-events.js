@@ -76,7 +76,6 @@ async function resolveAndAnnounce(stream, streamer) {
     // row, where broadcastId === stream.id would look fresh. The claim makes
     // the second announce a repeat (no second toast, no second chat line).
     let alreadyAnnounced = !!stream.broadcast_announced_at;
-    let claimedNow = false;
     if (!alreadyAnnounced) {
         try {
             if (!(await db.claimBroadcastAnnounce(stream.id))) {
@@ -84,7 +83,7 @@ async function resolveAndAnnounce(stream, streamer) {
                 // (minimal snapshots). A read failure doesn't undo the losing claim.
                 alreadyAnnounced = true;
                 alreadyAnnounced = !!(await db.getStreamById(stream.id));
-            } else claimedNow = true;
+            }
         } catch { /* preserve the claim result, or use id-only repeat if the claim threw */ }
     }
     const repeat = alreadyAnnounced || broadcastId !== stream.id;
@@ -103,7 +102,7 @@ async function resolveAndAnnounce(stream, streamer) {
     });
     console.log(`[LiveEvents] Announced go-live: ${(streamer && streamer.username) || stream.username} (${clients.size} subscribers)`);
     if (!repeat) await postLiveLink(stream, streamer, broadcastId);
-    else if (claimedNow && broadcastId !== stream.id) await postResumeCard(stream, streamer, broadcastId, db);
+    else if (broadcastId !== stream.id) await postResumeCard(stream, streamer, broadcastId, db);
 }
 
 function stampMs(v) {
@@ -115,41 +114,101 @@ function stampMs(v) {
 /**
  * A resumed part (a new stream row that joined an earlier broadcast) gets the quiet,
  * durable, grouped/hideable card the studio already uses after a drop: "Back after N s".
- * It is not a new go-live announcement and carries no follower alert. Only the first
- * announce of the resumed row posts it (the claim above stops repeats and retries), and
- * the gap is measured between the previous part's end and this part's start.
+ * It is not a new go-live announcement and carries no follower alert. The claim sets
+ * broadcast_resume_pending atomically; the card is retried with the same Chat idempotency
+ * key until Chat acknowledges the persisted stream-event id, and only then is the row
+ * marked sent. A transient lookup or delivery failure leaves the pending marker for the
+ * next announce or retry job (including after a restart).
  */
-async function postResumeCard(stream, streamer, broadcastId, db) {
+function resumeCardFrame(name, startMs, gap_s) {
+    const clean = String(name || '').replace(/[\u0000-\u001f\u007f<>]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    return {
+        type: 'stream-event', kind: 'reconnect', gap_s,
+        timestamp: new Date(startMs).toISOString(),
+        ...(clean ? { name: clean } : {}),
+    };
+}
+const resumeKey = (broadcastId, streamId) => `live:resume:${broadcastId}:${streamId}`;
+
+async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
+    const db = dbArg || require('../db/database');
     try {
-        if (!stream || !stream.id || !stream.user_id || broadcastId == null) return null;
-        if (Number(broadcastId) === Number(stream.id)) return null;
-        const prev = await db.get(`SELECT id, ended_at FROM streams
-            WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
-              AND (broadcast_id = ? OR id = ?)
-            ORDER BY id DESC LIMIT 1`, [stream.user_id, stream.id, broadcastId, broadcastId]);
-        if (!prev || !prev.ended_at) return null;
+        const id = Number(stream && stream.id);
+        if (!Number.isSafeInteger(id) || id <= 0) return null;
+        const row = await db.get(`SELECT s.id, s.user_id, s.broadcast_id, s.started_at, s.created_at,
+                s.broadcast_resume_pending, s.broadcast_resume_sent_at,
+                u.username AS owner_username, u.display_name AS owner_display_name
+            FROM streams s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?`, [id]);
+        if (!row) return null;
+        // Pending is set by the announcement claim only for a resumed row; an already-sent or
+        // non-resumed row is a no-op (re-announces and retries keep the same key, never a new card).
+        if (!Number(row.broadcast_resume_pending) || row.broadcast_resume_sent_at) return null;
+        const broadcastId = broadcastIdArg != null ? broadcastIdArg : row.broadcast_id;
+        if (broadcastId == null || Number(broadcastId) === id) {
+            await db.clearBroadcastResumePending(id).catch(() => {});
+            return null;
+        }
+        let prev = null;
+        try {
+            prev = await db.get(`SELECT id, ended_at FROM streams
+                WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
+                  AND (broadcast_id = ? OR id = ?)
+                ORDER BY id DESC LIMIT 1`, [row.user_id, id, broadcastId, broadcastId]);
+        } catch { return null; }   // transient lookup failure: leave pending to retry
+        if (!prev || !prev.ended_at) {
+            await db.clearBroadcastResumePending(id).catch(() => {});
+            return null;
+        }
         const endMs = stampMs(prev.ended_at);
-        const startMs = stampMs(stream.started_at || stream.created_at);
-        if (!Number.isFinite(endMs) || !Number.isFinite(startMs)) return null;
+        const startMs = stampMs(row.started_at || row.created_at);
+        if (!Number.isFinite(endMs) || !Number.isFinite(startMs)) {
+            await db.clearBroadcastResumePending(id).catch(() => {});
+            return null;
+        }
         const gapMs = startMs - endMs;
-        if (gapMs < -1000 || gapMs > 86400000) return null;
+        if (gapMs < -1000 || gapMs > 86400000) {
+            await db.clearBroadcastResumePending(id).catch(() => {});
+            return null;
+        }
         const gap_s = Math.min(86400, Math.max(1, Math.round(gapMs / 1000)));
-        const rawName = (streamer && (streamer.display_name || streamer.username)) || stream.display_name || stream.username || '';
-        const name = String(rawName).replace(/[\u0000-\u001f\u007f<>]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const rawName = (streamer && (streamer.display_name || streamer.username))
+            || row.owner_display_name || row.owner_username || '';
+        const frame = resumeCardFrame(rawName, startMs, gap_s);
+        const key = resumeKey(broadcastId, id);
         const delivery = require('../chat/chat-delivery');
         if (!delivery || typeof delivery.event !== 'function') return null;
-        const frame = {
-            type: 'stream-event', kind: 'reconnect', gap_s,
-            timestamp: new Date(startMs).toISOString(),
-            ...(name ? { name } : {}),
-        };
-        const sent = delivery.event({ kind: 'stream', id: stream.id }, frame, { key: `live:resume:${broadcastId}:${stream.id}` });
-        if (typeof delivery.after === 'function') delivery.after(sent, () => {});
+        let ack = null;
+        try { ack = await delivery.event({ kind: 'stream', id }, frame, { key }); }
+        catch { return null; }   // transient delivery failure: retry the same key
+        // Ack means Chat persisted the stream-event and returned its id (the ingress answer is
+        // { ok: true, id, event }); a refusal or an unavailable Chat leaves the marker pending.
+        if (!ack || ack.ok === false || ack.id == null) return null;
+        await db.markBroadcastResumeSent(id).catch(() => {});
         return frame;
     } catch (e) {
         try { console.warn('[LiveEvents] resume card failed:', e.message); } catch { /* */ }
         return null;
     }
+}
+
+/** Retry pending resume cards in a bounded page, each with its stable key; returns how many Chat acknowledged. */
+async function retryPendingResumeCards({ limit = 50 } = {}) {
+    const db = require('../db/database');
+    let ids = [];
+    try { ids = await db.pendingBroadcastResumeIds(limit); } catch { return 0; }
+    let sent = 0;
+    for (const id of ids) {
+        try { if (await postResumeCard({ id }, null, null, db)) sent++; } catch { /* next row */ }
+    }
+    return sent;
+}
+
+let started = false;
+/** Start the bounded pending-card retry job (normal boot only; never in restore drill mode). */
+function start() {
+    if (started || require('../drill').enabled) return;
+    started = true;
+    require('../utils/jobs').every('broadcast-resume-cards', 30_000, () => retryPendingResumeCards(), { initialDelayMs: 15_000, jitterMs: 5_000 });
 }
 
 /**
@@ -193,4 +252,4 @@ function closeAll() {
     clients.clear();
 }
 
-module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, postResumeCard, closeAll, clientCount: () => clients.size };
+module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, postResumeCard, retryPendingResumeCards, start, closeAll, clientCount: () => clients.size };

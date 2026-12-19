@@ -1230,6 +1230,50 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
         console.warn(`[chat] widget history (${reason}) failed:`, err && err.message);
     } finally { _fcwHydrating = false; }
 }
+/**
+ * A viewer who stayed through a break and re-joined the same channel's new live part keeps the
+ * already-rendered scrollback (initChat's same-channel branch). Fetch the new part's history/events
+ * and append only rows not already on screen: events dedupe by their durable stream-event id and
+ * messages by message id, so a persisted resume card is caught up without duplicating anything
+ * that arrived live over the socket.
+ */
+async function _catchUpRejoinedStream(streamId, container) {
+    if (!streamId || !container) return;
+    const gen = (container._ovRejoinCatchUpGen || 0) + 1;
+    container._ovRejoinCatchUpGen = gen;
+    let data = null;
+    try { data = await api(`/chat/${streamId}/history?limit=500`); } catch { return; }
+    if (!data || container._ovRejoinCatchUpGen !== gen || getChatEl().messages !== container) return;
+    const rows = [];
+    const stamp = (v) => { const t = Date.parse(String(v || '').replace(' ', 'T')); return isNaN(t) ? 0 : t; };
+    for (const ev of (data.events || [])) {
+        if (!ev || ev.id == null) continue;
+        rows.push({ t: stamp(ev.timestamp), kind: 'event', ev, id: String(ev.id) });
+    }
+    for (const m of (data.messages || [])) {
+        if (!m || m.id == null) continue;
+        rows.push({ t: stamp(m.timestamp), kind: 'message', m, id: String(m.id) });
+    }
+    rows.sort((a, b) => a.t - b.t || (a.kind === 'event' ? 0 : 1) - (b.kind === 'event' ? 0 : 1));
+    const prevLoading = _loadingHistory;
+    _loadingHistory = true;
+    try {
+        for (const row of rows) {
+            if (container._ovRejoinCatchUpGen !== gen || getChatEl().messages !== container) return;
+            if (row.kind === 'event') {
+                if (container.querySelector(`[data-stream-ev-id="${CSS.escape(row.id)}"]`)) continue;
+                renderStreamEventCard(row.ev, { isGlobal: !!chatSettings.showTimestamps });
+            } else {
+                if (container.querySelector(`[data-msg-id="${CSS.escape(row.id)}"]`)) continue;
+                _renderHistoryMainMsg(row.m);
+            }
+        }
+    } finally {
+        _loadingHistory = prevLoading;
+    }
+    if (chatSettings.autoScroll && _chatPinned) scrollChatToBottom();
+}
+
 /** Delta rows extend the cached global copy so the next cold open starts from them. */
 function _fcwCacheAppend(rows) {
     try {
@@ -1497,8 +1541,12 @@ function initChat(streamId, channelUserId = null) {
         if (nextMsgs && prevMsgs && nextMsgs !== prevMsgs && prevMsgs.children.length) {
             nextMsgs.innerHTML = '';
             while (prevMsgs.firstChild) nextMsgs.appendChild(prevMsgs.firstChild);
+            _catchUpRejoinedStream(streamId, nextMsgs).catch(() => { });
         } else if (nextMsgs && !nextMsgs.children.length) {
             hydrateActiveChatHistory(streamId, { clear: true }).catch(() => { });
+        } else if (nextMsgs) {
+            // The same surface (or transplanted scrollback): catch up the new part without clearing it.
+            _catchUpRejoinedStream(streamId, nextMsgs).catch(() => { });
         }
         // Draft continuity: carry the half-typed message to the new surface's input.
         const nextInputId = _chatInputIdForTarget(nextTargetId);

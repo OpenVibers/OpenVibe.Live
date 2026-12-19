@@ -23,7 +23,7 @@ process.env.NODE_ENV = 'test';
         id: 'chat-delivery', loaded: true,
         exports: {
             message: async (line) => { lines.push(line); return 1; },
-            event: (target, frame, opts) => { quiet.push({ target, frame, opts }); return { ok: true }; },
+            event: (target, frame, opts) => { quiet.push({ target, frame, opts }); return { ok: true, id: quiet.length }; },
             after: (v, fn) => (v && v.then ? v.then(fn) : fn(v)),
         },
     };
@@ -60,6 +60,9 @@ process.env.NODE_ENV = 'test';
         assert.strictEqual(quiet[0].frame.kind, 'reconnect');
         assert.ok(quiet[0].frame.gap_s >= 1, 'the resume card carries the measured gap');
         assert.strictEqual(quiet[0].opts.key, 'live:resume:501:502');
+        const resumedRow = await db.getStreamById(502);
+        assert.strictEqual(Number(resumedRow.broadcast_resume_pending), 0, 'Chat acknowledgement clears the pending marker');
+        assert.ok(resumedRow.broadcast_resume_sent_at, 'Chat acknowledgement is recorded');
         assert.deepStrictEqual(scheduled, [501], 'global chat is asked once, for the first go-live only');
     });
 
