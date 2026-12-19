@@ -27,6 +27,8 @@ let replaceClipObjectOnProof = false;
 let revokeClipOnProof = false;
 let revokeSourceOnProof = false;
 let objectUnverified = false;
+let vodSignalReads = 0;
+let finalSourceMode = null;   // null | '404' | 'replace' -- acted on from the 4th proof (signal) read, the final one
 const MED_ID = 'med_' + '0'.repeat(26);
 const CLIP_HASH = 'd'.repeat(64);
 
@@ -42,6 +44,13 @@ const CLIP_HASH = 'd'.repeat(64);
     media.getVod = async (id, opts) => {
         if (Number(id) !== 301) throw notFound('VOD');
         if (revokeSourceOnProof && opts?.signal) return { ...vodBacking, visibility: 'private', is_public: 0 };
+        if (opts?.signal) {
+            vodSignalReads += 1;
+            if (finalSourceMode && vodSignalReads >= 4) {
+                if (finalSourceMode === '404') throw notFound('VOD');
+                return { ...vodBacking, content_revision: 'c'.repeat(64) };
+            }
+        }
         if (slowProofReads && opts?.signal) await new Promise((resolve, reject) => {
             const timer = setTimeout(resolve, 3000);
             opts.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
@@ -161,6 +170,19 @@ const CLIP_HASH = 'd'.repeat(64);
         revokeSourceOnProof = false;
         assert.strictEqual(r.status, 200, 'source revoked mid-proof: detail still answers');
         assert.ok(!('source_revision' in r.body.clip), 'source revoked during the proof: unstamped');
+
+        // The FINAL source read fails or returns a replacement: unstamped either way --
+        // a missing final read verifies nothing, and a same-ID replacement never rides
+        // the earlier proof (plan mismatch on the final read).
+        vodSignalReads = 0; finalSourceMode = '404';
+        r = await get('/api/clips/401?fresh=1');
+        finalSourceMode = null;
+        assert.strictEqual(r.status, 200, 'final source 404: detail still answers');
+        assert.ok(!('source_revision' in r.body.clip), 'failed final source read: unstamped');
+        vodSignalReads = 0; finalSourceMode = 'replace';
+        r = await get('/api/clips/401?fresh=1');
+        finalSourceMode = null;
+        assert.ok(!('source_revision' in r.body.clip), 'source replaced by the final read: unstamped');
 
         // And the happy path still stamps afterwards (no sticky state).
         r = await get('/api/vods/301?fresh=1');

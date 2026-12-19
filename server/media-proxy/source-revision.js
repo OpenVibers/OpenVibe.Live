@@ -280,12 +280,14 @@ async function verifiedClipSourceRevision(clip, clipPlan, { readClip, readVod, r
         if (ctl.signal.aborted) return null;
         const objectAfter = clipObjectBinding(await readClipObject(clip.id, ctl.signal).catch(() => null));
         if (clipPlanOf(after, objectAfter) !== clipPlan) return null;
-        // Final-read access (#1544): service reads prove content, but the stamp must
-        // never issue for a clip or source this viewer can no longer see -- re-check
-        // both on fresh final reads before anything is stamped.
+        // Final source read (#1544 round 2): it must exist AND still match the proven
+        // media plan -- a failed read stamps nothing, and a same-ID replacement
+        // (new content revision/plan) never rides the earlier proof.
+        const sourceFinal = await readVod(vodId, ctl.signal).catch(() => null);
+        if (ctl.signal.aborted || !sourceFinal || mediaPlanOf(sourceFinal) !== sourcePlan) return null;
+        // Final-read access: service reads prove content, but the stamp must never
+        // issue for a clip or source this viewer can no longer see.
         if (stillVisible) {
-            const sourceFinal = await readVod(vodId, ctl.signal).catch(() => null);
-            if (ctl.signal.aborted) return null;
             const visible = await stillVisible(after, sourceFinal).catch(() => false);
             if (!visible) return null;
         }

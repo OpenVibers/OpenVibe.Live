@@ -429,7 +429,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 // source this viewer can no longer see (revocation during the proof).
                 stillVisible: async (clipRaw, sourceRaw) => {
                     if (!await access.canView(req.user, clipRaw)) return false;
-                    if (sourceRaw && !await access.canView(req.user, sourceRaw)) return false;
+                    if (!sourceRaw || !await access.canView(req.user, sourceRaw)) return false;
                     return true;
                 },
                 presentCurrent: (raw) => db.tx(async () => {
