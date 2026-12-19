@@ -717,27 +717,21 @@ class AiViewersEngineV3 {
 
             const bots = this.activeBots(w);
             if (!bots.length) { this._logSkip(w, 'all viewers muted'); return; }
-            const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
+            const stable = context.viewerPlanPrefix({ bots, settings: s, cacheHolder: w });
             if (!await this._stillOwned(w)) return;
-            const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
-            const tail = await context.volatileTail({
-                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
-                botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
+            const linesAllowed = Math.max(1, Math.min(8, s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
+            const tail = await context.viewerPlanTail({
+                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId, bots,
                 intents: w.intents.slice(0, 5), mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
             });
             if (!await this._stillOwned(w)) return;
             const awaiting = tail.threads.some(t => t.awaiting);
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
-            const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
             if (!changed && !w.intents.length && !awaiting && !sceneChanged) { this._logSkip(w, 'nothing new'); return; }
             if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
-            let volatileText = tail.text;
-            if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
-            if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
-
             const consumed = w.intents.splice(0, w.intents.length);
             if (!await this._stillOwned(w)) return;
             const provider = await this._providerFor(w);
@@ -745,7 +739,7 @@ class AiViewersEngineV3 {
             const allowed = this._aiGuard(w);
             if (!await allowed()) return;
             const res = await director.plan({
-                stableText: stable.text, volatileText, maxLines: linesAllowed,
+                stableText: stable.text, contextData: tail.data, maxLines: linesAllowed,
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
             });
             if (!await this._stillOwned(w) || !await allowed()) return;
@@ -796,8 +790,11 @@ class AiViewersEngineV3 {
             if (w.recentLines.includes(n)) continue;
             const mod = poster.moderate(text);
             if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); continue; }
-            const target = ['viewer', 'bot', 'streamer', 'ambient'].includes(raw.target) ? raw.target : 'ambient';
+            const target = ['bot', 'streamer', 'ambient'].includes(raw.target) ? raw.target : null;
+            if (!target) continue;
+            const replyTo = target === 'bot' ? byName.get(String(raw.reply_to || '').toLowerCase()) : null;
             if (target === 'bot') {
+                if (!replyTo || replyTo === bot) continue;
                 const maxBot = Math.floor((s.bot_to_bot_ratio || 0) * Math.max(1, plan.lines.length) + 0.5);
                 if (botTargets >= Math.max(0, maxBot) && (s.bot_to_bot_ratio || 0) < 0.79) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: 'bot-to-bot ratio' }); continue; }
                 botTargets++;
@@ -805,18 +802,17 @@ class AiViewersEngineV3 {
             // Threads
             let threadId = null;
             try {
-                if (raw.thread === 'new') {
-                    const kind = target === 'bot' ? 'bot_bot' : target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
+                if (raw.thread === 'new' && replyTo && (s.max_open_threads ?? 3) > 0) {
                     const open = await db.getOpenAiViewerThreads(w.userId, 10);
-                    if (open.length < (s.max_open_threads || 3)) {
-                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [bot.username, raw.reply_to].filter(Boolean), topic: raw.topic ? clip(raw.topic, 80) : null, awaiting: target === 'bot' ? raw.reply_to : null });
+                    if (open.length < (s.max_open_threads ?? 3)) {
+                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind: 'bot_bot', participants: [bot.username, replyTo.username], topic: raw.topic ? clip(raw.topic, 80) : null, awaiting: replyTo.username });
                         threadId = t && t.id;
                     }
-                } else if (raw.thread && /^\d+$/.test(String(raw.thread))) threadId = parseInt(raw.thread, 10);
+                }
             } catch { threadId = null; }
             lastBot = bot.username;
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
-            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
+            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: replyTo?.username || null, threadId, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
         if (out.length) w.scheduler.enqueue(out);
         return out.length;
@@ -952,7 +948,7 @@ class AiViewersEngineV3 {
         const heard = await context.heardBlock(w.stream, w.settings);
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
-            senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
+            senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: (w.viewerPlanStable || w.stable)?.text.length ?? null, stable_cached_since: (w.viewerPlanStable || w.stable)?.at ?? null } };
     }
 
     /** Dry run: assemble the real context and ask the director what it would do (nothing posted). */
@@ -971,9 +967,11 @@ class AiViewersEngineV3 {
             try { w.lastChatId = Math.max(0, (await chatReads.channelMaxId(userId)) - 40); } catch { /* keep the peek */ }
         }
         const s = w.settings;
-        const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
-        const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
+        const bots = this.activeBots(w);
+        if (!bots.length) return { error: 'No AI viewers are available to preview.' };
+        const stable = context.viewerPlanPrefix({ bots, settings: s, cacheHolder: temp ? null : w });
+        const tail = await context.viewerPlanTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), bots, intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
+        const res = await director.plan({ stableText: stable.text, contextData: tail.data, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
         return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: tail.text.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: tail.text.slice(0, 1500) };
     }
 
