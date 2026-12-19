@@ -71,6 +71,9 @@
         "openHomeFeed"
       ]
     },
+    "homeFeedGlimpse": {
+      "js": ["/shared/ov-home.js"]
+    },
     "feeds": {
       "css": [
         "/css/features/content.css"
