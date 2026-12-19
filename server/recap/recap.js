@@ -77,6 +77,16 @@ async function gather(streamId) {
         return pick.join(' ').replace(/\s+/g, ' ').slice(0, 1600);
     })();
 
+    // Stream health: interruption count, total and longest gaps and causes across recording parts.
+    const health = await safe(async () => {
+        const history = require('../streaming/stream-history');
+        const streamHealth = require('../streaming/stream-health');
+        const [h, events] = await Promise.all([history.forStream(streamId), history.healthForStream(streamId)]);
+        const summary = streamHealth.summarize(stream, { reconnects: h.reconnects || [], shapes: h.shapes || [], events: events || [], parts: h.parts || [] });
+        const i = summary && summary.interruptions;
+        return i ? { count: i.count, total_s: i.total_s, longest_s: i.longest_s, causes: i.causes } : null;
+    }, null);
+
     // Media: the VOD + clips of this stream.
     let vod = null, clips = [];
     try {
@@ -99,6 +109,7 @@ async function gather(streamId) {
         mic: [],   // the Arena's mic lines are gone; an open tab of the previous release still reads mic.length
         love: { tips: Number(tips.n) || 0, tips_total: Number(tips.total) || 0, top_tipper: topTipper ? { username: topTipper.username, display_name: topTipper.display_name || topTipper.username, total: Number(topTipper.total) } : null, follows, followers_now: followersNow },
         speech: { lines: speech.length, sample: speechSample },
+        health,
         vod, clips,
     };
 }
