@@ -9,6 +9,7 @@ const crawl = require('./security-crawl');
 
 const authored = 'Go live from your browser, watch streams and catch up on recordings from independent creators.';
 const authoredQuip = 'No investors. No suits. Just vibes.';
+const fullStyles = ['/css/style.css', '/css/features/home.css'];
 const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/home.html'), 'utf8');
 assert.ok(fragment.includes('id="hero-tagline-static">' + authored));
 assert.match(fragment, /id="hero-tagline-generated" hidden>Live streaming for /);
@@ -105,8 +106,13 @@ const read = `(() => {
         motion: document.documentElement.dataset.ovMotion, scheme: document.documentElement.dataset.themeMode,
         pause: display(p), paused: p.getAttribute('aria-pressed'),
         background: getComputedStyle(document.documentElement).getPropertyValue('--bg-primary').trim(),
-        rotationStyles: [...document.styleSheets].filter(x => x.href &&
-            ['/css/style.css', '/css/features/home.css'].includes(new URL(x.href).pathname)).length };
+        rotationStyles: new Set([...document.styleSheets].flatMap(sheet => {
+            if (!sheet.href) return [];
+            const url = new URL(sheet.href);
+            if (url.origin !== location.origin || !${JSON.stringify(fullStyles)}.includes(url.pathname)) return [];
+            try { return sheet.cssRules.length ? [url.pathname] : []; }
+            catch (err) { if (err.name === 'SecurityError') return []; throw err; }
+        })).size };
 })()`;
 
 (async () => {
@@ -125,9 +131,16 @@ const read = `(() => {
             const context = await browser.newContext();
             const page = await h.openPage(browser, context, { width, height });
             await page.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installFixture.toString() + ')(' + JSON.stringify(scheme) + ')' });
-            // Run the public shell with just its first-paint styles until the AI reply lands.
-            await page.send('Network.enable');
-            await page.send('Network.setBlockedURLs', { urls: ['*/css/style.css*', '*/css/features/home.css*'] });
+            // Fail only the two deferred assets at the request stage. Checking populated rules below
+            // distinguishes applied CSS from empty stylesheet objects left by a failed link.
+            let blockError;
+            page.on('Fetch.requestPaused', ({ requestId }) => {
+                page.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
+                    .catch(err => { blockError = err; });
+            });
+            await page.send('Fetch.enable', {
+                patterns: fullStyles.map(url => ({ urlPattern: srv.base + url + '*' })),
+            });
             const expect = async (generated, label, audience = 'copper radio makers') => {
                 const found = await page.evaluate(read);
                 assert.deepStrictEqual(found.viewport, [width, height]);
@@ -167,8 +180,9 @@ const read = `(() => {
             assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [300000]);
             assert.strictEqual(shown.rotationStyles, 0, 'the first AI phrase arrived before either full stylesheet');
             assert.strictEqual(shown.buttonTop, first.buttonTop, 'first paint reserves the real CTA position as well as text height');
-            await page.send('Network.setBlockedURLs', { urls: [] });
-            await page.evaluate("Promise.all(['/css/style.css', '/css/features/home.css'].map(url => new Promise((resolve, reject) => { const link = document.createElement('link'); link.rel='stylesheet'; link.href=url; link.onload=resolve; link.onerror=reject; document.head.append(link); })))");
+            assert.ifError(blockError);
+            await page.send('Fetch.disable');
+            await page.evaluate("Promise.all(" + JSON.stringify(fullStyles) + ".map(url => new Promise((resolve, reject) => { const link = document.createElement('link'); link.rel='stylesheet'; link.href=url; link.onload=resolve; link.onerror=reject; document.head.append(link); })))");
             const loaded = await expect(true, 'late styles retain a single headline');
             assert.equal(loaded.rotationStyles, 2);
             assert.strictEqual(loaded.height, shown.height, 'late styles do not jump the headline');
@@ -195,7 +209,10 @@ const read = `(() => {
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'full motion starts both text loops');
             // Activate the visible native button with the keyboard, in the middle of a Full-mode animation.
             await page.evaluate("heroFixture.tick(5000); document.getElementById('hero-copy-pause').focus()");
-            await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+            assert.equal(await page.evaluate('document.activeElement.id'), 'hero-copy-pause');
+            await page.send('Input.dispatchKeyEvent', {
+                type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13,
+            });
             await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
             const paused = await expect(true, 'Pause freezes both lines during rotation');
             assert.deepEqual([paused.paused, paused.quip, paused.quipVisible, await page.evaluate('heroFixture.intervals()')],
