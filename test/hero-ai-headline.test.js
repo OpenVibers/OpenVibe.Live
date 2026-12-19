@@ -12,12 +12,13 @@ const authoredQuip = 'No investors. No suits. Just vibes.';
 const fullStyles = ['/css/style.css', '/css/features/home.css'];
 const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/home.html'), 'utf8');
 assert.ok(fragment.includes('id="hero-tagline-static">' + authored));
-assert.match(fragment, /id="hero-tagline-generated" hidden>Live streaming for /);
+assert.match(fragment, /id="hero-tagline-generated" hidden><span class="hero-activity" id="hero-activity">Live streaming<\/span> for /);
 // 12-18: the OpenVibe row sits under the headline (the owner: "expand beyond Live"), and the AI headline stays above it
 // (the owner, 14:38: the authored sentence alone is "lame, not generated").
-const NET = ['AI.', 'Agents.', 'Bots.', 'Code.', 'Community.', 'Compare.', 'Games.', 'Live.', 'Video.', 'Services.', 'Exchange.', '+50 more'];
+// 12-19 (the owner): the words are the sites' own names by their domain (AI Experts, Bot, Chat, Codes …; Agents stays for now), as chips
+const NET = ['AI Experts', 'Agents', 'Bot', 'Chat', 'Codes', 'Community', 'Compare', 'Games', 'Live', 'Video', 'Services', 'Exchange', '50 more'];
 assert.match(fragment, /<p class="hero-net" aria-label="OpenVibe is more than Live">/);
-assert.match(fragment, /<b class="hn-here" aria-current="page" style="--c:#ff4d6d">Live\.<\/b>/, 'Live is marked as the site you are on');
+assert.match(fragment, /<b class="hn-here" aria-current="page" style="--c:#ff4d6d">Live<i class="hn-sheen" aria-hidden="true"><\/i><\/b>/, 'Live is marked as the site you are on');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('hero-ai-headline: skipped (no Chrome)');
     process.exit(0);
@@ -96,7 +97,7 @@ const read = `(() => {
     const btn = document.querySelector('#page-home .hb-stream').getBoundingClientRect();
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
     return { viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
-        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
+        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g), loading: !h.classList.contains('is-ready'),
         net: n ? [...n.children].map(e => e.textContent.trim()) : [], netHrefs: n ? [...n.querySelectorAll('a')].map(a => a.href) : [],
         netFits: n ? n.scrollWidth <= n.clientWidth + 1 && n.getBoundingClientRect().right <= innerWidth : false,
         netHere: n ? (n.querySelector('[aria-current="page"]') || {}).textContent : null,
@@ -153,18 +154,20 @@ const read = `(() => {
                 assert.strictEqual(found.scheme, scheme, label + ': actual theme');
                 assert.strictEqual(found.background, scheme === 'light' ? '#f2f8fb' : '#08111b', label + ': theme CSS tokens');
                 assert.strictEqual(found.h1, 1, label + ': one headline');
-                assert.strictEqual(found.text, generated ? 'Live streaming for ' + audience : authored, label);
-                assert.strictEqual(found.fallback, !generated, label);
+                // 12-19 (the owner: "hide and async … a loader animation instead of showing"): before any answer the line waits behind a
+                // shimmer, neither text shown; an answer that is not AI shows the authored line
+                assert.strictEqual(found.text, generated ? 'Live streaming for ' + audience : (found.loading ? '' : authored), label);
+                assert.strictEqual(found.fallback, !generated && !found.loading, label);
                 assert.strictEqual(found.generated, generated, label);
                 assert.strictEqual(found.authoredAria, generated ? 'true' : null, label);
                 assert.deepStrictEqual(found.net, NET, label + ': the OpenVibe row');
-                assert.strictEqual(found.netHere, 'Live.', label + ': Live marked as here');
+                assert.strictEqual(found.netHere, 'Live', label + ': Live marked as here');
                 assert.ok(found.netFits, label + ': the row fits the width');
-                assert.ok(found.netHrefs.length === 11 && found.netHrefs.every(u => /^https:\/\/openvibe\.[a-z]+\/(#network)?$/.test(u)), label + ': each word opens its site');
+                assert.ok(found.netHrefs.length === 12 && found.netHrefs.every(u => /^https:\/\/openvibe\.[a-z]+\/(#network)?$/.test(u)), label + ': each word opens its site');
                 assert.ok(found.noLive && found.fits && found.buttonVisible, label + ': no live announcements, clipping or hidden Go live button');
                 const ax = await page.send('Accessibility.getFullAXTree');
                 const words = ax.nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name?.value).join(' ');
-                assert.strictEqual(words.includes(authored), !generated, label + ': canonical label in accessibility tree');
+                assert.strictEqual(words.includes(authored), !generated && !found.loading, label + ': canonical label in accessibility tree');
                 assert.strictEqual(words.includes(audience), generated, label + ': generated label in accessibility tree');
                 return found;
             };
