@@ -33,7 +33,8 @@ const sp = read('public/js/stream-player.js');
 assert.ok(sp.includes('window.OpenVibeViews') && sp.includes('api.player(facade, { service: \'live\', kind: \'stream\', id: streamId, live: true })'), 'the live player calls OpenVibeViews.player');
 assert.ok(sp.includes("video.setAttribute('data-ov-view', `live:stream:${streamId}`)"), 'the player element carries the data-ov-view ref so the navbar loads ov-views.js');
 assert.ok(sp.includes('_ovViewsRetry = setTimeout(attach, 150)'), 'the hook waits for the OpenVibeViews script to arrive');
-assert.ok(sp.includes("destroyPlayer();\n    _ovViewsLivePlayer(stream);"), 'initPlayer attaches the view player');
+const initPlayer = sp.slice(sp.indexOf('function initPlayer(stream) {'), sp.indexOf('function initJSMPEG('));
+assert.match(initPlayer, /destroyPlayer\(\);[\s\S]*?^    _ovViewsLivePlayer\(stream\);/m, 'initPlayer attaches the view player after teardown and format validation');
 assert.ok(sp.includes('_ovViewsStop();'), 'destroyPlayer stops it');
 assert.ok(sp.includes('removeEventListener(type, fn, opts)'), 'the old stream\'s listeners are removed from the shared <video>');
 
