@@ -12,148 +12,97 @@ function loadChatPage() {
     _loadLiveChatPage();
 }
 
-/* ── OpenVibe.Chat in the page (the owner, 2026-12-11: "Just use openvibe.chat … make sure that it just uses the same
-   code unified from openvibe.chat … On openvibe.live, you should use the same freaking thing, but also have a voice
-   channel at the top"). Chat's /embed/app (OpenVibe.Chat server/web/app-embed-pages.js) says hello from every page it
-   opens; the answer is your Network token, posted only to Chat's origin, so the frame is signed in as you (a
-   Partitioned cookie, kept only under openvibe.live). ?classic=1 keeps Live's own chat. ── */
+/* ── OpenVibe.Chat in the page ────────────────────────────────
+   Shared mounts the app and owns its theme, sign-in handshake, refresh and fallback.
+   Live owns the voice strip, classic chat and the policy for opening a Live channel. */
 const CHAT_APP_ORIGIN = (typeof window !== 'undefined' && window.OV_CHAT_APP_ORIGIN) || 'https://openvibe.chat';
-const CHAT_APP_WAIT_MS = 12000;
-let _chatApp = null;   // { wrap, frame, timer, sent, refresh }
+let _chatApp = null;
+let _chatAppFailed = false;
 
 function _chatAppToken() {
     try { return typeof getStoredAuthToken === 'function' ? (getStoredAuthToken() || null) : null; } catch { return null; }
 }
 
 function _chatAppMount() {
-    if (/[?&]classic=1(?:&|$)/.test(location.search || '')) return false;
+    if (/[?&]classic=1(?:&|$)/.test(location.search || '')) {
+        _chatAppUnmount();
+        return false;
+    }
     const layout = document.querySelector('#page-chat .chat-voice-layout');
     const main = layout && layout.querySelector('.global-chat-main');
-    if (!layout || !main) return false;
-    if (_chatApp && _chatApp.failed) return false;
-    if (_chatApp && _chatApp.wrap.isConnected) return true;
-    const wrap = document.createElement('div');
-    wrap.className = 'chat-app-frame';
-    const frame = document.createElement('iframe');
-    frame.title = 'OpenVibe.Chat';
-    frame.setAttribute('allow', 'microphone; camera; display-capture; autoplay; clipboard-write; fullscreen');
-    frame.referrerPolicy = 'origin';
-    frame.src = `${CHAT_APP_ORIGIN}/embed/app?path=${encodeURIComponent('/')}`;
-    // Waiting is the mark's (12-16): the frame stays out of sight until Chat's own page says hello, then fades in.
-    const wait = document.createElement('p');
-    wait.className = 'chat-app-wait';
-    wait.setAttribute('role', 'status');
-    const mark = document.createElement('span');
-    mark.className = 'ov-mark'; mark.setAttribute('data-state', 'busy'); mark.setAttribute('data-size', '44'); mark.setAttribute('aria-hidden', 'true');
-    const words = document.createElement('span');
-    words.textContent = 'Opening chat';
-    wait.append(mark, words);
-    wrap.append(frame, wait);
-    layout.insertBefore(wrap, main);
+    if (!layout || !main || _chatAppFailed) return false;
+    if (_chatApp?.host.isConnected) return true;
+    _chatAppUnmount();
+    const embed = window.OpenVibeChatEmbed;
+    if (typeof embed?.mount !== 'function') return false;
+    let origin;
+    try { origin = new URL(CHAT_APP_ORIGIN).origin; } catch { return false; }
+
+    const host = document.createElement('div');
+    host.className = 'chat-app-frame';
+    layout.insertBefore(host, main);
+    const state = { host, layout, main, origin, handle: null, frame: null };
+    state.handle = embed.mount(host, {
+        base: origin, path: '/', shell: 'app', blend: true, token: _chatAppToken,
+        onSignin: () => { if (typeof doLogin === 'function') doLogin(); },
+        onReady: () => host.classList.add('is-ready'),
+        onFallback: (why) => _chatAppFallback(state, why),
+    });
+    if (!state.handle) { host.remove(); return false; }
+    state.frame = state.handle.frame;
+    _chatApp = state;
     layout.classList.add('is-app');
     main.hidden = true;
-    _chatApp = { wrap, frame, sent: false, failed: false, timer: setTimeout(() => _chatAppFallback('no answer'), CHAT_APP_WAIT_MS), refresh: null };
-    if (!window._chatAppListening) {
-        window._chatAppListening = true;
-        window.addEventListener('message', _chatAppOnMessage);
-        // Another account (or signing out): the frame opens again as that person.
-        window.addEventListener('openvibe-auth-changed', () => { if (_chatApp && !_chatApp.failed && _chatApp.frame.isConnected) _chatApp.frame.src = _chatApp.frame.src; });
-        // Another theme picked while the chat is open: the frame takes it too.
-        if (typeof MutationObserver === 'function' && document.documentElement) {
-            let soon = 0;
-            new MutationObserver(() => { clearTimeout(soon); soon = setTimeout(() => _chatAppSendTheme(), 120); })
-                .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'style'] });
-        }
-    }
-    // The token Chat holds lasts an hour: a fresh one every half hour, besides the one each page gets when it opens.
-    _chatApp.refresh = setInterval(() => _chatAppSendToken(), 30 * 60 * 1000);
+    // The embed manages shared messages. Live only negotiates handling its own channel links.
+    window.addEventListener('message', _chatAppOnNavigation);
+    window.addEventListener('openvibe-auth-changed', _chatAppReload);
     return true;
 }
 
-function _chatAppSendToken(target) {
-    if (!_chatApp || _chatApp.failed) return;
-    const win = target || (_chatApp.frame && _chatApp.frame.contentWindow);
-    if (!win) return;
-    const token = _chatAppToken();
-    _chatApp.sent = !!token;
-    try { win.postMessage({ type: 'ov-chat-token', token }, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
+function _chatAppReload() {
+    if (!_chatApp?.host.isConnected) return;
+    // Another account (or signing out): start a fresh handshake with its own readiness timeout.
+    _chatAppUnmount();
+    if (!_chatAppMount()) _loadLiveChatPage();
 }
 
-/* The page's look, for the frame (12-16, the owner: "feels less like an iframe and lazily thrown in … more built into the
-   site and page", "make everything blend in better"): the theme's colours as this page has them, light or dark, and
-   blend, so Chat lets this page's background show through (OpenVibe.Chat public/web/embed-app.js 'ov-chat-theme'). */
-const CHAT_APP_THEME_VARS = ['--bg-primary', '--bg-secondary', '--bg-tertiary', '--bg-card', '--bg-hover', '--text-primary', '--text-secondary',
-    '--text-muted', '--border', '--border-color', '--accent', '--accent-light', '--accent-strong', '--accent-hover', '--on-accent',
-    '--on-accent-strong', '--danger', '--danger-text', '--success', '--success-text', '--warning', '--warning-text'];
-function _chatAppLook() {
-    if (typeof getComputedStyle !== 'function' || !document.documentElement) return null;
-    const cs = getComputedStyle(document.documentElement);
-    const vars = {};
-    CHAT_APP_THEME_VARS.forEach((k) => { const v = cs.getPropertyValue(k).trim(); if (v && v.length <= 200) vars[k] = v; });
-    if (!vars['--border-color'] && vars['--border']) vars['--border-color'] = vars['--border'];
-    const scheme = /dark/.test(cs.colorScheme || '') && !/light/.test(cs.colorScheme || '') ? 'dark'
-        : (/light/.test(cs.colorScheme || '') && !/dark/.test(cs.colorScheme || '') ? 'light' : (document.documentElement.classList.contains('light') ? 'light' : 'dark'));
-    return { type: 'ov-chat-theme', vars, scheme, blend: true };
-}
-function _chatAppSendTheme(target) {
-    if (!_chatApp || _chatApp.failed) return;
-    const win = target || (_chatApp.frame && _chatApp.frame.contentWindow);
-    const look = _chatAppLook();
-    if (!win || !look) return;
-    try { win.postMessage(look, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
+function _chatAppUnmount() {
+    const state = _chatApp;
+    if (!state) return;
+    _chatApp = null;
+    window.removeEventListener('message', _chatAppOnNavigation);
+    window.removeEventListener('openvibe-auth-changed', _chatAppReload);
+    state.handle.destroy();
+    state.host.remove();
+    state.layout.classList.remove('is-app');
+    state.main.hidden = false;
 }
 
-function _chatAppOnMessage(e) {
-    if (!_chatApp || _chatApp.failed || e.origin !== CHAT_APP_ORIGIN || !e.data || typeof e.data !== 'object') return;
-    if (_chatApp.frame && e.source !== _chatApp.frame.contentWindow) return;
+function _chatAppOnNavigation(e) {
+    const state = _chatApp;
+    if (!state || e.origin !== state.origin || e.source !== state.frame.contentWindow
+        || !e.data || typeof e.data !== 'object') return;
     if (e.data.type === 'ov-chat-hello') {
-        clearTimeout(_chatApp.timer);
-        _chatAppSendTheme(e.source);
-        _chatAppSendToken(e.source);
-        // Chat's own page (not the sign-in step) is up: it fades in, in this page's look.
-        if (e.data.path && !/^\/embed\//.test(String(e.data.path))) _chatApp.wrap.classList.add('is-ready');
-        // Tell Chat this host can take a live link to the top level; an older host stays silent and Chat leaves the link native.
-        try { e.source.postMessage({ type: 'ov-chat-capabilities', navigate: true }, CHAT_APP_ORIGIN); } catch { /* the frame went away */ }
+        // Older hosts leave links native in Chat. This host can open Live links itself.
+        try { e.source.postMessage({ type: 'ov-chat-capabilities', navigate: true }, state.origin); } catch { /* the frame went away */ }
         return;
     }
-    // A link inside the embedded Chat that belongs to Live (a live chip, a channel): the host changes the top-level page,
-    // so the frame never becomes a second site inside Live. Chat sends the absolute href.
-    if (e.data.type === 'ov-chat-navigate') {
-        try {
-            const u = new URL(String(e.data.href || ''), 'https://openvibe.live');
-            if (u.origin !== 'https://openvibe.live' || !/^\/@[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_-]+)?\/?$/.test(u.pathname)) return;
-            if (typeof _chatHopWouldEndBroadcast === 'function' && _chatHopWouldEndBroadcast()) {
-                if (typeof toast === 'function') toast("You're live in this tab — stop your broadcast before switching streams", 'info');
-                return;
-            }
-            window.location.assign(u.pathname + u.search + u.hash);
-        } catch { /* a malformed href stays in the frame */ }
-        return;
-    }
-    // "Sign in" inside Chat: Live's own sign-in, then the frame gets the token (12-11, never a sign-in inside the frame).
-    if (e.data.type === 'ov-chat-signin') {
-        if (typeof doLogin === 'function') doLogin();
-        return;
-    }
-    if (e.data.type === 'ov-chat-ready') {
-        // Sent a token but the frame is not signed in: this browser keeps no cookie in a frame. Live's own chat, then.
-        if (_chatApp.sent && !e.data.signed_in) { _chatAppFallback('not signed in'); return; }
-        // Shown once Chat's own page says hello (above), not this sign-in step's page.
-    }
+    if (e.data.type !== 'ov-chat-navigate') return;
+    try {
+        const u = new URL(String(e.data.href || ''), 'https://openvibe.live');
+        if (u.origin !== 'https://openvibe.live' || !/^\/@[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_-]+)?\/?$/.test(u.pathname)) return;
+        if (typeof _chatHopWouldEndBroadcast === 'function' && _chatHopWouldEndBroadcast()) {
+            if (typeof toast === 'function') toast("You're live in this tab — stop your broadcast before switching streams", 'info');
+            return;
+        }
+        window.location.assign(u.pathname + u.search + u.hash);
+    } catch { /* a malformed href stays in the frame */ }
 }
 
-function _chatAppFallback(why) {
-    if (!_chatApp || _chatApp.failed) return;
-    _chatApp.failed = true;
-    clearTimeout(_chatApp.timer);
-    clearInterval(_chatApp.refresh);
-    const layout = _chatApp.wrap.parentElement;
-    _chatApp.wrap.remove();
-    if (layout) {
-        layout.classList.remove('is-app');
-        const main = layout.querySelector('.global-chat-main');
-        if (main) main.hidden = false;
-    }
+function _chatAppFallback(state, why) {
+    if (_chatApp !== state) return;
+    _chatAppFailed = true;
+    _chatAppUnmount();
     console.info('[chat] OpenVibe.Chat frame:', why, '- Live chat instead');
     _loadLiveChatPage();
 }
