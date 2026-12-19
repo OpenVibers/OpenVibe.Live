@@ -13,7 +13,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'stream-player.js'), 'utf8');
+const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'stream-player.js'), 'utf8')
+    + '\n' + fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'dvr-markers.js'), 'utf8');
 function extract(name) {
     const m = new RegExp(`(?:async )?function ${name}\\(`).exec(src);
     assert.ok(m, `${name}() must exist`);
@@ -42,7 +43,7 @@ const ctx = {
     getLiveStreamElapsedSeconds: () => 1609,
 };
 vm.createContext(ctx);
-vm.runInContext(['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker', '_dvrMarkerTarget'].map(extract).join('\n'), ctx);
 const set = (state) => vm.runInContext(`var dvrState = ${JSON.stringify(state)};`, ctx);
 
 // Stream 2795's shape again: part 1 at 28..706 s, recording since 709 s, 900 s long so far (span start 28, total 1581).
@@ -104,13 +105,22 @@ assert.strictEqual(abs.sheets[1].url, 'https://cdn.test/x.webp', 'an absolute UR
 assert.strictEqual(abs.recent[0].url, 'https://openvibe.media/v1/timelines/r.webp', 'a relative URL resolves against the index URL');
 assert.strictEqual(abs.frame_url_template, 'https://openvibe.media/v1/frames/image?at_ms={at_ms}');
 
-// M27: the snapshot gaps/markers name the preview and drive the reconnecting chip.
-set({ duration: 900, seekable: true, earlier: [], activeAt: 0, frames: FRAMES, framesPreloaded: [], gaps: [{ from: 120000, to: 145000, reason: 'restart' }], markers: [{ at_ms: 300000, kind: 'restart' }, { at_ms: 600000, kind: 'chapter', label: 'Q and A' }] });
+// M27: the D17 gaps drive the reconnecting chip; bound markers (canonical feed, validated through the resolver) name the preview.
+const M_OBJ = 'med_' + 'A'.repeat(26);
+set({ duration: 900, vodId: 6026, seekable: true, earlier: [], activeAt: 0, frames: FRAMES, framesPreloaded: [], gaps: [{ from: 120000, to: 145000, reason: 'restart' }], markerObjectId: M_OBJ, markerRevision: 2, markers: [
+    { id: 'restart-1', recordingId: M_OBJ, revision: 2, partVodId: 6026, localSec: 300, streamSec: 300, kind: 'restart' },
+    { id: 'qa', recordingId: M_OBJ, revision: 2, partVodId: 6026, localSec: 600, streamSec: 600, kind: 'chapter', label: 'Q and A' },
+] });
 assert.strictEqual(vm.runInContext('JSON.stringify(_dvrGapAt(130000))', ctx), JSON.stringify({ from: 120000, to: 145000, reason: 'restart' }));
 assert.strictEqual(vm.runInContext('_dvrGapAt(145000)', ctx), null, 'the gap end is watchable again');
 assert.strictEqual(vm.runInContext('_dvrGapAt(null)', ctx), null);
-assert.strictEqual(vm.runInContext('_dvrNearMarker(605000) && _dvrNearMarker(605000).kind', ctx), 'chapter');
-assert.strictEqual(vm.runInContext('_dvrNearMarker(500000)', ctx), null, 'too far from any marker: no naming');
+assert.strictEqual(vm.runInContext('_dvrNearMarker(605) && _dvrNearMarker(605).kind', ctx), 'chapter');
+assert.strictEqual(vm.runInContext('_dvrNearMarker(500)', ctx), null, 'too far from any marker: no naming');
+// A marker from a previous recording revision or recording object is not named.
+set({ duration: 900, vodId: 6026, seekable: true, earlier: [], activeAt: 0, frames: FRAMES, framesPreloaded: [], markerObjectId: M_OBJ, markerRevision: 3, markers: [
+    { id: 'stale', recordingId: M_OBJ, revision: 2, partVodId: 6026, localSec: 600, streamSec: 600, kind: 'chapter', label: 'Q and A' },
+] });
+assert.strictEqual(vm.runInContext('_dvrNearMarker(600)', ctx), null, 'stale marker revision is not named');
 
 // Two-part rollover (batch 7): with the snapshot ranges on the state, a moment inside the gap
 // between the recording's parts resolves to no frame (quiet glyph), never a tile across the gap;
