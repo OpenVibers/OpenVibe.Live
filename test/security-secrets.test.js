@@ -181,15 +181,20 @@ function hits(text, needles) {
         result = await crawl.crawlAll(srv, paths, people, (who) => (who === 'site owner' ? envNeedles : allNeedles));
         // Error paths of writes: a drill refuses them all, and the refusal (like a body-parser error)
         // must not echo anything.
+        const writeJobs = [];
         for (const [who, headers] of Object.entries({ anonymous: {}, admin: people.admin })) {
             for (const r of srv.routes.filter((x) => x.methods.some((m) => ['post', 'put', 'patch', 'delete'].includes(m))).slice(0, 400)) {
                 const method = r.methods.find((m) => ['post', 'put', 'patch', 'delete'].includes(m)).toUpperCase();
-                for (const p of crawl.expand(r.path, values).slice(0, 1)) {
-                    const res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
-                    for (const l of crawl.leaks(res, allNeedles)) writes.push(`${who}: ${method} ${p} → ${res.status} carries ${l.label} in its ${l.where}`);
-                }
+                for (const p of crawl.expand(r.path, values).slice(0, 1)) writeJobs.push({ who, headers, method, p });
             }
         }
+        await Promise.all(Array.from({ length: 12 }, async () => {
+            while (writeJobs.length) {
+                const { who, headers, method, p } = writeJobs.shift();
+                const res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
+                for (const l of crawl.leaks(res, allNeedles)) writes.push(`${who}: ${method} ${p} → ${res.status} carries ${l.label} in its ${l.where}`);
+            }
+        }));
     } finally { logs.stop(); }
     console.log(`  (answers: ${JSON.stringify(result.statuses)}; held open past the timeout: ${result.timedOut.join(', ') || 'none'})`);
 

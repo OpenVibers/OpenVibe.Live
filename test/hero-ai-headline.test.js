@@ -131,7 +131,9 @@ const read = `(() => {
         // Connect to Chromium before LIVE_DRILL installs the server's outbound guards.
         browser = await h.launch({ args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
         const srv = await crawl.boot(tmp);
-        for (const [width, height] of [[390, 844], [1280, 900]]) for (const scheme of ['light', 'dark']) {
+        // The four viewport/theme combos are independent pages on one browser (each with its own
+        // context and fixture): run them together instead of one after another.
+        const combo = async (width, height, scheme) => {
             const context = await browser.newContext();
             const page = await h.openPage(browser, context, { width, height });
             await page.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installFixture.toString() + ')(' + JSON.stringify(scheme) + ')' });
@@ -259,7 +261,8 @@ const read = `(() => {
             compare([noBatch.quip, noBatch.quipVisible], [authoredQuip, true], width + 'px: the old fade cannot overwrite or hide authored copy');
             await page.close();
             await context.dispose();
-        }
+        };
+        await Promise.all([[390, 844], [1280, 900]].flatMap(([width, height]) => ['light', 'dark'].map((scheme) => combo(width, height, scheme))));
         if (regressions.length) throw new AggregateError(regressions, 'Hero countdown/re-entry regressions');
         console.log('hero-ai-headline: 390x844 and 1280x900 in light and dark, first paint, bounded recovery, motion and accessible pause');
     } finally {

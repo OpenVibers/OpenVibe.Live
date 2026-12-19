@@ -22,6 +22,7 @@ const h = require('openvibe-shared/browser-harness');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('home-featured-chat-chrome: skipped (no Chrome)'); process.exit(0); }
 const crawl = require('./security-crawl');
+const { captureTimer, gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
 let calls = 0;
 // Controlled by the test so the empty state and the arriving lines are observed deterministically, never raced
@@ -66,7 +67,7 @@ const SEED = `(async () => {
         const seeded = await crawl.seed(tmp, SEED, { NODE_ENV: 'test' });
         assert.ok(seeded && seeded.streamId, 'seeded a live stream fixture');
         // Chrome must connect to its DevTools socket before LIVE_DRILL's outbound guards are installed.
-        browser = await h.launch({ tmpDir: browserTmp, args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
+        browser = await h.launch({ tmpDir: browserTmp, args: localChromeArgs });
         const srv = await crawl.boot(tmp);
         const featured = await srv.request('GET', '/api/home/featured', { timeoutMs: 15000 });
         assert.strictEqual(featured.status, 200, featured.text.slice(0, 300));
@@ -99,7 +100,8 @@ const SEED = `(async () => {
                     return interval(fn, ms, ...args);
                 };
             })()` });
-            await p.goto(`${srv.base}/`, { maxMs: 20000 });
+            await captureTimer(p, { kind: 'timeout', contains: 'if (chatActive()) pollChat()', period: 5000 });
+            await gotoReady(p, srv.base + '/', { timeout: 20000 });
 
             // The real home page is on screen: its own hero/navbar and Live Now header exist, then the featured card.
             await h.eventually(async () => {
@@ -109,10 +111,10 @@ const SEED = `(async () => {
             }, { timeout: 20000 });
             // The live chat polls only while the card is on screen (IntersectionObserver); scroll the real home to it.
             await p.evaluate("document.getElementById('home-featured').scrollIntoView({ block: 'center' })");
-            await new Promise((ok) => setTimeout(ok, 400));
 
             // 1. No chat yet: a truthful empty state and a link, not a promise that guests can send.
             await h.eventually(async () => {
+                assert.ok(calls > 0, 'visible featured chat fetched from the real endpoint');
                 const text = await p.evaluate("(document.querySelector('.hf-chat-empty') || {}).textContent || ''");
                 assert.ok(/No messages yet/.test(text), `${width}: empty state (${JSON.stringify(text)})`);
             }, { timeout: 6000 });
@@ -123,6 +125,7 @@ const SEED = `(async () => {
             // 2. The next poll brings the last lines from the stubbed source.
             chatPhase = 1;
             await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+            assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'production chat scheduled the first follow-up poll');
             await h.eventually(async () => {
                 const n = await p.evaluate("document.querySelectorAll('.hf-chat-line').length");
                 assert.strictEqual(n, 6, `${width}: six lines fetched (got ${n})`);
@@ -222,6 +225,7 @@ const SEED = `(async () => {
             // slides in (is-new), and the full newest username stays inside the visible chat list despite wrapped text.
             chatPhase = 2;
             await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+            assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'production chat scheduled the next follow-up poll');
             await h.eventually(async () => {
                 const last = await p.evaluate("(() => { const l = [...document.querySelectorAll('.hf-chat-line')]; const n = l[l.length - 1]; return n ? { id: n.dataset.msgId, text: n.querySelector('.hf-chat-name').textContent, fresh: n.classList.contains('is-new'), count: l.length } : null; })()");
                 assert.ok(last && last.id === '107' && last.text === NEWEST_NAME, `${width}: the new line arrived (${JSON.stringify(last)})`);

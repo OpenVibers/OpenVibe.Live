@@ -166,7 +166,8 @@
             el('span', { class: 'cf-play', 'aria-hidden': 'true' }, icon('fa-play')));
         const body = el('div', { class: 'cf-body' }, spa(it.href, { class: 'cf-title', text: it.title }), meta(it));
         if (it.excerpt) body.append(el('p', { class: 'cf-excerpt', text: it.excerpt }));
-        return el('article', { class: 'cf-card cf-card--vod', 'data-ov-view': `media:vod:${it.id}` }, media, body);
+        const viewAttr = typeof ovViewsOptedOut === 'function' && ovViewsOptedOut() ? {} : { 'data-ov-view': `media:vod:${it.id}` };
+        return el('article', { class: 'cf-card cf-card--vod', ...viewAttr }, media, body);
     }
 
     function clipCard(it) {
@@ -194,7 +195,8 @@
             body.append(el('div', { class: 'cf-by' }, icon('fa-scissors'), ' Clipped by ', it.by.href ? spa(it.by.href, {}, bySpan) : bySpan));
         }
         if (it.excerpt) body.append(el('p', { class: 'cf-excerpt', text: it.excerpt }));
-        const card = el('article', { class: `cf-card cf-card--clip${it.ai ? ' cf-card--ai' : ''}`, 'data-ov-view': `media:clip:${it.id}` }, box, body);
+        const viewAttr = typeof ovViewsOptedOut === 'function' && ovViewsOptedOut() ? {} : { 'data-ov-view': `media:clip:${it.id}` };
+        const card = el('article', { class: `cf-card cf-card--clip${it.ai ? ' cf-card--ai' : ''}`, ...viewAttr }, box, body);
         if (video && S) S.clips.observe(video);
         return card;
     }

@@ -196,6 +196,14 @@ function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.res
         getStreamState: (id) => fx.broadcastState.streams.get(id),
         _getUserMediaWithTimeout: (c) => { calls.gum.push(c); calls.order.push('gum'); return gum(c); },
         _bcVideoLuma: luma,
+        // The page's own timers at a tenth of real scale: the picture verdict polls every 80ms
+        // against a 3s timeout, and every no-frames camera in the checks burns that whole timeout
+        // in real time. Scaled uniformly, ordering and margins (a track that frames at 150ms still
+        // beats the scaled 300ms timeout) are preserved; only the wall time goes.
+        setTimeout: (fn, ms, ...args) => setTimeout(fn, Math.max(1, Math.round((Number(ms) || 0) / 10)), ...args),
+        setInterval: (fn, ms, ...args) => setInterval(fn, Math.max(1, Math.round((Number(ms) || 0) / 10)), ...args),
+        clearTimeout,
+        clearInterval,
         MediaStream: FakeStream,
         Path2D: class { constructor() {} },
         console: { warn() {}, error() {}, log() {} },

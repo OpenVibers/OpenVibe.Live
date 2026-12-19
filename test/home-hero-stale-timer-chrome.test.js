@@ -8,6 +8,7 @@ const path = require('path');
 const h = require('openvibe-shared/browser-harness');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('home-hero-stale-timer-chrome: skipped (no Chrome)'); process.exit(0); }
 const crawl = require('./security-crawl');
+const { captureTimer, gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
 const SEED = `(async () => {
     const db = require('./server/db/database');
@@ -30,7 +31,7 @@ const SEED = `(async () => {
         const seeded = await crawl.seed(tmp, SEED, { NODE_ENV: 'test' });
         assert.ok(seeded && seeded.updatedAt, 'seeded a stale slogan batch');
         // Chrome must connect to its DevTools socket before LIVE_DRILL's outbound guards are installed.
-        browser = await h.launch({ tmpDir: browserTmp });
+        browser = await h.launch({ tmpDir: browserTmp, args: localChromeArgs });
         const srv = await crawl.boot(tmp);
         const hero = await srv.request('GET', '/api/home/hero', { timeoutMs: 15000 });
         assert.strictEqual(hero.status, 200, hero.text.slice(0, 300));
@@ -40,7 +41,11 @@ const SEED = `(async () => {
 
         const ctx = await browser.newContext();
         const p = await h.openPage(browser, ctx, { width: 1280, height: 900 });
-        await p.goto(`${srv.base}/`, { maxMs: 15000 });
+        // Capture the actual scheduled quip callback. The production timer and
+        // its guard still run; drive exactly one active tick instead of wall time.
+        await p.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+        await captureTimer(p, { kind: 'interval', name: 'rotateHeroCopy', period: 5000 });
+        await gotoReady(p, srv.base + '/');
         await h.eventually(async () => {
             const state = await p.evaluate(`(() => {
                 const t = document.getElementById('hero-slogan-timer');
@@ -61,6 +66,7 @@ const SEED = `(async () => {
         assert.ok(before.height > 0, 'the silent timer slot still holds its layout');
         assert.strictEqual(before.text, '', 'no stale copy or placeholder sits in the hidden timer');
         // The old slogans keep rotating while the timer is hidden (quips rotate every 5 s).
+        assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'the real 5 s quip rotation was scheduled');
         await h.eventually(async () => {
             const now = await p.evaluate("document.getElementById('hero-quip').textContent");
             assert.notStrictEqual(now, before.quip, 'the old slogans keep rotating');

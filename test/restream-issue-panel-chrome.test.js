@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const h = require('openvibe-shared/browser-harness');
+const { captureTimer, gotoReady } = require('./helpers/chrome-ready');
 const issues = require('../server/streaming/restream-issues');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('restream-issue-panel-chrome: skipped (no Chrome)'); process.exit(0); }
@@ -57,7 +58,7 @@ async function api(url, opts) {
     if (url === '/restream/status') {
         polls++;
         return { statuses: { 901: [
-            { destId: 22, status: 'error', issue: connection, nextRestartAt: retryAt },
+            { destId: 22, status: 'error', issue: connection, nextRestartAt: retryAt - (polls - 1) * 5000 },
             { destId: 24, status: 'failed', issue: relinkIssue }
         ] } };
     }
@@ -92,7 +93,8 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
         for (const width of [390, 1280]) {
             const ctx = await browser.newContext();
             const p = await h.openPage(browser, ctx, { width, height: 900 });
-            await p.goto('http://127.0.0.1:' + server.address().port);
+            await captureTimer(p, { kind: 'interval', name: 'pollRestreamStatus', period: 5000 });
+            await gotoReady(p, 'http://127.0.0.1:' + server.address().port + '/');
             const edit = '#bc-restream-control [data-dest="22"] [data-ovri="edit"]';
             const retry = '#bc-restream-control [data-dest="23"] [data-ovri="retry"]';
             const relink = '#bc-restream-control [data-dest="24"] [data-ovri="relink"]';
@@ -105,6 +107,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             // Once the real five-second interval runs, the fixture's fresh retry time changes the
             // countdown HTML; the code must put focus back on the same action even after replacement.
             await p.evaluate('window.userFocusedAtPoll = polls');
+            assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'the real 5 s restream poll was scheduled');
             await h.eventually(async () => {
                 assert.ok(await p.evaluate('polls > userFocusedAtPoll'));
                 assert.ok(await p.evaluate(q(edit) + ' !== firstAction'), 'the countdown update really replaced the action node');

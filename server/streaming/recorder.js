@@ -24,6 +24,17 @@ const utcTimeline = require('../media-proxy/utc-timeline');
 
 const WEBRTC_PROTOCOLS = new Set(['webrtc', 'browser', 'screen', 'whip']);
 
+/** A timing override from the environment, or its default when the value is not a whole number
+ * of milliseconds within bounds (1..default): a negative/zero/NaN override would expire every
+ * wait at once (late camera/mic tracks missed) or erase the retry cooldown; a fractional one
+ * is reduced by Node timers to 1ms with the same effect; and an oversized one stretches a
+ * single poll/probe past the wait it serves. Anything outside whole milliseconds in bounds
+ * falls back to the default instead of being honoured. */
+function envPositiveMs(value, fallback) {
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0 && n <= fallback ? n : fallback;
+}
+
 class StreamRecorder {
     constructor() {
         /**
@@ -134,7 +145,7 @@ class StreamRecorder {
                     if (target?.state !== 'sending') continue;
                     webrtcSFU.closeProducerProbes(samples);
                     await this._replaceWithRecoveredTrack(streamId, rec, kind, target);
-                    retryAt = Date.now() + 3000;   // a failed provisional ingest must not spawn Media shells every poll
+                    retryAt = Date.now() + StreamRecorder.SENDING_RETRY_MS;   // a failed provisional ingest must not spawn Media shells every poll
                     return;
                 }
             } finally { busy = false; }
@@ -346,13 +357,17 @@ class StreamRecorder {
         try { require('./broadcast-server').notifyBroadcaster(streamId, msg); } catch { /* the recording matters more than the notice */ }
     }
 
-    static get AUDIO_WAIT_MS() { return Number(process.env.VOD_AUDIO_WAIT_MS) || 5000; }
+    static get AUDIO_WAIT_MS() { return envPositiveMs(process.env.VOD_AUDIO_WAIT_MS, 5000); }
     // How long a recording waits for the camera before it records the sound alone (it rolls to a part with the picture
     // when the camera arrives). Was 60 s with no fallback, so a stream whose camera never arrived had no VOD at all.
-    static get VIDEO_WAIT_MS() { return Number(process.env.VOD_VIDEO_WAIT_MS) || 20000; }
+    static get VIDEO_WAIT_MS() { return envPositiveMs(process.env.VOD_VIDEO_WAIT_MS, 20000); }
     /** How often a WebRTC recording asks the broadcaster for a keyframe (webrtc-sfu.js createPlainConsumer); 0 turns it off. */
     /** How often a recording that lacks a picture or sound looks for a producer of that kind that started sending. */
-    static get SENDING_WATCH_MS() { return 500; }
+    static get SENDING_WATCH_MS() { return envPositiveMs(process.env.VOD_SENDING_WATCH_MS, 500); }
+    /** After a failed provisional ingest from the watch, how long before it tries again (no Media shells every poll). */
+    static get SENDING_RETRY_MS() { return envPositiveMs(process.env.VOD_SENDING_RETRY_MS, 3000); }
+    /** How often a starting recording re-checks whether a producer has started sending. */
+    static get MEDIA_POLL_MS() { return envPositiveMs(process.env.VOD_MEDIA_POLL_MS, 150); }
     static get KEYFRAME_SEC() { const v = process.env.VOD_KEYFRAME_SEC; const n = Number(v); return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : 4; }
     static get DISK_RETRY_DELAY_MS() { return 5 * 60 * 1000; }
     static get DISK_RETRY_MAX() { return 12; } // ≈ 1 h of a still-live stream
@@ -454,7 +469,10 @@ class StreamRecorder {
                 if (newest && stillSending(newest)) return newest;
                 const older = list.find(stillSending) || null;
                 if (Date.now() >= deadline) return older;
-                await new Promise((resolve) => { const t = setTimeout(resolve, 150); if (t.unref) t.unref(); });
+                // Cap the poll at the time left: a long poll must not outlast the wait it serves
+                // (the deadline check above runs on the next loop, so an uncapped sleep would
+                // overshoot the caller's timeout by up to a whole poll).
+                await new Promise((resolve) => { const t = setTimeout(resolve, Math.min(StreamRecorder.MEDIA_POLL_MS, Math.max(0, deadline - Date.now()))); if (t.unref) t.unref(); });
             }
         } finally {
             if (!sharedSamples) webrtcSFU.closeProducerProbes(samples);

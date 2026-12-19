@@ -13,8 +13,12 @@ const { subscribeInboundMediaPayload } = require('./rtp-trace');
 
 // Bound probing rather than tracing a padding-only producer for a whole broadcast. A persistent watch (late
 // track) may retry after a quiet interval; ordinary start waits close every probe as soon as they finish.
-const RTP_PROBE_MS = 5000;
-const RTP_PROBE_REST_MS = 1000;
+// Whole-millisecond overrides within bounds only (see recorder.js envPositiveMs): a zero,
+// negative or fractional probe window would expire every late track's observation at once
+// (Node timers reduce sub-1ms/fractional delays to 1ms) and lose it from the VOD.
+const envProbeMs = (value, fallback) => { const n = Number(value); return Number.isInteger(n) && n > 0 && n <= fallback ? n : fallback; };
+const RTP_PROBE_MS = envProbeMs(process.env.WEBRTC_RTP_PROBE_MS, 5000);
+const RTP_PROBE_REST_MS = envProbeMs(process.env.WEBRTC_RTP_PROBE_REST_MS, 1000);
 
 const DEBUG_MEDIA = process.env.LIVE_DEBUG_MEDIA === '1';   // per-request keyframe lines (off: one line per failure only)
 

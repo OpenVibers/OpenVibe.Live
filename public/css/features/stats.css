@@ -72,6 +72,11 @@
 .sn-area { fill: color-mix(in srgb, var(--accent) 10%, transparent); }
 .sn-marks .sn-line:not(.sn-line--context) { stroke-dasharray: 4000; stroke-dashoffset: 4000; animation: snDraw 900ms var(--ov-ease-out, cubic-bezier(0.3, 0.7, 0.2, 1)) forwards; }
 .sn-dot { fill: var(--accent); stroke: var(--bg-card); stroke-width: 2; }
+.sn-pace-line, .sn-pace-bar, .sn-pace-dot { stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.sn-pace-line, .sn-pace-bar { fill: none; stroke-dasharray: 4 3; }
+.sn-pace-dot { fill: var(--bg-card); stroke-width: 2; }
+.sn-bar--actual { opacity: .55; }
+.sn-pace-note { margin: 4px 0 0; color: var(--text-secondary); font-size: .75rem; }
 .sn-cross { stroke: color-mix(in srgb, var(--text-primary) 35%, transparent); stroke-width: 1; shape-rendering: crispEdges; pointer-events: none; }
 .sn-legend { display: flex; gap: 14px; justify-content: flex-end; font-size: .75rem; color: var(--text-secondary); padding: 2px 4px 0; }
 .sn-legend-item { display: inline-flex; align-items: center; gap: 6px; }
@@ -126,5 +131,6 @@
 html[data-ov-motion=off] .sn-overlay,html[data-ov-motion=off] .sn-dialog,html[data-ov-motion=off] .sn-bar,html[data-ov-motion=off] .sn-marks .sn-line{stroke-dashoffset: 0}
 @media (forced-colors: active) {
     .sn-bar, .sn-dot { fill: CanvasText; }
-    .sn-line { stroke: CanvasText; }
+    .sn-line, .sn-pace-line, .sn-pace-bar, .sn-pace-dot { stroke: CanvasText; }
+    .sn-pace-dot { fill: Canvas; }
 }
