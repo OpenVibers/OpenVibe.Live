@@ -222,6 +222,21 @@ console.warn = () => {};
     const evs = await hist.healthForStream(sid);
     assert.deepStrictEqual(evs.map((e) => e.kind), ['reconnect', 'device']);
     assert.ok(evs.every((e) => Number.isFinite(e.at) && e.at >= 0));
+    const originalAll = db.all;
+    try {
+        db.all = async () => { throw new Error('history db down'); };
+        const failedEvents = await hist.healthForStream(sid);
+        assert.strictEqual(failedEvents.complete, false, 'failed reads are incomplete');
+        await assert.rejects(() => hist.healthForStream(sid, { strict: true }), /history db down/);
+        const failedHistory = await hist.forStream(sid);
+        assert.strictEqual(failedHistory.complete, false, 'failed mixed reads are incomplete');
+        await assert.rejects(() => hist.forStream(sid, { strict: true }), /history db down/);
+        db.all = async (sql) => Array.from({ length: /LIMIT 2001/.test(sql) ? 2001 : 5001 }, (_, i) => ({ kind: 'shape', at_sec: i, end_sec: null, vod_id: null, detail: '{\"width\":1280,\"height\":720}' }));
+        const cappedEvents = await hist.healthForStream(sid);
+        assert.strictEqual(cappedEvents.length, 2000); assert.strictEqual(cappedEvents.complete, false, 'capped health rows are incomplete');
+        const cappedHistory = await hist.forStream(sid);
+        assert.strictEqual(cappedHistory.shapes.length, 5000); assert.strictEqual(cappedHistory.complete, false, 'capped mixed rows are incomplete');
+    } finally { db.all = originalAll; }
     const sum = health.summarize({ id: sid, started_at: new Date(start).toISOString() }, { events: evs });
     assert.strictEqual(sum.lines[0], 'Dropped 1 time, all on mobile data · longest gap 25 s');
     assert.ok(sum.lines.some((l) => /^Switched phone → desktop/.test(l)));

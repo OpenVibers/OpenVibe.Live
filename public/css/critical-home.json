@@ -102,6 +102,8 @@
   ".home-topics[hidden]",
   ".section-header:has(+ #stream-grid-live:not(:has(.stream-card:not(.is-featured))):has(.stream-card))",
   ".section-kicker",
+  ".hero-rotate",
+  ".hero-rotate-wrap",
   ".hero-net",
   ".hero-net a",
   ".hero-net b",

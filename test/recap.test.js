@@ -31,7 +31,12 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
     const media = require('../server/media-client');
     const listVods = media.listVods;
     media.listVods = async () => ({ vods: [{ id: 77, watch_id: 'dQw4w9WgXcQ', status: 'ready', duration_seconds: 3600, thumbnail_url: null }] });
-    const r = await recap.buildRecap(sid);
+    const streamHistory = require('../server/streaming/stream-history');
+    const forStream = streamHistory.forStream, healthForStream = streamHistory.healthForStream;
+    streamHistory.forStream = async () => ({ complete: true, reconnects: [], shapes: [], parts: [{ at: 0, end: 150 }, { at: 180, end: 260, why: 'a network reconnect' }] });
+    streamHistory.healthForStream = async () => { const a = []; Object.defineProperty(a, 'complete', { value: true }); return a; };
+    let r;
+    try { r = await recap.buildRecap(sid); } finally { streamHistory.forStream = forStream; streamHistory.healthForStream = healthForStream; }
     media.listVods = listVods;
     assert.strictEqual(r.vod.watch_id, 'dQw4w9WgXcQ', 'the recap keeps the watch id Media minted');
     assert.ok(r && r.write && r.write.headline, 'has a write-up');
@@ -46,6 +51,17 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
     assert.deepStrictEqual(r.love.top_tipper, { username: 'fan1', display_name: 'Fan1', total: 5 });
     assert.deepStrictEqual(r.takes, [{ title: 'The iron with rizz', text: 'my soldering iron has more rizz than your whole setup', en: null, sec: 1200, vod_id: 77, topic: 'Soldering irons', slug: 'soldering-irons' }], 'the Rundown\'s takes, never a hidden one');
     assert.deepStrictEqual(r.mic, [], 'the Arena\'s mic lines are gone (kept empty for the previous release\'s open tabs)');
+    assert.deepStrictEqual(r.health, { count: 1, total_s: 30, longest_s: 30, causes: { restart: 0, network: 1, away: 0, source: 0, transport: 0, unknown: 0 } }, 'the recap carries aggregate interruption health');
+    const emptyHealth = () => { const a = []; Object.defineProperty(a, 'complete', { value: true }); return a; };
+    streamHistory.forStream = async () => { throw new Error('history unavailable'); };
+    streamHistory.healthForStream = async () => emptyHealth();
+    assert.strictEqual((await recap.gather(sid)).health, null, 'a failed history read is not stored as zero interruptions');
+    streamHistory.forStream = async () => ({ complete: false, reconnects: [], shapes: [], parts: [] });
+    assert.strictEqual((await recap.gather(sid)).health, null, 'a truncated mixed history is incomplete');
+    streamHistory.forStream = async () => ({ complete: true, reconnects: [], shapes: [], parts: [] });
+    streamHistory.healthForStream = async () => { const a = []; Object.defineProperty(a, 'complete', { value: false }); return a; };
+    assert.strictEqual((await recap.gather(sid)).health, null, 'a truncated health history is incomplete');
+    streamHistory.forStream = forStream; streamHistory.healthForStream = healthForStream;
     assert.ok(r.write.tags.includes('on the Rundown'));
     assert.strictEqual(r.viewers.curve.length, 12);
     assert.ok(r.chat.busiest_n === 14, 'busiest 5-min window from snapshots');

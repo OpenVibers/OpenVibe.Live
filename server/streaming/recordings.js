@@ -146,9 +146,9 @@ function toStreamTime(parts, recSec) {
 }
 
 /** Media's recording parts (ms) as Live answers them (s), each with its stream offset (Media's, else the history's). */
-async function presentParts(rec) {
+async function presentParts(rec, opts) {
     const parts = (rec && Array.isArray(rec.parts) ? rec.parts : []);
-    const offsets = await history.vodOffsets(parts.map((p) => p.vod_id));
+    const offsets = await history.vodOffsets(parts.map((p) => p.vod_id), opts);
     return parts.map((p) => ({
         vod_id: Number(p.vod_id), start_sec: Number(p.start_ms) / 1000, duration_sec: Number(p.duration_ms) / 1000,
         gap_before_sec: Number(p.gap_before_ms || 0) / 1000,
