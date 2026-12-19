@@ -23,7 +23,7 @@
  * POST   /api/streams/:id/follow         - Follow/unfollow streamer
  */
 const express = require('express');
-const { takeViews, viewTotal } = require('../media-proxy/views-shape');
+const { takeViews, viewTotal, publicCounts } = require('../media-proxy/views-shape');
 const db = require('../db/database');
 const contentLabels = require('../labels');
 const { can, isOwner: isSiteOwner } = require('../auth/permissions');
@@ -1354,6 +1354,19 @@ router.get('/', optionalAuth, async (req, res) => {
                 ...(stageLive ? { stage_live: stageLive } : {}),
             });
         }));
+        // The one view store's public numbers for the live cards (Media, GET /api/v1/views/counts), the same
+        // refs and counts the channel page and player use; real numbers never appear on this public list.
+        try {
+            const mc = require('../media-client');
+            const countsByRef = {};
+            for (let i = 0; i < enriched.length; i += 50) {
+                Object.assign(countsByRef, await mc.viewCounts(enriched.slice(i, i + 50).map((x) => ({ service: 'live', kind: 'stream', id: String(x.id) }))));
+            }
+            for (const stream of enriched) {
+                const c = countsByRef[`live:stream:${stream.id}`];
+                stream.counts = c ? publicCounts(c) : null;
+            }
+        } catch { /* a card without a count */ }
         // Agent streams are their own row (the design's "Agents live", after people's streams). They are never in
         // `streams`: an agent's screen is not a person's channel going live.
         let agents = [];

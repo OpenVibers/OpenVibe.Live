@@ -588,10 +588,11 @@
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
         const inferred = s.ai_category && s.ai_category === s.category;
         const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
+        const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
         st.lastData = d;
         st.el.innerHTML = `
-            <div class="hf" data-stream-id="${escText(s.id)}"${labelAttr}>
+            <div class="hf" data-stream-id="${escText(s.id)}"${viewAttr}${labelAttr}>
                 <div class="hf-media">
                     ${s.thumbnail_url ? `<div class="hf-poster" style="background-image:url('${escText(s.thumbnail_url)}')"></div>` : ''}
                     <a class="hf-media-link"></a>

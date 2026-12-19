@@ -1036,7 +1036,10 @@ function cardViews(it) {
 }
 function ovViewAttr(kind, id) {
     const n = String(id == null ? '' : id);
-    return (kind === 'clip' || kind === 'vod') && /^\d{1,15}$/.test(n) ? ` data-ov-view="media:${kind}:${n}"` : '';
+    if (!/^\d{1,15}$/.test(n)) return '';
+    if (kind === 'clip' || kind === 'vod') return ` data-ov-view="media:${kind}:${n}"`;
+    if (kind === 'stream') return ` data-ov-view="live:stream:${n}"`;
+    return '';
 }
 // OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
 // with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).

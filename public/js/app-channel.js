@@ -1106,11 +1106,13 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // The wallet pill shows this channel's points once they are known (Shared 4.212.0, `purse.streamer`): the
         // channel-points ledger keys a streamer by the owner's numeric user id, ch.user_id, and only now is it here.
         if (ch && currentChannelUsername === username && window.LiveNav) window.LiveNav.setStreamer(ch.user_id);
-        // One channel page view counts as one open (Task 14, 12-16); OpenVibeViews arrives with the shared navbar.
+        // One channel page view counts as one open (Task 14, 12-16); the ref uses the canonical channel name (lower
+        // case), so /@Alice and /@alice are one channel item; OpenVibeViews arrives with the shared navbar.
+        const channelViewId = String((ch && ch.username) || username).toLowerCase();
         if (isNewChannel && typeof whenOpenVibeViews === 'function') {
             whenOpenVibeViews(function (ov) {
                 if (currentChannelUsername !== username) return;
-                try { ov.open({ service: 'live', kind: 'channel', id: username }); } catch (e) { /* counting is optional */ }
+                try { ov.open({ service: 'live', kind: 'channel', id: channelViewId }); } catch (e) { /* counting is optional */ }
             });
         }
         { const page = document.getElementById('page-channel'); if (page) page.classList.add('ch-data'); if (page && !page.classList.contains('ch-ready')) _channelReadyTimer = setTimeout(_channelReady, 2500); }

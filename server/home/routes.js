@@ -312,6 +312,11 @@ router.get('/featured', async (req, res) => {
         const pick = live[idx];
         const { publicStream } = require('../web/serializers');
         const stream = publicStream(pick);
+        // The featured live card's public views (the same live:stream ref as the grid and player; never real numbers).
+        try {
+            const c = (await require('../media-client').viewCounts([{ service: 'live', kind: 'stream', id: String(pick.id) }]))[`live:stream:${pick.id}`];
+            stream.counts = c ? require('../media-proxy/views-shape').publicCounts(c) : null;
+        } catch { stream.counts = null; }
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
         if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
         else if (pick.protocol === 'jsmpeg') {
