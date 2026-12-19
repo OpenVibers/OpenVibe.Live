@@ -29,7 +29,29 @@ const seenOpts = { vod: [], clip: [] };
     const media = require('../server/media-client');
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     let vodDown = false;
-    media.getVod = async (id, opts) => { seenOpts.vod.push(opts); if (vodDown) throw new Error('Media is down'); if (Number(id) !== 300) throw notFound('VOD'); return { ...vodBacking }; };
+    let slowPart = false;
+    let sketchFresh = null;
+    let onPartRead = null;
+    let partReadAborted = false;
+    media.getVod = async (id, opts) => {
+        seenOpts.vod.push(opts);
+        if (vodDown) throw new Error('Media is down');
+        if (Number(id) === 301) {
+            if (onPartRead) await onPartRead();
+            if (slowPart && opts?.signal) await new Promise((resolve, reject) => {
+                const timer = setTimeout(resolve, 3000);
+                opts.signal.addEventListener('abort', () => {
+                    partReadAborted = true;
+                    clearTimeout(timer);
+                    reject(new Error('aborted'));
+                }, { once: true });
+            });
+            return { id: 301, stream_id: 910, duration_seconds: 60, content_revision: 'b'.repeat(64) };
+        }
+        if (Number(id) !== 300) throw notFound('VOD');
+        const payload = structuredClone(vodBacking);
+        return sketchFresh && opts?.signal ? sketchFresh(payload) : payload;
+    };
     media.getClip = async (id, opts) => { seenOpts.clip.push(opts); if (Number(id) !== 400) throw notFound('Clip'); return { ...clipBacking }; };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
@@ -166,15 +188,107 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(r.status, 200, 'without the own share row the fresh public episode serves again');
     // Failed local lookup (06:42): with the noted-visibility table gone, the normal
     // read fails closed to private for a guest instead of widening to public.
-    await db.run('ALTER TABLE rundown_visibility RENAME TO rundown_visibility_bak');
+    // DDL fault injection uses the owner helper, not the real PG runtime role.
+    await globalThis.__ovLiveDdl('ALTER TABLE rundown_visibility RENAME TO rundown_visibility_bak');
     try {
         r = await get(`/api/rundown/e/${epStream}`, '203.0.113.20');
         assert.ok(r.status !== 200 && !r.headers['x-ov-fresh-read'], `a failed local visibility lookup never certifies public (got ${r.status})`);
     } finally {
-        await db.run('ALTER TABLE rundown_visibility_bak RENAME TO rundown_visibility');
+        await globalThis.__ovLiveDdl('ALTER TABLE rundown_visibility_bak RENAME TO rundown_visibility');
     }
     r = await get(`/api/rundown/e/${epStream}`, '203.0.113.21');
     assert.strictEqual(r.status, 200, 'the episode serves again once the lookup works');
+
+    // Caption-source stamp (13:41): short-circuit, fresh authority, deadline.
+    const readsBefore = seenOpts.vod.length;
+    r = await get('/api/vods/300', '203.0.113.30');
+    assert.strictEqual(r.status, 200);
+    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'no primary revision on the presented read: no stamp');
+    assert.strictEqual(seenOpts.vod.length, readsBefore + 1, 'no fresh stamp reads are spent without primary proof');
+    vodBacking.content_revision = 'a'.repeat(64);
+    // Media's detail never carries stream_started_at: the presented vod gains it
+    // from Live's stream row, exactly as production overlays it (13:50/14:00).
+    vodBacking.stream_id = 910;
+    await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (910, 3, 'stamp stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')");
+    r = await get('/api/vods/300', '203.0.113.31');
+    assert.match(JSON.parse(r.body).vod.source_revision || '', /^[0-9a-f]{64}$/, 'a complete bare VOD stamps from the fresh authority read');
+    assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the stamp read the primary fresh, never the cached copy');
+    // A changed snapshot (fresh primary revision moved since the presented read) withholds.
+    sketchFresh = (v) => ({ ...v, content_revision: 'c'.repeat(64) });
+    r = await get('/api/vods/300', '203.0.113.33');
+    assert.strictEqual(r.status, 200);
+    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a snapshot that changed mid-read stamps nothing');
+    sketchFresh = (v) => ({ ...v, duration_seconds: 61 });
+    r = await get('/api/vods/300', '203.0.113.34');
+    assert.strictEqual(r.status, 200);
+    assert.ok(!('source_revision' in JSON.parse(r.body).vod), 'a duration that moved since the presented read stamps nothing');
+    sketchFresh = null;
+    // Real Media shape: geometry in ms, readiness through the master URL, and
+    // absent raw offsets for older parts. Live resolves those from stream_history.
+    const joined = { id: 'med_REC300', vod_id: 300, duration_ms: 120000,
+        hls_url: 'https://openvibe.media/o/med_REC300/master.m3u8?signature=initial',
+        parts: [
+            { vod_id: 300, start_ms: 0, duration_ms: 60000, stream_offset_ms: 0, gap_before_ms: 0 },
+            { vod_id: 301, start_ms: 60000, duration_ms: 60000, gap_before_ms: 0 },
+        ] };
+    await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (910, 'part', 60, 120, 301)");
+    async function stamp(suffix) {
+        const response = await get('/api/vods/300', '203.0.113.' + suffix);
+        assert.strictEqual(response.status, 200, 'stamp refusal must not make the VOD unavailable');
+        return JSON.parse(response.body).vod;
+    }
+    sketchFresh = (v) => ({ ...v, recording: joined });
+    assert.strictEqual((await stamp(35)).source_revision, undefined,
+        'joining a standalone response before the fresh proof withholds that now-bare presentation');
+    sketchFresh = null;
+    vodBacking.recording = structuredClone(joined);
+    const original = await stamp(36);
+    assert.strictEqual(original.recording.joined, true, 'the fixture presents the actual ready HLS master');
+    assert.strictEqual(original.part_duration_seconds, 60, 'fresh Media reports the physical primary duration');
+    assert.strictEqual(original.duration_seconds, 120, 'Live projects the full joined duration');
+    assert.strictEqual(original.recording.parts[1].stream_offset_sec, 60, 'Live history fills the omitted Media offset');
+    assert.match(original.source_revision || '', /^[0-9a-f]{64}$/, 'complete joined source using the history fallback stamps');
+    sketchFresh = (v) => ({ ...v, recording: { ...v.recording, hls_url: v.recording.hls_url.replace('initial', 'new-url-token') } });
+    assert.strictEqual((await stamp(37)).source_revision, original.source_revision,
+        'an equivalent ready master with a regenerated signature keeps its stamp');
+    sketchFresh = (v) => ({ ...v, recording: { ...v.recording, hls_url: null } });
+    assert.strictEqual((await stamp(38)).source_revision, undefined, 'losing the master changes the primary playback mode');
+    sketchFresh = (v) => ({ ...v, recording: { ...v.recording, vod_id: 301 } });
+    assert.strictEqual((await stamp(39)).source_revision, undefined, 'changing the primary changes what this VOD plays');
+    sketchFresh = (v) => ({ ...v, recording: null });
+    assert.strictEqual((await stamp(40)).source_revision, undefined, 'detaching a joined response withholds its prior presentation');
+    sketchFresh = null;
+    onPartRead = async () => {
+        vodBacking.recording.parts[1].stream_offset_ms = 61000;
+    };
+    assert.strictEqual((await stamp(41)).source_revision, undefined,
+        'a changed Media map during the part read is caught by the closing primary read');
+    onPartRead = null;
+    delete vodBacking.recording.parts[1].stream_offset_ms;
+    onPartRead = async () => {
+        await db.run("UPDATE stream_history SET at_sec = 61 WHERE stream_id = 910 AND kind = 'part' AND vod_id = 301");
+    };
+    assert.strictEqual((await stamp(42)).source_revision, undefined,
+        'a changed Live history fallback during the part read also invalidates the proof');
+    onPartRead = null;
+    const after = await stamp(43);
+    assert.match(after.source_revision || '', /^[0-9a-f]{64}$/, 'a later stable read stamps the real current plan');
+    assert.notStrictEqual(after.source_revision, original.source_revision, 'the retime produces another revision');
+    const viewsBeforeFreshStamp = await views('vod', 300);
+    r = await get('/api/vods/300?fresh=1', '203.0.113.44');
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(JSON.parse(r.body).vod.source_revision, after.source_revision);
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1');
+    assert.strictEqual(r.headers['cache-control'], 'no-store');
+    assert.strictEqual(await views('vod', 300), viewsBeforeFreshStamp, 'fresh proof still records no views');
+
+    slowPart = true;
+    const t0 = Date.now();
+    assert.strictEqual((await stamp(45)).source_revision, undefined, 'a timed-out stamp is not half-proven');
+    const elapsed = Date.now() - t0;
+    assert.ok(partReadAborted && elapsed < 2900, `the stamp cancels the slow part (took ${elapsed}ms)`);
+    slowPart = false;
+    delete vodBacking.recording;
 
     server.close();
     console.log('vod-detail-fresh-read: authority reads bypass the shared cache, record no view, visibility unchanged');

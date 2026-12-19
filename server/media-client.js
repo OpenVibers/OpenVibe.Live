@@ -502,6 +502,20 @@ async function signedMediaUrl(kind, id, ttlS = 3600, opts = {}) {
     return await request('GET', `/${kind === 'clip' ? 'clips' : 'vods'}/${id}/signed-url`, { query: { ttl: ttlS }, ...opts });
 }
 
+/** GET /objects/:id/download → { url, expires_at, public }: the object's own signed
+ * (or public) address -- bound to the immutable object id, never to a mutable
+ * clip/vod id. For byte sources whose identity must pin (generation proofs). */
+async function signedObjectUrl(objectId, ttlS = 3600, opts = {}) {
+    // format=json keeps Media from 302-redirecting (its JSON client cannot use a
+    // redirect), and a PRIVATE object's answer carries the signed /o/:id URL.
+    // A PUBLIC object's answer names the mutable legacy /c/:id URL -- never a
+    // byte-pinned source -- so it is replaced with the unsigned public OBJECT
+    // address, which names the immutable object id either way.
+    const out = await request('GET', `/objects/${encodeURIComponent(objectId)}/download`, { query: { ttl: ttlS, format: 'json' }, ...opts, base: API_V2_BASE });
+    if (out && out.public === false && out.url) return out;
+    return { url: publicUrl(`/o/${encodeURIComponent(objectId)}`), expires_at: null, public: true };
+}
+
 /**
  * GET /vods?limit&offset (+ pass-through filters like username/user_id/stream_id). Media lists a stream recorded in parts
  * once, by its first part, which names the recording; `whole: true` (lists people see) gives that card the whole
@@ -809,7 +823,7 @@ function actingUserFrom(req) {
 }
 
 module.exports = {
-    signedMediaUrl,
+    signedMediaUrl, signedObjectUrl,
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
     MediaApiError,
     request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,

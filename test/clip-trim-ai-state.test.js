@@ -48,39 +48,47 @@ const eventId = () => { const A = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; let s = ''
     const outcomes = require('../server/media-proxy/outcomes');
     const ready = async (data) => { await outcomes.handle({ event: 'clip.ready', data: { user_id: 7, ...data }, eventId: eventId() }); };
     const state = async (id) => await db.getClipAiState(id);
+    const attempt = (row) => Number(row.transcript_attempts) || 0;
+    const key = (clipId, generation) => `live.media.analyze:clip:${clipId}:${generation}`;
 
     // ── A new clip: its window is recorded and it is analysed ──
     await ready({ id: 501, start_time: 5, end_time: 20 });
     await settle();
     let s = await state(501);
-    assert.deepStrictEqual([s.ai_window, s.ai_overview, Number(s.transcript_attempts) || 0], ['5.0-20.0', 'Overview 1.', 0]);
+    assert.deepStrictEqual([s.ai_window, s.ai_overview], ['5.0-20.0', 'Overview 1.']);
+    const firstAttempt = attempt(s);
     assert.ok(s.ai_transcript_json && JSON.parse(s.ai_transcript_json)[0].text === 'Line 1.');
-    assert.strictEqual(keys[0], 'live.media.analyze:clip:501:0');
+    assert.strictEqual(keys[0], key(501, firstAttempt));
 
     // ── clip.ready again with the same window (a re-cut of the same footage): nothing is cleared ──
     await ready({ id: 501, start_time: 5, end_time: 20.04 });
     await settle();
     s = await state(501);
-    assert.deepStrictEqual([s.ai_window, s.ai_overview], ['5.0-20.0', 'Overview 1.'], 'the same window keeps the overview');
+    assert.deepStrictEqual([s.ai_window, s.ai_overview, attempt(s)], ['5.0-20.0', 'Overview 1.', firstAttempt], 'the same window keeps the overview and attempt');
+    assert.ok(keys.every((runKey) => runKey === keys[0]), 'the same window does not mint a new key');
 
     // ── Trimmed to 8-14 s: the old window's overview and transcript go, and the analysis is a new run ──
     const g = hold();
     await ready({ id: 501, start_time: 8, end_time: 14 });
     s = await state(501);
     assert.deepStrictEqual([s.ai_window, s.ai_overview, s.ai_overview_short, s.ai_transcript_json], ['8.0-14.0', null, null, null], 'cleared');
-    assert.strictEqual(Number(s.transcript_attempts), 1, 'the attempt moved on');
+    assert.ok(attempt(s) > firstAttempt, 'the trim invalidated the first attempt');
     g.release(); gate = null;
     await settle();
     s = await state(501);
-    assert.strictEqual(keys[keys.length - 1], 'live.media.analyze:clip:501:1', 'a key the first run never had');
+    assert.ok(attempt(s) > firstAttempt, 'the trimmed generation has a later attempt');
+    assert.strictEqual(keys.at(-1), key(501, attempt(s)), 'a key the first run never had');
     assert.strictEqual(s.ai_overview, `Overview ${keys.length}.`, 'the trimmed clip\'s own overview');
     assert.strictEqual(JSON.parse(s.ai_transcript_json)[0].text, `Line ${keys.length}.`);
 
     // ── An analysis of the old window still running when the trim lands stores nothing ──
     const g2 = hold();
+    const before502 = keys.length;
     await ready({ id: 502, start_time: 0, end_time: 10 });
     const stale = analyses.slice();
-    await until(() => keys[keys.length - 1] === 'live.media.analyze:clip:502:0', 'the first analysis is running');
+    await until(() => keys.length > before502, 'the first analysis is running');
+    const staleAttempt = attempt(await state(502));
+    assert.strictEqual(keys[before502], key(502, staleAttempt));
     await ready({ id: 502, start_time: 2, end_time: 6 });   // its own analysis waits (one per clip at a time)
     g2.release(); gate = null;
     await Promise.all(stale); await settle();
@@ -89,7 +97,8 @@ const eventId = () => { const A = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; let s = ''
         'the old window\'s result is dropped and the clip waits for its own analysis');
     await remote.analyze('clip', { id: 502, user_id: 7 });   // the backfill's next tick
     s = await state(502);
-    assert.strictEqual(keys[keys.length - 1], 'live.media.analyze:clip:502:1');
+    assert.ok(attempt(s) > staleAttempt, 'the replacement cannot rejoin the stale analysis');
+    assert.strictEqual(keys.at(-1), key(502, attempt(s)));
     assert.strictEqual(s.ai_overview, `Overview ${keys.length}.`);
 
     // ── A clip from before the window was recorded: its next clip.ready records it and keeps what it has ──
