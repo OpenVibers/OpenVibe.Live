@@ -112,7 +112,11 @@ const OWNER = 'usr_01J0000000000000000000000B';
 
     // Source proof missed: the next part may play, but cannot receive an inherited or fresh ID yet.
     await end(expired, 'ended', 'end_requested');
-    const awaiting = await start('rtmp');
+    // Use one ordered source clock for this delayed-proof sequence. Local projection
+    // deliberately still stops 'awaiting' at receipt time, after the successor started.
+    const chainTime = Date.now();
+    const sqlAt = (back) => new Date(chainTime - back).toISOString().replace('T', ' ').slice(0, 19);
+    const awaiting = await start('rtmp', sqlAt(120000));
     await db.endStream(awaiting.id);  // slot replacement can stop the row before the owner outcome arrives
     const awaitingRow = await db.getStreamById(awaiting.id);
     assert.equal(awaitingRow.end_reason, null);
@@ -129,7 +133,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
     assert.equal(await mirror.reconcileOnce(), 0);
     assert.equal((await mirror.sessionForStream(awaiting.id)).state, 'detached');
     assert.equal((await db.getStreamById(awaiting.id)).is_live, 0, 'an unproved outcome cannot revive the swept stream');
-    const pending = await start('webrtc');
+    const pending = await start('webrtc', sqlAt(90000));
     assert.equal((await db.getStreamById(pending.id)).is_live, 1, 'playback is available while identity is deferred');
     assert.equal((await db.getStreamById(pending.id)).broadcast_id, null);
     assert.equal((await db.getStreamById(pending.id)).broadcast_announced_at, null);
@@ -153,7 +157,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
         }
         throw new Error('current part did not announce after verified terminal outcome');
     }
-    reports.set(awaiting.sessionId, { state: 'ended', revision: 4, end_reason: 'end_requested', ended_at: new Date().toISOString() });
+    reports.set(awaiting.sessionId, { state: 'ended', revision: 4, end_reason: 'end_requested', ended_at: toIso(sqlAt(100000)) });
     assert.equal(await mirror.reconcileOnce(), 1, 'detached lookup retries after the first temporary failure');
     await until(async () => Number((await db.getStreamById(pending.id)).broadcast_id) === pending.id && lines.length === beforeNotification + 1);
     const proved = await db.getStreamById(awaiting.id);
@@ -164,9 +168,10 @@ const OWNER = 'usr_01J0000000000000000000000B';
 
     // The same uncertainty is not a permanent split: a genuine transport end still resumes once known.
     await db.endStream(pending.id, 'heartbeat_lost');
+    await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sqlAt(70000), pending.id]);
     reports.set(pending.sessionId, Error('temporary unavailable'));
     assert.equal(await mirror.reconcileOnce(), 0);
-    const next = await start('jsmpeg');
+    const next = await start('jsmpeg', sqlAt(60000));
     assert.equal((await db.getStreamById(next.id)).broadcast_id, null);
     assert.equal(lines.length, beforeNotification + 1);
     reports.set(pending.sessionId, { state: 'failed', revision: 3, failure_reason: 'lease_expired', ended_at: toIso((await db.getStreamById(pending.id)).ended_at) });
@@ -179,8 +184,6 @@ const OWNER = 'usr_01J0000000000000000000000B';
 
     // Another interruption before proof must not turn the ended, unassigned middle part into the root.
     // The newest part is native this time; once it has media, late proof must wake it above the transient retries.
-    const chainTime = Date.now();
-    const sqlAt = (back) => new Date(chainTime - back).toISOString().replace('T', ' ').slice(0, 19);
     await db.endStream(next.id, 'heartbeat_lost');
     await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sqlAt(30000), next.id]);
     reports.set(next.sessionId, Error('unavailable for the first part'));
@@ -225,7 +228,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
 
     // A mirrored start can be delivered before the old end; Live then creates the successor
     // before putting a local end on the old part. A reserved RTMP row is even older than that.
-    async function occurrenceFixture(tag, { attached, proofBefore, deliberate, elapsed, nativeSuccessor }) {
+    async function occurrenceFixture(tag, { attached, proofBefore, deliberate, elapsed, nativeSuccessor, between, later }) {
         const { lastInsertRowid: freshSlot } = await db.createManagedStream({
             user_id: 801, channel_id: channel.id, title: 'Clock ' + tag, protocol: 'rtmp', stream_key: 'fixture-clock-' + tag,
         });
@@ -259,6 +262,33 @@ const OWNER = 'usr_01J0000000000000000000000B';
             await endOld();
             await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [projectStop, old]);
         }
+        // A Go Live reservation already looks live and has a heartbeat but may never carry media.
+        async function reserve(at, publication) {
+            const id = Number((await db.createStream({
+                user_id: 801, channel_id: channel.id, managed_stream_id: freshSlot,
+                protocol: 'rtmp', title: 'RTMP reservation',
+            })).lastInsertRowid);
+            await db.run('UPDATE streams SET created_at = ?, started_at = ?, last_heartbeat = ? WHERE id = ?', [at, at, at, id]);
+            if (publication === 'native') await db.noteStreamMedia(id);
+            if (publication === 'mirrored') {
+                await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, confirmed_at)
+                    VALUES (?, ?, ?, 'live', 1, ?, ov_now())`, ['ses_01J00000000000000000000' + tag + '2', freshSlot, id, at]);
+            }
+            return id;
+        }
+        if (between) {
+            const intervening = await reserve(new Date(sourceStart.getTime() - 5000).toISOString(), between);
+            if (between === 'expired') {
+                await db.endStream(intervening, 'heartbeat_lost');
+                await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [new Date(sourceStart.getTime() - 4000).toISOString(), intervening]);
+            }
+            if (between === 'mirrored') {
+                const ended = await emit('ended', 'ses_01J00000000000000000000' + tag + '2', 2, {
+                    end_reason: 'end_requested', ended_at: new Date(sourceStart.getTime() - 4000).toISOString(),
+                });
+                assert.equal(ended.outcome, 'ended');
+            }
+        }
         if (nativeSuccessor) {
             const { lastInsertRowid: nativePart } = await db.createStream({ user_id: 801, channel_id: channel.id,
                 managed_stream_id: freshSlot, protocol: 'rtmp', title: 'Native clock fixture' });
@@ -271,7 +301,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
             return;
         }
         const nextResult = await emit('started', second, 1, {
-            external_refs: refs, protocol: 'rtmp', mirror_to_live: true, started_at: sourceStart.toISOString(),
+            external_refs: refs, protocol: between || later ? 'webrtc' : 'rtmp', mirror_to_live: true, started_at: sourceStart.toISOString(),
         });
         assert.equal(nextResult.outcome, attached ? 'attached' : 'created');
         const following = (await db.get('SELECT stream_id FROM openre_sessions WHERE session_id = ?', [second])).stream_id;
@@ -288,14 +318,39 @@ const OWNER = 'usr_01J0000000000000000000000B';
             assert.equal((await db.getStreamById(following)).broadcast_id, null,
                 'a clock skew in the Live projection must not bypass missing End proof');
             assert.equal(lines.length, before);
+            if (later) {
+                const newer = await reserve(new Date(sourceStart.getTime() + 5000).toISOString(), later);
+                if (later !== 'reserved') {
+                    // An actual replacement already announced. Even when that replacement ends,
+                    // no delayed proof may revive the older part's announcement.
+                    await db.claimBroadcastAnnounce(newer);
+                    await db.endStream(newer, 'streamer');
+                    assert.ok(!(await db.getCurrentBroadcastAnnounceStream(following)));
+                    const terminal = await endOld();
+                    await terminal.after();
+                    await liveEvents.announceGoLive(await db.getStreamById(following), { username: 'continuity' }, { onlyCurrent: true });
+                    const obsolete = await db.getStreamById(following);
+                    assert.equal(obsolete.broadcast_id, null, 'a real replacement fences the delayed identity');
+                    assert.equal(obsolete.broadcast_announced_at, null);
+                    assert.equal(lines.length, before, 'a real replacement fences the delayed announcement');
+                    await db.endStream(following, 'streamer');
+                    return;
+                }
+                assert.equal(Number((await db.getCurrentBroadcastAnnounceStream(following))?.id), Number(following),
+                    'a later unbound reservation does not fence the playing part');
+            }
             const terminal = await endOld();
             assert.equal(terminal.outcome, 'ended');
             await terminal.after();
         }
-        const fresh = deliberate || elapsed >= 30 * 60 * 1000;
+        if (between === 'reserved' || between === 'expired') {
+            assert.equal(Number((await db.getStreamById(following)).broadcast_id), Number(old),
+                'an unused reservation cannot split the RTMP → WHIP broadcast');
+        }
+        const fresh = between === 'native' || between === 'mirrored' || deliberate || elapsed >= 30 * 60 * 1000;
         await until(async () => Number((await db.getStreamById(following)).broadcast_id) === Number(fresh ? following : old)
             && (fresh ? lines.length === before + 1 : cards.some(({ opts }) => opts.key === `live:resume:${old}:${following}`)));
-        assert.equal(lines.length, before + Number(fresh), 'only a deliberate End or elapsed grace creates a new go-live');
+        assert.equal(lines.length, before + Number(fresh), 'only a distinct publication, deliberate End or elapsed grace creates a new go-live');
         assert.equal((await db.getStreamById(old)).ended_at, projectStop, 'local analytics end accounting is untouched');
         const card = cards.find(({ opts }) => opts.key === `live:resume:${old}:${following}`);
         if (fresh) assert.equal(card, undefined, 'a real fresh broadcast is not a resume');
@@ -308,6 +363,15 @@ const OWNER = 'usr_01J0000000000000000000000B';
     await occurrenceFixture('QD', { attached: true, proofBefore: true, deliberate: false, elapsed: 1800000 });
     await occurrenceFixture('QE', { attached: true, proofBefore: false, deliberate: true, elapsed: 12000 });
     await occurrenceFixture('QF', { nativeSuccessor: true, proofBefore: true, elapsed: 400 });
+
+    await occurrenceFixture('QG', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'reserved' });
+    await occurrenceFixture('QH', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'native' });
+    await occurrenceFixture('QJ', { proofBefore: false, deliberate: true, elapsed: 12000, later: 'reserved' });
+    await occurrenceFixture('QK', { proofBefore: false, deliberate: true, elapsed: 12000, later: 'native' });
+    await occurrenceFixture('QM', { proofBefore: false, deliberate: true, elapsed: 12000, later: 'mirrored' });
+    await occurrenceFixture('QN', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'mirrored' });
+
+    await occurrenceFixture('QP', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'expired' });
 
     // A hard traversal cap fails closed rather than choosing a new root from partial ancestry.
     const { lastInsertRowid: cappedSlot } = await db.createManagedStream({

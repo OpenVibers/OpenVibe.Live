@@ -510,11 +510,17 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
  * toast and chat-line a second time (continuity round 3).
  */
 // A delayed retry may touch only the original still-live row. Independent
-// unbound streams must not be treated as a single managed slot.
+// unbound streams must not be treated as a single managed slot. A Go Live
+// reservation sets started_at and heartbeat without publishing anything. Only a
+// mirrored slot requires publication evidence; native-only slots keep their rule.
 const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL AND
     (s.managed_stream_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
-          AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id))`;
+          AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id
+          AND (newer.media_seen_at IS NOT NULL OR EXISTS (
+              SELECT 1 FROM openre_sessions published WHERE published.stream_id = newer.id)
+              OR (NOT EXISTS (SELECT 1 FROM managed_streams slot WHERE slot.id = s.managed_stream_id AND slot.ingest_authority = 'openre')
+                  AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
 
 async function getCurrentBroadcastAnnounceStream(streamId) {
     return await get(`SELECT s.*, u.username, u.display_name, u.avatar_url, ms.slug AS managed_stream_slug
@@ -577,10 +583,11 @@ const BROADCAST_MAX_HOPS = 64;
 // still be its predecessor: never issue an irreversible ID while it is unknown.
 const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
     SELECT s.id, s.user_id, s.managed_stream_id, s.created_at, s.started_at, s.ended_at, s.broadcast_id, m.started_at AS openre_started_at,
+           m.session_id IS NOT NULL AS openre_bound,
            NULL::text COLLATE "C" AS openre_session_id, NULL::text COLLATE "C" AS openre_state, NULL::bigint AS openre_revision, 0 AS depth
       FROM streams s
       LEFT JOIN LATERAL (
-        SELECT started_at FROM openre_sessions WHERE stream_id = s.id ORDER BY updated_at DESC, session_id DESC LIMIT 1
+        SELECT session_id, started_at FROM openre_sessions WHERE stream_id = s.id ORDER BY updated_at DESC, session_id DESC LIMIT 1
       ) m ON true
      WHERE s.id = ?
     UNION ALL
@@ -588,7 +595,7 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
       FROM path c
       CROSS JOIN LATERAL (
         SELECT p.id, p.user_id, p.managed_stream_id, p.created_at, p.started_at, edge.ended_at, p.broadcast_id,
-               o.started_at AS openre_started_at, o.session_id AS openre_session_id,
+               o.started_at AS openre_started_at, o.session_id IS NOT NULL AS openre_bound, o.session_id AS openre_session_id,
                o.state AS openre_state, o.revision AS openre_revision
           FROM streams p
           LEFT JOIN LATERAL (
@@ -619,17 +626,23 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
             AND (p.end_reason NOT IN ('streamer', 'staff') OR (p.end_reason IS NULL AND o.session_id IS NOT NULL))
             AND COALESCE(p.deliberate_end, 0) <> 1
             AND p.managed_stream_id IS NOT DISTINCT FROM c.managed_stream_id
+            -- An expired reservation cannot replace the preceding publication of a mirror.
+            AND (NOT c.openre_bound OR p.media_seen_at IS NOT NULL OR o.session_id IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM streams b
                 LEFT JOIN LATERAL (
-                    SELECT started_at FROM openre_sessions WHERE stream_id = b.id ORDER BY updated_at DESC, session_id DESC LIMIT 1
-                ) m ON (o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL)
+                    SELECT session_id, started_at FROM openre_sessions WHERE stream_id = b.id
+                    ORDER BY updated_at DESC, session_id DESC LIMIT 1
+                ) m ON true
                 CROSS JOIN LATERAL (
-                    SELECT CASE WHEN o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL
+                    SELECT CASE WHEN m.session_id IS NOT NULL OR o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL
                                 THEN COALESCE(m.started_at, b.started_at, b.created_at) ELSE b.created_at END AS started_at
                 ) mid
                 WHERE b.user_id = p.user_id AND b.id > p.id AND b.id < c.id
                   AND b.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
+                  -- An unused reservation is not a publication on a mirrored edge. Keep the
+                  -- existing independent-slot rule when both endpoints are native.
+                  AND ((NOT c.openre_bound AND o.session_id IS NULL) OR b.media_seen_at IS NOT NULL OR m.session_id IS NOT NULL)
                   AND ov_ts(mid.started_at) >= (CASE WHEN edge.awaiting THEN clock.predecessor_start ELSE clock.ended_at END)
                   AND ov_ts(mid.started_at) <= clock.successor_start)
           ORDER BY edge.ended_at DESC, p.id DESC LIMIT 1
