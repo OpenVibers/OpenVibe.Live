@@ -2116,7 +2116,7 @@ window.addEventListener('openvibe:stream-live', (e) => {
         _lastFastLiveLoad = now;
         stopStreamStatusPoll();
         loadChannelPage(currentChannelUsername, d.slug || d.managed_id || null);
-        if (typeof toast === 'function') toast(`${d.display_name || d.username} is now live!`, 'success');
+        if (!d.repeat && typeof toast === 'function') toast(`${d.display_name || d.username} is now live!`, 'success');
     } catch { /* non-critical accelerator */ }
 });
 

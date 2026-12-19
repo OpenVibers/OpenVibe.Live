@@ -55,42 +55,30 @@ function broadcast(event, data) {
 // `repeat: true` — the client shows a toast only for non-repeats but always acts
 // on the event. Repeat means "same durable broadcast" (a resumed part), derived
 // from streams.broadcast_id -- never from process-local timing.
+const announceJobs = new Map();
+const RETRY_MS = [250, 750, 1500];
+const { setTimeout: delay } = require('node:timers/promises');
+const positiveId = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
+
 function announceGoLive(stream, streamer) {
-    if (!stream || stream.id == null) return Promise.resolve();
-    // Capture identity BEFORE any await (continuity): the durable broadcast id
-    // is resolved from the DB chain and passed down explicitly -- no shared
-    // mutable state consulted after an await, so a newer announcement can
-    // never leak its broadcast key into this one.
-    const snapshot = { ...stream };
-    const streamerSnap = streamer ? { ...streamer } : streamer;
-    return resolveAndAnnounce(snapshot, streamerSnap).catch((e) => {
-        try { console.warn('[LiveEvents] announce failed:', e.message); } catch { /* */ }
-    });
+    const id = positiveId(stream && stream.id);
+    if (!id) return Promise.resolve();
+    const pending = announceJobs.get(id);
+    if (pending) return pending.first;
+    const job = { id, stream: { ...stream, id }, streamer: streamer ? { ...streamer } : streamer, abort: new AbortController() };
+    job.first = Promise.resolve().then(() => startAnnounce(job));
+    announceJobs.set(id, job);
+    return job.first;
 }
 
-async function resolveAndAnnounce(stream, streamer) {
-    const db = require('../db/database');
-    let broadcastId = stream.id;
-    try { broadcastId = await db.resolveStreamBroadcastId(stream) || stream.id; } catch { /* this stream stands alone */ }
-    // Persisted announced-claim: an RTMP reconnect re-announces the SAME stream
-    // row, where broadcastId === stream.id would look fresh. The claim makes
-    // the second announce a repeat (no second toast, no second chat line).
-    let alreadyAnnounced = !!stream.broadcast_announced_at;
-    if (!alreadyAnnounced) {
-        try {
-            if (!(await db.claimBroadcastAnnounce(stream.id))) {
-                // A lost claim is a repeat unless the lookup confirms there's no row
-                // (minimal snapshots). A read failure doesn't undo the losing claim.
-                alreadyAnnounced = true;
-                alreadyAnnounced = !!(await db.getStreamById(stream.id));
-            }
-        } catch { /* preserve the claim result, or use id-only repeat if the claim threw */ }
-    }
-    const repeat = alreadyAnnounced || broadcastId !== stream.id;
-    const now = Date.now();
+function releaseAnnounce(job) {
+    if (announceJobs.get(job.id) === job) announceJobs.delete(job.id);
+}
+
+function emitLive(stream, streamer, repeat, broadcastId = null) {
     broadcast('stream-live', {
         repeat,
-        broadcast_id: broadcastId,
+        ...(broadcastId == null ? {} : { broadcast_id: broadcastId }),
         username: (streamer && streamer.username) || stream.username || null,
         display_name: (streamer && streamer.display_name) || stream.display_name || null,
         avatar_url: (streamer && streamer.avatar_url) || stream.avatar_url || null,
@@ -98,11 +86,103 @@ async function resolveAndAnnounce(stream, streamer) {
         stream_id: stream.id,
         slug: stream.managed_stream_slug || null,
         managed_id: stream.managed_stream_id || null,
-        at: now,
+        at: Date.now(),
     });
-    console.log(`[LiveEvents] Announced go-live: ${(streamer && streamer.username) || stream.username} (${clients.size} subscribers)`);
-    if (!repeat) await postLiveLink(stream, streamer, broadcastId);
-    else if (broadcastId !== stream.id) await postResumeCard(stream, streamer, broadcastId, db);
+}
+
+async function startAnnounce(job) {
+    const db = require('../db/database');
+    let recovering = false;
+    try {
+        const stream = job.stream.user_id == null ? await db.getCurrentBroadcastAnnounceStream(job.id) : job.stream;
+        if (stream && !job.abort.signal.aborted) await announceResolved(db, job, stream);
+    } catch (err) {
+        if (job.abort.signal.aborted) return;
+        // Recover the player without guessing a broadcast identity or taking a claim.
+        console.warn('[LiveEvents] broadcast identity unresolved, recovery only:', err.message);
+        emitLive(job.stream, job.streamer, true);
+        recovering = true;
+        void retryAnnounce(db, job);
+    } finally { if (!recovering) releaseAnnounce(job); }
+}
+
+async function retryAnnounce(db, job) {
+    try {
+        for (const ms of RETRY_MS) {
+            await delay(ms, undefined, { ref: false, signal: job.abort.signal });
+            try {
+                const stream = await db.getCurrentBroadcastAnnounceStream(job.id);
+                if (!stream || job.abort.signal.aborted) return;
+                await announceResolved(db, job, stream, true);
+                return;
+            } catch { /* transient: only retry after the next bounded delay */ }
+        }
+    } catch (err) {
+        if (err.name !== 'AbortError') console.warn('[LiveEvents] broadcast retry failed:', err.message);
+    } finally { releaseAnnounce(job); }
+}
+
+async function announceResolved(db, job, stream, onlyCurrent = false) {
+    const broadcastId = positiveId(await db.resolveStreamBroadcastId(stream, { onlyCurrent }));
+    if (broadcastId == null) {
+        if (onlyCurrent && !(await db.getCurrentBroadcastAnnounceStream(job.id))) return;
+        throw new Error('no stored broadcast identity');
+    }
+    if (job.abort.signal.aborted) return;
+    let alreadyAnnounced = !!stream.broadcast_announced_at;
+    if (!alreadyAnnounced) {
+        const claim = await db.claimBroadcastAnnounce(job.id, { onlyCurrent });
+        if (!claim) {
+            if (onlyCurrent) {
+                const latest = await db.getCurrentBroadcastAnnounceStream(job.id);
+                if (!latest || !latest.broadcast_announced_at) return;
+            }
+            alreadyAnnounced = true;
+        }
+    } else if (onlyCurrent && !(await db.getCurrentBroadcastAnnounceStream(job.id))) {
+        return;
+    }
+    if (job.abort.signal.aborted) return;
+    const repeat = alreadyAnnounced || broadcastId !== job.id;
+    emitLive(stream, job.streamer, repeat, broadcastId);
+    console.log(`[LiveEvents] Announced go-live: ${(job.streamer && job.streamer.username) || stream.username} (${clients.size} subscribers)`);
+    if (!repeat) await postLiveLink(stream, job.streamer, broadcastId);
+    else if (broadcastId !== job.id) await postResumeCard(stream, job.streamer, broadcastId, db);
+}
+
+/**
+ * The channel's own chat says where to watch, the moment a stream goes live: openvibe.live/@name, plain and easy to copy
+ * (the owner, 2026-10-28: "maybe it says it in chat… their live URL… not the slug… easier to copy paste"). Not on a
+ * resumed part (the repeat above), and once per broadcast (Chat keeps the key). Global chat hears the same line a
+ * minute later, when the stream is still live and not 18+ (live-global.js).
+ */
+async function postLiveLink(stream, streamer, broadcastId) {
+    const username = (streamer && streamer.username) || stream.username;
+    const channelUserId = stream.user_id || (streamer && streamer.id);
+    if (!username || !channelUserId || !stream.id) return;
+    // The STREAMER's subject rides in the metadata (02:37): the line is posted by
+    // OpenVibe.Live, so readers must never take identity from the sender.
+    let streamerSubject = [streamer && streamer.subject_id, stream.subject_id].find((v) => typeof v === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(v)) || null;
+    if (!streamerSubject) {
+        try { const ident = await require('../db/database').getChannelIdentity(channelUserId); if (ident && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(ident.subject_id || ''))) streamerSubject = ident.subject_id; } catch { /* legacy fold by username */ }
+    }
+    let base = 'https://openvibe.live';
+    try { base = String(require('../config').baseUrl || base).replace(/\/$/, ''); } catch { /* the public address */ }
+    const url = `${base}/@${encodeURIComponent(username)}`;
+    const name = (streamer && streamer.display_name) || stream.display_name || username;
+    try {
+        const delivery = require('../chat/chat-delivery');
+        delivery.after(delivery.message({
+            stream_id: stream.id, channel_user_id: channelUserId, user_id: null, username: 'OpenVibe.Live',
+            message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480), message_type: 'system',
+            // 12-16: the streamer's name, title and first frame, for the card (the poster is OpenVibe.Live).
+            // The dedupe key is per broadcast WINDOW (channel + window start): a resumed part in a new slot
+            // posts under the same key, so chat keeps one live line per broadcast (continuity).
+            metadata: { kind: 'live_link', url, name, username, streamer_subject: streamerSubject, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${channelUserId}:${broadcastId || stream.id}`,
+        }), () => {});
+    } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
+    // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).
+    try { require('./live-global').schedule(stream.id); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
 }
 
 function stampMs(v) {
@@ -260,43 +340,11 @@ function start() {
     require('../utils/jobs').every('broadcast-resume-cards', 30_000, () => retryPendingResumeCards(), { initialDelayMs: 15_000, jitterMs: 5_000 });
 }
 
-/**
- * The channel's own chat says where to watch, the moment a stream goes live: openvibe.live/@name, plain and easy to copy
- * (the owner, 2026-10-28: "maybe it says it in chat… their live URL… not the slug… easier to copy paste"). Not on a
- * resumed part (the repeat above), and once per broadcast (Chat keeps the key). Global chat hears the same line a
- * minute later, when the stream is still live and not 18+ (live-global.js).
- */
-async function postLiveLink(stream, streamer, broadcastId) {
-    const username = (streamer && streamer.username) || stream.username;
-    const channelUserId = stream.user_id || (streamer && streamer.id);
-    if (!username || !channelUserId || !stream.id) return;
-    // The STREAMER's subject rides in the metadata (02:37): the line is posted by
-    // OpenVibe.Live, so readers must never take identity from the sender.
-    let streamerSubject = [streamer && streamer.subject_id, stream.subject_id].find((v) => typeof v === 'string' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(v)) || null;
-    if (!streamerSubject) {
-        try { const ident = await require('../db/database').getChannelIdentity(channelUserId); if (ident && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(ident.subject_id || ''))) streamerSubject = ident.subject_id; } catch { /* legacy fold by username */ }
-    }
-    let base = 'https://openvibe.live';
-    try { base = String(require('../config').baseUrl || base).replace(/\/$/, ''); } catch { /* the public address */ }
-    const url = `${base}/@${encodeURIComponent(username)}`;
-    const name = (streamer && streamer.display_name) || stream.display_name || username;
-    try {
-        const delivery = require('../chat/chat-delivery');
-        delivery.after(delivery.message({
-            stream_id: stream.id, channel_user_id: channelUserId, user_id: null, username: 'OpenVibe.Live',
-            message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480), message_type: 'system',
-            // 12-16: the streamer's name, title and first frame, for the card (the poster is OpenVibe.Live).
-            // The dedupe key is per broadcast WINDOW (channel + window start): a resumed part in a new slot
-            // posts under the same key, so chat keeps one live line per broadcast (continuity).
-            metadata: { kind: 'live_link', url, name, username, streamer_subject: streamerSubject, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${channelUserId}:${broadcastId || stream.id}`,
-        }), () => {});
-    } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
-    // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).
-    try { require('./live-global').schedule(stream.id); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
-}
 
 /** End every open SSE stream. Without this, server.close() never called back on shutdown. */
 function closeAll() {
+    for (const job of announceJobs.values()) job.abort.abort();
+    announceJobs.clear();
     for (const res of clients) { try { res.end(); } catch { /* */ } }
     clients.clear();
 }
