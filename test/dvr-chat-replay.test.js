@@ -14,6 +14,7 @@ const vm = require('vm');
 
 const root = path.join(__dirname, '..');
 const src = fs.readFileSync(path.join(root, 'public/js/dvr-chat-replay.js'), 'utf8');
+const aiMark = fs.readFileSync(require('openvibe-shared/files').path('chat-ai-mark-client.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'public/css/features/channel.css'), 'utf8');
 const features = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8')).features;
 
@@ -120,6 +121,7 @@ const ctx = {
     },
 };
 vm.createContext(ctx);
+vm.runInContext(aiMark, ctx);
 vm.runInContext(src, ctx);
 const tick = () => vm.runInContext('_dvrChatReplayTick()', ctx);
 const flush = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };

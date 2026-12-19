@@ -6,15 +6,15 @@
     "test/helpers/no-db-guard.js"
   ],
   "paths": {
-    "package.json": "5ca7a4fe16c351ba6d329591ecb35fc874489eb2fd728bcb1e5206722cb096e7",
+    "package.json": "ca6a4e5d2ff1263a47c141a411a83ef8929245969a069fb1a6e44a53064a5e13",
     "public/css/features/home.css": "3d239b28f0da5805b1c46a4709ec0d149f9e7b37ed86f5e23c2fac4cb4fd856d",
     "public/css/home-fx.css": "c3cc74408100fdcb40b1c0be97182a58ba7f5083ff23d1dacf30f537a92757f5",
     "public/css/style.css": "768f23cba9a50db7e663a832b92f0000abf2f9fac24fe83cfb90dd224583b977",
-    "public/features.json": "89ec24169001a0ca6e4b455c755788b2e97397c83cb55109f42e3bb6ed465867",
+    "public/features.json": "80d9a7d4293a4a5be91b833fc6f3663c976e74f6c1fe57798950994901bf578a",
     "public/fragments/home.html": "6d5dd67f0ace8198acfca0e4d3f2abb6adae04089051f15824a33ce16555fc9c",
     "public/index.html": "2d2ce59375942dae347d7b3e2040cde609e2ebc6a2901df315e32d9850c0e1a9",
     "public/js/app-home.js": "0fed854d6395c364d2fd281fb461e8daa1ef20a380d868718b1d13930263f01d",
-    "public/js/home-featured.js": "0fc4f8917cc6b0a85a811793316a9d5fdd2c17cbc7e6bc0e3abaa1fd779ed521",
+    "public/js/home-featured.js": "8c8e7e89c24977b43f9f73907b9d7d05d0f562c2ffa02295ba91722a42f7b3dc",
     "public/js/home-fx.js": "e81b52c64767306300f1e4244fba34f4d9d92392ae984229688c58b37663dbcb",
     "public/js/stats-nerds.js": "e41e6ecbe9b45b94e2d64c366c8dbd8ae59464707aee9cd86c5a5660d242fda0",
     "server/bot/embed": null,

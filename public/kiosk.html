@@ -8,6 +8,7 @@
 <title>OpenVibe // New Tab</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/css/chat-shared.css">
+<link rel="stylesheet" href="/shared/chat-ai-mark.css">
 <style>
 :root{
   --bg:#08090c;
@@ -650,6 +651,7 @@ button{font:inherit}
 </div>
 
 <script src="/js/chat-shared.js"></script>
+<script src="/shared/chat-ai-mark-client.js"></script>
 <script src="/js/chat-spoilers.js"></script>
 <script>
 (() => {
@@ -904,6 +906,7 @@ button{font:inherit}
       const nameColor=colors[plat]||"#a78bfa";
       let html = srcBadge(m);
       if(isRelay) html += OpenVibeChat.relayPlatformBadge(plat);
+      html += window.ovChatAiMark.html(m);
       // data-* carry what the right-click context menu needs; the menu markup is shared (OpenVibeChat).
       const da=[`data-kind="${kind}"`,`data-username="${esc(uname||label)}"`,`data-label="${esc(label)}"`,
         `data-uid="${esc(String(m.user_id||""))}"`,`data-platform="${esc(plat)}"`,`data-ext="${esc(ext)}"`,
