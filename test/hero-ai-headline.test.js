@@ -11,8 +11,9 @@ const authored = 'Go live from your browser, watch streams and catch up on recor
 const authoredQuip = 'No investors. No suits. Just vibes.';
 const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/home.html'), 'utf8');
 assert.ok(fragment.includes('id="hero-tagline-static">' + authored));
-// 12-18 (the owner: "Update and expand beyond Live"): no "Live streaming for {audience}" line; the OpenVibe row instead.
-assert.ok(!/hero-tagline-generated|Live streaming for/.test(fragment), 'the AI audience line is gone');
+assert.match(fragment, /id="hero-tagline-generated" hidden>Live streaming for /);
+// 12-18: the OpenVibe row sits under the headline (the owner: "expand beyond Live"), and the AI headline stays above it
+// (the owner, 14:38: the authored sentence alone is "lame, not generated").
 const NET = ['AI.', 'Agents.', 'Bots.', 'Code.', 'Community.', 'Compare.', 'Games.', 'Live.', 'Video.', 'Services.', 'Exchange.', '+50 more'];
 assert.match(fragment, /<p class="hero-net" aria-label="OpenVibe is more than Live">/);
 assert.match(fragment, /<b class="hn-here" aria-current="page" style="--c:#ff4d6d">Live\.<\/b>/, 'Live is marked as the site you are on');
@@ -93,13 +94,14 @@ function installFixture() {
 const read = `(() => {
     const h = document.querySelector('#page-home .hero-tagline');
     const s = document.querySelector('#hero-tagline-static');
+    const g = document.querySelector('#hero-tagline-generated');
     const n = document.querySelector('#page-home .hero-net');
     const q = document.querySelector('#hero-quip');
     const t = document.querySelector('#hero-slogan-timer');
     const btn = document.querySelector('#page-home .hb-stream').getBoundingClientRect();
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
     return { viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
-        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: false,
+        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
         net: n ? [...n.children].map(e => e.textContent.trim()) : [], netHrefs: n ? [...n.querySelectorAll('a')].map(a => a.href) : [],
         netFits: n ? n.scrollWidth <= n.clientWidth + 1 && n.getBoundingClientRect().right <= innerWidth : false,
         netHere: n ? (n.querySelector('[aria-current="page"]') || {}).textContent : null,
@@ -130,10 +132,10 @@ const read = `(() => {
                 const found = await page.evaluate(read);
                 assert.deepStrictEqual(found.viewport, [width, height]);
                 assert.strictEqual(found.h1, 1, label + ': one headline');
-                // generated: an AI batch has arrived; the headline still stays authored (12-18).
-                assert.strictEqual(found.text, authored, label);
-                assert.strictEqual(found.fallback, true, label);
-                assert.strictEqual(found.authoredAria, null, label);
+                assert.strictEqual(found.text, generated ? 'Live streaming for ' + audience : authored, label);
+                assert.strictEqual(found.fallback, !generated, label);
+                assert.strictEqual(found.generated, generated, label);
+                assert.strictEqual(found.authoredAria, generated ? 'true' : null, label);
                 assert.deepStrictEqual(found.net, NET, label + ': the OpenVibe row');
                 assert.strictEqual(found.netHere, 'Live.', label + ': Live marked as here');
                 assert.ok(found.netFits, label + ': the row fits the width');
@@ -141,8 +143,8 @@ const read = `(() => {
                 assert.ok(found.noLive && found.fits && found.buttonVisible, label + ': no live announcements, clipping or hidden Go live button');
                 const ax = await page.send('Accessibility.getFullAXTree');
                 const words = ax.nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name?.value).join(' ');
-                assert.ok(words.includes(authored), label + ': the promise is in the accessibility tree');
-                assert.ok(!words.includes(audience), label + ': no AI audience in the accessibility tree');
+                assert.strictEqual(words.includes(authored), !generated, label + ': canonical label in accessibility tree');
+                assert.strictEqual(words.includes(audience), generated, label + ': generated label in accessibility tree');
                 return found;
             };
             await page.goto(srv.base + '/', { maxMs: 15000 });
@@ -152,8 +154,8 @@ const read = `(() => {
             await h.eventually(async () => assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [60000]), { timeout: 6000 });
             await expect(false, 'ai:false arrays are not a batch');
             await page.evaluate('heroFixture.poll(' + JSON.stringify(ready) + ', 60000)');
-            const shown = await expect(true, 'an AI batch leaves the headline authored');
-            assert.strictEqual(shown.height, first.height, 'an AI batch preserves the tagline geometry');
+            const shown = await expect(true, 'bounded cold recovery without navigation');
+            assert.strictEqual(shown.height, first.height, 'revealing this audience preserves the tagline geometry');
             await page.evaluate('heroFixture.poll(' + JSON.stringify(unavailable) + ', 60000)');
             await expect(true, 'a later unavailable result retains last good');
             await page.evaluate('heroFixture.poll(' + JSON.stringify(invalid) + ', 120000)');
@@ -161,8 +163,9 @@ const read = `(() => {
             await page.evaluate('heroFixture.poll(' + JSON.stringify(stale) + ', 240000)');
             await expect(true, 'an older successful result retains last good');
             assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [300000]);
-            assert.strictEqual(await page.evaluate("document.getElementById('hero-rotate')"), null, 'no audience rotator');
-            await expect(true, 'no audience rotation: the headline stays', 'night garden painters');
+            await page.evaluate('heroFixture.rotate()');
+            await h.eventually(async () => assert.strictEqual((await page.evaluate(read)).text, 'Live streaming for night garden painters'), { timeout: 6000 });
+            await expect(true, 'a confirmed audience actually rotates', 'night garden painters');
             // A previous release wrote the full hero response into this cache. It must not reveal
             // generated copy before a fresh response, nor block an identical freshly confirmed batch.
             await page.evaluate('localStorage.setItem("ovswr:0:/home/hero", JSON.stringify({v:2, at:Date.now(), d:' + JSON.stringify(overdueWithQuips) + '}))');
@@ -170,8 +173,8 @@ const read = `(() => {
             await h.eventually(async () => assert.strictEqual(await page.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
             const noTimer = await expect(false, 'reload still starts with authored markup despite warm old cache');
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
-            await h.eventually(async () => assert.match((await page.evaluate(read)).quip, /Synthetic garden quip/), { timeout: 6000 });
-            const beforeTimer = await expect(true, 'a fresh response changes only the quip');
+            await h.eventually(async () => assert.strictEqual((await page.evaluate(read)).generated, true), { timeout: 6000 });
+            const beforeTimer = await expect(true, 'identical fresh response unlocks the generated audience');
 
             // Keep headline and quip text fixed across an on-time batch so this measures only the timer.
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');

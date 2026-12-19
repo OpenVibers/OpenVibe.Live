@@ -54,7 +54,7 @@ function mediaPacket(session, streamId, streamPath) {
     return kind >= 1 && kind <= 6;
 }
 
-// NMS does not expose an inbound media event. Observe the publisher's own dispatch only until first media;
+// NMS does not expose an inbound media event. Observe only this publisher's own dispatch;
 // never replace the prototype or affect other publishers. Classify before NMS rewrites Enhanced RTMP
 // headers in place, but report after normal processing so a rejected dispatch isn't evidence.
 function watchRtmpMediaPayload(session, onPayload) {
@@ -63,9 +63,10 @@ function watchRtmpMediaPayload(session, onPayload) {
     const own = Object.hasOwn(session, 'rtmpHandler');
     const { publishStreamId, publishStreamPath } = session;
     function observed() {
-        const hasMedia = mediaPacket(this, publishStreamId, publishStreamPath);
+        const kind = mediaPacket(this, publishStreamId, publishStreamPath)
+            ? (this.parserPacket.header.type === 9 ? 'video' : 'audio') : null;
         const result = dispatch.apply(this, arguments);
-        if (hasMedia) onPayload();
+        if (kind) onPayload(kind);
         return result;
     }
     session.rtmpHandler = observed;

@@ -27,6 +27,7 @@ const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
 const { inVodTime } = require('./vod-time');
+const { mediaPlanOf, verifiedSourceRevision } = require('./source-revision');
 const purge = require('./purge');
 const { commentCount } = require('./comments');
 const contentLabels = require('../labels');
@@ -639,6 +640,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
         const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
+        // Capture the raw Media presentation before Live enriches/mutates the row.
+        const presentedMediaPlan = mediaPlanOf(vod);
+        delete vod.source_revision; // only Live issues this field
+
         if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         // The lookups below do not depend on each other: they run together (they ran one after another, Media's clip
         // list and Community's comment count included).
@@ -694,6 +699,23 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
         // One video over a stream recorded in parts (streaming/recordings.js; OpenVibe.Media docs/recordings.md).
         try { await presentRecording(vod); } catch (err) { console.warn('[VOD] recording:', err.message); }
+        // Only a complete bounded VOD proof is emitted. Keep Live’s local time mapping
+        // separate from raw Media fields and never substitute this stamp for viewer access.
+        const sourceRevision = await verifiedSourceRevision(vod, presentedMediaPlan, {
+            readVod: (id, signal) => media.getVod(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
+            presentCurrent: (raw) => db.tx(async () => {
+                if (!raw.stream_id) return null;
+                const history = require('../streaming/stream-history');
+                const streamNow = await db.getStreamById(raw.stream_id);
+                if (!streamNow) return null;
+                const partNow = await history.partForVod(raw.id, { strict: true });
+                const current = { ...raw, stream_started_at: streamNow.started_at, stream_ended_at: streamNow.ended_at };
+                if (partNow) current.stream_offset_sec = partNow.at;
+                await presentRecordingShape(current, { strict: true });
+                return current;
+            }, { isolation: 'repeatable read', readOnly: true, retries: 0 }),
+        });
+        if (sourceRevision) vod.source_revision = sourceRevision;
         // The streams that were drawn over it, to play over it again (streaming/pip-history.js).
         try { vod.pips = await pipsForVod(vod, stream); } catch (err) { console.warn('[VOD] pips:', err.message); vod.pips = []; }
         // The robot's stage game, played over it again (OpenVibe.Bot keeps it on tape; ./stage-tape.js).
@@ -1153,13 +1175,14 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
 async function clipPlace(stream, startTime, endTime) {
     const history = require('../streaming/stream-history');
     let part = await history.partAt(stream.id, endTime);
-    if (!part) {
-        const rec = recorder.getActiveRecording(stream.id);
-        const at = rec && rec.vodId ? history.streamSeconds(stream, rec.mediaStartedAt || rec.startedAt) : null;
-        if (at == null || at > endTime) return null;
+    const rec = stream.is_live && recorder.getActiveRecording(stream.id);
+    const at = rec?.vodId ? history.streamSeconds(stream, rec.mediaStartedAt || rec.startedAt) : null;
+    // An active OpenRestream file may not have durable history yet. A closed part before it cannot
+    // take a clip whose end is inside the active file; gaps and earlier windows still use history.
+    if (at != null && at <= endTime && (!part || (rec.type === 'external' && part.at <= at && part.end != null && part.end <= at))) {
         part = { vod_id: rec.vodId, part: rec.part || 1, at, end: null };
     }
-    if (!part.vod_id) return null;
+    if (!part?.vod_id) return null;
     let end = endTime - part.at;
     if (part.end != null) end = Math.min(end, part.end - part.at);
     // A window that begins before its part did (the reconnect's gap): the part's own seconds only, at most as long as asked.
@@ -1241,23 +1264,29 @@ async function pipsForVod(vod, stream) {
     return out.slice(0, 200);
 }
 
-async function presentRecording(vod) {
+async function presentRecordingShape(vod, opts) {
     const rec = vod.recording;
-    if (!rec || !Array.isArray(rec.parts) || rec.parts.length < 2) { delete vod.recording; return; }
+    if (!rec || !Array.isArray(rec.parts) || rec.parts.length < 2) { delete vod.recording; return null; }
     const recordings = require('../streaming/recordings');
-    const parts = await recordings.presentParts(rec);
+    const parts = await recordings.presentParts(rec, opts);
     const mine = parts.find((p) => p.vod_id === Number(vod.id)) || null;
     const joined = !!rec.hls_url;
     const first = Number(rec.vod_id) === Number(vod.id);
     vod.recording = { id: rec.id, vod_id: Number(rec.vod_id), joined, duration_seconds: Math.round(Number(rec.duration_ms) / 1000),
         start_sec: mine ? mine.start_sec : 0, parts };
-    if (!first || !joined) return;
+    if (!first || !joined) return null;
     vod.part_duration_seconds = vod.duration_seconds;
     vod.duration_seconds = vod.recording.duration_seconds;
     vod.duration = vod.recording.duration_seconds;
     vod.hls_url = rec.hls_url;
     if (rec.hls_expires_at) vod.hls_expires_at = rec.hls_expires_at;
     delete vod.part;
+    return parts;
+}
+
+async function presentRecording(vod) {
+    const parts = await presentRecordingShape(vod);
+    if (!parts) return;
     const segs = [];
     let live = false;
     for (const p of parts) {

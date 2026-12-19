@@ -45,7 +45,7 @@ function sharedStorage() {
 function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     let id = 0, releaseFeature;
     const state = { now: 10_000, active: true, hidden: false, attached: true };
-    const calls = [], writes = [], disposers = [], refreshes = [], arrivals = [], timers = new Map();
+    const calls = [], headlines = [], writes = [], disposers = [], refreshes = [], arrivals = [], timers = new Map();
     const { tab, storage } = origin.open();
     const count = { textContent: '' };
     const timer = {
@@ -99,6 +99,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
         },
         _swrKey: (key) => key,
         _swrRemember: (key, data) => { assert.equal(key, '/home/hero'); writes.push(data); },
+        startHeroRotation: (words) => headlines.push(words?.[0] ?? null),
         stopHeroQuips() {},
         startHeroQuips: (q) => calls.push(q?.[0] ?? null),
     });
@@ -110,7 +111,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
             vm.runInContext(copySource, ctx);
             releaseFeature();
         },
-        state, calls, writes, refreshes, timer, count, origin,
+        state, calls, headlines, writes, refreshes, timer, count, origin,
         fire(delay) {
             const pending = [...timers].filter(([, t]) => t.delay === delay);
             assert.equal(pending.length, 1, `one active timer at ${delay} ms`);
@@ -150,7 +151,8 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     refresh = cold.fire(300_000);
     cold.refreshes.shift().resolve(batch('recovered', 20_000, 1));
     await refresh;
-    assert.deepEqual(cold.calls, ['recovered quip'], 'only quips use generated copy');
+    assert.deepEqual(cold.calls, ['recovered quip'], 'the confirmed batch supplies the quip');
+    assert.deepEqual(cold.headlines, ['recovered audience'], 'the same accepted revision supplies the AI headline');
     assert.equal((cold.timer.aria === 'true'), false, 'an open cold/static tab discovers its first working batch');
     assert.equal(cold.count.textContent, '00:00:10');
     assert.deepEqual(cold.waits(), [1000]);
@@ -242,6 +244,7 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     await inFlight.settled;
     assert.equal(confirming.calls.at(-1), 'static quip');
     assert.deepEqual(confirming.origin.versions(), [2], 'a delayed response cannot replace the session reset');
+    assert.equal(confirming.headlines.at(-1), null, 'neither reset fallback audiences nor late older responses can replace the authored headline');
     assert.ok(confirming.writes.every((payload) => !Object.hasOwn(payload, 'slogans')),
         'ordinary SWR cannot cache slogan copy on a stale reply');
 

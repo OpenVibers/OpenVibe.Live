@@ -1,55 +1,222 @@
-/**
- * An RTMP recording starts once the publisher has sent video (server/streaming/rtmp-server.js waitForVideo).
- * Media's ffmpeg maps only the streams it sees in its first seconds; it was asked 2 s after the publish, and an OBS
- * whose encoder starts late sends audio first, so 8 of iZoR_One's 13 recordings (2026-10-08..18) had no picture while
- * the live stream did (its live thumbnails were fine).
- *
- *   node test/rtmp-record-after-video.test.js
- */
 'use strict';
-const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
-
-const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'rtmp-server.js'), 'utf8');
-
-/** The source of a top-level function declaration, braces matched (after its parameter list). */
-function extract(name) {
-    const m = new RegExp(`(?:async )?function ${name}\\(`).exec(src);
-    assert.ok(m, `${name}() must exist`);
-    let i = m.index + m[0].length;
-    for (let parens = 1; parens; i++) { if (src[i] === '(') parens++; else if (src[i] === ')') parens--; }
-    i = src.indexOf('{', i);
-    for (let depth = 0; i < src.length; i++) {
-        if (src[i] === '{') depth++;
-        else if (src[i] === '}' && --depth === 0) return src.slice(m.index, i + 1);
+// Live's prePublish handler + the locked node-media-server parser + the real recorder.
+// Database and Media calls are local doubles; nothing binds RTMP ports or talks to production.
+const assert = require('node:assert/strict');
+const { createPublisher, context, audio, video } = require('./helpers/rtmp-first-media-session');
+const stub = (name, exports) => {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+};
+const defer = () => {
+    let resolve;
+    const promise = new Promise((finish) => { resolve = finish; });
+    return { promise, resolve };
+};
+const tick = () => new Promise(setImmediate);
+const until = async (fn, label) => {
+    const end = Date.now() + 1500;
+    while (!fn()) {
+        if (Date.now() > end) assert.fail(label);
+        await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    throw new Error(`unbalanced ${name}`);
+};
+const realTimeout = global.setTimeout;
+const users = new Map(), rows = new Map(), pubs = new Set();
+const made = [], pulled = [], stamped = [], warnings = [];
+let userLookup = async () => {};
+let readMode = async () => 'vod';
+let recordedElsewhere = async () => false;
+const db = {
+    async getUserByStreamKey(key) { await userLookup(); return users.get(key); },
+    async ensureChannel() {},
+    async createStream(data) {
+        const id = rows.size + 1;
+        rows.set(id, { id, is_live: 1, ...data });
+        return { lastInsertRowid: id };
+    },
+    async getLiveStreamsByUserId(id) { return [...rows.values()].filter((row) => row.user_id === id); },
+    async getLiveStreams() { return [...rows.values()]; },
+    async getStreamById(id) { return rows.get(id); },
+    async resolveStreamRecordingMode(row) { return readMode(row); },
+    async resolveStreamVodVisibility() { return 'public'; },
+    async noteStreamMedia(id) { stamped.push(id); return true; },
+    async run() {},
+};
+class FakeNms {
+    constructor() { this.handlers = []; }
+    on(name, fn) { context.nodeEvent.on(name, fn); this.handlers.push([name, fn]); }
+    getSession(id) { return context.sessions.get(id); }
+    run() {}
+    stop() { for (const [name, fn] of this.handlers) context.nodeEvent.off(name, fn); }
 }
+stub('node-media-server', FakeNms);
+stub('../server/db/database', db);
+stub('../server/config', { rtmp: { port: 1935, chunkSize: 60000 } });
+stub('../server/openre/authority', { refusesLiveIngest: async () => false });
+stub('../server/openre/mirror', { ownsStream: (id) => recordedElsewhere(id) });
+stub('../server/media-proxy/utc-timeline', { enabled: () => false });
+stub('../server/streaming/live-events', { announceGoLive() {} });
+stub('../server/media-client', {
+    async createVod(vod) { made.push(vod); return { id: 'fixture-' + made.length }; },
+    async ingestRtmp(id, url) { pulled.push({ id, url }); },
+    async finalizeVod() {},
+    async listVods() { return { vods: [] }; },
+});
+const recorder = require('../server/streaming/recorder');
+recorder._installProducerWatch = () => {};
+recorder._partStarted = () => {};
+const rtmp = require('../server/streaming/rtmp-server');
+const publish = (key, uid) => {
+    users.set(key, { id: uid, username: key, display_name: key });
+    const p = createPublisher({ active: false });
+    pubs.add(p);
+    p.publish(1, key);
+    return p;
+};
+const close = (p, opts) => { p.close(opts); pubs.delete(p); };
+const ready = (key, p) => until(() => rtmp.activeStreams.get(key)?.sessionId === p.session.id, 'publisher setup did not finish');
+const publishPicture = (p) => { p.send(9, video.config); p.send(9, video.frame); };
 
-const ctx = vm.createContext({ setTimeout, Date, Promise, RECORD_WAIT_VIDEO_MS: 20000 });
-vm.runInContext(extract('waitForVideo'), ctx);
-const waitForVideo = (nms, id, o) => vm.runInContext('waitForVideo', ctx)(nms, id, o);
-
+const warn = console.warn;
+console.warn = (...args) => warnings.push(args.join(' '));
 (async () => {
-    // Audio first, video 120 ms later: it waits for the video.
-    const session = { videoCodec: 0 };
-    const nms = { getSession: (id) => (id === 'p1' ? session : undefined) };
-    setTimeout(() => { session.videoCodec = 12; }, 120);
-    const t0 = Date.now();
-    assert.strictEqual(await waitForVideo(nms, 'p1', { timeoutMs: 2000, stepMs: 20 }), 'video');
-    assert.ok(Date.now() - t0 >= 100, 'it waited for the first video packet');
+    rtmp.start();
 
-    // An audio-only stream still records, after the wait.
-    assert.strictEqual(await waitForVideo({ getSession: () => ({ videoCodec: 0 }) }, 'p2', { timeoutMs: 80, stepMs: 20 }), 'timeout');
-    // The publisher left: nothing to record.
-    assert.strictEqual(await waitForVideo(nms, 'gone', { timeoutMs: 80, stepMs: 20 }), 'gone');
+    // Setup is still blocked while audio and video configuration arrive. Neither AAC nor a
+    // coded-video tag containing only an SPS is a picture, though NMS reports videoCodec.
+    const setup = defer();
+    userLookup = () => setup.promise;
+    const a = publish('video-first', 1);
+    a.send(8, audio.config);
+    a.send(8, audio.frame);
+    a.send(9, video.config);
+    a.send(9, '1701000000000000046742c00a');
+    assert.ok(a.session.videoCodec, 'NMS sets videoCodec on the configuration');
+    setup.resolve();
+    userLookup = async () => {};
+    await ready('video-first', a);
+    const firstId = rtmp.activeStreams.get('video-first').streamId;
+    assert.deepEqual(stamped, [firstId], 'audio still counts as the first media');
+    await recorder.reconcileLiveRecordings();
+    assert.deepEqual(made, [], 'neither publish nor reconciling can pull before a picture or the audio timeout');
+    a.send(9, video.frame);
+    await until(() => pulled.length === 1, 'a genuine picture did not start the pull');
+    assert.deepEqual(pulled, [{ id: 'fixture-1', url: 'rtmp://127.0.0.1:1935/live/video-first' }]);
+    assert.equal(made[0].meta.mode, 'vod');
+    assert.equal(Object.hasOwn(a.session, 'rtmpHandler'), false, 'both observers are finished after the picture');
+    close(a);
 
-    // The publish handler asks for the recording only after the wait, and not when the publisher has gone.
-    const start = src.indexOf("const seen = await waitForVideo(this.nms, id);");
-    assert.ok(start > 0, 'the recording start waits for video');
-    assert.ok(src.indexOf("if (seen === 'gone') return;", start) > start);
-    assert.ok(src.indexOf("recorder.startRecording(streamId, 'rtmp'", start) > start, 'and asks for the recording after it');
-    console.log('rtmp record after video: all checks passed');
-})().catch((e) => { console.error(e); process.exit(1); });
+    // A real picture can also arrive while the stream lookup is still pending; do not miss it or wait 20 seconds.
+    const slowSetup = defer();
+    userLookup = () => slowSetup.promise;
+    const early = publish('early-picture', 2);
+    publishPicture(early);
+    slowSetup.resolve();
+    userLookup = async () => {};
+    await until(() => pulled.length === 2, 'the picture sent during setup was lost');
+    close(early);
+
+    // A publisher leaves before sending a picture: discard its wait without ever asking Media.
+    const configOnly = publish('config-only', 3);
+    await ready('config-only', configOnly);
+    configOnly.send(9, video.config);
+    close(configOnly);
+    await tick();
+    assert.equal(made.length, 2);
+
+    // Preserve the same 20-second limit for an audio-only stream; accelerate only this actual timer.
+    const waits = [];
+    global.setTimeout = (fn, delay, ...args) => delay === 20000
+        ? (waits.push(delay), realTimeout(fn, 35, ...args)) : realTimeout(fn, delay, ...args);
+    try {
+        readMode = async () => 'clips';
+        const sound = publish('audio-only', 4);
+        await ready('audio-only', sound);
+        sound.send(8, audio.config);
+        sound.send(8, audio.frame);
+        assert.equal(made.length, 2);
+        await until(() => pulled.length === 3, 'the audio-only timeout did not start the pull');
+        assert.deepEqual(waits, [20000]);
+        assert.equal(made[2].clips_only, true);
+        close(sound);
+    } finally { global.setTimeout = realTimeout; }
+    readMode = async () => 'none';
+    const disabled = publish('record-off', 5);
+    await ready('record-off', disabled);
+    publishPicture(disabled);
+    await tick();
+    assert.equal(made.length, 3, 'recording-off still does not ask Media');
+    close(disabled);
+
+    // A fast reconnect on the same key inherits the logical stream but never the old publisher's first picture.
+    const modeGate = defer();
+    let loadingMode = false;
+    readMode = () => { loadingMode = true; return modeGate.promise; };
+    const old = publish('same-stream', 6);
+    await ready('same-stream', old);
+    const sharedId = rtmp.activeStreams.get('same-stream').streamId;
+    publishPicture(old);
+    await until(() => loadingMode, 'the old publisher did not reach the recording mode read');
+    close(old);
+    readMode = async () => 'vod';
+    const replacement = publish('same-stream', 6);
+    await ready('same-stream', replacement);
+    assert.equal(rtmp.activeStreams.get('same-stream').streamId, sharedId, 'reconnect uses the same Live stream id');
+    // The stale callback and a stale donePublish must not touch the replacement.
+    modeGate.resolve('vod');
+    context.nodeEvent.emit('donePublish', old.session.id, '/live/same-stream', {});
+    replacement.send(9, video.config);
+    await tick();
+    assert.equal(made.length, 3);
+    publishPicture(replacement);
+    await until(() => pulled.length === 4, 'the new publisher did not record its own picture');
+    close(replacement);
+
+    // Cancel after recorder.startRecording has claimed the slot but before it can register (slow owner check).
+    const ownerGate = defer();
+    let checkingOwner = false;
+    recordedElsewhere = () => { checkingOwner = true; return ownerGate.promise; };
+    const lost = publish('owner-pending', 7);
+    await ready('owner-pending', lost);
+    const lostId = rtmp.activeStreams.get('owner-pending').streamId;
+    publishPicture(lost);
+    await until(() => checkingOwner, 'the recorder did not reach its preflight');
+    close(lost);
+    ownerGate.resolve(false);
+    await tick();
+    assert.equal(recorder.getActiveRecording(lostId), null);
+    assert.equal(made.length, 4, 'a canceled recorder preflight cannot create a Media recording');
+
+    // A socket-only close is also caught by the publication token, even without donePublish to cancel the claim.
+    const socketGate = defer();
+    let checkingSocketOwner = false;
+    recordedElsewhere = () => { checkingSocketOwner = true; return socketGate.promise; };
+    const abrupt = publish('socket-pending', 8);
+    await ready('socket-pending', abrupt);
+    const abruptId = rtmp.activeStreams.get('socket-pending').streamId;
+    publishPicture(abrupt);
+    await until(() => checkingSocketOwner, 'the recorder did not reach preflight on the closing socket');
+    close(abrupt, { donePublish: false });
+    socketGate.resolve(false);
+    await tick();
+    assert.equal(recorder.getActiveRecording(abruptId), null);
+    assert.equal(made.length, 4, 'the closed socket no longer owns recording registration');
+    context.publishers.delete('/live/socket-pending');
+
+    // A failing mode lookup is contained within the recording start path.
+    recordedElsewhere = async () => false;
+    readMode = async () => { throw new Error('db down'); };
+    const failed = publish('mode-error', 9);
+    await ready('mode-error', failed);
+    publishPicture(failed);
+    await until(() => warnings.some((line) => /recording start.*db down/.test(line)), 'a mode error was not reported');
+    assert.equal(made.length, 4);
+    close(failed);
+    console.log('rtmp first picture: real parser, setup/reconcile, audio timeout, disconnects and recorder readiness passed');
+})().catch((err) => { console.error(err); process.exitCode = 1; }).finally(() => {
+    console.warn = warn;
+    for (const p of pubs) close(p);
+    for (const info of rtmp.activeStreams.values()) clearInterval(info.heartbeatTimer);
+    rtmp.resumeGrace.clear();
+    rtmp.stop();
+});

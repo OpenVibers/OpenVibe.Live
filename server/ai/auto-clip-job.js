@@ -156,7 +156,12 @@ async function _checkLiveStream(stream) {
         // The live path used to skip the shared registry and record only AFTER cutting, so a moment
         // already turned into a paste/clip could be cut again here. Ask before spending a clip.
         let streamSec = momentOffset;   // transcripts are in stream time; momentOffset is in the VOD's time
-        try { const part = await require('../streaming/stream-history').partForVod(rec.vodId); if (part && Number.isFinite(Number(part.at))) streamSec = momentOffset + Number(part.at); } catch { /* one-part recording */ }
+        try {
+            const history = require('../streaming/stream-history');
+            const part = await history.partForVod(rec.vodId);
+            const at = part?.at ?? (rec.type === 'external' ? history.streamSeconds(stream, rec.startedAt) : null);
+            if (at != null && Number.isFinite(Number(at))) streamSec += Number(at);
+        } catch { /* one-part recording */ }
         const speech = _speechNear(verdict.transcript, streamSec);
         // The score: no clip beats a bad clip; a fair one is kept unlisted for the streamer; a clear one is public.
         const near = _speechNear(verdict.transcript, streamSec, 20);

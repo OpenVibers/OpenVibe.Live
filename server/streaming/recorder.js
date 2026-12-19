@@ -58,7 +58,7 @@ class StreamRecorder {
      * @param {number} streamId
      * @param {string} protocol - 'rtmp' | 'jsmpeg' | 'webrtc' | 'browser' | 'screen' | 'whip'
      * @param {{ streamKey?: string, videoPort?: number }} endpoint
-     * @param {{ mode?: 'vod'|'clips', part?: number, baseTitle?: string }} opts
+     * @param {{ mode?: 'vod'|'clips', part?: number, baseTitle?: string, stillWanted?: () => boolean }} opts
      */
     /**
      * A browser broadcaster that reconnects (new WS, new transport, new producers) leaves an
@@ -271,7 +271,8 @@ class StreamRecorder {
     }
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
-        if (this.activeRecordings.has(streamId) || this._startClaims.has(streamId)) return;
+        const stillWanted = opts.stillWanted || (() => true);
+        if (!stillWanted() || this.activeRecordings.has(streamId) || this._startClaims.has(streamId)) return;
         // All callers (produce, reconcile, WHIP/RTMP, disk retry) claim the same slot before either await.
         const claim = {};
         this._startClaims.set(streamId, claim);
@@ -284,11 +285,11 @@ class StreamRecorder {
                 return;
             }
             // A caller can have seen this stream live before its recording-mode/owner lookup yielded.
-            if (Number(stream.is_live) !== 1 || this._startClaims.get(streamId) !== claim) return;
+            if (!stillWanted() || Number(stream.is_live) !== 1 || this._startClaims.get(streamId) !== claim) return;
             // OpenRestream records its own ingest (including robot and WHIP slots). Live adopts that recording.
             if (await this._recordedElsewhere(streamId)) return;
             // A stop can cancel this claim, and an external or chunk recording can claim the active slot meanwhile.
-            if (this._startClaims.get(streamId) !== claim || this.activeRecordings.has(streamId)) return;
+            if (!stillWanted() || this._startClaims.get(streamId) !== claim || this.activeRecordings.has(streamId)) return;
         } finally {
             // A canceled caller must not clear a replacement caller's claim.
             if (this._startClaims.get(streamId) === claim) this._startClaims.delete(streamId);
@@ -363,6 +364,7 @@ class StreamRecorder {
      */
     _maybeRetryAfterDiskRefusal(streamId, protocol, endpoint, opts, err) {
         if (!/disk/i.test(String(err?.message || ''))) return;
+        if (opts.stillWanted && !opts.stillWanted()) return;
         const attempt = (opts._diskRetries || 0) + 1;
         if (attempt > StreamRecorder.DISK_RETRY_MAX) {
             console.error(`[VOD] Giving up on recording stream ${streamId} — Media still refusing for disk space after ${attempt - 1} retries`);
@@ -416,13 +418,14 @@ class StreamRecorder {
         return id;
     }
 
-    async _startRtmpRecording(streamId, stream, rec, endpoint) {
+    async _startRtmpRecording(streamId, stream, rec, endpoint, opts = {}) {
         if (!endpoint.streamKey) throw new Error('RTMP recording needs a stream key');
         const config = require('../config');
         await this._createVod(streamId, stream, rec, rec);
-        if (rec._cancel) return this._abort(streamId, rec);
+        if (rec._cancel || (opts.stillWanted && !opts.stillWanted())) return this._abort(streamId, rec);
         const rtmpUrl = `rtmp://127.0.0.1:${config.rtmp.port}/live/${endpoint.streamKey}`;
         await media.ingestRtmp(rec.vodId, rtmpUrl);
+        if (rec._cancel) return; // The old part is already being finalized; do not announce it as started.
         this._partStarted(stream, rec);
         console.log(`[VOD] Media RTMP ingest started: stream ${streamId} to vod ${rec.vodId} (${rec.mode})`);
     }
@@ -681,23 +684,22 @@ class StreamRecorder {
 
     /**
      * Another service's recording of this stream (OpenRestream's of a robot or WHIP session) becomes the stream's active
-     * recording, so everything that asks for it (the Clip button, auto-clips, live previews, the replay's part list)
-     * finds it. Live never stops or finalizes it: its owner does. Same VOD again: nothing changes.
+     * recording, so everything that asks for it (the Clip button, auto-clips, live previews)
+     * finds it. The finalized replay is imported separately; Live never stops or finalizes it.
      */
-    adoptExternal(streamId, { vodId, source = 'external', startedAtMs = Date.now(), protocol = 'webrtc' } = {}) {
+    adoptExternal(streamId, { vodId, source = 'external', startedAtMs = Date.now(), protocol = 'webrtc', mode = 'vod' } = {}) {
         streamId = Number(streamId);
         if (!streamId || !vodId) return null;
         const had = this.activeRecordings.get(streamId);
         if (had && String(had.vodId) === String(vodId)) return had;
         if (had && had.type !== 'external') return had;   // Live records it itself: leave that recording alone
         const rec = {
-            vodId: String(vodId), protocol, endpoint: {}, mode: 'vod', clipsOnly: false, source,
+            vodId: String(vodId), protocol, endpoint: {}, mode, clipsOnly: mode === 'clips', source,
             startedAt: startedAtMs, part: had ? (had.part || 1) + 1 : 1, baseTitle: null, type: 'external', webrtcState: null,
         };
         rec.mediaStartedAt = startedAtMs;
         this.activeRecordings.set(streamId, rec);
         this._healAttempts.delete(streamId);
-        db.getStreamById(streamId).then((stream) => { if (stream) this._partStarted(stream, rec); }).catch(() => {});
         console.log(`[VOD] Stream ${streamId} is recorded by ${source} (vod ${rec.vodId})`);
         return rec;
     }
@@ -760,8 +762,8 @@ class StreamRecorder {
         const finish = (async () => {
             this._closePlainConsumers(rec.webrtcState);
             if (!rec.vodId) return;
+            if (rec.type === 'external') return;   // its owner finalizes it; verified history is imported separately
             if (rec.mediaStartedAt && !rec.clipsOnly) require('./stream-history').partEnded(streamId, rec.vodId, stoppedAt).catch(() => {});
-            if (rec.type === 'external') return;   // its owner finalizes it
             if (rec.type === 'rtp') {
                 await media.ingestRtpStop(rec.vodId).catch((e) => console.warn(`[VOD] rtp stop failed (vod ${rec.vodId}):`, e.message));
             } else if (rec.type === 'chunks') {
@@ -824,17 +826,23 @@ class StreamRecorder {
                 try { await this.startRecording(sid, proto, {}, { mode }); }
                 catch (e) { console.warn(`[VOD] heal failed for stream ${sid}:`, e.message); }
             } else if (proto === 'rtmp') {
-                let streamKey = null;
+                let streamKey, stillWanted;
                 try {
                     const rtmp = require('./rtmp-server');
                     if (rtmp && rtmp.activeStreams) {
-                        for (const [key, info] of rtmp.activeStreams) { if (info && info.streamId === sid) { streamKey = key; break; } }
+                        for (const [key, info] of rtmp.activeStreams) {
+                            if (info?.streamId === sid && info.recordingReady?.()) {
+                                streamKey = key;
+                                stillWanted = info.recordingReady;
+                                break;
+                            }
+                        }
                     }
                 } catch { /* */ }
-                if (!streamKey) continue; // publisher gone → leave for stale cleanup
+                if (!streamKey) continue; // Gone or its picture/timeout gate has not opened yet.
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing RTMP recording for live stream ${sid} (mode: ${mode})`);
-                try { await this.startRecording(sid, 'rtmp', { streamKey }, { mode }); }
+                try { await this.startRecording(sid, 'rtmp', { streamKey }, { mode, stillWanted }); }
                 catch (e) { console.warn(`[VOD] heal failed for stream ${sid}:`, e.message); }
             }
         }

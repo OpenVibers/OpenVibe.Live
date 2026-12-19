@@ -5123,6 +5123,30 @@ function _takeGoLiveHandoff({ forceCamera, forceAudio, hasExplicitCamera, hasExp
 
 /* ── Per-Stream Signaling ────────────────────────────────────── */
 
+/** The open event of one signalling socket: ignored when that socket has already been replaced. An open is not yet
+ * a resumed broadcast either: the server's welcome clears the fast update ladder only after it authorized this socket. */
+function _bcSignalingOpened(ss, ws, streamId) {
+    if (!ss || ss.signalingWs !== ws) return false;
+    console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
+    _goLiveMarkOnce('signal', streamId);
+    ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
+    const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
+    if (_bcGap != null) ss._bcDropAt = null;
+    try {
+        if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
+    } catch { /* optional */ }
+    try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
+    // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
+    // so any old producers are invalid and would cause "already-producing" false positives.
+    if (_sfuProduceStates.has(streamId)) {
+        console.log('[SFU Produce] Clearing stale produce state on signaling reconnect for stream', streamId);
+        _cleanupSfuProduce(streamId);
+    }
+    _ensureSfuBroadcastReady(streamId, 'signaling-open');
+    if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
+    return true;
+}
+
 function connectSignaling(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.streamData || !ss.localStream) return;
@@ -5147,32 +5171,16 @@ function connectSignaling(streamId) {
     ss._reportedShape = null;   // a new socket (or a restarted server) hears the current shape again
     ss.signalingIntentionalClose = false;
 
-    ws.onopen = () => {
-        console.log(`[Broadcast] Signaling connected for stream ${streamId}`);
-        _goLiveMarkOnce('signal', streamId);
-        ss.signalingReconnectDelay = 3000; // reset backoff on successful connect
-        const _bcGap = ss._bcDropAt ? Date.now() - ss._bcDropAt : null;
-        if (_bcGap != null) ss._bcDropAt = null;
-        try {
-            if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
-        } catch { /* optional */ }
-        try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
-        // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
-        // so any old producers are invalid and would cause "already-producing" false positives.
-        if (_sfuProduceStates.has(streamId)) {
-            console.log('[SFU Produce] Clearing stale produce state on signaling reconnect for stream', streamId);
-            _cleanupSfuProduce(streamId);
-        }
-        _ensureSfuBroadcastReady(streamId, 'signaling-open');
-        if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
-    };
+    ws.onopen = () => { _bcSignalingOpened(ss, ws, streamId); };
 
     ws.onmessage = async (e) => {
-        try { await handleSignalingMessage(streamId, JSON.parse(e.data)); }
+        if (ss.signalingWs !== ws) return;
+        try { await handleSignalingMessage(streamId, JSON.parse(e.data), ws); }
         catch (err) { console.error('[Broadcast] Signaling message error:', err); }
     };
 
     ws.onerror = (err) => {
+        if (ss.signalingWs !== ws) return;
         console.error(`[Broadcast] Signaling error for stream ${streamId}`);
         if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('error');
     };
@@ -5215,15 +5223,17 @@ function connectSignaling(streamId) {
         if (broadcastState.streams.has(streamId) && ss.streamData) {
             if (!ss._bcDropAt) ss._bcDropAt = Date.now();
             try { _bcHealthDrop(ss); } catch { /* optional */ }
-            const delay = ss.signalingReconnectDelay;
-            // At most 15 s between tries: the server keeps the stream live for five minutes.
-            ss.signalingReconnectDelay = Math.min(ss.signalingReconnectDelay * 1.5, 15000);
-            console.log(`[Broadcast] Reconnecting signaling for stream ${streamId} in ${Math.round(delay)}ms`);
+            // A server that announced an update first (a deploy) reconnects us as soon as it is back; only an
+            // unannounced drop pays the normal backoff (up to 15 s, the server holds the stream for five minutes).
+            const restartDelay = _bcServerRestartReconnectDelay(ss);
+            const delay = restartDelay != null ? restartDelay : ss.signalingReconnectDelay;
+            if (restartDelay == null) ss.signalingReconnectDelay = Math.min(ss.signalingReconnectDelay * 1.5, 15000);
+            console.log(`[Broadcast] ${restartDelay != null ? 'Server update' : 'Reconnecting'} signaling for stream ${streamId} in ${Math.round(delay)}ms`);
             if (broadcastState.activeStreamId === streamId) {
                 // Reconnecting, not dead — the server keeps the stream live during a grace
                 // window, so show "Connecting…" rather than a scary "Disconnected".
                 updateBroadcastStatus('checking');
-                toast('Server disconnected — reconnecting...', 'warning');
+                toast(restartDelay != null ? 'Server update — reconnecting...' : 'Server disconnected — reconnecting...', restartDelay != null ? 'info' : 'warning');
             }
             ss.signalingReconnectTimer = setTimeout(() => {
                 ss.signalingReconnectTimer = null;
@@ -5866,9 +5876,11 @@ function _applyIngestHealth(streamId, ss, msg) {
     if (!nothing) ss._emptyWarned = false;
 }
 
-async function handleSignalingMessage(streamId, msg) {
+async function handleSignalingMessage(streamId, msg, sourceWs = null) {
     const ss = getStreamState(streamId);
     if (!ss) return;
+    // A delayed frame from a replaced socket must never change the active connection's retry schedule or status.
+    if (sourceWs && ss.signalingWs !== sourceWs) return;
     switch (msg.type) {
         case 'caption-cue':
             _dispatchCaptionCue(streamId, msg);
@@ -5884,10 +5896,19 @@ async function handleSignalingMessage(streamId, msg) {
         case 'welcome':
             window.__bcCaptionsEnabled = msg.captions === true;
             console.log(`[Broadcast] Stream ${streamId} welcome:`, msg);
+            // Only the server's authenticated welcome ends a deploy's fast reconnect ladder; a socket that opens but
+            // closes before this (draining instance, auth failure) keeps retrying quickly.
+            ss._serverRestartAt = 0;
+            ss._serverRestartReconnectMs = 0;
             // Store server-provided ICE servers (includes TURN if configured)
             if (msg.iceServers && Array.isArray(msg.iceServers)) {
                 ss._serverIceServers = msg.iceServers;
             }
+            break;
+        case 'server-restarting':
+            // A deploy announced itself: the next close reconnects right away, keeping this broadcast.
+            _bcServerRestarting(ss, msg);
+            if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
             break;
         case 'error': toast(msg.message || 'Broadcast error', 'error'); break;
         // 11-17 (Maticus streamed 16 minutes not knowing the server could not record): the server says when it cannot
@@ -6673,6 +6694,27 @@ document.addEventListener('visibilitychange', () => {
         .catch((err) => console.warn('[Broadcast] Resume after background failed:', err.message))
         .finally(() => { _bcResuming = null; _bcSessionChanged(); });
 });
+
+/* A deploy that restarts ingest announces itself on the studio's signalling socket (plan-continuity-1217): remember
+   when it said so, and reconnect in a quick, rising few hundred ms until the new process answers. An unannounced
+   drop (a crash, a lost network) keeps the normal 3 s -> 15 s backoff. */
+const BC_SERVER_RESTART_MS = 60000;
+function _bcServerRestarting(ss, msg, now = Date.now()) {
+    if (!ss) return;
+    const raw = Number(msg && msg.reconnectInMs);
+    const wait = Number.isFinite(raw) ? Math.min(3000, Math.max(250, Math.round(raw))) : 500;
+    ss._serverRestartAt = now;
+    ss._serverRestartReconnectMs = wait;
+    ss.signalingReconnectDelay = 3000;
+}
+/** The next reconnect delay for an announced server update, or null when no fresh announcement applies. */
+function _bcServerRestartReconnectDelay(ss, now = Date.now()) {
+    if (!ss || !ss._serverRestartAt || now - ss._serverRestartAt > BC_SERVER_RESTART_MS) return null;
+    const raw = Number(ss._serverRestartReconnectMs);
+    const delay = Number.isFinite(raw) ? Math.min(3000, Math.max(250, Math.round(raw))) : 500;
+    ss._serverRestartReconnectMs = Math.min(3000, Math.round(delay * 1.5));
+    return delay;
+}
 
 /* The network came back (Wi-Fi to cellular, a tunnel, a router restart): every live stream's signalling socket
    reconnects now instead of waiting out a backoff that grew while the network was gone (plan L23 R1). The server

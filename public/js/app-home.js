@@ -144,6 +144,39 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
+let _heroRotateTimer = null;
+function startHeroRotation(words) {
+    const el = document.getElementById('hero-rotate');
+    const generated = document.getElementById('hero-tagline-generated');
+    const authored = document.getElementById('hero-tagline-static');
+    clearInterval(_heroRotateTimer);
+    _heroRotateTimer = null;
+    if (!el || !generated || !authored) return;
+    if (!words?.length) {
+        generated.hidden = true;
+        el.textContent = '';
+        authored.classList.remove('is-standby');
+        authored.removeAttribute('aria-hidden');
+        return;
+    }
+    let i = 0;
+    el.textContent = words[i];
+    el.classList.add('visible');
+    authored.classList.add('is-standby');
+    authored.setAttribute('aria-hidden', 'true');
+    generated.hidden = false;
+    if (words.length < 2) return;
+    const timer = _heroRotateTimer = setInterval(function rotateHeroAudience() {
+        el.classList.remove('visible');
+        setTimeout(() => {
+            if (_heroRotateTimer !== timer) return;
+            i = (i + 1) % words.length;
+            el.textContent = words[i];
+            el.classList.add('visible');
+        }, 400);
+    }, 3000);
+}
+
 // ── Hero quip rotator (funny AI-generated slogans) ──────────────
 const HERO_FALLBACK_QUIPS = [
     'No investors. No suits. Just vibes.',
@@ -859,6 +892,7 @@ function _heroViewCurrent(view) {
 async function loadHeroData() {
     if (_heroView) {
         _heroView.copy?.stop();
+        startHeroRotation();
         stopHeroQuips();
     }
     const page = document.getElementById('page-home');
@@ -870,6 +904,7 @@ async function loadHeroData() {
         view.copy?.stop();
         if (_heroView === view) {
             _heroView = null;
+            startHeroRotation();
             stopHeroQuips();
         }
     });

@@ -55,14 +55,24 @@ function _heroRememberSlogans(slogans) {
         }
     } catch { /* quota or denied storage; the in-memory revision still fences this tab */ }
 }
+function _cleanAudiences(arr) {
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(s => typeof s === 'string')
+        .map(s => s
+            .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
+            .replace(/^\s*for\s+/i, '')
+            .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
+            .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
+            .replace(/[.!,;:]+$/, ''))
+        .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
+}
 function _heroLegacySlogans(slogans, current) {
     // An older server or pre-versioned stored batch can be accepted only from a live reply.
     // Once a versioned batch or reset is known, no legacy response can replace it.
     if (slogans?.ai !== true || slogans.copy_revision != null || !Number.isSafeInteger(slogans.updated_at)
         || slogans.updated_at <= (current?.updated_at || 0) || !Number.isSafeInteger(slogans.next_at)
         || slogans.next_at <= slogans.updated_at) return false;
-    return _heroQuips(slogans).length > 0 || (Array.isArray(slogans.audiences)
-        && slogans.audiences.some(a => typeof a === 'string' && a.trim() && a.length <= 60));
+    return _heroQuips(slogans).length > 0 || _cleanAudiences(slogans.audiences).length > 0;
 }
 function _heroQuips(slogans) {
     return Array.isArray(slogans?.quips) ? slogans.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
@@ -73,7 +83,11 @@ function _drawSloganCopy(view, incoming) {
     const sl = known || (_heroLegacySlogans(incoming, view.displayedSlogans) ? incoming : view.displayedSlogans);
     if (view.slogans && sl === view.displayedSlogans) return false;
     view.displayedSlogans = sl;
-    // #1528 removed the AI audience headline. The network links and authored promise never change.
+    // Only a confirmed AI batch supplies a generated headline. An explicit reset restores the authored
+    // line even when it carries fallback audiences; leave the separate network links untouched.
+    const words = sl?.ai === true ? _cleanAudiences(sl.audiences) : [];
+    if (words.length) startHeroRotation(words);
+    else if (sl?.copy_state === 'reset') startHeroRotation();
     const quips = _heroQuips(sl);
     if (quips.length) startHeroQuips(quips);
     else if (sl?.copy_state === 'reset') stopHeroQuips();
