@@ -91,6 +91,8 @@ const read = `(() => {
     const q = document.querySelector('#hero-quip');
     const p = document.querySelector('#hero-copy-pause');
     const t = document.querySelector('#hero-slogan-timer');
+    const timerText = document.createRange();
+    timerText.selectNodeContents(t);
     const btn = document.querySelector('#page-home .hb-stream').getBoundingClientRect();
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
     return { viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
@@ -102,6 +104,8 @@ const read = `(() => {
         height: h.getBoundingClientRect().height, fits: h.scrollWidth <= h.clientWidth + 1,
         buttonVisible: btn.bottom < innerHeight, buttonTop: btn.top, buttonLeft: btn.left,
         timerHeight: t.getBoundingClientRect().height, timerAria: t.getAttribute('aria-hidden'),
+        timerWraps: timerText.getBoundingClientRect().height > parseFloat(getComputedStyle(t).lineHeight),
+        timerFits: t.scrollWidth <= t.clientWidth + 1,
         quip: q.textContent, quipVisible: q.classList.contains('visible'),
         motion: document.documentElement.dataset.ovMotion, scheme: document.documentElement.dataset.themeMode,
         pause: display(p), paused: p.getAttribute('aria-pressed'),
@@ -202,6 +206,8 @@ const read = `(() => {
             await page.evaluate('localStorage.setItem("ovswr:0:/home/hero", JSON.stringify({v:2, at:Date.now(), d:' + JSON.stringify(overdueWithQuips) + '}))');
             await page.goto(srv.base + '/', { maxMs: 15000 });
             await h.eventually(async () => assert.strictEqual(await page.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
+            // Simulate less inline space from wider fonts beside Pause on phones, which wrapped the countdown on CI.
+            if (width === 390) await page.evaluate("document.getElementById('hero-slogan-timer').style.maxInlineSize = '150px'");
             const noTimer = await expect(false, 'reload still starts with authored markup despite warm old cache');
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
             await h.eventually(async () => assert.strictEqual((await page.evaluate(read)).generated, true), { timeout: 6000 });
@@ -225,6 +231,11 @@ const read = `(() => {
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');
             await h.eventually(async () => assert.ok(await page.evaluate("document.querySelector('#hero-slogan-timer b[data-clock]') !== null")), { timeout: 6000 });
             const withTimer = await expect(true, 'future-dated batch shows the countdown');
+            if (width === 390) {
+                assert.ok(withTimer.timerWraps && withTimer.timerFits, 'the constrained countdown wraps without clipping');
+                compare([withTimer.buttonTop, withTimer.buttonLeft], [noTimer.buttonTop, noTimer.buttonLeft],
+                    width + 'px: even a wrapped countdown preserves first-paint CTA position');
+            }
             compare({ top: withTimer.buttonTop, left: withTimer.buttonLeft, height: withTimer.timerHeight },
                 { top: beforeTimer.buttonTop, left: beforeTimer.buttonLeft, height: beforeTimer.timerHeight },
                 width + 'px: countdown preserves CTA position and timer slot height');

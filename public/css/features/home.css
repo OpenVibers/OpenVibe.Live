@@ -398,6 +398,8 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
     color: var(--text-secondary);
 }
 .hero-slogan-timer[aria-hidden="true"] { visibility: hidden; }
+/* Beside Pause, the countdown can wrap on phones. Reserve the second line before it arrives. */
+@media (max-width: 640px) { .hero-slogan-timer { min-block-size: 3em; } }
 
 @media (max-width: 640px) {
     .hero-stats { border-radius: 14px; }
