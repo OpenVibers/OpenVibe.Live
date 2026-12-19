@@ -45,9 +45,14 @@ const get = (p) => new Promise((resolve, reject) => {
         const first = await Promise.all([get('/api/home/hero'), get('/api/home/hero'), get('/api/home/hero')]);
         assert.ok(first.every((r) => r.status === 200 && r.json.stats.streams === 1), JSON.stringify(first.map((r) => r.json && r.json.stats)));
         assert.strictEqual(builds, 1, 'three asks at once, one build');
+        assert.ok(first.every((r) => Array.isArray(r.json.slogans.audiences) && !Object.hasOwn(r.json.slogans, 'activities')), 'the legacy payload leaves the activity fallback to the client');
         await get('/api/home/hero');
         assert.strictEqual(builds, 1, 'inside 15 s: no build');
 
+        await db.setState('home_hero_slogans', JSON.stringify({
+            audiences: ['Coders', 'Night owls', 'Builders', 'Ride fans'], quips: ['After dark'], updated_at: realNow(),
+            activities: ['live coding', 'Live CODING', 'Night rides', 'Fortnite matches', 'free sessions'],
+        }));
         // 20 s later the answer is old: served at once while one build runs behind it.
         Date.now = () => realNow() + 20_000;
         homeStatsDelay = 400;
@@ -58,7 +63,10 @@ const get = (p) => new Promise((resolve, reject) => {
         assert.strictEqual(builds, 2, 'one build behind them');
         await new Promise((ok) => setTimeout(ok, 600));
         Date.now = () => realNow() + 21_000;
-        assert.strictEqual((await get('/api/home/hero')).json.stats.streams, 2, 'the new build replaces it');
+        const updated = (await get('/api/home/hero')).json;
+        assert.strictEqual(updated.stats.streams, 2, 'the new build replaces it');
+        assert.deepStrictEqual([...updated.slogans.activities].sort(), ['Live coding', 'Night rides'], 'serve the cleaned stored activities beside the existing copy');
+        assert.deepStrictEqual([...updated.slogans.audiences].sort(), ['Builders', 'Coders', 'Night owls', 'Ride fans']);
         Date.now = realNow;
         console.log = quiet;
         console.log('home hero: built once and served to everyone; an older one at once while the next is built');

@@ -4,8 +4,8 @@
  *
  * Each run fuses every AI data source we have — the global chat-AI overview + running memory +
  * timeline, per-USER chat analysis for the most active chatters (running jokes, personalities),
- * recent streamer AI overviews, and recent VOD AI overviews — plus active usernames, and asks
- * the shared LLM for ~20 rotating audience words and ~20 slogans that reference the real vibe,
+ * recent streamer AI overviews, recent VOD AI overviews and public Rundown topic titles, plus active usernames. It asks
+ * the shared LLM for rotating audience words, slogans and activity phrases that reference the real vibe,
  * people, and memes of the site. Stored as a fresh daily batch in site_settings, with a static
  * fallback only for the cold-start / AI-off case.
  */
@@ -37,7 +37,7 @@ function _stripAudiencePrefix(s) {
 }
 const _BAD_AUDIENCE = /\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i;
 // What the hero may say (no "free", no nudity, nothing crude, no keyboard-mash names).
-const { publicOk } = require('./hero-copy');
+const { publicOk, cleanActivities } = require('./hero-copy');
 function _cleanList(arr, maxLen, max) {
     if (!Array.isArray(arr)) return [];
     const seen = new Set(); const out = [];
@@ -58,8 +58,8 @@ function _topUp(fresh, old, cap) {
 }
 const SLOGAN_FORMAT = 4; // bump to force a one-time regen after a prompt/format change (4: no copy about looks)
 async function _loadPool() {
-    try { const cur = await db.getState('home_hero_slogans'); const o = typeof cur === 'string' ? JSON.parse(cur) : cur; if (o) return { audiences: o.audiences || [], quips: o.quips || [], updated_at: o.updated_at || 0, v: o.v || 1 }; } catch { /* */ }
-    return { audiences: [], quips: [], updated_at: 0, v: 0 };
+    try { const cur = await db.getState('home_hero_slogans'); const o = typeof cur === 'string' ? JSON.parse(cur) : cur; if (o) return { audiences: o.audiences || [], quips: o.quips || [], activities: cleanActivities(o.activities), updated_at: o.updated_at || 0, v: o.v || 1 }; } catch { /* */ }
+    return { audiences: [], quips: [], activities: [], updated_at: 0, v: 0 };
 }
 
 // A due batch that cannot run (AI off or the daily cap reached) says why, at most once an hour: the job polls
@@ -88,6 +88,15 @@ async function tick() {
                 global = [g.overview, g.memory, tl && `Timeline: ${tl}`].filter(Boolean).join('\n').slice(0, 1800);
             }
         } catch { /* */ }
+
+        // Ground the prompt in public Rundown topics too. Keep the same input keys so
+        // this job can still reach an older AI during a rolling deploy or rollback.
+        try {
+            const topics = await require('../rundown/read').trending(4);
+            const titles = topics.slice(0, 4).map(t => typeof t?.title === 'string'
+                ? t.title.replace(/\s+/g, ' ').trim().slice(0, 65) : '').filter(Boolean);
+            if (titles.length) global = [global.slice(0, 1480), 'Public Rundown topics: ' + titles.join(' · ')].filter(Boolean).join('\n');
+        } catch { /* Public topic context is optional. */ }
 
         // ── Active chatters (ids) → per-USER chat analysis (running jokes / personalities) ──
         // Chat's top-chatters stat (site-wide, the same 14-day window), then Live drops banned
@@ -143,7 +152,10 @@ async function tick() {
         const old = await _loadPool();
         audiences = _topUp(audiences, old.audiences.map(_stripAudiencePrefix).filter(a => a && !_BAD_AUDIENCE.test(a)), TARGET);
         quips = _topUp(quips, old.quips, TARGET);
-        await db.setState('home_hero_slogans', JSON.stringify({ v: SLOGAN_FORMAT, audiences, quips, updated_at: Date.now() }));
+        const activities = cleanActivities([...cleanActivities(parsed.activities), ...old.activities]);
+        await db.setState('home_hero_slogans', JSON.stringify({
+            v: SLOGAN_FORMAT, audiences, quips, ...(activities.length ? { activities } : {}), updated_at: Date.now(),
+        }));
         console.log(`[Slogans] Fresh daily batch: ${audiences.length} words, ${quips.length} slogans (from full AI context)`);
     } catch (e) {
         _failedAt = Date.now();
