@@ -1074,12 +1074,10 @@ function createClipRecorder(stream) {
 // When streamRef.server_clip is true, the browser skips the continuous MediaRecorder
 // rolling buffer (and the JSMPEG/HLS canvas capture) entirely — a big CPU/battery win.
 function _clientClipRecordingEnabled() { return !(streamRef && streamRef.server_clip); }
-function startClipRecordingIfNeeded(stream, streamId) {
-    if (!stream) return;
-    if (!_clientClipRecordingEnabled()) return;
-    if (clipRecorder && clipSourceStream === stream && clipStreamId === streamId) return;
-    clipSourceStream = stream;
-    startClipRecording(stream, streamId);
+function startClipRecordingIfNeeded(stream, streamId, video = null) {
+    if (!stream || !_clientClipRecordingEnabled()) return;
+    if (clipSourceStream === stream && clipStreamId === streamId) return;
+    startClipRecording(stream, streamId, video);
 }
 
 /**
@@ -2465,7 +2463,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         // A source that is paused or black stays that way across a new transport: the new monitor waits for it too.
         _holdViewerForSource();
 
-        startClipRecordingIfNeeded(mediaStream, streamRef?.id);
+        startClipRecordingIfNeeded(mediaStream, streamRef?.id, video);
 
         const _onVideoPlaybackProgress = () => {
             if (inFront() && _maybeHidePlayerPlaceholderForLiveVideo(video)) {
@@ -2674,7 +2672,7 @@ function initHLS(endpoint, stream) {
             const capturedStream = video.captureStream ? video.captureStream() :
                                    video.mozCaptureStream ? video.mozCaptureStream() : null;
             if (capturedStream) {
-                startClipRecordingIfNeeded(capturedStream, streamRef?.id);
+                startClipRecordingIfNeeded(capturedStream, streamRef?.id, video);
             } else {
                 console.warn('[HLS] captureStream() not available — using canvas fallback for clips');
                 // Canvas-based fallback: draw video frames to an offscreen canvas
@@ -2712,7 +2710,7 @@ function initHLS(endpoint, stream) {
                     // Store cleanup ref
                     window._rtmpCanvasDrawInterval = _canvasDrawInterval;
 
-                    startClipRecordingIfNeeded(fallbackStream, streamRef?.id);
+                    startClipRecordingIfNeeded(fallbackStream, streamRef?.id, video);
                 } catch (fallbackErr) {
                     console.warn('[HLS] Canvas fallback also failed:', fallbackErr.message);
                 }
@@ -4018,6 +4016,7 @@ function switchToDVR(targetTime, part = null) {
     // Save the live state for later restoration
     const leavingLive = dvrState.isLive;
     if (leavingLive) {
+        _clipSourceWatch?.suspend();
         if (playerType === 'webrtc' && video.srcObject) {
             dvrState.savedSrcObject = video.srcObject;
         } else if (playerType === 'jsmpeg') {
@@ -4202,6 +4201,7 @@ function jumpToLive() {
     }
 
     dvrState.isLive = true;
+    if (playerType === 'jsmpeg') _clipSourceWatch?.resume();
     dvrState.playingPart = null;
 
     // Reset live button
@@ -4458,17 +4458,50 @@ let _clipCycleTimer = null;
 let _clipPrevSegment = null; // Backup from previous recorder cycle
 let _clipCycleGen = 0;      // Generation counter — prevents stale recorder events from corrupting state
 
-function startClipRecording(stream, streamId) {
+let _clipSourceWatch = null;
+function startClipRecording(stream, streamId, video) {
     stopClipRecording();
+    clipSourceStream = stream;
     clipStreamId = streamId;
-    _startNewRecorderCycle(stream);
-
-    // Cycle the recorder every CLIP_BUFFER_SECONDS to keep WebM cluster
-    // timestamps fresh. Without cycling, a 2-hour stream produces clusters
-    // timestamped at ~7200s — browsers can't play files with no data at t=0.
-    _clipCycleTimer = setInterval(() => {
-        _cycleClipRecorder(stream);
-    }, CLIP_BUFFER_SECONDS * 1000);
+    const events = new AbortController();
+    const suspend = () => {
+        if (_clipCycleTimer) { clearInterval(_clipCycleTimer); _clipCycleTimer = null; }
+        _clipCycleGen++;
+        if (clipRecorder && clipRecorder.state !== 'inactive') { try { clipRecorder.stop(); } catch {} }
+        clipRecorder = null;
+    };
+    const resume = () => {
+        if (events.signal.aborted || clipRecorder || !_clientClipRecordingEnabled() || !dvrState.isLive || document.hidden ||
+            (video && (video.paused || video.seeking || video.readyState < 2))) return;
+        const tracks = stream.getTracks().filter((track) => track.readyState === 'live');
+        if (!tracks.length || (stream.getVideoTracks().length && !tracks.some((track) => track.kind === 'video' && !track.muted))) return;
+        const input = new MediaStream(tracks);
+        _rememberClipSegment();
+        _startNewRecorderCycle(input);
+        if (clipRecorder) _clipCycleTimer = setInterval(() => _cycleClipRecorder(input), CLIP_BUFFER_SECONDS * 1000);
+    };
+    const listen = (target, type, fn) => target.addEventListener(type, fn, { signal: events.signal });
+    const changed = () => { suspend(); resume(); };
+    const watch = (track) => {
+        if (track.kind === 'video') {
+            listen(track, 'mute', suspend);
+            listen(track, 'unmute', resume);
+        }
+        listen(track, 'ended', changed);
+    };
+    stream.getTracks().forEach(watch);
+    listen(stream, 'addtrack', ({ track }) => { watch(track); changed(); });
+    listen(stream, 'removetrack', changed);
+    // A video stall while audio continues can overflow the WebM cluster in older Firefox. Don't encode through
+    // playback interruptions or hidden-tab canvas throttling; resume with a fresh timestamp origin.
+    listen(document, 'visibilitychange', () => { if (document.hidden) suspend(); else resume(); });
+    if (video) {
+        for (const event of ['pause', 'waiting', 'seeking', 'emptied', 'ended']) listen(video, event, suspend);
+        listen(video, 'playing', resume);
+        listen(video, 'seeked', resume);
+    }
+    _clipSourceWatch = { suspend, resume, stop() { events.abort(); suspend(); } };
+    resume();
 }
 
 function _startNewRecorderCycle(stream) {
@@ -4523,11 +4556,12 @@ function _startNewRecorderCycle(stream) {
         clipRecorder.start(1000);
         console.log(`[Clip] Rolling buffer recording started (${mimeType}, tracks: ${stream.getTracks().map(t => t.kind).join(', ')})`);
     } catch (err) {
+        clipRecorder = null;
         console.warn('[Clip] MediaRecorder not available:', err.message);
     }
 }
 
-function _cycleClipRecorder(stream) {
+function _rememberClipSegment() {
     // Save current cycle as backup (so clips right after a cycle still have data)
     if (clipHeaderChunk && clipChunks.length) {
         _clipPrevSegment = {
@@ -4537,6 +4571,10 @@ function _cycleClipRecorder(stream) {
         };
     }
 
+}
+
+function _cycleClipRecorder(stream) {
+    _rememberClipSegment();
     // Stop current recorder (triggers final ondataavailable)
     if (clipRecorder && clipRecorder.state !== 'inactive') {
         try { clipRecorder.stop(); } catch {}
@@ -4548,6 +4586,8 @@ function _cycleClipRecorder(stream) {
 }
 
 function stopClipRecording() {
+    _clipSourceWatch?.stop();
+    _clipSourceWatch = null;
     if (_clipCycleTimer) { clearInterval(_clipCycleTimer); _clipCycleTimer = null; }
     _clipCycleGen++; // invalidate any pending ondataavailable from the stopped recorder
     if (clipRecorder && clipRecorder.state !== 'inactive') {
@@ -4644,7 +4684,8 @@ async function _clientLiveClip() {
         }
     }
 
-    if (!header || !chunks.length || !clipStreamId) {
+    if (!header || !chunks.length || !clipStreamId ||
+        Date.now() - chunks.at(-1).time > CLIP_BUFFER_SECONDS * 1000) {
         toast('No clip data available yet — wait a moment', 'info');
         return;
     }

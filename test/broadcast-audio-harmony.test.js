@@ -39,7 +39,7 @@ console.log('OK B: screen-share capture publishes the mixer output');
 
 // ── C: toggling the mic only touches the mixer ───────────────────────────────────────
 const toggle = bc.slice(bc.indexOf('async function toggleScreenShareMic()'),
-                        bc.indexOf('function _republishAudioTrack('));
+                        bc.indexOf('async function _republishAudioTrack('));
 assert.ok(toggle.includes("_mixSetSource(ss, 'mic', null)"), 'muting must disconnect the mic from the mix');
 assert.ok(toggle.includes("_mixSetSource(ss, 'mic', micStream)"), 'unmuting must connect the mic to the mix');
 assert.ok(!/localStream\.removeTrack\([\s\S]{0,40}\)\s*;\s*[\s\S]{0,80}addTrack\(desktopAudioTracks/.test(toggle),
@@ -47,11 +47,11 @@ assert.ok(!/localStream\.removeTrack\([\s\S]{0,40}\)\s*;\s*[\s\S]{0,80}addTrack\
 console.log('OK C: mic toggle is a mixer operation, invisible to downstream consumers');
 
 // ── D: when the track identity DOES change, every holder is told ─────────────────────
-const republish = bc.slice(bc.indexOf('function _republishAudioTrack('));
+const republish = bc.slice(bc.indexOf('async function _republishAudioTrack('));
 for (const [what, re] of [
     ['the local SFU producer', /audioProducer\?\.replaceTrack\(\{ track \}\)/],
     ['the RobotStreamer producer', /robotStreamer\?\.audioProducer\?\.replaceTrack/],
-    ['the VOD recorder', /uploadVodRecording\(streamId, \{ finalizeStream: false \}\)[\s\S]{0,120}startVodRecording\(streamId\)/],
+    ['the VOD recorder', /uploadVodRecording\(streamId, \{ finalizeStream: false \}\)[\s\S]*?capture\.removeTrack[\s\S]*?startVodRecording\(streamId\)/],
 ]) {
     assert.ok(re.test(republish), `_republishAudioTrack must update ${what}`);
 }

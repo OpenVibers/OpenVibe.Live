@@ -18,6 +18,6 @@ assert.strictEqual(chunkOpensVod({ id: 1 }, null).status, 'needs-header');
 // The browser handles both answers (a static file: these names are its contract with the route).
 const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast.js'), 'utf8');
 assert.ok(/data\.status === 'stream-ended'/.test(js) && /data\.status === 'needs-header'/.test(js), 'broadcast.js reads both 409 answers');
-assert.ok(/function restartVodRecording\(/.test(js) && /ss\.vodRecorder !== recorder/.test(js), "a replaced recorder's last slice is dropped");
+assert.ok(/ss\.vodChunks = ss\.vodChunks\.filter\(\(chunk\) => chunk\.segmentId !== part\.segmentId\)/.test(js) && /ss\.vodRecorder !== recorder/.test(js), "a replaced recorder's last slice is dropped");
 console.log('chunk-opens-vod: ok');
 process.exit(0);
