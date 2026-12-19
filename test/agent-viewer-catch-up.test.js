@@ -252,6 +252,70 @@ async function open(video = new Video()) {
     assert.equal(replacing.state.textContent, '', 'current play result still updates its own status');
     replacing.player.close();
 
+    const concurrent = await open();
+    const knownReady = {type:'sfu-viewer-ready', rtpCapabilities:{}, producers:[{id:'desk-camera'}]};
+    const ordinarySend = concurrent.socket.send.bind(concurrent.socket);
+    let transportRequests = 0;
+    concurrent.socket.send = raw => {
+        if (JSON.parse(raw).type !== 'sfu-viewer-create-transport') return ordinarySend(raw);
+        transportRequests++;
+    };
+    concurrent.socket.restartReply = null;
+    concurrent.video.show(9000, 7000); concurrent.video.show(9040, 7040);
+    concurrent.socket.message(knownReady);
+    await tick();
+    concurrent.socket.message(knownReady);
+    await tick();
+    assert.equal(transportRequests, 1, 'duplicate READY cannot create two transports on the same socket');
+    concurrent.socket.message({type:'sfu-viewer-transport-created', id:'this-peer'});
+    await tick();
+    assert.ok(concurrent.video.srcObject, 'the pending setup receives its own response and presents the replacement');
+    concurrent.video.show(9300);
+    await advance(12000);
+    assert.equal(concurrent.socket.readyState, Socket.OPEN, 'viable same-socket recovery does not fall back to reconnect');
+    concurrent.player.close();
+
+    const timedVideo = new Video(), timedState = {};
+    const timed = window.AgentPlayer.create({streamId:42, viewTicket:'fixture-only', video:timedVideo, state:timedState});
+    const expired = Socket.peers.at(-1);
+    expired.send = raw => {
+        if (JSON.parse(raw).type === 'watch') queueMicrotask(() => expired.message(knownReady));
+    };
+    expired.dispatchEvent(new Event('open'));
+    await tick();
+    const expiredCount = Socket.peers.length;
+    await advance(12000);
+    assert.equal(expired.readyState, 3, 'an unacknowledged ordinary setup closes rather than reusing its reply queue');
+    await advance(1000);
+    const replacement = Socket.peers.at(-1);
+    assert.equal(Socket.peers.length, expiredCount + 1);
+    assert.equal(replacement.url, expired.url);
+    replacement.dispatchEvent(new Event('open'));
+    expired.message({type:'sfu-viewer-transport-created', id:'old-transport-ack'});
+    await tick();
+    assert.ok(timedVideo.srcObject, 'late ACK on a discarded socket cannot alter the replacement');
+    assert.equal(timedState.textContent, '');
+    timed.close();
+
+    const ordinaryState = {};
+    const ordinary = window.AgentPlayer.create({streamId:42, viewTicket:'fixture-only', video:new Video(), state:ordinaryState});
+    const firstOrdinary = Socket.peers.length;
+    for (let attempt = 0; attempt <= 8; attempt++) {
+        const active = Socket.peers.at(-1);
+        active.send = raw => {
+            if (JSON.parse(raw).type === 'watch') queueMicrotask(() => active.message(knownReady));
+        };
+        active.dispatchEvent(new Event('open'));
+        await tick();
+        await advance(12000);
+        assert.equal(active.readyState, 3);
+        if (attempt < 8) await advance((attempt + 1) * 1000);
+    }
+    await advance(20000);
+    assert.equal(Socket.peers.length, firstOrdinary + 8, 'READY without playback cannot reset ordinary retry limit');
+    assert.equal(ordinaryState.textContent, 'Stream not available');
+    ordinary.close();
+
     const stuck = await open(), firstCount = Socket.peers.length;
     stuck.socket.restartReply = null;
     stuck.video.show(9000,7000); stuck.video.show(9040,7040);

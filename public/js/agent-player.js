@@ -27,6 +27,7 @@
         let closed = false;
         let retries = 0;
         let reconnectTimer = null;
+        let watchTimer = null;
         let setupGeneration = 0;
         let transport = null;
         let stopFrameWatch = () => {};
@@ -94,6 +95,7 @@
             if (closed) return;
             closed = true;
             clearTimeout(reconnectTimer);
+            clearTimeout(watchTimer);
             stopCatchUp();
             if (video) video.removeEventListener('click', tapToPlay);
             stopFrameWatch();
@@ -114,6 +116,7 @@
             const recovered = () => {
                 if (!catchUp || catchUp.socket !== socket) return;
                 stopCatchUp();
+                retries = 0;
                 if (!video.paused) setState('');
             };
             if (typeof video.requestVideoFrameCallback !== 'function') {
@@ -145,6 +148,7 @@
                     ? late + 1 : 0;
                 if (late >= 2 && now - lastCatchUp >= 120000 && socket.readyState === WebSocket.OPEN) {
                     lastCatchUp = now;
+                    clearTimeout(watchTimer);
                     stopFrameWatch();
                     // The existing peer-scoped restart discards this receiver's queue. Its new decoder
                     // starts from a keyframe; other viewers and the publisher keep running.
@@ -232,7 +236,10 @@
                 video.muted = true;
                 video.playsInline = true;
                 video.play().then(() => {
-                    if (ownsMedia() && !catchUp) setState('');
+                    if (ownsMedia() && !catchUp) {
+                        retries = 0;
+                        setState('');
+                    }
                 }, () => {
                     if (ownsMedia()) setState('Tap to play');
                 });
@@ -249,9 +256,16 @@
                 if (closed || socket !== ws) return;
                 setState('Connecting…'); send({ type: 'watch' });
             });
+            // Replies are not tagged with request IDs. Never overlap setups on this socket:
+            // a second READY cannot steal the one pending transport or consumer response.
+            let settingUp = false;
             const retryWatch = delay => {
                 if (catchUp) return armCatchUp(socket, delay);
-                setTimeout(() => { if (!closed && socket === ws) send({ type: 'watch' }); }, delay);
+                if (settingUp) return;
+                clearTimeout(watchTimer);
+                watchTimer = setTimeout(() => {
+                    if (!closed && socket === ws && !settingUp && !catchUp) send({ type: 'watch' });
+                }, delay);
             };
             socket.addEventListener('message', (event) => {
                 if (closed || socket !== ws) return;
@@ -260,17 +274,24 @@
                 if (msg.type && settle(msg.type, msg)) return;   // an answer the setup is awaiting
                 switch (msg.type) {
                     case 'sfu-viewer-ready':
-                        retries = 0;
+                        if (settingUp) break;
                         if (msg.producers && msg.producers.length) {
+                            clearTimeout(watchTimer);
+                            settingUp = true;
                             const generation = ++setupGeneration;
                             const currentSetup = () => !closed && socket === ws && socket.readyState === WebSocket.OPEN
                                 && generation === setupGeneration;
                             stopFrameWatch();
-                            setup(msg.rtpCapabilities, msg.producers, socket, currentSetup).catch((err) => {
+                            setup(msg.rtpCapabilities, msg.producers, socket, currentSetup).then(() => {
+                                if (currentSetup()) settingUp = false;
+                            }, (err) => {
                                 if (!currentSetup()) return;
                                 console.warn('[AgentPlayer] setup failed:', err && err.message);
                                 setState('Reconnecting…');
-                                retryWatch(2500);
+                                // Keep this socket unavailable for further setups: an old ACK can
+                                // still arrive after its timeout. The bounded reconnect gets a clean wire.
+                                if (catchUp) armCatchUp(socket, 2500);
+                                else socket.close();
                             });
                         } else {
                             setState('Waiting for video…');
@@ -313,6 +334,7 @@
             socket.addEventListener('close', () => {
                 if (socket !== ws) return;
                 ws = null;
+                clearTimeout(watchTimer);
                 clearWaiters();
                 stopFrameWatch();
                 closeTransport();
