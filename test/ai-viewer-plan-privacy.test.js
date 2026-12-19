@@ -1,0 +1,154 @@
+'use strict';
+// All source data here is invented. Stub the model and use a disposable local DB to
+// prove what the actual planner envelope excludes and when the Rundown read refuses.
+const assert = require('node:assert/strict');
+const { PGlite } = require('@electric-sql/pglite');
+const now = Date.parse('2026-12-18T15:00:00Z');
+const stream = { id: 11, started_at: new Date(now - 600000).toISOString(), title: 'not sent' };
+const bots = [
+    { id: 100, username: 'byte', persona_json: JSON.stringify({ character: { blurb: 'little compiler', }, style: { rules: 'dry' } }), brain_json: '{"memory":"PRIVATE_OLD_MEMORY"}' },
+    { id: 200, username: 'glow', persona_json: '{"character":{"blurb":"likes colours"}}' },
+];
+const levels = { hear_enabled: true, react_to_sounds: true, vision_policy: 'thumbnail', max_open_threads: 3, max_words: 8 };
+const row = (id, who, message, extras = {}) => ({
+    id, stream_id: 11, message_type: 'chat', user_id: who, username: 'human_' + who,
+    timestamp: new Date(now - 9000).toISOString(), message, ...extras,
+});
+const rows = [
+    row(1, 1, 'HUMAN_PRIVATE?', { stream_id: 12 }),
+    row(2, 8, 'HUMAN_PRIVATE?'), row(3, 9, 'two PRIVATEWORDS'),
+    row(4, 10, 'three little words 😺'),
+    row(5, 8, 'SPOOFED_BOT_PRIVATE', { username: 'byte' }),
+    row(6, 8, 'DONATION_PRIVATE', { message_type: 'donation' }),
+    row(7, null, 'OLD_BOT_PRIVATE', { username: 'byte', source_platform: 'ai', stream_id: 12 }),
+    row(8, null, 'not this roster', { username: 'other_bot', source_platform: 'ai' }),
+    row(9, null, 'spoofed bot id private', { username: 'byte', source_platform: 'ai', metadata: { bot_id: 999 } }),
+    row(10, null, 'syntax confetti @someperson', { username: 'byte', source_platform: 'ai', metadata: { bot_id: 100 } }),
+    row(11, 7, 'OWNER_RAW_TRIGGER?'),
+];
+const calls = [];
+let providerOutput;
+let db;
+let timelineReads = 0;
+let rundownReads = 0;
+function standIn(path, exports) { require.cache[require.resolve(path)] = { id: path, loaded: true, exports }; }
+standIn('../server/db/database', {
+    getTimeline: async (_stream, q) => {
+        timelineReads++;
+        assert.equal(q.to, 600);
+        assert.ok(q.from >= 540);
+        return [
+            { kind: 'speech', start_sec: 539, end_sec: 541, text: 'STALE_TRANSCRIPT' },
+            { kind: 'speech', start_sec: 570, end_sec: 573, text: 'it compiles [noise]' },
+            { kind: 'sound', start_sec: 589, end_sec: 591, label: 'Applause', confidence: 0.91 },
+            { kind: 'sound', start_sec: 594, end_sec: 595, label: 'PRIVATE_UNKNOWN_LABEL', confidence: 1 },
+            { kind: 'speech', start_sec: 599, end_sec: 601, text: 'FUTURE_TRANSCRIPT' },
+        ];
+    },
+    getLatestStreamMemory: async () => ({ id: 3, description: 'PRIVATE_SCREEN_TEXT' }),
+    getOpenAiViewerThreads: async () => [{ stream_id: 11, awaiting: 'PRIVATE_AWAITING_NAME', last_line: 'PRIVATE_THREAD_TEXT' }],
+    all: async (sql, params) => {
+        rundownReads++;
+        let n = 0;
+        return (await db.query(sql.replace(/\?/g, () => '$' + ++n), params)).rows;
+    },
+});
+standIn('../server/chat/chat-reads', { channelMessagesPeek: () => rows });
+standIn('../server/chat/insight-client', { peekGlobal: () => assert.fail('planner must not read human chat summaries') });
+standIn('../server/ai/viewers/ai-run', { viewerRun: async (workflow, input, opts) => {
+    calls.push({ workflow, input, opts });
+    return { output: providerOutput, usage: { input: 0, output: 0, cached: 0 }, cost: 0, model: 'fixture' };
+} });
+const context = require('../server/ai/context');
+const director = require('../server/ai/viewers/director');
+
+(async () => {
+    db = new PGlite();
+    try {
+        await db.exec(`
+            CREATE TABLE streams (id int, user_id int, is_live int, is_nsfw int);
+            CREATE TABLE channels (user_id int, force_nsfw int);
+            CREATE TABLE rundown_segments (id int, stream_id int, user_id int, topic_id int, take text, score int, status text, end_sec int, vod_id int, quotes_json text);
+            CREATE TABLE rundown_topics (id int, title text, status text);
+            CREATE TABLE rundown_episodes (stream_id int, user_id int, status text, vod_id int);
+            CREATE TABLE rundown_visibility (stream_id int, vod_audience text);
+            CREATE TABLE shares (service text, kind text, resource_id text, audience text, owner_subject jsonb);
+            CREATE TABLE linked_accounts (user_id int, service text, subject_id text);
+            CREATE TABLE arena_opt_outs (user_id int);
+            INSERT INTO streams VALUES (11,7,1,0),(12,7,1,0);
+            INSERT INTO rundown_topics VALUES (2,'Compiler success','live'),(3,'WRONG_STREAM_TOPIC','live');
+            INSERT INTO rundown_segments VALUES (1,11,7,2,'The small change worked',4,'live',598,NULL,'PRIVATE_RUNDOWN_QUOTES'),
+                (2,12,7,3,'WRONG_STREAM_TAKE',5,'live',599,NULL,'unused');
+            -- The real desk registers shares as takes arrive; it does not create an episode until the stream ends.
+            INSERT INTO shares VALUES ('live','rundown-episode','11','public','{"type":"user","id":"owner-test"}'),('live','rundown-episode','12','public','{"type":"user","id":"owner-test"}');
+            INSERT INTO linked_accounts VALUES (7,'network','owner-test');
+        `);
+        const args = { userId: 7, stream, settings: levels, bots, sinceChatId: 0, now, intents: [{ kind: 'viewer', text: 'PRIVATE_INTENT_TEXT' }] };
+        const stable = context.viewerPlanPrefix({ bots, settings: levels }).text;
+        assert.ok(stable.includes('little compiler') && stable.includes('likes colours') && !stable.includes('PRIVATE_OLD_MEMORY'));
+        const tail = await context.viewerPlanTail(args);
+        const envelope = tail.data;
+        assert.deepEqual(JSON.parse(tail.text), envelope, "owner dry-run preview uses only the safe typed payload");
+        assert.deepEqual(envelope.transcript_last_minute, [{ age_sec: 30, text: 'it compiles' }]);
+        assert.deepEqual(envelope.human_chat_style, { median_words: 2, emote_rate: 0.33, question_rate: 0.33 });
+        assert.deepEqual(envelope.bot_prior_lines, [{ bot: 'byte', lines: ['syntax confetti'] }]);
+        assert.deepEqual(envelope.rundown, [{ topic: 'Compiler success', take: 'The small change worked', salience: 0.8 }]);
+        assert.equal(envelope.recent_sound, 'applause');
+        assert.equal((await context.viewerPlanTail({ ...args, settings: { ...levels, react_to_sounds: false } })).data.recent_sound, null);
+        assert.equal(tail.delta.memoryId, 3, 'the engine still has a local scene-change signal');
+        assert.deepEqual(tail.threads, [{ awaiting: true }], 'thread activity only, never its data');
+        assert.doesNotMatch(JSON.stringify(envelope), /PRIVATE|HUMAN|human_\d|someperson|WRONG_STREAM|STALE_TRANSCRIPT|FUTURE_TRANSCRIPT/);
+        await db.exec("UPDATE shares SET audience='only_me' WHERE resource_id='11'");
+        assert.deepEqual((await context.viewerPlanTail(args)).data.rundown, []);
+        await db.exec("UPDATE shares SET audience='public'; INSERT INTO rundown_episodes VALUES (11,7,'hidden',NULL)");
+        assert.deepEqual((await context.viewerPlanTail(args)).data.rundown, []);
+        await db.exec("DELETE FROM rundown_episodes; INSERT INTO channels VALUES (7,1)");
+        assert.deepEqual((await context.viewerPlanTail(args)).data.rundown, []);
+        await db.exec("UPDATE channels SET force_nsfw=0; INSERT INTO arena_opt_outs VALUES (7)");
+        assert.deepEqual((await context.viewerPlanTail(args)).data.rundown, []);
+        const before = [timelineReads, rundownReads];
+        const off = (await context.viewerPlanTail({ ...args, settings: { ...levels, hear_enabled: false, vision_policy: 'off' } })).data;
+        assert.deepEqual(off.transcript_last_minute, []);
+        assert.deepEqual(off.rundown, []);
+        assert.deepEqual([timelineReads, rundownReads], before, 'hearing opt-out also skips speech-derived Rundown data reads');
+        const one = require('../server/ai/context/viewer-plan').chatEvidence({ rows: rows.filter((x) => x.user_id === 8), bots, streamId: 11, userId: 7, started: now - 600000, now });
+        assert.equal(one.human_style, null, 'one person is not a style sample');
+
+        const planInput = { stableText: stable, contextData: { ...envelope, unknown: 'PRIVATE_EXTRA_FIELD' }, volatileText: 'PRIVATE_V2_FALLBACK_OCR',
+            moment: { source: 'highlight', kind: 'salient', score: 86, username: 'PRIVATE_USER', text: 'PRIVATE_OCR_TEXT', id: 'PRIVATE_ID' },
+            bannedTopics: ['a repeated joke'],
+        };
+        const line = { bot: 'byte', target: 'ambient', text: 'the compiler lives', topic: 'compile', delay_ms: 100 };
+        providerOutput = { skip: false, lines: [line] };
+        assert.equal((await director.plan(planInput)).plan.lines.length, 1);
+        const call = calls[0];
+        assert.equal(call.workflow, 'live.viewers.plan');
+        assert.match(call.input.volatile, /"moment":\{"source":"highlight","kind":"salient","salience":0\.86\}/);
+        assert.match(call.input.volatile, /"highlight_salience":0\.86/);
+        const { plannerEvidence } = require('../server/ai/context/viewer-plan');
+        assert.deepEqual(plannerEvidence({ source: 'manual', kind: 'nudge', score: 96, text: 'PRIVATE_COMMAND' }).moment,
+            { source: 'manual', kind: 'nudge', salience: 0.96 });
+        assert.equal(plannerEvidence({ source: 'manual', kind: 'question', score: 96 }).moment, null);
+        assert.equal(plannerEvidence({ source: 'speech', kind: 'question', score: 1 }).moment.salience, 0.01);
+        assert.equal(plannerEvidence({ source: 'speech', kind: 'question', score: 101 }).moment.salience, null);
+        assert.doesNotMatch(call.input.volatile, /PRIVATE|HUMAN|human_\d|someperson/);
+        providerOutput = { skip: false, lines: [
+            { ...line, target: 'viewer', reply_to: 'human_8' },
+            { ...line, text: 'on the screen there is text' },
+            { ...line, topic: 'a repeated joke' },
+        ] };
+        assert.equal((await director.plan({ ...planInput, maxLines: 8 })).plan.skip, true);
+        providerOutput = { skip: false, lines: [] };
+        assert.deepEqual((await director.plan(planInput)).plan.lines, []);
+        providerOutput = { skip: false, lines: Array(8).fill(line) };
+        assert.equal((await director.plan({ ...planInput, maxLines: 12 })).plan.lines.length, 8);
+        providerOutput = { skip: false, lines: Array(9).fill(line) };
+        assert.equal((await director.plan({ ...planInput, maxLines: 8 })).plan.skip, true);
+        providerOutput = { skip: true, lines: [line], threads_close: ['70'] };
+        assert.deepEqual((await director.plan(planInput)).plan, { skip: true, notes: '', lines: [], threads_close: [] });
+        const count = calls.length;
+        assert.equal((await director.plan({ ...planInput, maxLines: 0 })).plan.skip, true);
+        assert.equal(calls.length, count, 'zero budget does not call an AI transport');
+        console.log('ai viewer planner: privacy projection, current scoped public Rundown, independent opt-outs, and real 0–8 cap');
+    } finally { await db.close(); }
+})().catch((e) => { console.error(e.stack || e); process.exitCode = 1; });
