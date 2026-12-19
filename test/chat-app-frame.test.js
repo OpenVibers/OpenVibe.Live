@@ -1,240 +1,195 @@
-/**
- * /chat is OpenVibe.Chat's own app in a frame, with Live's voice channels above it (public/js/app-chatpage.js
- * _chatAppMount; the owner, 2026-12-11: "Just use openvibe.chat … On openvibe.live, you should use the same freaking
- * thing, but also have a voice channel at the top"):
- *   - the frame opens Chat's /embed/app, and Live's own chat stays hidden and unconnected;
- *   - the person's token goes only to Chat's origin, only when the frame itself says hello;
- *   - a frame that cannot keep the sign-in, or never answers, gives way to Live's own chat;
- *   - ?classic=1 keeps Live's own chat.
- *
- *   node test/chat-app-frame.test.js
- */
 'use strict';
-const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-chatpage.js'), 'utf8');
-const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'chatpage.css'), 'utf8');
+/** /chat uses the actual pinned Shared embed, with only the Live link and layout policy in this app. */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const root = path.join(__dirname, '..');
+const shared = path.dirname(require.resolve('openvibe-shared/frame'));
+const src = fs.readFileSync(path.join(root, 'public/js/app-chatpage.js'), 'utf8');
+const embed = fs.readFileSync(path.join(shared, 'ov-chat-embed.js'), 'utf8');
+const style = fs.readFileSync(path.join(root, 'public/css/features/chatpage.css'), 'utf8');
 
-/** Just enough DOM for the chat page's frame code. */
 function el(tag) {
-    const node = {
-        tagName: tag.toUpperCase(), children: [], parentElement: null, attrs: {}, hidden: false, textContent: '', isConnected: false,
-        classList: {
-            set: new Set(),
-            add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, contains(c) { return this.set.has(c); },
-        },
+    const n = {
+        tagName: tag.toUpperCase(), children: [], parentElement: null, attrs: {}, hidden: false, isConnected: false,
+        classList: { values: new Set(), add(c) { this.values.add(c); }, remove(c) { this.values.delete(c); }, contains(c) { return this.values.has(c); } },
         setAttribute(k, v) { this.attrs[k] = String(v); },
-        append(...kids) { for (const k of kids) { k.parentElement = this; k.isConnected = this.isConnected; this.children.push(k); } },
-        insertBefore(k, ref) { k.parentElement = this; k.isConnected = this.isConnected; const i = this.children.indexOf(ref); this.children.splice(i < 0 ? this.children.length : i, 0, k); },
-        remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((c) => c !== this); this.parentElement = null; this.isConnected = false; },
+        getAttribute(k) { return this.attrs[k] || null; },
+        append(...kids) { for (const k of kids) this.appendChild(k); },
+        appendChild(k) { k.parentElement = this; k.isConnected = this.isConnected; this.children.push(k); return k; },
+        insertBefore(k, ref) { k.parentElement = this; k.isConnected = this.isConnected; this.children.splice(this.children.indexOf(ref), 0, k); },
+        remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this); this.parentElement = null; this.isConnected = false; },
         querySelector(sel) {
-            const cls = sel.replace(/^.*\./, '');
-            const walk = (n) => { for (const c of n.children) { if (c.classList.contains(cls)) return c; const f = walk(c); if (f) return f; } return null; };
-            return walk(this);
+            const cls = sel.startsWith('.') ? sel.slice(1) : '';
+            const check = node => cls ? node.classList.contains(cls) : node.tagName === sel.toUpperCase();
+            for (const c of this.children) {
+                if (check(c)) return c;
+                const match = c.querySelector(sel); if (match) return match;
+            }
+            return null;
         },
     };
-    Object.defineProperty(node, 'className', { get() { return [...node.classList.set].join(' '); }, set(v) { node.classList.set = new Set(String(v).split(/\s+/).filter(Boolean)); } });
-    return node;
+    Object.defineProperty(n, 'className', { set(v) { this.classList.values = new Set(v.split(/\s+/)); } });
+    return n;
 }
-
-function setup({ search = '', token = 'tok.en.1' } = {}) {
-    const layout = el('div'); layout.className = 'chat-voice-layout'; layout.isConnected = true;
-    const voice = el('div'); voice.className = 'vc-sidebar';
+const origin = 'https://openvibe.chat';
+const settle = () => new Promise(setImmediate);
+function setup({ search = '', token = 'fixture-person-a', includeEmbed = true } = {}) {
+    const layout = el('div'); layout.isConnected = true;
+    const voice = el('aside'); voice.className = 'vc-sidebar';
     const main = el('div'); main.className = 'global-chat-main';
     layout.append(voice, main);
-    const posted = [];
-    const listeners = {};
-    const timers = [];
-    const calls = { initChat: 0, ai: 0 };
-    const navs = [];
-    const frameWin = { postMessage: (msg, origin) => posted.push({ msg, origin }) };
+    const posts = [], timers = new Map(), intervals = new Map(), listeners = new Map(), navigations = [], toasts = [];
+    const calls = { classic: 0, ai: 0, login: 0 };
+    const html = el('html'); const head = el('head');
     const document = {
-        querySelector: (sel) => (sel === '#page-chat .chat-voice-layout' ? layout : null),
-        createElement: (tag) => {
+        documentElement: html, head, currentScript: { src: 'https://openvibe.live/shared/ov-chat-embed.js?v=example' },
+        getElementById: id => head.children.find(el => el.id === id),
+        querySelector: sel => sel === '#page-chat .chat-voice-layout' ? layout : null,
+        createElement: tag => {
             const n = el(tag);
-            if (tag === 'iframe') n.contentWindow = frameWin;
+            if (tag === 'iframe') n.contentWindow = { postMessage: (msg, to) => posts.push({ msg, to, frame: n }) };
             return n;
         },
     };
-    const location = { search, assign: (p) => navs.push(p) };
+    const location = { search, assign: href => navigations.push(href) };
+    const values = { '--bg-primary': '#0b1220', '--accent': 'rgb(45, 212, 191)', '--border': '#333', '--secret': 'not-shared' };
     const window = {
-        addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
-        location,
+        document, location,
+        getComputedStyle: () => ({ colorScheme: 'dark', getPropertyValue: k => values[k] || '' }),
+        addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+        removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
     };
+    let seq = 0;
     const ctx = vm.createContext({
-        window, document, location, URL, console: { info() {}, log() {}, warn() {}, error() {} },
-        getStoredAuthToken: () => token,
-        withChatUi: (fn) => fn(),
-        initChat: () => { calls.initChat++; },
-        api: async () => ({}),
-        setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-        clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
-        setInterval: () => 0, clearInterval: () => {},
+        window, document, location, URL, console: { info() {} }, getStoredAuthToken: () => token,
+        withChatUi: fn => fn(), initChat: () => { calls.classic++; }, doLogin: () => { calls.login++; }, toast: m => toasts.push(m),
+        setTimeout(fn, ms) { timers.set(++seq, { fn, ms }); return seq; },
+        clearTimeout: id => timers.delete(id),
+        setInterval(fn, ms) { intervals.set(++seq, { fn, ms }); return seq; },
+        clearInterval: id => intervals.delete(id),
     });
-    vm.runInContext(src, ctx);
-    // The AI strip's poll is not what this test is about.
+    if (includeEmbed) vm.runInContext(embed, ctx, { filename: 'shared/ov-chat-embed.js' });
+    vm.runInContext(src, ctx, { filename: 'app-chatpage.js' });
     ctx.loadGlobalChatAi = () => { calls.ai++; };
-    return { ctx, layout, main, posted, listeners, timers, calls, frameWin, navs, fire: (type, e) => (listeners[type] || []).forEach((fn) => fn(e)) };
+    const frame = () => layout.querySelector('iframe');
+    const fire = (type, data) => [...(listeners.get(type) || [])].forEach(fn => fn(data));
+    const message = (data, from = origin, sender = frame()?.contentWindow) => fire('message', { origin: from, source: sender, data });
+    return { ctx, layout, main, voice, frame, posts, intervals, timers, listeners, calls, location, navigations, toasts, head, message, fire,
+        setToken: v => { token = v; } };
 }
+const plain = v => JSON.parse(JSON.stringify(v));
 
-// The frame opens Chat's app; Live's chat stays hidden and unconnected.
-{
+(async () => {
     const t = setup();
     t.ctx.loadChatPage();
-    const wrap = t.layout.children.find((c) => c.classList.contains('chat-app-frame'));
-    assert.ok(wrap, 'the frame is in the page');
-    const frame = wrap.children.find((c) => c.tagName === 'IFRAME');
-    assert.strictEqual(frame.src, 'https://openvibe.chat/embed/app?path=%2F');
-    assert.match(frame.attrs.allow, /microphone/, 'calls inside Chat can use the microphone');
-    assert.ok(t.layout.classList.contains('is-app'));
-    assert.strictEqual(t.main.hidden, true);
-    assert.strictEqual(t.calls.initChat, 0, "Live's own chat is not connected");
-    assert.ok(t.layout.children.indexOf(wrap) > t.layout.children.findIndex((c) => c.classList.contains('vc-sidebar')), 'the voice channels stay above it');
+    const first = t.frame();
+    assert.equal(first.src, 'https://openvibe.chat/embed/app?path=%2F');
+    assert.match(first.attrs.allow, /microphone/);
+    assert.equal(first.referrerPolicy, 'origin');
+    assert.match(t.head.children[0].href, /^https:\/\/openvibe\.live\/shared\/ov-chat-embed\.css\?v=[a-f0-9]{12}$/);
+    assert.ok(t.layout.children.indexOf(t.layout.querySelector('.chat-app-frame')) > t.layout.children.indexOf(t.voice));
+    assert.ok(t.layout.classList.contains('is-app') && t.main.hidden);
+    assert.equal(t.calls.classic, 0);
+    assert.ok(t.layout.querySelector('.ov-mark'), 'Shared provides the waiting mark');
     t.ctx.loadChatPage();
-    assert.strictEqual(t.layout.children.filter((c) => c.classList.contains('chat-app-frame')).length, 1, 'coming back does not add a second frame');
-    console.log('✅ /chat opens OpenVibe.Chat in a frame under the voice channels; Live chat stays unconnected');
+    assert.equal(t.frame(), first, 'returning to the route preserves the existing frame');
 
-    // The token: only to Chat's origin, only to the frame itself.
-    t.fire('message', { origin: 'https://evil.example', source: t.frameWin, data: { type: 'ov-chat-hello' } });
-    t.fire('message', { origin: 'https://openvibe.chat', source: {}, data: { type: 'ov-chat-hello' } });
-    assert.strictEqual(t.posted.length, 0, 'another site, or another window, gets nothing');
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
-    const tokenMsg = t.posted.find((m) => m.msg.type === 'ov-chat-token');
-    assert.strictEqual(JSON.stringify(tokenMsg), JSON.stringify({ msg: { type: 'ov-chat-token', token: 'tok.en.1' }, origin: 'https://openvibe.chat' }));
-    const capMsg = t.posted.find((m) => m.msg.type === 'ov-chat-capabilities');
-    assert.strictEqual(JSON.stringify(capMsg), JSON.stringify({ msg: { type: 'ov-chat-capabilities', navigate: true }, origin: 'https://openvibe.chat' }));
-    assert.strictEqual(t.posted.length, 2, 'the token and the navigation capability, nothing else');
-    assert.ok(t.posted.every((m) => m.origin === 'https://openvibe.chat'), 'only to Chat’s origin');
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: true } });
-    assert.ok(!wrap.classList.contains('is-ready'), 'the sign-in step stays out of sight');
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello', path: '/' } });
-    assert.ok(wrap.classList.contains('is-ready'), "Chat's own page fades in");
-    assert.strictEqual(t.calls.initChat, 0);
-    console.log('✅ the token goes only to openvibe.chat, only when the frame itself asks');
-}
+    const hello = { type: 'ov-chat-hello', path: '/embed/app' };
+    t.message(hello, 'https://other.example');
+    t.message(hello, origin, {});
+    await settle();
+    assert.equal(t.posts.length, 0, 'do not answer a different origin or window');
+    t.message(hello);
+    await settle();
+    assert.deepEqual(t.posts.map(p => p.msg.type).sort(), ['ov-chat-capabilities', 'ov-chat-theme', 'ov-chat-token']);
+    assert.ok(t.posts.every(p => p.to === origin && p.frame === first), 'every post uses the exact Chat origin and frame');
+    assert.equal(t.posts[0].msg.type, 'ov-chat-theme', 'theme arrives before the token');
+    assert.deepEqual(plain(t.posts[0].msg), {
+        type: 'ov-chat-theme', vars: { '--bg-primary': '#0b1220', '--border': '#333', '--border-color': '#333', '--accent': 'rgb(45, 212, 191)' },
+        scheme: 'dark', blend: true, shell: 'app',
+    });
+    assert.equal(t.posts.find(p => p.msg.type === 'ov-chat-token').msg.token, 'fixture-person-a');
+    assert.equal(t.posts.find(p => p.msg.type === 'ov-chat-capabilities').msg.navigate, true);
+    t.message({ type: 'ov-chat-ready', signed_in: true });
+    assert.ok(!t.layout.querySelector('.ov-chat-embed').classList.contains('is-ready'), 'bootstrap page stays hidden');
+    t.message({ type: 'ov-chat-hello', path: '/messages' });
+    assert.ok(t.layout.querySelector('.ov-chat-embed').classList.contains('is-ready'));
+    assert.ok(t.layout.querySelector('.chat-app-frame').classList.contains('is-ready'), 'the Live host layout is still supported');
 
-// 12-16 (the owner: "feels less like an iframe and lazily thrown in … more built into the site and page"): the frame gets
-// this page's look before the token, only Chat's origin, only the theme's colours; it has no box of its own.
-{
-    const t = setup();
-    const root = { classList: { contains: () => false } };
-    t.ctx.document.documentElement = root;
-    const values = { '--bg-primary': '#0b1220', '--accent': 'rgb(45, 212, 191)', '--border': 'rgba(255,255,255,.08)', '--secret': 'nope' };
-    t.ctx.getComputedStyle = () => ({ colorScheme: 'dark', getPropertyValue: (k) => values[k] || '' });
-    t.ctx.loadChatPage();
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello', path: '/embed/app' } });
-    assert.strictEqual(t.posted.length, 3);
-    const look = t.posted[0];
-    assert.strictEqual(look.origin, 'https://openvibe.chat');
-    assert.strictEqual(look.msg.type, 'ov-chat-theme', 'the look first');
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(look.msg.vars)), { '--bg-primary': '#0b1220', '--border': 'rgba(255,255,255,.08)', '--border-color': 'rgba(255,255,255,.08)', '--accent': 'rgb(45, 212, 191)' }, 'the theme colours only');
-    assert.strictEqual(look.msg.scheme, 'dark');
-    assert.strictEqual(look.msg.blend, true, "this page's background shows through");
-    assert.strictEqual(t.posted[1].msg.type, 'ov-chat-token');
-    assert.strictEqual(JSON.stringify(t.posted[2].msg), JSON.stringify({ type: 'ov-chat-capabilities', navigate: true }), 'then the navigation capability');
-    const wrap = t.layout.children.find((c) => c.classList.contains('chat-app-frame'));
-    assert.ok(!wrap.classList.contains('is-ready'), 'the sign-in step is not shown');
-    assert.match(css, /\.chat-app-frame \{[^}]*border: 0; border-radius: 0; background: none; \}/, 'no box');
-    assert.match(css, /\.chat-app-frame iframe \{[^}]*opacity: 0;/);
-    assert.match(css, /\.chat-app-frame\.is-ready iframe \{ opacity: 1; \}/);
-    const wait = wrap.children.find((c) => c.classList.contains('chat-app-wait'));
-    assert.ok(wait.children.some((c) => c.classList.contains('ov-mark')), 'the mark waits');
-    console.log("✅ the frame takes this page's look and has no box of its own");
-}
-
-// An embedded link to a Live channel changes the top-level page, unless this tab is broadcasting.
-{
-    const t = setup();
-    t.ctx.loadChatPage();
-    const toasts = [];
-    t.ctx.toast = (m) => toasts.push(m);
-    const link = (href) => ({ origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-navigate', href } });
-    t.fire('message', { origin: 'https://evil.example', source: t.frameWin, data: { type: 'ov-chat-navigate', href: 'https://openvibe.live/@alex/irl' } });
-    t.fire('message', { origin: 'https://openvibe.chat', source: {}, data: { type: 'ov-chat-navigate', href: 'https://openvibe.live/@alex/irl' } });
-    assert.deepStrictEqual(t.navs, [], 'another site, or another window, cannot navigate');
-    t.fire('message', link('https://openvibe.live/@alex/irl'));
-    assert.deepStrictEqual(t.navs, ['/@alex/irl'], 'the channel path is navigated at the top level');
-    t.fire('message', link('https://openvibe.live/@alex/irl?stream=42'));
-    t.fire('message', link('https://openvibe.live/@alex/irl#about'));
-    assert.deepStrictEqual(t.navs, ['/@alex/irl', '/@alex/irl?stream=42', '/@alex/irl#about'], 'the query and fragment are kept');
-    const beforeBlocked = t.navs.slice();
-    t.fire('message', link('https://evil.example/@alex'));
-    t.fire('message', link('https://openvibe.live/not-a-channel'));
-    assert.deepStrictEqual(t.navs, beforeBlocked, 'only a plain Live channel path navigates');
+    const nav = href => ({ type: 'ov-chat-navigate', href });
+    t.message(nav('https://openvibe.live/@alex/irl'), 'https://other.example');
+    t.message(nav('https://openvibe.live/@alex/irl'), origin, {});
+    t.message(nav('https://other.example/@alex'));
+    t.message(nav('https://openvibe.live/not-a-channel'));
+    assert.deepEqual(t.navigations, []);
+    t.message(nav('https://openvibe.live/@alex/irl?stream=42#about'));
+    assert.deepEqual(t.navigations, ['/@alex/irl?stream=42#about']);
     t.ctx._chatHopWouldEndBroadcast = () => true;
-    t.fire('message', link('https://openvibe.live/@alex/irl'));
-    assert.deepStrictEqual(t.navs, beforeBlocked, 'a live broadcast is not ended by an embedded link');
-    assert.strictEqual(toasts.length, 1, 'the reason is shown');
-    console.log('✅ an embedded Live link changes the top-level page, and never during a broadcast');
-}
+    t.message(nav('https://openvibe.live/@alex/irl'));
+    assert.deepEqual(t.navigations, ['/@alex/irl?stream=42#about']);
+    assert.match(t.toasts[0], /stop your broadcast/);
 
-// "Sign in" inside Chat is Live's own sign-in.
-{
-    const t = setup({ token: null });
-    let logins = 0;
-    t.ctx.doLogin = () => { logins++; };
-    t.ctx.loadChatPage();
-    t.fire('message', { origin: 'https://evil.example', source: t.frameWin, data: { type: 'ov-chat-signin' } });
-    assert.strictEqual(logins, 0, 'only Chat may ask');
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-signin' } });
-    assert.strictEqual(logins, 1);
-    console.log("✅ Chat's Sign in is Live's own sign-in");
-}
+    t.message({ type: 'ov-chat-signin' }, 'https://other.example');
+    assert.equal(t.calls.login, 0);
+    t.message({ type: 'ov-chat-signin' });
+    assert.equal(t.calls.login, 1);
+    await settle();
+    const renewal = [...t.intervals.values()].find(i => i.ms === 30 * 60 * 1000);
+    assert.ok(renewal, 'Shared renews session credentials at the existing cadence');
+    t.setToken('fixture-person-a-renewed');
+    renewal.fn(); await settle();
+    assert.equal(t.posts.at(-1).msg.token, 'fixture-person-a-renewed');
+    const before = t.posts.length;
+    t.setToken(null);
+    t.fire('openvibe-auth-changed');
+    assert.notEqual(t.frame(), first, 'account change opens a fresh iframe');
+    assert.equal(t.listeners.get('message').size, 2, 'old host and Shared listeners are gone');
+    assert.equal(t.intervals.size, 1, 'old refresh interval is gone');
+    assert.equal(t.timers.size, 1, 'new handshake has its own timeout');
+    t.message(hello, origin, first.contentWindow);
+    await settle();
+    assert.equal(t.posts.length, before, 'the old frame gets no credentials');
+    t.message(hello);
+    await settle();
+    assert.equal(t.posts.at(-1).msg.token, null);
+    t.message({ type: 'ov-chat-ready', signed_in: false });
+    assert.ok(t.layout.classList.contains('is-app'), 'signed-out Chat stays as public read-only');
 
-// A frame that cannot keep the sign-in (no cookie in a frame): Live's own chat.
-{
-    const t = setup();
-    t.ctx.loadChatPage();
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: false } });
-    assert.ok(!t.layout.children.some((c) => c.classList.contains('chat-app-frame')), 'the frame is gone');
-    assert.ok(!t.layout.classList.contains('is-app'));
-    assert.strictEqual(t.main.hidden, false);
-    assert.strictEqual(t.calls.initChat, 1, "Live's own chat connects instead");
-    t.ctx.loadChatPage();
-    assert.strictEqual(t.calls.initChat, 2, 'and stays the chat on this visit');
-    console.log('✅ a frame that keeps no sign-in gives way to Live chat');
-}
+    for (const reason of ['no answer', 'stored session refused']) {
+        const f = setup();
+        f.ctx.loadChatPage();
+        if (reason === 'no answer') {
+            const timeout = [...f.timers.values()].find(timer => timer.ms === 12000);
+            assert.ok(timeout);
+            timeout.fn();
+        } else {
+            f.message(hello); await settle();
+            f.message({ type: 'ov-chat-ready', signed_in: false });
+        }
+        assert.equal(f.frame(), null);
+        assert.ok(!f.layout.classList.contains('is-app') && !f.main.hidden);
+        assert.equal(f.calls.classic, 1);
+        assert.equal(f.listeners.get('message').size, 0, 'no message handler behind the classic fallback');
+        f.ctx.loadChatPage();
+        assert.equal(f.calls.classic, 2, 'the fallback stays for this visit');
+    }
 
-// Signed out: the frame opens read-only and stays.
-{
-    const t = setup({ token: null });
+    for (const options of [{ search: '?classic=1' }, { includeEmbed: false }]) {
+        const classic = setup(options);
+        classic.ctx.loadChatPage();
+        assert.equal(classic.calls.classic, 1);
+        assert.equal(classic.frame(), null);
+    }
+    t.location.search = '?classic=1';
     t.ctx.loadChatPage();
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-hello' } });
-    assert.strictEqual(JSON.stringify(t.posted[0].msg), JSON.stringify({ type: 'ov-chat-token', token: null }));
-    t.fire('message', { origin: 'https://openvibe.chat', source: t.frameWin, data: { type: 'ov-chat-ready', signed_in: false } });
-    assert.ok(t.layout.classList.contains('is-app'), 'signed out, Chat is still the chat (Global is public to read)');
-    console.log('✅ signed out: Chat opens to read, no fallback');
-}
-
-// No answer at all: Live's own chat after the wait.
-{
-    const t = setup();
-    t.ctx.loadChatPage();
-    const wait = t.timers.find((x) => x.ms === 12000);
-    assert.ok(wait, 'a 12 s wait for the hello');
-    wait.fn();
-    assert.strictEqual(t.calls.initChat, 1);
-    assert.strictEqual(t.main.hidden, false);
-    console.log('✅ a frame that never answers gives way to Live chat after 12 s');
-}
-
-// ?classic=1 keeps Live's own chat.
-{
-    const t = setup({ search: '?classic=1' });
-    t.ctx.loadChatPage();
-    assert.strictEqual(t.calls.initChat, 1);
-    assert.ok(!t.layout.classList.contains('is-app'));
-    console.log('✅ ?classic=1 keeps Live chat');
-}
-
-// The layout: voice channels as a strip above the frame, the frame fills the rest.
-assert.match(css, /\.chat-voice-layout\.is-app \{ flex-direction: column;/);
-assert.match(css, /\.chat-voice-layout\.is-app \.vc-channel-list \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;/);
-assert.match(css, /\.chat-app-frame \{[^}]*flex: 1 1 auto;[^}]*min-height: 0;/);
-// Live's own chat is display: flex, which beats [hidden]: the app layout hides it by class (12-11: it squeezed the frame).
-assert.match(css, /\.chat-voice-layout\.is-app > \.global-chat-main \{ display: none; \}/);
-console.log('✅ the voice channels are a strip above the frame, which fills the rest');
+    assert.equal(t.frame(), null, 'a route change to classic removes an already mounted frame');
+    assert.ok(!t.main.hidden);
+    assert.match(style, /\.chat-voice-layout\.is-app \{ flex-direction: column;/);
+    assert.match(style, /\.chat-voice-layout\.is-app \.vc-channel-list \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;/);
+    assert.match(style, /\.chat-app-frame \{[^}]*flex: 1 1 auto;[^}]*min-height: 0;/);
+    assert.match(style, /\.chat-voice-layout\.is-app > \.global-chat-main \{ display: none; \}/);
+    console.log('chat-app-frame: real Shared mount, theme and account lifecycle; Live links, fallback, classic and voice layout verified');
+})().catch(e => { console.error(e); process.exitCode = 1; });

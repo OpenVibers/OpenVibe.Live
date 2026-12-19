@@ -234,6 +234,7 @@
         "chatExtras"
       ],
       "js": [
+        "/shared/ov-chat-embed.js",
         "/js/app-chatpage.js"
       ],
       "stubs": [
