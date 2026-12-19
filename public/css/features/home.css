@@ -1756,48 +1756,14 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* Since you were here on a wide screen: the people fill the row in columns instead of leaving the right half empty
    (2026-11-11); since 12-15 there is one section, Who was on, and its list does that (.digest-on-list). */
 
-/* A glimpse of the feed on the home (plan §V.1; app-home.js loadHomeFeedGlimpse, 12-18 H1): 3 cards on a phone and
-   6 in two columns on a computer, newest first, each its own site card, then the way into the menu's Feed. Its height is
-   held while the feed comes so nothing below it jumps. */
+/* Live lays out the shared cards; OpenVibeHome owns the cards and the Open the feed action. */
 .home-feed-glimpse { margin: 4px 0 28px; }
 .home-feed-glimpse[hidden] { display: none; }
 .home-feed-glimpse-list { min-height: 240px; }
-.home-feed-glimpse-list.is-ready { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
-.home-fg-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
-.home-fg-list > * { min-width: 0; }
-.home-fg-card {
-    display: flex; flex-direction: column; gap: 10px; min-width: 0;
-    padding: 12px; border-radius: 14px; border: 1px solid var(--border);
-    background: var(--bg-card); color: var(--text-primary); text-decoration: none;
-    transition: border-color .15s, background-color .15s;
-}
-.home-fg-card:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: var(--bg-hover, var(--bg-card)); }
-.home-fg-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.home-fg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
-.home-fg-site { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.home-fg-mark {
-    flex: none; width: 24px; height: 24px; border-radius: 50%;
-    display: inline-flex; align-items: center; justify-content: center;
-    background: hsl(var(--h, 215) 62% 45%); color: #fff; font-size: .72rem; font-weight: 800;
-}
-.home-fg-site-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .82rem; font-weight: 700; color: var(--text-primary); }
-.home-fg-live { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--live-red-fill); color: #fff; font-size: .62rem; font-weight: 800; letter-spacing: .04em; }
-.home-fg-time { flex: none; font-size: .75rem; color: var(--text-muted); }
-.home-fg-media { display: block; overflow: hidden; border-radius: 10px; background: var(--bg-tertiary); aspect-ratio: 16 / 9; }
-.home-fg-media img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.home-fg-title { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; font-size: .95rem; line-height: 1.35; font-weight: 700; color: var(--text-primary); }
-.home-fg-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .83rem; line-height: 1.45; color: var(--text-secondary); }
-.home-fg-by { font-size: .76rem; color: var(--text-secondary); }
-.home-fg-more {
-    align-self: center; display: inline-flex; align-items: center; justify-content: center;
-    min-height: 44px; padding: 0 22px; border-radius: 999px; cursor: pointer; font: inherit; font-size: .87rem; font-weight: 700;
-    color: var(--text-primary); background: color-mix(in srgb, var(--accent) 20%, var(--bg-primary));
-    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
-}
-.home-fg-more:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-primary)); }
-.home-fg-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.home-feed-glimpse-list.is-ready { min-height: 0; }
+.home-feed-glimpse-list .ovfd-list { grid-template-columns: minmax(0, 1fr); }
 @media (min-width: 700px) {
-    .home-fg-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
+    .home-feed-glimpse-list .ovfd-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
 }
 
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
