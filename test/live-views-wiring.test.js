@@ -39,7 +39,7 @@ assert.ok(sp.includes('removeEventListener(type, fn, opts)'), 'the old stream\'s
 
 // ── Channel page: one open per channel view, cards carry data-ov-view for VODs and clips ──
 const ch = read('public/js/app-channel.js');
-assert.ok(ch.includes("whenOpenVibeViews(function (ov)") && ch.includes("ov.open({ service: 'live', kind: 'channel', id: username })"), 'channel page opens one live channel view when OpenVibeViews has loaded');
+assert.ok(ch.includes("whenOpenVibeViews(function (ov)") && ch.includes("const channelViewId = String((ch && ch.username) || username).toLowerCase();") && ch.includes("ov.open({ service: 'live', kind: 'channel', id: channelViewId })"), 'channel page opens one canonical live channel view when OpenVibeViews has loaded');
 assert.ok(ch.includes("ovViewAttr('vod', v.id)") && ch.includes("ovViewAttr('clip', cl.id)"), 'channel VOD and clip cards mark data-ov-view');
 assert.ok(ch.includes("card.setAttribute('data-ov-view'"), 'AI clips cards mark data-ov-view');
 assert.ok(ch.includes('ovViewsBadge(cardViews(cl))') && ch.includes('cardViews(item)') && ch.includes('cardViews(v)'), 'channel badges prefer counts.views');
@@ -48,10 +48,12 @@ assert.ok(ch.includes('ovViewsBadge(cardViews(cl))') && ch.includes('cardViews(i
 const home = read('public/js/app-home.js');
 assert.ok(home.includes('ovViewAttr(it.kind, it.id)') && home.includes("ovViewAttr('vod', v.id)") && home.includes("ovViewAttr('clip', c.id)"), 'home VOD and clip cards mark data-ov-view');
 assert.ok(home.includes('ovViewsBadge(cardViews(v))') && home.includes('ovViewsBadge(cardViews(c))'), 'home cards prefer counts.views');
+assert.ok(home.includes("ovViewAttr('stream', s.id)") && home.includes('ovViewsBadge(cardViews(s))'), 'home live stream cards carry their live:stream ref and public view badge');
 const feed = read('public/js/content-feed.js');
 assert.ok(feed.includes("'data-ov-view': `media:vod:${it.id}`") && feed.includes("'data-ov-view': `media:clip:${it.id}`"), 'content feed cards mark data-ov-view');
+assert.ok(feed.includes('ovViewsOptedOut()') && ch.includes('ovViewsOptedOut()') && sp.includes('ovViewsOptedOut()'), 'GPC/DNT leave every card and player unlinked from the view store');
 const app = read('public/js/app.js');
-assert.ok(app.includes('function cardViews(it)') && app.includes('function ovViewAttr(kind, id)') && app.includes('function whenOpenVibeViews(fn, tries)'));
+assert.ok(app.includes('function cardViews(it)') && app.includes('function ovViewAttr(kind, id)') && app.includes('function whenOpenVibeViews(fn, tries)') && app.includes('function ovViewsOptedOut()'));
 
 // ── Server list proxies: public counts only, owner views_real after the ownership check ──
 const vods = read('server/media-proxy/vods.js');
@@ -63,6 +65,7 @@ assert.ok(clips.includes('real: 1') && clips.includes('takeViews(c, { owner: tru
 const streaming = read('server/streaming/routes.js');
 assert.ok(streaming.includes('const ownerReal = isOwner ? { real: 1 } : {};') && streaming.includes('takeViews(row, { owner: !!isOwner })'), 'the channel answer shapes owner and public counts');
 assert.ok(streaming.includes('...(isOwner ? { real: 1 } : {})') && streaming.includes('takeViews(c, { owner: !!isOwner })'), 'clips-taken does too');
+assert.ok(streaming.includes('const countsByRef = {};') && streaming.includes('mc.viewCounts(') && streaming.includes('publicCounts(c)'), 'the live stream list attaches only public view counts');
 assert.ok(read('server/content/feed.js').includes('views: viewTotal('), 'the content feed prefers counts.views');
 const mc = read('server/media-client.js');
 assert.ok(mc.includes('!${real ? \'&real=1\' : \'\'}`') === false);

@@ -1018,7 +1018,9 @@ function ovClearStrandedOverlays() {
  * corner of the card.
  */
 function ovViewsBadge(n) {
-    const v = Math.max(0, Number(n) || 0);
+    // Unknown (no count yet, or Media unavailable) draws no badge: never a zero dressed as a real count.
+    if (n == null || n === '' || !Number.isFinite(Number(n))) return '';
+    const v = Math.max(0, Number(n));
     // Thresholds are set just below the round number, not at it: 999,999 rounds to 1000 in the
     // K branch and would render "1000K".
     const label = v >= 999500 ? (v / 1000000).toFixed(v >= 9999500 ? 0 : 1).replace(/\.0$/, '') + 'M'
@@ -1034,9 +1036,24 @@ function cardViews(it) {
     if (c && c.views != null && Number.isFinite(Number(c.views))) return Math.max(0, Number(c.views));
     return it && it.view_count != null && Number.isFinite(Number(it.view_count)) ? Math.max(0, Number(it.view_count)) : null;
 }
+/** Whether this browser asked sites not to track it (Global Privacy Control or Do Not Track). */
+function ovViewsOptedOut() {
+    try {
+        const nav = typeof navigator !== 'undefined' ? navigator : null;
+        return !!nav && (nav.globalPrivacyControl === true || nav.doNotTrack === '1');
+    } catch { return false; }
+}
 function ovViewAttr(kind, id) {
+    // GPC/DNT: leave the card unlinked from the view store so no impression or preview session is sent.
+    try {
+        const nav = typeof navigator !== 'undefined' ? navigator : null;
+        if (nav && (nav.globalPrivacyControl === true || nav.doNotTrack === '1')) return '';
+    } catch { /* */ }
     const n = String(id == null ? '' : id);
-    return (kind === 'clip' || kind === 'vod') && /^\d{1,15}$/.test(n) ? ` data-ov-view="media:${kind}:${n}"` : '';
+    if (!/^\d{1,15}$/.test(n)) return '';
+    if (kind === 'clip' || kind === 'vod') return ` data-ov-view="media:${kind}:${n}"`;
+    if (kind === 'stream') return ` data-ov-view="live:stream:${n}"`;
+    return '';
 }
 // OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
 // with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).

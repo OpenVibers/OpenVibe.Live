@@ -111,9 +111,22 @@ const pixels = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAA
 const count = (n) => 'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length === ' + n;
 const scroll = (page) => page.evaluate("document.getElementById('home-feed-glimpse').scrollIntoView({block:'start'})");
 async function wait(page, js) {
-    return h.eventually(async () => {
-        assert.ok(await page.evaluate(js), js + ' (browser errors: ' + JSON.stringify(page.state.errors) + ')');
-    }, { timeout: 5500, every: 35 });
+    try {
+        return await h.eventually(async () => {
+            assert.ok(await page.evaluate(js), js);
+        }, { timeout: 5500, every: 35 });
+    } catch (error) {
+        const state = await page.evaluate(`(() => {
+            const box = document.getElementById('home-feed-glimpse-list');
+            return { cards: box?.querySelectorAll('.ovfd-list > article').length, more: !!box?.querySelector('.ovfd-glimpse-more'),
+                shared: !!window.OpenVibeHome?.glimpse, styles: !!document.getElementById('ovh-styles')?.sheet,
+                hidden: document.getElementById('home-feed-glimpse')?.hidden, requests: window.__feedRequests,
+                images: Array.from(box?.querySelectorAll('img') || [], img => [img.src, img.naturalWidth]),
+                titles: box?.textContent.trim().slice(0, 300) };
+        })()`).catch(() => null);
+        error.message += ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')';
+        throw error;
+    }
 }
 async function imageFixture(page) {
     page.on('Fetch.requestPaused', ({ requestId }) => {
@@ -138,7 +151,8 @@ async function checkCard(page, width) {
         const label = labelRange.getBoundingClientRect();
         const header = first.querySelector('.ovfd-head').getBoundingClientRect();
         return {
-            titles: posts.map(x => x.querySelector('.ovfd-title').textContent),
+            // Shared 4.473 moves a site-owned card's headline into its header, while person posts keep a body title.
+            titles: posts.map(x => (x.querySelector('.ovfd-title') || x.querySelector('.ovfd-who > b')).textContent),
             templated: !!first.querySelector('a.ovfd-card') && !root.querySelector('.home-fg-card'),
             sharedMounted: !!window.OpenVibeHome?.glimpse,
             columns: getComputedStyle(list).gridTemplateColumns.split(' ').length,

@@ -23,7 +23,7 @@
  * POST   /api/streams/:id/follow         - Follow/unfollow streamer
  */
 const express = require('express');
-const { takeViews, viewTotal } = require('../media-proxy/views-shape');
+const { takeViews, viewTotal, publicCounts } = require('../media-proxy/views-shape');
 const db = require('../db/database');
 const contentLabels = require('../labels');
 const { can, isOwner: isSiteOwner } = require('../auth/permissions');
@@ -40,6 +40,23 @@ const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
 const broadcastEvents = require('./broadcast-events');
 const streamHealth = require('./stream-health');
+
+const VIEW_COUNTS_WAIT_MS = 150;
+/** Optional view counts: wait at most ms (plus a hair for the client timeout), then carry on without them. */
+function _boundedCounts(tasks, ms = VIEW_COUNTS_WAIT_MS) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        };
+        const timer = setTimeout(() => done([]), ms + 25);
+        Promise.all((tasks || []).map((task) => Promise.resolve(task).catch(() => null)))
+            .then((results) => done(results), () => done([]));
+    });
+}
 
 /** A live WebRTC stream's playback: Live's own room, or the OpenRestream session it mirrors (its viewer signaling). */
 async function webrtcEndpoint(streamId) {
@@ -1359,6 +1376,25 @@ router.get('/', optionalAuth, async (req, res) => {
                 ...(stageLive ? { stage_live: stageLive } : {}),
             });
         }));
+        // The one view store's public numbers for the live cards (Media, GET /api/v1/views/counts), the same
+        // refs and counts the channel page and player use; real numbers never appear on this public list.
+        // Optional: Media gets a short bounded wait, and a restore drill makes no call at all.
+        const countsByRef = {};
+        if (!require('../drill').enabled && enriched.length) {
+            try {
+                const mc = require('../media-client');
+                const chunks = [];
+                for (let i = 0; i < enriched.length; i += 50) {
+                    chunks.push(mc.viewCounts(enriched.slice(i, i + 50).map((x) => ({ service: 'live', kind: 'stream', id: String(x.id) })), { timeoutMs: VIEW_COUNTS_WAIT_MS }));
+                }
+                const results = await _boundedCounts(chunks, VIEW_COUNTS_WAIT_MS);
+                for (const out of results) if (out) Object.assign(countsByRef, out);
+            } catch { /* a card without a count */ }
+        }
+        for (const stream of enriched) {
+            const c = countsByRef[`live:stream:${stream.id}`];
+            stream.counts = c ? publicCounts(c) : null;
+        }
         // Agent streams are their own row (the design's "Agents live", after people's streams). They are never in
         // `streams`: an agent's screen is not a person's channel going live.
         let agents = [];
