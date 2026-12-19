@@ -52,9 +52,11 @@ assert.match(src, /const recDelta = _heroRecentDeltaHTML;/, 'the board uses the 
 assert.match(src, /const html = _heroRecentDeltaHTML\(rec, key === 'hoursWatched' \? 'h' : ''\);/, 'the poller rebuilds the same pair');
 // The key (12-12, the owner: "key cards … match the things they represent"): the tiles' own pills, each with its meaning.
 assert.match(src, /<div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">/);
-assert.match(src, /<span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>\+12<\/b><\/span><span class="hsk-t">this week<\/span><\/span>/, 'the week\'s new count, as its green pill');
-assert.match(src, /<span class="hsk-pair"><span class="hsp is-up"><i><\/i>8%<\/span><span class="hsp is-down"><i><\/i>8%<\/span><\/span><span class="hsk-t">vs before<\/span>/, 'the change, up and down as the tiles draw it');
-assert.match(src, /<span class="hsp is-flat">avg 3<\/span><span class="hsk-t">24 h average<\/span>/);
+// 12-19 (the owner: "remove the numbers from the key … put a number sign there"): the key is written in symbols
+assert.match(src, /<span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>\+#<\/b><\/span><span class="hsk-t">new this week<\/span><\/span>/);
+assert.match(src, /<span class="hsp is-up"><i><\/i>%<\/span><span class="hsk-t">vs the week before<\/span>/);
+assert.match(src, /<span class="hsp is-flat">avg #<\/span><span class="hsk-t">a day<\/span>/);
+assert.ok(!/<b>\+\d+<\/b><\/span><span class="hsk-t">|>\d+%<\/span><span class="hsk-t">|avg \d/.test(src.slice(src.indexOf('hero-stat-key'), src.indexOf('hero-stat-key') + 2000)), 'no example numbers in the key');
 assert.match(src, /<span class="hsp is-flat">quiet<\/span><span class="hsk-t">none right now<\/span>/, '"quiet" is explained too');
 
 // The board: each chart metric once, and visitors are one chip (the same table was "Visitors" and "Anons").

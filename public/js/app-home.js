@@ -158,7 +158,11 @@ function _setHeroAudience(copy, phrase) {
     // The authored span still reserves the first-paint height. The matching grid/visibility
     // rules are in style.core.css as well as in the late full stylesheet.
     copy.audience.node.textContent = phrase;
+    const act = document.getElementById('hero-activity');
+    const acts = _heroSloganView && _heroSloganView.activities;
+    if (act && acts && acts.length && phrase) act.textContent = acts[Math.abs([...phrase].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)) % acts.length];
     copy.authored.classList.toggle('is-standby', !!phrase);
+    copy.authored.closest('.hero-tagline')?.classList.add('is-ready');
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
     copy.generated.hidden = !phrase;
@@ -193,12 +197,20 @@ function _syncHeroCopy(view) {
         const timer = track.timer = setInterval(function rotateHeroCopy() {
             if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden) return;
             track.index = (track.index + 1) % track.values.length;
+            const actNode = track === copy.audience ? document.getElementById('hero-activity') : null, actWas = actNode?.textContent;
             track.show(track.values[track.index]);
             // There's no blank frame preceding a word change. Calm rotates half as often
             // without fades; Off and Pause remove both clocks.
             if (!calm) {
                 track.animation?.cancel();
-                track.animation = track.node.animate?.([{ opacity: .8 }, { opacity: track.opacity }], { duration: 180 });
+                // 12-19: the audience and its activity roll up into place like a slot; the quip rises a little
+                const roll = track === copy.audience;
+                const frames = roll
+                    ? [{ opacity: 0, transform: 'translateY(.42em)', filter: 'blur(5px)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
+                    : [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: track.opacity, transform: 'none' }];
+                const timing = { duration: roll ? 460 : 380, easing: 'cubic-bezier(.2,.8,.2,1)' };
+                track.animation = track.node.animate?.(frames, timing);
+                if (actNode && actNode.textContent !== actWas) actNode.animate?.(frames, { ...timing, delay: 40 });   // only a new word rolls
             }
         }, track.interval * (calm ? 2 : 1));
     }
@@ -223,6 +235,10 @@ function _mountHeroCopy(view) {
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
     window.addEventListener('ov:display', copy.sync);
+    // 12-19 (the owner: "hide and async … place a loader animation and effects instead of showing" the authored line
+    // first): the headline waits behind a shimmer for the AI line; after 4.5 s the authored line shows instead.
+    const line = copy.authored?.closest('.hero-tagline');
+    if (line && !line.classList.contains('is-ready')) setTimeout(() => line.classList.add('is-ready'), 4500);
 }
 
 
@@ -502,6 +518,8 @@ function _renderHeroStats(stats) {
     // Seven live numbers, three to a row. These are the ones that move — every other number on
     // the board is an all-time total that changes once an hour at best, so it lives under the
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
+    // 12-19 (the owner: "redesign and reorganize cards, make easier to see"): three groups of three
+    const HERO_STAT_GROUPS = [['Right now', ['liveNow', 'viewersNow', 'weeklyActive']], ['People', ['anons', 'users', 'streamers']], ['All time', ['liveSessions', 'chatMessages', 'hoursWatched']]];
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
         { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
@@ -518,11 +536,11 @@ function _renderHeroStats(stats) {
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip">${HEADLINE.map(chip).join('')}</div>
+        <div class="hero-stat-strip">${HERO_STAT_GROUPS.map(([title, keys]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${keys.map((k) => HEADLINE.find((x) => x.key === k)).filter(Boolean).map(chip).join('')}</div></section>`).join('')}</div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
-            <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+12</b></span><span class="hsk-t">this week</span></span>
-            <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsk-pair"><span class="hsp is-up"><i></i>8%</span><span class="hsp is-down"><i></i>8%</span></span><span class="hsk-t">vs before</span></span>
-            <span class="hsk" role="listitem" title="The average over the last 24 hours"><span class="hsp is-flat">avg 3</span><span class="hsk-t">24 h average</span></span>
+            <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
+            <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
+            <span class="hsk" role="listitem" title="The average over the last 24 hours"><span class="hsp is-flat">avg #</span><span class="hsk-t">a day</span></span>
             <span class="hsk" role="listitem" title="Nobody right now"><span class="hsp is-flat">quiet</span><span class="hsk-t">none right now</span></span>
         </div>
         <button type="button" class="hero-stat-more" id="hero-stat-more" aria-expanded="${open}" aria-controls="hero-stat-full">
@@ -933,6 +951,11 @@ function _applyHeroSlogans(view, batch) {
         || batch.updated_at <= view.updatedAt || !Number.isSafeInteger(batch.next_at) || batch.next_at <= batch.updated_at) return false;
     // The API also sends authored arrays on ai:false. Only a real, dated batch can replace either line.
     const words = _cleanAudiences(batch.audiences);
+    // 12-19 (the owner: "make it so live streaming can be replaced with other terms that it automatically AI generates"):
+    // a batch may carry activities ("Live coding", "Robot racing" …), shown in place of "Live streaming" and moving on
+    // with each audience; without them the line keeps "Live streaming"
+    const acts = Array.isArray(batch.activities) ? batch.activities.filter((a) => typeof a === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} '&-]{1,30}$/u.test(a.trim())).map((a) => a.trim()) : [];
+    if (acts.length) view.activities = [...new Set(acts)];
     const quips = Array.isArray(batch.quips) ? batch.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
     if (!words.length && !quips.length) return false;
     view.updatedAt = batch.updated_at;
@@ -940,7 +963,24 @@ function _applyHeroSlogans(view, batch) {
     if (quips.length) view.copy.quip.next = [...new Set(quips)];
     _syncHeroCopy(view);
     startSloganCountdown(view, batch.next_at);
+    _markHeroSay(view, batch);
     return true;
+}
+
+// 12-19 (the owner, phone shot of the old hero: "You never finish improving"): the quip is a line from the AI in a card;
+// its thin bar is the time from this batch to the next, set once per batch (a CSS animation, no per-second writes),
+// resting at its place under Off.
+function _markHeroSay(view, batch) {
+    const say = view.page.querySelector('#hero-say');
+    if (!say) return;
+    say.classList.add('is-ai');
+    const bar = say.querySelector('.hero-say-bar');
+    if (!bar) return;
+    const span = batch.next_at - batch.updated_at, done = Math.min(Math.max(Date.now() - batch.updated_at, 0), span);
+    bar.style.setProperty('--p', (done / span).toFixed(4));
+    bar.style.animation = 'none';
+    void bar.offsetWidth;
+    bar.style.animation = `hero-say-bar ${span}ms linear -${done}ms both`;
 }
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
@@ -1033,7 +1073,7 @@ function startSloganCountdown(view, nextAt) {
         // second re-created the icon element and was the largest remaining source of idle DOM churn
         // on the home page (20 of 82 mutations in a 20s idle sample).
         let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> next fresh batch of memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
+        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
         if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
         else b.textContent = clock;
     };

@@ -66,6 +66,8 @@
     // motion off whatever the person's Motion setting said (the owner: "none of the cool animations work even
     // though I have the motion on"). Stylesheets on every route key off .rs-lite, so it is decided here, before
     // first paint, rather than by the home page's effects script (which only loads on the home route).
+    // 12-19: scripts run, so the home's AI headline may wait behind its placeholder (no script: the authored line shows)
+    document.documentElement.classList.add('ov-js');
     (function () {
         try {
             if ((navigator.deviceMemory && navigator.deviceMemory <= 2) || (navigator.connection && navigator.connection.saveData)) {

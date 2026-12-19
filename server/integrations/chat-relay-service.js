@@ -14,6 +14,7 @@
  *
  * Uses the same pattern as robotstreamer-service.js chat bridges.
  */
+const { logRelay } = require('../chat/relay-log');
 const WebSocket = require('ws');
 const https = require('https');
 const http = require('http');
@@ -407,13 +408,16 @@ class ChatRelayService {
         // Check if this relay user is hidden/banned. Chat's queue answers (a cached peek — this
         // path must not wait on an HTTP call): the fresh list, else the last good one. A cold cache
         // fails open, so a Chat outage never drops relayed lines; Live keeps no local copy.
+        // 12-19 (the owner): hidden or banned keeps the line out of the room, never out of the public log.
+        let hidden = false;
         try {
             const stream = await db.getStreamById(bridge.streamId);
             const channel = stream?.channel_id ? await db.getChannelById(stream.channel_id) : (stream ? await db.getChannelByUserId(stream.user_id) : null);
-            if (channel && chatReads.isRelayUserHidden(channel.id, bridge.platform, username)) {
-                return; // Silently drop messages from hidden relay users
-            }
+            hidden = !!(channel && chatReads.isRelayUserHidden(channel.id, bridge.platform, username));
         } catch { /* non-critical — allow message through on error */ }
+        logRelay({ platform: bridge.platform, channel: bridge.channelName || null, channelName: bridge.channelName || null,
+            username, message, avatarUrl: extras.avatar || extras.avatar_url || null, streamId: bridge.streamId, hidden });
+        if (hidden) return; // Silently drop messages from hidden relay users
 
         // Chat persists, broadcasts, records the first chat and reads it aloud in one call.
         // Not awaited: the relay socket hands lines in sequence, and the welcome check ahead of
