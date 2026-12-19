@@ -4,30 +4,16 @@
  * the cross-site traffic driver: openvibe.live, openvibe.tools, openvibe.games, etc.
  * all subscribe to this one feed (CORS-open) and show an on-screen notification.
  *
- * One announce per BROADCAST WINDOW (continuity, plan-continuity-1217): a resumed
- * part in a new slot within the 30-minute grace is the same broadcast -- repeats
- * are marked, not re-announced, and the chat live-link dedupes on the window key.
- * A deliberate end clears the window (announceEnded), so the next deliberate
- * go-live announces fresh however soon it comes.
+ * One announce per BROADCAST (continuity, plan-continuity-1217): a resumed part
+ * is a repeat -- marked, not re-announced -- and the chat live-link dedupes on
+ * the durable broadcast id resolved from the streams chain at announce time
+ * (db.resolveStreamBroadcastId), so restarts lose nothing and simultaneous
+ * independent slots never suppress each other.
  */
 'use strict';
 
 const clients = new Set();          // Set<http.ServerResponse>
-const lastAnnounced = new Map();    // userKey -> last non-repeat announce timestamp(ms)
-const broadcastWindow = new Map();  // userKey -> window start timestamp(ms)
 const HEARTBEAT_MS = 25000;
-const ONE_HOUR_MS = 3600 * 1000;
-const GRACE_MS = 30 * 60 * 1000;    // the continuity grace: resumes inside it are one broadcast
-
-function userKeyOf(stream, streamer) {
-    const id = (stream && stream.user_id) || (streamer && streamer.id) || null;
-    return id != null ? `u${id}` : `s${stream && stream.id}`;
-}
-function windowStartFor(userKey, now) {
-    let start = broadcastWindow.get(userKey);
-    if (start == null || now - start >= GRACE_MS) { start = now; broadcastWindow.set(userKey, start); }
-    return start;
-}
 
 // SSE subscribe handler (GET /api/live-events).
 // A crawler's renderer held this open for 26 s a page, 1,683 times in nine days, instead of reading the page (2026-12-06, crawlers
@@ -63,57 +49,53 @@ function broadcast(event, data) {
 
 // Announce a go-live to every subscribed page.
 //
-// The once-per-slot-per-hour rate limit exists so a flappy stream can't spam the
-// on-screen toast. It must NOT suppress the event itself: viewers already sitting
-// on the channel page rely on this to swap a dead player back to the live feed the
-// instant the streamer returns, and a streamer bouncing offline→online is by
-// definition inside the hour window. So we always broadcast, and mark repeats with
-// `repeat: true` — the client shows a toast only for non-repeats but always acts on
-// the event.
+// Repeats must NOT suppress the event itself: viewers already sitting on the
+// channel page rely on this to swap a dead player back to the live feed the
+// instant the streamer returns. So we always broadcast, and mark repeats with
+// `repeat: true` — the client shows a toast only for non-repeats but always acts
+// on the event. Repeat means "same durable broadcast" (a resumed part), derived
+// from streams.broadcast_id -- never from process-local timing.
 function announceGoLive(stream, streamer) {
-    if (!stream) return;
-    const userKey = userKeyOf(stream, streamer);
-    const now = Date.now();
-    const repeat = now - (lastAnnounced.get(userKey) || 0) < GRACE_MS;
-    if (!repeat) { lastAnnounced.set(userKey, now); broadcastWindow.set(userKey, now); }
-    // occasional cleanup so the Maps can't grow unbounded
-    if (lastAnnounced.size > 500) {
-        for (const [k, t] of lastAnnounced) if (now - t > ONE_HOUR_MS) lastAnnounced.delete(k);
-        for (const [k, t] of broadcastWindow) if (now - t > ONE_HOUR_MS) broadcastWindow.delete(k);
-    }
-    try {
-        broadcast('stream-live', {
-            repeat,
-            username: (streamer && streamer.username) || stream.username || null,
-            display_name: (streamer && streamer.display_name) || stream.display_name || null,
-            avatar_url: (streamer && streamer.avatar_url) || stream.avatar_url || null,
-            title: stream.title || null,
-            stream_id: stream.id,
-            slug: stream.managed_stream_slug || null,
-            managed_id: stream.managed_stream_id || null,
-            at: now,
-        });
-        console.log(`[LiveEvents] Announced go-live: ${(streamer && streamer.username) || stream.username} (${clients.size} subscribers)`);
-    } catch (e) { console.warn('[LiveEvents] announce failed:', e.message); }
-    if (!repeat) postLiveLink(stream, streamer);
+    if (!stream || stream.id == null) return Promise.resolve();
+    // Capture identity BEFORE any await (continuity): the durable broadcast id
+    // is resolved from the DB chain and passed down explicitly -- no shared
+    // mutable state consulted after an await, so a newer announcement can
+    // never leak its broadcast key into this one.
+    const snapshot = { ...stream };
+    const streamerSnap = streamer ? { ...streamer } : streamer;
+    return resolveAndAnnounce(snapshot, streamerSnap).catch((e) => {
+        try { console.warn('[LiveEvents] announce failed:', e.message); } catch { /* */ }
+    });
 }
 
-/** A deliberate end closes the broadcast window: the next go-live is a new
- *  broadcast and announces fresh, however soon it comes (continuity). */
-function announceEnded(stream) {
-    if (!stream) return;
-    const userKey = userKeyOf(stream, null);
-    lastAnnounced.delete(userKey);
-    broadcastWindow.delete(userKey);
+async function resolveAndAnnounce(stream, streamer) {
+    let broadcastId = stream.id;
+    try { broadcastId = await require('../db/database').resolveStreamBroadcastId(stream) || stream.id; } catch { /* this stream stands alone */ }
+    const repeat = broadcastId !== stream.id;
+    const now = Date.now();
+    broadcast('stream-live', {
+        repeat,
+        broadcast_id: broadcastId,
+        username: (streamer && streamer.username) || stream.username || null,
+        display_name: (streamer && streamer.display_name) || stream.display_name || null,
+        avatar_url: (streamer && streamer.avatar_url) || stream.avatar_url || null,
+        title: stream.title || null,
+        stream_id: stream.id,
+        slug: stream.managed_stream_slug || null,
+        managed_id: stream.managed_stream_id || null,
+        at: now,
+    });
+    console.log(`[LiveEvents] Announced go-live: ${(streamer && streamer.username) || stream.username} (${clients.size} subscribers)`);
+    if (!repeat) await postLiveLink(stream, streamer, broadcastId);
 }
 
 /**
  * The channel's own chat says where to watch, the moment a stream goes live: openvibe.live/@name, plain and easy to copy
  * (the owner, 2026-10-28: "maybe it says it in chat… their live URL… not the slug… easier to copy paste"). Not on a
- * quick reconnect within the hour (the repeat above), and once per stream (Chat keeps the key). Global chat hears the same line a
+ * resumed part (the repeat above), and once per broadcast (Chat keeps the key). Global chat hears the same line a
  * minute later, when the stream is still live and not 18+ (live-global.js).
  */
-async function postLiveLink(stream, streamer) {
+async function postLiveLink(stream, streamer, broadcastId) {
     const username = (streamer && streamer.username) || stream.username;
     const channelUserId = stream.user_id || (streamer && streamer.id);
     if (!username || !channelUserId || !stream.id) return;
@@ -135,7 +117,7 @@ async function postLiveLink(stream, streamer) {
             // 12-16: the streamer's name, title and first frame, for the card (the poster is OpenVibe.Live).
             // The dedupe key is per broadcast WINDOW (channel + window start): a resumed part in a new slot
             // posts under the same key, so chat keeps one live line per broadcast (continuity).
-            metadata: { kind: 'live_link', url, name, username, streamer_subject: streamerSubject, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${channelUserId}:${windowStartFor(userKeyOf(stream, streamer), Date.now())}`,
+            metadata: { kind: 'live_link', url, name, username, streamer_subject: streamerSubject, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${channelUserId}:${broadcastId || stream.id}`,
         }), () => {});
     } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
     // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).
@@ -148,4 +130,4 @@ function closeAll() {
     clients.clear();
 }
 
-module.exports = { subscribe, broadcast, announceGoLive, announceEnded, postLiveLink, closeAll, clientCount: () => clients.size };
+module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, closeAll, clientCount: () => clients.size };

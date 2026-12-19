@@ -1,9 +1,11 @@
 'use strict';
 /**
- * One go-live announce per broadcast window (continuity, R1218-1812-1): a resumed
- * part in a NEW slot within the 30-minute grace is a repeat (toast suppressed,
- * chat live-link deduped on the window key); a deliberate end closes the window
- * so the next go-live announces fresh; an expired window re-announces.
+ * One go-live announce per durable broadcast (continuity, R1218-1812-1 round 2):
+ * streams.broadcast_id groups a broadcast's parts -- a part created after an
+ * UNEXPECTED end within the 30-minute grace joins that broadcast (repeat: toast
+ * suppressed, chat live-line keyed by the broadcast, derived from the DB so a
+ * restart loses nothing); a deliberate end never joins; a simultaneous second
+ * slot is independent and announces fresh.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/live-events-broadcast-window.test.js
  */
@@ -11,13 +13,16 @@ const assert = require('assert');
 const path = require('path');
 
 (async () => {
+    const db = require('../server/db/database');
+    await db.initDb();
     const delivery = require('../server/chat/chat-delivery');
     const sent = [];
     const origMessage = delivery.message, origAfter = delivery.after;
     delivery.message = (m) => { sent.push(m); return m; };
     delivery.after = (p, cb) => { if (typeof cb === 'function') cb(); };
 
-    const liveEvents = require('../server/streaming/live-events');
+    const liveEventsPath = require.resolve('../server/streaming/live-events');
+    let liveEvents = require(liveEventsPath);
     const writes = [];
     const closeHandlers = [];
     const fakeReq = { headers: { 'user-agent': 'continuity-test' }, on: (ev, fn) => { if (ev === 'close') closeHandlers.push(fn); } };
@@ -25,40 +30,71 @@ const path = require('path');
     liveEvents.subscribe(fakeReq, fakeRes);
     const broadcasts = () => writes.join('').split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5).trim()));
     const alex = { id: 7, username: 'alex', display_name: 'Alex', subject_id: 'usr_' + 'A'.repeat(26) };
-    const sam = { id: 8, username: 'sam', display_name: 'Sam', subject_id: 'usr_' + 'B'.repeat(26) };
 
-    const realNow = Date.now;
-    let now = 1700000000000;
-    Date.now = () => now;
+    await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (7, 'alex', 'Alex', ?)`, ['a'.repeat(32)]);
+    const mkStream = async (userId) => (await db.get(`INSERT INTO streams (user_id, title, started_at, is_live) VALUES (?, 't', ov_now(), 1) RETURNING id`, [userId])).id;
+    const rowOf = (id) => db.getStreamById(id);
+
     try {
-        liveEvents.announceGoLive({ id: 100, managed_stream_id: 11, user_id: 7, title: 'One' }, alex);
+        // 1. First go-live: fresh announce, chat line keyed by this broadcast.
+        const A = await mkStream(7);
+        await liveEvents.announceGoLive(await rowOf(A), alex);
         assert.strictEqual(broadcasts().at(-1).repeat, false, 'first announce is fresh');
         assert.strictEqual(sent.length, 1, 'first announce posts the chat live link');
-        const key1 = sent[0].key;
-        assert.match(key1, /^live:link:7:\d+$/, 'chat key is per channel window');
+        assert.strictEqual(sent[0].key, `live:link:7:${A}`, 'chat key names the durable broadcast');
+        assert.strictEqual(Number((await rowOf(A)).broadcast_id), A, 'first stream is its own broadcast');
 
-        now += 5 * 60 * 1000;
-        liveEvents.announceGoLive({ id: 101, managed_stream_id: 12, user_id: 7, title: 'One resumed' }, alex);
-        assert.strictEqual(broadcasts().at(-1).repeat, true, 'resume in a new slot inside grace is a repeat');
+        // 2. Unexpected end, then a resumed part in a new stream within grace:
+        // repeat (same broadcast), no second chat line, broadcast_id carried over
+        // however long the first part ran -- grace is measured from its END.
+        await db.endStream(A, 'heartbeat_lost');
+        const B = await mkStream(7);
+        await liveEvents.announceGoLive(await rowOf(B), alex);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'resumed part is a repeat of the same broadcast');
+        assert.strictEqual(broadcasts().at(-1).broadcast_id, A, 'broadcast id follows the chain');
         assert.strictEqual(sent.length, 1, 'resume posts no second live line');
+        assert.strictEqual(Number((await rowOf(B)).broadcast_id), A, 'resumed part persisted into the broadcast');
 
-        liveEvents.announceGoLive({ id: 200, managed_stream_id: 21, user_id: 8, title: 'Sam' }, sam);
-        assert.strictEqual(broadcasts().at(-1).repeat, false, 'another channel announces fresh');
+        // 3. A simultaneous independent slot (B still live) announces fresh.
+        const C = await mkStream(7);
+        await liveEvents.announceGoLive(await rowOf(C), alex);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'independent simultaneous slot is fresh');
+        assert.strictEqual(Number((await rowOf(C)).broadcast_id), C, 'independent slot is its own broadcast');
 
-        liveEvents.announceEnded({ id: 101, user_id: 7 });
-        liveEvents.announceGoLive({ id: 102, managed_stream_id: 13, user_id: 7, title: 'Fresh' }, alex);
-        assert.strictEqual(broadcasts().at(-1).repeat, false, 'after a deliberate end the next go-live is fresh');
-        assert.strictEqual(sent.length, 3, 'deliberate-end broadcast posts its own line');
-        assert.notStrictEqual(sent.at(-1).key, key1, 'a new broadcast window gets a new chat key');
+        // 4. Restart derivation: fresh module, no memory -- B re-announced from
+        // its persisted broadcast_id is still a repeat.
+        delete require.cache[liveEventsPath];
+        liveEvents = require(liveEventsPath);
+        liveEvents.subscribe(fakeReq, fakeRes); // the fresh module has its own client set
+        await liveEvents.announceGoLive(await rowOf(B), alex);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'after restart the resumed part is still derived from the DB');
 
-        now += 31 * 60 * 1000;
-        liveEvents.announceGoLive({ id: 103, managed_stream_id: 14, user_id: 7, title: 'Later' }, alex);
-        assert.strictEqual(broadcasts().at(-1).repeat, false, 'an expired grace window re-announces');
-        console.log('live-events-broadcast-window: resume dedupe, deliberate-end reset, expiry all pass');
+        // 5. Deliberate ends never join: end everything deliberately, next
+        // go-live is a new broadcast however soon.
+        await db.endStream(B, 'streamer');
+        await db.endStream(C, 'staff');
+        const D = await mkStream(7);
+        await liveEvents.announceGoLive(await rowOf(D), alex);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'after deliberate ends the next go-live is fresh');
+        assert.strictEqual(Number((await rowOf(D)).broadcast_id), D);
+
+        // 6. Grace expiry measured from the unexpected end: backdate A's end
+        // beyond 30 minutes and a new part starts a new broadcast.
+        await db.endStream(D, 'heartbeat_lost');
+        const past = new Date(Date.now() - 31 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+        await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [past, A]);
+        await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [past, D]);
+        const E = await mkStream(7);
+        await liveEvents.announceGoLive(await rowOf(E), alex);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'past the grace from the unexpected end, a new broadcast starts');
+        assert.strictEqual(Number((await rowOf(E)).broadcast_id), E);
+
+        console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
     } finally {
-        Date.now = realNow;
         delivery.message = origMessage; delivery.after = origAfter;
         for (const fn of closeHandlers) fn();
         liveEvents.closeAll();
+        await db.close();
+        await globalThis.__ovChatTestDbClose?.();
     }
 })().catch((e) => { console.error(e); process.exit(1); });

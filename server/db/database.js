@@ -490,6 +490,39 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
 }
 
 /**
+ * The durable broadcast a stream belongs to (continuity): a part created after
+ * the channel's previous stream ended UNEXPECTEDLY (not a deliberate streamer/
+ * staff end) within the 30-minute grace joins that stream's broadcast; a
+ * channel with another stream still live starts its own (independent slots
+ * never suppress each other). Resolved from persisted rows and written back,
+ * so restarts and re-announces derive the same identity -- never process state.
+ */
+async function resolveStreamBroadcastId(stream) {
+    const id = Number(stream.id), userId = Number(stream.user_id);
+    if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
+    // A stream joins an earlier part's broadcast when it is the FIRST stream the
+    // channel created after that part's unexpected end, within the 30-minute
+    // grace measured from the end. (A later simultaneous slot therefore never
+    // steals the chain, and an already-joined part keeps its broadcast however
+    // many other slots exist now.)
+    const prev = await get(`
+        SELECT p.id AS id, p.broadcast_id AS broadcast_id
+        FROM streams p
+        WHERE p.user_id = ? AND p.id <> ? AND p.ended_at IS NOT NULL
+          AND ov_ts(p.ended_at) <= ov_ts(?) AND ov_ts(p.ended_at) > ov_ts(?) - INTERVAL '30 minutes'
+          AND NOT (p.end_reason IN ('streamer', 'staff'))
+          AND NOT EXISTS (
+            SELECT 1 FROM streams o
+            WHERE o.user_id = p.user_id AND o.id > p.id AND o.id < ?
+              AND ov_ts(o.created_at) >= ov_ts(p.ended_at) AND ov_ts(o.created_at) <= ov_ts(?))
+        ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, id, stream.created_at]);
+    const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
+    // Persist so later announces (and later processes) derive the same identity.
+    await run('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS DISTINCT FROM ?', [result, id, result]);
+    return result;
+}
+
+/**
  * End any OTHER live session on the same managed-stream slot (keep the newest).
  * Prevents "going live twice" from leaving a stale/broken duplicate tab.
  * Returns the list of ended stream ids.
@@ -4199,7 +4232,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

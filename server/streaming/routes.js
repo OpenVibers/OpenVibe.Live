@@ -2755,7 +2755,6 @@ router.delete('/:id', requireAuth, async (req, res) => {
         }
 
         await db.endStream(stream.id, stream.user_id === req.user.id ? 'streamer' : 'staff');
-        try { require('./live-events').announceEnded(stream); } catch { /* */ }
 
         // Stop server-side recording (RTMP is handled in rtmp-server.js, but JSMPEG needs it here)
         if (stream.protocol === 'jsmpeg') {
