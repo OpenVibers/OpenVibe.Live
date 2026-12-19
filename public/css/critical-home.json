@@ -223,6 +223,15 @@
   "html[data-theme-mode=\"light\"] .hero .hero-copy-controls .hero-copy-pause",
   "html[data-theme-mode=\"light\"] .hero .hero-copy-controls .hero-copy-pause::before",
   "html[data-theme-mode=\"light\"] .hero .hero-copy-controls .hero-copy-pause::after",
-  "html[data-theme-mode=\"light\"] .hero .hero-copy-controls .hero-copy-pause[aria-pressed=true]::before"
+  "html[data-theme-mode=\"light\"] .hero .hero-copy-controls .hero-copy-pause[aria-pressed=true]::before",
+  "#page-home",
+  "#page-home .hero-stats.is-swapping",
+  "html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home",
+  "html[data-ov-contrast=more] #page-home",
+  "#page-home :is(.hero-stats .hero-stat, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-post, .home-featured .hf-livechat)",
+  "#page-home .home-feed-glimpse .ovfd-post",
+  "#page-home :is(.hero-stats .hero-stat, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-post, .home-featured .hf-livechat):hover",
+  "#page-home :is(.hero-stats .hero-stat--clickable, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-card, .home-featured .hf-livechat):focus-visible",
+  "#page-home :is(.hero-stats .hero-stat-label, .home-feed-glimpse .home-fg-text, .home-featured .hf-lc-head)"
  ]
 }

@@ -2030,7 +2030,8 @@ html[data-ov-motion=off] .hero .hero-primary .hb.hb-stream .hb-ico::before,html[
 .hero .hero-stat-group>h3{margin:2px 2px 0;font:650 11px/1 var(--font-heading,inherit);letter-spacing:.14em;text-transform:uppercase;color:rgba(203,213,225,.6);display:flex;align-items:center;gap:8px}
 .hero .hero-stat-group>h3::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,rgba(255,255,255,.12),transparent)}
 .hero .hero-stat-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.hero .hero-stat{border-radius:16px!important;background:rgba(12,18,34,.55)!important;border:1px solid rgba(255,255,255,.08)!important;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+/* Keep the grouped hero tile shape; Home glass below supplies its themed surface. */
+.hero .hero-stat{border-radius:16px!important;border-width:1px;border-style:solid}
 .hero .hero-stat-group{background:none!important;border:0!important;padding:0!important;box-shadow:none!important;backdrop-filter:none!important}
 
 /* the AI headline waits behind a shimmer (html.ov-js is set before first paint; without scripts the line just shows) */
@@ -2129,3 +2130,79 @@ html[data-theme-mode="light"] .hero .hero-net a:not(.hn-more), html[data-theme-m
 html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause { border-color: rgba(15, 23, 42, .22) !important; background: rgba(255, 255, 255, .6) !important; }
 html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause::before, html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause::after { background: #334155; }
 html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause[aria-pressed=true]::before { background: none; border-left-color: #334155; }
+
+/* Home glass: use Shared's surface contract when the pin carries it. The local defaults
+   mirror that contract until the existing pin moves, and do not affect other routes. */
+#page-home {
+    --live-home-glass-base: var(--ov-glass-base, var(--bg-secondary, Canvas));
+    --live-home-glass-fill: var(--ov-glass-surface, var(--live-home-glass-base));
+    --live-home-glass-edge: var(--ov-glass-line, rgb(127 127 127 / .22));
+    --live-home-glass-ink: var(--ov-glass-soft-text, var(--text-primary, CanvasText));
+    --live-home-glass-filter: none;
+    --live-home-glass-sheen: none;
+    --live-home-glass-shadow: var(--ov-glass-shadow, 0 8px 26px -12px rgb(0 0 0 / .28), 0 2px 6px rgb(0 0 0 / .08));
+}
+@supports (color: color-mix(in srgb, white, transparent)) {
+    #page-home { --live-home-glass-edge: var(--ov-glass-line, color-mix(in srgb, var(--text-primary, CanvasText) 10%, transparent)); }
+    @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+        #page-home {
+            --live-home-glass-fill: var(--ov-glass-surface, var(--ov-glass-bg, color-mix(in srgb, var(--live-home-glass-base) 60%, transparent)));
+            --live-home-glass-filter: var(--ov-glass-backdrop, blur(clamp(0px, var(--ov-glass-blur, 14px), 14px)) saturate(1.4));
+            --live-home-glass-sheen: var(--ov-glass-sheen, linear-gradient(180deg, rgb(255 255 255 / .07), transparent 65%));
+        }
+    }
+}
+/* Paint each tile, not the whole hero board. As its height animates, make the
+   tiles solid without re-rasterizing the photo on every animation frame. */
+#page-home .hero-stats { background: none; }
+#page-home .hero-stats.is-swapping,
+html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home {
+    --live-home-glass-fill: var(--live-home-glass-base);
+    --live-home-glass-filter: none;
+    --live-home-glass-sheen: none;
+}
+html[data-ov-contrast=more] #page-home {
+    --live-home-glass-edge: var(--border-light, var(--text-primary, CanvasText));
+    --live-home-glass-ink: var(--text-primary, CanvasText);
+}
+@media (prefers-reduced-transparency: reduce) {
+    #page-home {
+        --live-home-glass-fill: var(--live-home-glass-base);
+        --live-home-glass-filter: none;
+        --live-home-glass-sheen: none;
+    }
+}
+@media (forced-colors: active) {
+    #page-home {
+        --live-home-glass-fill: Canvas;
+        --live-home-glass-filter: none;
+        --live-home-glass-sheen: none;
+        --live-home-glass-edge: CanvasText;
+        --live-home-glass-ink: CanvasText;
+        --live-home-glass-shadow: none;
+    }
+}
+/* Only the preview inside the featured card, not its player or other chat
+   surfaces. The Feed supports both the legacy card and the Shared renderer. */
+#page-home :is(.hero-stats .hero-stat, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-post, .home-featured .hf-livechat) {
+    background: var(--live-home-glass-fill) var(--live-home-glass-sheen);
+    border-color: var(--live-home-glass-edge);
+    box-shadow: var(--live-home-glass-shadow);
+    -webkit-backdrop-filter: var(--live-home-glass-filter);
+    backdrop-filter: var(--live-home-glass-filter);
+}
+/* Shared posts use an inset hairline, so the outer surface needs no layout border. */
+#page-home .home-feed-glimpse .ovfd-post {
+    box-shadow: inset 0 0 0 1px var(--live-home-glass-edge), var(--live-home-glass-shadow);
+}
+#page-home :is(.hero-stats .hero-stat, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-post, .home-featured .hf-livechat):hover {
+    background: var(--live-home-glass-fill) var(--live-home-glass-sheen);
+    border-color: var(--accent-strong, var(--live-home-glass-edge));
+}
+#page-home :is(.hero-stats .hero-stat--clickable, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-card, .home-featured .hf-livechat):focus-visible {
+    outline: 2px solid var(--accent-strong, var(--text-primary, CanvasText));
+    outline-offset: 2px;
+}
+#page-home :is(.hero-stats .hero-stat-label, .home-feed-glimpse .home-fg-text, .home-featured .hf-lc-head) {
+    color: var(--live-home-glass-ink);
+}
