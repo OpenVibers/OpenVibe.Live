@@ -133,12 +133,15 @@ async function boot(tmp, env = {}) {
     http.createServer = realCreate;
     assert.ok(app, 'server/index.js created its HTTP server from the Express app');
     const base = `http://127.0.0.1:${port}`;
+    // One keep-alive agent for the whole crawl: a fresh connection per request was a measurable
+    // share of a crawl of thousands of requests (the matrix itself is unchanged).
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 32 });
     const request = (method, p, { headers = {}, timeoutMs = 4000, body = null } = {}) => new Promise((resolve) => {
         let done = false;
         const finish = (r) => { if (!done) { done = true; resolve(r); } };
         let req;
         try { new URL(base + p); } catch (e) { finish({ status: 0, headers: {}, text: '', error: `bad path ${p}` }); return; }
-        req = http.request(base + p, { method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers } }, (res) => {
+        req = http.request(base + p, { method, agent, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers } }, (res) => {
             let text = '';
             const timer = setTimeout(() => { res.destroy(); finish({ status: res.statusCode, headers: res.headers, text, timedOut: true }); }, timeoutMs);
             res.setEncoding('utf8');
@@ -212,26 +215,29 @@ function getPaths(srv, values, { query = '', extra = [] } = {}) {
  * person must never see. Resolves { found: ['who: GET path → status carries label in its where'],
  * answered, timedOut: [paths], statuses: { '2xx': n, ... } }.
  */
-async function crawlAll(srv, paths, people, needlesFor, { concurrency = 6, timeoutMs = 3000 } = {}) {
+async function crawlAll(srv, paths, people, needlesFor, { concurrency = 12, timeoutMs = 3000 } = {}) {
     const found = [];
     const timedOut = new Set();
     const statuses = {};
     let answered = 0;
+    // One queue across every person (the full matrix, same order of checks per request):
+    // crawling person-by-person left most of the concurrency idle between people.
+    const jobs = [];
     for (const [who, headers] of Object.entries(people)) {
         const needles = needlesFor(who);
-        const queue = [...paths];
-        await Promise.all(Array.from({ length: concurrency }, async () => {
-            while (queue.length) {
-                const p = queue.shift();
-                const r = await srv.request('GET', p, { headers, timeoutMs });
-                if (r.status) answered++;
-                if (r.timedOut) timedOut.add(p);
-                const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
-                statuses[cls] = (statuses[cls] || 0) + 1;
-                for (const l of leaks(r, needles)) found.push(`${who}: GET ${p} → ${r.status} carries ${l.label} in its ${l.where}`);
-            }
-        }));
+        for (const p of paths) jobs.push({ who, headers, needles, p });
     }
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+        while (jobs.length) {
+            const { who, headers, needles, p } = jobs.shift();
+            const r = await srv.request('GET', p, { headers, timeoutMs });
+            if (r.status) answered++;
+            if (r.timedOut) timedOut.add(p);
+            const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
+            statuses[cls] = (statuses[cls] || 0) + 1;
+            for (const l of leaks(r, needles)) found.push(`${who}: GET ${p} → ${r.status} carries ${l.label} in its ${l.where}`);
+        }
+    }));
     return { found, answered, timedOut: [...timedOut], statuses };
 }
 

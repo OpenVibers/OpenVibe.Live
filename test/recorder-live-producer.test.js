@@ -24,6 +24,13 @@ const { EventEmitter } = require('events');
 
 process.env.VOD_AUDIO_WAIT_MS = '300';
 process.env.VOD_VIDEO_WAIT_MS = '1000';
+// The watch/probe/poll timers at test scale (defaults unchanged in server code): every wait below
+// is sized to the same number of polls/deadlines as at production scale, just sooner.
+process.env.VOD_SENDING_WATCH_MS = '50';
+process.env.VOD_SENDING_RETRY_MS = '200';
+process.env.VOD_MEDIA_POLL_MS = '30';
+process.env.WEBRTC_RTP_PROBE_MS = '250';
+process.env.WEBRTC_RTP_PROBE_REST_MS = '50';
 
 const sfu = require('../server/streaming/webrtc-sfu');
 const db = require('../server/db/database');
@@ -122,6 +129,34 @@ const recorded = (roomId) => consumers.filter((c) => c.roomId === roomId).map((c
 const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, { mode: 'vod' }); };
 
 (async () => {
+    // ── Timing overrides: a whole-millisecond value within bounds (1..default) is honoured;
+    // zero, negative, fractional, non-numeric, infinite and oversized values fall back to the
+    // production default instead of expiring every wait at once (which would lose late
+    // camera/mic tracks) or erasing the watch's retry cooldown.
+    {
+        const saved = {};
+        const names = ['VOD_AUDIO_WAIT_MS', 'VOD_VIDEO_WAIT_MS', 'VOD_SENDING_WATCH_MS', 'VOD_SENDING_RETRY_MS', 'VOD_MEDIA_POLL_MS'];
+        for (const n of names) saved[n] = process.env[n];
+        try {
+            const SR = recorder.constructor;
+            for (const bad of ['0', '-5', 'abc', '', 'Infinity', '0.5', '49.5', '999999999']) {
+                for (const n of names) process.env[n] = bad;
+                assert.strictEqual(SR.AUDIO_WAIT_MS, 5000, `AUDIO_WAIT_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.VIDEO_WAIT_MS, 20000, `VIDEO_WAIT_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.SENDING_WATCH_MS, 500, `SENDING_WATCH_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.SENDING_RETRY_MS, 3000, `SENDING_RETRY_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.MEDIA_POLL_MS, 150, `MEDIA_POLL_MS with ${JSON.stringify(bad)}`);
+            }
+            process.env.VOD_SENDING_WATCH_MS = '50';
+            process.env.VOD_SENDING_RETRY_MS = '200';
+            process.env.VOD_MEDIA_POLL_MS = '30';
+            assert.deepStrictEqual([SR.SENDING_WATCH_MS, SR.SENDING_RETRY_MS, SR.MEDIA_POLL_MS], [50, 200, 30], 'valid overrides are honoured');
+        } finally {
+            for (const n of names) { if (saved[n] === undefined) delete process.env[n]; else process.env[n] = saved[n]; }
+        }
+        console.log('✅ timing overrides: invalid values fall back to defaults, valid ones are honoured');
+    }
+
     // ── What counts as sending, waiting and dead ──
     const a = makeRoom();
     const observation = new Map();
@@ -209,7 +244,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     const cam2 = addProducer(r2, 'v1', 'video', 't1', { bytes: 0 });
     addProducer(r2, 'a1', 'audio', 't1', { bytes: 4000, flowing: true });
     start(202);
-    await wait(650);
+    await wait(250);
     assert.strictEqual(ingests.length, 0, 'a producer that has not sent a byte is not recorded');
     cam2.bytes = 900;
     const i2 = await nextIngest();
@@ -225,7 +260,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     addProducer(r3, 'v1', 'video', 't1', { bytes: 80000, flowing: true });
     const cam3 = addProducer(r3, 'v2', 'video', 't2', { bytes: 0 });
     start(203);
-    await wait(450);
+    await wait(250);
     assert.strictEqual(ingests.length, 1, 'the old producer is not recorded while the new one may still come up');
     t3.iceState = 'connected'; t3.dtlsState = 'connected';
     cam3.flowing = true;
@@ -318,7 +353,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
         if (id === first6.vodId) await finishOld;
     };
     try {
-        await wait(600);    // the watch takes a baseline; then a single sparse frame is enough
+        await wait(200);    // the watch takes a baseline; then a single sparse frame is enough
         cam6.bytes = 500;
         const i6b = await nextIngest();
         assert.ok(i6b.video && i6b.audio, 'the next part has the picture and the sound');
@@ -357,7 +392,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     await nextIngest();
     const before6b = ingests.length;
     sfu.emit('producer-added', { roomId: 'stream-210', producerId: 'v1', kind: 'video', peerId: 'b' });
-    await wait(3000);
+    await wait(1300);
     assert.strictEqual(ingests.length, before6b, 'no second part for a camera that sends nothing');
     assert.strictEqual(recorder.activeRecordings.get(210).part, 1);
     console.log('✅ a camera that arrives but never sends: the sound-only recording goes on in one part');
@@ -388,7 +423,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     await nextIngest();
     const before7b = ingests.length;
     sfu.emit('producer-added', { roomId: 'stream-211', producerId: 'a1', kind: 'audio', peerId: 'b' });
-    await wait(3000);
+    await wait(1300);
     assert.strictEqual(ingests.length, before7b, 'no second part for a microphone that sends nothing');
     assert.strictEqual(recorder.activeRecordings.get(211).part, 1);
     console.log('✅ a microphone that arrives but never sends: no second part without sound');
@@ -445,7 +480,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     assert.strictEqual(recorder._pendingParts.has(208), false, 'no pending part until replacement is proven or all old tracks fail');
     recorder.stopRecording(208);          // the stream ends before the roll's restart
     live.delete(208);
-    await wait(1900);
+    await wait(1300);
     assert.strictEqual(ingests.length, before8, 'nothing started after the stop');
     live.add(208);
     start(208);
@@ -528,7 +563,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
         return result;
     };
     try {
-        await wait(600);
+        await wait(200);
         cam13.bytes = 120;
         await until(() => videoT13.iceState === 'disconnected');
         await wait(50);
@@ -782,13 +817,13 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     addTransport(r16, 't1');
     const verySlowCam = addProducer(r16, 'v1', 'video', 't1', { bytes: 8000 });
     const waitBefore16 = process.env.VOD_VIDEO_WAIT_MS;
-    process.env.VOD_VIDEO_WAIT_MS = '6800';
+    process.env.VOD_VIDEO_WAIT_MS = '900';
     try {
         start(220);
-        await wait(5500);
+        await wait(550);
         verySlowCam.bytes += 120;
-        await until(() => recorder.activeRecordings.get(220)?.mediaStartedAt, 1800);
-        assert.strictEqual(recorder.activeRecordings.get(220).videoProducerId, 'v1', 'a single 5.5s packet is observed');
+        await until(() => recorder.activeRecordings.get(220)?.mediaStartedAt, 600);
+        assert.strictEqual(recorder.activeRecordings.get(220).videoProducerId, 'v1', 'a single late packet is observed');
     } finally { process.env.VOD_VIDEO_WAIT_MS = waitBefore16; }
 
     // A pending part for a stream that is no longer live is dropped by the reconcile.
@@ -808,7 +843,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     recorder.stopRecording(209);
     const before9 = ingests.length;
     cam9.bytes = 500;
-    await wait(1500);
+    await wait(400);
     assert.strictEqual(ingests.length, before9, 'no part for a recording that was stopped');
     assert.ok(!recorder.activeRecordings.has(209));
     console.log('✅ a stopped recording does not watch for a producer that starts sending');
@@ -824,7 +859,7 @@ const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, 
     recorder.onVodSettled(recorder.activeRecordings.get(213).vodId);
     const before9b = ingests.length;
     cam9b.bytes = 500;
-    await wait(3000);       // a watch that outlived it polls within 0.5 s, and its roll restarts 1.5 s later
+    await wait(600);       // a watch that outlived it polls within 50 ms, and its roll restarts after the 200 ms retry gate
     assert.strictEqual(ingests.length, before9b, 'no part for a recording Media reported finished');
     console.log('✅ nor does one Media reported finished');
 
