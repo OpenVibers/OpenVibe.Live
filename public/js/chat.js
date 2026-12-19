@@ -1103,6 +1103,7 @@ let _chatStaging = null;
 let _chatHydrating = false;
 let _chatLiveDuringHydrate = [];
 let _chatHydrateGen = 0;
+let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
 let _fcwHistoryBuffer = null;
 function _renderHistoryOffscreen(chatEl, fill, widget = true) {
@@ -1230,6 +1231,50 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
         console.warn(`[chat] widget history (${reason}) failed:`, err && err.message);
     } finally { _fcwHydrating = false; }
 }
+/**
+ * A viewer who stayed through a break and re-joined the same channel's new live part keeps the
+ * already-rendered scrollback (initChat's same-channel branch). Fetch the new part's history/events
+ * and append only rows not already on screen: events dedupe by their durable stream-event id and
+ * messages by message id, so a persisted resume card is caught up without duplicating anything
+ * that arrived live over the socket.
+ */
+async function _catchUpRejoinedStream(streamId, container) {
+    if (!streamId || !container) return;
+    const gen = ++_chatRejoinGen;
+    const current = () => gen === _chatRejoinGen && chatStreamId === streamId && getChatEl().messages === container;
+    let data = null;
+    try { data = await api(`/chat/${streamId}/history?limit=500`); } catch { return; }
+    if (!data || !current()) return;
+    const rows = [];
+    const stamp = (v) => { const t = Date.parse(String(v || '').replace(' ', 'T')); return isNaN(t) ? 0 : t; };
+    for (const ev of (data.events || [])) {
+        if (!ev || ev.id == null) continue;
+        rows.push({ t: stamp(ev.timestamp), kind: 'event', ev, id: String(ev.id) });
+    }
+    for (const m of (data.messages || [])) {
+        if (!m || m.id == null) continue;
+        rows.push({ t: stamp(m.timestamp), kind: 'message', m, id: String(m.id) });
+    }
+    rows.sort((a, b) => a.t - b.t || (a.kind === 'event' ? 0 : 1) - (b.kind === 'event' ? 0 : 1));
+    const prevLoading = _loadingHistory;
+    _loadingHistory = true;
+    try {
+        for (const row of rows) {
+            if (!current()) return;
+            if (row.kind === 'event') {
+                if (container.querySelector(`[data-stream-ev-id="${CSS.escape(row.id)}"]`)) continue;
+                renderStreamEventCard(row.ev, { isGlobal: !!chatSettings.showTimestamps });
+            } else {
+                if (container.querySelector(`[data-msg-id="${CSS.escape(row.id)}"]`)) continue;
+                _renderHistoryMainMsg(row.m);
+            }
+        }
+    } finally {
+        _loadingHistory = prevLoading;
+    }
+    if (chatSettings.autoScroll && _chatPinned) scrollChatToBottom();
+}
+
 /** Delta rows extend the cached global copy so the next cold open starts from them. */
 function _fcwCacheAppend(rows) {
     try {
@@ -1484,6 +1529,7 @@ function initChat(streamId, channelUserId = null) {
         const prevMsgs = prevTargetId ? document.getElementById(prevTargetId) : null;
         const prevInputId = _chatInputIdForTarget(prevTargetId);
         const prevInput = prevInputId ? document.getElementById(prevInputId) : null;
+        _chatRejoinGen++;   // the stream/render surface actually changed: invalidate the old catch-up
         chatStreamId = streamId;
         chatRenderTargetId = nextTargetId;
         _suppressNextAuthNotice = true;
@@ -1497,8 +1543,12 @@ function initChat(streamId, channelUserId = null) {
         if (nextMsgs && prevMsgs && nextMsgs !== prevMsgs && prevMsgs.children.length) {
             nextMsgs.innerHTML = '';
             while (prevMsgs.firstChild) nextMsgs.appendChild(prevMsgs.firstChild);
+            _catchUpRejoinedStream(streamId, nextMsgs).catch(() => { });
         } else if (nextMsgs && !nextMsgs.children.length) {
             hydrateActiveChatHistory(streamId, { clear: true }).catch(() => { });
+        } else if (nextMsgs) {
+            // The same surface (or transplanted scrollback): catch up the new part without clearing it.
+            _catchUpRejoinedStream(streamId, nextMsgs).catch(() => { });
         }
         // Draft continuity: carry the half-typed message to the new surface's input.
         const nextInputId = _chatInputIdForTarget(nextTargetId);
@@ -1520,6 +1570,7 @@ function initChat(streamId, channelUserId = null) {
             const { messages } = getChatEl();
             const targetChanged = nextTargetId && nextTargetId !== chatRenderTargetId;
             const needsHydrate = chatWs.readyState === WebSocket.OPEN && (!messages || !messages.children.length);
+            if (targetChanged) _chatRejoinGen++;   // only a real surface change invalidates a catch-up
             chatRenderTargetId = nextTargetId;
             if (targetChanged || needsHydrate) {
                 hydrateActiveChatHistory(streamId, { clear: true }).catch(() => { });
@@ -1829,6 +1880,7 @@ function _reconnectChatWs(streamId) {
 }
 
 function destroyChat(forceClose = false) {
+    _chatRejoinGen++;   // leaving the room invalidates any catch-up in flight
     _removeFeedCard();
     _chatIntentionalClose = true;
     _chatActive = false;
@@ -3806,6 +3858,7 @@ function addDonationMessage(msg) {
     if (!container) return;
     const el = document.createElement('div');
     el.className = 'chat-msg donation';
+    if (msg.id != null) el.dataset.msgId = String(msg.id);
 
     const donorName = esc(msg.username || msg.from || 'Anonymous');
     const donorAttrs = chatNameAttrs(msg, msg.core_username || null);
@@ -3826,8 +3879,8 @@ function addDonationMessage(msg) {
         html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
     });
 
-    // TTS for donations
-    if (document.getElementById('tts-checkbox')?.checked) {
+    // TTS for donations (never replay audio for a history/catch-up row)
+    if (!_loadingHistory && document.getElementById('tts-checkbox')?.checked) {
         speakTTS(`${donorName} ${hidden ? 'sent a tip' : `donated ${window.ovVibes.text(amount)} Vibes`}. ${msg.message || ''}`);
     }
 }
@@ -3848,6 +3901,7 @@ function addDonationGoalMessage(msg) {
         : (typeof goalArtHTML === 'function' ? goalArtHTML(g, 'cgr-media') : '');
     const el = document.createElement('div');
     el.className = 'chat-msg goal-reached-msg';
+    if (msg.id != null) el.dataset.msgId = String(msg.id);
     el.innerHTML = `
         <div class="cgr-card">
             <div class="cgr-shine"></div>
@@ -3866,7 +3920,7 @@ function addDonationGoalMessage(msg) {
         kind: 'goal-reached',
         html: `<div class="fullscreen-chat-text">🎉 <strong>Goal reached:</strong> ${title}${target ? ' (' + target + ')' : ''} — thanks to ${by}!</div>`,
     });
-    if (document.getElementById('tts-checkbox')?.checked) {
+    if (!_loadingHistory && document.getElementById('tts-checkbox')?.checked) {
         speakTTS(`Donation goal reached! ${g.title || ''}`);
     }
 }
@@ -4496,11 +4550,11 @@ function _renderHistoryMainMsg(m) {
         let meta = null;
         try { meta = typeof m.metadata === 'string' ? JSON.parse(m.metadata) : m.metadata; } catch { meta = null; }
         if (meta && meta.kind === 'goal-reached') {
-            addDonationGoalMessage({ goal: { title: meta.title, target_amount: meta.target, image_url: meta.image, media_type: meta.media_type }, by: meta.by });
+            addDonationGoalMessage({ id: m.id, goal: { title: meta.title, target_amount: meta.target, image_url: meta.image, media_type: meta.media_type }, by: meta.by });
             return;
         }
         if (meta && meta.kind === 'donation') {
-            addDonationMessage({ username: meta.username, amount: meta.amount, message: meta.message, avatar_url: meta.avatar_url, user_id: meta.user_id });
+            addDonationMessage({ id: m.id, username: meta.username, amount: meta.amount, message: meta.message, avatar_url: meta.avatar_url, user_id: meta.user_id });
             return;
         }
     }
