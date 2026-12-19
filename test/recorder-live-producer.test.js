@@ -129,16 +129,17 @@ const recorded = (roomId) => consumers.filter((c) => c.roomId === roomId).map((c
 const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, { mode: 'vod' }); };
 
 (async () => {
-    // ── Timing overrides: a valid positive value is honoured; zero, negative, non-numeric and
-    // infinite values fall back to the production default instead of expiring every wait at once
-    // (which would lose late camera/mic tracks) or erasing the watch's retry cooldown.
+    // ── Timing overrides: a whole-millisecond value within bounds (1..default) is honoured;
+    // zero, negative, fractional, non-numeric, infinite and oversized values fall back to the
+    // production default instead of expiring every wait at once (which would lose late
+    // camera/mic tracks) or erasing the watch's retry cooldown.
     {
         const saved = {};
         const names = ['VOD_AUDIO_WAIT_MS', 'VOD_VIDEO_WAIT_MS', 'VOD_SENDING_WATCH_MS', 'VOD_SENDING_RETRY_MS', 'VOD_MEDIA_POLL_MS'];
         for (const n of names) saved[n] = process.env[n];
         try {
             const SR = recorder.constructor;
-            for (const bad of ['0', '-5', 'abc', '', 'Infinity']) {
+            for (const bad of ['0', '-5', 'abc', '', 'Infinity', '0.5', '49.5', '999999999']) {
                 for (const n of names) process.env[n] = bad;
                 assert.strictEqual(SR.AUDIO_WAIT_MS, 5000, `AUDIO_WAIT_MS with ${JSON.stringify(bad)}`);
                 assert.strictEqual(SR.VIDEO_WAIT_MS, 20000, `VIDEO_WAIT_MS with ${JSON.stringify(bad)}`);

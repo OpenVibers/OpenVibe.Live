@@ -24,13 +24,15 @@ const utcTimeline = require('../media-proxy/utc-timeline');
 
 const WEBRTC_PROTOCOLS = new Set(['webrtc', 'browser', 'screen', 'whip']);
 
-/** A timing override from the environment, or its default when the value is not a positive
- * number of milliseconds: a negative/zero/NaN override would expire every wait at once (late
- * camera/mic tracks missed) or erase the retry cooldown, so anything but a finite positive
- * falls back instead of being honoured. */
+/** A timing override from the environment, or its default when the value is not a whole number
+ * of milliseconds within bounds (1..default): a negative/zero/NaN override would expire every
+ * wait at once (late camera/mic tracks missed) or erase the retry cooldown; a fractional one
+ * is reduced by Node timers to 1ms with the same effect; and an oversized one stretches a
+ * single poll/probe past the wait it serves. Anything outside whole milliseconds in bounds
+ * falls back to the default instead of being honoured. */
 function envPositiveMs(value, fallback) {
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? n : fallback;
+    return Number.isInteger(n) && n > 0 && n <= fallback ? n : fallback;
 }
 
 class StreamRecorder {
@@ -467,7 +469,10 @@ class StreamRecorder {
                 if (newest && stillSending(newest)) return newest;
                 const older = list.find(stillSending) || null;
                 if (Date.now() >= deadline) return older;
-                await new Promise((resolve) => { const t = setTimeout(resolve, StreamRecorder.MEDIA_POLL_MS); if (t.unref) t.unref(); });
+                // Cap the poll at the time left: a long poll must not outlast the wait it serves
+                // (the deadline check above runs on the next loop, so an uncapped sleep would
+                // overshoot the caller's timeout by up to a whole poll).
+                await new Promise((resolve) => { const t = setTimeout(resolve, Math.min(StreamRecorder.MEDIA_POLL_MS, Math.max(0, deadline - Date.now()))); if (t.unref) t.unref(); });
             }
         } finally {
             if (!sharedSamples) webrtcSFU.closeProducerProbes(samples);
