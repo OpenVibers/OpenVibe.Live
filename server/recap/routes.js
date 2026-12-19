@@ -10,6 +10,7 @@ const router = express.Router();
 const db = require('../db/database');
 const { can } = require('../auth/permissions');
 const recap = require('./recap');
+const dailyReel = require('./daily-reel');
 const { requireAuth, optionalAuth } = require('../auth/auth');
 
 // An after-show report follows its stream's Rundown audience (RUNDOWN-CONTROLS design 2026-11-06): the stricter of the
@@ -28,16 +29,56 @@ async function mayRead(streamId, ownerUserId, reader) {
     return { ok: sharing.maySee(eff, { ownerUserId, viewer: reader }), eff };
 }
 
+async function channelUserFor(req) {
+    const handles = require('../auth/usernames');
+    const subject = req.params.subject_id;
+    const user = subject ? await handles.bySubject(subject)
+        : process.env.LIVE_NETWORK_HANDLES === '1' ? await handles.activeUser(req.params.username)
+        : await db.get('SELECT id, username FROM users WHERE lower(username) = lower(?)', [String(req.params.username || '')]);
+    return { user, subject };
+}
+
+router.get('/channel/by-subject/:subject_id/daily/:day', optionalAuth, dailyRecapReel);
+router.get('/channel/:username/daily/:day', optionalAuth, dailyRecapReel);
+async function dailyRecapReel(req, res) {
+    try {
+        const bounds = dailyReel.utcDayBounds(req.params.day);
+        if (!bounds) return res.status(400).json({ error: 'Invalid UTC day (YYYY-MM-DD expected)' });
+        const { user, subject } = await channelUserFor(req);
+        if (!user) return res.status(404).json({ error: 'Channel not found' });
+        const strict = Boolean(subject) || process.env.LIVE_NETWORK_HANDLES === '1';
+        const reader = await readerOf(req);
+        const verified = await require('../auth/identity-sync').subjectOf(user.id);
+        if (subject && verified !== subject) return res.status(404).json({ error: 'Channel not found' });
+        const sqlTs = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+        const rows = await db.all(`SELECT r.stream_id, r.json FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+            WHERE r.user_id = ? AND s.started_at >= ? AND s.started_at < ? ORDER BY s.started_at ASC, r.stream_id ASC LIMIT 200`,
+            [user.id, sqlTs(bounds.startMs), sqlTs(bounds.endMs)]);
+        const recaps = [];
+        for (const row of rows || []) {
+            let parsed = null; try { parsed = JSON.parse(row.json); } catch { parsed = null; }
+            if (!parsed) continue;
+            const eff = await visibility.effective(row.stream_id);
+            const owner = reader.userId != null && reader.userId === Number(user.id);
+            if (!(eff.audience === 'public' || owner)) continue;
+            recaps.push(parsed);
+        }
+        const reel = dailyReel.buildDailyReel(recaps, bounds.day);
+        res.set('Cache-Control', strict || reader.userId ? 'private, no-store' : 'public, max-age=60');
+        return res.json({ day: bounds.day, username: user.username, ...(verified ? { subject_id: verified } : {}), reel });
+    } catch (err) {
+        console.error('[Recap daily] ', err.message);
+        return res.status(500).json({ error: 'Failed to build the daily recap reel' });
+    }
+}
+
 router.get('/channel/by-subject/:subject_id', optionalAuth, channelRecap);
 router.get('/channel/:username', optionalAuth, channelRecap);
 async function channelRecap(req, res) {
-    const handles = require('../auth/usernames');
     const subject = req.params.subject_id;
     const strict = Boolean(subject) || process.env.LIVE_NETWORK_HANDLES === '1';
     if (strict) res.set('Cache-Control', 'private, no-store');
-    const user = subject ? await handles.bySubject(subject)
-        : strict ? await handles.activeUser(req.params.username)
-        : await db.get('SELECT id, username FROM users WHERE lower(username) = lower(?)', [String(req.params.username || '')]);
+    const { user } = await channelUserFor(req);
     if (!user) return res.status(404).json({ error: 'Channel not found' });
     const reader = await readerOf(req);
     const all = await recap.listRecaps(user.id, Math.min(12, parseInt(req.query.limit || '6', 10) || 6));
