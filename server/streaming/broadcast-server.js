@@ -1520,7 +1520,8 @@ class BroadcastServer extends EventEmitter {
             }
         }
 
-        // Clean up a previous transport on re-watch after real failure. Expired creates were invalidated above.
+        // Clean up previous SFU viewer transport (e.g. on re-watch after real transport failure)
+        // when the expired-create path above did not already do so.
         if (!pending) this._cleanupSfuViewerTransport(client);
 
         // Get router capabilities and producer list
