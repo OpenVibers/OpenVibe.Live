@@ -57,6 +57,7 @@ function answer(body) {
         const targetId = Number(body.target && body.target.id);
         const c = byClip(targetId);
         if (c && c.holdRun) return { status: 202, body: { run: { id: `run_${targetId}`, status: 'running' } } };
+        if (c && c.noSpaceOnVerify && body.input && body.input.media_sha256) return { status: 201, body: { run: { id: `run_${targetId}`, status: 'failed', error: { code: 'media.no_space', detail: 'not enough free disk' } } } };
         if (c && c.duringRun) { const fn = c.duringRun; c.duringRun = null; fn(c); }
         const ingestedHash = crypto.createHash('sha256').update(Buffer.from((c && c.bytes) || 'clip-bytes-v1')).digest('hex');
         if (c && c.flipBackAfterRun) c.bytes = 'clip-bytes-v1';
@@ -65,7 +66,7 @@ function answer(body) {
             output: {
                 overview: { text: 'A creator explains the project. Then the stream ends.', source: 'local_model' },
                 transcript: { available: true, language: 'en', text: 'Welcome everyone.', segments: [{ start: 1.25, end: 2.8, text: 'Welcome' }, { start: 2.9, end: 4.1, text: 'everyone.' }] },
-                streams: { video: true, audio: true }, highlights: [], scenes: [], signals: {}, gaps: [], duration_seconds: 30, analyzed_seconds: 30, speech_ratio: 0.1, media_sha256: ingestedHash,
+                streams: { video: true, audio: true }, highlights: [], scenes: [], signals: {}, gaps: [], duration_seconds: 30, analyzed_seconds: 30, speech_ratio: 0.1, media_sha256: body.input && body.input.media_sha256 ? ingestedHash : null,
             },
         } } };
     }
@@ -88,7 +89,7 @@ const aiServer = http.createServer((req, res) => {
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`).run(3, 'alice', 'alice', 'a'.repeat(32));
 
-    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10), makeCase(11), makeCase(12)];
+    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10), makeCase(11), makeCase(12), makeCase(13)];
     for (const c of all) {
         await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (?, 3, 'capture stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')", [c.streamId]);
         await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (?)', [c.clipId]);
@@ -328,6 +329,15 @@ const aiServer = http.createServer((req, res) => {
         all[12].duringRun = (c) => { c.bytes = 'clip-bytes-v2'; c.flipBackAfterRun = true; };
         const flipped = await analyzeCase(all[12]);
         assert.ok(!('source_revision' in flipped), 'ingest case: flip-back after ingest never stamps the wrong version words');
+
+        // 19. Capacity: AI refuses the verification download (media.no_space).
+        // Streaming still analyzes the clip, unstamped -- never a verified stamp.
+        all[13].noSpaceOnVerify = true;
+        const runsBefore19 = runUrls.length;
+        const body19 = await analyzeCase(all[13]);
+        assert.ok(!('source_revision' in body19), 'capacity case: streaming fallback publishes unstamped');
+        assert.strictEqual(runUrls.length, runsBefore19 + 2, 'capacity case: verified attempt then streaming attempt');
+        assert.ok(!runInputs[runInputs.length - 1].media_sha256, 'capacity case: the fallback run sends no ingest expectation');
 
         console.log('clip-generation-capture: all cases pass');
     } finally {

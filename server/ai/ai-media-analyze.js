@@ -392,14 +392,24 @@ async function analyze(kind, item) {
         // reading them when media_sha256 is supplied, and reports the hash it
         // actually ingested -- the only proof of what the transcript came from.
         const expectIngestHash = kind === 'clip' && genProof ? planContentHash(genProof.plan) : null;
-        const run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false, ...(expectIngestHash ? { media_sha256: expectIngestHash } : {}) }, {
+        const runOpts = {
             target: { service: 'live', type: kind, id: String(item.id) },
             attribution: aiService.ownerRef(item.user_id),
             idempotencyKey: `live.media.analyze:${kind}:${item.id}:${attemptNo}`,
             // Up to a minute (a clip is usually done by then), never a poll loop: a longer analysis is re-joined
             // in 15 minutes by its key, so the backfill loop is never held for the length of a recording.
             waitMs: Math.max(0, Number(process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS ?? 60000) || 0), pollMs: 0,
-        });
+        };
+        let run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false, ...(expectIngestHash ? { media_sha256: expectIngestHash } : {}) }, runOpts);
+        if (expectIngestHash && run && run.error && run.error.code === 'media.no_space' && !aiService.usable(run)) {
+            // Capacity fallback (#692): verifying ingest needs the full download,
+            // which AI cannot fit right now. Analyze by streaming instead --
+            // unstamped (no ingest hash comes back, so the stamp gate stays shut)
+            // -- rather than retrying a download that cannot fit and producing
+            // nothing for a clip streaming analyzed fine before. A checksum
+            // mismatch NEVER falls back: unverified stays unverified.
+            run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false }, { ...runOpts, idempotencyKey: `${runOpts.idempotencyKey}:stream` });
+        }
         if (run && (run.status === 'queued' || run.status === 'running')) {
             if (!await superseded()) await status(item.id, 'retry', 'OpenVibe.AI is still analysing it', 15);
             return null;
