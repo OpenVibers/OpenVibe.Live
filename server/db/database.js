@@ -703,6 +703,21 @@ async function setClipTranscript(clipId, transcript, segments) {
     await _ensureClipAiState(clipId);
     return await run('UPDATE clip_ai_state SET ai_transcript_json = ? WHERE clip_id = ?', [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), clipId]);
 }
+/** Persist the generation proof captured for one transcript attempt (#692): the
+ *  plan/stamp/proven object frozen at first submission, or NULLs for a generation
+ *  that must never stamp. Survives restarts so a rejoined queued run loads exactly
+ *  the proof its first submission froze, never a replacement's. */
+async function setClipGenerationProof(clipId, attemptNo, proof) {
+    await _ensureClipAiState(clipId);
+    return await run('UPDATE clip_ai_state SET ai_proof_attempt = ?, ai_proof_plan = ?, ai_proof_stamp = ?, ai_proof_object_id = ? WHERE clip_id = ?',
+        [attemptNo, proof ? proof.plan : null, proof ? proof.stamp : null, proof ? proof.objectId : null, clipId]);
+}
+/** Record which attempt produced the stored transcript (#692): publication stamps
+ *  only while this equals ai_proof_attempt, binding proof to the stored generation. */
+async function markClipTranscriptGeneration(clipId, attemptNo) {
+    await _ensureClipAiState(clipId);
+    return await run('UPDATE clip_ai_state SET ai_transcript_generation = ? WHERE clip_id = ?', [attemptNo, clipId]);
+}
 async function getStreamMemoriesInRange(streamId, startSec, endSec) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? AND offset_seconds BETWEEN ? AND ? ORDER BY offset_seconds ASC', [streamId, startSec, endSec]);
 }
@@ -794,7 +809,8 @@ async function getMediaCaptionPublishDue(kind, limit = 2) {
     const clip = kind === 'clip';
     const table = clip ? 'clip_ai_state' : 'vod_ai_state';
     const id = clip ? 'clip_id' : 'vod_id';
-    return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang, transcript_attempts FROM ${table}
+    const proofCols = clip ? ', ai_proof_attempt, ai_proof_plan, ai_proof_stamp, ai_proof_object_id, ai_transcript_generation' : '';
+    return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang, transcript_attempts${proofCols} FROM ${table}
         WHERE caption_publish_next_at IS NOT NULL AND caption_publish_next_at <= ov_now() ORDER BY caption_publish_next_at ASC LIMIT ?`, [limit]);
 }
 async function setVodTranscriptStatus(id, status, error = null, retryDelayMin = 0) {
@@ -4204,6 +4220,7 @@ module.exports = {
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
+    setClipGenerationProof, markClipTranscriptGeneration,
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
     cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,

@@ -502,6 +502,13 @@ async function signedMediaUrl(kind, id, ttlS = 3600, opts = {}) {
     return await request('GET', `/${kind === 'clip' ? 'clips' : 'vods'}/${id}/signed-url`, { query: { ttl: ttlS }, ...opts });
 }
 
+/** GET /objects/:id/download → { url, expires_at, public }: the object's own signed
+ * (or public) address -- bound to the immutable object id, never to a mutable
+ * clip/vod id. For byte sources whose identity must pin (generation proofs). */
+async function signedObjectUrl(objectId, ttlS = 3600, opts = {}) {
+    return await request('GET', `/objects/${encodeURIComponent(objectId)}/download`, { query: { ttl: ttlS }, ...opts, base: API_V2_BASE });
+}
+
 /**
  * GET /vods?limit&offset (+ pass-through filters like username/user_id/stream_id). Media lists a stream recorded in parts
  * once, by its first part, which names the recording; `whole: true` (lists people see) gives that card the whole
@@ -809,7 +816,7 @@ function actingUserFrom(req) {
 }
 
 module.exports = {
-    signedMediaUrl,
+    signedMediaUrl, signedObjectUrl,
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
     MediaApiError,
     request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,

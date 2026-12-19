@@ -20,12 +20,36 @@ function registerMetrics(registry) {
 }
 function retryMinutes(attempt) { return Math.min(360, 2 ** Math.min(8, Math.max(0, attempt - 1))); }
 
+/** The verified clip object binding for an item (med_ id + content hash), or null. */
+async function clipBindingFor(item) {
+    try {
+        if (!item || item.id == null) return null;
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${item.id}`, { timeoutMs: 2000 }).catch(() => null);
+        return clipObjectBinding(obj);
+    } catch { return null; }
+}
+
 async function source(kind, item) {
+    // A clip's analysis reads a VERSION-BOUND byte source (#692): the signed
+    // address of the verified clip OBJECT (immutable med_ id), never the mutable
+    // clip id -- a same-window replacement re-points the clip id but cannot
+    // change what this URL serves (a ready object's bytes never change in place).
+    // Without a verified binding the legacy clip-id URL is the fallback and the
+    // generation stays unstamped.
+    let binding = null;
+    if (kind === 'clip') {
+        binding = await clipBindingFor(item);
+        if (binding && typeof media.signedObjectUrl === 'function') {
+            const signed = await media.signedObjectUrl(binding.id, 3600).catch(() => null);
+            if (signed && signed.url) return { url: signed.url, binding };
+        }
+        binding = null;
+    }
     const signed = await media.signedMediaUrl(kind, item.id, 6 * 3600).catch(() => null);
-    if (signed && signed.url) return signed.url;
+    if (signed && signed.url) return { url: signed.url, binding };
     const meta = kind === 'vod' ? await media.getVod(item.id).catch(() => null) : await media.getClip(item.id).catch(() => null);
-    if (meta && meta.playback_url) return media.publicUrl(meta.playback_url);
-    return kind === 'vod' ? media.vodPlaybackUrl(item.id) : media.clipUrl(item.id);
+    if (meta && meta.playback_url) return { url: media.publicUrl(meta.playback_url), binding };
+    return { url: kind === 'vod' ? media.vodPlaybackUrl(item.id) : media.clipUrl(item.id), binding };
 }
 
 const MAX_SOURCE_TRACK_CHARS = 200000;   // AI's /v1/audio/translate total cap
@@ -74,9 +98,10 @@ function rememberClipGeneration(key, proof) {
     clipGenerations.set(key, { proof: proof || null });
     while (clipGenerations.size > 1000) clipGenerations.delete(clipGenerations.keys().next().value);
 }
-function clipProofFor(id, attemptNo) {
-    const rec = clipGenerations.get(clipGenerationKey(id, attemptNo));
-    return rec ? rec.proof : null;
+function persistedClipProof(stateRow, attemptNo) {
+    if (!stateRow || stateRow.ai_proof_attempt == null || Number(stateRow.ai_proof_attempt) !== Number(attemptNo)) return undefined;
+    return stateRow.ai_proof_plan && stateRow.ai_proof_stamp && stateRow.ai_proof_object_id
+        ? { plan: stateRow.ai_proof_plan, stamp: stateRow.ai_proof_stamp, objectId: stateRow.ai_proof_object_id } : null;
 }
 function clipProofReads() {
     return {
@@ -96,17 +121,24 @@ function clipProofReads() {
         }, { isolation: 'repeatable read', readOnly: true, retries: 0 }),
     };
 }
-async function captureClipProof(item, attemptNo) {
+async function captureClipProof(item, attemptNo, binding, stateRow) {
     const key = item && item.id != null ? clipGenerationKey(item.id, attemptNo) : null;
     if (key) {
         const existing = clipGenerations.get(key);
         if (existing) return existing.proof;   // frozen at first submission: a rejoined run never recaptures
     }
+    // Persisted proof for THIS attempt wins across restarts: a rejoined queued
+    // run whose first submission froze proof in clip_ai_state never recaptures
+    // (the replacement's proof must not attach to the older result).
+    const persisted = persistedClipProof(stateRow, attemptNo);
+    if (persisted !== undefined) {
+        if (key) rememberClipGeneration(key, persisted);
+        return persisted;
+    }
     let proof = null;
     try {
-        if (item && item.id != null) {
+        if (item && item.id != null && binding) {
             const clip = await media.getClip(item.id).catch(() => null);
-            const binding = clip ? clipObjectBinding(await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null)) : null;
             const plan = clip ? clipPlanOf(clip, binding) : null;
             if (plan) {
                 const stamp = await verifiedClipSourceRevision(clip, plan, clipProofReads());
@@ -115,6 +147,12 @@ async function captureClipProof(item, attemptNo) {
         }
     } catch { proof = null; }
     if (key) rememberClipGeneration(key, proof);   // frozen even when null: this generation never stamps
+    // Persist with the attempt so a restart/rejoin loads exactly this proof.
+    // Bookkeeping only: a failed write keeps the in-module freeze and fails
+    // closed after a restart, never failing the analysis.
+    if (item && item.id != null) {
+        try { await db.setClipGenerationProof(item.id, attemptNo, proof); } catch { /* in-module freeze still holds */ }
+    }
     return proof;
 }
 async function clipStampBody(item, proof, objectId) {
@@ -264,8 +302,15 @@ async function publishDueRetries(kind) {
         // The proof of the generation that produced the stored transcript (its
         // transcript_attempts), never a later run's: missing or mismatched proof
         // publishes unstamped.
-        const genKey = kind === 'clip' ? clipGenerationKey(row.id, row.transcript_attempts) : null;
-        const proof = genKey ? clipProofFor(row.id, row.transcript_attempts) : null;
+        // The persisted generation proof, usable only while it still describes
+        // the stored transcript (proof attempt == transcript generation). A
+        // moved counter or a newer attempt's proof publishes unstamped.
+        const genKey = kind === 'clip' ? clipGenerationKey(row.id, row.ai_proof_attempt != null ? row.ai_proof_attempt : row.transcript_attempts) : null;
+        const proof = kind === 'clip' && row.ai_proof_attempt != null
+            && Number(row.ai_transcript_generation) === Number(row.ai_proof_attempt)
+            && row.ai_proof_plan && row.ai_proof_stamp && row.ai_proof_object_id
+            ? { plan: row.ai_proof_plan, stamp: row.ai_proof_stamp, objectId: row.ai_proof_object_id }
+            : null;
         // Empty stored speech skips only the captions registration (22:21): descriptions
         // still owe their attempt on the same bounded retry.
         const tracksOutcome = Array.isArray(segments) && segments.length
@@ -298,13 +343,14 @@ async function analyze(kind, item) {
         // One AI run per attempt: a retry after a failure starts a new run, while a run still going when the poll
         // budget ends is re-joined later by the same key (never a second analysis of the same recording at once).
         attemptNo = Number(state && state.transcript_attempts) || 0;
-        const mediaUrl = await source(kind, item);
+        const src = await source(kind, item);
+        const mediaUrl = src && src.url;
         if (!mediaUrl) throw new Error('Media did not provide a readable URL');
         // Capture the clip generation proof tightest to the byte source the run is
         // about to read (#692): optional throughout -- missing proof stamps nothing
         // and never fails the analysis.
         let genProof = null;
-        if (kind === 'clip') genProof = await captureClipProof(item, attemptNo);
+        if (kind === 'clip') genProof = await captureClipProof(item, attemptNo, src.binding, state);
         // The channel's language (C11): AI hears a Japanese recording as Japanese.
         const language = await require('./transcribe').speechLanguage(item.user_id, { local: false });
         const run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false }, {
@@ -344,6 +390,7 @@ async function analyze(kind, item) {
             if (hasSpeech || !state || !state.ai_transcript_json) {
                 if (kind === 'vod') await db.setVodTranscript(item.id, out.transcript.text || ' ', segments);
                 else await db.setClipTranscript(item.id, out.transcript.text || ' ', segments);
+                if (kind === 'clip') await db.markClipTranscriptGeneration(item.id, attemptNo).catch(() => {});
             }
             // Tracks publish whenever the transcript landed (22:21): captions skip on empty
             // speech internally, but descriptions still owe their attempt -- gating on

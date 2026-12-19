@@ -39,6 +39,8 @@ const byClip = (id) => cases.get(Number(id));
 const byVod = (id) => [...cases.values()].find((c) => c.vodId === Number(id));
 
 const translateBodies = [];
+const runUrls = [];
+const signedObjectCalls = [];
 let refuseNextTranslate = false;
 function answer(body) {
     if (body && Array.isArray(body.segments)) {
@@ -47,6 +49,7 @@ function answer(body) {
         return { status: 201, body: { run: { id: `trk_${translateBodies.length}`, status: 'succeeded' } } };
     }
     if (body && body.workflow === 'media.analyze') {
+        runUrls.push(body.input && body.input.media_url);
         const targetId = Number(body.target && body.target.id);
         const c = byClip(targetId);
         if (c && c.holdRun) return { status: 202, body: { run: { id: `run_${targetId}`, status: 'running' } } };
@@ -89,6 +92,7 @@ const aiServer = http.createServer((req, res) => {
     const principal = require('../server/net/network-principal');
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     media.signedMediaUrl = async (kind, id) => ({ url: `https://openvibe.media/${kind}/${id}?signature=test` });
+    media.signedObjectUrl = async (objectId) => { signedObjectCalls.push(objectId); return { url: `https://openvibe.media/o/${objectId}?signature=test` }; };
     media.getClip = async (id) => { const c = byClip(id); if (!c) throw notFound('Clip'); return { ...c.clip }; };
     media.getVod = async (id) => { const c = byVod(id); if (!c) throw notFound('VOD'); return { ...c.vod }; };
     media.getObjectV2 = async (ref) => {
@@ -139,6 +143,8 @@ const aiServer = http.createServer((req, res) => {
         const stamp0 = await detailStamp(all[0].clipId);
         assert.match(happy.source_revision || '', /^[0-9a-f]{64}$/, 'happy: registration stamped');
         assert.strictEqual(happy.source_revision, stamp0, 'happy: capture stamp equals the detail-issued stamp');
+        assert.ok(signedObjectCalls.includes(all[0].objId), 'happy: byte source is the object-bound signed URL');
+        assert.ok(String(runUrls[0]).includes(`/o/${all[0].objId}`), 'happy: the run reads the version-bound object URL, not the mutable clip id');
 
         // 2. Unverified clip object: no proof, unstamped, generation still lands.
         const unverified = await analyzeCase(all[1]);
@@ -191,8 +197,16 @@ const aiServer = http.createServer((req, res) => {
         assert.strictEqual(bodiesFor(all[7]).length, 0, 'queued case: no registration while running');
         all[7].hash = REV('e');
         all[7].holdRun = false;
-        const done8 = await analyzeCase(all[7]);
-        assert.ok(!('source_revision' in done8), 'queued case: replacement during queue publishes unstamped');
+        // Simulate a restart: a fresh module instance has lost the in-memory
+        // freeze, so only the persisted proof can protect the old transcript.
+        delete require.cache[require.resolve('../server/ai/ai-media-analyze')];
+        const remoteAfterRestart = require('../server/ai/ai-media-analyze');
+        const before8 = bodiesFor(all[7]).length;
+        const out8 = await remoteAfterRestart.analyze('clip', { ...all[7].clip });
+        assert.ok(out8, 'queued case: rejoined run completes');
+        const bodies8 = bodiesFor(all[7]).slice(before8);
+        assert.strictEqual(bodies8.length, 1, 'queued case: one registration');
+        assert.ok(!('source_revision' in bodies8[0]), 'queued case: persisted frozen proof, replacement never stamps the old transcript');
 
         // 9. Interleaved retry of the same generation: a second analyze after the
         // clip changed reuses the frozen proof (never recaptures), so it unstamps.
@@ -214,6 +228,16 @@ const aiServer = http.createServer((req, res) => {
         const bodies10 = translateBodies.filter((b) => b.object_id === wrongId).slice(before10);
         assert.strictEqual(bodies10.length, 1, 'destination case: registration went to the resolved destination');
         assert.ok(bodies10[0].object_id === wrongId && !('source_revision' in bodies10[0]), 'destination case: mismatched destination withholds the stamp');
+
+        // 12. Persisted proof of a DIFFERENT generation than the stored
+        // transcript (the attempt counter moved): the retry registers unstamped.
+        const c12 = all[6];
+        await db.run("UPDATE clip_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00', ai_transcript_generation = 99 WHERE clip_id = ?", [c12.clipId]);
+        const before12 = bodiesFor(c12).length;
+        await remote.publishDueRetries('clip');
+        const bodies12 = bodiesFor(c12).slice(before12);
+        assert.strictEqual(bodies12.length, 1, 'generation case: retry still registers');
+        assert.ok(!('source_revision' in bodies12[0]), 'generation case: proof attempt != transcript generation publishes unstamped');
 
         console.log('clip-generation-capture: all cases pass');
     } finally {
