@@ -6,6 +6,7 @@ const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
 const { inVodTime, clockMapping } = require('../media-proxy/vod-time');
+const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('../media-proxy/source-revision');
 
 const inFlight = new Set();
 let failures = 0;
@@ -47,6 +48,73 @@ async function resolveObjectId(kind, item) {
 }
 
 /**
+ * Clip generation proof (#692 clip gating, the capture half): before a clip analysis
+ * runs, capture the verified clip snapshot the generation will describe -- the clip
+ * id, its exact window and its verified clip object (med_ id + content hash),
+ * bound to the source recording's verified revision, proved with the same bounded
+ * fresh reads the clip detail uses (server/media-proxy/clips.js). The plan string
+ * already binds object+window+source id; the stamp binds the source revision.
+ * At registration the proof is re-presented: only an unchanged plan AND the same
+ * stamp send source_revision -- a replaced clip object (same window), a re-trim, a
+ * replaced source, or any missing proof publishes unstamped (AI stores it
+ * unstamped and the reader withholds), never a wrong-snapshot stamp. The proof
+ * rides the persisted publish retries in-module; a restart loses it and fails
+ * closed (unstamped). Service context only: no viewer gate here -- the reader
+ * re-checks access against fresh detail when it matches the stamp.
+ */
+const clipProofs = new Map();   // clip id -> { plan, stamp }, bounded in rememberClipProof
+function rememberClipProof(id, proof) {
+    clipProofs.delete(id);
+    clipProofs.set(id, proof);
+    while (clipProofs.size > 1000) clipProofs.delete(clipProofs.keys().next().value);
+}
+function clipProofReads() {
+    return {
+        readClip: (id, signal) => media.getClip(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
+        readVod: (id, signal) => media.getVod(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
+        readClipObject: (id, signal) => media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${id}`, { signal }),
+        presentCurrent: (raw) => db.tx(async () => {
+            if (!raw.stream_id) return null;
+            const history = require('../streaming/stream-history');
+            const streamNow = await db.getStreamById(raw.stream_id);
+            if (!streamNow) return null;
+            const partNow = await history.partForVod(raw.id, { strict: true });
+            const current = { ...raw, stream_started_at: streamNow.started_at, stream_ended_at: streamNow.ended_at };
+            if (partNow) current.stream_offset_sec = partNow.at;
+            await require('../media-proxy/vods').presentRecordingShape(current, { strict: true });
+            return current;
+        }, { isolation: 'repeatable read', readOnly: true, retries: 0 }),
+    };
+}
+async function captureClipProof(item) {
+    try {
+        if (!item || item.id == null) return null;
+        const clip = await media.getClip(item.id).catch(() => null);
+        if (!clip) return null;
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null);
+        const plan = clipPlanOf(clip, clipObjectBinding(obj));
+        if (!plan) return null;
+        const stamp = await verifiedClipSourceRevision(clip, plan, clipProofReads());
+        if (!stamp) return null;
+        const proof = { plan, stamp };
+        rememberClipProof(Number(item.id), proof);
+        return proof;
+    } catch { return null; }
+}
+async function clipStampBody(item) {
+    try {
+        const proof = clipProofs.get(Number(item && item.id));
+        if (!proof) return {};
+        const clip = await media.getClip(item.id).catch(() => null);
+        if (!clip) return {};
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null);
+        if (clipPlanOf(clip, clipObjectBinding(obj)) !== proof.plan) return {};
+        const stamp = await verifiedClipSourceRevision(clip, proof.plan, clipProofReads());
+        return stamp && stamp === proof.stamp ? { source_revision: stamp } : {};
+    } catch { return {}; }
+}
+
+/**
  * Publish the just-stored transcript as the object's source captions track in OpenVibe.AI
  * (M33): Media serves it (and, later, translations of it) from AI's track store, so the
  * watch page can advertise real caption languages. Returns 'done' | 'retry' | 'skip':
@@ -71,7 +139,7 @@ async function publishSourceCaptions(kind, item, segments, language) {
     }
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return item && item.id != null ? 'retry' : 'skip';
-    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs }).catch(() => ({ status: 0 }));
+    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...(kind === 'clip' ? await clipStampBody(item) : {}) }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -185,6 +253,7 @@ async function publishDueRetries(kind) {
         // captions success this round must not clear the owed retry.
         const outcome = vodReadFailed ? 'retry' : tracksOutcome;
         await recordCaptionPublish(kind, row.id, outcome, row.caption_publish_lang);
+        if (kind === 'clip' && outcome !== 'retry') clipProofs.delete(Number(row.id));
         tried++;
     }
     return tried;
@@ -209,6 +278,10 @@ async function analyze(kind, item) {
         attemptNo = Number(state && state.transcript_attempts) || 0;
         const mediaUrl = await source(kind, item);
         if (!mediaUrl) throw new Error('Media did not provide a readable URL');
+        // Capture the clip generation proof tightest to the byte source the run is
+        // about to read (#692): optional throughout -- missing proof stamps nothing
+        // and never fails the analysis.
+        if (kind === 'clip') await captureClipProof(item);
         // The channel's language (C11): AI hears a Japanese recording as Japanese.
         const language = await require('./transcribe').speechLanguage(item.user_id, { local: false });
         const run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false }, {

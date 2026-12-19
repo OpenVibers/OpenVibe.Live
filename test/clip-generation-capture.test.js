@@ -1,0 +1,191 @@
+'use strict';
+/**
+ * Clip generation capture (#692 clip gating): Live's clip analysis captures the
+ * verified clip snapshot BEFORE the run (clip id + exact window + verified clip
+ * object, bound to the source's verified revision -- the same proof the clip
+ * detail issues) and the captions registration sends source_revision only when
+ * a fresh read still matches that exact proof. A replaced clip object (same
+ * window), a re-trim, a replaced source, an unverified object, or a missing
+ * proof all publish unstamped; the generation itself always lands. The proof
+ * rides the persisted publish retry and fails closed there too.
+ *
+ *   node --import ./test/helpers/pg-preload.mjs test/clip-generation-capture.test.js
+ */
+const assert = require('assert');
+const http = require('http');
+
+process.env.NODE_ENV = 'test';
+process.env.LIVE_MEDIA_ANALYSIS = 'ai';
+console.warn = () => {};
+
+const REV = (c) => c.repeat(64);
+
+// Backing Media state per case: clip -> vod -> stream, all stubbed below.
+const cases = new Map();
+function makeCase(n, opts = {}) {
+    const c = {
+        clipId: 401 + n, vodId: 301 + n, streamId: 910 + n,
+        hash: REV('d'), objectVerified: true, duringRun: null, refuseTranslateOnce: false,
+        ...opts,
+    };
+    c.clip = { id: c.clipId, app_id: 'live', user_id: 3, channel_user_id: 3, stream_id: null, vod_id: c.vodId, title: 'Capture clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12, created_at: '2026-10-26T11:00:00.000Z' };
+    c.vod = { id: c.vodId, app_id: 'live', user_id: 3, stream_id: c.streamId, title: 'Capture source', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60, content_revision: REV('b'), created_at: '2026-10-26T11:00:00.000Z' };
+    c.objId = 'med_' + String(c.clipId).padStart(26, '0');
+    cases.set(c.clipId, c);
+    return c;
+}
+const byClip = (id) => cases.get(Number(id));
+const byVod = (id) => [...cases.values()].find((c) => c.vodId === Number(id));
+
+const translateBodies = [];
+let refuseNextTranslate = false;
+function answer(body) {
+    if (body && Array.isArray(body.segments)) {
+        translateBodies.push(body);
+        if (refuseNextTranslate) { refuseNextTranslate = false; return { status: 503, body: { code: 'track.store_failed', detail: 'store down' } }; }
+        return { status: 201, body: { run: { id: `trk_${translateBodies.length}`, status: 'succeeded' } } };
+    }
+    if (body && body.workflow === 'media.analyze') {
+        const targetId = Number(body.target && body.target.id);
+        const c = byClip(targetId);
+        if (c && c.duringRun) { const fn = c.duringRun; c.duringRun = null; fn(c); }
+        return { status: 201, body: { run: {
+            id: `run_${targetId}`, status: 'succeeded', synthetic: false,
+            output: {
+                overview: { text: 'A creator explains the project. Then the stream ends.', source: 'local_model' },
+                transcript: { available: true, language: 'en', text: 'Welcome everyone.', segments: [{ start: 1.25, end: 2.8, text: 'Welcome' }, { start: 2.9, end: 4.1, text: 'everyone.' }] },
+                streams: { video: true, audio: true }, highlights: [], scenes: [], signals: {}, gaps: [], duration_seconds: 30, analyzed_seconds: 30, speech_ratio: 0.1,
+            },
+        } } };
+    }
+    return { status: 201, body: { run: { id: 'run_generic', status: 'succeeded' } } };
+}
+const aiServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+        const result = answer(raw ? JSON.parse(raw) : {});
+        res.setHeader('Content-Type', 'application/json');
+        res.statusCode = result.status;
+        res.end(JSON.stringify(result.body));
+    });
+});
+
+(async () => {
+    const db = require('../server/db/database');
+    await db.initDb();
+    const raw = db.getDb();
+    await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`).run(3, 'alice', 'alice', 'a'.repeat(32));
+
+    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6)];
+    for (const c of all) {
+        await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (?, 3, 'capture stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')", [c.streamId]);
+        await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (?)', [c.clipId]);
+    }
+
+    const media = require('../server/media-client');
+    const principal = require('../server/net/network-principal');
+    const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
+    media.signedMediaUrl = async (kind, id) => ({ url: `https://openvibe.media/${kind}/${id}?signature=test` });
+    media.getClip = async (id) => { const c = byClip(id); if (!c) throw notFound('Clip'); return { ...c.clip }; };
+    media.getVod = async (id) => { const c = byVod(id); if (!c) throw notFound('VOD'); return { ...c.vod }; };
+    media.getObjectV2 = async (ref) => {
+        const m = /:clip:(\d+)$/.exec(String(ref));
+        const c = m && byClip(m[1]);
+        if (!c) throw notFound('Object');
+        return { id: c.objId, content_hash: c.hash, readiness: { bytes_verified: true, hash_verified: c.objectVerified } };
+    };
+    media.listClips = async () => ({ clips: [] });
+    media.viewCounts = async () => ({});
+    principal.serviceHeaders = async () => ({ Authorization: 'Bearer [REDACTED]' });
+
+    const commentsPath = require.resolve('../server/media-proxy/comments');
+    require.cache[commentsPath] = { id: commentsPath, filename: commentsPath, loaded: true, exports: { commentCount: async () => 0 } };
+
+    await new Promise((resolve, reject) => { aiServer.once('error', reject); aiServer.listen(0, '127.0.0.1', resolve); });
+    process.env.OV_AI_INTERNAL_URL = `http://127.0.0.1:${aiServer.address().port}`;
+
+    const express = require('express');
+    const app = express();
+    app.use('/api/clips', require('../server/media-proxy/clips'));
+    const webServer = http.createServer(app).listen(0);
+    await new Promise((r) => (webServer.listening ? r() : webServer.once('listening', r)));
+    const detailStamp = async (clipId) => new Promise((resolve, reject) => {
+        http.get({ port: webServer.address().port, path: `/api/clips/${clipId}?fresh=1`, headers: { 'cf-connecting-ip': '203.0.113.9', 'x-forwarded-for': '203.0.113.9' } }, (res) => {
+            let body = '';
+            res.on('data', (chunk) => { body += chunk; });
+            res.on('end', () => resolve(JSON.parse(body || '{}').clip?.source_revision || null));
+        }).on('error', reject);
+    });
+
+    const remote = require('../server/ai/ai-media-analyze');
+    const bodiesFor = (c) => translateBodies.filter((b) => b.object_id === c.objId);
+    const analyzeCase = async (c) => {
+        const before = bodiesFor(c).length;
+        const out = await remote.analyze('clip', { ...c.clip });
+        assert.ok(out, `case clip ${c.clipId}: analysis ran`);
+        const st = await db.getClipAiState(c.clipId);
+        assert.strictEqual(st.transcript_status, 'done', `case clip ${c.clipId}: transcript landed regardless of stamp`);
+        const bodies = bodiesFor(c).slice(before);
+        assert.strictEqual(bodies.length, 1, `case clip ${c.clipId}: one captions registration`);
+        return bodies[0];
+    };
+
+    try {
+        // 1. Happy: the registration carries exactly the stamp the detail issues.
+        const happy = await analyzeCase(all[0]);
+        const stamp0 = await detailStamp(all[0].clipId);
+        assert.match(happy.source_revision || '', /^[0-9a-f]{64}$/, 'happy: registration stamped');
+        assert.strictEqual(happy.source_revision, stamp0, 'happy: capture stamp equals the detail-issued stamp');
+
+        // 2. Unverified clip object: no proof, unstamped, generation still lands.
+        const unverified = await analyzeCase(all[1]);
+        assert.ok(!('source_revision' in unverified), 'unverified object: unstamped');
+
+        // 3. Same-window clip-object replacement during the run: unstamped.
+        all[2].duringRun = (c) => { c.hash = REV('e'); };
+        const replaced = await analyzeCase(all[2]);
+        assert.ok(!('source_revision' in replaced), 'same-window object replacement: unstamped');
+
+        // 4. Source replacement during the run: unstamped.
+        all[3].duringRun = (c) => { c.vod.content_revision = REV('c'); };
+        const sourceSwapped = await analyzeCase(all[3]);
+        assert.ok(!('source_revision' in sourceSwapped), 'source replacement: unstamped');
+
+        // 5. Re-trim during the run: unstamped.
+        all[4].duringRun = (c) => { c.clip.start_time = 8; c.clip.end_time = 20; };
+        const retrimmed = await analyzeCase(all[4]);
+        assert.ok(!('source_revision' in retrimmed), 're-trim during run: unstamped');
+
+        // 6. Publish retry carries the proof: refused once, then re-presented unchanged -> stamped.
+        refuseNextTranslate = true;
+        const firstTry = await analyzeCase(all[5]);
+        assert.strictEqual(firstTry.source_revision, await detailStamp(all[5].clipId), 'retry case: first attempt already bound to the proof');
+        let st5 = await db.getClipAiState(all[5].clipId);
+        assert.ok(st5.caption_publish_next_at, 'retry case: refusal scheduled a retry');
+        await db.run("UPDATE clip_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE clip_id = ?", [all[5].clipId]);
+        const before6 = bodiesFor(all[5]).length;
+        assert.strictEqual(await remote.publishDueRetries('clip'), 1, 'retry case: one due retry ran');
+        const retried = bodiesFor(all[5]).slice(before6);
+        assert.strictEqual(retried.length, 1);
+        assert.strictEqual(retried[0].source_revision, firstTry.source_revision, 'retry case: unchanged proof re-stamps on retry');
+
+        // 7. Publish retry after the object changed underneath: unstamped, never re-stamped fresh.
+        refuseNextTranslate = true;
+        await analyzeCase(all[6]);
+        all[6].hash = REV('e');
+        await db.run("UPDATE clip_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE clip_id = ?", [all[6].clipId]);
+        const before7 = bodiesFor(all[6]).length;
+        await remote.publishDueRetries('clip');
+        const retried7 = bodiesFor(all[6]).slice(before7);
+        assert.strictEqual(retried7.length, 1);
+        assert.ok(!('source_revision' in retried7[0]), 'changed object on retry: unstamped');
+
+        console.log('clip-generation-capture: all cases pass');
+    } finally {
+        aiServer.close();
+        webServer.close();
+        await db.close();
+        await globalThis.__ovChatTestDbClose?.();
+    }
+})().catch((e) => { console.error(e); process.exit(1); });
