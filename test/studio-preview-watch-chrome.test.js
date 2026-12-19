@@ -12,6 +12,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
+const { gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('studio-preview-watch-chrome: skipped (no Chrome)'); process.exit(0); }
 const root = path.join(__dirname, '..');
@@ -24,24 +25,48 @@ const server = http.createServer((req, res) => {
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-pv-watch-'));
-    const browser = await h.launch({ tmpDir: tmp, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
+    const browser = await h.launch({ tmpDir: tmp, args: [...localChromeArgs, '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
     try {
         const context = await browser.newContext();
         const p = await h.openPage(browser, context, { width: 390, height: 844 });
-        await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 5000 });
+        await gotoReady(p, `http://127.0.0.1:${server.address().port}/`, { timeout: 5000 });
         const got = JSON.parse(await p.evaluate(`(async () => {
-            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            // Paint real camera frames before each sample; only the watchdog's
+            // existing injectable clock advances by synthetic whole seconds.
+            const frame = v => new Promise((resolve, reject) => {
+                const id = v.requestVideoFrameCallback(() => { clearTimeout(deadline); resolve(); });
+                const deadline = setTimeout(() => {
+                    v.cancelVideoFrameCallback(id);
+                    reject(new Error('fake camera did not paint a frame'));
+                }, 2500);
+            });
             const stream = await navigator.mediaDevices.getUserMedia({ video: true });
             const ss = { localStream: stream, streamData: { id: 1 } };
             const v = document.getElementById('bc-video-preview');
             // Frozen: the preview shows a copy of the camera that stopped; the stream's own camera goes on.
             const copy = stream.getVideoTracks()[0].clone();
-            v.srcObject = new MediaStream([copy]); await v.play(); await sleep(600); copy.stop();
+            const source = document.createElement('video');
+            source.muted = true; source.width = 40; source.height = 30; source.srcObject = stream;
+            document.body.append(source);
+            v.srcObject = new MediaStream([copy]); await Promise.all([source.play(), v.play()]);
+            await frame(v); copy.stop();
             const w = {}; const seen = [];
-            for (let i = 0; i < 7; i++) { await sleep(1000); seen.push(_bcPreviewWatch(v, ss, w)); if (seen[seen.length - 1] === 'fixed') break; }
-            const a = v.getVideoPlaybackQuality().totalVideoFrames; await sleep(1200); const b = v.getVideoPlaybackQuality().totalVideoFrames;
+            let now = Date.now();
+            for (let i = 0; i < 7; i++) {
+                await frame(source); // native camera still delivers frames while its clone is frozen
+                seen.push(_bcPreviewWatch(v, ss, w, now));
+                now += 1000;
+                if (seen[seen.length - 1] === 'fixed') break;
+            }
+            const a = v.getVideoPlaybackQuality().totalVideoFrames;
+            await frame(v);
+            const b = v.getVideoPlaybackQuality().totalVideoFrames;
             const after = [];
-            for (let i = 0; i < 4; i++) { after.push(_bcPreviewWatch(v, ss, w)); await sleep(1000); }
+            for (let i = 0; i < 4; i++) {
+                after.push(_bcPreviewWatch(v, ss, w, now));
+                now += 1000;
+                await frame(v);
+            }
             const diags = window.diags.slice();
             // The cap: a preview that never moves is attached again at most three times a minute.
             const cam = { readyState: 'live', enabled: true, muted: false }; const stuck = { localStream: { getVideoTracks: () => [cam] }, streamData: { id: 1 } }; const w2 = {}; let fixes = 0; let t = Date.now();

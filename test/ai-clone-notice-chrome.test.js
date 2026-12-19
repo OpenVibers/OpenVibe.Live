@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const harness = require('openvibe-shared/browser-harness');
+const { gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) {
     console.log('ai-clone-notice-chrome: skipped (no Chrome; set CHROME_BIN)');
@@ -89,11 +90,11 @@ const until = async (fn, message = 'browser assertion timed out') => {
     let browser;
     try {
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-        browser = await harness.launch({ tmpDir: dir });
+        browser = await harness.launch({ tmpDir: dir, args: localChromeArgs });
         const context = await browser.newContext();
         const tab = await harness.openPage(browser, context, { width: 390, height: 700 });
         const base = 'http://127.0.0.1:' + server.address().port;
-        await tab.goto(base + '/');
+        await gotoReady(tab, base + '/');
         await tab.send('Page.bringToFront');
         await until(() => tab.evaluate('document.hasFocus()'));
         const shown = () => tab.evaluate("!!document.querySelector('#live-staff-clone-notice')");
@@ -151,7 +152,7 @@ const until = async (fn, message = 'browser assertion timed out') => {
         await tab.evaluate("fetch('/test-session?id=4').then(() => LiveStaffCloneNotice.sync(4))");
         assert.ok(await shown());
         const other = await harness.openPage(browser, context);
-        await other.goto(base + '/peer');
+        await gotoReady(other, base + '/peer');
         await other.send('Page.bringToFront');
         // Some Chrome headless shells keep all tabs visible. Model the visibility events on that shell
         // while still making the change from a real second document sharing the same browser cookie jar.
