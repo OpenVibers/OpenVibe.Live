@@ -79,7 +79,8 @@ async function bootRecovery() {
     try {
         for (const t of ['vod_ai_state', 'clip_ai_state']) {
             const p = await run(`UPDATE ${t} SET transcript_status = 'retry', transcript_next_at = NULL WHERE transcript_status = 'processing'`);
-            const f = await run(`UPDATE ${t} SET transcript_status = 'retry', transcript_attempts = 0, transcript_next_at = NULL
+            const resetVodGen = t === 'vod_ai_state' ? ', ai_generation_attempt = NULL, ai_generation_token = NULL, ai_generation_proof_json = NULL' : '';
+            const f = await run(`UPDATE ${t} SET transcript_status = 'retry', transcript_attempts = 0, transcript_next_at = NULL${resetVodGen}
                 WHERE transcript_status = 'failed'
                   AND COALESCE(transcript_error, '') NOT ILIKE 'media reported%'
                   AND COALESCE(transcript_error, '') NOT ILIKE 'no audio stream%'`);
@@ -741,7 +742,29 @@ function _segJson(segments) {
 }
 async function setVodTranscript(vodId, transcript, segments) {
     await _ensureVodAiState(vodId);
-    return await run('UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0 WHERE vod_id = ?', [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), vodId]);
+    // A local/unproved replacement invalidates both the old words' proof and
+    // any outstanding generation that would overwrite these new words.
+    return await run(`UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0,
+        ai_proof_object_id = NULL, ai_proof_revision = NULL, ai_proof_sha256 = NULL,
+        ai_generation_attempt = NULL, ai_generation_token = NULL, ai_generation_proof_json = NULL WHERE vod_id = ?`,
+    [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), vodId]);
+}
+async function freezeVodGeneration(vodId, attempt, token, proof) {
+    await _ensureVodAiState(vodId);
+    const claimed = await get(`UPDATE vod_ai_state SET ai_generation_attempt = ?, ai_generation_token = ?, ai_generation_proof_json = ?
+        WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ?
+          AND (ai_generation_attempt IS DISTINCT FROM ? OR ai_generation_token IS NULL)
+        RETURNING ai_generation_token, ai_generation_proof_json`,
+    [attempt, token, proof ? JSON.stringify(proof) : null, vodId, attempt, attempt]);
+    return claimed || await get(`SELECT ai_generation_token, ai_generation_proof_json FROM vod_ai_state
+        WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ?`, [vodId, attempt, attempt]);
+}
+async function setVodTranscriptWithProof(vodId, transcript, segments, attempt, token, proof) {
+    return await run(`UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0,
+        ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
+        WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ? AND ai_generation_token = ?`,
+    [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), proof?.objectId || null, proof?.revision || null,
+        proof?.hash || null, vodId, attempt, attempt, token]);
 }
 // Resumable VOD transcription: persist finished windows so a restart continues from here.
 async function saveVodTranscriptProgress(vodId, progressSec, segments) {
@@ -873,7 +896,7 @@ async function getMediaCaptionPublishDue(kind, limit = 2) {
     const clip = kind === 'clip';
     const table = clip ? 'clip_ai_state' : 'vod_ai_state';
     const id = clip ? 'clip_id' : 'vod_id';
-    const proofCols = clip ? ', ai_proof_attempt, ai_proof_plan, ai_proof_stamp, ai_proof_object_id, ai_transcript_generation, ai_analyzed_sha256' : '';
+    const proofCols = clip ? ', ai_proof_attempt, ai_proof_plan, ai_proof_stamp, ai_proof_object_id, ai_transcript_generation, ai_analyzed_sha256' : ', ai_proof_object_id, ai_proof_revision, ai_proof_sha256';
     return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang, transcript_attempts${proofCols} FROM ${table}
         WHERE caption_publish_next_at IS NOT NULL AND caption_publish_next_at <= ov_now() ORDER BY caption_publish_next_at ASC LIMIT ?`, [limit]);
 }
@@ -892,7 +915,8 @@ async function setClipTranscriptStatus(id, status, error = null, retryDelayMin =
 // Increment the attempt counter and return the new count (drives retry-vs-fail).
 async function bumpVodTranscriptAttempt(id) {
     await _ensureVodAiState(id);
-    await run('UPDATE vod_ai_state SET transcript_attempts = COALESCE(transcript_attempts,0)+1 WHERE vod_id = ?', [id]);
+    await run(`UPDATE vod_ai_state SET transcript_attempts = COALESCE(transcript_attempts,0)+1,
+        ai_generation_attempt = NULL, ai_generation_token = NULL, ai_generation_proof_json = NULL WHERE vod_id = ?`, [id]);
     const r = await get('SELECT transcript_attempts AS a FROM vod_ai_state WHERE vod_id = ?', [id]);
     return r ? r.a : 0;
 }
@@ -4281,7 +4305,7 @@ module.exports = {
     getStreamTagUsage,
     createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, claimBroadcastAnnounce, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
-    setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
+    setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
     setClipGenerationProof, setClipTranscriptWithProof,
