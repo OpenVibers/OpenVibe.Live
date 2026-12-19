@@ -601,6 +601,29 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview-t { padding: 6px 10px 8px; font-size: 12.5px; line-height: 1.35; }
 .dvr-preview-t b { display: block; font-size: 13px; font-variant-numeric: tabular-nums; }
 .dvr-preview-t span { color: var(--text-muted, #7386a3); }
+/* DVR chat replay (plan-dvr §5): while rewound, the chat sidebar shows the stream's chat in step with the video. */
+#page-channel .chat-sidebar.dvr-chat-replaying > .chat-messages,
+#page-channel .chat-sidebar.dvr-chat-replaying > .chat-input-area { display: none; }
+.dvr-chat-replay { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+.dvr-chat-replay[hidden] { display: none; }
+.dvr-chat-replay-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 12px; border-bottom: 1px solid var(--border, #26344d);
+    background: color-mix(in srgb, var(--accent, #3b82f6) 8%, transparent);
+    font-size: .74rem; color: var(--text-secondary, #a6b4cc);
+}
+.dvr-chat-replay-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+.dvr-chat-replay-time { color: var(--text-muted, #7386a3); font-variant-numeric: tabular-nums; }
+.dvr-chat-replay-list {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px;
+    display: flex; flex-direction: column; gap: 2px;
+    overscroll-behavior-y: contain; touch-action: pan-y; scrollbar-gutter: stable;
+}
+.dvr-chat-replay-row { font-size: .85rem; line-height: 1.4; padding: 2px 0; word-break: break-word; }
+.dvr-chat-replay-name { font-weight: 600; margin-right: .35em; }
+.dvr-chat-replay-text { white-space: pre-wrap; }
+.dvr-chat-replay-row.is-event, .dvr-chat-replay-note { font-size: .78rem; font-style: italic; color: var(--text-muted, #7386a3); }
+.dvr-chat-replay-note { padding: 8px 0; }
 .fullscreen-chat-header {
     display: flex;
     align-items: center;
