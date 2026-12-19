@@ -3020,10 +3020,12 @@ router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
         if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
         const device = req.body && req.body.device;
         if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
-        const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
-        if (!await db.setBroadcastDeviceIfActive(stream.id, stream.user_id, broadcastKey, device)) {
-            return res.status(409).json({ error: 'Stream is no longer the active part' });
-        }
+        const saved = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            await db.setBroadcastDevice(broadcastKey, device);
+            return true;
+        });
+        if (!saved) return res.status(409).json({ error: 'Stream is no longer the active part' });
         res.json({ ok: true, device });
     } catch (err) {
         if (err && err.status === 409) return res.status(409).json({ error: 'Stream is no longer the active part' });
@@ -3044,17 +3046,15 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         const ownerName = owner && (owner.display_name || owner.username);
         if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
         else delete event.name;
-        const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
-        // The ownership check and the write are one atomic operation; immediately claim the bucket with no await
-        // between them, so an ended part cannot overwrite the successor's baseline or consume its quota.
-        if (event.kind === 'device') {
-            if (!await db.setBroadcastDeviceIfActive(stream.id, stream.user_id, broadcastKey, event.device)) {
-                return res.status(409).json({ error: 'Stream is no longer the active part' });
-            }
-        } else if (!await db.isActiveBroadcastPart(stream.id, stream.user_id)) {
-            return res.status(409).json({ error: 'Stream is no longer the active part' });
-        }
-        if (!broadcastEvents.allow(broadcastKey, event.kind)) return res.json({ ok: true, rate_limited: true });
+        // Ownership, state write and bucket claim run in one transaction under the broadcast lifecycle lock, so an
+        // ending or superseded part can never pass the check and then overwrite or spend the successor's state.
+        const outcome = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            if (event.kind === 'device') await db.setBroadcastDevice(broadcastKey, event.device);
+            return { broadcastKey, allowed: broadcastEvents.allow(broadcastKey, event.kind) };
+        });
+        if (!outcome) return res.status(409).json({ error: 'Stream is no longer the active part' });
+        if (!outcome.allowed) return res.json({ ok: true, rate_limited: true });
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();

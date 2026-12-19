@@ -163,6 +163,21 @@ async function tx(fn, opts) {
     return await getDb().tx(fn, opts);
 }
 
+// A user's broadcast lifecycle (start, end, RTMP reactivation) is serialized on one advisory transaction lock with
+// broadcast device/event writes, so an ending part cannot pass a check and then overwrite or spend the successor's state.
+const broadcastLifecycleKey = (userId) => `live.broadcast-lifecycle:user:${Number(userId)}`;
+async function lockBroadcastLifecycle(userId) {
+    const uid = Number(userId);
+    if (!Number.isSafeInteger(uid) || uid <= 0) return;
+    await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [broadcastLifecycleKey(uid)]);
+}
+async function withBroadcastLifecycle(userId, fn) {
+    return await getDb().tx(async () => {
+        await lockBroadcastLifecycle(userId);
+        return await fn();
+    });
+}
+
 // ── User helpers ─────────────────────────────────────────────
 
 async function getUserById(id) {
@@ -417,6 +432,7 @@ async function fireStreamLifecycle(kind, streamId) {
 
 async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null }) {
     const result = await getDb().tx(async () => {
+        await lockBroadcastLifecycle(user_id);
         // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
         let labels = content_labels;
         if (!labels && managed_stream_id) {
@@ -463,6 +479,9 @@ const END_REASONS = new Set(['streamer', 'staff', 'broadcaster_left', 'ingest_en
 
 async function endStream(streamId, reason = null, { atLastHeartbeat = false } = {}) {
     return await getDb().tx(async () => {
+        const owner = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]);
+        if (!owner) return null;
+        await lockBroadcastLifecycle(owner.user_id);
         const stream = await get('SELECT started_at, ended_at, is_live FROM streams WHERE id = ?', [streamId]);
         if (!stream) return null;
         // The first reason given stays: a stream another path already ended keeps why it ended.
@@ -1758,24 +1777,30 @@ async function setBroadcastDevice(broadcastKey, device) {
         ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()`, [String(broadcastKey), device]);
     return true;
 }
-/** Atomic active-part ownership + device write: an ended/superseded part cannot overwrite the successor's baseline. */
+/**
+ * Run fn under the user's broadcast lifecycle lock only while this stream is still the active part. State writes and
+ * in-memory quota claims happen inside fn, so ending or superseding the part cannot interleave with them.
+ */
+async function withActiveBroadcastPart(streamId, userId, fn) {
+    const id = Number(streamId), uid = Number(userId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0 || typeof fn !== 'function') return null;
+    return await getDb().tx(async () => {
+        await lockBroadcastLifecycle(uid);
+        const active = await get(`SELECT s.id FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE}`, [id, uid]);
+        if (!active) return null;
+        return await fn();
+    });
+}
+/** Convenience active-part device write used by callers/tests; same serialization as withActiveBroadcastPart. */
 async function setBroadcastDeviceIfActive(streamId, userId, broadcastKey, device) {
     if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
-    const id = Number(streamId), uid = Number(userId);
-    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0) return false;
-    const row = await get(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at)
-        SELECT ?, ?, ov_now()
-        WHERE EXISTS (SELECT 1 FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE})
-        ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()
-        RETURNING broadcast_key`, [String(broadcastKey), device, id, uid]);
-    return !!row;
+    return (await withActiveBroadcastPart(streamId, userId, async () => {
+        await setBroadcastDevice(broadcastKey, device);
+        return true;
+    })) === true;
 }
-/** Atomic active-part ownership read for event quota claims (same current-part rule as writes). */
 async function isActiveBroadcastPart(streamId, userId) {
-    const id = Number(streamId), uid = Number(userId);
-    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0) return false;
-    const row = await get(`SELECT s.id FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE}`, [id, uid]);
-    return !!row;
+    return (await withActiveBroadcastPart(streamId, userId, async () => true)) === true;
 }
 
 async function countManagedStreamsByUser(userId) {
@@ -4401,7 +4426,7 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
-    getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart,
+    getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,

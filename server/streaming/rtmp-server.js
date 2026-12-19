@@ -204,10 +204,10 @@ class RTMPServer extends EventEmitter {
                 // a stream the Go Live page made for this encoder starts now.
                 const resuming = (held && held.streamId === streamId) || await wasFed(streamId);
                 if (resuming) {
-                    await db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [streamId]);
+                    await db.withBroadcastLifecycle(resolvedUser.id, () => db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [streamId]));
                     console.log(`[RTMP] Publisher back on stream ${streamId}: the same broadcast goes on`);
                 } else {
-                    await db.run('UPDATE streams SET is_live = 1, started_at = ov_now() WHERE id = ?', [streamId]);
+                    await db.withBroadcastLifecycle(resolvedUser.id, () => db.run('UPDATE streams SET is_live = 1, started_at = ov_now() WHERE id = ?', [streamId]));
                 }
             } else {
                 // No pre-created RTMP stream — auto-create one (direct OBS connect without Go Live page)

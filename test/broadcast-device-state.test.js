@@ -82,15 +82,80 @@ console.warn = () => {};
     assert.strictEqual(await db.setBroadcastDeviceIfActive(third, userId, `s:${beforeDrop}`, 'desktop'), false, 'an ended part cannot write the shared baseline after ending');
     assert.strictEqual(await db.isActiveBroadcastPart(third, userId), false, 'an ended part cannot claim a quota bucket');
     assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`), 'tablet', 'the saved successor baseline survives the ended part');
+    // Serialize against the broadcast lifecycle: an ending part waits for the in-flight active-part transaction; a
+    // successor's creation waits too, and after the transition a late request is rejected without writing or claiming.
+    const overlapSlot = Number((await db.createManagedStream({ user_id: userId, channel_id: ch.id, slug: `device-overlap-${uniq}`, title: 'Overlap slot', description: '', category: 'irl', protocol: 'webrtc', streaming_method: 'browser', stream_key: `ovlp${uniq}`.padEnd(32, '0'), is_nsfw: 0 })).lastInsertRowid);
+    const overlapPart = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: overlapSlot, title: 'Overlap part', protocol: 'webrtc' })).lastInsertRowid);
+    events._reset();
+    let enteredResolve, releaseResolve;
+    const entered = new Promise((r) => { enteredResolve = r; });
+    const release = new Promise((r) => { releaseResolve = r; });
+    let claimed = null;
+    const holding = db.withActiveBroadcastPart(overlapPart, userId, async () => {
+        enteredResolve();
+        await release;
+        await db.setBroadcastDevice(`s:${overlapPart}`, 'phone');
+        claimed = events.allow(`s:${overlapPart}`, 'source', 600000);
+        return true;
+    });
+    await entered;
+    let endedDone = false;
+    const ending = db.endStream(overlapPart, 'heartbeat_lost').then((r) => { endedDone = true; return r; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(endedDone, false, 'ending the part waits for the active-part write and quota claim to finish');
+    releaseResolve();
+    assert.strictEqual(await holding, true, 'the active part completed its write and claim first');
+    await ending;
+    assert.strictEqual(endedDone, true, 'the end commits once the active-part transaction releases the lifecycle lock');
+    assert.strictEqual(claimed, true, 'the active part claimed its own bucket');
+    assert.strictEqual(await db.getBroadcastDevice(`s:${overlapPart}`), 'phone', 'its baseline was written before the end');
+    events._reset();
+    let lateRan = false;
+    const late = await db.withActiveBroadcastPart(overlapPart, userId, async () => {
+        lateRan = true;
+        await db.setBroadcastDevice(`s:${overlapPart}`, 'desktop');
+        events.allow(`s:${overlapPart}`, 'source', 601000);
+        return true;
+    });
+    assert.strictEqual(late, null, 'an ended part cannot enter the active-part transaction');
+    assert.strictEqual(lateRan, false, 'its write/claim callback never runs');
+    assert.strictEqual(await db.getBroadcastDevice(`s:${overlapPart}`), 'phone', 'the ended part cannot overwrite the baseline');
+    assert.strictEqual(events.allow(`s:${overlapPart}`, 'source', 601000), true, 'the ended part did not consume the quota bucket');
+
+    // A successor created on the same slot also waits for the active-part transaction; after it commits the old part
+    // is superseded and cannot write or claim through the active-part gate.
+    const successorSlot = Number((await db.createManagedStream({ user_id: userId, channel_id: ch.id, slug: `device-succ-${uniq}`, title: 'Successor slot', description: '', category: 'irl', protocol: 'webrtc', streaming_method: 'browser', stream_key: `succ${uniq}`.padEnd(32, '0'), is_nsfw: 0 })).lastInsertRowid);
+    const partTwo = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: successorSlot, title: 'Before successor', protocol: 'webrtc' })).lastInsertRowid);
+    let entered2Resolve, release2Resolve;
+    const entered2 = new Promise((r) => { entered2Resolve = r; });
+    const release2 = new Promise((r) => { release2Resolve = r; });
+    const holding2 = db.withActiveBroadcastPart(partTwo, userId, async () => {
+        entered2Resolve();
+        await release2;
+        await db.setBroadcastDevice(`s:${partTwo}`, 'tablet');
+        return true;
+    });
+    await entered2;
+    let createdDone = false;
+    const creating = db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: successorSlot, title: 'Successor part', protocol: 'webrtc' }).then((r) => { createdDone = true; return r; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(createdDone, false, 'creating the successor waits for the active-part transaction');
+    release2Resolve();
+    assert.strictEqual(await holding2, true);
+    const successor = await creating;
+    assert.strictEqual(createdDone, true);
+    assert.ok(successor && Number(successor.lastInsertRowid) > partTwo);
+    assert.strictEqual(await db.getBroadcastDevice(`s:${partTwo}`), 'tablet', 'the old part wrote before the successor appeared');
+    assert.strictEqual(await db.withActiveBroadcastPart(partTwo, userId, async () => true), null, 'the superseded part is no longer the active owner');
     const routes = require('fs').readFileSync(require('path').join(__dirname, '../server/streaming/routes.js'), 'utf8');
-    assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.setBroadcastDeviceIfActive\(stream\.id, stream\.user_id, broadcastKey, device\)/.test(routes), 'the broadcast-device route checks ownership and persists in one atomic write');
+    const database = require('fs').readFileSync(require('path').join(__dirname, '../server/db/database.js'), 'utf8');
+    assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.withActiveBroadcastPart\(stream\.id, stream\.user_id/.test(routes), 'the broadcast-device route checks ownership and writes inside the lifecycle-serialized transaction');
     assert.ok(/attachBroadcastDevice\(stream\)/.test(routes), 'stream responses attach the remembered device for the owner');
     assert.ok(/getBroadcastDevice\(key \|\| legacyKey, key \? legacyKey : null\)/.test(routes), 'device reads preserve the legacy stream-row device beside the broadcast key');
-    assert.ok(/db\.setBroadcastDeviceIfActive\(stream\.id, stream\.user_id, broadcastKey, event\.device\)/.test(routes), 'device events write state only when the stream is still the active part');
-    assert.ok(/db\.isActiveBroadcastPart\(stream\.id, stream\.user_id\)/.test(routes), 'other events check active ownership atomically before claiming a bucket');
-    assert.ok(/broadcastKeyFor\(stream, \{ onlyCurrent: true \}\)/.test(routes), 'write routes resolve the broadcast identity only while the part is current');
+    assert.ok(/db\.withActiveBroadcastPart\(stream\.id, stream\.user_id/.test(routes) && /broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes), 'event ownership, device write and quota claim run under the active-part transaction');
+    assert.ok(!/setBroadcastDeviceIfActive\(|isActiveBroadcastPart\(/.test(routes), 'no separate active-part check or device write remains in the routes');
+    assert.ok(/lockBroadcastLifecycle\(user_id\)/.test(database) && /lockBroadcastLifecycle\(owner\.user_id\)/.test(database), 'stream start and end take the same lifecycle lock as active-part writes');
     assert.ok(/resolveStreamBroadcastId\(stream/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
-    assert.ok(/broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes) && !/activeBroadcastPart\(stream\)/.test(routes), 'rate limits use the resolved broadcast key after one atomic active check');
     console.log('broadcast-device-state: device state is keyed per broadcast (durable chain), never shared across shows on one slot');
     try { await db.close(); } catch { /* */ }
     process.exit(0);
