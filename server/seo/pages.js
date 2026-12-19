@@ -1275,7 +1275,7 @@ async function middleware(req, res, next) {
     const noStore = req.liveIdentity || req.liveLocalProfile;
     const send = (html, ttl) => {
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
+        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(ttl / 1000))}, must-revalidate`);
         res.set('Link', seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
@@ -1288,7 +1288,7 @@ async function middleware(req, res, next) {
         _base();
         const cached = noStore ? null : _cacheGet(key);
         if (cached) {
-            if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, cached.ttl);
+            if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, Math.max(0, cached.ttl - (Date.now() - cached.at)));
             _cache.delete(key);
         }
         const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });

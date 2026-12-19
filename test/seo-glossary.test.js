@@ -265,6 +265,26 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
             });
             assert.strictEqual(r.status, 200);
             assert.match(r.headers['cache-control'] || '', /public, max-age=60\b/, 'the page Cache-Control is capped by the stale budget');
+            const realNow = Date.now;
+            let fakeNow = realNow();
+            Date.now = () => fakeNow;
+            try {
+                pg._clearCache();
+                const first2 = await new Promise((resolve, reject) => {
+                    http.get(`http://127.0.0.1:${pageServer.address().port}/glossary`, (res) => {
+                        let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+                    }).on('error', reject);
+                });
+                assert.match(first2.headers['cache-control'] || '', /public, max-age=60\b/);
+                fakeNow += 59000;
+                const second = await new Promise((resolve, reject) => {
+                    http.get(`http://127.0.0.1:${pageServer.address().port}/glossary`, (res) => {
+                        let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+                    }).on('error', reject);
+                });
+                assert.strictEqual(second.status, 200);
+                assert.match(second.headers['cache-control'] || '', /public, max-age=1\b/, 'an SSR cache hit sends the remaining age, rounded down');
+            } finally { Date.now = realNow; }
         } finally { await new Promise((r) => pageServer.close(r)); pg._clearCache(); }
     } finally {
         if (savedGlossary) require.cache[pageGlossaryPath] = savedGlossary; else delete require.cache[pageGlossaryPath];
