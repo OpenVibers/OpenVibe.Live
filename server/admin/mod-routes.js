@@ -27,6 +27,7 @@
  * POST   /api/mod/ip-approval/:channelId/review   - Review a single pending message
  * GET    /api/mod/transcript-flags            - Flagged speech: windows the hard floor flagged (admin/transcript-flags.js)
  * POST   /api/mod/transcript-flags/:id        - Staff looked: { status: 'cleared' | 'handled' | 'open' }
+ * GET    /api/mod/stream-moderation/:streamId - Privacy-gated stream digest: hard-floor speech windows + sound labels, never words (global mod+)
  */
 const express = require('express');
 const db = require('../db/database');
@@ -36,6 +37,7 @@ const delivery = require('../chat/chat-delivery');
 const chatReads = require('../chat/chat-reads');
 const ipUtils = require('./ip-utils');
 const transcriptFlags = require('./transcript-flags');
+const streamModeration = require('./stream-moderation');
 
 const router = express.Router();
 
@@ -76,6 +78,24 @@ router.post('/transcript-flags/:id', permissions.requireGlobalMod, async (req, r
         res.json({ flag });
     } catch (err) {
         res.status(err.status || 500).json({ error: err.status ? err.message : 'Could not mark the flag' });
+    }
+});
+
+// Privacy-gated stream moderation digest (media brain item 164): the hard-floor speech windows
+// and sound labels of one stream's AI timeline, never the words, chat or usernames. Staff only.
+router.get('/stream-moderation/:streamId', permissions.requireGlobalMod, async (req, res) => {
+    try {
+        const id = Number(req.params.streamId);
+        if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid stream id' });
+        const stream = await db.getStreamById(id);
+        if (!stream) return res.status(404).json({ error: 'No such stream' });
+        const [speech, sounds] = await Promise.all([
+            db.getTimeline(id, { kind: 'speech', limit: 2000 }),
+            db.getTimeline(id, { kind: 'sound', limit: 1000 }),
+        ]);
+        res.set('Cache-Control', 'private, no-store').json(streamModeration.digest({ stream, speech, sounds }));
+    } catch (err) {
+        res.status(500).json({ error: 'Could not build the stream moderation digest' });
     }
 });
 
