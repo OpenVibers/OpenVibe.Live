@@ -254,7 +254,7 @@ const read = `(() => {
             compare([back.quip, back.quipVisible], [authoredQuip, true], width + 'px: mid-fade teardown restores the authored quip');
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [], 'old context has no clocks');
             await page.evaluate('heroFixture.initial(' + JSON.stringify(unavailable) + ');');
-            await h.eventually(async () => assert.strictEqual(await page.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
+            await h.eventually(async () => assert.strictEqual(await page.evaluate('_heroView.loading'), false), { timeout: 6000 });
             const noBatch = await expect(false, 'SPA re-entry without an AI batch stays authored');
             compare([noBatch.quip, noBatch.quipVisible], [authoredQuip, true], width + 'px: the old fade cannot overwrite or hide authored copy');
             await page.close();

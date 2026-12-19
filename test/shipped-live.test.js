@@ -37,5 +37,7 @@ assert.ok(!slogan.includes('Free & Open'), 'the slogan prompt does not ask for "
 const heroCopy = require('../server/ai/hero-copy');
 assert.ok(!heroCopy.publicOk('Free streaming for everyone') && !heroCopy.publicOk('$0 forever'), 'hero copy refuses "free"');
 assert.ok(slogan.includes("require('./hero-copy')") && /publicOk\(s\)/.test(slogan), 'generated slogans are filtered');
-assert.ok(routes.includes("require('../ai/hero-copy')") && routes.includes('publicOk(q)') && routes.includes('publicOk(a)'), 'stored slogans are filtered when served');
+const readSlogans = read('server/home/hero-slogans.js');
+assert.ok(routes.includes("require('./hero-slogans')") && readSlogans.includes("require('../ai/hero-copy')")
+    && readSlogans.includes('publicOk(q)') && readSlogans.includes('publicOk(a)'), 'the serving route uses the stored-slogan copy filter');
 console.log('shipped-live: all checks passed');

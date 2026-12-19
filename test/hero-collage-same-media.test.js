@@ -7,19 +7,19 @@ const fs = require('fs');
 const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
 const start = src.indexOf("let _heroMediaKey = '';");
-const end = src.indexOf('\n}\n', src.indexOf('function _renderHeroData(data) {')) + 3;
+const end = src.indexOf('\n}\n', src.indexOf('function _renderHeroData(view, data) {')) + 3;
 assert.ok(start > 0 && end > start, 'the guard and _renderHeroData are in app-home.js');
 const vm = require('vm');
 let drawn = 0;
 let collageHasCards = false;
 const ctx = {
-    startHeroRotation() {}, startHeroQuips() {}, startSloganCountdown() {}, renderHeroStats() {}, _cleanAudiences: (a) => a,
+    _heroViewCurrent() { return true; }, renderHeroStats() {},
     renderHeroBackground() {}, renderHeroCollage() { drawn++; collageHasCards = true; },
     document: { querySelector: () => (collageHasCards ? {} : null) },
 };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, end), ctx);
-const render = (d) => vm.runInContext('_renderHeroData', ctx)(d);
+const render = (d) => vm.runInContext('_renderHeroData', ctx)({}, d);
 const media = [{ kind: 'live', thumbnail: 'https://a.example/1.jpg', href: '/@a' }];
 render({ media, moments: [] });
 assert.strictEqual(drawn, 1, 'the cached copy draws the collage');

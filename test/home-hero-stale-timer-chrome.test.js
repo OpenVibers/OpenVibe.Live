@@ -1,5 +1,5 @@
 'use strict';
-// Task BL (12-17): on the rendered home page, a slogan batch more than 10 minutes overdue hides the timer copy
+// Task BL (12-17): on the rendered home page, a versioned slogan batch that has just become overdue hides the timer line
 // instead of sitting on "brewing fresh slogans…", and the old slogans keep rotating.
 const assert = require('assert');
 const fs = require('fs');
@@ -12,8 +12,10 @@ const crawl = require('./security-crawl');
 const SEED = `(async () => {
     const db = require('./server/db/database');
     await db.initDb();
-    const updatedAt = Date.now() - (6 * 60 * 60 * 1000 + 30 * 60 * 1000);
-    await db.setState('home_hero_slogans', JSON.stringify({
+    const updatedAt = Date.now() - (6 * 60 * 60 * 1000 + 1000);
+    await db.setState('home_hero_slogans_v2', JSON.stringify({
+        state: 'ready',
+        revision: 1,
         v: 4,
         audiences: ['stale nerds one', 'stale nerds two', 'stale nerds three', 'stale nerds four'],
         quips: ['Old quip one', 'Old quip two', 'Old quip three', 'Old quip four'],
@@ -30,13 +32,13 @@ const SEED = `(async () => {
         const seeded = await crawl.seed(tmp, SEED, { NODE_ENV: 'test' });
         assert.ok(seeded && seeded.updatedAt, 'seeded a stale slogan batch');
         // Chrome must connect to its DevTools socket before LIVE_DRILL's outbound guards are installed.
-        browser = await h.launch({ tmpDir: browserTmp });
+        browser = await h.launch({ tmpDir: browserTmp, args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
         const srv = await crawl.boot(tmp);
         const hero = await srv.request('GET', '/api/home/hero', { timeoutMs: 15000 });
         assert.strictEqual(hero.status, 200, hero.text.slice(0, 300));
         const sl = JSON.parse(hero.text).slogans;
         const overdueMs = Date.now() - Number(sl.next_at);
-        assert.ok(overdueMs > 10 * 60 * 1000, `fixture next_at is over 10 minutes overdue (${overdueMs} ms)`);
+        assert.ok(overdueMs > 0 && overdueMs < 10 * 60 * 1000, `fixture next_at has just become overdue (${overdueMs} ms)`);
 
         const ctx = await browser.newContext();
         const p = await h.openPage(browser, ctx, { width: 1280, height: 900 });
@@ -48,7 +50,7 @@ const SEED = `(async () => {
                 return { timer: !!t, hidden: t ? t.getAttribute('aria-hidden') === 'true' : null, quip: q ? q.textContent : null };
             })()`);
             assert.ok(state.timer, 'the timer element rendered');
-            assert.strictEqual(state.hidden, true, 'the timer line is hidden when the batch is more than 10 minutes overdue');
+            assert.strictEqual(state.hidden, true, 'the timer line is hidden as soon as the batch is overdue');
             assert.ok(/^Old quip /.test(state.quip || ''), `an old slogan is shown (${JSON.stringify(state.quip)})`);
             return state;
         }, { timeout: 20000 });

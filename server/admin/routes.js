@@ -522,9 +522,10 @@ const aiAnalysis = require('../ai/ai-analysis');
 
 // AI health/config + optional live provider probe.
 router.get('/ai/status', async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
     try {
         const probe = req.query.probe !== '0' && req.query.probe !== 'false';
-        res.json({ status: await aiAnalysis.testStatus({ probe }) });
+        res.json({ status: await aiAnalysis.testStatus({ probe, includeAllowance: permissions.isOwner(req.user) }) });
     } catch (err) {
         res.status(500).json({ error: err.message || 'AI status check failed' });
     }

@@ -14,6 +14,9 @@ async function num(k, d) { const v = parseFloat(await db.getSetting(k)); return 
 
 const llm = require('./llm');
 const aiService = require('./ai-service');
+const { WORKFLOWS: ALLOWANCE_WORKFLOWS, createAllowanceReader } = require('./budget-allowance');
+// No transport yet: the AI ledger/admission rollout must precede network binding.
+const readAdvisoryAllowance = createAllowanceReader();
 async function isEnabled() { return await llm.isEnabled(); }
 async function pasteAnalysisEnabled() { return await isEnabled() && await b('ai_paste_analysis_enabled'); }
 async function streamMemoryEnabled() { return await isEnabled() && await b('ai_stream_memory_enabled'); }
@@ -414,7 +417,7 @@ function clipOverviewSpeech(r) {
 }
 
 /** Report AI config + optionally probe OpenVibe.AI with a one-word run. */
-async function testStatus({ probe = true } = {}) {
+async function testStatus({ probe = true, includeAllowance = false, readAllowance = readAdvisoryAllowance } = {}) {
     const cfg = {
         enabled: await isEnabled(),
         service: aiService.enabled() ? 'openvibe-ai' : 'off',
@@ -423,7 +426,15 @@ async function testStatus({ probe = true } = {}) {
         budget_cap_usd_per_day: await num('ai_max_cost_usd_per_day', 0),
         within_budget: await withinBudget(),
     };
-    try { cfg.cost_today = await db.getAiCostToday(); } catch { cfg.cost_today = null; }
+    try {
+        const metered = await db.getAiCostToday();
+        cfg.cost_today = Number.isFinite(metered) && metered >= 0 ? metered : null;
+    } catch { cfg.cost_today = null; }
+    if (includeAllowance) cfg.allowance = {
+        mode: 'advisory_only',
+        live_gate: 'legacy_all_in',
+        snapshots: await Promise.all(ALLOWANCE_WORKFLOWS.map((workflow) => readAllowance(workflow))),
+    };
     if (!cfg.enabled) return { ...cfg, ok: false, error: aiService.enabled() ? 'AI is disabled (ai_enabled=false)' : 'AI is off (AI_SERVICE=off)' };
     if (!probe) return { ...cfg, ok: true, probed: false };
     const started = Date.now();
