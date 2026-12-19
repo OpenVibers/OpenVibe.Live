@@ -2043,3 +2043,89 @@ html.ov-js .hero-tagline:not(.is-ready)::after{content:"";position:absolute;left
 html[data-ov-motion=off] .hero-tagline::after{animation:none!important}
 html[data-ov-motion=off] .hero-tagline #hero-tagline-generated{animation:none!important}
 .hero .hero-stat-group>h3{padding-left:6px}
+
+/* ── Home hero top, 12-19 b (the owner's phone shot of the old hero: "You never finish improving", circling the name,
+   the tagline, the quip and its countdown). The name is a small glass badge; the AI line is the headline (the activity
+   on its own line, the audience in the accent gradient, both rolling in); the quip, its countdown, Pause and a thin
+   time-to-next-batch bar share one card that reads like a line from the AI. Sizes are reserved from the first paint. */
+#page-home .hero .hero-content > h1.hero-brand {
+    display: inline-flex; align-items: center; gap: 8px; margin: 0 auto 16px; padding: 6px 14px 6px 9px;
+    font-size: 15px; font-weight: 750; letter-spacing: .01em; line-height: 1.2;
+    background: rgba(15, 23, 42, .5); border: 1px solid rgba(255, 255, 255, .13); border-radius: 999px;
+    -webkit-backdrop-filter: blur(12px) saturate(1.3); backdrop-filter: blur(12px) saturate(1.3);
+    -webkit-text-fill-color: currentColor; color: #e8eefc; animation: none;
+    box-shadow: 0 10px 28px -16px rgba(0, 0, 0, .7), inset 0 1px 0 rgba(255, 255, 255, .06);
+}
+#page-home .hero h1.hero-brand .ov-mark { width: 20px; height: 20px; margin: 0; vertical-align: 0; }
+#page-home .hero h1.hero-brand .hb-name {
+    background: linear-gradient(90deg, #5eead4, #a5b4fc 55%, #5eead4); background-size: 200% auto;
+    -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: transparent;
+    animation: heroShimmer 9s linear infinite;
+}
+#page-home .hero .hero-tagline { margin: 0 auto 18px; max-width: 1000px; }
+#page-home .hero #hero-tagline-generated[hidden] { display: none; }
+#page-home .hero #hero-tagline-generated {
+    display: block; font-size: clamp(34px, 5.2vw, 56px); font-weight: 800; line-height: 1.06; letter-spacing: -.025em; color: #f8fafc;
+    text-shadow: 0 2px 24px rgba(0, 0, 0, .45); text-wrap: balance;
+}
+#page-home .hero #hero-tagline-generated .hero-activity { display: block; }
+#page-home .hero #hero-tagline-generated .hero-rotate {
+    display: inline; font-weight: 800;
+    background: linear-gradient(90deg, #5eead4, #38bdf8 45%, #a78bfa); -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent; color: transparent; text-shadow: none; filter: drop-shadow(0 2px 14px rgba(56, 189, 248, .28));
+}
+/* the AI line's height does not jump as the audiences rotate: three lines on a phone, two on wider screens */
+#page-home .hero .hero-tagline.is-ready:has(#hero-tagline-generated:not([hidden])) { min-block-size: calc(3 * 1.06 * clamp(34px, 5.2vw, 56px)); display: grid; align-content: center; }
+@media (min-width: 700px) { #page-home .hero .hero-tagline.is-ready:has(#hero-tagline-generated:not([hidden])) { min-block-size: calc(2 * 1.06 * clamp(34px, 5.2vw, 56px)); } }
+
+.hero .hero-say {
+    position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 6px 11px; align-items: start;
+    width: min(100%, 520px); margin: 0 auto 20px; padding: 12px 14px 11px 12px; text-align: left; overflow: hidden;
+    background: rgba(15, 23, 42, .46); border: 1px solid rgba(255, 255, 255, .11); border-radius: 18px;
+    -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3);
+    box-shadow: 0 14px 34px -20px rgba(0, 0, 0, .8), inset 0 1px 0 rgba(255, 255, 255, .05);
+}
+.hero .hero-say-ai {
+    grid-row: 1 / 3; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center;
+    font: 800 11px/1 var(--font-display, system-ui); letter-spacing: .02em; color: #06202a;
+    background: linear-gradient(135deg, #5eead4, #a78bfa); box-shadow: 0 0 0 3px rgba(94, 234, 212, .14);
+}
+.hero .hero-say:not(.is-ai) { grid-template-columns: minmax(0, 1fr); }
+.hero .hero-say:not(.is-ai) .hero-say-ai { display: none; }
+.hero .hero-say .hero-quip {
+    display: block; height: auto; min-block-size: 2.8em; margin: 0; max-width: none; text-align: left; place-items: initial;
+    font-size: 15.5px; font-style: normal; font-weight: 500; line-height: 1.4; color: #e8eefc; text-shadow: none;
+}
+.hero .hero-say .hero-copy-controls { justify-content: space-between; margin: 0; min-height: 26px; gap: 10px; }
+.hero .hero-say .hero-slogan-timer { font-size: 12px; color: rgba(203, 213, 225, .66); }
+.hero .hero-say .hero-slogan-timer b { font-size: 12px; color: rgba(226, 232, 240, .9); }
+.hero .hero-say .hero-slogan-timer i { color: #fb923c; }
+.hero-say-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 2px; transform-origin: left center; transform: scaleX(var(--p, 0));
+    background: linear-gradient(90deg, #5eead4, #38bdf8, #a78bfa); opacity: .85;
+}
+.hero .hero-say:not(.is-ai) .hero-say-bar { display: none; }
+@keyframes hero-say-bar { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+html[data-ov-motion="off"] .hero-say-bar { animation: none !important; }
+
+/* light theme: the same shapes on a light page */
+html[data-theme-mode="light"] #page-home .hero .hero-content > h1.hero-brand { background: rgba(255, 255, 255, .72); border-color: rgba(15, 23, 42, .1); color: #0f172a; }
+html[data-theme-mode="light"] #page-home .hero h1.hero-brand .hb-name { background-image: linear-gradient(90deg, #0d9488, #4f46e5 55%, #0d9488); }
+html[data-theme-mode="light"] #page-home .hero #hero-tagline-generated { color: #0f172a; text-shadow: none; }
+html[data-theme-mode="light"] #page-home .hero #hero-tagline-generated .hero-rotate { background-image: linear-gradient(90deg, #0d9488, #0284c7 45%, #7c3aed); filter: none; }
+html[data-theme-mode="light"] .hero .hero-say { background: rgba(255, 255, 255, .72); border-color: rgba(15, 23, 42, .1); }
+html[data-theme-mode="light"] .hero .hero-say .hero-quip { color: #0f172a; }
+html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer, html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer b { color: #334155; }
+@media (max-width: 420px) {
+    #page-home .hero .hero-content > h1.hero-brand { margin-bottom: 14px; }
+    .hero .hero-say { padding: 11px 12px 10px 11px; margin-bottom: 18px; }
+    .hero .hero-say .hero-quip { font-size: 15px; }
+}
+/* light: the chips' names darken toward ink and their glass turns white; the Pause bars turn ink on the white card */
+html[data-theme-mode="light"] .hero .hero-net a:not(.hn-more), html[data-theme-mode="light"] .hero .hero-net b:not(.hn-here) {
+    color: color-mix(in srgb, var(--c) 62%, #0f172a); background: color-mix(in srgb, var(--c) 10%, rgba(255, 255, 255, .78));
+    border-color: color-mix(in srgb, var(--c) 34%, transparent);
+}
+html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause { border-color: rgba(15, 23, 42, .22) !important; background: rgba(255, 255, 255, .6) !important; }
+html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause::before, html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause::after { background: #334155; }
+html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause[aria-pressed=true]::before { background: none; border-left-color: #334155; }

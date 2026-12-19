@@ -197,12 +197,20 @@ function _syncHeroCopy(view) {
         const timer = track.timer = setInterval(function rotateHeroCopy() {
             if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden) return;
             track.index = (track.index + 1) % track.values.length;
+            const actNode = track === copy.audience ? document.getElementById('hero-activity') : null, actWas = actNode?.textContent;
             track.show(track.values[track.index]);
             // There's no blank frame preceding a word change. Calm rotates half as often
             // without fades; Off and Pause remove both clocks.
             if (!calm) {
                 track.animation?.cancel();
-                track.animation = track.node.animate?.([{ opacity: .8 }, { opacity: track.opacity }], { duration: 180 });
+                // 12-19: the audience and its activity roll up into place like a slot; the quip rises a little
+                const roll = track === copy.audience;
+                const frames = roll
+                    ? [{ opacity: 0, transform: 'translateY(.42em)', filter: 'blur(5px)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
+                    : [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: track.opacity, transform: 'none' }];
+                const timing = { duration: roll ? 460 : 380, easing: 'cubic-bezier(.2,.8,.2,1)' };
+                track.animation = track.node.animate?.(frames, timing);
+                if (actNode && actNode.textContent !== actWas) actNode.animate?.(frames, { ...timing, delay: 40 });   // only a new word rolls
             }
         }, track.interval * (calm ? 2 : 1));
     }
@@ -955,7 +963,24 @@ function _applyHeroSlogans(view, batch) {
     if (quips.length) view.copy.quip.next = [...new Set(quips)];
     _syncHeroCopy(view);
     startSloganCountdown(view, batch.next_at);
+    _markHeroSay(view, batch);
     return true;
+}
+
+// 12-19 (the owner, phone shot of the old hero: "You never finish improving"): the quip is a line from the AI in a card;
+// its thin bar is the time from this batch to the next, set once per batch (a CSS animation, no per-second writes),
+// resting at its place under Off.
+function _markHeroSay(view, batch) {
+    const say = view.page.querySelector('#hero-say');
+    if (!say) return;
+    say.classList.add('is-ai');
+    const bar = say.querySelector('.hero-say-bar');
+    if (!bar) return;
+    const span = batch.next_at - batch.updated_at, done = Math.min(Math.max(Date.now() - batch.updated_at, 0), span);
+    bar.style.setProperty('--p', (done / span).toFixed(4));
+    bar.style.animation = 'none';
+    void bar.offsetWidth;
+    bar.style.animation = `hero-say-bar ${span}ms linear -${done}ms both`;
 }
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
