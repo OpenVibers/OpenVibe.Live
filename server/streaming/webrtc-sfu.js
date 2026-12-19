@@ -125,7 +125,9 @@ class WebRTCSFU extends EventEmitter {
      * Create a WebRTC transport (for producer or consumer)
      */
     async createTransport(roomId, peerId, options = {}) {
-        const room = await this.getOrCreateRoom(roomId);
+        const viewerCurrent = options.viewerCurrent;
+        const room = viewerCurrent ? this.rooms.get(roomId) : await this.getOrCreateRoom(roomId);
+        if (viewerCurrent && (!room || !viewerCurrent())) return null;
 
         const transportOptions = {
             listenIps: [{
@@ -149,6 +151,16 @@ class WebRTCSFU extends EventEmitter {
         }
 
         const transport = await room.router.createWebRtcTransport(transportOptions);
+        const key = `${peerId}-${transport.id}`;
+        const release = () => {
+            if (room.transports.get(key) === transport) room.transports.delete(key);
+            try { if (!transport.closed) transport.close(); } catch { /* already closing */ }
+        };
+        if (viewerCurrent && (!viewerCurrent() || this.rooms.get(roomId) !== room)) {
+            release();
+            return null;
+        }
+        if (viewerCurrent && transport.closed) throw new Error('Transport closed during setup');
         // Its age tells a producer still connecting from a dead one (broadcast-server: viewers wait for a new one).
         try { transport.appData.createdAt = Date.now(); } catch { /* appData is mediasoup's own object */ }
 
@@ -184,7 +196,7 @@ class WebRTCSFU extends EventEmitter {
             }
         });
 
-        room.transports.set(`${peerId}-${transport.id}`, transport);
+        room.transports.set(key, transport);
 
         const candidates = transport.iceCandidates;
         console.log(`[WebRTC] Transport ${transport.id} (${peerId}) created — ICE candidates:`, candidates.map(c => `${c.protocol}://${c.ip}:${c.port}`).join(', '));
@@ -194,6 +206,7 @@ class WebRTCSFU extends EventEmitter {
             iceParameters: transport.iceParameters,
             iceCandidates: transport.iceCandidates,
             dtlsParameters: transport.dtlsParameters,
+            ...(viewerCurrent ? { release } : {}),
         };
     }
 
@@ -257,7 +270,8 @@ class WebRTCSFU extends EventEmitter {
         }
     }
 
-    async consume(roomId, peerId, transportId, producerId, rtpCapabilities) {
+    async consume(roomId, peerId, transportId, producerId, rtpCapabilities, { viewerCurrent } = {}) {
+        if (viewerCurrent && !viewerCurrent()) return null;
         const room = this.rooms.get(roomId);
         if (!room) throw new Error('Room not found');
 
@@ -265,8 +279,10 @@ class WebRTCSFU extends EventEmitter {
             throw new Error('Cannot consume this producer');
         }
 
-        const transport = room.transports.get(`${peerId}-${transportId}`);
+        const key = `${peerId}-${transportId}`;
+        const transport = room.transports.get(key);
         if (!transport) throw new Error('Transport not found');
+        const producer = room.producers.get(producerId)?.producer;
 
         const consumer = await transport.consume({
             producerId,
@@ -274,17 +290,32 @@ class WebRTCSFU extends EventEmitter {
             paused: false,
         });
 
+        const release = () => {
+            if (room.consumers.get(consumer.id)?.consumer === consumer) room.consumers.delete(consumer.id);
+            try { if (!consumer.closed) consumer.close(); } catch { /* already closing */ }
+        };
+        if (viewerCurrent && (!viewerCurrent() || this.rooms.get(roomId) !== room ||
+            room.transports.get(key) !== transport || transport.closed)) {
+            release();
+            return null;
+        }
+        if (viewerCurrent && (consumer.closed || (producer &&
+            (producer.closed || room.producers.get(producerId)?.producer !== producer)))) {
+            release();
+            throw new Error('Producer closed during viewer setup');
+        }
         room.consumers.set(consumer.id, { consumer, peerId, transportId: transport.id });
 
         consumer.on('transportclose', () => {
             console.log(`[WebRTC] Consumer ${consumer.id} (${consumer.kind}) transport closed`);
-            room.consumers.delete(consumer.id);
+            if (room.consumers.get(consumer.id)?.consumer === consumer) room.consumers.delete(consumer.id);
         });
 
         consumer.on('producerclose', () => {
+            const registered = room.consumers.get(consumer.id)?.consumer === consumer;
             console.log(`[WebRTC] Consumer ${consumer.id} (${consumer.kind}) producer closed — closing consumer`);
-            try { consumer.close(); } catch {}
-            room.consumers.delete(consumer.id);
+            release();
+            if (!registered || this.rooms.get(roomId) !== room) return;
             // The viewer is now consuming nothing of this kind: its picture is frozen and a keyframe ask has nothing to
             // ask (asked=0). The broadcast server moves it to the current producer, or says the source is gone, at once
             // (streams 3400 and 3407, 2026-12-17: 20-24 s frozen waiting for a ladder that could not help).
@@ -302,6 +333,8 @@ class WebRTCSFU extends EventEmitter {
         if (consumer.kind === 'video') {
             const scheduleKeyframe = (delayMs, attempt) => {
                 setTimeout(async () => {
+                    if (consumer.closed || transport.closed || this.rooms.get(roomId) !== room ||
+                        room.consumers.get(consumer.id)?.consumer !== consumer) return;
                     try {
                         await consumer.requestKeyFrame();
                         console.log(`[WebRTC] Keyframe request #${attempt} sent for video consumer ${consumer.id} (${peerId})`);
@@ -320,6 +353,7 @@ class WebRTCSFU extends EventEmitter {
             producerId: consumer.producerId,
             kind: consumer.kind,
             rtpParameters: consumer.rtpParameters,
+            ...(viewerCurrent ? { release } : {}),
         };
     }
 
