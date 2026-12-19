@@ -2,7 +2,7 @@
 /**
  * A channel's !sound commands work for people chatting on Twitch, Kick, YouTube and RobotStreamer, as they do for
  * OpenVibe accounts (12-16, the owner: "users on other platforms like twitch/kick/robotstreamer can't use emotes or
- * sound commands or combined sound/emote commands", Maticus's !sound played and 2GPSupreme's showed as text).
+ * sound commands or combined sound/emote commands", one viewer's !sound played and another's showed as text).
  *
  * - Twitch/Kick/YouTube (chat-relay-service `_deliverToChat`) had no !sound handling at all: a registered !sound now
  *   goes to Chat as a channel-sound event, played as the relayed person, and its "!cmd" text is not mirrored too.

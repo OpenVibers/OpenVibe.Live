@@ -387,6 +387,7 @@ async function check(name, fn) {
             'server/integrations/powerchat-oauth.js': 'PowerChat (owner setting)',
             'server/integrations/robotstreamer-service.js': 'RobotStreamer API and the endpoints it returns',
             'server/integrations/rs-passthrough-relay.js': 'RobotStreamer SFU (from its API)',
+            'server/integrations/rs-chat-log.js': 'RobotStreamer chat service (the address its API returned for the owner\'s integration)',
             'server/integrations/chat-relay-service.js': 'YouTube API (fixed host); user channel pages via egress.fetchText',
             'server/kiosk/routes.js': 'OpenVibe.Tools (configured) and DuckDuckGo favicons; the user URL via egress.fetchText',
             'server/media/media-queue.js': 'YouTube oEmbed (fixed host); user links checked by egress, yt-dlp through the egress proxy',
