@@ -166,6 +166,30 @@ const path = require('path');
         assert.strictEqual(broadcasts().at(-1).repeat, true, 'same slot resumes; intervening unbound stream does not break the chain');
         assert.strictEqual(Number((await rowOf(D10)).broadcast_id), B10);
 
+        // 12. Follow-up: a delayed End of the predecessor must not rewrite the
+        // successor's already-issued broadcast ID on RTMP reconnect.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (11, 'max', 'Max', ?)`, ['e'.repeat(32)]);
+        const max = { id: 11, username: 'max', display_name: 'Max', subject_id: 'usr_' + 'E'.repeat(26) };
+        const P11 = await mkStream(11);
+        await liveEvents.announceGoLive(await rowOf(P11), max);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'max first go-live is fresh');
+        await db.endStream(P11, 'heartbeat_lost');
+        const S11 = await mkStream(11);
+        const sent11 = sent.length;
+        await liveEvents.announceGoLive(await rowOf(S11), max);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'resumed part joins the broadcast');
+        assert.strictEqual(Number((await rowOf(S11)).broadcast_id), P11, 'successor issued the predecessor broadcast id');
+        assert.strictEqual(sent.length, sent11, 'resume posts no chat line');
+        // The delayed End click lands on the predecessor now (after the drop):
+        await db.endStream(P11, 'streamer');
+        assert.strictEqual(Number((await rowOf(P11)).deliberate_end), 1, 'delayed End persisted on the predecessor');
+        // RTMP reconnect re-announces the successor row:
+        await liveEvents.announceGoLive(await rowOf(S11), max);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'reconnect keeps the issued broadcast (still a repeat)');
+        assert.strictEqual(broadcasts().at(-1).broadcast_id, P11, 'issued broadcast id preserved');
+        assert.strictEqual(Number((await rowOf(S11)).broadcast_id), P11, 'stored broadcast id not rewritten');
+        assert.strictEqual(sent.length, sent11, 'reconnect posts no second chat line');
+
         console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
     } finally {
         delivery.message = origMessage; delivery.after = origAfter;
