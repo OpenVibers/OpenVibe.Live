@@ -238,6 +238,7 @@ async function heroStats(timing) {
         const b = await vt.liveBreakdown();
         stats.viewersNow = b.total;
         stats.aiViewersNow = b.ai;
+        stats.aiViewersIncludedNow = Number.isFinite(b.aiIncluded) ? b.aiIncluded : b.ai;
     } catch { /* keep the stored sum */ }
     mark('db', a);
     // Media stats and the network coin ledger are independent upstream calls; they used to be awaited
@@ -402,9 +403,10 @@ router.get('/stats-live', async (req, res) => {
             const b = await vt.liveBreakdown();
             s.viewersNow = b.total;
             s.aiViewersNow = b.ai;
+            s.aiViewersIncludedNow = Number.isFinite(b.aiIncluded) ? b.aiIncluded : b.ai;
         } catch { /* keep the stored sum */ }
         const data = {
-            liveNow: s.liveNow, viewersNow: s.viewersNow, aiViewersNow: s.aiViewersNow, weeklyActive: s.weeklyActive,
+            liveNow: s.liveNow, viewersNow: s.viewersNow, aiViewersNow: s.aiViewersNow, aiViewersIncludedNow: s.aiViewersIncludedNow, weeklyActive: s.weeklyActive,
             users: s.users, weeklyVisitors: s.weeklyVisitors, anons: s.anons, chatMessages: s.chatMessages,
             streamers: s.streamers, hoursWatched: s.hoursWatched, liveSessions: s.liveSessions,
             // The 7-day deltas the hero chips show under their numbers. Same shape as the full
@@ -905,10 +907,10 @@ router.post('/star/rotate', requireAuth, async (req, res) => {
 let _samplerTimer = null;
 async function startViewerSampler() {
     if (_samplerTimer) return;
-    // The samples are the baseline "Watching" is compared with, so they count the same way (viewer-totals.js).
+    // The samples are the analytics baseline: viewers = people + external + all AI, ai = all AI (viewer-totals.js).
     const sample = async () => {
         let viewers = null, ai = null;
-        try { const b = await require('../streaming/viewer-totals').liveBreakdown(); viewers = b.total; ai = b.ai; } catch { /* the stored sum */ }
+        try { const b = await require('../streaming/viewer-totals').liveSampleTotals(); viewers = b.total; ai = b.ai; } catch { /* the stored sum */ }
         try { await db.recordViewerSample(viewers, ai); } catch { /* */ }
     };
     await sample();

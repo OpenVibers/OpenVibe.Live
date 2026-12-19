@@ -27,8 +27,8 @@ const path = require('path');
     await db.initDb();
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE
-        VALUES (961, 'aitoggle', 'AI Toggle', ?), (962, 'otherstreamer', 'Other Streamer', ?), (963, 'freshsetting', 'Fresh Setting', ?)`)
-        .run('a'.repeat(32), 'b'.repeat(32), 'c'.repeat(32));
+        VALUES (961, 'aitoggle', 'AI Toggle', ?), (962, 'otherstreamer', 'Other Streamer', ?), (963, 'freshsetting', 'Fresh Setting', ?), (964, 'racesetting', 'Race Setting', ?)`)
+        .run('a'.repeat(32), 'b'.repeat(32), 'c'.repeat(32), 'd'.repeat(32));
     await db.ensureChannel(961);
     await db.ensureChannel(962);
     const ch = await db.getChannelByUserId(961);
@@ -84,8 +84,13 @@ const path = require('path');
         assert.deepStrictEqual(await vt.forStream(live), { native: 5, external: 3, ai: 12, total: 8, complete: true },
             'setting off: the viewer number is people + external; the AI share stays in ai');
         assert.strictEqual(await vt.liveTotal([live]), 8, 'site-wide total follows the setting');
-        assert.deepStrictEqual(await vt.liveBreakdown([live]), { native: 5, external: 3, ai: 12, total: 8 },
+        const breakdown = await vt.liveBreakdown([live]);
+        assert.deepStrictEqual(breakdown, { native: 5, external: 3, ai: 12, total: 8 },
             'site-wide breakdown keeps the AI share visible without counting it');
+        assert.strictEqual(breakdown.aiIncluded, 0, 'the included AI count is carried separately for the hero disclosure');
+        assert.strictEqual(breakdown.sampleTotal, 20, 'the analytics sample total keeps people + external + all AI');
+        assert.deepStrictEqual(await vt.liveSampleTotals([live]), { total: 20, ai: 12 },
+            'the five-minute sample gets viewers = 20 and ai = 12 so watch hours subtract AI once');
         const rows = [{ ...live }];
         await vt.attach(rows);
         assert.deepStrictEqual([rows[0].viewer_count, rows[0].external_viewer_count, rows[0].ai_viewer_count, rows[0].total_viewer_count, rows[0].ai_counted],
@@ -120,6 +125,19 @@ const path = require('path');
         assert.strictEqual(anon.status, 401, 'signed-out callers cannot change it');
         assert.strictEqual((await settings.getSettings(961)).count_ai_viewers, false);
 
+        // Overlapping settings saves merge atomically under the row lock; independent keys both survive.
+        {
+            await Promise.all([
+                settings.updateSettings(964, { count_ai_viewers: false }),
+                settings.updateSettings(964, { roster_size: 7 }),
+                db.mergeChannelAiConfigSettings(964, async (current) => ({ ...current, channel_memory: 'remembered bits' })),
+            ]);
+            const raced = await settings.getSettings(964);
+            assert.strictEqual(raced.count_ai_viewers, false, 'the opt-out survives overlapping saves');
+            assert.strictEqual(raced.roster_size, 7, 'the roster save survives too');
+            assert.strictEqual(raced.channel_memory, 'remembered bits', 'the memory fold save survives as well');
+        }
+
         // The streamer turns it back on through their own panel API.
         const onAgain = await call('PUT', '/api/ai-viewers/config', 961, { settings: { count_ai_viewers: true } });
         assert.strictEqual(onAgain.status, 200, onAgain.text.slice(0, 300));
@@ -135,6 +153,20 @@ const path = require('path');
     assert.ok(/GROUPS = \[[\s\S]*'behaviour'[\s\S]*'count_ai_viewers'/.test(ui), 'the setting is rendered in the settings groups');
     assert.ok(ui.includes("<b>Count AI viewers in my viewer number</b>"), 'broadcast panel label');
     assert.ok(ui.includes("aivSet('count_ai_viewers'"), 'the control saves the setting');
+
+    // The home hero says only the included AI count is included; raw AI still shows in the · N AI share.
+    const homeJs = fs.readFileSync(path.join(__dirname, '..', 'public/js/app-home.js'), 'utf8');
+    const helperSrc = /\nfunction _homeWatchTitle\([\s\S]*?\n\}/.exec(homeJs);
+    assert.ok(helperSrc, 'the home hero title helper exists');
+    const vm = require('vm');
+    const hctx = { Number, Math };
+    vm.createContext(hctx);
+    vm.runInContext(helperSrc[0], hctx);
+    assert.strictEqual(hctx._homeWatchTitle(12, 12), 'Viewers watching right now · includes 12 AI viewers');
+    assert.strictEqual(hctx._homeWatchTitle(12, 0), 'Viewers watching right now · 12 AI viewers not counted');
+    assert.strictEqual(hctx._homeWatchTitle(12, 4), 'Viewers watching right now · includes 4 of 12 AI viewers');
+    assert.ok(homeJs.includes('aiViewersIncludedNow'), 'initial and refreshed hero labels read the included count');
+    assert.ok(!/tip\.title = `Viewers watching right now\$\{aiNow > 0 \? ` · includes \$\{aiNow\}/.test(homeJs), 'refreshed tooltip no longer uses raw AI as included');
     console.log('ai-viewers-count-optional: totals on/off, the AI share visible, the panel label and owner-only change pass');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

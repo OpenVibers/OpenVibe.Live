@@ -57,12 +57,8 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
     if (out.channel_memory && String(out.channel_memory).trim()) {
         if (!await allowed()) return null;
         try {
-            const cfg = await db.getChannelAiConfig(worker.userId);
             if (!await allowed()) return null;
-            let sj = {}; try { sj = JSON.parse(cfg.settings_json || '{}') || {}; } catch { /* */ }
-            sj.channel_memory = clip(out.channel_memory, 600);
-            if (!await allowed()) return null;
-            await db.upsertChannelAiConfig(worker.userId, { settings_json: JSON.stringify(sj) });
+            await db.mergeChannelAiConfigSettings(worker.userId, (current) => ({ ...current, channel_memory: clip(out.channel_memory, 600) }));
         } catch { /* */ }
     }
     return { updated, cost: r.cost || 0, usage: r.usage, model: r.model };

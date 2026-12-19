@@ -3247,6 +3247,22 @@ async function getChannelAiConfig(userId) {
     return row || { user_id: userId, ...CHANNEL_AI_CONFIG_DEFAULTS };
 }
 
+/** Lock this channel's config row and merge its settings_json under FOR UPDATE so overlapping saves keep every key. */
+async function mergeChannelAiConfigSettings(userId, mutate) {
+    return await tx(async () => {
+        await run(`INSERT INTO channel_ai_config (user_id, settings_json) VALUES (?, '{}') ON CONFLICT (user_id) DO NOTHING`, [userId]);
+        const row = await get('SELECT settings_json FROM channel_ai_config WHERE user_id = ? FOR UPDATE', [userId]);
+        let current = {};
+        try { current = JSON.parse((row && row.settings_json) || '{}') || {}; } catch { current = {}; }
+        const next = await mutate(current);
+        if (next === undefined) return null;
+        const text = typeof next === 'string' ? next : JSON.stringify(next || {});
+        const bounded = text.length > 40000 ? '{}' : text;
+        await run('UPDATE channel_ai_config SET settings_json = ?, updated_at = ov_now() WHERE user_id = ?', [bounded, userId]);
+        return bounded;
+    });
+}
+
 async function upsertChannelAiConfig(userId, fields) {
     const allowed = {
         enabled: (v) => (v ? 1 : 0),
@@ -4394,7 +4410,7 @@ module.exports = {
     // Bans
     isUserBanned, isIpBanned, getIpBan, invalidateIpBanCache, forgiveBan,
     getAiChatbotConfig, upsertAiChatbotConfig,
-    getChannelAiConfig, upsertChannelAiConfig,
+    getChannelAiConfig, upsertChannelAiConfig, mergeChannelAiConfigSettings,
     createChannelAiBot, getChannelAiBot, getChannelAiBots, getChannelAiBotByUsername,
     updateChannelAiBot, touchChannelAiBot, deleteChannelAiBot,
     // Site Settings

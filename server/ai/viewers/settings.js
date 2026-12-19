@@ -160,15 +160,15 @@ async function countAiViewers(userId) {
     } catch { return true; }
 }
 
-/** Persist a partial update (merged into the stored JSON). Returns the resolved settings. */
+/** Persist a partial update (atomically merged into the stored JSON). Returns the resolved settings. */
 async function updateSettings(userId, partial) {
-    const cfg = await db.getChannelAiConfig(userId) || {};
-    const current = _parseJson(cfg.settings_json);
     const clean = sanitize(partial, await adminLimits());
-    const merged = { ...current, ...clean };
-    if (partial && partial.byo && current.byo) merged.byo = { ...current.byo, ...clean.byo };
-    if (partial && partial.slots && current.slots) merged.slots = { ...current.slots, ...clean.slots };
-    await db.upsertChannelAiConfig(userId, { settings_json: JSON.stringify(merged) });
+    await db.mergeChannelAiConfigSettings(userId, (current) => {
+        const merged = { ...current, ...clean };
+        if (partial && partial.byo && current.byo) merged.byo = { ...current.byo, ...clean.byo };
+        if (partial && partial.slots && current.slots) merged.slots = { ...current.slots, ...clean.slots };
+        return merged;
+    });
     return await getSettings(userId);
 }
 

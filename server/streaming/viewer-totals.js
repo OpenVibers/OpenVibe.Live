@@ -70,28 +70,40 @@ async function liveCounts(ls) {
     return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, sockets, ai, aiCounted };
 }
 
-/** { native, external, ai, total } for one live stream row (needs id, user_id, managed_stream_id, viewer_count). */
-async function forStream(ls) {
-    if (!ls) return { native: 0, external: 0, ai: 0, total: 0, complete: true };
+/** One live stream's counts: display total may exclude opted-out AI; aiIncluded is included AI; sampleTotal is the analytics contract (people + external + all AI). */
+async function detailForStream(ls) {
+    if (!ls) return { native: 0, external: 0, ai: 0, aiIncluded: 0, total: 0, sampleTotal: 0, complete: true };
     let c;
     try { c = await liveCounts(ls); } catch { c = { rsActive: false, rsVc: 0, ext: { total: 0 }, externalComplete: false, sockets: 0, ai: 0 }; }
     const native = Math.max(Number(ls.viewer_count) || 0, Number(c.sockets) || 0);
     const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
     const ai = Math.max(0, Number(c.ai) || 0);
+    const aiIncluded = c.aiCounted === false ? 0 : ai;
     const complete = c.externalComplete !== false;
-    // The AI share stays in `ai` either way; only the viewer number follows the streamer's setting.
-    const total = native + external + (c.aiCounted === false ? 0 : ai);
-    return { native, external, ai, total, complete };
+    // The AI share stays in `ai` either way; only the viewer number follows the streamer's setting. The
+    // five-minute analytics sample keeps its own contract: viewers = people + external + all AI, ai_viewers = all AI.
+    return { native, external, ai, aiIncluded, total: native + external + aiIncluded, sampleTotal: native + external + ai, complete };
+}
+
+/** { native, external, ai, total } for one live stream row (needs id, user_id, managed_stream_id, viewer_count). */
+async function forStream(ls) {
+    const c = await detailForStream(ls);
+    return { native: c.native, external: c.external, ai: c.ai, total: c.total, complete: c.complete };
+}
+
+async function detailsById(streams) {
+    const rows = streams || await require('../db/database').getLiveStreams() || [];
+    const out = new Map();
+    await Promise.all(rows.map(async (s) => { out.set(Number(s.id), await detailForStream(s)); }));
+    return out;
 }
 
 /** Map of stream id → { native, external, ai, total (known subtotal), complete } for the given live streams. */
 async function totalsInfoById(streams) {
-    const rows = streams || await require('../db/database').getLiveStreams() || [];
     const out = new Map();
-    await Promise.all(rows.map(async (s) => {
-        const c = await forStream(s);
-        out.set(Number(s.id), { native: c.native, external: c.external, ai: c.ai, total: c.total, complete: c.complete });
-    }));
+    for (const [id, c] of await detailsById(streams)) {
+        out.set(id, { native: c.native, external: c.external, ai: c.ai, total: c.total, complete: c.complete });
+    }
     return out;
 }
 
@@ -110,22 +122,39 @@ async function liveTotal(streams) {
 
 /** The site-wide live reading split apart: { native, external, ai, total } (Task CO). */
 async function liveBreakdown(streams) {
-    const out = { native: 0, external: 0, ai: 0, total: 0 };
-    for (const v of (await totalsInfoById(streams)).values()) {
-        out.native += v.native; out.external += v.external; out.ai += v.ai; out.total += v.total;
+    const out = { native: 0, external: 0, ai: 0, aiIncluded: 0, total: 0, sampleTotal: 0 };
+    for (const v of (await detailsById(streams)).values()) {
+        out.native += v.native; out.external += v.external; out.ai += v.ai;
+        out.aiIncluded += v.aiIncluded; out.total += v.total; out.sampleTotal += v.sampleTotal;
     }
-    return out;
+    // Keep the public shape exact; the separate included/sample readings are readable non-enumerably.
+    const result = { native: out.native, external: out.external, ai: out.ai, total: out.total };
+    Object.defineProperties(result, {
+        aiIncluded: { value: out.aiIncluded, enumerable: false },
+        sampleTotal: { value: out.sampleTotal, enumerable: false },
+    });
+    return result;
+}
+
+/** The analytics five-minute sample contract: { total (people + external + all AI), ai (all AI) }. */
+async function liveSampleTotals(streams) {
+    const out = { native: 0, external: 0, ai: 0, aiIncluded: 0, total: 0, sampleTotal: 0 };
+    for (const v of (await detailsById(streams)).values()) {
+        out.native += v.native; out.external += v.external; out.ai += v.ai;
+        out.aiIncluded += v.aiIncluded; out.total += v.total; out.sampleTotal += v.sampleTotal;
+    }
+    return { total: out.sampleTotal, ai: out.ai };
 }
 
 /** Give live stream rows their `total_viewer_count` (and OpenVibe's own as `viewer_count`), in place; returns them. */
 async function attach(rows) {
     await Promise.all((rows || []).map(async (s) => {
         if (!s || s.id == null) return;
-        const c = await forStream(s);
+        const c = await detailForStream(s);
         s.viewer_count = c.native;
         s.external_viewer_count = c.external;
         s.ai_viewer_count = c.ai;
-        s.ai_counted = c.ai === 0 || c.total === c.native + c.external + c.ai;
+        s.ai_counted = c.aiIncluded === c.ai;
         s.total_viewer_count = c.total;
         s.viewer_count_complete = c.complete;
         s.viewer_counts = { native: c.native, external: c.external, ai: c.ai, total: c.total };
@@ -133,4 +162,4 @@ async function attach(rows) {
     return rows;
 }
 
-module.exports = { liveCounts, forStream, totalsById, totalsInfoById, liveTotal, liveBreakdown, attach };
+module.exports = { liveCounts, forStream, totalsById, totalsInfoById, liveTotal, liveBreakdown, liveSampleTotals, attach };
