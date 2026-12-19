@@ -12,7 +12,8 @@
  * Counters (users, messages, VODs…) come as daily values plus `before` (everything earlier) and
  * `prev_total` (the same-length window before this one). Readings (streams live, people watching)
  * come from the five-minute sampler as per-hour or per-day averages and peaks, with null where
- * nothing was sampled — drawn as gaps, never as zero.
+ * nothing was sampled — drawn as gaps, never as zero. Today's UTC count is a chart-only
+ * pace estimate once a quarter of the day has passed, not a completed day or a new actual.
  *
  * Chart rules follow the dataviz method: one axis, thin marks capped at 24px with 4px rounded
  * ends on a single baseline, hairline solid grid, the accent for the data and a gray for context,
@@ -302,6 +303,18 @@
     }
     const bucketLabel = (p) => (state.data?.bucket === 'hour' ? hourLabel(p.t) : dayLabel(p.day || p.t));
 
+    const UTC_DAY = 24 * 60 * 60 * 1000;
+    /** Only calendar-day totals from this endpoint fill up with time. Never extrapolate sampled averages/peaks. */
+    function currentDay(d, now = Date.now()) {
+        if (d.kind !== 'count' || d.bucket === 'hour') return null;
+        const last = d.points.at(-1);
+        const start = Math.floor(now / UTC_DAY) * UTC_DAY;
+        if (last?.day !== new Date(start).toISOString().slice(0, 10) ||
+            typeof last.value !== 'number' || !Number.isFinite(last.value) || last.value < 0) return null;
+        const fraction = (now - start) / UTC_DAY;
+        return { start, fraction, estimated: fraction >= 0.25 ? last.value / fraction : null };
+    }
+
     function renderBody() {
         const ov = state.overlay; if (!ov) return;
         const d = state.data;
@@ -414,7 +427,13 @@
         const ov = state.overlay; if (!ov) return;
         const plot = ov.querySelector('.sn-plot');
         const d = state.data;
-        const vals = values();
+        const actuals = values();
+        const today = currentDay(d);
+        const finalIndex = actuals.length - 1;
+        const increment = today ? d.points[finalIndex].value : null;
+        // Replace the chart's final *increment*, never extrapolate the historical part of a running total.
+        const projected = today?.estimated != null ? actuals[finalIndex] - increment + today.estimated : null;
+        const vals = today ? actuals.slice(0, -1).concat(null) : actuals;
         const W = Math.max(280, Math.round(plot.clientWidth || 640));
         const H = W < 480 ? 200 : 250;
         const padL = 44, padR = 12, padT = 14, padB = 28;
@@ -426,14 +445,16 @@
         // Average view also draws each bucket's peak as context; both share the one axis.
         const ceiling = reading && state.view === 'avg' ? Math.max(0, ...d.points.map((p) => p.peak ?? 0)) : 0;
         const integer = present.every((v) => Number.isInteger(v)) && !(current().unit);
-        const { top, step: tick } = niceScale(Math.max(...present, ceiling, 0), integer);
+        const { top, step: tick } = niceScale(Math.max(...present, projected ?? 0, ceiling, 0), integer);
         const x = (i) => padL + (asLine ? (n === 1 ? (W - padL - padR) / 2 : i * ((W - padL - padR) / (n - 1))) : (i + 0.5) * ((W - padL - padR) / n));
         const y = (v) => padT + (H - padT - padB) * (1 - (v - lo) / ((top - lo) || 1));
 
         const svg = svgEl('svg', { class: 'sn-svg', width: W, height: H, viewBox: `0 0 ${W} ${H}` });
         const unit = current().unit || '';
         const aiNote = reading && d.ai_peak != null && Number(d.ai_peak) > 0 ? ` Total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, separate AI peak ${exact(d.ai_peak, unit)}).` : '';
-        plot.setAttribute('aria-label', `${current().label}, ${rangeName()}: ${present.length ? `from ${fmt(present[0], unit)} to ${fmt(present[present.length - 1], unit)}, highest ${fmt(Math.max(...present), unit)}` : 'no data'}.${aiNote} Use the table view for every value.`);
+        const paceLabel = projected != null ? `Today so far: ${exact(actuals[finalIndex], unit)}. On pace for ${exact(projected, unit)} at the end of the UTC day.` : '';
+        const dayNote = today ? paceLabel || 'Today’s chart estimate appears at 06:00 UTC; see the table for the actual so far.' : '';
+        plot.setAttribute('aria-label', `${current().label}, ${rangeName()}: ${present.length ? `from ${fmt(present[0], unit)} to ${fmt(present[present.length - 1], unit)}, highest ${fmt(Math.max(...present), unit)}` : today ? 'no completed values' : 'no data'}.${aiNote}${dayNote ? ' ' + dayNote : ''} Use the table view for every actual value.`);
 
         // Hairline grid on clean ticks, labels in the muted text colour.
         for (let k = 0; k * tick <= top + 1e-9; k++) {
@@ -475,21 +496,45 @@
                 fl();
                 marks.insertBefore(svgEl('path', { class: 'sn-line sn-line--context', d: pk }), marks.firstChild);
             }
-            // End marker on the latest value.
+            // End marker on the latest completed value; the estimated endpoint is hollow.
             const last = vals.length - 1 - [...vals].reverse().findIndex((v) => v != null);
             if (last >= 0 && last < n) {
                 marks.append(svgEl('circle', { class: 'sn-dot', cx: x(last), cy: y(vals[last]), r: 4 }));
             }
+            if (projected != null) {
+                const estimate = svgEl('g', { class: 'sn-pace', 'data-i': finalIndex });
+                const title = svgEl('title', {}); title.textContent = paceLabel; estimate.append(title);
+                const prev = d.points[finalIndex - 1];
+                if (prev?.day === new Date(today.start - UTC_DAY).toISOString().slice(0, 10) && vals[finalIndex - 1] != null) {
+                    estimate.append(svgEl('line', { class: 'sn-pace-line', x1: x(finalIndex - 1), x2: x(finalIndex), y1: y(vals[finalIndex - 1]), y2: y(projected) }));
+                }
+                estimate.append(svgEl('circle', { class: 'sn-pace-dot', cx: x(finalIndex), cy: y(projected), r: 4 }));
+                marks.append(estimate);
+            }
         } else {
             const slot = (W - padL - padR) / n;
             const bw = Math.max(1, Math.min(24, slot - 2));
-            vals.forEach((v, i) => {
-                if (!v) return;
+            const bar = (v, i, cls) => {
                 const x0 = x(i) - bw / 2, y0 = y(v), yb = y(0), h = Math.max(1, yb - y0), r = Math.min(4, bw / 2, h);
                 // 4px rounded data end, square at the baseline.
                 const dAttr = `M${x0},${yb}V${y0 + r}Q${x0},${y0} ${x0 + r},${y0}H${x0 + bw - r}Q${x0 + bw},${y0} ${x0 + bw},${y0 + r}V${yb}Z`;
-                marks.append(svgEl('path', { class: 'sn-bar', d: dAttr, 'data-i': i, style: `animation-delay:${Math.min(0.4, i * (0.4 / n)).toFixed(3)}s` }));
+                return svgEl('path', { class: cls, d: dAttr, 'data-i': i });
+            };
+            vals.forEach((v, i) => {
+                if (!v) return;
+                const mark = bar(v, i, 'sn-bar');
+                mark.style.animationDelay = `${Math.min(0.4, i * (0.4 / n)).toFixed(3)}s`;
+                marks.append(mark);
             });
+            if (projected != null) {
+                const estimate = svgEl('g', { class: 'sn-pace', 'data-i': finalIndex });
+                const title = svgEl('title', {}); title.textContent = paceLabel; estimate.append(title);
+                if (increment > 0) estimate.append(bar(increment, finalIndex, 'sn-bar sn-bar--actual'));
+                const outline = projected > 0 ? bar(projected, finalIndex, 'sn-pace-bar')
+                    : svgEl('line', { class: 'sn-pace-bar', x1: x(finalIndex) - bw / 2, x2: x(finalIndex) + bw / 2, y1: y(0), y2: y(0) });
+                estimate.append(outline);
+                marks.append(estimate);
+            }
         }
         svg.append(marks);
 
@@ -499,6 +544,7 @@
         svg.append(cross, hot);
         plot.replaceChildren(svg);
         if (reading && state.view === 'avg') plot.append(legend());
+        if (dayNote) plot.append(el('p', 'sn-pace-note', dayNote));
 
         let active = -1;
         const tip = ov.querySelector('.sn-tip');
@@ -506,16 +552,20 @@
             if (i < 0 || i >= n) return;
             active = i;
             const p = d.points[i];
-            const v = vals[i];
+            const current = today && i === finalIndex;
+            const v = actuals[i], plotted = current ? projected : v;
             marks.querySelectorAll('.sn-bar.is-hot').forEach((b) => b.classList.remove('is-hot'));
             if (asLine) {
-                cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
-                if (v != null) { hot.setAttribute('cx', x(i)); hot.setAttribute('cy', y(v)); hot.setAttribute('visibility', 'visible'); } else hot.setAttribute('visibility', 'hidden');
+                cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i));
+                cross.setAttribute('visibility', current && plotted == null ? 'hidden' : 'visible');
+                hot.classList.toggle('sn-pace-dot', Boolean(current));
+                if (plotted != null) { hot.setAttribute('cx', x(i)); hot.setAttribute('cy', y(plotted)); hot.setAttribute('visibility', 'visible'); } else hot.setAttribute('visibility', 'hidden');
             } else {
                 marks.querySelector(`.sn-bar[data-i="${i}"]`)?.classList.add('is-hot');
             }
             const val = el('div', 'sn-tip-value', v == null ? 'no samples' : exact(v, unit));
-            const rows = [val, el('div', 'sn-tip-label', bucketLabel(p))];
+            const rows = [val, el('div', 'sn-tip-label', bucketLabel(p) + (current ? ' · UTC · so far' : ''))];
+            if (current && projected != null) rows.push(el('div', 'sn-tip-extra', `On pace for ${exact(projected, unit)}`));
             if (reading && state.view === 'avg' && p.peak != null) rows.push(el('div', 'sn-tip-extra', `peak ${exact(p.peak, unit)}`));
             if (reading && p.ai_peak != null) rows.push(el('div', 'sn-tip-extra', `AI viewers: avg ${exact(p.ai_avg, unit)} · separate peak ${exact(p.ai_peak, unit)}`));
             if (!reading && state.view === 'total') rows.push(el('div', 'sn-tip-extra', `+${exact(p.value, unit)} that day`));
@@ -523,7 +573,7 @@
             tip.hidden = false;
             const px = x(i), rect = plot.getBoundingClientRect(), body = plot.parentElement.getBoundingClientRect();
             const left = Math.min(Math.max(px + (rect.left - body.left) - tip.offsetWidth / 2, 4), body.width - tip.offsetWidth - 4);
-            const yTop = (v == null ? padT : y(v)) + (rect.top - body.top) - tip.offsetHeight - 12;
+            const yTop = (plotted == null ? padT : y(plotted)) + (rect.top - body.top) - tip.offsetHeight - 12;
             tip.style.transform = `translate(${Math.round(left)}px, ${Math.round(Math.max(0, yTop))}px)`;
         };
         const hide = () => {
