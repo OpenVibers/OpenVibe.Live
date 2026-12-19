@@ -248,18 +248,24 @@ const terminalState = (state) => state === 'ended' || state === 'failed';
 
 async function announceIfConfirmed(streamId) {
     const stream = await db.getCurrentBroadcastAnnounceStream(streamId);
-    if (!stream || stream.broadcast_id != null || db.awaitsOpenReTerminal(await db.streamBroadcastPredecessor(stream))) return;
+    if (!stream || stream.broadcast_announced_at) return;
+    if (stream.broadcast_id == null) {
+        const proof = await db.streamBroadcastProof(stream.id);
+        if (!proof || proof.capped) return;
+        if (proof.awaiting) { await verifyPredecessor(stream, proof); return; }
+    }
     const owner = await db.getUserById(stream.user_id);
-    if (owner) await require('../streaming/live-events').announceGoLive(stream, owner, { onlyCurrent: true });
+    if (owner) await require('../streaming/live-events').announceGoLive(stream, owner, { onlyCurrent: true, recheckWhenSettled: true });
 }
 
 // A recovered outcome can resolve the new part only while that part is still the current slot binding.
 async function announceCurrentSuccessor(streamId) {
     const next = await db.get(`SELECT n.id FROM streams p JOIN streams n ON n.user_id = p.user_id
         AND n.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
-        WHERE p.id = ? AND n.id > p.id AND n.is_live = 1 AND n.broadcast_id IS NULL
-        AND ov_ts(n.created_at) >= ov_ts(p.ended_at) AND ov_ts(n.created_at) < ov_ts(p.ended_at) + INTERVAL '30 minutes'
-        AND EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = n.id AND o.state = 'live')
+        WHERE p.id = ? AND n.id > p.id AND n.is_live = 1 AND n.broadcast_announced_at IS NULL
+        AND ov_ts(n.created_at) >= ov_ts(p.ended_at)
+        AND (n.media_seen_at IS NOT NULL OR EXISTS (
+            SELECT 1 FROM openre_sessions o WHERE o.stream_id = n.id AND o.state = 'live'))
         ORDER BY n.id DESC LIMIT 1`, [streamId]);
     if (next) await announceIfConfirmed(next.id);
 }
@@ -293,10 +299,10 @@ async function verifyDetached(r) {
     try { return await check; } finally { endProofInFlight.delete(r.session_id); }
 }
 
-async function verifyPredecessor(stream) {
+async function verifyPredecessor(stream, proof) {
     if (stream.broadcast_id != null) return;
-    const prev = await db.streamBroadcastPredecessor(stream);
-    if (db.awaitsOpenReTerminal(prev)) {
+    const prev = proof || await db.streamBroadcastProof(stream.id);
+    if (prev?.awaiting) {
         await verifyDetached({ session_id: prev.openre_session_id, stream_id: prev.id, revision: prev.openre_revision });
     }
 }
@@ -355,8 +361,8 @@ async function reconcileOnce() {
                 if (!bound?.stream_id) continue;
                 await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ? AND is_live = 1', [bound.stream_id]);
                 await require('./recording-link').linkSession(r, s).catch(() => {});
-                // No issued ID is durable; this also resumes the claim after a process restart.
-                if (row?.broadcast_id == null) void announceIfConfirmed(bound.stream_id).catch(logProofError);
+                // Resolve a pending chain, or claim after a process stopped just after storing its ID.
+                if (!row?.broadcast_announced_at) void announceIfConfirmed(bound.stream_id).catch(logProofError);
             }
         }
         const proofs = await Promise.all(detached.map(r => verifyDetached(r).catch(err => { logProofError(err); return false; })));

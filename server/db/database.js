@@ -569,63 +569,80 @@ async function pendingBroadcastResumeIds(limit = 50, now = new Date().toISOStrin
     return (rows || []).map((r) => Number(r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
-function awaitsOpenReTerminal(part) {
-    return Boolean(part?.openre_session_id && !['ended', 'failed'].includes(part.openre_state));
-}
-
-async function streamBroadcastPredecessor(stream) {
-    const id = Number(stream.id), userId = Number(stream.user_id);
-    if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
-    // A stream joins an earlier part's broadcast when it is the FIRST stream the
-    // channel created after that part's unexpected end, within the 30-minute
-    // grace measured from the end. (A later simultaneous slot therefore never
-    // steals the chain, and an already-joined part keeps its broadcast however
-    // many other slots exist now.)
-    const slot = stream.managed_stream_id == null ? null : Number(stream.managed_stream_id);
-    return await get(`
-        SELECT p.id, p.broadcast_id, o.session_id AS openre_session_id, o.state AS openre_state, o.revision AS openre_revision
-        FROM streams p
-        LEFT JOIN LATERAL (
+const BROADCAST_MAX_HOPS = 64;
+// Each hop (regardless of ingest engine) uses the same first-after-stop rule and
+// strictly descends the stream ID. A cap isn't evidence of a new broadcast.
+const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
+    SELECT s.id, s.user_id, s.managed_stream_id, s.created_at, s.ended_at, s.broadcast_id,
+           NULL::text COLLATE "C" AS openre_session_id, NULL::text COLLATE "C" AS openre_state, NULL::bigint AS openre_revision, 0 AS depth
+      FROM streams s WHERE s.id = ?
+    UNION ALL
+    SELECT prior.*, c.depth + 1
+      FROM path c
+      CROSS JOIN LATERAL (
+        SELECT p.id, p.user_id, p.managed_stream_id, p.created_at, p.ended_at, p.broadcast_id,
+               o.session_id AS openre_session_id, o.state AS openre_state, o.revision AS openre_revision
+          FROM streams p
+          LEFT JOIN LATERAL (
             SELECT session_id, state, revision FROM openre_sessions WHERE stream_id = p.id
             ORDER BY updated_at DESC, session_id DESC LIMIT 1
-        ) o ON true
-        WHERE p.user_id = ? AND p.id < ? AND p.ended_at IS NOT NULL
-          AND ov_ts(p.ended_at) <= ov_ts(?) AND ov_ts(p.ended_at) > ov_ts(?) - INTERVAL '30 minutes'
-          AND (p.end_reason NOT IN ('streamer', 'staff') OR (p.end_reason IS NULL AND o.session_id IS NOT NULL))
-          AND COALESCE(p.deliberate_end, 0) <> 1
-          AND p.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint)
-          AND NOT EXISTS (
-            SELECT 1 FROM streams o
-            WHERE o.user_id = p.user_id AND o.id > p.id AND o.id < ?
-              AND o.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
-              AND ov_ts(o.created_at) >= ov_ts(p.ended_at) AND ov_ts(o.created_at) <= ov_ts(?))
-        ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, id, stream.created_at]);
+          ) o ON true
+          WHERE p.user_id = c.user_id AND p.id < c.id AND p.ended_at IS NOT NULL
+            AND ov_ts(p.ended_at) <= ov_ts(c.created_at)
+            AND ov_ts(p.ended_at) > ov_ts(c.created_at) - INTERVAL '30 minutes'
+            AND (p.end_reason NOT IN ('streamer', 'staff') OR (p.end_reason IS NULL AND o.session_id IS NOT NULL))
+            AND COALESCE(p.deliberate_end, 0) <> 1
+            AND p.managed_stream_id IS NOT DISTINCT FROM c.managed_stream_id
+            AND NOT EXISTS (
+                SELECT 1 FROM streams between_parts
+                WHERE between_parts.user_id = p.user_id AND between_parts.id > p.id AND between_parts.id < c.id
+                  AND between_parts.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
+                  AND ov_ts(between_parts.created_at) >= ov_ts(p.ended_at)
+                  AND ov_ts(between_parts.created_at) <= ov_ts(c.created_at))
+          ORDER BY p.ended_at DESC, p.id DESC LIMIT 1
+      ) prior
+      WHERE c.depth < ${BROADCAST_MAX_HOPS} AND (${followIssuedStart ? 'c.depth = 0 OR ' : ''}c.broadcast_id IS NULL)
+        AND (c.openre_session_id IS NULL OR c.openre_state IN ('ended', 'failed'))
+), oldest AS (SELECT * FROM path ORDER BY depth DESC LIMIT 1)`;
+
+async function streamBroadcastProof(streamId) {
+    // For a blocked chain, verify its upstream-most unresolved session, not just the immediate prior part.
+    return await get(`${broadcastPath()}
+        SELECT id, openre_session_id, openre_state, openre_revision,
+               openre_session_id IS NOT NULL AND openre_state NOT IN ('ended', 'failed') AS awaiting,
+               depth = ${BROADCAST_MAX_HOPS} AND broadcast_id IS NULL AS capped
+          FROM oldest`, [streamId]);
+}
+
+async function pendingBroadcastPartEnd(streamId, broadcastId, knownPartId) {
+    // Only substitute an unassigned middle part if its same proven ancestry
+    // resolves to our stored root. Never invent a different persisted card.
+    return await get(`${broadcastPath(true)}
+        SELECT p.id, p.ended_at FROM path p CROSS JOIN oldest
+         WHERE p.depth = 1 AND p.id > ? AND p.broadcast_id IS NULL
+           AND COALESCE(oldest.broadcast_id, oldest.id) = ?
+           AND (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+           AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)`,
+    [streamId, knownPartId, broadcastId]);
 }
 
 async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
-    // An issued identity never changes. Until the prior OpenRestream part has a trusted
-    // terminal outcome, recover playback without issuing an assumed identity or claiming an announcement.
+    // Already issued IDs are immutable. New IDs come from the oldest known root
+    // in the same statement that writes them; a middle part may itself have
+    // ended while waiting for proof and does not establish a fresh broadcast.
     if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
-    const prev = await streamBroadcastPredecessor(stream);
-    if (awaitsOpenReTerminal(prev)) return null;
-    const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
-    // Persist so later announces (and later processes) derive the same identity.
-    // First stored ID wins: fill only a NULL, and answer with what the guarded
-    // UPDATE itself stored (RETURNING) — a separate read after the write is a
-    // second failure point that used to lose a just-saved predecessor ID.
     const current = onlyCurrent ? ' AND ' + CURRENT_ANNOUNCE : '';
-    const canResume = prev ? ` AND EXISTS (SELECT 1 FROM streams p WHERE p.id = ?
-        AND COALESCE(p.deliberate_end, 0) <> 1 AND (p.end_reason IS NULL OR p.end_reason NOT IN ('streamer', 'staff')))` : '';
-    const written = await get(`UPDATE streams AS s SET broadcast_id = ? WHERE s.id = ? AND s.broadcast_id IS NULL${current}${canResume}
-        RETURNING s.broadcast_id`, prev ? [result, id, prev.id] : [result, id]);
-    if (written && written.broadcast_id != null) return Number(written.broadcast_id);
-    // Lost the race: another writer's ID is the stored one, and the winner lookup
-    // decides. A failed lookup THROWS (never a minted identity); a missing row
-    // (no stored ID after the guarded update matched nothing) has no durable identity.
+    const written = await get(`${broadcastPath()}
+        UPDATE streams AS s SET broadcast_id = COALESCE(oldest.broadcast_id, oldest.id)
+          FROM oldest WHERE s.id = ? AND s.broadcast_id IS NULL${current}
+            AND (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+            AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)
+          RETURNING s.broadcast_id`, [id, id]);
+    if (written?.broadcast_id != null) return Number(written.broadcast_id);
     const stored = await get(`SELECT s.broadcast_id FROM streams s WHERE s.id = ?${current}`, [id]);
-    return stored && stored.broadcast_id != null ? Number(stored.broadcast_id) : null;
+    return stored?.broadcast_id == null ? null : Number(stored.broadcast_id);
 }
 
 /**
@@ -4393,7 +4410,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, streamBroadcastPredecessor, awaitsOpenReTerminal, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, streamBroadcastProof, pendingBroadcastPartEnd, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

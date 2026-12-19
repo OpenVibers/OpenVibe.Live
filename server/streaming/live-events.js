@@ -60,11 +60,14 @@ const RETRY_MS = [250, 750, 1500];
 const { setTimeout: delay } = require('node:timers/promises');
 const positiveId = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
-function announceGoLive(stream, streamer, { onlyCurrent = false } = {}) {
+function announceGoLive(stream, streamer, { onlyCurrent = false, recheckWhenSettled = false } = {}) {
     const id = positiveId(stream && stream.id);
     if (!id) return Promise.resolve();
     const pending = announceJobs.get(id);
-    if (pending) return pending.first;
+    if (pending) {
+        if (recheckWhenSettled) pending.recheck = true;
+        return pending.first;
+    }
     const job = { id, stream: { ...stream, id }, streamer: streamer ? { ...streamer } : streamer, onlyCurrent, abort: new AbortController() };
     job.first = Promise.resolve().then(() => startAnnounce(job));
     announceJobs.set(id, job);
@@ -72,7 +75,14 @@ function announceGoLive(stream, streamer, { onlyCurrent = false } = {}) {
 }
 
 function releaseAnnounce(job) {
-    if (announceJobs.get(job.id) === job) announceJobs.delete(job.id);
+    if (announceJobs.get(job.id) !== job) return;
+    announceJobs.delete(job.id);
+    if (!job.recheck || job.abort.signal.aborted) return;
+    // Terminal proof can arrive during the final lookup of a short retry.
+    // Wait for it to drain, then recheck a still-eligible unannounced part once.
+    void require('../db/database').getCurrentBroadcastAnnounceStream(job.id).then(stream => {
+        if (stream && !stream.broadcast_announced_at) return announceGoLive(stream, job.streamer, { onlyCurrent: true });
+    }).catch(err => console.warn('[LiveEvents] proof wake failed:', err.message));
 }
 
 function emitLive(stream, streamer, repeat, broadcastId = null) {
@@ -256,6 +266,7 @@ async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
                     WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
                       AND (broadcast_id = ? OR id = ?)
                     ORDER BY id DESC LIMIT 1`, [row.user_id, id, broadcastId, broadcastId]);
+                prev = await db.pendingBroadcastPartEnd(id, broadcastId, prev?.id || 0) || prev;
             } catch { await deferResumeCard(db, row); return null; }   // transient lookup failure: retry with backoff
             if (!prev || !prev.ended_at) {
                 await db.clearBroadcastResumePending(id).catch(() => {});

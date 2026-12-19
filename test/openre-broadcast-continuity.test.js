@@ -49,7 +49,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
     }));
     let seq = 0;
     async function start(protocol, at) {
-        const sessionId = 'ses_01J0000000000000000000000' + 'BCDEFGHJKMNPQ'[seq++];
+        const sessionId = 'ses_01J0000000000000000000000' + 'BCDEFGHJKMNPQRST'[seq++];
         const out = await emit('started', sessionId, 1, {
             external_refs: [{ service: 'live', type: 'managed_stream', id: String(slot) }],
             mirror_to_live: true, protocol, started_at: new Date().toISOString(),
@@ -175,6 +175,69 @@ const OWNER = 'usr_01J0000000000000000000000B';
     assert.equal((await db.getStreamById(pending.id)).deliberate_end, 0);
     assert.equal((await emit('ended', pending.sessionId, 2, { end_reason: 'end_requested' })).outcome, 'stale');
     assert.equal(Number((await db.getStreamById(next.id)).broadcast_id), pending.id, 'late stale outcome never rewrites an issued ID');
+
+    // Another interruption before proof must not turn the ended, unassigned middle part into the root.
+    // The newest part is native this time; once it has media, late proof must wake it above the transient retries.
+    const chainTime = Date.now();
+    const sqlAt = (back) => new Date(chainTime - back).toISOString().replace('T', ' ').slice(0, 19);
+    await db.endStream(next.id, 'heartbeat_lost');
+    await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sqlAt(30000), next.id]);
+    reports.set(next.sessionId, Error('unavailable for the first part'));
+    assert.equal(await mirror.reconcileOnce(), 0);
+    const middle = await start('webrtc', sqlAt(20000));
+    assert.equal((await db.getStreamById(middle.id)).broadcast_id, null);
+    await end(middle, 'ended', 'publisher_disconnected');
+    await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sqlAt(7000), middle.id]);
+    const native = Number((await db.createStream({ user_id: 801, channel_id: channel.id, managed_stream_id: slot,
+        title: 'Native successor', protocol: 'rtmp' })).lastInsertRowid);
+    await db.noteStreamMedia(native);
+    const quiet = lines.length;
+    await liveEvents.announceGoLive(await db.getStreamById(native), { username: 'continuity' });
+    assert.equal((await db.getStreamById(native)).broadcast_id, null, 'an older unproved end blocks all later unassigned parts');
+    assert.equal((await db.getStreamById(native)).broadcast_announced_at, null);
+    reports.set(next.sessionId, { state: 'ended', revision: 2, end_reason: 'publisher_disconnected', ended_at: new Date().toISOString() });
+    assert.equal(await mirror.reconcileOnce(), 1);
+    await until(async () => Number((await db.getStreamById(native)).broadcast_id) === pending.id
+        && Boolean((await db.getStreamById(native)).broadcast_announced_at));
+    assert.equal(lines.length, quiet, 'the native continuation does not announce a second go-live');
+    await until(async () => cards.some(({ opts }) => opts.key === `live:resume:${pending.id}:${native}`));
+    const resumed = cards.find(({ opts }) => opts.key === `live:resume:${pending.id}:${native}`);
+    const nativeRow = await db.getStreamById(native);
+    const renderedGap = Math.max(1, Math.round((Date.parse(nativeRow.started_at.replace(' ', 'T') + 'Z') - Date.parse(sqlAt(7000).replace(' ', 'T') + 'Z')) / 1000));
+    assert.equal(resumed.event.gap_s, renderedGap, 'the card measures from the immediate middle part, not the root');
+
+    // A process can stop after assigning the ID but before claiming its announcement. Resume it, once.
+    await db.endStream(native, 'streamer');
+    const crashSession = 'ses_01J0000000000000000000000P';
+    const crashStart = await emit('started', crashSession, 1, {
+        external_refs: [{ service: 'live', type: 'managed_stream', id: String(slot) }],
+        mirror_to_live: true, protocol: 'webrtc', started_at: new Date().toISOString(),
+    });
+    assert.equal(crashStart.outcome, 'created');
+    const { stream_id: crashId } = await db.get('SELECT stream_id FROM openre_sessions WHERE session_id = ?', [crashSession]);
+    assert.equal(await db.resolveStreamBroadcastId(await db.getStreamById(crashId), { onlyCurrent: true }), Number(crashId));
+    assert.equal((await db.getStreamById(crashId)).broadcast_announced_at, null);
+    await mirror.reconcileOnce();
+    await until(async () => Boolean((await db.getStreamById(crashId)).broadcast_announced_at));
+    assert.equal(lines.length, quiet + 1, 'a new broadcast still announces after its process stops between ID and claim');
+    await db.endStream(crashId, 'streamer');
+
+    // A hard traversal cap fails closed rather than choosing a new root from partial ancestry.
+    const { lastInsertRowid: cappedSlot } = await db.createManagedStream({
+        user_id: 801, channel_id: channel.id, title: 'Long chain', protocol: 'rtmp', stream_key: 'other-fixture-slot',
+    });
+    const long = await db.all(`INSERT INTO streams (user_id, channel_id, managed_stream_id, title, protocol,
+          created_at, started_at, ended_at, is_live, end_reason)
+        SELECT 801, ?, ?, 'Long chain', 'rtmp',
+             to_char(timestamp '2026-01-10 12:00:00' + (n * 2) * interval '1 second', 'YYYY-MM-DD HH24:MI:SS'),
+             to_char(timestamp '2026-01-10 12:00:00' + (n * 2) * interval '1 second', 'YYYY-MM-DD HH24:MI:SS'),
+             CASE WHEN n < 65 THEN to_char(timestamp '2026-01-10 12:00:00' + (n * 2 + 1) * interval '1 second', 'YYYY-MM-DD HH24:MI:SS') END,
+             CASE WHEN n < 65 THEN 0 ELSE 1 END, CASE WHEN n < 65 THEN 'ingest_ended' END
+        FROM generate_series(0, 65) AS series(n) ORDER BY n RETURNING id`, [channel.id, cappedSlot]);
+    const last = await db.getStreamById(long.at(-1).id);
+    assert.equal((await db.streamBroadcastProof(last.id)).capped, true);
+    assert.equal(await db.resolveStreamBroadcastId(last, { onlyCurrent: true }), null);
+    assert.equal((await db.getStreamById(last.id)).broadcast_announced_at, null);
 
     const obsolete = Number((await db.createStream({ user_id: 801, channel_id: channel.id, managed_stream_id: slot,
         title: 'Ended before proof', protocol: 'rtmp' })).lastInsertRowid);
