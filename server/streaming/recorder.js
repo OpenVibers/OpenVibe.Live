@@ -134,7 +134,7 @@ class StreamRecorder {
                     if (target?.state !== 'sending') continue;
                     webrtcSFU.closeProducerProbes(samples);
                     await this._replaceWithRecoveredTrack(streamId, rec, kind, target);
-                    retryAt = Date.now() + 3000;   // a failed provisional ingest must not spawn Media shells every poll
+                    retryAt = Date.now() + StreamRecorder.SENDING_RETRY_MS;   // a failed provisional ingest must not spawn Media shells every poll
                     return;
                 }
             } finally { busy = false; }
@@ -352,7 +352,11 @@ class StreamRecorder {
     static get VIDEO_WAIT_MS() { return Number(process.env.VOD_VIDEO_WAIT_MS) || 20000; }
     /** How often a WebRTC recording asks the broadcaster for a keyframe (webrtc-sfu.js createPlainConsumer); 0 turns it off. */
     /** How often a recording that lacks a picture or sound looks for a producer of that kind that started sending. */
-    static get SENDING_WATCH_MS() { return 500; }
+    static get SENDING_WATCH_MS() { return Number(process.env.VOD_SENDING_WATCH_MS) || 500; }
+    /** After a failed provisional ingest from the watch, how long before it tries again (no Media shells every poll). */
+    static get SENDING_RETRY_MS() { return Number(process.env.VOD_SENDING_RETRY_MS) || 3000; }
+    /** How often a starting recording re-checks whether a producer has started sending. */
+    static get MEDIA_POLL_MS() { return Number(process.env.VOD_MEDIA_POLL_MS) || 150; }
     static get KEYFRAME_SEC() { const v = process.env.VOD_KEYFRAME_SEC; const n = Number(v); return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : 4; }
     static get DISK_RETRY_DELAY_MS() { return 5 * 60 * 1000; }
     static get DISK_RETRY_MAX() { return 12; } // ≈ 1 h of a still-live stream
@@ -454,7 +458,7 @@ class StreamRecorder {
                 if (newest && stillSending(newest)) return newest;
                 const older = list.find(stillSending) || null;
                 if (Date.now() >= deadline) return older;
-                await new Promise((resolve) => { const t = setTimeout(resolve, 150); if (t.unref) t.unref(); });
+                await new Promise((resolve) => { const t = setTimeout(resolve, StreamRecorder.MEDIA_POLL_MS); if (t.unref) t.unref(); });
             }
         } finally {
             if (!sharedSamples) webrtcSFU.closeProducerProbes(samples);
