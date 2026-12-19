@@ -528,13 +528,13 @@ async function resolveStreamBroadcastId(stream) {
           AND ov_ts(p.ended_at) <= ov_ts(?) AND ov_ts(p.ended_at) > ov_ts(?) - INTERVAL '30 minutes'
           AND NOT (p.end_reason IN ('streamer', 'staff'))
           AND COALESCE(p.deliberate_end, 0) <> 1
-          AND (p.managed_stream_id IS NULL OR CAST(? AS bigint) IS NULL OR p.managed_stream_id = CAST(? AS bigint))
+          AND p.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint)
           AND NOT EXISTS (
             SELECT 1 FROM streams o
             WHERE o.user_id = p.user_id AND o.id > p.id AND o.id < ?
-              AND (o.managed_stream_id IS NULL OR p.managed_stream_id IS NULL OR o.managed_stream_id = p.managed_stream_id)
+              AND o.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
               AND ov_ts(o.created_at) >= ov_ts(p.ended_at) AND ov_ts(o.created_at) <= ov_ts(?))
-        ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, slot, id, stream.created_at]);
+        ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, id, stream.created_at]);
     const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
     // Persist so later announces (and later processes) derive the same identity.
     await run('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS DISTINCT FROM ?', [result, id, result]);

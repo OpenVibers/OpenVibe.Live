@@ -141,6 +141,31 @@ const path = require('path');
         assert.strictEqual(broadcasts().at(-1).repeat, false, 'later-id same-second row is not a predecessor');
         assert.strictEqual(Number((await rowOf(S9)).broadcast_id), S9);
 
+        // 11. Round 4: slot identity is strict both ways. An unbound (null
+        // slot) OBS stream never matches a managed slot, in either direction;
+        // an unbound intervening stream does not break a same-slot resume.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (10, 'lee', 'Lee', ?)`, ['d'.repeat(32)]);
+        const lee = { id: 10, username: 'lee', display_name: 'Lee', subject_id: 'usr_' + 'D'.repeat(26) };
+        const leeSlot = (await db.get(`INSERT INTO managed_streams (user_id, slug, stream_key) VALUES (10, 'lee-1', ?) RETURNING id`, ['l1-' + 'x'.repeat(24)])).id;
+        const mkLee = async (slot) => (await db.get(`INSERT INTO streams (user_id, managed_stream_id, title, started_at, is_live) VALUES (10, ?, 't', ov_now(), 1) RETURNING id`, [slot])).id;
+        const A10 = await mkLee(null);
+        await liveEvents.announceGoLive(await rowOf(A10), lee);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'lee unbound first go-live is fresh');
+        await db.endStream(A10, 'heartbeat_lost');
+        const B10 = await mkLee(leeSlot);
+        await liveEvents.announceGoLive(await rowOf(B10), lee);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'slotted Studio start does not inherit an unbound recording');
+        assert.strictEqual(Number((await rowOf(B10)).broadcast_id), B10);
+        await db.endStream(B10, 'heartbeat_lost');
+        const C10 = await mkLee(null);
+        await liveEvents.announceGoLive(await rowOf(C10), lee);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'unbound start resumes only the unbound chain, not the slotted one');
+        assert.strictEqual(Number((await rowOf(C10)).broadcast_id), A10, 'unbound start does not inherit a slotted broadcast');
+        const D10 = await mkLee(leeSlot);
+        await liveEvents.announceGoLive(await rowOf(D10), lee);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'same slot resumes; intervening unbound stream does not break the chain');
+        assert.strictEqual(Number((await rowOf(D10)).broadcast_id), B10);
+
         console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
     } finally {
         delivery.message = origMessage; delivery.after = origAfter;
