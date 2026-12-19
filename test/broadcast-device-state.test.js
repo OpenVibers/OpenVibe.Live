@@ -147,6 +147,29 @@ console.warn = () => {};
     assert.ok(successor && Number(successor.lastInsertRowid) > partTwo);
     assert.strictEqual(await db.getBroadcastDevice(`s:${partTwo}`), 'tablet', 'the old part wrote before the successor appeared');
     assert.strictEqual(await db.withActiveBroadcastPart(partTwo, userId, async () => true), null, 'the superseded part is no longer the active owner');
+    // Two encoders selected the same slot at different times. Only the current
+    // RTMP part can preserve/reset its start or retire older duplicates.
+    const rtmpSlot = Number((await db.createManagedStream({ user_id: userId, channel_id: ch.id, slug: `device-rtmp-${uniq}`, title: 'RTMP slot', protocol: 'rtmp', streaming_method: 'obs', stream_key: `rtmp${uniq}`.padEnd(32, '0') })).lastInsertRowid);
+    const madeRtmp = async (title) => Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: rtmpSlot, title, protocol: 'rtmp' })).lastInsertRowid);
+    const staleRtmp = await madeRtmp('Older waiting RTMP');
+    const keeper = await madeRtmp('Newer waiting RTMP');
+    await raw.prepare("UPDATE streams SET started_at = '2026-01-01 00:00:00' WHERE id = ?").run(keeper);
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(staleRtmp, userId, rtmpSlot, { resetStart: true }), false, 'superseded live row cannot be reused');
+    assert.deepStrictEqual(await db.endOtherLiveStreamsForSlot(rtmpSlot, staleRtmp), [], 'stale cleaner cannot end the newer slot part');
+    assert.strictEqual((await db.getStreamById(keeper)).is_live, 1);
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(keeper, userId, successorSlot), false, 'slot mismatch cannot stamp the start');
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(keeper, userId, rtmpSlot), true, 'live RTMP reconnect is admitted');
+    assert.strictEqual((await db.getStreamById(keeper)).started_at, '2026-01-01 00:00:00', 'reconnect keeps its start');
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(keeper, userId, rtmpSlot, { resetStart: true }), true, 'first encoder can stamp the live waiting row');
+    assert.notStrictEqual((await db.getStreamById(keeper)).started_at, '2026-01-01 00:00:00');
+    const retired = await db.endOtherLiveStreamsForSlot(rtmpSlot, keeper);
+    assert.deepStrictEqual(retired.map(Number), [staleRtmp], 'only the older duplicate was retired');
+    await db.endStream(keeper, 'streamer');
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(keeper, userId, rtmpSlot), false, 'a deliberately ended part cannot be revived');
+    const endedRtmp = await db.getStreamById(keeper);
+    assert.strictEqual(endedRtmp.is_live, 0);
+    assert.ok(endedRtmp.ended_at);
+
     const routes = require('fs').readFileSync(require('path').join(__dirname, '../server/streaming/routes.js'), 'utf8');
     const database = require('fs').readFileSync(require('path').join(__dirname, '../server/db/database.js'), 'utf8');
     assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.withActiveBroadcastPart\(stream\.id, stream\.user_id/.test(routes), 'the broadcast-device route checks ownership and writes inside the lifecycle-serialized transaction');

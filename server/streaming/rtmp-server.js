@@ -203,12 +203,13 @@ class RTMPServer extends EventEmitter {
                 // Carrying on a broadcast (held for this key, or already recorded before a Live restart) keeps its start;
                 // a stream the Go Live page made for this encoder starts now.
                 const resuming = (held && held.streamId === streamId) || await wasFed(streamId);
-                if (resuming) {
-                    await db.withBroadcastLifecycle(resolvedUser.id, () => db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [streamId]));
-                    console.log(`[RTMP] Publisher back on stream ${streamId}: the same broadcast goes on`);
-                } else {
-                    await db.withBroadcastLifecycle(resolvedUser.id, () => db.run('UPDATE streams SET is_live = 1, started_at = ov_now() WHERE id = ?', [streamId]));
+                // wasFed can wait on Media. Recheck the original row under the lifecycle lock before
+                // binding this publisher; an intervening End or successor wins over this stale setup.
+                if (!await db.reuseRtmpStreamIfActive(streamId, resolvedUser.id, rtmpStream.managed_stream_id, { resetStart: !resuming })) {
+                    refuse();
+                    return;
                 }
+                if (resuming) console.log(`[RTMP] Publisher back on stream ${streamId}: the same broadcast goes on`);
             } else {
                 // No pre-created RTMP stream — auto-create one (direct OBS connect without Go Live page)
                 await db.ensureChannel(resolvedUser.id);

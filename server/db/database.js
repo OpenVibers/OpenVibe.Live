@@ -633,16 +633,22 @@ async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
 }
 
 /**
- * End any OTHER live session on the same managed-stream slot (keep the newest).
- * Prevents "going live twice" from leaving a stale/broken duplicate tab.
+ * Retire older duplicates only if the keeper is still this slot's active part.
+ * A delayed publisher must never end the successor that overtook it.
  * Returns the list of ended stream ids.
  */
 async function endOtherLiveStreamsForSlot(managedStreamId, keepStreamId) {
-    if (!managedStreamId) return [];
-    const rows = await all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 AND id != ?',
-        [managedStreamId, keepStreamId || 0]);
-    for (const r of rows) await endStream(r.id);
-    return rows.map(r => r.id);
+    if (!managedStreamId || !keepStreamId) return [];
+    const keeper = await get('SELECT user_id FROM streams WHERE id = ? AND managed_stream_id = ?', [keepStreamId, managedStreamId]);
+    if (!keeper) return [];
+    return (await withActiveBroadcastPart(keepStreamId, keeper.user_id, async () => {
+        const rows = await all(`SELECT older.id FROM streams older
+            JOIN streams keep ON keep.id = ? AND keep.managed_stream_id = older.managed_stream_id
+            WHERE older.user_id = ? AND older.managed_stream_id = ? AND older.is_live = 1 AND older.id < keep.id`,
+        [keepStreamId, keeper.user_id, managedStreamId]);
+        for (const r of rows) await endStream(r.id);
+        return rows.map(r => r.id);
+    })) || [];
 }
 
 // ── AI analysis helpers ──────────────────────────────────────
@@ -1790,6 +1796,16 @@ async function withActiveBroadcastPart(streamId, userId, fn) {
         if (!active) return null;
         return await fn();
     });
+}
+/** Reuse the RTMP row selected earlier only if this exact owner, slot and active part still match. */
+async function reuseRtmpStreamIfActive(streamId, userId, managedStreamId, { resetStart = false } = {}) {
+    return (await withActiveBroadcastPart(streamId, userId, async () => {
+        const changed = await run(`UPDATE streams AS s SET started_at = CASE WHEN ? THEN ov_now() ELSE s.started_at END
+            WHERE s.id = ? AND s.user_id = ? AND s.protocol = 'rtmp'
+              AND s.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND ${CURRENT_ANNOUNCE}`,
+        [resetStart, streamId, userId, managedStreamId ?? null]);
+        return changed.changes === 1;
+    })) === true;
 }
 /** Convenience active-part device write used by callers/tests; same serialization as withActiveBroadcastPart. */
 async function setBroadcastDeviceIfActive(streamId, userId, broadcastKey, device) {
@@ -4426,7 +4442,7 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
-    getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart,
+    getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,

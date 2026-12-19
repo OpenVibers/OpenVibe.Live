@@ -64,74 +64,92 @@ async function apply(event) {
         if (!slot || authorityOf(slot) !== 'openre' || !p.mirror_to_live) return { outcome: 'not_mirrored' };
         const user = await db.getUserById(slot.user_id);
         if (!user || user.is_banned) return { outcome: 'not_mirrored' };
-        // A WebRTC session (a robot's camera, a WHIP encoder) is a 'webrtc' row: the watch page joins OpenRestream's own
-        // viewer signaling for it (signalingFor below). Everything else plays as HTTP-FLV through the RTMP proxy.
-        const rowProtocol = p.protocol === 'webrtc' ? 'webrtc' : 'rtmp';
-        // A row made by the Go Live page waiting for RTMP is used, like Live's own RTMP ingest does.
-        const waiting = rowProtocol !== 'rtmp' ? null : await db.get(`SELECT s.id FROM streams s LEFT JOIN openre_sessions o ON o.stream_id = s.id
-            WHERE s.managed_stream_id = ? AND s.is_live = 1 AND s.protocol = 'rtmp' AND o.session_id IS NULL ORDER BY s.id DESC LIMIT 1`, [slot.id]);
-        let streamId;
-        let created = false;
-        if (waiting) {
-            streamId = waiting.id;
-            await db.run('UPDATE streams SET started_at = ov_now(), last_heartbeat = ov_now() WHERE id = ?', [streamId]);
-        } else {
-            const channel = await db.ensureChannel(user.id);
-            streamId = Number((await db.createStream({
-                user_id: user.id,
-                channel_id: channel && channel.id,
-                managed_stream_id: slot.id,
-                title: slot.title || `${user.display_name || user.username}'s Stream`,
-                description: slot.description || '',
-                category: slot.category || null,
-                protocol: rowProtocol,
-                is_nsfw: slot.is_nsfw ? 1 : 0,
-            })).lastInsertRowid);
-            await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ?', [streamId]);
-            created = true;
-        }
-        await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, confirmed_at, updated_at)
-            VALUES (?, ?, ?, 'live', ?, ?, ov_now(), ov_now())
-            ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, confirmed_at = ov_now(), updated_at = ov_now()`,
-        [sessionId, slot.id, streamId, revision, toSqlTime(p.started_at)]);
-        const ended = await db.endOtherLiveStreamsForSlot(slot.id, streamId);
+        // Take the lifecycle lock before selecting/writing a waiting row. The outer inbox
+        // transaction retains its row locks through dedup; reversing this order can deadlock.
+        return db.withBroadcastLifecycle(user.id, async () => {
+            const latest = await db.get('SELECT revision FROM openre_sessions WHERE session_id = ?', [sessionId]);
+            if (latest && latest.revision >= revision) return { outcome: 'stale' };
+            // A WebRTC session (a robot's camera, a WHIP encoder) is a 'webrtc' row: the watch page joins OpenRestream's own
+            // viewer signaling for it (signalingFor below). Everything else plays as HTTP-FLV through the RTMP proxy.
+            const rowProtocol = p.protocol === 'webrtc' ? 'webrtc' : 'rtmp';
+            // A row made by the Go Live page waiting for RTMP is used, like Live's own RTMP ingest does.
+            const waiting = rowProtocol !== 'rtmp' ? null : await db.get(`SELECT s.id FROM streams s LEFT JOIN openre_sessions o ON o.stream_id = s.id
+                WHERE s.managed_stream_id = ? AND s.is_live = 1 AND s.ended_at IS NULL AND s.protocol = 'rtmp' AND o.session_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
+                      AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id)
+                ORDER BY s.id DESC LIMIT 1`, [slot.id]);
+            let streamId;
+            let created = false;
+            if (waiting) {
+                const attached = await db.run(`UPDATE streams SET started_at = ov_now(), last_heartbeat = ov_now()
+                    WHERE id = ? AND user_id = ? AND managed_stream_id = ? AND is_live = 1 AND ended_at IS NULL`, [waiting.id, user.id, slot.id]);
+                if (attached.changes === 1) streamId = waiting.id;
+            }
+            if (!streamId) {
+                const channel = await db.ensureChannel(user.id);
+                streamId = Number((await db.createStream({
+                    user_id: user.id,
+                    channel_id: channel && channel.id,
+                    managed_stream_id: slot.id,
+                    title: slot.title || `${user.display_name || user.username}'s Stream`,
+                    description: slot.description || '',
+                    category: slot.category || null,
+                    protocol: rowProtocol,
+                    is_nsfw: slot.is_nsfw ? 1 : 0,
+                })).lastInsertRowid);
+                await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ?', [streamId]);
+                created = true;
+            }
+            await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, confirmed_at, updated_at)
+                VALUES (?, ?, ?, 'live', ?, ?, ov_now(), ov_now())
+                ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, confirmed_at = ov_now(), updated_at = ov_now()`,
+            [sessionId, slot.id, streamId, revision, toSqlTime(p.started_at)]);
+            const ended = await db.endOtherLiveStreamsForSlot(slot.id, streamId);
+            return {
+                outcome: created ? 'created' : 'attached',
+                after: async () => {
+                    // Only remember committed rows, and retry independently of the inbox transaction.
+                    void require('../streaming/first-media').note(streamId);
+                    for (const sid of ended) { try { require('../streaming/broadcast-server').endStream(sid); } catch { /* */ } }
+                    const stream = await db.getStreamById(streamId) || { id: streamId };
+                    try { require('../streaming/live-events').announceGoLive(stream, user); } catch { /* */ }
+                    console.log(`[OpenRestream] session ${sessionId} mirrored into stream ${streamId} (${user.username}, slot ${slot.id})`);
+                },
+            };
+        });
+    }
+
+    // ended / failed: enter the same lock before touching the mirror row when it is bound
+    // to Live. This keeps the lock order consistent with an overlapping start attachment.
+    const state = type === 'openre.session.ended' ? 'ended' : 'failed';
+    const owner = known?.stream_id ? await db.get('SELECT user_id FROM streams WHERE id = ?', [known.stream_id]) : null;
+    async function recordEnd() {
+        const latest = owner ? await db.get('SELECT * FROM openre_sessions WHERE session_id = ?', [sessionId]) : known;
+        if (latest && latest.revision >= revision) return { outcome: 'stale' };
+        const streamId = latest ? latest.stream_id : null;
+        await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, ended_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ov_now())
+            ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, revision = excluded.revision, ended_at = excluded.ended_at, updated_at = ov_now()`,
+        [sessionId, latest ? latest.managed_stream_id : slotRef(p), streamId, state, revision, toSqlTime(p.ended_at)]);
+        if (!streamId) return { outcome: 'recorded' };
+        const row = await db.getStreamById(streamId);
+        if (row && row.is_live) await db.endStream(streamId, 'ingest_ended');
         return {
-            outcome: created ? 'created' : 'attached',
+            outcome: 'ended',
             after: async () => {
-                // Only remember committed rows, and retry independently of the inbox transaction.
-                void require('../streaming/first-media').note(streamId);
-                for (const sid of ended) { try { require('../streaming/broadcast-server').endStream(sid); } catch { /* */ } }
-                const stream = await db.getStreamById(streamId) || { id: streamId };
-                try { require('../streaming/live-events').announceGoLive(stream, user); } catch { /* */ }
-                console.log(`[OpenRestream] session ${sessionId} mirrored into stream ${streamId} (${user.username}, slot ${slot.id})`);
+                // Its recording is OpenRestream's; file it under the stream for the replay (server/openre/recording-link.js).
+                await require('./recording-link').linkSession({ session_id: sessionId, stream_id: streamId }).catch(() => {});
+                try { await db.computeAndCacheStreamAnalytics(streamId); } catch { /* */ }
+                try { require('../streaming/broadcast-server').endStream(streamId); } catch { /* */ }
+                // What Live's own RTMP unpublish stops (server/index.js): the RS bridge, chat relays, AI bots.
+                try { require('../integrations/robotstreamer-service').stopForStream(streamId); } catch { /* */ }
+                try { require('../integrations/chat-relay-service').stopForStream(streamId); } catch { /* */ }
+                try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* */ }
+                console.log(`[OpenRestream] session ${sessionId} ${state}: stream ${streamId} ended`);
             },
         };
     }
-
-    // ended / failed
-    const state = type === 'openre.session.ended' ? 'ended' : 'failed';
-    const streamId = known ? known.stream_id : null;
-    await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, ended_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ov_now())
-        ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, revision = excluded.revision, ended_at = excluded.ended_at, updated_at = ov_now()`,
-    [sessionId, known ? known.managed_stream_id : slotRef(p), streamId, state, revision, toSqlTime(p.ended_at)]);
-    if (!streamId) return { outcome: 'recorded' };
-    const row = await db.getStreamById(streamId);
-    if (row && row.is_live) await db.endStream(streamId, 'ingest_ended');
-    return {
-        outcome: 'ended',
-        after: async () => {
-            // Its recording is OpenRestream's; file it under the stream for the replay (server/openre/recording-link.js).
-            await require('./recording-link').linkSession({ session_id: sessionId, stream_id: streamId }).catch(() => {});
-            try { await db.computeAndCacheStreamAnalytics(streamId); } catch { /* */ }
-            try { require('../streaming/broadcast-server').endStream(streamId); } catch { /* */ }
-            // What Live's own RTMP unpublish stops (server/index.js): the RS bridge, chat relays, AI bots.
-            try { require('../integrations/robotstreamer-service').stopForStream(streamId); } catch { /* */ }
-            try { require('../integrations/chat-relay-service').stopForStream(streamId); } catch { /* */ }
-            try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* */ }
-            console.log(`[OpenRestream] session ${sessionId} ${state}: stream ${streamId} ended`);
-        },
-    };
+    return owner ? db.withBroadcastLifecycle(owner.user_id, recordEnd) : recordEnd();
 }
 
 /** Express handler for POST /internal/openre-events (needs req.rawBody from express.json verify). */
