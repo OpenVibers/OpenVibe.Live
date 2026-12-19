@@ -26,6 +26,8 @@
         let ws = null;
         let closed = false;
         let retries = 0;
+        let reconnectTimer = null;
+        let setupGeneration = 0;
         let transport = null;
         let stopFrameWatch = () => {};
         let lastCatchUp = -Infinity; // per viewer, survives a new receive transport
@@ -77,18 +79,66 @@
             return true;
         }
 
+        function clearWaiters() {
+            for (const list of waiters.values()) for (const w of list) w.reject(new Error('viewer closed'));
+            waiters.clear();
+        }
+
+        function closeTransport() {
+            const recv = transport;
+            transport = null;
+            if (recv) recv.close();
+        }
+
+        function closeViewer() {
+            if (closed) return;
+            closed = true;
+            clearTimeout(reconnectTimer);
+            stopCatchUp();
+            if (video) video.removeEventListener('click', tapToPlay);
+            stopFrameWatch();
+            clearWaiters();
+            try { if (ws) ws.close(); } catch { /* */ }
+            try { closeTransport(); } catch { /* */ }
+        }
+
         function send(message) {
             if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
         }
 
         // Both timestamps are in THIS viewer's performance clock. A callback delivered late, an old
         // sender clock, and the jitter buffer's lifetime average are not evidence of queued pictures.
-        function watchFrames(media, recv, socket) {
+        function watchFrames(media, socket, ownsMedia) {
             stopFrameWatch();
-            if (!video.requestVideoFrameCallback || !media.getVideoTracks().length) return;
+            if (!media.getVideoTracks().length) return;
+            const recovered = () => {
+                if (!catchUp || catchUp.socket !== socket) return;
+                stopCatchUp();
+                if (!video.paused) setState('');
+            };
+            if (typeof video.requestVideoFrameCallback !== 'function') {
+                // Without frame callbacks, require decoded video data from the attached stream.
+                // Metadata, a playing audio track and the play promise alone do not prove this.
+                // The same watchdog still expires if neither event proves a picture.
+                if (!catchUp) return;
+                const pictureReady = () => {
+                    if (!ownsMedia() || !(video.readyState >= 2 && video.videoWidth > 0)) return; // HAVE_CURRENT_DATA
+                    stopFrameWatch();
+                    recovered();
+                };
+                video.addEventListener('loadeddata', pictureReady);
+                video.addEventListener('playing', pictureReady);
+                stopFrameWatch = () => {
+                    video.removeEventListener('loadeddata', pictureReady);
+                    video.removeEventListener('playing', pictureReady);
+                    stopFrameWatch = () => {};
+                };
+                return;
+            }
             let id, active = true, late = 0;
             const frame = (now, m) => {
-                if (!active || closed || recv !== transport || socket !== ws || video.srcObject !== media) return;
+                if (!active || !ownsMedia()) return;
+                recovered(); // This callback proves a frame even without WebRTC's optional receiveTime.
                 const behind = Number.isFinite(m.presentationTime) && Number.isFinite(m.receiveTime)
                     && m.receiveTime >= 0 && m.presentationTime <= now && m.presentationTime - m.receiveTime >= 2000;
                 late = behind && !video.paused && !document.hidden && !curtainUp && (!curtainEl || curtainEl.hidden)
@@ -98,8 +148,7 @@
                     stopFrameWatch();
                     // The existing peer-scoped restart discards this receiver's queue. Its new decoder
                     // starts from a keyframe; other viewers and the publisher keep running.
-                    recv.close();
-                    transport = null;
+                    closeTransport();
                     video.srcObject = null;
                     setState('Catching up to the live screen…');
                     catchUp = { connections: 0 };
@@ -117,8 +166,7 @@
             };
         }
 
-        async function setup(rtpCapabilities, producers) {
-            const socket = ws;
+        async function setup(rtpCapabilities, producers, socket, currentSetup) {
             setState('Starting playback…');
             const mod = await loadClient();
             const Device = mod.Device;
@@ -126,14 +174,15 @@
             const device = new Device();
             await device.load({ routerRtpCapabilities: rtpCapabilities });
 
-            if (closed || socket !== ws) return;
+            if (!currentSetup()) return;
             const asked = waitFor('sfu-viewer-transport-created');
             send({ type: 'sfu-viewer-create-transport' });
             const params = await asked;
-            if (closed || socket !== ws) return;
+            if (!currentSetup()) return;
             const iceServers = Array.isArray(params.iceServers) && params.iceServers.length
                 ? params.iceServers
                 : [];   // no public STUN (12-18)
+            closeTransport();
             const recv = transport = device.createRecvTransport({
                 id: params.id,
                 iceParameters: params.iceParameters,
@@ -141,41 +190,52 @@
                 dtlsParameters: params.dtlsParameters,
                 iceServers,
             });
+            const currentTransport = () => currentSetup() && recv === transport;
             recv.on('connect', ({ dtlsParameters }, callback, errback) => {
-                if (closed || socket !== ws || recv !== transport) return errback(new Error('viewer closed'));
+                if (!currentTransport()) return errback(new Error('viewer closed'));
                 const connected = waitFor('sfu-viewer-transport-connected');
                 send({ type: 'sfu-viewer-connect-transport', transportId: recv.id, dtlsParameters });
-                connected.then(() => callback()).catch(errback);
+                connected.then(() => {
+                    if (!currentTransport()) throw new Error('viewer closed');
+                    callback();
+                }).catch(errback);
             });
 
             const media = new MediaStream();
+            const ownsMedia = () => currentTransport() && video.srcObject === media;
             for (const producer of producers) {
-                if (closed || socket !== ws || recv !== transport) return;
+                if (!currentTransport()) return;
                 const consumed = waitFor('sfu-viewer-consumed');
                 send({ type: 'sfu-viewer-consume', transportId: recv.id, producerId: producer.id, rtpCapabilities: device.rtpCapabilities });
                 const info = await consumed;
-                if (closed || socket !== ws || recv !== transport) return;
+                if (!currentTransport()) return;
                 const consumer = await recv.consume({
                     id: info.id,
                     producerId: info.producerId,
                     kind: info.kind,
                     rtpParameters: info.rtpParameters,
                 });
+                if (!currentTransport()) return;
                 media.addTrack(consumer.track);
-                if (info.kind === 'video') {
-                    consumer.track.addEventListener('unmute', () => { if (video && video.paused) video.play().catch(() => {}); });
+                if (info.kind === 'video' && video) {
+                    consumer.track.addEventListener('unmute', () => {
+                        if (ownsMedia() && video.paused) video.play().catch(() => {});
+                    });
                 }
             }
-            if (video && !closed && socket === ws && recv === transport) {
+            if (video && currentTransport()) {
                 // Audio alone cannot clear a stalled-picture recovery deadline.
                 if (catchUp && !media.getVideoTracks().length) return;
-                stopCatchUp();
                 video.srcObject = media;
-                watchFrames(media, recv, socket);
+                watchFrames(media, socket, ownsMedia);
                 video.autoplay = true;
                 video.muted = true;
                 video.playsInline = true;
-                video.play().then(() => setState('')).catch(() => setState('Tap to play'));
+                video.play().then(() => {
+                    if (ownsMedia() && !catchUp) setState('');
+                }, () => {
+                    if (ownsMedia()) setState('Tap to play');
+                });
             }
         }
 
@@ -202,8 +262,12 @@
                     case 'sfu-viewer-ready':
                         retries = 0;
                         if (msg.producers && msg.producers.length) {
-                            setup(msg.rtpCapabilities, msg.producers).catch((err) => {
-                                if (closed || socket !== ws) return;
+                            const generation = ++setupGeneration;
+                            const currentSetup = () => !closed && socket === ws && socket.readyState === WebSocket.OPEN
+                                && generation === setupGeneration;
+                            stopFrameWatch();
+                            setup(msg.rtpCapabilities, msg.producers, socket, currentSetup).catch((err) => {
+                                if (!currentSetup()) return;
                                 console.warn('[AgentPlayer] setup failed:', err && err.message);
                                 setState('Reconnecting…');
                                 retryWatch(2500);
@@ -233,8 +297,7 @@
                         }
                         break;
                     case 'stream-ended':
-                        stopCatchUp();
-                        stopFrameWatch();
+                        closeViewer();
                         setState('Stream ended');
                         if (curtainEl) curtainEl.hidden = true;
                         break;
@@ -250,12 +313,11 @@
             socket.addEventListener('close', () => {
                 if (socket !== ws) return;
                 ws = null;
-                for (const list of waiters.values()) for (const w of list) w.reject(new Error('viewer closed'));
-                waiters.clear();
+                clearWaiters();
                 stopFrameWatch();
+                closeTransport();
                 if (catchUp) {
                     clearTimeout(catchUp.timer);
-                    if (transport) { transport.close(); transport = null; }
                     if (catchUp.connections >= 3) {
                         stopCatchUp(); setState('Stream not available'); return;
                     }
@@ -268,22 +330,13 @@
                 if (retries >= 8) { setState('Stream not available'); return; }
                 retries++;
                 setState('Reconnecting…');
-                setTimeout(connect, Math.min(1000 * retries, 8000));
+                reconnectTimer = setTimeout(connect, Math.min(1000 * retries, 8000));
             });
             ws.addEventListener('error', () => { /* close follows */ });
         }
 
         connect();
-        return {
-            close() {
-                closed = true;
-                stopCatchUp();
-                if (video) video.removeEventListener('click', tapToPlay);
-                stopFrameWatch();
-                try { if (ws) ws.close(); } catch { /* */ }
-                try { if (transport) transport.close(); } catch { /* */ }
-            },
-        };
+        return { close: closeViewer };
     }
 
     window.AgentPlayer = { create };
