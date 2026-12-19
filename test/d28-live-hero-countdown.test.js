@@ -99,9 +99,12 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
         },
         _swrKey: (key) => key,
         _swrRemember: (key, data) => { assert.equal(key, '/home/hero'); writes.push(data); },
-        startHeroRotation: (words) => headlines.push(words?.[0] ?? null),
-        stopHeroQuips() {},
-        startHeroQuips: (q) => calls.push(q?.[0] ?? null),
+        _mountHeroCopy() {},
+        _stopHeroView(view) { view.feature?.stop(); if (vm.runInContext('_heroView', ctx) === view) vm.runInContext('_heroView = null;', ctx); },
+        _setHeroBatchCopy(_view, words, quips, withdrawn) {
+            if (words.length || withdrawn) headlines.push(words[0] ?? null);
+            if (quips.length || withdrawn) calls.push(quips[0] ?? null);
+        },
     });
     vm.runInContext(src.slice(start, end), ctx);
     if (!delayFeature) vm.runInContext(copySource, ctx);
@@ -308,24 +311,31 @@ function fixture(origin = sharedStorage(), { delayFeature = false } = {}) {
     assert.deepEqual(beforeFeatureLeave.origin.versions(), [], 'abandoned data cannot advance the cross-tab floor');
     beforeFeatureLeave.empty();
 
-    // A fade queued by the real rotators before a reset must not put old words back.
-    const rotatorSource = src.slice(src.indexOf('const HERO_FALLBACK_QUIPS ='), src.indexOf('// ── Hero stats bar'));
-    const rotations = [], fadeCallbacks = [];
-    const elements = ['hero-quip'].map((id) => ({
-        id, textContent: '', classList: { add() {}, remove() {} },
-    }));
-    const rotatorContext = vm.createContext({
-        document: { getElementById: (id) => elements.find((el) => el.id === id) },
+    // The real motion renderer must clear even paused choices on a reset and
+    // ignore a callback queued by the previously accepted revision.
+    const rotatorSource = src.slice(src.indexOf('const HERO_AUTHORED_QUIP'), src.indexOf('// ── Hero stats bar'));
+    const rotations = [];
+    const quip = { textContent: '', animate() { return { cancel() {} }; } };
+    const context = vm.createContext({
+        document: { documentElement: { dataset: { ovMotion: 'full' } } },
+        _heroViewCurrent: () => true,
+        window: {},
         setInterval: (cb) => (rotations.push(cb), rotations.length),
         clearInterval() {},
-        setTimeout: (cb) => fadeCallbacks.push(cb),
+        quip,
     });
-    vm.runInContext(rotatorSource, rotatorContext);
-    const quips = vm.runInContext('startHeroQuips', rotatorContext);
-    quips(['old quip A', 'old quip B']);
+    vm.runInContext(rotatorSource + `
+        const track = { node: quip, values: [], interval: 5000, show(value) { quip.textContent = value; } };
+        const view = { copy: { tracks: [track], quip: track, audience: { show() {} } } };
+        _setHeroBatchCopy(view, [], ['old quip A', 'old quip B'], false);
+        document.documentElement.dataset.ovMotion = 'off';
+        _setHeroBatchCopy(view, [], ['queued quip'], false);
+        if (quip.textContent !== 'old quip A') throw new Error('Motion Off replaced the visible line');
+        _setHeroBatchCopy(view, [], ['static quip'], true);
+        document.documentElement.dataset.ovMotion = 'full';
+        _syncHeroCopy(view);
+    `, context);
     for (const go of rotations.slice()) go();
-    quips(['static quip']);
-    for (const go of fadeCallbacks) go();
-    assert.deepEqual(elements.map((el) => el.textContent), ['static quip']);
+    assert.equal(quip.textContent, 'static quip');
     console.log('D28 hero countdown: bounded recovery, versioned reset, and no stale cache/animation replay or unmounted re-arm');
 })().catch((err) => { console.error(err); process.exitCode = 1; });

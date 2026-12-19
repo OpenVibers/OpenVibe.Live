@@ -15,6 +15,15 @@ unavailable analyses retry with backoff; Live does not run its VOD/clip decoder 
 Live stream captions and sound events continue using their real-time paths. The
 `live_media_analysis_retry_total` metric counts deferred analyses by media kind.
 
+Verified VOD caption revisions are off by default. Enable `LIVE_VOD_CAPTION_REVISION=1` only
+after Media can keep normal playback's sound descriptions while serving a revision-bound track.
+With the flag on, only a small ready public single-file VOD whose Media bytes and Live clock
+are both verified uses a separate idempotent generation. Live requires AI's exact ingest
+receipt and checks the current revision again before forwarding the stamp. Joined, private,
+large, or unproved recordings still use the ordinary unstamped path. Live sound descriptions
+are not proved by the speech analysis receipt and remain unstamped.
+
+
 Until a VOD's full transcript is in, `GET /api/vods/:id` serves the captions heard while it was live (the timeline rows
 stamped with that VOD, moved into its own time) with `transcript_source: "live"`; the full pass replaces them. The full
 pass runs after the stream and waits while the machine is busy, so a part that ended minutes ago used to show no

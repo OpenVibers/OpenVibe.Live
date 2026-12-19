@@ -116,6 +116,7 @@
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
         "/js/stream-player.js",
+        "/js/dvr-markers.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"
       ]
@@ -186,7 +187,8 @@
         "/js/app-channel.js",
         "/js/viewer-deck.js",
         "/js/bench-stream-watch.js",
-        "/js/agent-cards.js"
+        "/js/agent-cards.js",
+        "/js/dvr-chat-replay.js"
       ],
       "stubs": [
         "editAboutFromTab",

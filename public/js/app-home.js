@@ -144,75 +144,109 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
-let _heroRotateTimer = null;
-function startHeroRotation(words) {
-    const el = document.getElementById('hero-rotate');
-    const generated = document.getElementById('hero-tagline-generated');
-    const authored = document.getElementById('hero-tagline-static');
-    clearInterval(_heroRotateTimer);
-    _heroRotateTimer = null;
-    if (!el || !generated || !authored) return;
-    if (!words?.length) {
-        generated.hidden = true;
-        el.textContent = '';
-        authored.classList.remove('is-standby');
-        authored.removeAttribute('aria-hidden');
-        return;
-    }
-    let i = 0;
-    el.textContent = words[i];
-    el.classList.add('visible');
-    authored.classList.add('is-standby');
-    authored.setAttribute('aria-hidden', 'true');
-    generated.hidden = false;
-    if (words.length < 2) return;
-    const timer = _heroRotateTimer = setInterval(function rotateHeroAudience() {
-        el.classList.remove('visible');
-        setTimeout(() => {
-            if (_heroRotateTimer !== timer) return;
-            i = (i + 1) % words.length;
-            el.textContent = words[i];
-            el.classList.add('visible');
-        }, 400);
-    }, 3000);
+const HERO_AUTHORED_QUIP = 'No investors. No suits. Just vibes.';
+let _heroCopyPaused = false;
+
+function _setHeroAudience(copy, phrase) {
+    if (!copy.audience.node || !copy.generated || !copy.authored) return;
+    // The authored span still reserves the first-paint height. The matching grid/visibility
+    // rules are in style.core.css as well as in the late full stylesheet.
+    copy.audience.node.textContent = phrase;
+    copy.authored.classList.toggle('is-standby', !!phrase);
+    if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
+    else copy.authored.removeAttribute('aria-hidden');
+    copy.generated.hidden = !phrase;
 }
 
-// ── Hero quip rotator (funny AI-generated slogans) ──────────────
-const HERO_FALLBACK_QUIPS = [
-    'No investors. No suits. Just vibes.',
-    'Built by openvibes, for openvibes.',
-    "Corporate streaming? We don't know her.",
-    'Open source and proud of it.',
-    'Low latency, high chaos.',
-    'The internet campfire you forgot you wanted.',
-];
-let _heroQuipIdx = 0, _heroQuipTimer = null;
-function stopHeroQuips() {
-    clearInterval(_heroQuipTimer);
-    _heroQuipTimer = null; // invalidate a fade already queued by the previous view
-    const el = document.getElementById('hero-quip');
-    if (el) {
-        if (el.textContent !== HERO_FALLBACK_QUIPS[0]) el.textContent = HERO_FALLBACK_QUIPS[0];
-        el.classList.add('visible');
+function _stopHeroCopyTimers(copy) {
+    for (const track of copy.tracks) {
+        clearInterval(track.timer);
+        track.timer = null;
+        track.animation?.cancel();
+        track.animation = null;
     }
 }
-function startHeroQuips(quips) {
-    const el = document.getElementById('hero-quip');
-    if (!el) return;
-    const list = (Array.isArray(quips) && quips.length) ? quips : HERO_FALLBACK_QUIPS;
-    _heroQuipIdx = 0;
-    if (el.textContent !== list[0]) el.textContent = list[0];
-    el.classList.add('visible');
-    if (_heroQuipTimer) clearInterval(_heroQuipTimer);
-    const timer = _heroQuipTimer = setInterval(() => {
-        el.classList.remove('visible');
-        setTimeout(() => {
-            if (_heroQuipTimer !== timer) return;
-            _heroQuipIdx = (_heroQuipIdx + 1) % list.length;
-            el.textContent = list[_heroQuipIdx];
-            el.classList.add('visible');
-        }, 400);
-    }, 5000);
+
+function _syncHeroCopy(view) {
+    const copy = view.copy;
+    _stopHeroCopyTimers(copy);
+    const motion = document.documentElement.dataset.ovMotion;
+    const calm = motion === 'reduced' || (!motion && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const stopped = _heroCopyPaused || motion === 'off';
+    for (const track of copy.tracks) {
+        if (!track.node) continue;
+        // Show the first confirmed AI text even in Off. While stopped, don't replace visible
+        // text on subsequent polls: keep the newest list queued until the person resumes.
+        if (track.next && (!stopped || !track.values.length)) {
+            track.values = track.next;
+            track.next = null;
+            track.index = Math.max(0, track.values.indexOf(track.node.textContent));
+            track.show(track.values[track.index]);
+        }
+        if (stopped || track.values.length < 2) continue;
+        const timer = track.timer = setInterval(function rotateHeroCopy() {
+            if (track.timer !== timer || !_heroViewCurrent(view) || document.hidden) return;
+            track.index = (track.index + 1) % track.values.length;
+            track.show(track.values[track.index]);
+            // There's no blank frame preceding a word change. Calm rotates half as often
+            // without fades; Off and Pause remove both clocks.
+            if (!calm) {
+                track.animation?.cancel();
+                track.animation = track.node.animate?.([{ opacity: .8 }, { opacity: track.opacity }], { duration: 180 });
+            }
+        }, track.interval * (calm ? 2 : 1));
+    }
+    if (copy.button) {
+        copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
+        copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
+    }
+}
+
+function _mountHeroCopy(view) {
+    const find = id => view.page.querySelector('#' + id);
+    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: [], index: 0 });
+    const audience = track('hero-rotate', 3000, 1);
+    const quip = track('hero-quip', 5000, .92);
+    const copy = view.copy = {
+        audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
+        authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
+    };
+    audience.show = phrase => _setHeroAudience(copy, phrase);
+    quip.show = phrase => { quip.node.textContent = phrase; };
+    copy.sync = () => _syncHeroCopy(view);
+    copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
+    copy.button?.addEventListener('click', copy.toggle);
+    window.addEventListener('ov:display', copy.sync);
+}
+
+
+// The optional revision reader owns freshness, but the main motion-aware renderer
+// owns all visible text, including resets that must clear even a paused track.
+function _setHeroBatchCopy(view, words, quips, reset) {
+    const copy = view.copy;
+    if (reset) {
+        for (const track of copy.tracks) {
+            track.values = [];
+            track.next = null;
+            track.index = 0;
+        }
+        copy.audience.show('');
+        if (copy.quip.node) copy.quip.show(quips[0] || HERO_AUTHORED_QUIP);
+    } else {
+        if (words.length) copy.audience.next = [...new Set(words)];
+        if (quips.length) copy.quip.next = [...new Set(quips)];
+    }
+    _syncHeroCopy(view);
+}
+
+function _stopHeroView(view) {
+    view.feature?.stop();
+    if (_heroView !== view) return;
+    _heroView = null;
+    const copy = view.copy;
+    window.removeEventListener('ov:display', copy.sync);
+    copy.button?.removeEventListener('click', copy.toggle);
+    _setHeroBatchCopy(view, [], [], true);
 }
 
 // ── Hero stats bar (animated count-up) ──────────────────────────
@@ -890,27 +924,16 @@ function _heroViewCurrent(view) {
         && document.getElementById('hero-slogan-timer') === view.timer;
 }
 async function loadHeroData() {
-    if (_heroView) {
-        _heroView.copy?.stop();
-        startHeroRotation();
-        stopHeroQuips();
-    }
+    if (_heroView) _stopHeroView(_heroView);
     const page = document.getElementById('page-home');
     const timer = document.getElementById('hero-slogan-timer');
-    _heroView = null;
     if (!page) return;
-    const view = _heroView = { page, timer, copy: null };
-    window.ov?.scope?.()?.onDispose?.(() => {
-        view.copy?.stop();
-        if (_heroView === view) {
-            _heroView = null;
-            startHeroRotation();
-            stopHeroQuips();
-        }
-    });
+    const view = _heroView = { page, timer, feature: null, loading: true };
+    _mountHeroCopy(view);
+    window.ov?.scope?.()?.onDispose?.(() => _stopHeroView(view));
     const connect = () => {
-        if (_heroViewCurrent(view) && typeof mountHomeSlogans === 'function') view.copy = mountHomeSlogans(view);
-        return view.copy;
+        if (_heroViewCurrent(view) && typeof mountHomeSlogans === 'function') view.feature = mountHomeSlogans(view);
+        return view.feature;
     };
     // Start the feature and the hero fetch together. Until the revision reader is ready, the
     // server's static copy remains visible, never AI text from the generic stats/media cache.
@@ -918,8 +941,8 @@ async function loadHeroData() {
         ? Promise.resolve(connect())
         : Promise.resolve(window.ov?.load?.('homeSlogans')).then(connect, () => null);
     const applyCopy = (data) => {
-        const draw = (copy) => copy?.apply(data?.slogans);
-        if (view.copy) draw(view.copy);
+        const draw = (feature) => feature?.apply(data?.slogans);
+        if (view.feature) draw(view.feature);
         else void copyReady.then(draw);
     };
     try {
@@ -933,7 +956,10 @@ async function loadHeroData() {
             },
         });
     } catch { applyCopy(null); }
-    await copyReady;
+    finally {
+        await copyReady;
+        view.loading = false;
+    }
 }
 // The hero is drawn from last visit's copy, then again when the fresh one lands (apiSWR). The collage places its cards
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,

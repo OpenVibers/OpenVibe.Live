@@ -7,7 +7,7 @@
  * all without complete proof. Title, visibility and counters never move it.
  */
 const assert = require('assert');
-const { sourceRevisionOf } = require('../server/media-proxy/source-revision');
+const { sourceRevisionOf, clipPlanOf, clipSourceRevisionOf } = require('../server/media-proxy/source-revision');
 
 const A = 'a'.repeat(64);
 const B = 'b'.repeat(64);
@@ -102,4 +102,49 @@ noStamp('a part whose Media revision is null (unverified copy): no stamp', base(
 noStamp('a primary whose Media revision is null (unverified copy): no stamp', { ...base(), content_revision: null });
 assert.match(sourceRevisionOf({ id: 7, content_revision: A, duration_seconds: 10, stream_started_at: '2026-01-01 00:00:00' }), /^[0-9a-f]{64}$/, 'a complete bare VOD still stamps');
 
-console.log('source-revision: bound to Media-issued content revisions, omitted without complete proof');
+// The clip snapshot stamp (#692 clip gating): clip id + exact presented window + the
+// verified clip object bound to the source recording's verified revision. The VOD
+// stamp alone proves nothing about a clip's window or bytes, and no complete proof
+// means no stamp.
+{
+    const { clipObjectBinding } = require('../server/media-proxy/source-revision');
+    const clip = { id: 201, vod_id: 6025, start_time: 100, end_time: 130, duration_seconds: 30, visibility: 'public', title: 'A clip' };
+    const bind = { id: 'med_' + '0'.repeat(26), content_hash: 'd'.repeat(64) };
+    const stamp = clipSourceRevisionOf(clip, bind, rev);
+    assert.match(stamp, /^[0-9a-f]{64}$/, 'a clip stamp is a sha256 hex');
+    assert.strictEqual(clipSourceRevisionOf({ ...clip }, bind, rev), stamp, 'stable for the same presented clip');
+    assert.notStrictEqual(clipSourceRevisionOf({ ...clip, id: 202 }, bind, rev), stamp, 'a different clip id moves the stamp');
+    assert.notStrictEqual(clipSourceRevisionOf({ ...clip, vod_id: 6026 }, bind, rev), stamp, 're-pointing at another source moves the stamp');
+    assert.notStrictEqual(clipSourceRevisionOf({ ...clip, start_time: 101 }, bind, rev), stamp, 'a re-trim (start) moves the stamp');
+    assert.notStrictEqual(clipSourceRevisionOf({ ...clip, end_time: 131 }, bind, rev), stamp, 'a re-trim (end) moves the stamp');
+    assert.notStrictEqual(clipSourceRevisionOf(clip, { ...bind, content_hash: 'e'.repeat(64) }, rev), stamp, 'a same-window clip replacement (new content hash) moves the stamp');
+    assert.notStrictEqual(clipSourceRevisionOf(clip, { ...bind, id: 'med_' + '1'.repeat(26) }, rev), stamp, 'a different clip object moves the stamp');
+    assert.notStrictEqual(clipSourceRevisionOf(clip, bind, 'c'.repeat(64)), stamp, 'a replaced source (new source revision) moves the stamp');
+    assert.strictEqual(clipSourceRevisionOf({ ...clip, title: 'Renamed', visibility: 'private', view_count: 99 }, bind, rev), stamp, 'title/visibility/counters never move the clip stamp');
+    assert.strictEqual(clipSourceRevisionOf({ ...clip, start_time: '100', end_time: '130' }, bind, rev), stamp, 'numeric-string window values hash as their numbers');
+    const noClipStamp = (label, c, b, st) => assert.strictEqual(clipSourceRevisionOf(c, b === undefined ? bind : b, st === undefined ? rev : st), null, label);
+    noClipStamp('no clip, no stamp', null);
+    noClipStamp('no clip id: no stamp', { ...clip, id: undefined });
+    noClipStamp('detached clip (vod_id null): no stamp', { ...clip, vod_id: null });
+    noClipStamp('windowless clip (start null): no stamp', { ...clip, start_time: null });
+    noClipStamp('blank start is unknown, never zero: no stamp', { ...clip, start_time: '' });
+    noClipStamp('boolean start is unknown: no stamp', { ...clip, start_time: true });
+    noClipStamp('inverted window: no stamp', { ...clip, start_time: 130, end_time: 100 });
+    noClipStamp('empty window: no stamp', { ...clip, start_time: 100, end_time: 100 });
+    noClipStamp('negative start: no stamp', { ...clip, start_time: -1 });
+    noClipStamp('unbound clip object (unverified/missing): no stamp', clip, null);
+    noClipStamp('missing source stamp: no stamp', clip, bind, null);
+    noClipStamp('malformed source stamp: no stamp', clip, bind, 'v1-abc');
+    assert.strictEqual(clipPlanOf({ ...clip, start_time: null }, bind), null, 'the plan itself is null without a window');
+    assert.strictEqual(clipPlanOf(clip, null), null, 'the plan itself is null without the verified object');
+    assert.match(clipPlanOf(clip, bind), /^\{/, 'a complete clip has a plan');
+    // The object binding itself: only a readiness-verified hash binds.
+    const verifiedObj = { id: bind.id, content_hash: 'D'.repeat(64), readiness: { bytes_verified: true, hash_verified: true } };
+    assert.deepStrictEqual(clipObjectBinding(verifiedObj), bind, 'a readiness-verified hash binds (case normalized)');
+    assert.strictEqual(clipObjectBinding({ ...verifiedObj, readiness: { bytes_verified: true, hash_verified: false } }), null, 'an unverified hash does not bind');
+    assert.strictEqual(clipObjectBinding({ ...verifiedObj, readiness: { bytes_verified: false, hash_verified: true } }), null, 'unverified bytes do not bind');
+    assert.strictEqual(clipObjectBinding({ ...verifiedObj, id: 'med_short' }), null, 'a malformed object id does not bind');
+    assert.strictEqual(clipObjectBinding(null), null, 'no object, no binding');
+}
+
+console.log('source-revision: bound to Media-issued content revisions, omitted without complete proof; clip stamp binds id + exact window + source revision');

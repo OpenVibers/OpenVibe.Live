@@ -86,11 +86,9 @@ function _drawSloganCopy(view, incoming) {
     // Only a confirmed AI batch supplies a generated headline. An explicit reset restores the authored
     // line even when it carries fallback audiences; leave the separate network links untouched.
     const words = sl?.ai === true ? _cleanAudiences(sl.audiences) : [];
-    if (words.length) startHeroRotation(words);
-    else if (sl?.copy_state === 'reset') startHeroRotation();
-    const quips = _heroQuips(sl);
-    if (quips.length) startHeroQuips(quips);
-    else if (sl?.copy_state === 'reset') stopHeroQuips();
+    if (sl?.ai === true || sl?.copy_state === 'reset') {
+        _setHeroBatchCopy(view, words, _heroQuips(sl), sl.copy_state === 'reset');
+    }
     startSloganCountdown(view, sl?.next_at, sl && _heroCopyRevision(sl) === null);
     return true;
 }
