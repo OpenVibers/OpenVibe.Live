@@ -49,7 +49,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
     }));
     let seq = 0;
     async function start(protocol, at) {
-        const sessionId = 'ses_01J0000000000000000000000' + 'BCDEFGHJK'[seq++];
+        const sessionId = 'ses_01J0000000000000000000000' + 'BCDEFGHJKMNPQ'[seq++];
         const out = await emit('started', sessionId, 1, {
             external_refs: [{ service: 'live', type: 'managed_stream', id: String(slot) }],
             mirror_to_live: true, protocol, started_at: new Date().toISOString(),
@@ -95,7 +95,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
     await db.endStream(fresh.id, 'heartbeat_lost');
     openre.getSession = async id => {
         assert.equal(id, fresh.sessionId);
-        return { state: 'ended', end_reason: 'end_requested', revision: 2, ended_at: new Date().toISOString() };
+        return { id, state: 'ended', end_reason: 'end_requested', revision: 2, ended_at: new Date().toISOString() };
     };
     assert.equal(await mirror.reconcileOnce(), 1);
     assert.equal((await db.getStreamById(fresh.id)).deliberate_end, 1);
@@ -109,7 +109,82 @@ const OWNER = 'usr_01J0000000000000000000000B';
     assert.equal(lines.length, 4, 'only real new broadcasts announce; not resumed parts');
     assert.equal(cards.length, 2, 'deliberate End and expiry did not create resume cards');
 
-    console.log('openre broadcast continuity: three ingest types, one broadcast, explicit End (event and reconcile), exact grace expiry');
+    // Source proof missed: the next part may play, but cannot receive an inherited or fresh ID yet.
+    await end(expired, 'ended', 'end_requested');
+    const awaiting = await start('rtmp');
+    await db.endStream(awaiting.id);  // slot replacement can stop the row before the owner outcome arrives
+    const awaitingRow = await db.getStreamById(awaiting.id);
+    assert.equal(awaitingRow.end_reason, null);
+    const originalEnd = awaitingRow.ended_at;
+    const reports = new Map();
+    openre.getSession = async id => {
+        const reply = reports.get(id);
+        if (reply instanceof Error) throw reply;
+        return { id, state: 'live', revision: 1, ...reply };
+    };
+    const beforeNotification = lines.length;
+    const beforeCards = cards.length;
+    reports.set(awaiting.sessionId, Error('temporary unavailable'));
+    assert.equal(await mirror.reconcileOnce(), 0);
+    assert.equal((await mirror.sessionForStream(awaiting.id)).state, 'detached');
+    assert.equal((await db.getStreamById(awaiting.id)).is_live, 0, 'an unproved outcome cannot revive the swept stream');
+    const pending = await start('webrtc');
+    assert.equal((await db.getStreamById(pending.id)).is_live, 1, 'playback is available while identity is deferred');
+    assert.equal((await db.getStreamById(pending.id)).broadcast_id, null);
+    assert.equal((await db.getStreamById(pending.id)).broadcast_announced_at, null);
+    assert.equal(lines.length, beforeNotification, 'no fresh announcement while the End is unknown');
+    assert.equal(cards.length, beforeCards, 'no false continuation while the End is unknown');
+
+    reports.set(awaiting.sessionId, { state: 'ending', revision: 3, end_reason: 'publisher_disconnected' });
+    assert.equal(await mirror.reconcileOnce(), 0, 'an ending snapshot is not terminal evidence');
+    assert.equal((await mirror.sessionForStream(awaiting.id)).state, 'detached');
+    assert.equal((await db.getStreamById(pending.id)).broadcast_id, null);
+
+    reports.set(awaiting.sessionId, { id: pending.sessionId, state: 'ended', revision: 4, end_reason: 'end_requested' });
+    assert.equal(await mirror.reconcileOnce(), 0, 'an answer for another session cannot close either binding');
+    assert.equal((await db.getStreamById(pending.id)).is_live, 1);
+    assert.equal((await mirror.sessionForStream(awaiting.id)).state, 'detached');
+
+    async function until(predicate) {
+        for (let attempt = 0; attempt < 150; attempt++) {
+            if (await predicate()) return;
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw new Error('current part did not announce after verified terminal outcome');
+    }
+    reports.set(awaiting.sessionId, { state: 'ended', revision: 4, end_reason: 'end_requested', ended_at: new Date().toISOString() });
+    assert.equal(await mirror.reconcileOnce(), 1, 'detached lookup retries after the first temporary failure');
+    await until(async () => Number((await db.getStreamById(pending.id)).broadcast_id) === pending.id && lines.length === beforeNotification + 1);
+    const proved = await db.getStreamById(awaiting.id);
+    assert.equal(proved.deliberate_end, 1);
+    assert.equal(proved.end_reason, 'streamer', 'late proof may fill an otherwise missing stop reason');
+    assert.deepEqual(proved.ended_at, originalEnd, 'late proof does not move the original stop');
+    assert.equal(cards.length, beforeCards, 'a real End is never presented as a recovery');
+
+    // The same uncertainty is not a permanent split: a genuine transport end still resumes once known.
+    await db.endStream(pending.id, 'heartbeat_lost');
+    reports.set(pending.sessionId, Error('temporary unavailable'));
+    assert.equal(await mirror.reconcileOnce(), 0);
+    const next = await start('jsmpeg');
+    assert.equal((await db.getStreamById(next.id)).broadcast_id, null);
+    assert.equal(lines.length, beforeNotification + 1);
+    reports.set(pending.sessionId, { state: 'failed', revision: 3, failure_reason: 'lease_expired', ended_at: new Date().toISOString() });
+    assert.equal(await mirror.reconcileOnce(), 1);
+    await until(async () => Number((await db.getStreamById(next.id)).broadcast_id) === pending.id && cards.length === beforeCards + 1);
+    assert.equal(lines.length, beforeNotification + 1, 'proof of interruption adds no second go-live announcement');
+    assert.equal((await db.getStreamById(pending.id)).deliberate_end, 0);
+    assert.equal((await emit('ended', pending.sessionId, 2, { end_reason: 'end_requested' })).outcome, 'stale');
+    assert.equal(Number((await db.getStreamById(next.id)).broadcast_id), pending.id, 'late stale outcome never rewrites an issued ID');
+
+    const obsolete = Number((await db.createStream({ user_id: 801, channel_id: channel.id, managed_stream_id: slot,
+        title: 'Ended before proof', protocol: 'rtmp' })).lastInsertRowid);
+    await db.endStream(obsolete, 'streamer');
+    await liveEvents.announceGoLive({ id: obsolete, user_id: 801 }, { username: 'continuity' }, { onlyCurrent: true });
+    const obsoleteRow = await db.getStreamById(obsolete);
+    assert.equal(obsoleteRow.broadcast_id, null, 'post-proof first attempt cannot assign to a stopped binding');
+    assert.equal(obsoleteRow.broadcast_announced_at, null);
+
+    console.log('openre broadcast continuity: three ingest types, one broadcast, explicit End (event and reconcile), exact grace expiry, offline proof retry and live-but-unannounced successor');
     await globalThis.__ovLiveTestDbClose?.();
     process.exit(0);
 })().catch(error => { console.error(error); process.exit(1); });

@@ -569,26 +569,29 @@ async function pendingBroadcastResumeIds(limit = 50, now = new Date().toISOStrin
     return (rows || []).map((r) => Number(r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
-async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
+function awaitsOpenReTerminal(part) {
+    return Boolean(part?.openre_session_id && !['ended', 'failed'].includes(part.openre_state));
+}
+
+async function streamBroadcastPredecessor(stream) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
-    // Preserve the first stored ID: once issued (SSE payload, chat live-line
-    // key), a later re-derivation must never rewrite it — a delayed End of the
-    // predecessor can change what the chain resolves to (below), and an RTMP
-    // reconnect re-announcing this stream would flip its broadcast identity.
-    if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
     // A stream joins an earlier part's broadcast when it is the FIRST stream the
     // channel created after that part's unexpected end, within the 30-minute
     // grace measured from the end. (A later simultaneous slot therefore never
     // steals the chain, and an already-joined part keeps its broadcast however
     // many other slots exist now.)
     const slot = stream.managed_stream_id == null ? null : Number(stream.managed_stream_id);
-    const prev = await get(`
-        SELECT p.id AS id, p.broadcast_id AS broadcast_id
+    return await get(`
+        SELECT p.id, p.broadcast_id, o.session_id AS openre_session_id, o.state AS openre_state, o.revision AS openre_revision
         FROM streams p
+        LEFT JOIN LATERAL (
+            SELECT session_id, state, revision FROM openre_sessions WHERE stream_id = p.id
+            ORDER BY updated_at DESC, session_id DESC LIMIT 1
+        ) o ON true
         WHERE p.user_id = ? AND p.id < ? AND p.ended_at IS NOT NULL
           AND ov_ts(p.ended_at) <= ov_ts(?) AND ov_ts(p.ended_at) > ov_ts(?) - INTERVAL '30 minutes'
-          AND NOT (p.end_reason IN ('streamer', 'staff'))
+          AND (p.end_reason NOT IN ('streamer', 'staff') OR (p.end_reason IS NULL AND o.session_id IS NOT NULL))
           AND COALESCE(p.deliberate_end, 0) <> 1
           AND p.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint)
           AND NOT EXISTS (
@@ -597,14 +600,26 @@ async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
               AND o.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
               AND ov_ts(o.created_at) >= ov_ts(p.ended_at) AND ov_ts(o.created_at) <= ov_ts(?))
         ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, id, stream.created_at]);
+}
+
+async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
+    const id = Number(stream.id), userId = Number(stream.user_id);
+    if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
+    // An issued identity never changes. Until the prior OpenRestream part has a trusted
+    // terminal outcome, recover playback without issuing an assumed identity or claiming an announcement.
+    if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
+    const prev = await streamBroadcastPredecessor(stream);
+    if (awaitsOpenReTerminal(prev)) return null;
     const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
     // Persist so later announces (and later processes) derive the same identity.
     // First stored ID wins: fill only a NULL, and answer with what the guarded
     // UPDATE itself stored (RETURNING) — a separate read after the write is a
     // second failure point that used to lose a just-saved predecessor ID.
     const current = onlyCurrent ? ' AND ' + CURRENT_ANNOUNCE : '';
-    const written = await get(`UPDATE streams AS s SET broadcast_id = ? WHERE s.id = ? AND s.broadcast_id IS NULL${current}
-        RETURNING s.broadcast_id`, [result, id]);
+    const canResume = prev ? ` AND EXISTS (SELECT 1 FROM streams p WHERE p.id = ?
+        AND COALESCE(p.deliberate_end, 0) <> 1 AND (p.end_reason IS NULL OR p.end_reason NOT IN ('streamer', 'staff')))` : '';
+    const written = await get(`UPDATE streams AS s SET broadcast_id = ? WHERE s.id = ? AND s.broadcast_id IS NULL${current}${canResume}
+        RETURNING s.broadcast_id`, prev ? [result, id, prev.id] : [result, id]);
     if (written && written.broadcast_id != null) return Number(written.broadcast_id);
     // Lost the race: another writer's ID is the stored one, and the winner lookup
     // decides. A failed lookup THROWS (never a minted identity); a missing row
@@ -4378,7 +4393,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, streamBroadcastPredecessor, awaitsOpenReTerminal, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

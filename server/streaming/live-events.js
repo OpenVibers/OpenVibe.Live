@@ -60,12 +60,12 @@ const RETRY_MS = [250, 750, 1500];
 const { setTimeout: delay } = require('node:timers/promises');
 const positiveId = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
-function announceGoLive(stream, streamer) {
+function announceGoLive(stream, streamer, { onlyCurrent = false } = {}) {
     const id = positiveId(stream && stream.id);
     if (!id) return Promise.resolve();
     const pending = announceJobs.get(id);
     if (pending) return pending.first;
-    const job = { id, stream: { ...stream, id }, streamer: streamer ? { ...streamer } : streamer, abort: new AbortController() };
+    const job = { id, stream: { ...stream, id }, streamer: streamer ? { ...streamer } : streamer, onlyCurrent, abort: new AbortController() };
     job.first = Promise.resolve().then(() => startAnnounce(job));
     announceJobs.set(id, job);
     return job.first;
@@ -92,15 +92,15 @@ function emitLive(stream, streamer, repeat, broadcastId = null) {
 
 async function startAnnounce(job) {
     const db = require('../db/database');
-    let recovering = false;
+    let recovering = false, stream = null;
     try {
-        const stream = job.stream.user_id == null ? await db.getCurrentBroadcastAnnounceStream(job.id) : job.stream;
-        if (stream && !job.abort.signal.aborted) await announceResolved(db, job, stream);
+        stream = job.onlyCurrent || job.stream.user_id == null ? await db.getCurrentBroadcastAnnounceStream(job.id) : job.stream;
+        if (stream && !job.abort.signal.aborted) await announceResolved(db, job, stream, job.onlyCurrent);
     } catch (err) {
         if (job.abort.signal.aborted) return;
-        // Recover the player without guessing a broadcast identity or taking a claim.
+        // Recover only a verified current player, without guessing a broadcast ID or taking a claim.
         console.warn('[LiveEvents] broadcast identity unresolved, recovery only:', err.message);
-        emitLive(job.stream, job.streamer, true);
+        if (!job.onlyCurrent || stream) emitLive(stream || job.stream, job.streamer, true);
         recovering = true;
         void retryAnnounce(db, job);
     } finally { if (!recovering) releaseAnnounce(job); }
