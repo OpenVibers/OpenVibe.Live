@@ -36,6 +36,8 @@ const SFU_CONNECTING_MS = 20000;
 // A viewer sent sfu-viewer-ready is counted as watching once its SFU transport is connected. If it has not connected
 // this long after the ready, the count is told again without it.
 const VIEWER_SETUP_GRACE_MS = 3000;
+// The standard player's create request times out after 10 s before it re-watches on this socket.
+const VIEWER_CREATE_LEASE_MS = 10000;
 // A studio's send transport that lost its connection: still down after this long, the viewers on it are told and the
 // studio is asked to produce again; still down after this long, it is closed with its producers, so the room holds only
 // live ones (in the week to 2026-12-17 none of the 23 such spells ever came back by itself: a median of 134 s).
@@ -740,26 +742,17 @@ class BroadcastServer extends EventEmitter {
             // ── SFU Viewer Signaling (mediasoup-client on viewer side) ──
             case 'sfu-viewer-create-transport':
                 if (client.role === 'viewer') {
-                    this._handleSfuViewerCreateTransport(ws, client).catch(err => {
-                        console.error(`[Broadcast] SFU viewer create-transport error for ${client.peerId}:`, err.message);
-                        this.safeSend(ws, { type: 'sfu-viewer-error', error: err.message });
-                    });
+                    this._runSfuViewerSetup(ws, client, 'create-transport', () => this._handleSfuViewerCreateTransport(ws, client));
                 }
                 break;
             case 'sfu-viewer-connect-transport':
                 if (client.role === 'viewer') {
-                    this._handleSfuViewerConnectTransport(ws, client, msg).catch(err => {
-                        console.error(`[Broadcast] SFU viewer connect-transport error for ${client.peerId}:`, err.message);
-                        this.safeSend(ws, { type: 'sfu-viewer-error', error: err.message });
-                    });
+                    this._runSfuViewerSetup(ws, client, 'connect-transport', () => this._handleSfuViewerConnectTransport(ws, client, msg));
                 }
                 break;
             case 'sfu-viewer-consume':
                 if (client.role === 'viewer') {
-                    this._handleSfuViewerConsume(ws, client, msg).catch(err => {
-                        console.error(`[Broadcast] SFU viewer consume error for ${client.peerId}:`, err.message);
-                        this.safeSend(ws, { type: 'sfu-viewer-error', error: err.message });
-                    });
+                    this._runSfuViewerSetup(ws, client, 'consume', () => this._handleSfuViewerConsume(ws, client, msg));
                 }
                 break;
 
@@ -885,6 +878,8 @@ class BroadcastServer extends EventEmitter {
             console.log(`[Broadcast] Viewer left without a picture: stream ${client.streamId} (${client.peerId}) — ready sent ${age} s ago, transport ${client._sfuViewerCreatedAt ? 'created' : 'not created'}, ${client._sfuViewerConnectedAt ? 'connected' : client._sfuViewerAckedAt ? 'connect accepted, never finished' : 'never connected'}, nothing consumed`);
         }
 
+        // The media worker's room can still exist after the websocket room is gone.
+        if (client.role === 'viewer') this._cleanupSfuViewerTransport(client);
         const room = this.rooms.get(client.streamId);
         if (room) {
             room._missedViewerCounts?.delete(ws);
@@ -943,9 +938,6 @@ class BroadcastServer extends EventEmitter {
             } else {
                 room.viewers.delete(client.peerId);
                 if (room._pendingWatchers) room._pendingWatchers.delete(client.peerId);
-
-                // Clean up SFU viewer transport if this was an SFU consumer
-                this._cleanupSfuViewerTransport(client);
 
                 console.log(`[Broadcast] Viewer disconnected: stream ${client.streamId} (${client.peerId})`);
             }
@@ -1091,7 +1083,9 @@ class BroadcastServer extends EventEmitter {
     /** This viewer's SFU transport, as the SFU room holds it (null when it has none). */
     _sfuViewerTransport(client) {
         if (!client._sfuViewerTransportId || !client._sfuViewerRoomId) return null;
-        return webrtcSFU.rooms?.get(client._sfuViewerRoomId)?.transports?.get(`${client.peerId}-${client._sfuViewerTransportId}`) || null;
+        const room = webrtcSFU.rooms?.get(client._sfuViewerRoomId);
+        if (client._sfuViewerRoom && room !== client._sfuViewerRoom) return null;
+        return room?.transports?.get(`${client.peerId}-${client._sfuViewerTransportId}`) || null;
     }
 
     /**
@@ -1464,6 +1458,13 @@ class BroadcastServer extends EventEmitter {
      */
     async _tryCreateSfuViewer(ws, client) {
         const roomId = `stream-${client.streamId}`;
+        // Keep a fresh create, but do not suppress ordinary re-watches after their setup times out.
+        const pending = client._sfuViewerCreating;
+        if (pending) {
+            if (pending.room === webrtcSFU.rooms?.get(roomId) &&
+                performance.now() - pending.startedAt < VIEWER_CREATE_LEASE_MS) return true;
+            this._cleanupSfuViewerTransport(client);
+        }
         if (!whipHandler.hasSfuProducers(client.streamId)) return false;
 
         // If viewer already has a DTLS-connected transport, do not tear it down.
@@ -1520,7 +1521,8 @@ class BroadcastServer extends EventEmitter {
         }
 
         // Clean up previous SFU viewer transport (e.g. on re-watch after real transport failure)
-        this._cleanupSfuViewerTransport(client);
+        // when the expired-create path above did not already do so.
+        if (!pending) this._cleanupSfuViewerTransport(client);
 
         // Get router capabilities and producer list
         const caps = await webrtcSFU.getRouterCapabilities(roomId);
@@ -1605,40 +1607,96 @@ class BroadcastServer extends EventEmitter {
         return true;
     }
 
-    async _handleSfuViewerCreateTransport(ws, client) {
-        const roomId = `stream-${client.streamId}`;
-        // A viewer consumes an existing broadcast; it must never be the reason a router is created.
-        if (!webrtcSFU.rooms || !webrtcSFU.rooms.has(roomId)) throw new Error('No live media for this stream');
-        // Clean up previous transport on re-negotiate
-        this._cleanupSfuViewerTransport(client);
+    _sfuViewerSetupCurrent(ws, client, generation) {
+        return this.clients.get(ws) === client && ws.readyState === WebSocket.OPEN &&
+            !client._sfuViewerLeaving && client._sfuViewerGeneration === generation;
+    }
 
-        const transport = await webrtcSFU.createTransport(roomId, client.peerId);
-        client._sfuViewerTransportId = transport.id;
-        client._sfuViewerRoomId = roomId;
-        client._sfuViewerConsumerIds = [];
-        client._sfuViewerHadConsumers = false;   // still setting up: a sweep that finds no consumer must leave it alone
-        client._sfuViewerCreatedAt = Date.now();
-        // Follow the real transport: the count follows what it really does, not what the viewer's connect answered.
-        const sfuTransport = this._sfuViewerTransport(client);
-        if (sfuTransport) this._followViewerTransport(ws, client, sfuTransport);
-
-        const iceServers = this._getIceServers();
-        console.log(`[Broadcast] SFU viewer transport ${transport.id} created for ${client.peerId} with ${iceServers.length} ICE server(s)`);
-        this.safeSend(ws, {
-            type: 'sfu-viewer-transport-created',
-            id: transport.id,
-            iceParameters: transport.iceParameters,
-            iceCandidates: transport.iceCandidates,
-            dtlsParameters: transport.dtlsParameters,
-            iceServers,
+    _runSfuViewerSetup(ws, client, step, start) {
+        const roomId = client._sfuViewerRoomId || `stream-${client.streamId}`;
+        const room = webrtcSFU.rooms?.get(roomId);
+        const pending = start();
+        // Create installs its generation synchronously. Re-check at the send, not only in the handler:
+        // these untagged errors can settle every in-flight request on a legacy viewer.
+        const generation = client._sfuViewerGeneration;
+        pending.catch(err => {
+            if (!this._sfuViewerSetupCurrent(ws, client, generation) || webrtcSFU.rooms?.get(roomId) !== room) return;
+            console.error(`[Broadcast] SFU viewer ${step} error for ${client.peerId}:`, err.message);
+            this.safeSend(ws, { type: 'sfu-viewer-error', error: err.message });
         });
     }
 
+    _sfuViewerOperation(ws, client, transportId) {
+        if (!transportId || client._sfuViewerTransportId !== transportId) return null;
+        const roomId = client._sfuViewerRoomId;
+        const room = webrtcSFU.rooms?.get(roomId);
+        const transport = this._sfuViewerTransport(client);
+        const generation = client._sfuViewerGeneration;
+        const current = () => this._sfuViewerSetupCurrent(ws, client, generation) &&
+            client._sfuViewerTransportId === transportId && webrtcSFU.rooms?.get(roomId) === room &&
+            this._sfuViewerTransport(client) === transport;
+        return { roomId, room, transport, current };
+    }
+
+    async _handleSfuViewerCreateTransport(ws, client) {
+        const roomId = `stream-${client.streamId}`;
+        // A viewer consumes an existing broadcast; never create or replace a router for it.
+        const room = webrtcSFU.rooms?.get(roomId);
+        if (!room) throw new Error('No live media for this stream');
+        this._cleanupSfuViewerTransport(client);
+        const generation = client._sfuViewerGeneration;
+        const current = () => this._sfuViewerSetupCurrent(ws, client, generation) && webrtcSFU.rooms.get(roomId) === room;
+        const pending = { room, startedAt: performance.now() };
+        client._sfuViewerCreating = pending;
+
+        try {
+            const transport = await webrtcSFU.createTransport(roomId, client.peerId, { viewerCurrent: current });
+            if (!transport) return;
+            // A disconnect/restart can run between the SFU registering the object and this continuation.
+            if (!current()) { transport.release(); return; }
+            if (!transport.isUsable()) {
+                transport.release();
+                throw new Error('Transport closed during viewer setup');
+            }
+            client._sfuViewerTransportId = transport.id;
+            client._sfuViewerRoomId = roomId;
+            client._sfuViewerRoom = room;
+            client._sfuViewerConsumerIds = [];
+            client._sfuViewerHadConsumers = false;   // still setting up: a sweep that finds no consumer must leave it alone
+            client._sfuViewerCreatedAt = Date.now();
+            // Follow the real transport: the count follows what it really does, not what the viewer's connect answered.
+            const sfuTransport = this._sfuViewerTransport(client);
+            if (sfuTransport) this._followViewerTransport(ws, client, sfuTransport);
+
+            const iceServers = this._getIceServers();
+            console.log(`[Broadcast] SFU viewer transport ${transport.id} created for ${client.peerId} with ${iceServers.length} ICE server(s)`);
+            this.safeSend(ws, {
+                type: 'sfu-viewer-transport-created',
+                id: transport.id,
+                iceParameters: transport.iceParameters,
+                iceCandidates: transport.iceCandidates,
+                dtlsParameters: transport.dtlsParameters,
+                iceServers,
+            });
+        } catch (err) {
+            if (current()) throw err;
+        } finally {
+            if (client._sfuViewerCreating === pending) client._sfuViewerCreating = null;
+        }
+    }
+
     async _handleSfuViewerConnectTransport(ws, client, msg) {
-        const roomId = client._sfuViewerRoomId || `stream-${client.streamId}`;
-        await webrtcSFU.connectTransport(
-            roomId, client.peerId, msg.transportId, msg.dtlsParameters
-        );
+        const op = this._sfuViewerOperation(ws, client, msg.transportId);
+        if (!op || !op.current()) return;
+        if (!op.transport || op.transport.closed) throw new Error('Transport not found');
+        try {
+            await webrtcSFU.connectTransport(op.roomId, client.peerId, msg.transportId, msg.dtlsParameters);
+        } catch (err) {
+            if (op.current()) throw err;
+            return;
+        }
+        if (!op.current()) return;
+        if (op.transport.closed) throw new Error('Transport closed during viewer setup');
         this.safeSend(ws, { type: 'sfu-viewer-transport-connected', transportId: msg.transportId });
         // This answer only says the SFU took the DTLS parameters: ICE and DTLS are still to finish, so nothing about
         // the count changes here. The transport's own state changes tell the count (see _followViewerTransport).
@@ -1647,18 +1705,33 @@ class BroadcastServer extends EventEmitter {
     }
 
     async _handleSfuViewerConsume(ws, client, msg) {
-        const roomId = client._sfuViewerRoomId || `stream-${client.streamId}`;
-        const result = await webrtcSFU.consume(
-            roomId, client.peerId, msg.transportId, msg.producerId, msg.rtpCapabilities
-        );
+        const op = this._sfuViewerOperation(ws, client, msg.transportId);
+        if (!op || !op.current()) return;
+        if (!op.room || !op.transport || op.transport.closed) throw new Error('Transport not found');
+        const viewerCurrent = () => op.current() && !op.transport.closed;
+        let result;
+        try {
+            result = await webrtcSFU.consume(
+                op.roomId, client.peerId, msg.transportId, msg.producerId, msg.rtpCapabilities, { viewerCurrent }
+            );
+        } catch (err) {
+            if (op.current()) throw err;
+            return;
+        }
+        if (!op.current()) { result?.release(); return; }
+        if (!viewerCurrent() || (result && !result.isUsable())) {
+            result?.release();
+            throw new Error('Consumer closed during viewer setup');
+        }
+        if (!result) return;
         if (!client._sfuViewerConsumerIds) client._sfuViewerConsumerIds = [];
         client._sfuViewerConsumerIds.push(result.id);
         // From here on, consumers that all vanish are a viewer left on a dead producer, not one still setting up.
         client._sfuViewerHadConsumers = true;
         client._sfuViewerEverConsumed = true;
         // A consumer made or closed changes whether this viewer is watching: follow it, and tell the count.
-        const consumer = webrtcSFU.rooms?.get(roomId)?.consumers?.get(result.id)?.consumer;
-        if (consumer) this._followViewerConsumer(ws, client, consumer);
+        const consumer = op.room.consumers.get(result.id).consumer;
+        this._followViewerConsumer(ws, client, consumer);
         this._viewerCountChanged(ws, client);
         // The curtain stays up for a viewer who arrives while it is up: their new consumer starts paused.
         try { require('./curtains').applyToConsumer(client.streamId, result.id); } catch { /* not an agent stream */ }
@@ -1859,10 +1932,13 @@ class BroadcastServer extends EventEmitter {
     }
 
     _cleanupSfuViewerTransport(client) {
+        // Invalidate pending allocations even when no transport ID has been registered yet.
+        client._sfuViewerGeneration = (client._sfuViewerGeneration || 0) + 1;
+        client._sfuViewerCreating = null;
         if (!client._sfuViewerTransportId) return;
         const roomId = client._sfuViewerRoomId || `stream-${client.streamId}`;
         // Close consumers
-        const room = webrtcSFU.rooms?.get(roomId);
+        const room = client._sfuViewerRoom || webrtcSFU.rooms?.get(roomId);
         if (room) {
             for (const cid of (client._sfuViewerConsumerIds || [])) {
                 const entry = room.consumers.get(cid);
@@ -1881,6 +1957,7 @@ class BroadcastServer extends EventEmitter {
         }
         client._sfuViewerTransportId = null;
         client._sfuViewerRoomId = null;
+        client._sfuViewerRoom = null;
         client._sfuViewerConsumerIds = null;
         client._sfuViewerHadConsumers = false;
     }
