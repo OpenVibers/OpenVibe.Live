@@ -33,6 +33,9 @@ const dvrRecapState = {
     arrivalPending: true,
     sessionKey: null,
     playerKey: null,
+    page: null,
+    departureKind: null,
+    departurePlayerKey: null,
 };
 
 /** The canonical channel identity (username, case-insensitive; never the signed-in viewer or raw URL path). */
@@ -50,6 +53,14 @@ function _dvrRecapChannelKey() {
 function _dvrRecapStorageKey() {
     const channel = _dvrRecapChannelKey();
     return channel ? `ov.dvr.lastSeen:${channel}` : null;
+}
+
+/** Whether the app is on a channel route (not Home/etc.): only there may an arrival rearm the recap. */
+function _dvrRecapOnChannelRoute() {
+    if (dvrRecapState.page) return dvrRecapState.page === 'channel';
+    if (typeof currentPage !== 'undefined' && currentPage) return currentPage === 'channel';
+    if (typeof location !== 'undefined' && location) return /^\/@[^/]+(?:\/|$)/.test(String(location.pathname || ''));
+    return false;
 }
 
 /**
@@ -220,12 +231,31 @@ function _dvrRecapReturnLive(playerKey) {
 }
 
 /** Record a real departure once, against the verified server clock and canonical channel; never overwrite away. */
-function _dvrRecapRecordDeparture() {
+function _dvrRecapRecordDeparture(kind = 'route') {
     if (dvrRecapState.away) return false;
+    const departingKey = dvrRecapState.playerKey || _dvrRecapPlayerKey();
     dvrRecapState.away = true;
+    dvrRecapState.departureKind = kind;
+    dvrRecapState.departurePlayerKey = departingKey || null;
     dvrRecapState.arrivalPending = false;
     _dvrRecapHide(false);
     return _dvrRecapSaveLast();
+}
+
+/** A route departure waits for the departed mini-player to go away (a new player session) before rearming. */
+function _dvrRecapCanRearm() {
+    if (!dvrRecapState.away || dvrRecapState.departureKind !== 'route') return true;
+    const key = _dvrRecapPlayerKey();
+    return !key || key !== dvrRecapState.departurePlayerKey;
+}
+
+function _dvrRecapRearm() {
+    if (!_dvrRecapCanRearm()) return false;
+    dvrRecapState.away = false;
+    dvrRecapState.departureKind = null;
+    dvrRecapState.departurePlayerKey = null;
+    dvrRecapState.arrivalPending = true;
+    return true;
 }
 
 function _dvrRecapSkip() {
@@ -324,6 +354,10 @@ function _dvrRecapRefreshMarkers() {
 function _dvrRecapCheck() {
     if (typeof dvrState === 'undefined' || !dvrState || !dvrState.active || dvrRecapState.playing) return false;
     if (typeof document !== 'undefined' && document && document.hidden) return false;
+    if (!_dvrRecapOnChannelRoute()) {
+        if (dvrRecapState.panel && !dvrRecapState.panel.hidden) _dvrRecapHide(false);
+        return false;
+    }
     if (dvrRecapState.panel && !dvrRecapState.panel.hidden) {
         if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey) _dvrRecapHide(false);
         else return true;
@@ -350,8 +384,9 @@ function _dvrRecapInit() {
     if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
         window.addEventListener('ov-live:dvr-before-reset', () => {
             const hidden = typeof document !== 'undefined' && document && document.hidden;
-            if (!hidden && !dvrRecapState.away && typeof dvrState !== 'undefined' && dvrState && dvrState.active) {
-                _dvrRecapRecordDeparture();
+            const oldDeparturePlayer = dvrRecapState.departurePlayerKey && _dvrRecapPlayerKey() === dvrRecapState.departurePlayerKey;
+            if (!hidden && !dvrRecapState.away && !oldDeparturePlayer && typeof dvrState !== 'undefined' && dvrState && dvrState.active) {
+                _dvrRecapRecordDeparture('route');
             } else if (dvrRecapState.playing || (dvrRecapState.panel && !dvrRecapState.panel.hidden)) {
                 _dvrRecapHide(false);
             }
@@ -360,20 +395,23 @@ function _dvrRecapInit() {
             _dvrRecapEnsurePanel();
             if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey && !dvrRecapState.playing) _dvrRecapHide(false);
             const visible = !(typeof document !== 'undefined' && document && document.hidden);
-            if (dvrRecapState.away && visible) {
-                dvrRecapState.away = false;
-                dvrRecapState.arrivalPending = true;
+            // A poll from the mini player on Home must never clear the departure; only the channel route rearms,
+            // and a route departure waits for a new player session (the departed mini player must be torn down).
+            if (!visible || !_dvrRecapOnChannelRoute()) return;
+            if (dvrRecapState.away) {
+                if (!_dvrRecapRearm()) return;
                 _dvrRecapRefreshMarkers();
             }
             if (dvrRecapState.arrivalPending) _dvrRecapCheck();
         });
         window.addEventListener('pagehide', () => {
             if (typeof document !== 'undefined' && document && document.hidden) return; // keep the departure checkpoint
-            _dvrRecapRecordDeparture();
+            _dvrRecapRecordDeparture('hidden');
         });
         window.addEventListener('pageshow', (e) => {
             if (!e || !e.persisted) return;
-            dvrRecapState.away = false;
+            if (!_dvrRecapOnChannelRoute() || (typeof document !== 'undefined' && document && document.hidden)) return;
+            if (!_dvrRecapRearm()) return;
             dvrRecapState.arrivalPending = true;
             _dvrRecapEnsurePanel();
             _dvrRecapRefreshMarkers();
@@ -383,10 +421,11 @@ function _dvrRecapInit() {
     if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
-                if (!dvrRecapState.away) _dvrRecapRecordDeparture();
+                if (!dvrRecapState.away) _dvrRecapRecordDeparture('hidden');
                 return;
             }
-            dvrRecapState.away = false;
+            if (!_dvrRecapOnChannelRoute()) return;
+            if (!_dvrRecapRearm()) return;
             dvrRecapState.arrivalPending = true;
             _dvrRecapEnsurePanel();
             _dvrRecapRefreshMarkers();
@@ -394,23 +433,29 @@ function _dvrRecapInit() {
         });
         document.addEventListener('ov:page', (e) => {
             const info = e && e.detail ? e.detail : {};
+            if (info.page) dvrRecapState.page = String(info.page);
             const hidden = !!(document && document.hidden);
             if (info.page === 'channel') {
                 if (!hidden && (dvrRecapState.away || info.changed)) {
-                    dvrRecapState.away = false;
-                    dvrRecapState.arrivalPending = true;
+                    // The old mini-player may still be running while Back renders the channel: keep the recorded
+                    // departure until the new player session tears it down and becomes ready.
+                    if (!_dvrRecapRearm()) return;
                     _dvrRecapEnsurePanel();
                     _dvrRecapRefreshMarkers();
                     _dvrRecapCheck();
                 }
             } else if (info.changed && !hidden && typeof dvrState !== 'undefined' && dvrState && dvrState.active) {
-                _dvrRecapRecordDeparture();
+                _dvrRecapRecordDeparture('route');
             }
         });
     }
     if (typeof setInterval === 'function') {
         dvrRecapState.interval = setInterval(() => {
             if (typeof document !== 'undefined' && document && document.hidden) return;
+            if (!_dvrRecapOnChannelRoute()) {
+                if (!dvrRecapState.away && (dvrRecapState.playing || (dvrRecapState.panel && !dvrRecapState.panel.hidden))) _dvrRecapHide(false);
+                return;
+            }
             if (dvrRecapState.playing) {
                 const bound = dvrRecapState.playerKey;
                 if (bound && _dvrRecapPlayerKey() !== bound) {

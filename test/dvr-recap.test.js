@@ -298,6 +298,53 @@ assert.deepStrictEqual(goCalls, [150], 'the cancelled queued seek does not run')
     api._dvrRecapHide(false);
 }
 
+// Home -> off-route DVR-ready poll from the mini player -> mini-player teardown -> Back: the departure is preserved
+// through the off-route poll and teardown, and Back offers the highlights missed since the real departure.
+{
+    storage.clear();
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true });
+    ctx.currentChannelUsername = 'Alex';
+    ctx.location.pathname = '/@Alex';
+    api.dvrRecapState.page = 'channel';
+    api._dvrRecapHide(false);
+    api.dvrRecapState.away = false;
+    api.dvrRecapState.arrivalPending = false;
+    nowMs = start + 300 * 1000;
+    fire('doc', 'ov:page', { detail: { page: 'home', changed: true } });
+    assert.strictEqual(api.dvrRecapState.away, true, 'leaving for Home records the departure');
+    assert.strictEqual(api._dvrRecapLoadLast(), Math.round(nowMs), 'the departure checkpoint is the verified clock');
+    const homeDeparture = api._dvrRecapLoadLast();
+    // Mini player still running on Home: its DVR-ready poll must not clear away or rearm on the off-channel route.
+    nowMs += 60 * 1000;
+    fire('win', 'ov-live:dvr-ready');
+    assert.strictEqual(api.dvrRecapState.away, true, 'an off-route DVR-ready poll keeps the departure away state');
+    assert.strictEqual(api.dvrRecapState.arrivalPending, false, 'the off-route poll does not rearm the recap');
+    assert.strictEqual(api._dvrRecapLoadLast(), homeDeparture, 'the off-route poll keeps the departure checkpoint');
+    // Back to the channel while the mini player is still active: the old departed player may not rearm yet.
+    nowMs += 30 * 1000;
+    fire('doc', 'ov:page', { detail: { page: 'channel', changed: true } });
+    assert.strictEqual(api.dvrRecapState.away, true, 'Back keeps the departure while the old mini player is still active');
+    assert.strictEqual(api.dvrRecapState.arrivalPending, false, 'the old mini-player session does not rearm');
+    assert.strictEqual(api._dvrRecapLoadLast(), homeDeparture, 'Back does not overwrite the departure checkpoint');
+    // The old mini player is torn down after Back: its reset must preserve the departure checkpoint too.
+    fire('win', 'ov-live:dvr-before-reset');
+    assert.strictEqual(api.dvrRecapState.away, true);
+    assert.strictEqual(api._dvrRecapLoadLast(), homeDeparture, 'mini-player teardown preserves the departure checkpoint');
+    dvrState.active = false; dvrState.streamStartTime = 0; dvrState.isLive = true; dvrState.serverNow = null; dvrState.markers = null;
+    nowMs += 30 * 1000;
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 2, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true });
+    fire('win', 'ov-live:dvr-ready');
+    assert.strictEqual(api.dvrRecapState.away, false, 'the new channel player session rearms the recap');
+    assert.strictEqual(api.dvrRecapState.arrivalPending, false, 'the new session evaluated the arrival');
+    assert.strictEqual(panel.hidden, false, 'Back offers the recap after the off-route poll and mini teardown');
+    assert.deepStrictEqual(Array.from(api.dvrRecapState.rows, (r) => r.streamSec), [320, 360, 400], 'highlights missed since the original departure');
+    api._dvrRecapHide(false);
+}
+
 // A marker refresh on the original player returns it live instead of leaving it rewound.
 {
     storage.clear();
@@ -394,6 +441,8 @@ assert.ok(src.includes('_dvrRecapRecordDeparture') && src.includes('_dvrRecapSes
     'departures, canonical channel, verified clock and per-marker session revalidation are wired');
 assert.ok(src.includes("addEventListener('ov:page'") && src.includes("'ov-live:dvr-before-reset'") && src.includes('_dvrRecapPlayerKey'),
     'in-app channel departure/return and original-player binding are wired');
+assert.ok(src.includes('_dvrRecapOnChannelRoute') && src.includes('_dvrRecapCanRearm') && src.includes('_dvrRecapRearm'),
+    'arrival rearm is restricted to the channel route and a new player session so mini-player polls/teardown preserve the departure');
 assert.ok(src.includes('_dvrRecapReturnLive') && src.includes('_dvrRecordingReady'),
     'cleanup returns only the original player live and skips unplayable current-part markers');
 assert.ok(read('public/js/stream-player.js').includes("new CustomEvent('ov-live:dvr-before-reset')"),
