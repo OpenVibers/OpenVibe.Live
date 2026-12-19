@@ -1173,6 +1173,7 @@ function _ovViewsLivePlayer(stream) {
     try {
         const video = document.getElementById('video-element');
         if (!video || !stream || stream.id == null) return;
+        if (typeof ovViewsOptedOut === 'function' && ovViewsOptedOut()) { video.removeAttribute('data-ov-view'); return; }
         const streamId = String(stream.id);
         video.setAttribute('data-ov-view', `live:stream:${streamId}`);
         let tries = 0;

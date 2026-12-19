@@ -589,6 +589,7 @@
         const inferred = s.ai_category && s.ai_category === s.category;
         const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
         const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';
+        const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
         st.lastData = d;
         st.el.innerHTML = `
@@ -599,6 +600,7 @@
                     <div class="hf-top">
                         <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
                         <span class="hf-viewers" title="Watching now${aiViewers > 0 ? ` · includes ${aiViewers} AI viewers` : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
+                        ${viewsBadge}
                         ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
                             <button type="button" class="hf-auto" hidden></button>
@@ -722,6 +724,15 @@
             const ai = Math.max(0, Number(s.ai_viewer_count) || 0);
             v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${total.toLocaleString()}${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
             v.title = `Watching now${ai > 0 ? ` · includes ${ai} AI viewers` : ''}`;
+        }
+        const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
+        if (viewsBadge) {
+            const badge = st.el.querySelector('.hf-top .stream-card-viewers');
+            if (badge) { if (badge.outerHTML !== viewsBadge) badge.outerHTML = viewsBadge; }
+            else {
+                const viewersEl = $('.hf-viewers');
+                if (viewersEl) viewersEl.insertAdjacentHTML('afterend', viewsBadge);
+            }
         }
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
         updateIdentity(s);

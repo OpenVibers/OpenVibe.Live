@@ -51,8 +51,9 @@ assert.ok(home.includes('ovViewsBadge(cardViews(v))') && home.includes('ovViewsB
 assert.ok(home.includes("ovViewAttr('stream', s.id)") && home.includes('ovViewsBadge(cardViews(s))'), 'home live stream cards carry their live:stream ref and public view badge');
 const feed = read('public/js/content-feed.js');
 assert.ok(feed.includes("'data-ov-view': `media:vod:${it.id}`") && feed.includes("'data-ov-view': `media:clip:${it.id}`"), 'content feed cards mark data-ov-view');
+assert.ok(feed.includes('ovViewsOptedOut()') && ch.includes('ovViewsOptedOut()') && sp.includes('ovViewsOptedOut()'), 'GPC/DNT leave every card and player unlinked from the view store');
 const app = read('public/js/app.js');
-assert.ok(app.includes('function cardViews(it)') && app.includes('function ovViewAttr(kind, id)') && app.includes('function whenOpenVibeViews(fn, tries)'));
+assert.ok(app.includes('function cardViews(it)') && app.includes('function ovViewAttr(kind, id)') && app.includes('function whenOpenVibeViews(fn, tries)') && app.includes('function ovViewsOptedOut()'));
 
 // ── Server list proxies: public counts only, owner views_real after the ownership check ──
 const vods = read('server/media-proxy/vods.js');

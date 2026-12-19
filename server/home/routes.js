@@ -22,6 +22,22 @@ const featuredChat = require('./featured-chat');
 
 const router = express.Router();
 const SLOGAN_INTERVAL_MS = 6 * 60 * 60 * 1000; // must match slogan-job INTERVAL_MS
+const VIEW_COUNTS_WAIT_MS = 150;
+/** Optional view counts: wait at most ms (plus a hair for the client timeout), then carry on without them. */
+function _boundedCounts(tasks, ms = VIEW_COUNTS_WAIT_MS) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        };
+        const timer = setTimeout(() => done([]), ms + 25);
+        Promise.all((tasks || []).map((task) => Promise.resolve(task).catch(() => null)))
+            .then((results) => done(results), () => done([]));
+    });
+}
 
 // ── Static fallback slogans (used until the AI job fills site_settings, or if AI is off) ──
 const FALLBACK_AUDIENCES = [
@@ -313,10 +329,19 @@ router.get('/featured', async (req, res) => {
         const { publicStream } = require('../web/serializers');
         const stream = publicStream(pick);
         // The featured live card's public views (the same live:stream ref as the grid and player; never real numbers).
-        try {
-            const c = (await require('../media-client').viewCounts([{ service: 'live', kind: 'stream', id: String(pick.id) }]))[`live:stream:${pick.id}`];
-            stream.counts = c ? require('../media-proxy/views-shape').publicCounts(c) : null;
-        } catch { stream.counts = null; }
+        // Optional and bounded: it never holds the card past the deadline, and a restore drill makes no Media call.
+        stream.counts = null;
+        let viewsTask = null;
+        if (!require('../drill').enabled) {
+            try {
+                const mc = require('../media-client');
+                const countsTask = mc.viewCounts([{ service: 'live', kind: 'stream', id: String(pick.id) }], { timeoutMs: VIEW_COUNTS_WAIT_MS });
+                viewsTask = _boundedCounts([countsTask], VIEW_COUNTS_WAIT_MS).then((results) => {
+                    const c = results[0] && results[0][`live:stream:${pick.id}`];
+                    stream.counts = c ? require('../media-proxy/views-shape').publicCounts(c) : null;
+                }).catch(() => { stream.counts = null; });
+            } catch { stream.counts = null; }
+        }
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
         if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
         else if (pick.protocol === 'jsmpeg') {
@@ -345,6 +370,7 @@ router.get('/featured', async (req, res) => {
         const overviewShort = String(pick.ai_overview_short || '').trim();
         const now = overviewShort ? { kind: 'overview', text: overviewShort.slice(0, 240) }
             : topic ? { kind: 'topic', text: topic.title } : null;
+        if (viewsTask) await viewsTask;
         res.json({ stream, moment, topic, now, count: live.length, index: idx, ...(current > 0 ? { current_live: currentAt >= 0 } : {}), next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
     } catch (err) {
         res.status(500).json({ error: 'featured unavailable' });

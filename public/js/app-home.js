@@ -2724,6 +2724,19 @@ function _crossfadeThumb(imgEl, newSrc) {
 function _updateLiveCard(card, s) {
     // The AI re-reads a stream as it goes, so its topics can change between refreshes.
     card.dataset.topics = _streamTopics(s).join('|');
+    // Public views refresh with the card; an unknown count never turns a badge into a zero.
+    const views = typeof cardViews === 'function' ? cardViews(s) : null;
+    if (views != null) {
+        const badgeHtml = typeof ovViewsBadge === 'function' ? ovViewsBadge(views) : '';
+        if (badgeHtml) {
+            const badge = card.querySelector('.stream-card-thumb > .stream-card-viewers');
+            if (badge) { if (badge.outerHTML !== badgeHtml) badge.outerHTML = badgeHtml; }
+            else {
+                const thumb = card.querySelector('.stream-card-thumb');
+                if (thumb) thumb.insertAdjacentHTML('beforeend', badgeHtml);
+            }
+        }
+    }
     const pill = card.querySelector('.stream-card-live');
     if (pill) {
         const n = _liveWatching(s);
