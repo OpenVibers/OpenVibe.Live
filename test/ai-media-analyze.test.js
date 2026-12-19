@@ -220,7 +220,7 @@ const server = http.createServer((req, res) => {
                 let objectVersion = 1;
                 let flipOnSource = false;
                 media.getObjectV2 = async () => ({ id: objectVersion === 1 ? 'med_proof000000000000001' : 'med_proof000000000000002' });
-                media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30 });
+                media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
                 media.signedMediaUrl = async (...a) => { if (flipOnSource) objectVersion = 2; return realSigned(...a); };
                 const regsSince = (before) => calls.slice(before).filter((c) => c && Array.isArray(c.segments));
                 for (const id of [810, 811, 812, 813, 814]) await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (?)', [id]);
@@ -260,6 +260,38 @@ const server = http.createServer((req, res) => {
                 regs = regsSince(before);
                 assert.strictEqual(regs.length, 1, 'the retry still registers the stored segments');
                 assert.ok(!('source_revision' in regs[0]), 'clock identity changed since transcription: unstamped');
+                // No valid revision on the verify read: unstamped, however good the captured proof.
+                for (const id of [815, 816]) await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (?)', [id]);
+                media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30 });
+                before = calls.length;
+                await remote.analyze('vod', { id: 815, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
+                regs = regsSince(before);
+                assert.ok(regs.length >= 1 && regs.every((r) => !('source_revision' in r)), 'verify read with no valid revision: unstamped');
+                // A replacement run that fails must not rebind the stored transcript:
+                // its captured proof is never stored, so the retry still stamps (or
+                // withholds) under the proof persisted WITH the stored words.
+                const REV_B = 'b'.repeat(64);
+                media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV_B });
+                refuseTranslate = true;
+                await remote.analyze('vod', { id: 816, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
+                refuseTranslate = false;
+                refuse = true;
+                await remote.analyze('vod', { id: 816, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV_B });
+                refuse = false;
+                await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 816");
+                refuseTranslate = true;
+                before = calls.length;
+                assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the stored-transcript retry runs');
+                regs = regsSince(before);
+                assert.ok(regs.length >= 1 && regs.every((r) => !('source_revision' in r)), 'failed replacement run did not rebind: B verify against A proof unstamped');
+                refuseTranslate = false;
+                media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, stream_id: 55, duration_seconds: 30, source_revision: REV });
+                await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = 816");
+                before = calls.length;
+                assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the owed retry runs again');
+                regs = regsSince(before);
+                assert.strictEqual(regs.length, 1, 'the retry re-registers');
+                assert.strictEqual(regs[0].source_revision, REV, 'persisted proof binds the stored transcript: stamps under its own generation');
                 media.getVod = realGetVod;
                 media.getObjectV2 = realGetObjectV2;
                 media.signedMediaUrl = realSigned;
@@ -662,7 +694,7 @@ const server = http.createServer((req, res) => {
         assert.strictEqual(down.ai_overview_short, 'Kept clip');
         assert.strictEqual(down.transcript_status, 'retry');
         assert.ok(down.transcript_next_at);
-        assert.strictEqual(remote.stats().failures, before + 2);
+        assert.strictEqual(remote.stats().failures, before + 3, 'vod 802 + clip 902 refusals, plus the failed replacement run that must not rebind vod 816');
         assert.strictEqual(localCalls, 0);
 
         delete process.env.LIVE_MEDIA_ANALYSIS;

@@ -691,6 +691,14 @@ async function setVodTranscript(vodId, transcript, segments) {
     await _ensureVodAiState(vodId);
     return await run('UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0 WHERE vod_id = ?', [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), vodId]);
 }
+/** setVodTranscript plus the captured generation proof, atomically: the proof on
+ * the row always describes the transcript on the row, so a later registration
+ * retry can never stamp one generation's words with another's revision. */
+async function setVodTranscriptWithProof(vodId, transcript, segments, proof) {
+    await _ensureVodAiState(vodId);
+    return await run('UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0, ai_proof_object_id = ?, ai_proof_clock = ?, ai_proof_revision = ? WHERE vod_id = ?',
+        [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), proof && proof.objectId ? String(proof.objectId) : null, proof && proof.clock ? String(proof.clock) : null, proof && proof.revision ? String(proof.revision) : null, vodId]);
+}
 // Resumable VOD transcription: persist finished windows so a restart continues from here.
 async function saveVodTranscriptProgress(vodId, progressSec, segments) {
     await _ensureVodAiState(vodId);
@@ -821,7 +829,7 @@ async function getMediaCaptionPublishDue(kind, limit = 2) {
     const clip = kind === 'clip';
     const table = clip ? 'clip_ai_state' : 'vod_ai_state';
     const id = clip ? 'clip_id' : 'vod_id';
-    const proofCols = clip ? ', ai_proof_attempt, ai_proof_plan, ai_proof_stamp, ai_proof_object_id, ai_transcript_generation, ai_analyzed_sha256' : '';
+    const proofCols = clip ? ', ai_proof_attempt, ai_proof_plan, ai_proof_stamp, ai_proof_object_id, ai_transcript_generation, ai_analyzed_sha256' : ', ai_proof_object_id, ai_proof_clock, ai_proof_revision';
     return await all(`SELECT ${id} AS id, ai_transcript_json, caption_publish_attempts, caption_publish_lang, transcript_attempts${proofCols} FROM ${table}
         WHERE caption_publish_next_at IS NOT NULL AND caption_publish_next_at <= ov_now() ORDER BY caption_publish_next_at ASC LIMIT ?`, [limit]);
 }
@@ -4229,7 +4237,7 @@ module.exports = {
     getStreamTagUsage,
     createStream, noteStreamMedia, endStream, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
-    setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
+    setVodAiOverview, setClipAiOverview, setVodTranscript, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
     setClipGenerationProof, setClipTranscriptWithProof,

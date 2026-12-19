@@ -246,7 +246,6 @@ const MAX_DESCRIPTION_EVENTS = 5000;   // AI's /v1/audio/descriptions events cap
 // stamp today, so their registrations stay unstamped until a producer snapshot
 // (Live #1536's detail stamp) is the thing being analysed.
 const REV_RE = /^[0-9a-f]{64}$/;
-const proofs = new Map();   // `${kind}:${id}` -> captured proof, bounded in rememberProof
 function validRevision(v) { return typeof v === 'string' && REV_RE.test(v) ? v : null; }
 function clockIdentity(kind, item) {
     if (!item) return null;
@@ -266,19 +265,12 @@ async function captureProof(kind, item) {
     const objectId = await resolveObjectId(kind, item).catch(() => null);
     return { kind, id: item && item.id, objectId: objectId || null, clock: clockIdentity(kind, item), revision: validRevision(item && item.source_revision) };
 }
-function rememberProof(proof) {
-    if (!proof || proof.id == null) return;
-    const key = `${proof.kind}:${proof.id}`;
-    proofs.delete(key);
-    proofs.set(key, proof);
-    while (proofs.size > 1000) proofs.delete(proofs.keys().next().value);
-}
 function stampFor(proof, kind, item, objectId) {
     if (!proof || !proof.revision || proof.kind !== kind || String(item && item.id) !== String(proof.id)) return {};
     if (!proof.objectId || !objectId || objectId !== proof.objectId) return {};
     if (!proof.clock || clockIdentity(kind, item) !== proof.clock) return {};
     const itemRev = validRevision(item && item.source_revision);
-    if (itemRev && itemRev !== proof.revision) return {};
+    if (!itemRev || itemRev !== proof.revision) return {};
     return { source_revision: proof.revision };
 }
 
@@ -376,10 +368,10 @@ async function publishDueRetries(kind) {
         }
         // Clip proof: the persisted generation proof, usable only while it still
         // describes the stored transcript (proof attempt == transcript generation);
-        // missing or mismatched publishes unstamped. VOD proof: the generation
-        // proof captured before the original analysis (if this process still
-        // holds it) -- the fresh dueItem is its verification read, so a source
-        // changed since transcription publishes unstamped, never re-stamped
+        // missing or mismatched publishes unstamped. VOD proof: persisted ON this
+        // row with the stored transcript (setVodTranscriptWithProof), so it always
+        // describes these words; the fresh dueItem is its verification read, so a
+        // source changed since transcription publishes unstamped, never re-stamped
         // from the refreshed metadata.
         const genKey = kind === 'clip' ? clipGenerationKey(row.id, row.ai_proof_attempt != null ? row.ai_proof_attempt : row.transcript_attempts) : null;
         const proof = kind === 'clip'
@@ -389,7 +381,7 @@ async function publishDueRetries(kind) {
                 && validAnalyzedHash(row.ai_analyzed_sha256) === planContentHash(row.ai_proof_plan)
                 ? { plan: row.ai_proof_plan, stamp: row.ai_proof_stamp, objectId: row.ai_proof_object_id }
                 : null)
-            : (proofs.get(`${kind}:${row.id}`) || null);
+            : (row.ai_proof_revision ? { kind: 'vod', id: row.id, objectId: row.ai_proof_object_id || null, clock: row.ai_proof_clock || null, revision: row.ai_proof_revision } : null);
         // Empty stored speech skips only the captions registration (22:21): descriptions
         // still owe their attempt on the same bounded retry.
         const tracksOutcome = Array.isArray(segments) && segments.length
@@ -399,7 +391,6 @@ async function publishDueRetries(kind) {
         // captions success this round must not clear the owed retry.
         const outcome = vodReadFailed ? 'retry' : tracksOutcome;
         await recordCaptionPublish(kind, row.id, outcome, row.caption_publish_lang);
-        if (outcome !== 'retry') proofs.delete(`${kind}:${row.id}`);
         if (kind === 'clip' && outcome !== 'retry') clipGenerations.delete(genKey);
         tried++;
     }
@@ -437,7 +428,6 @@ async function analyze(kind, item) {
         // Capture the generation proof BEFORE the run transcribes anything (#692):
         // verified object, byte source, clock mapping and revision as one snapshot.
         const proof = await captureProof(kind, item);
-        rememberProof(proof);
         const src = await source(kind, item);
         const mediaUrl = src && src.url;
         if (!mediaUrl) throw new Error('Media did not provide a readable URL');
@@ -504,7 +494,7 @@ async function analyze(kind, item) {
         if (out.transcript.available && !partialSpeech) {
             const hasSpeech = !!(segments.length || String(out.transcript.text || '').trim());
             if (hasSpeech || !state || !state.ai_transcript_json) {
-                if (kind === 'vod') await db.setVodTranscript(item.id, out.transcript.text || ' ', segments);
+                if (kind === 'vod') await db.setVodTranscriptWithProof(item.id, out.transcript.text || ' ', segments, proof);
                 else {
                     // Transcript + provenance in ONE attempt-guarded write: if a
                     // newer attempt owns the row by now, store nothing (superseded).
@@ -526,7 +516,6 @@ async function analyze(kind, item) {
             } catch { /* keep the empty verification item: unstamped */ }
             const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language, kind === 'clip' ? genProof : proof, kind === 'clip' ? analyzedHash : null, verifyItem);
             await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
-            if (publishOutcome !== 'retry') proofs.delete(`${kind}:${item.id}`);
             if (kind === 'clip' && publishOutcome !== 'retry') clipGenerations.delete(clipGenerationKey(item.id, attemptNo));
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {
