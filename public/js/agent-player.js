@@ -28,8 +28,12 @@
         let retries = 0;
         let device = null;
         let transport = null;
-        let pending = [];
+        let stopFrameWatch = () => {};
+        let lastCatchUp = -Infinity; // per viewer, survives a new receive transport
+        let curtainUp = false;
         let waiters = new Map();
+        const tapToPlay = () => { if (video.paused) video.play().catch(() => {}); };
+        if (video) video.addEventListener('click', tapToPlay);
 
         function waitFor(type, timeoutMs = 12000) {
             return new Promise((resolve, reject) => {
@@ -55,7 +59,42 @@
             if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
         }
 
+        // Both timestamps are in THIS viewer's performance clock. A callback delivered late, an old
+        // sender clock, and the jitter buffer's lifetime average are not evidence of queued pictures.
+        function watchFrames(media, recv, socket) {
+            stopFrameWatch();
+            if (!video.requestVideoFrameCallback || !media.getVideoTracks().length) return;
+            let id, active = true, late = 0;
+            const frame = (now, m) => {
+                if (!active || closed || recv !== transport || socket !== ws || video.srcObject !== media) return;
+                const behind = Number.isFinite(m.presentationTime) && Number.isFinite(m.receiveTime)
+                    && m.receiveTime >= 0 && m.presentationTime <= now && m.presentationTime - m.receiveTime >= 2000;
+                late = behind && !video.paused && !document.hidden && !curtainUp && (!curtainEl || curtainEl.hidden)
+                    ? late + 1 : 0;
+                if (late >= 2 && now - lastCatchUp >= 120000 && socket.readyState === WebSocket.OPEN) {
+                    lastCatchUp = now;
+                    stopFrameWatch();
+                    // The existing peer-scoped restart discards this receiver's queue. Its new decoder
+                    // starts from a keyframe; other viewers and the publisher keep running.
+                    recv.close();
+                    transport = null;
+                    video.srcObject = null;
+                    setState('Catching up to the live screen…');
+                    send({ type: 'sfu-viewer-restart' });
+                    return;
+                }
+                id = video.requestVideoFrameCallback(frame);
+            };
+            id = video.requestVideoFrameCallback(frame);
+            stopFrameWatch = () => {
+                active = false;
+                if (video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(id);
+                stopFrameWatch = () => {};
+            };
+        }
+
         async function setup(rtpCapabilities, producers) {
+            const socket = ws;
             setState('Starting playback…');
             const mod = await loadClient();
             const Device = mod.Device;
@@ -69,25 +108,25 @@
             const iceServers = Array.isArray(params.iceServers) && params.iceServers.length
                 ? params.iceServers
                 : [];   // no public STUN (12-18)
-            transport = device.createRecvTransport({
+            const recv = transport = device.createRecvTransport({
                 id: params.id,
                 iceParameters: params.iceParameters,
                 iceCandidates: params.iceCandidates,
                 dtlsParameters: params.dtlsParameters,
                 iceServers,
             });
-            transport.on('connect', ({ dtlsParameters }, callback, errback) => {
+            recv.on('connect', ({ dtlsParameters }, callback, errback) => {
                 const connected = waitFor('sfu-viewer-transport-connected');
-                send({ type: 'sfu-viewer-connect-transport', transportId: transport.id, dtlsParameters });
+                send({ type: 'sfu-viewer-connect-transport', transportId: recv.id, dtlsParameters });
                 connected.then(() => callback()).catch(errback);
             });
 
             const media = new MediaStream();
             for (const producer of producers) {
                 const consumed = waitFor('sfu-viewer-consumed');
-                send({ type: 'sfu-viewer-consume', transportId: transport.id, producerId: producer.id, rtpCapabilities: device.rtpCapabilities });
+                send({ type: 'sfu-viewer-consume', transportId: recv.id, producerId: producer.id, rtpCapabilities: device.rtpCapabilities });
                 const info = await consumed;
-                const consumer = await transport.consume({
+                const consumer = await recv.consume({
                     id: info.id,
                     producerId: info.producerId,
                     kind: info.kind,
@@ -98,13 +137,13 @@
                     consumer.track.addEventListener('unmute', () => { if (video && video.paused) video.play().catch(() => {}); });
                 }
             }
-            if (video) {
+            if (video && !closed && socket === ws && recv === transport) {
                 video.srcObject = media;
+                watchFrames(media, recv, socket);
                 video.autoplay = true;
                 video.muted = true;
                 video.playsInline = true;
                 video.play().then(() => setState('')).catch(() => setState('Tap to play'));
-                video.addEventListener('click', () => { if (video.paused) video.play().catch(() => {}); });
             }
         }
 
@@ -140,6 +179,7 @@
                         setState('Waiting for video…');
                         break;
                     case 'curtain':
+                        curtainUp = !!msg.up;
                         if (curtainEl) curtainEl.hidden = !msg.up;
                         break;
                     case 'viewer-count':
@@ -150,6 +190,7 @@
                         }
                         break;
                     case 'stream-ended':
+                        stopFrameWatch();
                         setState('Stream ended');
                         if (curtainEl) curtainEl.hidden = true;
                         break;
@@ -162,6 +203,7 @@
                 }
             });
             ws.addEventListener('close', () => {
+                stopFrameWatch();
                 if (closed) return;
                 if (retries >= 8) { setState('Stream not available'); return; }
                 retries++;
@@ -175,6 +217,8 @@
         return {
             close() {
                 closed = true;
+                if (video) video.removeEventListener('click', tapToPlay);
+                stopFrameWatch();
                 try { if (ws) ws.close(); } catch { /* */ }
                 try { if (transport) transport.close(); } catch { /* */ }
             },
