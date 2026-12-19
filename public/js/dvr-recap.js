@@ -8,9 +8,10 @@
  * It reads only the verified marker rows dvr-markers.js already bound to the current recording part/revision
  * (`_dvrMarkerRows(_dvrModel())`), records departures against the verified server clock under the canonical channel
  * name, and uses the existing verified seek resolver (`_dvrGo`) so it never lands in a gap, the pending tail or another
- * part. Leaving a hidden tab never overwrites the departure checkpoint, uninterrupted viewing never offers a recap,
- * each replayed marker is revalidated against the current session/part before seeking, and Skip dismisses in place
- * while live instead of restarting the live player.
+ * part. Leaving a hidden tab or the channel via in-app navigation never overwrites the departure checkpoint,
+ * uninterrupted viewing never offers a recap, each replayed marker is revalidated against the current session/part
+ * before seeking, unplayable current-part markers are skipped instead of seeking an earlier part, and Skip / replay
+ * cleanup act only on the original player while live instead of restarting the live player.
  */
 const DVR_RECAP_LIMIT = 5;
 const DVR_RECAP_STEP_MS = 6000;
@@ -31,6 +32,7 @@ const dvrRecapState = {
     away: false,
     arrivalPending: true,
     sessionKey: null,
+    playerKey: null,
 };
 
 /** The canonical channel identity (username, case-insensitive; never the signed-in viewer or raw URL path). */
@@ -74,6 +76,21 @@ function _dvrRecapSaveLast(ms = _dvrRecapClockMs()) {
     const key = _dvrRecapStorageKey();
     if (!key || !Number.isFinite(ms) || ms <= 0) return false;
     try { localStorage.setItem(key, String(Math.round(ms))); return true; } catch { return false; }
+}
+
+/** Identity of the original live player (stream session), stable across marker-feed refreshes. */
+function _dvrRecapPlayerKey() {
+    const st = typeof dvrState !== 'undefined' && dvrState ? dvrState : null;
+    if (!st || !st.active) return '';
+    const channel = _dvrRecapChannelKey();
+    if (!channel) return '';
+    return JSON.stringify([
+        channel,
+        st.streamId == null ? '' : String(st.streamId),
+        Number(st.streamStartTime) || 0,
+        st.epoch == null ? '' : String(st.epoch),
+        st.playerGen == null ? '' : String(st.playerGen),
+    ]);
 }
 
 /** Identity of the current DVR session/recording part; queued recap seeks are abandoned when it changes. */
@@ -166,16 +183,19 @@ function _dvrRecapHide(save = false) {
     _dvrRecapCancel(save);
     dvrRecapState.rows = [];
     dvrRecapState.sessionKey = null;
+    dvrRecapState.playerKey = null;
     if (dvrRecapState.panel) dvrRecapState.panel.hidden = true;
 }
 
 function _dvrRecapShow(rows) {
     if (!Array.isArray(rows) || !rows.length) return false;
     const session = _dvrRecapSessionKey();
-    if (!session) return false;
+    const player = _dvrRecapPlayerKey();
+    if (!session || !player) return false;
     const panel = _dvrRecapEnsurePanel();
     if (!panel) return false;
     dvrRecapState.sessionKey = session;
+    dvrRecapState.playerKey = player;
     dvrRecapState.rows = rows.slice();
     dvrRecapState.step = 0;
     const secs = _dvrRecapSeconds(rows);
@@ -189,8 +209,14 @@ function _dvrRecapAtLive() {
     return !(typeof dvrState !== 'undefined' && dvrState && dvrState.isLive === false);
 }
 
-function _dvrRecapJumpLive() {
-    if (typeof jumpToLive === 'function' && !_dvrRecapAtLive()) { try { jumpToLive(); } catch { /* */ } }
+/** Return the original player to live only when the active DVR player is still that same player. */
+function _dvrRecapReturnLive(playerKey) {
+    if (!playerKey || _dvrRecapPlayerKey() !== playerKey) return false;
+    if (_dvrRecapAtLive()) return false;
+    if (typeof jumpToLive === 'function') {
+        try { jumpToLive(); return true; } catch { /* */ }
+    }
+    return false;
 }
 
 /** Record a real departure once, against the verified server clock and canonical channel; never overwrite away. */
@@ -203,9 +229,11 @@ function _dvrRecapRecordDeparture() {
 }
 
 function _dvrRecapSkip() {
-    const wasLive = _dvrRecapAtLive();
-    _dvrRecapHide(true);
-    if (!wasLive) _dvrRecapJumpLive();
+    const bound = dvrRecapState.playerKey;
+    const samePlayer = !!bound && _dvrRecapPlayerKey() === bound;
+    const wasLive = samePlayer ? _dvrRecapAtLive() : true;
+    _dvrRecapHide(samePlayer);
+    if (samePlayer && !wasLive) _dvrRecapReturnLive(bound);
 }
 
 /** Re-find a captured bound marker in the current verified rows; null when its session/part/placement changed. */
@@ -228,47 +256,60 @@ function _dvrRecapMatchRow(m, row) {
 function _dvrRecapPlay() {
     if (dvrRecapState.playing || !dvrRecapState.rows.length) return false;
     const session = _dvrRecapSessionKey();
-    if (!session || (dvrRecapState.sessionKey && dvrRecapState.sessionKey !== session)) {
+    const player = _dvrRecapPlayerKey();
+    if (!session || !player || (dvrRecapState.sessionKey && dvrRecapState.sessionKey !== session)
+        || (dvrRecapState.playerKey && dvrRecapState.playerKey !== player)) {
         _dvrRecapHide(false);
         return false;
     }
     dvrRecapState.sessionKey = session;
+    dvrRecapState.playerKey = player;
     const rows = dvrRecapState.rows.slice();
     const gen = ++dvrRecapState.gen;
     dvrRecapState.playing = true;
     dvrRecapState.step = 0;
     if (dvrRecapState.playBtn) { dvrRecapState.playBtn.disabled = true; dvrRecapState.playBtn.textContent = 'Playing…'; }
-    const cancelPlayback = () => {
+    const cancelPlayback = (returnLive = false) => {
         if (gen !== dvrRecapState.gen) return;
         dvrRecapState.playing = false;
         _dvrRecapHide(false);
+        if (returnLive) _dvrRecapReturnLive(player);
+    };
+    const finishPlayback = () => {
+        const atLive = _dvrRecapAtLive();
+        dvrRecapState.playing = false;
+        _dvrRecapHide(true);
+        if (!atLive) _dvrRecapReturnLive(player);
     };
     const advance = () => {
         if (gen !== dvrRecapState.gen || !dvrRecapState.playing) return;
-        // A stream switch or changed recording part makes the queued seek stale: cancel instead of seeking there.
-        if (_dvrRecapSessionKey() !== session) { cancelPlayback(); return; }
-        if (dvrRecapState.step >= rows.length) {
-            const atLive = _dvrRecapAtLive();
-            dvrRecapState.playing = false;
-            _dvrRecapHide(true);
-            if (!atLive) _dvrRecapJumpLive();
+        // A stream switch makes the queued seek stale and must never touch the new player.
+        if (_dvrRecapPlayerKey() !== player) { cancelPlayback(false); return; }
+        // A marker refresh or changed recording part on the same original player cancels the stale seek and
+        // returns that player live instead of leaving it rewound.
+        if (_dvrRecapSessionKey() !== session) { cancelPlayback(true); return; }
+        const m = typeof _dvrModel === 'function' ? _dvrModel() : null;
+        while (dvrRecapState.step < rows.length) {
+            const row = rows[dvrRecapState.step++];
+            const current = m ? _dvrRecapMatchRow(m, row) : null;
+            if (!current) { cancelPlayback(true); return; }
+            const r = typeof m.resolve === 'function' ? m.resolve(current.streamSec) : null;
+            if (!r || r.toLive || r.pending) { cancelPlayback(true); return; }
+            const part = r.partRef || null;
+            const vodId = part ? (part.vodId != null ? part.vodId : (part.ref && part.ref.vodId))
+                : (typeof dvrState !== 'undefined' && dvrState ? dvrState.vodId : null);
+            if (vodId != null && String(vodId) !== String(current.partVodId)) { cancelPlayback(true); return; }
+            // The current recording part is not playable yet: _dvrGo would fall back to the previous part.
+            // Skip that marker instead of seeking somewhere else.
+            if (!part && typeof _dvrRecordingReady === 'function' && !_dvrRecordingReady()) continue;
+            if (typeof _dvrGo === 'function') {
+                try { _dvrGo(m, r); } catch { /* the next marker or live still proceeds */ }
+            }
+            if (dvrRecapState.sub) dvrRecapState.sub.textContent = `Recap ${dvrRecapState.step}/${rows.length}${current.label ? ' · ' + current.label : ''}`;
+            dvrRecapState.timer = setTimeout(advance, DVR_RECAP_STEP_MS);
             return;
         }
-        const row = rows[dvrRecapState.step++];
-        const m = typeof _dvrModel === 'function' ? _dvrModel() : null;
-        const current = m ? _dvrRecapMatchRow(m, row) : null;
-        if (!current) { cancelPlayback(); return; }
-        const r = typeof m.resolve === 'function' ? m.resolve(current.streamSec) : null;
-        if (!r || r.toLive || r.pending) { cancelPlayback(); return; }
-        const part = r.partRef || null;
-        const vodId = part ? (part.vodId != null ? part.vodId : (part.ref && part.ref.vodId))
-            : (typeof dvrState !== 'undefined' && dvrState ? dvrState.vodId : null);
-        if (vodId != null && String(vodId) !== String(current.partVodId)) { cancelPlayback(); return; }
-        if (typeof _dvrGo === 'function') {
-            try { _dvrGo(m, r); } catch { /* the next marker or live still proceeds */ }
-        }
-        if (dvrRecapState.sub) dvrRecapState.sub.textContent = `Recap ${dvrRecapState.step}/${rows.length}${current.label ? ' · ' + current.label : ''}`;
-        dvrRecapState.timer = setTimeout(advance, DVR_RECAP_STEP_MS);
+        finishPlayback();
     };
     advance();
     return true;
@@ -307,9 +348,23 @@ function _dvrRecapInit() {
     dvrRecapState.inited = true;
     _dvrRecapEnsurePanel();
     if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+        window.addEventListener('ov-live:dvr-before-reset', () => {
+            const hidden = typeof document !== 'undefined' && document && document.hidden;
+            if (!hidden && !dvrRecapState.away && typeof dvrState !== 'undefined' && dvrState && dvrState.active) {
+                _dvrRecapRecordDeparture();
+            } else if (dvrRecapState.playing || (dvrRecapState.panel && !dvrRecapState.panel.hidden)) {
+                _dvrRecapHide(false);
+            }
+        });
         window.addEventListener('ov-live:dvr-ready', () => {
             _dvrRecapEnsurePanel();
-            if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey) _dvrRecapHide(false);
+            if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey && !dvrRecapState.playing) _dvrRecapHide(false);
+            const visible = !(typeof document !== 'undefined' && document && document.hidden);
+            if (dvrRecapState.away && visible) {
+                dvrRecapState.away = false;
+                dvrRecapState.arrivalPending = true;
+                _dvrRecapRefreshMarkers();
+            }
             if (dvrRecapState.arrivalPending) _dvrRecapCheck();
         });
         window.addEventListener('pagehide', () => {
@@ -337,19 +392,40 @@ function _dvrRecapInit() {
             _dvrRecapRefreshMarkers();
             _dvrRecapCheck();
         });
+        document.addEventListener('ov:page', (e) => {
+            const info = e && e.detail ? e.detail : {};
+            const hidden = !!(document && document.hidden);
+            if (info.page === 'channel') {
+                if (!hidden && (dvrRecapState.away || info.changed)) {
+                    dvrRecapState.away = false;
+                    dvrRecapState.arrivalPending = true;
+                    _dvrRecapEnsurePanel();
+                    _dvrRecapRefreshMarkers();
+                    _dvrRecapCheck();
+                }
+            } else if (info.changed && !hidden && typeof dvrState !== 'undefined' && dvrState && dvrState.active) {
+                _dvrRecapRecordDeparture();
+            }
+        });
     }
     if (typeof setInterval === 'function') {
         dvrRecapState.interval = setInterval(() => {
             if (typeof document !== 'undefined' && document && document.hidden) return;
             if (dvrRecapState.playing) {
-                if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey) {
+                const bound = dvrRecapState.playerKey;
+                if (bound && _dvrRecapPlayerKey() !== bound) {
                     dvrRecapState.playing = false;
                     _dvrRecapHide(false);
+                } else if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey) {
+                    dvrRecapState.playing = false;
+                    _dvrRecapHide(false);
+                    _dvrRecapReturnLive(bound);
                 }
                 return;
             }
             if (dvrRecapState.panel && !dvrRecapState.panel.hidden) {
-                if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey) _dvrRecapHide(false);
+                if (dvrRecapState.playerKey && _dvrRecapPlayerKey() !== dvrRecapState.playerKey) _dvrRecapHide(false);
+                else if (dvrRecapState.sessionKey && _dvrRecapSessionKey() !== dvrRecapState.sessionKey) _dvrRecapHide(false);
                 return;
             }
             if (dvrRecapState.arrivalPending) _dvrRecapCheck();

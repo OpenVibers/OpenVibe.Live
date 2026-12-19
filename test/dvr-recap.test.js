@@ -66,6 +66,8 @@ const mkRow = (streamSec) => ({
     partStartSec: 10, streamOffsetSec: 0, kind: 'highlight', label: 'marker ' + streamSec, atMs: start + streamSec * 1000,
 });
 let activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+const unplayableStreamSecs = new Set();
+let recordingReady = true;
 const dvrState = {
     active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0, serverNowAt: 0,
     markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true,
@@ -81,9 +83,12 @@ const ctx = {
     _dvrModel: () => ({
         resolve: (sec) => {
             const row = activeRows.find((r) => Math.abs(r.streamSec - sec) <= 0.25);
-            return { streamSec: sec, localSec: row ? row.localSec : sec - 10, toLive: false, pending: false, partRef: { vodId: row ? row.partVodId : 11 } };
+            const unplayable = unplayableStreamSecs.has(sec);
+            return { streamSec: sec, localSec: row ? row.localSec : sec - 10, toLive: false, pending: false,
+                partRef: unplayable ? null : { vodId: row ? row.partVodId : 11 } };
         },
     }),
+    _dvrRecordingReady: () => recordingReady,
     _dvrMarkerRows: () => activeRows.slice(),
     _dvrGo: (m, r) => { goCalls.push(r.streamSec); dvrState.isLive = false; },
     jumpToLive: () => { liveJumps++; dvrState.isLive = true; },
@@ -94,7 +99,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 vm.runInContext(src, ctx);
-vm.runInContext('this.api = { _dvrRecapCollect, _dvrRecapSeconds, _dvrRecapPlay, _dvrRecapSkip, _dvrRecapHide, _dvrRecapLoadLast, _dvrRecapSaveLast, _dvrRecapStorageKey, _dvrRecapClockMs, _dvrRecapCheck, _dvrRecapRecordDeparture, _dvrRecapSessionKey, dvrRecapState, DVR_RECAP_LIMIT, DVR_RECAP_STEP_MS, DVR_RECAP_MIN_AWAY_MS };', ctx);
+vm.runInContext('this.api = { _dvrRecapCollect, _dvrRecapSeconds, _dvrRecapPlay, _dvrRecapSkip, _dvrRecapHide, _dvrRecapLoadLast, _dvrRecapSaveLast, _dvrRecapStorageKey, _dvrRecapClockMs, _dvrRecapCheck, _dvrRecapRecordDeparture, _dvrRecapSessionKey, _dvrRecapPlayerKey, dvrRecapState, DVR_RECAP_LIMIT, DVR_RECAP_STEP_MS, DVR_RECAP_MIN_AWAY_MS };', ctx);
 const api = ctx.api;
 const panel = box.children.find((c) => c.id === 'dvr-recap');
 assert.ok(panel, 'init creates the recap panel');
@@ -262,6 +267,121 @@ assert.strictEqual(api.dvrRecapState.playing, false, 'Skip cancels the replay ti
 queued.fn();
 assert.deepStrictEqual(goCalls, [150], 'the cancelled queued seek does not run');
 
+// In-app Home and Back: destroyDVR signals before the session resets, the departure is recorded, and the channel
+// page arrival rearms the recap so Back offers the missed highlights under the same canonical channel.
+{
+    storage.clear();
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true });
+    ctx.currentChannelUsername = 'Alex';
+    api._dvrRecapHide(false);
+    api.dvrRecapState.away = false;
+    api.dvrRecapState.arrivalPending = false;
+    nowMs = start + 300 * 1000;
+    fire('win', 'ov-live:dvr-before-reset');
+    assert.strictEqual(api.dvrRecapState.away, true, 'leaving the channel in-app records a departure');
+    assert.strictEqual(api._dvrRecapLoadLast(), Math.round(nowMs), 'the in-app departure uses the verified clock');
+    const homeDeparture = api._dvrRecapLoadLast();
+    dvrState.active = false; dvrState.streamStartTime = 0; dvrState.isLive = true; dvrState.serverNow = null; dvrState.markers = null;
+    fire('doc', 'ov:page', { detail: { page: 'home', changed: true } });
+    assert.strictEqual(api._dvrRecapLoadLast(), homeDeparture, 'Home does not overwrite the departure checkpoint');
+    nowMs += 120 * 1000;
+    fire('doc', 'ov:page', { detail: { page: 'channel', changed: true } });
+    assert.strictEqual(api.dvrRecapState.arrivalPending, true, 'Back to the channel rearms the arrival check');
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 2, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true });
+    fire('win', 'ov-live:dvr-ready');
+    assert.strictEqual(panel.hidden, false, 'Back after 30 s+ offers the recap again');
+    assert.deepStrictEqual(Array.from(api.dvrRecapState.rows, (r) => r.streamSec), [320, 360, 400], 'missed highlights since the in-app departure');
+    api._dvrRecapHide(false);
+}
+
+// A marker refresh on the original player returns it live instead of leaving it rewound.
+{
+    storage.clear();
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true });
+    nowMs = start + 420 * 1000;
+    goCalls = []; liveJumps = 0; timers = [];
+    api._dvrRecapHide(false);
+    api.dvrRecapState.rows = missed.slice(0, 2);
+    api._dvrRecapPlay();
+    assert.strictEqual(dvrState.isLive, false, 'the first marker rewound the original player');
+    dvrState.markerRevision = 2;
+    activeRows = activeRows.map((r) => ({ ...r, revision: 2 }));
+    dvrState.markers = activeRows;
+    tick();
+    assert.strictEqual(liveJumps, 1, 'the marker refresh returns the original player live');
+    assert.strictEqual(dvrState.isLive, true);
+    assert.strictEqual(api.dvrRecapState.playing, false, 'the stale queued step is cancelled');
+    timers[0].fn();
+    assert.deepStrictEqual(goCalls, [150], 'no stale seek runs after the marker refresh');
+
+    // The timer callback path does the same when the interval did not notice first.
+    dvrState.markerRevision = 1;
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    dvrState.markers = activeRows;
+    dvrState.isLive = true; goCalls = []; liveJumps = 0; timers = [];
+    api._dvrRecapHide(false);
+    api.dvrRecapState.rows = missed.slice(0, 2);
+    api._dvrRecapPlay();
+    dvrState.markerRevision = 3;
+    activeRows = activeRows.map((r) => ({ ...r, revision: 3 }));
+    dvrState.markers = activeRows;
+    timers[0].fn();
+    assert.strictEqual(liveJumps, 1, 'the queued replay step also restores the original player live');
+    assert.strictEqual(dvrState.isLive, true);
+    assert.strictEqual(api.dvrRecapState.playing, false);
+    assert.deepStrictEqual(goCalls, [150], 'the stale step did not seek');
+}
+
+// A stale Skip from the original stream never jumps a different stream live or overwrites its checkpoint.
+{
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true });
+    nowMs = start + 420 * 1000;
+    storage.set('ov.dvr.lastSeen:alex', '123456');
+    goCalls = []; liveJumps = 0; timers = [];
+    api._dvrRecapHide(false);
+    api.dvrRecapState.rows = missed.slice(0, 2);
+    api._dvrRecapPlay();
+    dvrState.streamId = 's2'; dvrState.epoch = 2; dvrState.isLive = false; // another stream, rewound
+    const before = api._dvrRecapLoadLast();
+    api._dvrRecapSkip();
+    assert.strictEqual(liveJumps, 0, 'a stale Skip does not jump the different stream live');
+    assert.strictEqual(dvrState.isLive, false, 'the different stream stays as it was');
+    assert.strictEqual(api._dvrRecapLoadLast(), before, 'a stale Skip does not save the new channel checkpoint');
+    assert.strictEqual(panel.hidden, true, 'the stale panel closes');
+}
+
+// A marker in the current recording part that is not playable yet is skipped, not sent through the general seek
+// (which would fall back to the previous part).
+{
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true });
+    nowMs = start + 420 * 1000;
+    goCalls = []; liveJumps = 0; timers = [];
+    unplayableStreamSecs.clear();
+    unplayableStreamSecs.add(200);
+    recordingReady = false;
+    api._dvrRecapHide(false);
+    api.dvrRecapState.rows = missed.slice(0, 3);
+    assert.strictEqual(api._dvrRecapPlay(), true);
+    assert.deepStrictEqual(goCalls, [150]);
+    timers[0].fn();
+    assert.deepStrictEqual(goCalls, [150, 250], 'the unplayable current-part marker 200 is skipped and the next playable marker plays');
+    assert.strictEqual(api.dvrRecapState.playing, true);
+    timers[1].fn();
+    assert.strictEqual(liveJumps, 1, 'the recap ends at live after the playable marker');
+    unplayableStreamSecs.clear();
+    recordingReady = true;
+}
+
 // Wiring: channel feature loads the module and its overlay CSS exists.
 const features = JSON.parse(read('public/features.json')).features;
 assert.ok(features.channel.js.includes('/js/dvr-recap.js'), 'channel loads the return recap module');
@@ -272,5 +392,11 @@ assert.ok(src.includes('ov-live:dvr-ready') && src.includes("addEventListener('v
     'recap checks on DVR readiness and real departures/return');
 assert.ok(src.includes('_dvrRecapRecordDeparture') && src.includes('_dvrRecapSessionKey') && src.includes('_dvrRecapMatchRow'),
     'departures, canonical channel, verified clock and per-marker session revalidation are wired');
+assert.ok(src.includes("addEventListener('ov:page'") && src.includes("'ov-live:dvr-before-reset'") && src.includes('_dvrRecapPlayerKey'),
+    'in-app channel departure/return and original-player binding are wired');
+assert.ok(src.includes('_dvrRecapReturnLive') && src.includes('_dvrRecordingReady'),
+    'cleanup returns only the original player live and skips unplayable current-part markers');
+assert.ok(read('public/js/stream-player.js').includes("new CustomEvent('ov-live:dvr-before-reset')"),
+    'destroyDVR announces the reset before clearing the verified clock');
 
 console.log('dvr-recap: departures, canonical channel, revalidation, playback and feature wiring pass');
