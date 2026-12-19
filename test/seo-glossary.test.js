@@ -1,0 +1,121 @@
+'use strict';
+// Live's glossary (plan-link-graph-1218 piece 7): the per-site /glossary page built from OpenVibe.Network's term
+// registry, with DefinedTerm structured data, sitemap/llms.txt links, a public /api/glossary and a safe fallback when
+// the registry is unavailable.
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const express = require('express');
+const { createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS } = require('../server/seo/glossary');
+
+const PAYLOAD = {
+    version: 'v1',
+    terms: [
+        { id: 'site:live', label: 'OpenVibe.Live', url: 'https://openvibe.live/', summary: 'Live streaming for everyone.', site: 'live', kind: 'site' },
+        { id: 'whip', label: 'WHIP ingest', url: 'https://openvibe.live/docs/whip', summary: 'Publish with WHIP.', site: 'live', kind: 'page', sameAs: 'https://www.wikidata.org/wiki/Q1' },
+        { id: 'wiki:cloudflare', label: 'Cloudflare Tunnel', url: 'https://openvibe.wiki/wiki/cloudflare-tunnel', summary: 'A tunnel article on Wiki.', site: 'wiki', kind: 'concept' },
+        { id: 'bad:url', label: 'Bad URL', url: 'http://openvibe.live/', summary: 'Not https.', site: 'live', kind: 'page' },
+        { id: 'bad:host', label: 'Other host', url: 'https://evil.example/', summary: 'Not ours.', site: 'live', kind: 'page' },
+        { id: 'bad:port', label: 'Other port', url: 'https://openvibe.live:444/', summary: 'Not the site.', site: 'live', kind: 'page' },
+        { id: 'bad:user', label: 'Userinfo', url: 'https://user@openvibe.live/', summary: 'Not the site.', site: 'live', kind: 'page' },
+        { id: 'dup', label: 'Duplicate target', url: 'https://openvibe.live/docs/whip', summary: 'Same URL.', site: 'live', kind: 'page' },
+    ],
+};
+assert.strictEqual(isLiveTerm(PAYLOAD.terms[0]), true);
+assert.strictEqual(isLiveTerm(PAYLOAD.terms[2]), false, 'Wiki concepts belong to Wiki, not the Live glossary');
+assert.strictEqual(isLiveTerm(PAYLOAD.terms[3]), false, 'only https targets');
+assert.strictEqual(isLiveTerm(PAYLOAD.terms[4]), false, 'only openvibe.live targets or Live terms');
+assert.strictEqual(isLiveTerm(PAYLOAD.terms[5]), false, 'only the default https port');
+assert.strictEqual(isLiveTerm(PAYLOAD.terms[6]), false, 'no userinfo in a term URL');
+const clean = cleanTerms(PAYLOAD);
+assert.deepStrictEqual(clean.map((t) => t.id), ['site:live', 'whip'], 'safe Live terms only, deduped and ordered');
+assert.strictEqual(clean.find((t) => t.id === 'whip').sameAs, 'https://www.wikidata.org/wiki/Q1');
+
+(async () => {
+    // The registry client caches by TTL and falls back to the curated Live terms if Network is down.
+    let calls = 0;
+    let now = 1000;
+    const g = createGlossary({ fetchImpl: async () => { calls++; return { ok: true, status: 200, json: async () => PAYLOAD }; }, termsUrl: 'https://openvibe.network/api/v1/terms', now: () => now });
+    const first = await g.get();
+    assert.strictEqual(first.version, 'v1');
+    assert.deepStrictEqual(first.terms.map((t) => t.id), ['site:live', 'whip']);
+    await g.get();
+    assert.strictEqual(calls, 1, 'the registry answer is cached');
+    now += 6 * 60 * 1000;
+    await g.get();
+    assert.strictEqual(calls, 2, 'the cache expires after five minutes');
+    let downNow = 5000, downCalls = 0;
+    const down = createGlossary({ fetchImpl: async () => { downCalls++; throw new Error('down'); }, termsUrl: 'https://openvibe.network/api/v1/terms', now: () => downNow });
+    const fallback = await down.get();
+    assert.strictEqual(fallback.fallback, true);
+    assert.deepStrictEqual(fallback.terms, FALLBACK_TERMS, 'Network unavailable serves the curated Live terms');
+    downNow += 6 * 60 * 1000;
+    const retried = await down.get();
+    assert.strictEqual(retried.fallback, true);
+    assert.strictEqual(downCalls, 2, 'an expired fallback retries the registry once');
+    await down.get();
+    assert.strictEqual(downCalls, 2, 'after a failed retry the fallback is served without hammering Network');
+    const malformed = createGlossary({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ nope: true }) }), termsUrl: 'https://openvibe.network/api/v1/terms' });
+    assert.strictEqual((await malformed.get()).fallback, true, 'a malformed registry answer falls back instead of throwing');
+
+    // The public API route returns the cached Live terms.
+    const app = express();
+    g.register(app);
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+        const body = await new Promise((resolve, reject) => {
+            http.get(`http://127.0.0.1:${server.address().port}/api/glossary`, (res) => {
+                let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, text }));
+            }).on('error', reject);
+        });
+        assert.strictEqual(body.status, 200);
+        const json = JSON.parse(body.text);
+        assert.strictEqual(json.version, 'v1');
+        assert.ok(json.terms.some((t) => t.id === 'whip' && t.url === 'https://openvibe.live/docs/whip'));
+    } finally { await new Promise((r) => server.close(r)); }
+
+    // The SSR metadata and page: canonical, DefinedTermSet JSON-LD, term links, no invented wiki term.
+    const oldFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => PAYLOAD });
+    try {
+        // A fresh module instance for pages uses the default singleton; reset its cache by re-requiring if needed.
+        const glossaryPath = require.resolve('../server/seo/glossary');
+        const cached = require.cache[glossaryPath];
+        delete require.cache[glossaryPath];
+        const pages = require('../server/seo/pages');
+        const meta = await pages._pageMeta('/glossary', {});
+        assert.strictEqual(meta.canonicalPath, '/glossary');
+        assert.match(meta.title, /Glossary/);
+        assert.ok(pages.SEO_ROUTE_RE.test('/glossary'), 'glossary is an SEO route, so it has a twin');
+        const set = meta.jsonLd.find((n) => n['@type'] === 'DefinedTermSet');
+        assert.ok(set && set.hasDefinedTerm && set.hasDefinedTerm.length === 2);
+        assert.ok(set.hasDefinedTerm.some((t) => t.name === 'WHIP ingest' && t.sameAs === 'https://www.wikidata.org/wiki/Q1'));
+        assert.ok(!JSON.stringify(meta).includes('Cloudflare Tunnel'), 'a non-Live wiki term is not in Live glossary');
+        assert.match(meta.snapshot, /href="https:\/\/openvibe\.live\/docs\/whip"/);
+        assert.match(meta.snapshot, /<dl class="glossary-list">/);
+        if (cached) require.cache[glossaryPath] = cached; else delete require.cache[glossaryPath];
+    } finally { globalThis.fetch = oldFetch; }
+
+    // Sitemap and llms.txt link the glossary; the SPA shell has its page/fragment and route.
+    const discovery = require('../server/seo/discovery');
+    const llms = await discovery.llmsTxt();
+    assert.ok(llms.includes('https://openvibe.live/glossary'), 'llms.txt names the glossary');
+    const paths = fs.readFileSync(path.join(__dirname, '..', 'server', 'seo', 'discovery.js'), 'utf8');
+    assert.ok(paths.includes("['/glossary', 'weekly', 0.5]"), 'the sitemap lists /glossary');
+    const features = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'public', 'features.json'), 'utf8'));
+    assert.ok(features.features.glossary && features.features.glossary.js.includes('/js/app-glossary.js'));
+    assert.ok(features.routes.some((r) => r.path === '^/glossary' && r.features.includes('glossary')), 'the SPA loads the glossary page');
+    const pageStatus = fs.readFileSync(path.join(__dirname, '..', 'server', 'web', 'page-status.js'), 'utf8');
+    assert.ok(pageStatus.includes("'glossary'"), 'the SPA fallback knows /glossary');
+    const footer = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'footer-live.js'), 'utf8');
+    assert.ok(footer.includes("url: '/glossary'"), 'the footer links the glossary');
+    const client = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-glossary.js'), 'utf8');
+    assert.ok(client.includes("fetch('/api/glossary'") && client.includes('window.loadGlossaryPage = loadGlossaryPage'), 'the SPA script loads and exposes the glossary loader');
+    assert.ok(!client.includes('innerHTML'), 'the glossary builds DOM nodes, never innerHTML');
+    const fragment = fs.readFileSync(path.join(__dirname, '..', 'public', 'fragments', 'glossary.html'), 'utf8');
+    assert.ok(fragment.includes('id="glossary-list"') && fragment.includes('glossary-page'), 'the glossary fragment has its list target');
+    const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'glossary.css'), 'utf8');
+    assert.ok(css.includes('.glossary-list') && css.includes('@media (max-width: 480px)'), 'the glossary stylesheet lays out cards and phones');
+    console.log('seo glossary: registry terms, DefinedTerm metadata, public API, llms/sitemap/footer and SPA wiring pass');
+})().catch((e) => { console.error(e); process.exit(1); });
