@@ -3288,6 +3288,22 @@ async function getChannelAiConfig(userId) {
     return row || { user_id: userId, ...CHANNEL_AI_CONFIG_DEFAULTS };
 }
 
+/** Lock this channel's config row and merge its settings_json under FOR UPDATE so overlapping saves keep every key. */
+async function mergeChannelAiConfigSettings(userId, mutate) {
+    return await tx(async () => {
+        await run(`INSERT INTO channel_ai_config (user_id, settings_json) VALUES (?, '{}') ON CONFLICT (user_id) DO NOTHING`, [userId]);
+        const row = await get('SELECT settings_json FROM channel_ai_config WHERE user_id = ? FOR UPDATE', [userId]);
+        let current = {};
+        try { current = JSON.parse((row && row.settings_json) || '{}') || {}; } catch { current = {}; }
+        const next = await mutate(current);
+        if (next === undefined) return null;
+        const text = typeof next === 'string' ? next : JSON.stringify(next || {});
+        const bounded = text.length > 40000 ? '{}' : text;
+        await run('UPDATE channel_ai_config SET settings_json = ?, updated_at = ov_now() WHERE user_id = ?', [bounded, userId]);
+        return bounded;
+    });
+}
+
 async function upsertChannelAiConfig(userId, fields) {
     const allowed = {
         enabled: (v) => (v ? 1 : 0),
@@ -3305,34 +3321,22 @@ async function upsertChannelAiConfig(userId, fields) {
         // Validated/clamped by ai/viewers/settings.js before it gets here; just bound the size.
         settings_json: (v) => { const t = typeof v === 'string' ? v : JSON.stringify(v || {}); return t.length > 40000 ? '{}' : t; },
     };
-    const existing = await get('SELECT 1 FROM channel_ai_config WHERE user_id = ?', [userId]);
-    if (existing) {
-        const sets = [];
-        const params = [];
-        for (const [col, coerce] of Object.entries(allowed)) {
-            if (fields[col] !== undefined) { sets.push(`${col} = ?`); params.push(coerce(fields[col])); }
-        }
-        if (sets.length) {
-            sets.push('updated_at = ov_now()');
-            params.push(userId);
-            await run(`UPDATE channel_ai_config SET ${sets.join(', ')} WHERE user_id = ?`, params);
-        }
-    } else {
-        const merged = { ...CHANNEL_AI_CONFIG_DEFAULTS };
-        for (const [col, coerce] of Object.entries(allowed)) {
-            if (fields[col] !== undefined) merged[col] = coerce(fields[col]);
-        }
-        await run(
-            `INSERT INTO channel_ai_config
-                (user_id, enabled, num_ambient_bots, pacing_seconds, persona, transcribe_enabled, vision_enabled,
-                 use_shared_key, daily_budget_cents, byo_key, byo_base_url, byo_model)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [userId, merged.enabled, merged.num_ambient_bots, merged.pacing_seconds, merged.persona,
-             merged.transcribe_enabled, merged.vision_enabled, merged.use_shared_key,
-             merged.daily_budget_cents, merged.byo_key, merged.byo_base_url, merged.byo_model]
-        );
+    const clean = {};
+    for (const [col, coerce] of Object.entries(allowed)) {
+        if (fields[col] !== undefined) clean[col] = coerce(fields[col]);
     }
-    return await getChannelAiConfig(userId);
+    // One transaction, one atomic insert: concurrent first saves both wait on the row and then update their
+    // own columns instead of one racing SELECT-then-INSERT into a unique violation (and a 500).
+    return await tx(async () => {
+        const cols = Object.keys(clean);
+        await run(`INSERT INTO channel_ai_config (user_id${cols.map((c) => `, ${c}`).join('')})
+            VALUES (?${cols.map(() => ', ?').join('')}) ON CONFLICT (user_id) DO NOTHING`, [userId, ...cols.map((c) => clean[c])]);
+        if (cols.length) {
+            await run(`UPDATE channel_ai_config SET ${cols.map((c) => `${c} = ?`).join(', ')}, updated_at = ov_now() WHERE user_id = ?`,
+                [...cols.map((c) => clean[c]), userId]);
+        }
+        return await get('SELECT * FROM channel_ai_config WHERE user_id = ?', [userId]);
+    });
 }
 
 // Persistent per-channel bot roster ("brains").
@@ -4434,7 +4438,7 @@ module.exports = {
     // Bans
     isUserBanned, isIpBanned, getIpBan, invalidateIpBanCache, forgiveBan,
     getAiChatbotConfig, upsertAiChatbotConfig,
-    getChannelAiConfig, upsertChannelAiConfig,
+    getChannelAiConfig, upsertChannelAiConfig, mergeChannelAiConfigSettings,
     createChannelAiBot, getChannelAiBot, getChannelAiBots, getChannelAiBotByUsername,
     updateChannelAiBot, touchChannelAiBot, deleteChannelAiBot,
     // Site Settings
