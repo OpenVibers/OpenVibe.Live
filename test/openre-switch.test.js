@@ -505,6 +505,8 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
         assert.strictEqual(opening.status, 201, await opening.clone().text());
         const reserved = (await opening.json()).stream.id;
         assert.strictEqual((await db.getStreamById(reserved)).broadcast_id, null);
+        assert.ok(await db.get('SELECT 1 AS found FROM stream_openre_reservations WHERE stream_id = ?', [reserved]),
+            'HTTP Go Live persists that this row needs OpenRestream publication even after rollback');
         assert.deepStrictEqual(announcements, [], 'reserving the row cannot announce or issue an identity');
         const ingested = SES(66);
         assert.strictEqual(await deliver(base, sessionEvent('started', ingested, 2, {

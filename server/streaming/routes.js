@@ -2672,6 +2672,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
 
     // Use managed stream's settings as defaults, allow per-session overrides
     const streamProtocol = protocol || cleanProtocol(managedStream.protocol) || cleanProtocol(channel.protocol) || 'webrtc';
+    const awaitOpenrePublication = openreAuthority.authorityOf(managedStream) === 'openre';
     const streamCategory = category || cleanText(managedStream.category, { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(channel.category, { maxLength: MAX_CATEGORY_LENGTH }) || null;   // null → the AI classifies the stream from what it shows
 
     const result = await db.createStream({
@@ -2682,6 +2683,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
         description: description ?? cleanText(managedStream.description, { maxLength: MAX_DESCRIPTION_LENGTH, allowEmpty: true }) ?? '',
         category: streamCategory,
         protocol: streamProtocol,
+        awaitOpenrePublication,
         is_nsfw: channel.force_nsfw ? 1 : (hasOwn(req.body, 'is_nsfw') ? cleanBooleanFlag(req.body.is_nsfw) : !!channel.is_nsfw),
         place_name: placeName || null,
         place_url: placeUrl || null,
@@ -2720,7 +2722,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
 
     // A row reserved for OpenRestream is not a publication. Its authenticated
     // start event supplies the actual clock before announcing this slot.
-    if (openreAuthority.authorityOf(managedStream) !== 'openre') {
+    if (!awaitOpenrePublication) {
         try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
     }
 

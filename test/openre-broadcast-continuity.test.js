@@ -35,6 +35,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
         return result;
     };
     const mirror = require('../server/openre/mirror');
+    const authority = require('../server/openre/authority');
     const openre = require('../server/openre/openre-client');
     await db.run("INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (801, 'continuity', 'Continuity', 'fixture-personal')");
     const channel = await db.ensureChannel(801);
@@ -228,7 +229,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
 
     // A mirrored start can be delivered before the old end; Live then creates the successor
     // before putting a local end on the old part. A reserved RTMP row is even older than that.
-    async function occurrenceFixture(tag, { attached, proofBefore, deliberate, elapsed, nativeSuccessor, between, later }) {
+    async function occurrenceFixture(tag, { attached, proofBefore, deliberate, elapsed, nativeSuccessor, rollback, sourceClock, reservationBeforeEnd, between, later }) {
         const { lastInsertRowid: freshSlot } = await db.createManagedStream({
             user_id: 801, channel_id: channel.id, title: 'Clock ' + tag, protocol: 'rtmp', stream_key: 'fixture-clock-' + tag,
         });
@@ -236,7 +237,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
         const refs = [{ service: 'live', type: 'managed_stream', id: String(freshSlot) }];
         const first = 'ses_01J00000000000000000000' + tag + '0';
         const second = 'ses_01J00000000000000000000' + tag + '1';
-        const sourceStart = new Date(Math.floor((Date.now() - 90000) / 1000) * 1000 + 900);
+        const sourceStart = sourceClock ? new Date(sourceClock) : new Date(Math.floor((Date.now() - 90000) / 1000) * 1000 + 900);
         const sourceEnd = new Date(sourceStart.getTime() - elapsed);
         const projectedBeforeEnd = new Date(sourceStart.getTime() - 10000).toISOString();
         const projectStop = new Date(sourceStart.getTime() + 15000).toISOString();
@@ -252,7 +253,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
         let reserved = null;
         if (attached) {
             reserved = Number((await db.createStream({ user_id: 801, channel_id: channel.id, managed_stream_id: freshSlot,
-                protocol: 'rtmp', title: 'RTMP reservation' })).lastInsertRowid);
+                protocol: 'rtmp', title: 'RTMP reservation', awaitOpenrePublication: true })).lastInsertRowid);
             await db.run('UPDATE streams SET created_at = ? WHERE id = ?', [projectedBeforeEnd, reserved]);
         }
         const endOld = async () => await emit('ended', first, 2, {
@@ -266,7 +267,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
         async function reserve(at, publication) {
             const id = Number((await db.createStream({
                 user_id: 801, channel_id: channel.id, managed_stream_id: freshSlot,
-                protocol: 'rtmp', title: 'RTMP reservation',
+                protocol: 'rtmp', title: 'RTMP reservation', awaitOpenrePublication: true,
             })).lastInsertRowid);
             await db.run('UPDATE streams SET created_at = ?, started_at = ?, last_heartbeat = ? WHERE id = ?', [at, at, at, id]);
             if (publication === 'native') await db.noteStreamMedia(id);
@@ -277,7 +278,8 @@ const OWNER = 'usr_01J0000000000000000000000B';
             return id;
         }
         if (between) {
-            const intervening = await reserve(new Date(sourceStart.getTime() - 5000).toISOString(), between);
+            const reservationStart = reservationBeforeEnd ? sourceEnd.getTime() - 1000 : sourceStart.getTime() - 5000;
+            const intervening = await reserve(new Date(reservationStart).toISOString(), between);
             if (between === 'expired') {
                 await db.endStream(intervening, 'heartbeat_lost');
                 await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [new Date(sourceStart.getTime() - 4000).toISOString(), intervening]);
@@ -290,13 +292,27 @@ const OWNER = 'usr_01J0000000000000000000000B';
             }
         }
         if (nativeSuccessor) {
+            if (rollback) assert.equal((await authority.setAuthority(freshSlot, 'live')).status, 200);
             const { lastInsertRowid: nativePart } = await db.createStream({ user_id: 801, channel_id: channel.id,
-                managed_stream_id: freshSlot, protocol: 'rtmp', title: 'Native clock fixture' });
+                managed_stream_id: freshSlot, protocol: nativeSuccessor, title: 'Native clock fixture' });
             const nativeStart = sourceStart.toISOString().slice(0, 19) + 'Z';
-            await db.run('UPDATE streams SET created_at = ?, started_at = ? WHERE id = ?', [nativeStart, nativeStart, nativePart]);
+            // Native stores ov_now() text without a zone; OpenRestream keeps the source ISO value.
+            const nativeSql = nativeStart.slice(0, -1).replace('T', ' ');
+            await db.run('UPDATE streams SET created_at = ?, started_at = ? WHERE id = ?', [nativeSql, nativeSql, nativePart]);
+            await db.noteStreamMedia(nativePart);
+            const before = lines.length;
             await liveEvents.announceGoLive(await db.getStreamById(nativePart), { username: 'continuity' });
-            assert.equal(Number((await db.getStreamById(nativePart)).broadcast_id), Number(old),
-                'a known OpenRestream stop inside the native start second can still resume');
+            const fresh = deliberate || elapsed >= 30 * 60 * 1000;
+            assert.equal(Number((await db.getStreamById(nativePart)).broadcast_id), Number(fresh ? nativePart : old),
+                'native publication uses the last real part, never an expired reservation as its broadcast root');
+            assert.equal(lines.length, before + Number(fresh), 'explicit End and grace expiry still produce a fresh go-live');
+            if (!fresh) {
+                const timing = await db.verifiedBroadcastTiming(nativePart, old);
+                assert.equal(Number(timing.id), Number(old));
+                assert.equal(timing.ended_at, sourceEnd.toISOString(), 'the resume uses the original source proof timestamp');
+                assert.equal(timing.resumed_at, nativeSql, 'keep the native publication clock unchanged');
+            }
+            assert.equal((await db.getStreamById(old)).ended_at, projectStop, 'local analytics times remain unchanged');
             await db.endStream(nativePart, 'streamer');
             return;
         }
@@ -362,7 +378,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
     await occurrenceFixture('QC', { attached: false, proofBefore: true, deliberate: false, elapsed: 1799999 });
     await occurrenceFixture('QD', { attached: true, proofBefore: true, deliberate: false, elapsed: 1800000 });
     await occurrenceFixture('QE', { attached: true, proofBefore: false, deliberate: true, elapsed: 12000 });
-    await occurrenceFixture('QF', { nativeSuccessor: true, proofBefore: true, elapsed: 400 });
+    await occurrenceFixture('QF', { nativeSuccessor: 'rtmp', proofBefore: true, elapsed: 400 });
 
     await occurrenceFixture('QG', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'reserved' });
     await occurrenceFixture('QH', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'native' });
@@ -372,6 +388,51 @@ const OWNER = 'usr_01J0000000000000000000000B';
     await occurrenceFixture('QN', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'mirrored' });
 
     await occurrenceFixture('QP', { proofBefore: true, deliberate: false, elapsed: 12000, between: 'expired' });
+    const rollbackExpired = { proofBefore: true, rollback: true, between: 'expired', reservationBeforeEnd: true };
+    await occurrenceFixture('QQ', { ...rollbackExpired, nativeSuccessor: 'rtmp', elapsed: 360000 });
+    await occurrenceFixture('QR', { ...rollbackExpired, nativeSuccessor: 'webrtc', elapsed: 360000, sourceClock: '2026-12-19T00:01:00.900Z' });
+    await occurrenceFixture('QS', { ...rollbackExpired, nativeSuccessor: 'rtmp', elapsed: 360000, deliberate: true });
+    await occurrenceFixture('QT', { ...rollbackExpired, nativeSuccessor: 'webrtc', elapsed: 1800000 });
+
+    // Sort proven ends chronologically even when the older mirror uses ISO
+    // text and the more recent independent native publication uses ov_now text.
+    const { lastInsertRowid: orderingSlot } = await db.createManagedStream({
+        user_id: 801, channel_id: channel.id, title: 'Mixed proof ordering', protocol: 'rtmp', stream_key: 'mixed-proof-ordering-fixture',
+    });
+    await db.run("UPDATE managed_streams SET ingest_authority = 'openre' WHERE id = ?", [orderingSlot]);
+    const orderingSid = 'ses_01J00000000000000000000QV0';
+    const orderingStart = await emit('started', orderingSid, 1, {
+        external_refs: [{ service: 'live', type: 'managed_stream', id: String(orderingSlot) }],
+        mirror_to_live: true, protocol: 'rtmp', started_at: '2026-12-19T12:00:00.117Z',
+    });
+    assert.equal(orderingStart.outcome, 'created');
+    const orderingMirror = Number((await db.get('SELECT stream_id FROM openre_sessions WHERE session_id = ?', [orderingSid])).stream_id);
+    assert.equal(await db.resolveStreamBroadcastId(await db.getStreamById(orderingMirror)), orderingMirror);
+    assert.equal((await authority.setAuthority(orderingSlot, 'live')).status, 200);
+    const newNative = async (start, { awaits = false } = {}) => {
+        const id = Number((await db.createStream({ user_id: 801, channel_id: channel.id, managed_stream_id: orderingSlot,
+            protocol: 'rtmp', title: 'Mixed order fixture', awaitOpenrePublication: awaits })).lastInsertRowid);
+        await db.run('UPDATE streams SET created_at = ?, started_at = ? WHERE id = ?', [start, start, id]);
+        if (!awaits) await db.noteStreamMedia(id);
+        return id;
+    };
+    // Native starts before the old source ends, so the two overlap instead of forming a resume edge.
+    const nativeFirst = await newNative('2026-12-19 12:07:00');
+    assert.equal(await db.resolveStreamBroadcastId(await db.getStreamById(nativeFirst)), nativeFirst);
+    assert.equal((await emit('ended', orderingSid, 2, {
+        end_reason: 'publisher_disconnected', ended_at: '2026-12-19T12:08:00.499Z',
+    })).outcome, 'ended');
+    await db.endStream(nativeFirst, 'ingest_ended');
+    await db.run("UPDATE streams SET ended_at = '2026-12-19 12:09:00' WHERE id = ?", [nativeFirst]);
+    const followingNative = await newNative('2026-12-19 12:10:00');
+    assert.equal(await db.resolveStreamBroadcastId(await db.getStreamById(followingNative)), nativeFirst,
+        'a later real native end ranks above an earlier mirror end in another text format');
+    const historicalReservation = await newNative('2026-12-19 12:11:00', { awaits: true });
+    assert.ok(await db.getCurrentBroadcastAnnounceStream(followingNative), 'an unused marked reservation never fences current native playback');
+    assert.equal(await db.noteStreamMedia(historicalReservation), true);
+    assert.ok(!(await db.getCurrentBroadcastAnnounceStream(followingNative)), 'actual native media still fences the preceding row');
+    await db.endStream(historicalReservation, 'streamer');
+    await db.endStream(followingNative, 'streamer');
 
     // A hard traversal cap fails closed rather than choosing a new root from partial ancestry.
     const { lastInsertRowid: cappedSlot } = await db.createManagedStream({

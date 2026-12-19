@@ -415,7 +415,7 @@ async function fireStreamLifecycle(kind, streamId) {
     try { await getDb().tx(() => streamLifecycleHook(kind, streamId)); } catch (err) { console.warn(`[Events] stream ${kind} event for ${streamId} not queued:`, err.message); }
 }
 
-async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null }) {
+async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null, awaitOpenrePublication = false }) {
     const result = await getDb().tx(async () => {
         // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
         let labels = content_labels;
@@ -429,6 +429,9 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ov_now()) RETURNING id`,
             [user_id, channel_id || null, managed_stream_id || null, title || 'Untitled Stream', description || '', category || null, protocol || 'webrtc', is_nsfw ? 1 : 0, thumbnail_url || null, labelJson, place_name, place_url]
         );
+        if (awaitOpenrePublication) {
+            await run('INSERT INTO stream_openre_reservations (stream_id) VALUES (?)', [result.lastInsertRowid]);
+        }
         await fireStreamLifecycle('started', result.lastInsertRowid);
         return result;
     });
@@ -513,13 +516,17 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
 // unbound streams must not be treated as a single managed slot. A Go Live
 // reservation sets started_at and heartbeat without publishing anything. Only a
 // mirrored slot requires publication evidence; native-only slots keep their rule.
+// A slot can roll back to Live while an old reservation still exists. Keep
+// that row's origin until deletion instead of inferring it from today's slot.
+const reservedForOpenre = alias => `EXISTS (SELECT 1 FROM stream_openre_reservations r WHERE r.stream_id = ${alias}.id)`;
 const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL AND
     (s.managed_stream_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
           AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id
           AND (newer.media_seen_at IS NOT NULL OR EXISTS (
               SELECT 1 FROM openre_sessions published WHERE published.stream_id = newer.id)
-              OR (NOT EXISTS (SELECT 1 FROM managed_streams slot WHERE slot.id = s.managed_stream_id AND slot.ingest_authority = 'openre')
+              OR (NOT ${reservedForOpenre('newer')}
+                  AND NOT EXISTS (SELECT 1 FROM managed_streams slot WHERE slot.id = s.managed_stream_id AND slot.ingest_authority = 'openre')
                   AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
 
 async function getCurrentBroadcastAnnounceStream(streamId) {
@@ -626,8 +633,9 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
             AND (p.end_reason NOT IN ('streamer', 'staff') OR (p.end_reason IS NULL AND o.session_id IS NOT NULL))
             AND COALESCE(p.deliberate_end, 0) <> 1
             AND p.managed_stream_id IS NOT DISTINCT FROM c.managed_stream_id
-            -- An expired reservation cannot replace the preceding publication of a mirror.
-            AND (NOT c.openre_bound OR p.media_seen_at IS NOT NULL OR o.session_id IS NOT NULL)
+            -- Even after the slot rolls back, a reserved row without publication cannot be a root.
+            AND ((NOT c.openre_bound AND NOT ${reservedForOpenre('p')})
+                 OR p.media_seen_at IS NOT NULL OR o.session_id IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM streams b
                 LEFT JOIN LATERAL (
@@ -640,12 +648,15 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
                 ) mid
                 WHERE b.user_id = p.user_id AND b.id > p.id AND b.id < c.id
                   AND b.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
-                  -- An unused reservation is not a publication on a mirrored edge. Keep the
-                  -- existing independent-slot rule when both endpoints are native.
-                  AND ((NOT c.openre_bound AND o.session_id IS NULL) OR b.media_seen_at IS NOT NULL OR m.session_id IS NOT NULL)
+                  -- A historically reserved row is not a publication even across rollback.
+                  -- Keep native-only fencing for rows not reserved for OpenRestream.
+                  AND ((NOT c.openre_bound AND o.session_id IS NULL AND NOT ${reservedForOpenre('b')})
+                       OR b.media_seen_at IS NOT NULL OR m.session_id IS NOT NULL)
                   AND ov_ts(mid.started_at) >= (CASE WHEN edge.awaiting THEN clock.predecessor_start ELSE clock.ended_at END)
                   AND ov_ts(mid.started_at) <= clock.successor_start)
-          ORDER BY edge.ended_at DESC, p.id DESC LIMIT 1
+          -- Source ISO and native SQL text sort differently within a UTC day.
+          -- Compare parsed instants, but return the original proof timestamp.
+          ORDER BY ov_ts(edge.ended_at) DESC, p.id DESC LIMIT 1
       ) prior
       WHERE c.depth < ${BROADCAST_MAX_HOPS} AND (${followIssuedStart ? 'c.depth = 0 OR ' : ''}c.broadcast_id IS NULL)
         AND (c.openre_session_id IS NULL OR c.openre_state IN ('ended', 'failed'))
