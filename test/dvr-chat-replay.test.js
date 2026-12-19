@@ -91,6 +91,9 @@ els['video-element'] = video;
 
 const intervals = [];
 const fetchCalls = [];
+const winListeners = {};
+const docListeners = {};
+function fire(type, event) { for (const fn of (winListeners[type] || [])) fn(event || {}); }
 let replayReply = { ok: true, status: 200, body: { messages: [], events: [] } };
 const ctx = {
     console, Math, Number, String, Date, JSON, Array, Set, Object, Promise, Error, RegExp, encodeURIComponent,
@@ -99,9 +102,9 @@ const ctx = {
         getElementById: (id) => els[id] || null,
         createElement: (tag) => makeEl(tag),
         createTextNode: (text) => ({ textContent: String(text), classList: { contains() { return false; } }, children: [], parentNode: null }),
-        addEventListener() {},
+        addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
     },
-    window: { addEventListener() {} },
+    window: { addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); } },
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
     fetch: async (url, init) => {
         fetchCalls.push({ url, init });
@@ -210,17 +213,71 @@ assert.strictEqual(vm.runInContext(`_dvrChatReplayEventText({ kind: 'reconnect',
     tick();
     assert.deepStrictEqual(texts(), ['Alice | early part message']);
 
-    // ── Go live restores the live chat; rewinding again reuses the cached replay ──
+    // ── Same-timestamp rows keep stable source order (9 before 10, not lexical keys) ──
+    const sameTime = JSON.parse(JSON.stringify(vm.runInContext(`_dvrChatReplayBuild({ messages: [
+        { id: 9, timestamp: '2026-12-18 10:11:40', username: 'nine', message: 'nine', message_type: 'chat' },
+        { id: 10, timestamp: '2026-12-18 10:11:40', username: 'ten', message: 'ten', message_type: 'chat' },
+    ], events: [] }, ${startMs})`, ctx)));
+    assert.deepStrictEqual(sameTime.map((m) => m.key), ['m:9', 'm:10'], 'same-timestamp rows preserve source order');
+
+    // ── Go live restores live chat and invalidates the cache; rewinding again fetches fresh rows ──
     ctx.dvrState = { active: true, isLive: true, streamId: 500, streamStartTime: startMs, activeAt: 709, playingPart: null, earlier: [] };
     tick();
     assert.ok(!sidebar.classList.contains('dvr-chat-replaying'), 'Go live restores live chat');
     assert.strictEqual(panel.hidden, true);
+    replayReply = { ok: true, status: 200, body: { messages: [
+        ...MESSAGES.filter((m) => m.id !== 2),
+        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775', message_type: 'chat' },
+    ], events: EVENTS } };
     ctx.dvrState.isLive = false;
     video.currentTime = 70; // stream 779
     tick();
     await flush();
-    assert.strictEqual(fetchCalls.length, 1, 'same stream rewind reuses the cached replay');
-    assert.strictEqual(list.children.length, 6);
+    assert.strictEqual(fetchCalls.length, 2, 'returning to live invalidates the cached replay');
+    assert.strictEqual(fetchCalls[1].url, '/api/chat/500/replay');
+    assert.ok(!texts().some((t) => t.includes('hello at 700')), 'a deleted message is gone after re-entering rewind');
+    assert.ok(texts().some((t) => t === 'New | new 775'), 'a new message appears after re-entering rewind');
+
+    // ── While rewound, a stale successful read refreshes on its own ──
+    replayReply = { ok: true, status: 200, body: { messages: [
+        ...MESSAGES.filter((m) => m.id !== 2),
+        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775', message_type: 'chat' },
+        { id: 21, timestamp: at(776), username: 'fresh', display_name: 'Fresh', message: 'refreshed 776', message_type: 'chat' },
+    ], events: EVENTS } };
+    vm.runInContext('dvrChatReplayState.fetchedAt = Date.now() - 16000', ctx);
+    tick();
+    await flush();
+    assert.strictEqual(fetchCalls.length, 3, 'a stale replay refreshes while rewound');
+    assert.ok(texts().some((t) => t === 'Fresh | refreshed 776'));
+    assert.strictEqual(timeEl.textContent, 'Up to 12:59');
+
+    // ── Access changes invalidate (auth event and token storage event; unrelated storage does not) ──
+    replayReply = { ok: true, status: 200, body: { messages: [
+        ...MESSAGES.filter((m) => m.id !== 2),
+        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775', message_type: 'chat' },
+        { id: 21, timestamp: at(776), username: 'fresh', display_name: 'Fresh', message: 'refreshed 776', message_type: 'chat' },
+        { id: 22, timestamp: at(777), username: 'auth', display_name: 'Auth', message: 'after auth', message_type: 'chat' },
+    ], events: EVENTS } };
+    fire('openvibe-auth-changed', { detail: {} });
+    await flush();
+    assert.strictEqual(fetchCalls.length, 4, 'auth changes invalidate and refetch while rewound');
+    assert.ok(texts().some((t) => t === 'Auth | after auth'));
+    fire('storage', { key: 'chat_settings', newValue: 'x' });
+    assert.strictEqual(fetchCalls.length, 4, 'unrelated storage does not refetch the replay');
+    fire('storage', { key: 'token', newValue: '' });
+    await flush();
+    assert.strictEqual(fetchCalls.length, 5, 'a token storage change invalidates the replay');
+
+    // ── Moderation frames invalidate and refresh while rewound ──
+    let handled = 0;
+    ctx.window.handleChatMessage = (msg) => { handled++; };
+    tick();
+    replayReply = { ok: true, status: 200, body: { messages: MESSAGES.filter((m) => m.id !== 2), events: EVENTS } };
+    ctx.window.handleChatMessage({ type: 'delete-messages', ids: [20] });
+    await flush();
+    assert.strictEqual(handled, 1);
+    assert.strictEqual(fetchCalls.length, 6, 'a moderation frame invalidates and refetches the replay');
+    assert.ok(!texts().some((t) => t.includes('new 775')), 'moderated message is gone after refresh');
 
     // ── A failed replay read says so and keeps live chat restorable ──
     ctx.dvrState.streamId = 501;
@@ -229,8 +286,8 @@ assert.strictEqual(vm.runInContext(`_dvrChatReplayEventText({ kind: 'reconnect',
     replayReply = { ok: false, status: 503, body: {} };
     tick();
     await flush();
-    assert.strictEqual(fetchCalls.length, 2);
-    assert.strictEqual(fetchCalls[1].url, '/api/chat/501/replay');
+    assert.strictEqual(fetchCalls.length, 7);
+    assert.strictEqual(fetchCalls[6].url, '/api/chat/501/replay');
     assert.strictEqual(timeEl.textContent, 'Unavailable');
     assert.match(list.firstChild.textContent, /unavailable/i);
     ctx.dvrState.isLive = true;
@@ -246,5 +303,25 @@ assert.strictEqual(vm.runInContext(`_dvrChatReplayEventText({ kind: 'reconnect',
     assert.strictEqual(panel.hidden, true);
     assert.ok(!sidebar.classList.contains('dvr-chat-replaying'));
 
-    console.log('dvr-chat-replay: timestamp parsing, stream offsets/parts, replay fetch/cache/error, sync seek/advance, live restore and DOM-safe rows ok');
+    // ── Remounting the sidebar paints into the new list instead of keeping old state.shown ──
+    page.classList.add('active');
+    ctx.dvrState.streamId = 500;
+    ctx.dvrState.activeAt = 709;
+    replayReply = { ok: true, status: 200, body: { messages: MESSAGES.filter((m) => m.id !== 2), events: EVENTS } };
+    video.currentTime = 70;
+    tick();
+    await flush();
+    const newSidebar = makeEl('div', 'chat-sidebar');
+    const newLive = makeEl('div', 'chat-messages');
+    newSidebar.appendChild(newLive);
+    els['chat-sidebar'] = newSidebar;
+    els['chat-messages'] = newLive;
+    tick();
+    const newPanel = els['dvr-chat-replay'];
+    assert.notStrictEqual(newPanel, panel, 'a new sidebar gets its own replay panel');
+    const newList = newPanel.querySelector('.dvr-chat-replay-list');
+    assert.ok(newList.children.length > 0, 'remounted sidebar list is painted, not left empty');
+    assert.strictEqual(vm.runInContext('dvrChatReplayState.shown.length', ctx), newList.children.length);
+
+    console.log('dvr-chat-replay: timestamp parsing, stream offsets/parts, replay refresh/invalidation, moderation, remount, sync seek/advance, live restore and DOM-safe rows ok');
 })().catch((err) => { console.error(err); process.exit(1); });

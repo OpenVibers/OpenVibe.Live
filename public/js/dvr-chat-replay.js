@@ -10,6 +10,7 @@
  * inserts its own panel in the channel's chat sidebar, so live chat.js keeps running untouched underneath.
  */
 const DVR_CHAT_REPLAY_MAX_ROWS = 300;
+const DVR_CHAT_REPLAY_REFRESH_MS = 15000;
 const dvrChatReplayState = {
     streamId: null,
     startMs: 0,
@@ -17,6 +18,8 @@ const dvrChatReplayState = {
     entries: [],
     gen: 0,
     retryAt: 0,
+    fetchedAt: 0,
+    fetching: false,
     stick: true,
     shown: [],
     panel: null,
@@ -79,7 +82,7 @@ function _dvrChatReplayBuild(payload, startMs) {
         if (seen.has(key)) continue;
         seen.add(key);
         rows.push({
-            key, kind: 'chat', offset: Math.max(0, offset),
+            key, order: rows.length, kind: 'chat', offset: Math.max(0, offset),
             name: String(m.display_name || m.username || 'anon'),
             text: m.message == null ? '' : String(m.message),
         });
@@ -97,9 +100,9 @@ function _dvrChatReplayBuild(payload, startMs) {
         const key = ev.id != null ? 'e:' + ev.id : 'e:i:' + i;
         if (seen.has(key)) continue;
         seen.add(key);
-        rows.push({ key, kind: 'event', offset: Math.max(0, offset), text });
+        rows.push({ key, order: rows.length, kind: 'event', offset: Math.max(0, offset), text });
     }
-    rows.sort((a, b) => a.offset - b.offset || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    rows.sort((a, b) => a.offset - b.offset || a.order - b.order);
     return rows;
 }
 
@@ -115,11 +118,26 @@ function _dvrChatReplayStreamSec(dvr, video) {
     return Math.max(0, base + local);
 }
 
+function _dvrChatReplayInvalidate() {
+    const state = dvrChatReplayState;
+    state.gen++;
+    state.streamId = null;
+    state.startMs = 0;
+    state.status = 'idle';
+    state.entries = [];
+    state.shown = [];
+    state.retryAt = 0;
+    state.fetchedAt = 0;
+    state.fetching = false;
+    state.lastSec = null;
+    if (state.list) while (state.list.firstChild) state.list.removeChild(state.list.firstChild);
+}
+
 function _dvrChatReplaySetHidden() {
     const sidebar = document.getElementById('chat-sidebar');
     if (sidebar) sidebar.classList.remove('dvr-chat-replaying');
     if (dvrChatReplayState.panel) dvrChatReplayState.panel.hidden = true;
-    dvrChatReplayState.lastSec = null;
+    _dvrChatReplayInvalidate();
 }
 
 function _dvrChatReplayEnsure(sidebar, live) {
@@ -129,6 +147,8 @@ function _dvrChatReplayEnsure(sidebar, live) {
         panel = null;
     }
     if (!panel) {
+        // A remounted sidebar gets a fresh list; old references would suppress painting the rows.
+        dvrChatReplayState.shown = [];
         panel = document.createElement('section');
         panel.className = 'dvr-chat-replay';
         panel.id = 'dvr-chat-replay';
@@ -162,9 +182,12 @@ function _dvrChatReplayEnsure(sidebar, live) {
             });
         }
     }
+    const list = panel.querySelector('.dvr-chat-replay-list');
+    const timeEl = panel.querySelector('.dvr-chat-replay-time');
+    if (dvrChatReplayState.panel !== panel || dvrChatReplayState.list !== list) dvrChatReplayState.shown = [];
     dvrChatReplayState.panel = panel;
-    dvrChatReplayState.list = panel.querySelector('.dvr-chat-replay-list');
-    dvrChatReplayState.timeEl = panel.querySelector('.dvr-chat-replay-time');
+    dvrChatReplayState.list = list;
+    dvrChatReplayState.timeEl = timeEl;
 }
 
 function _dvrChatReplayShowNote(text) {
@@ -249,14 +272,17 @@ function _dvrChatReplayPaint(streamSec) {
     }
 }
 
-async function _dvrChatReplayFetch(streamId, startMs) {
+async function _dvrChatReplayFetch(streamId, startMs, { refresh = false } = {}) {
     const state = dvrChatReplayState;
     const gen = ++state.gen;
-    state.status = 'loading';
-    state.entries = [];
-    state.shown = [];
+    state.fetching = true;
     state.retryAt = 0;
-    state.stick = true;
+    if (!refresh) {
+        state.status = 'loading';
+        state.entries = [];
+        state.shown = [];
+        state.stick = true;
+    }
     try {
         const headers = { Accept: 'application/json' };
         if (typeof authHeaders === 'function') {
@@ -272,15 +298,47 @@ async function _dvrChatReplayFetch(streamId, startMs) {
         if (gen !== state.gen) return;
         state.entries = _dvrChatReplayBuild(data, startMs);
         state.status = 'ready';
+        state.fetchedAt = Date.now();
     } catch {
         if (gen !== state.gen) return;
-        state.status = 'error';
         state.retryAt = Date.now() + 15000;
+        if (!refresh || state.status !== 'ready') state.status = 'error';
+    } finally {
+        if (gen === state.gen) state.fetching = false;
     }
     try { _dvrChatReplayTick(); } catch { /* the page may have gone */ }
 }
 
+function _dvrChatReplayHookChat() {
+    if (typeof window === 'undefined') return;
+    if (typeof window.handleChatMessage === 'function' && !window.handleChatMessage._dvrReplayHooked) {
+        const orig = window.handleChatMessage;
+        const wrapped = function (msg) {
+            const out = orig.apply(this, arguments);
+            if (msg && (msg.type === 'delete-messages' || msg.type === 'purge' || msg.type === 'clear')) {
+                _dvrChatReplayInvalidate();
+                try { _dvrChatReplayTick(); } catch { /* */ }
+            }
+            return out;
+        };
+        wrapped._dvrReplayHooked = true;
+        try { window.handleChatMessage = wrapped; } catch { /* */ }
+    }
+    if (typeof window.removeMessagesFromDom === 'function' && !window.removeMessagesFromDom._dvrReplayHooked) {
+        const orig = window.removeMessagesFromDom;
+        const wrapped = function () {
+            const out = orig.apply(this, arguments);
+            _dvrChatReplayInvalidate();
+            try { _dvrChatReplayTick(); } catch { /* */ }
+            return out;
+        };
+        wrapped._dvrReplayHooked = true;
+        try { window.removeMessagesFromDom = wrapped; } catch { /* */ }
+    }
+}
+
 function _dvrChatReplayTick() {
+    _dvrChatReplayHookChat();
     const page = document.getElementById('page-channel');
     const sidebar = document.getElementById('chat-sidebar');
     const live = document.getElementById('chat-messages');
@@ -302,9 +360,13 @@ function _dvrChatReplayTick() {
         state.stick = true;
         state.lastSec = null;
         state.retryAt = 0;
+        state.fetchedAt = 0;
         _dvrChatReplayFetch(streamId, startMs);
     } else if (state.status === 'idle' || (state.status === 'error' && Date.now() >= state.retryAt)) {
         _dvrChatReplayFetch(streamId, startMs);
+    } else if (state.status === 'ready' && !state.fetching && Date.now() >= state.retryAt
+        && Date.now() - state.fetchedAt >= DVR_CHAT_REPLAY_REFRESH_MS) {
+        _dvrChatReplayFetch(streamId, startMs, { refresh: true });
     }
     sidebar.classList.add('dvr-chat-replaying');
     state.panel.hidden = false;
@@ -316,6 +378,15 @@ function _dvrChatReplayTick() {
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && document.getElementById && !window._ovDvrChatReplayStarted) {
     window._ovDvrChatReplayStarted = true;
     window.addEventListener('ov-live:dvr-ready', () => { try { _dvrChatReplayTick(); } catch { /* */ } });
+    window.addEventListener('openvibe-auth-changed', () => {
+        _dvrChatReplayInvalidate();
+        try { _dvrChatReplayTick(); } catch { /* */ }
+    });
+    window.addEventListener('storage', (e) => {
+        if (e && e.key && e.key !== 'token' && e.key !== 'ov_token') return;
+        _dvrChatReplayInvalidate();
+        try { _dvrChatReplayTick(); } catch { /* */ }
+    });
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) { try { _dvrChatReplayTick(); } catch { /* */ } }
     });
