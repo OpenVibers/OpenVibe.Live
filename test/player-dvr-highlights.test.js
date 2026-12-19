@@ -138,7 +138,7 @@ for (const [what, added] of [
     const partial = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [PARTS[0], added] } });
     assert.ok(partial, `a new part with ${what} keeps the earlier verified highlights`);
     assert.deepStrictEqual(partial.parts, earlyFeed.parts);
-    assert.strictEqual(partial.pending.length, what === 'unknown stream offset' ? 1 : 0, `a new part with ${what} keeps only its pending ambiguity data`);
+    assert.strictEqual(partial.pending.length, 1, `a new part with ${what} stays as pending ambiguity data`);
     assert.strictEqual(partial.key, earlyFeed.key, `a new part with ${what} keeps the same marker feed key`);
 }
 assert.strictEqual(vm.runInContext(`_dvrVerifiedSpans([{from_ms:0,to_ms:10},{from_ms:5,to_ms:20}])`, ctx), null, 'overlapping ranges are not a verified proof');
@@ -182,6 +182,23 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
     const pendingWithheld = JSON.parse(JSON.stringify(vm.runInContext(
         `_dvrBindMarkers(${JSON.stringify(marker)}, ${JSON.stringify(PENDING)}, [{from:0,to:50000}], [], 2)`, ctx)));
     assert.deepStrictEqual(pendingWithheld, [], 'a later part with unknown stream offset cannot be clicked');
+    const ACTIVE_AMBIG = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, active_vod_id: 6101, parts: [
+        { vod_id: 6100, start_sec: 0, duration_sec: 50, stream_offset_sec: 0 },
+        { vod_id: 6101, start_sec: 50, duration_sec: 60, stream_offset_sec: 110 },
+    ] } });
+    const partialWithheld = JSON.parse(JSON.stringify(vm.runInContext(
+        `_dvrBindMarkers(${JSON.stringify(marker)}, ${JSON.stringify(ACTIVE_AMBIG)}, [{from:0,to:50000}], [], 2)`, ctx)));
+    assert.deepStrictEqual(partialWithheld, [], 'a partially indexed active part and an older part of the same indexed duration are ambiguous');
+    const ACTIVE_ALIGNED = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, active_vod_id: 6101, parts: [
+        { vod_id: 6100, start_sec: 0, duration_sec: 50, stream_offset_sec: 0 },
+        { vod_id: 6101, start_sec: 50, duration_sec: 60, stream_offset_sec: 110 },
+    ] } });
+    const alignedMarkers = [{ id: 'old_10s', at_ms: 10000, kind: 'highlight' }, { id: 'active_60s', at_ms: 60000, kind: 'highlight' }];
+    const alignedBound = JSON.parse(JSON.stringify(vm.runInContext(
+        `_dvrBindMarkers(${JSON.stringify(alignedMarkers)}, ${JSON.stringify(ACTIVE_ALIGNED)}, [{from:0,to:50000},{from:50000,to:100000}], [], 2)`, ctx)));
+    assert.deepStrictEqual(alignedBound.map((m) => [m.id, m.partVodId, m.localSec, m.streamSec]), [
+        ['old_10s', 6100, 10, 10], ['active_60s', 6101, 10, 120],
+    ], 'an older indexed part and a shorter indexed prefix of the active part bind to their own VOD offsets');
 }
 
 // ── The marker feed loader, refresh, stale-clearing and proof failures ─────

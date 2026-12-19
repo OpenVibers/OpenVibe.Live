@@ -52,12 +52,12 @@ function _dvrMarkerFeedFromInfo(info) {
         if (!Number.isSafeInteger(vodId) || vodId <= 0 || seen.has(vodId)) return null;
         seen.add(vodId);
         const start = scalar(p.start_sec), duration = scalar(p.duration_sec), offset = scalar(p.stream_offset_sec);
-        if (!Number.isFinite(start) || start < 0 || !Number.isFinite(duration) || duration <= 0) continue;
-        // A new part without a verified stream offset must not hide earlier verified highlights, but it
-        // still occupies a duration on the indexed timeline, so keep it as a pending candidate for
-        // ambiguity proof while keying only verified parts.
-        if (!Number.isFinite(offset) || offset < 0) {
-            pending.push({ vod_id: vodId, start_sec: start, duration_sec: duration });
+        if (!Number.isFinite(start) || start < 0) continue;
+        // A new part without a verified stream offset or duration must not hide earlier verified
+        // highlights, but it still occupies a place on the recording: keep it as a pending candidate for
+        // the ambiguity proof while keying only verified parts.
+        if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(offset) || offset < 0) {
+            pending.push({ vod_id: vodId, start_sec: start, duration_sec: Number.isFinite(duration) && duration > 0 ? duration : 0 });
             continue;
         }
         parts.push({ vod_id: vodId, start_sec: start, duration_sec: duration, stream_offset_sec: offset });
@@ -68,7 +68,11 @@ function _dvrMarkerFeedFromInfo(info) {
     for (let i = 1; i < parts.length; i++) {
         if (parts[i].start_sec < parts[i - 1].start_sec + parts[i - 1].duration_sec - 1e-6) return null;
     }
-    return { url, objectId, parts, pending, key: JSON.stringify([url, objectId, parts]) };
+    let activeVodId = null;
+    const active = scalar(f.active_vod_id);
+    if (Number.isSafeInteger(active) && active > 0) activeVodId = active;
+    else if (typeof dvrState !== 'undefined' && dvrState && Number.isSafeInteger(Number(dvrState.vodId)) && Number(dvrState.vodId) > 0) activeVodId = Number(dvrState.vodId);
+    return { url, objectId, parts, pending, activeVodId, key: JSON.stringify([url, objectId, parts]) };
 }
 
 /** Sorted nonoverlapping half-open integer-ms spans, or null when the proof is malformed. */
@@ -96,6 +100,8 @@ function _dvrIndexedTransitions(feed, ranges, gaps) {
     const edgeSet = new Set([0]);
     for (const r of ranges) { edgeSet.add(r.from); edgeSet.add(r.to); }
     for (const g of gaps) { edgeSet.add(g.from); edgeSet.add(g.to); }
+    const liveEdge = Math.max(...edgeSet);
+    const activeId = feed.activeVodId != null ? String(feed.activeVodId) : null;
     const candidates = [];
     for (const p of feed.parts) candidates.push({ part: p, verified: true });
     for (const p of feed.pending || []) candidates.push({ part: p, verified: false });
@@ -104,13 +110,32 @@ function _dvrIndexedTransitions(feed, ranges, gaps) {
     const transitions = [];
     for (const c of candidates) {
         const durationMs = Math.round(c.part.duration_sec * 1000);
-        if (!Number.isSafeInteger(durationMs) || durationMs <= 0) continue;
+        const isActive = activeId != null && String(c.part.vod_id) === activeId;
         const next = new Set(reach);
-        for (const start of reach) {
-            const end = start + durationMs;
-            if (!edgeSet.has(end)) continue;
-            transitions.push({ part: c.part, verified: c.verified, start, end });
-            next.add(end);
+        if (isActive && Number.isSafeInteger(durationMs) && durationMs > 0) {
+            // The active recording part is indexed only as far as its fragments have been published:
+            // it may span from its canonical start up to the snapshot's live edge, bounded by its length.
+            for (const start of reach) {
+                if (liveEdge > start && liveEdge - start <= durationMs) {
+                    transitions.push({ part: c.part, verified: c.verified, start, end: liveEdge });
+                    next.add(liveEdge);
+                }
+            }
+        } else if (!isActive && Number.isSafeInteger(durationMs) && durationMs > 0) {
+            for (const start of reach) {
+                const end = start + durationMs;
+                if (!edgeSet.has(end)) continue;
+                transitions.push({ part: c.part, verified: c.verified, start, end });
+                next.add(end);
+            }
+        } else if (isActive && Number.isFinite(c.part.duration_sec) && c.part.duration_sec > 0) {
+            const fullMs = Math.round(c.part.duration_sec * 1000);
+            for (const start of reach) {
+                if (liveEdge > start && liveEdge - start <= fullMs) {
+                    transitions.push({ part: c.part, verified: c.verified, start, end: liveEdge });
+                    next.add(liveEdge);
+                }
+            }
         }
         reach = next;
     }
@@ -180,8 +205,9 @@ function _updateDvrMarkerFeed(feed) {
         _setDvrMarkerFeed(next);
         return;
     }
-    // Same URL and verified part map: keep the current rows while a changed pending part re-proves them.
-    const pendingChanged = JSON.stringify(next.pending || []) !== JSON.stringify(dvrState.markerFeed.pending || []);
+    // Same URL and verified part map: keep the current rows while a changed pending part or active part re-proves them.
+    const pendingChanged = JSON.stringify(next.pending || []) !== JSON.stringify(dvrState.markerFeed.pending || [])
+        || next.activeVodId !== dvrState.markerFeed.activeVodId;
     if (pendingChanged) {
         dvrState.markerGen++;
         if (dvrState.markerFlight) { try { dvrState.markerFlight.abort(); } catch { /* */ } dvrState.markerFlight = null; }

@@ -337,17 +337,22 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
         try {
             const rec = vod.recording;
             if (rec && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(rec.id || '')) && publicVod) {
-                // A new part without an indexed duration or a known stream offset must not hide the
-                // earlier verified parts' highlights: keep the verified parts in the marker map.
-                const parts = (await require('../streaming/recordings').presentParts(rec)).filter((p) =>
-                    Number.isFinite(p.start_sec) && p.start_sec >= 0
-                    && Number.isFinite(p.duration_sec) && p.duration_sec > 0
-                    && Number.isFinite(p.stream_offset_sec) && p.stream_offset_sec >= 0);
+                // Keep every part with a placement on the recording, even an incomplete new part with
+                // zero duration or no known stream offset: the browser needs it to recognize ambiguous
+                // markers (and its partial active part) instead of clicking an older VOD.
+                const parts = (await require('../streaming/recordings').presentParts(rec))
+                    .filter((p) => Number.isFinite(p.start_sec) && p.start_sec >= 0)
+                    .map((p) => ({
+                        vod_id: p.vod_id, start_sec: p.start_sec,
+                        duration_sec: Number.isFinite(p.duration_sec) && p.duration_sec > 0 ? p.duration_sec : 0,
+                        stream_offset_sec: Number.isFinite(p.stream_offset_sec) && p.stream_offset_sec >= 0 ? p.stream_offset_sec : null,
+                    }));
                 if (parts.length) {
                     markerFeed = {
                         url: media.vodTimelineUrl(rec.id),
                         object_id: rec.id,
-                        parts: parts.map((p) => ({ vod_id: p.vod_id, start_sec: p.start_sec, duration_sec: p.duration_sec, stream_offset_sec: p.stream_offset_sec })),
+                        active_vod_id: Number(vod.id),
+                        parts,
                     };
                 }
             }
