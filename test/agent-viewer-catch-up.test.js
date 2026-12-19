@@ -12,7 +12,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 class Socket extends EventTarget {
     static OPEN = 1;
     static peers = [];
-    constructor() { super(); this.readyState = 1; this.log = []; Socket.peers.push(this); }
+    constructor(url) { super(); this.url = url; this.readyState = 1; this.log = []; Socket.peers.push(this); }
     message(msg) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(msg) })); }
     send(raw) {
         const m = JSON.parse(raw);
@@ -20,10 +20,11 @@ class Socket extends EventTarget {
         const reply = {
             watch: {type: 'sfu-viewer-ready', rtpCapabilities: {}, producers: [{ id: 'desk-camera' }]},
             'sfu-viewer-create-transport': {type: 'sfu-viewer-transport-created', id: 'this-peer'},
-            'sfu-viewer-consume': {type: 'sfu-viewer-consumed', id: 'video', producerId: 'desk-camera', kind: 'video'},
+            'sfu-viewer-consume': {type: 'sfu-viewer-consumed', id: 'video', producerId: 'desk-camera', kind: this.audioOnly ? 'audio' : 'video'},
             'sfu-viewer-restart': {type: 'sfu-viewer-ready', rtpCapabilities: {}, producers: [{ id: 'desk-camera' }]},
         }[m.type];
-        if (reply) queueMicrotask(() => this.message(reply));
+        const actual = m.type === 'sfu-viewer-restart' && 'restartReply' in this ? this.restartReply : reply;
+        if (actual) queueMicrotask(() => this.message(actual));
     }
     close() { this.readyState = 3; this.dispatchEvent(new Event('close')); }
     get restarts() { return this.log.filter(t => t === 'sfu-viewer-restart').length; }
@@ -32,7 +33,7 @@ class Device {
     async load() {}
     createRecvTransport() {
         const recv = { id: 'this-peer', on() {}, close() { this.closed = true; },
-            consume: async () => ({ track: Object.assign(new EventTarget(), { kind: 'video' }) }) };
+            consume: async ({kind}) => ({ track: Object.assign(new EventTarget(), {kind}) }) };
         return recv;
     }
 }
@@ -58,18 +59,32 @@ const window = { location: { protocol: 'https:', host: 'test.invalid' } };
 const document = { hidden: false };
 const loader = "import('/js/vendor/mediasoup-client-3.18.7.min.js')";
 assert.ok(source.includes(loader), 'mock the one vendor import only');
+// Only advance timers explicitly: timeouts, negative acknowledgements and identity are deterministic.
+const timers = new Map();
+let time = 0, timerId = 0;
+function later(f, ms) { const id = ++timerId; timers.set(id, { at: time + ms, f }); return id; }
+async function advance(ms) {
+    const end = time + ms;
+    for (;;) {
+        const first = [...timers.entries()].sort((a,b) => a[1].at-b[1].at)[0];
+        if (!first || first[1].at > end) break;
+        timers.delete(first[0]); time = first[1].at; first[1].f(); await tick();
+    }
+    time = end; await tick();
+}
 vm.runInNewContext(source.replace(loader, 'Promise.resolve({Device})'), {
-    window, document, Device, WebSocket: Socket, MediaStream: Stream, console, setTimeout, clearTimeout,
+    window, document, Device, WebSocket: Socket, MediaStream: Stream, console, Date: {now: () => time}, setTimeout: later, clearTimeout: id => timers.delete(id),
 });
 async function open() {
     const video = new Video();
     const curtain = { hidden: true };
-    const player = window.AgentPlayer.create({ streamId: 42, video, curtain });
+    const state = {};
+    const player = window.AgentPlayer.create({ streamId: 42, viewTicket: 'fixture-only', video, curtain, state });
     const socket = Socket.peers.at(-1);
     socket.dispatchEvent(new Event('open'));
     await tick();
     assert.ok(video.srcObject, 'the viewer played the authorized stream');
-    return { video, socket, player, curtain };
+    return { video, socket, player, curtain, state };
 }
 (async () => {
     const a = await open(), b = await open();
@@ -101,5 +116,57 @@ async function open() {
     old?.(140000, { receiveTime: 131000, presentationTime: 140000 });
     assert.equal(s.restarts, 1, 'late callback after close is inert');
     b.player.close();
+    for (const reply of [null, {type:'sfu-source-unavailable'}, {type:'sfu-viewer-error', error:'fixture'}]) {
+        const {video, socket, player} = await open();
+        socket.restartReply = reply;
+        video.show(9000, 7000); video.show(9040, 7040);
+        await tick();
+        const count = Socket.peers.length;
+        const delay = reply ? 1000 : 12000;
+        await advance(delay - 1);
+        assert.equal(socket.readyState, Socket.OPEN, 'no immediate retry loop');
+        await advance(1);
+        assert.equal(socket.readyState, 3, 'failure or no acknowledgement closes only the affected socket');
+        await advance(999);
+        assert.equal(Socket.peers.length, count, 'backoff before reconnect');
+        await advance(1);
+        const next = Socket.peers.at(-1);
+        assert.notEqual(next, socket); assert.equal(next.url, socket.url, 'same authorized viewer and ticket');
+        next.dispatchEvent(new Event('open')); await tick();
+        assert.ok(video.srcObject, 'replacement recovers media');
+        const fresh = video.srcObject;
+        socket.message({type:'sfu-viewer-error', error:'stale'}); // ignores messages from the earlier connection
+        await advance(30000);
+        assert.equal(Socket.peers.length, count + 1, 'success cancels recovery');
+        assert.equal(video.srcObject, fresh);
+        player.close();
+    }
+    for (const event of ['closed', 'stream-ended', 'new-media']) {
+        const {video, socket, player} = await open();
+        socket.restartReply = null;
+        video.show(9000, 7000); video.show(9040, 7040);
+        const count = Socket.peers.length;
+        if (event === 'closed') player.close();
+        else if (event === 'stream-ended') socket.message({type:event});
+        else socket.message({type:'sfu-viewer-ready', rtpCapabilities:{}, producers:[{id:'desk-camera'}]});
+        await tick(); await advance(100000);
+        assert.equal(Socket.peers.length, count, event + ' cancelled pending recovery');
+        if (event === 'new-media') assert.ok(video.srcObject);
+        player.close();
+    }
+    const audio = await open();
+    audio.socket.audioOnly = true;
+    audio.video.show(9000,7000); audio.video.show(9040,7040);
+    await tick(); await advance(12000);
+    assert.equal(audio.socket.readyState, 3, 'an audio-only reply must not cancel picture recovery');
+    audio.player.close();
+    const stuck = await open(), firstCount = Socket.peers.length;
+    stuck.socket.restartReply = null;
+    stuck.video.show(9000,7000); stuck.video.show(9040,7040);
+    await advance(240000); // its replacement connections do not even open
+    assert.equal(Socket.peers.length, firstCount + 3, 'three replacement connections, then stop');
+    assert.equal(stuck.state.textContent, 'Stream not available');
+    stuck.player.close();
+    console.log('catch-up: unavailable, error, silence, cancellation, and retry exhaustion passed');
     console.log('agent-viewer-catch-up: two viewers, verified two-second backlog, pause/curtain, cooldown, and teardown passed');
 })().catch(e => { console.error(e); process.exitCode = 1; });
