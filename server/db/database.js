@@ -543,8 +543,14 @@ async function resolveStreamBroadcastId(stream) {
         ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, id, stream.created_at]);
     const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
     // Persist so later announces (and later processes) derive the same identity.
-    // First stored ID wins: only fill a NULL, then answer with what is stored.
-    await run('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS NULL', [result, id]);
+    // First stored ID wins: fill only a NULL, and answer with what the guarded
+    // UPDATE itself stored (RETURNING) — a separate read after the write is a
+    // second failure point that used to lose a just-saved predecessor ID.
+    const written = await get('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS NULL RETURNING broadcast_id', [result, id]);
+    if (written && written.broadcast_id != null) return Number(written.broadcast_id);
+    // Lost the race: another writer's ID is the stored one, and the winner lookup
+    // decides. A failed lookup THROWS (never a minted identity); a missing row
+    // (no stored ID after the guarded update matched nothing) keeps the chain value.
     const stored = await get('SELECT broadcast_id FROM streams WHERE id = ?', [id]);
     return stored && stored.broadcast_id != null ? Number(stored.broadcast_id) : result;
 }

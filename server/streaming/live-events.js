@@ -70,8 +70,15 @@ function announceGoLive(stream, streamer) {
 
 async function resolveAndAnnounce(stream, streamer) {
     const db = require('../db/database');
-    let broadcastId = stream.id;
-    try { broadcastId = await db.resolveStreamBroadcastId(stream) || stream.id; } catch { /* this stream stands alone */ }
+    let broadcastId;
+    try { broadcastId = await db.resolveStreamBroadcastId(stream) || stream.id; } catch (e) {
+        // Identity unresolved (a DB read failed): announcing as a fresh broadcast
+        // (stream.id) would double-toast and double-post a resumed part. Skip this
+        // announce entirely — the claim below has not run, so a later announce
+        // (reconnect, retry) resolves and announces once, correctly.
+        try { console.warn('[LiveEvents] broadcast identity unresolved, skipping announce:', e.message); } catch { /* */ }
+        return;
+    }
     // Persisted announced-claim: an RTMP reconnect re-announces the SAME stream
     // row, where broadcastId === stream.id would look fresh. The claim makes
     // the second announce a repeat (no second toast, no second chat line).

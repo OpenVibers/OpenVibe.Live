@@ -218,6 +218,30 @@ const path = require('path');
         assert.strictEqual(Number((await rowOf(S11)).broadcast_id), P11, 'stored broadcast id not rewritten');
         assert.strictEqual(sent.length, sent11, 'reconnect posts no second chat line');
 
+        // 13. A failed identity resolution never announces as a NEW broadcast: no
+        // event, no chat line, no claim — the retry announces once, as the resume.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (12, 'ned', 'Ned', ?)`, ['f'.repeat(32)]);
+        const ned = { id: 12, username: 'ned', display_name: 'Ned', subject_id: 'usr_' + 'F'.repeat(26) };
+        const P12 = await mkStream(12);
+        await liveEvents.announceGoLive(await rowOf(P12), ned);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'ned first go-live is fresh');
+        await db.endStream(P12, 'heartbeat_lost');
+        const S12 = await mkStream(12);
+        const sent12 = sent.length;
+        const bcBefore = broadcasts().length;
+        const resolveOrig = db.resolveStreamBroadcastId;
+        try {
+            db.resolveStreamBroadcastId = async () => { throw new Error('fixture: temporary resolver read failure'); };
+            await liveEvents.announceGoLive(await rowOf(S12), ned);
+        } finally { db.resolveStreamBroadcastId = resolveOrig; }
+        assert.strictEqual(broadcasts().length, bcBefore, 'failed resolution emits no announce at all');
+        assert.strictEqual(sent.length, sent12, 'failed resolution posts no chat line');
+        assert.strictEqual((await rowOf(S12)).broadcast_announced_at, null, 'failed resolution does not claim the announce');
+        await liveEvents.announceGoLive(await rowOf(S12), ned);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'retry announces as the resumed broadcast');
+        assert.strictEqual(broadcasts().at(-1).broadcast_id, P12, 'retry carries the predecessor broadcast id');
+        assert.strictEqual(sent.length, sent12, 'retry posts no second chat line');
+
         console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
     } finally {
         delivery.message = origMessage; delivery.after = origAfter;
