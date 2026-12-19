@@ -2,11 +2,12 @@
 
 // Finished Media recordings are analysed as one OpenVibe.AI workflow run. This
 // module never decodes media on Live; the signed URL also works for private items.
+const { createHash, randomUUID } = require('node:crypto');
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
 const { inVodTime, clockMapping } = require('../media-proxy/vod-time');
-const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('../media-proxy/source-revision');
+const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision, mediaPlanOf, verifiedSourceRevision } = require('../media-proxy/source-revision');
 
 const inFlight = new Set();
 let failures = 0;
@@ -202,7 +203,7 @@ async function clipStampBody(item, proof, objectId, analyzedHash) {
  * outcome may fail the analysis. The owning-app service authority for this write is
  * AI #917's pipelineTrack rule.
  */
-async function publishSourceCaptions(kind, item, segments, language, proof = null, analyzedHash = null, verifyItem = undefined) {
+async function publishSourceCaptions(kind, item, segments, language, proof = null, analyzedHash = null, isCurrent = null) {
     if (!aiService.enabled()) return 'skip';
     const lang = String(language || '').trim();
     if (lang.toLowerCase() === 'auto' || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang)) return 'skip';
@@ -217,9 +218,9 @@ async function publishSourceCaptions(kind, item, segments, language, proof = nul
     }
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return item && item.id != null ? 'retry' : 'skip';
-    // Clips stamp through the persisted generation proof (fresh Media verification);
-    // VODs stamp through the captured generation proof, re-checked against verifyItem.
-    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...(kind === 'clip' ? await clipStampBody(item, proof, objectId, analyzedHash) : stampFor(proof, kind, verifyItem !== undefined ? verifyItem : item, objectId)) }).catch(() => ({ status: 0 }));
+    const stamp = kind === 'clip' ? await clipStampBody(item, proof, objectId, analyzedHash) : await vodStampBody(item, proof, objectId);
+    if (isCurrent && !await isCurrent()) return 'stale';
+    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...stamp }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -232,46 +233,81 @@ async function publishSourceCaptions(kind, item, segments, language, proof = nul
  *  success/permanent outcomes clear it. Bookkeeping never throws into the analysis. */
 const MAX_DESCRIPTION_EVENTS = 5000;   // AI's /v1/audio/descriptions events cap
 
-// Generation proof (#692 step 5): a stamp is only ever sent bound to the snapshot
-// the analysis actually ran on. Before analysis, capture together: the verified
-// Media object id, the byte-source identity (kind+id+object), the clock mapping
-// identity (a clip's exact window; a recording's parts or stream), and the
-// snapshot's source_revision when it carries a valid one. A registration stamps
-// only when a fresh read still matches that proof (object + clock; a DIFFERENT
-// valid stamp on the fresh read is a mismatch too); anything missing or changed
-// publishes unstamped -- AI stores it unstamped and the reader withholds, never a
-// wrong-source proof. The proof is carried in-module across the persisted publish
-// retries; a restart loses it, which fails closed (unstamped), never open. The
-// production paths (backfill/finalize) pass raw Media metadata, which carries no
-// stamp today, so their registrations stay unstamped until a producer snapshot
-// (Live #1536's detail stamp) is the thing being analysed.
+// For now, only a small public file-backed single VOD can furnish byte proof.
+// Keep long, joined, private or otherwise unprovable recordings on the existing
+// unstamped playback/streaming path. A signed URL that changes on rejoin isn't
+// used for a verified run: AI requires the same workflow input for its key.
+const MAX_VERIFIED_VOD_BYTES = 512 * 1024 * 1024;
+// Media's ordinary served VTT currently drops unstamped sound descriptions
+// from stamped captions. Off until the compatibility rollout is coordinated.
+function vodRevisionEnabled() { return process.env.LIVE_VOD_CAPTION_REVISION === '1'; }
 const REV_RE = /^[0-9a-f]{64}$/;
 function validRevision(v) { return typeof v === 'string' && REV_RE.test(v) ? v : null; }
-function clockIdentity(kind, item) {
-    if (!item) return null;
-    if (kind === 'clip') {
-        const vodId = Number(item.vod_id), start = Number(item.start_time), end = Number(item.end_time);
-        return Number.isFinite(vodId) && vodId > 0 && Number.isFinite(start) && Number.isFinite(end) && end > start
-            ? `clip:${vodId}:${start}:${end}` : null;
-    }
-    const parts = item.recording && Array.isArray(item.recording.parts) ? item.recording.parts : null;
-    if (parts && parts.length) {
-        return 'parts:' + parts.map((p) => [p && p.stream_offset_sec, p && p.start_sec, p && p.duration_sec].map((n) => Number(n)).join(',')).join(';');
-    }
-    const streamId = Number(item.stream_id);
-    return Number.isFinite(streamId) && streamId > 0 ? `stream:${streamId}` : `vod:${item.id}`;
+async function verifiedVodBytes(id) {
+    try {
+        const reads = clipProofReads(); // the same fresh reads and Live time projection as VOD detail
+        const readVod = async (vodId, signal) => {
+            const vod = await reads.readVod(vodId, signal);
+            return vod && Number(vod.id) === Number(vodId) && vod.status === 'ready'
+                && vod.visibility === 'public' && !(vod.recording?.parts?.length > 1) ? vod : null;
+        };
+        const raw = await readVod(id, AbortSignal.timeout(2000));
+        const plan = mediaPlanOf(raw);
+        if (!plan) return null;
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${id}`, { timeoutMs: 2000 });
+        const binding = clipObjectBinding(obj); // Media's med_ id, verified bytes and verified hash
+        const size = Number(obj?.size_bytes);
+        if (!binding || obj.kind !== 'vod' || obj.lifecycle_status !== 'ready' || obj.visibility !== 'public'
+            || (obj.metadata?.virtual === true && obj.metadata.materialized !== true)
+            || !Number.isSafeInteger(size) || size <= 0 || size > MAX_VERIFIED_VOD_BYTES) return null;
+        // Media's content_revision is the canonical object/hash/size tuple, not
+        // the file digest AI reports. Prove they belong to this same recording.
+        const content = createHash('sha256').update(JSON.stringify({
+            v: 2, oid: binding.id, content_hash: obj.content_hash, size_bytes: size,
+        })).digest('hex');
+        if (raw.content_revision !== content) return null;
+        const presented = await reads.presentCurrent(raw);
+        if (!presented || presented.recording?.joined || presented.recording?.parts?.length > 1) return null;
+        const revision = await verifiedSourceRevision(presented, plan, { ...reads, readVod });
+        return revision ? { revision, content, objectId: binding.id, hash: binding.content_hash, userId: raw.user_id ?? null } : null;
+    } catch { return null; }
 }
-async function captureProof(kind, item) {
-    const objectId = await resolveObjectId(kind, item).catch(() => null);
-    return { kind, id: item && item.id, objectId: objectId || null, clock: clockIdentity(kind, item), revision: validRevision(item && item.source_revision) };
+async function freezeVodProof(item, attempt, state) {
+    let row = state;
+    if (Number(row?.ai_generation_attempt) !== attempt || !row?.ai_generation_token) {
+        let proof = null;
+        // A supplied stamp is only a candidate, never proof. Eligible raw
+        // Media rows can also be proved using Live's own revision calculation.
+        const revision = validRevision(item.source_revision);
+        const readyPublic = item.source_revision == null && item.status === 'ready' && item.visibility === 'public'
+            && !(item.recording?.parts?.length > 1);
+        const rawContent = readyPublic ? validRevision(item.content_revision) : null;
+        // vod.ready events deliberately omit the read-time revision. The byte
+        // count is just a cheap hint; the fresh Live/Media proof still decides.
+        const hintedSize = Number(item.file_size);
+        const readyEvent = readyPublic && item.content_revision == null
+            && Number.isSafeInteger(hintedSize) && hintedSize > 0 && hintedSize <= MAX_VERIFIED_VOD_BYTES;
+        if (vodRevisionEnabled() && (revision || rawContent || readyEvent)) {
+            const fresh = await verifiedVodBytes(item.id);
+            if (fresh && (!revision || fresh.revision === revision) && (!rawContent || fresh.content === rawContent)
+                && String(fresh.userId) === String(item.user_id ?? null)) {
+                const url = media.publicUrl('/o/' + encodeURIComponent(fresh.objectId));
+                if (url) proof = { ...fresh, url, language: await require('./transcribe').speechLanguage(item.user_id, { local: false }) };
+            }
+        }
+        row = await db.freezeVodGeneration(item.id, attempt, randomUUID(), proof);
+    }
+    if (!row?.ai_generation_token) return null;
+    let proof = null;
+    try { proof = JSON.parse(row.ai_generation_proof_json || 'null'); } catch { /* no trusted proof */ }
+    if (proof && (!validRevision(proof.revision) || !validAnalyzedHash(proof.hash) || !proof.url || !proof.objectId || !proof.language)) proof = null;
+    return { token: row.ai_generation_token, proof };
 }
-function stampFor(proof, kind, item, objectId) {
-    if (!proof || !proof.revision || proof.kind !== kind || String(item && item.id) !== String(proof.id)) return {};
-    if (!proof.objectId || !objectId || objectId !== proof.objectId) return {};
-    if (!proof.clock || clockIdentity(kind, item) !== proof.clock) return {};
-    const itemRev = validRevision(item && item.source_revision);
-    if (!itemRev || itemRev !== proof.revision) return {};
-    return { source_revision: proof.revision };
+async function vodStampBody(item, proof, objectId) {
+    if (!vodRevisionEnabled() || !validRevision(proof?.revision) || !validAnalyzedHash(proof?.hash) || proof.objectId !== objectId) return {};
+    const fresh = await verifiedVodBytes(item.id);
+    return fresh?.revision === proof.revision && fresh.hash === proof.hash && fresh.objectId === objectId
+        ? { source_revision: proof.revision } : {};
 }
 
 /**
@@ -281,7 +317,7 @@ function stampFor(proof, kind, item, objectId) {
  * it serves. VODs only — a clip's window into the stream timeline is a later refinement.
  * Same outcome vocabulary as publishSourceCaptions.
  */
-async function publishDescriptions(kind, item, lang, proof = null, verifyItem = undefined) {
+async function publishDescriptions(kind, item, lang, isCurrent = null) {
     if (kind !== 'vod' || !item || !item.stream_id || !aiService.enabled()) return 'skip';
     let events = [];
     try { events = await db.getTimeline(item.stream_id, { kind: 'sound', limit: 20000, strict: true }) || []; } catch { return 'retry'; }
@@ -309,7 +345,9 @@ async function publishDescriptions(kind, item, lang, proof = null, verifyItem = 
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return 'retry';
     const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
-    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts, ...stampFor(proof, kind, verifyItem !== undefined ? verifyItem : item, objectId) }).catch(() => ({ status: 0 }));
+    if (isCurrent && !await isCurrent()) return 'stale';
+    // These cues come from Live's sound timeline, not from AI's verified file input.
+    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -320,10 +358,12 @@ async function publishDescriptions(kind, item, lang, proof = null, verifyItem = 
 /** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:
  *  a transient failure of either schedules the bounded retry (both re-register
  *  idempotently); a permanent skip of one does not block the other's landed state. */
-async function publishTracks(kind, item, segments, language, proof = null, analyzedHash = null, verifyItem = undefined) {
-    const captions = await publishSourceCaptions(kind, item, segments, language, proof, analyzedHash, verifyItem);
+async function publishTracks(kind, item, segments, language, proof = null, analyzedHash = null, isCurrent = null) {
+    const captions = await publishSourceCaptions(kind, item, segments, language, proof, analyzedHash, isCurrent);
+    if (captions === 'stale') return 'stale';
     const lang = String(language || '').trim();
-    const descriptions = await publishDescriptions(kind, item, lang, proof, verifyItem).catch(() => 'skip');
+    const descriptions = await publishDescriptions(kind, item, lang, isCurrent).catch(() => 'skip');
+    if (descriptions === 'stale') return 'stale';
     if (captions === 'retry' || descriptions === 'retry') return 'retry';
     if (captions === 'done' || descriptions === 'done') return 'done';
     return 'skip';
@@ -370,9 +410,9 @@ async function publishDueRetries(kind) {
         // describes the stored transcript (proof attempt == transcript generation);
         // missing or mismatched publishes unstamped. VOD proof: persisted ON this
         // row with the stored transcript (setVodTranscriptWithProof), so it always
-        // describes these words; the fresh dueItem is its verification read, so a
-        // source changed since transcription publishes unstamped, never re-stamped
-        // from the refreshed metadata.
+        // describes these words. The caption publisher independently rechecks
+        // Live's current media and clock proof; dueItem supplies the ordinary
+        // Media shape for visibility/identity resolution and description timing.
         const genKey = kind === 'clip' ? clipGenerationKey(row.id, row.ai_proof_attempt != null ? row.ai_proof_attempt : row.transcript_attempts) : null;
         const proof = kind === 'clip'
             ? (row.ai_proof_attempt != null
@@ -381,12 +421,25 @@ async function publishDueRetries(kind) {
                 && validAnalyzedHash(row.ai_analyzed_sha256) === planContentHash(row.ai_proof_plan)
                 ? { plan: row.ai_proof_plan, stamp: row.ai_proof_stamp, objectId: row.ai_proof_object_id }
                 : null)
-            : (row.ai_proof_revision ? { kind: 'vod', id: row.id, objectId: row.ai_proof_object_id || null, clock: row.ai_proof_clock || null, revision: row.ai_proof_revision } : null);
+            : (row.ai_proof_revision && row.ai_proof_sha256
+                ? { objectId: row.ai_proof_object_id, revision: row.ai_proof_revision, hash: row.ai_proof_sha256 } : null);
+        const isCurrent = kind === 'vod' ? async () => {
+            // Fresh Media/clock reads can outlive a replacement of the words.
+            // Verify the finalized result, not the next attempt's pending proof.
+            const latest = await db.getVodAiState(row.id).catch(() => null);
+            return !!latest && latest.ai_transcript_json === row.ai_transcript_json
+                && latest.ai_proof_object_id === row.ai_proof_object_id
+                && latest.ai_proof_revision === row.ai_proof_revision
+                && latest.ai_proof_sha256 === row.ai_proof_sha256
+                && latest.caption_publish_lang === row.caption_publish_lang;
+        } : null;
         // Empty stored speech skips only the captions registration (22:21): descriptions
         // still owe their attempt on the same bounded retry.
         const tracksOutcome = Array.isArray(segments) && segments.length
-            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang, proof, kind === 'clip' ? validAnalyzedHash(row.ai_analyzed_sha256) : null, dueItem)
-            : await publishDescriptions(kind, dueItem, row.caption_publish_lang, proof, dueItem).catch(() => 'retry');
+            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang, proof,
+                kind === 'clip' ? validAnalyzedHash(row.ai_analyzed_sha256) : null, isCurrent)
+            : await publishDescriptions(kind, dueItem, row.caption_publish_lang, isCurrent).catch(() => 'retry');
+        if (tracksOutcome === 'stale') { tried++; continue; }
         // Descriptions were never even attempted without the full Media view (21:53): a
         // captions success this round must not clear the owed retry.
         const outcome = vodReadFailed ? 'retry' : tracksOutcome;
@@ -407,8 +460,14 @@ async function analyze(kind, item) {
     // A clip trimmed while this ran: its clip.ready cleared the state and moved the attempt on (db.setClipAiWindow), and
     // it gets an analysis of its own. This one describes the old window, so it stores nothing, not even a retry.
     let attemptNo = null;
-    const superseded = async () => kind === 'clip' && attemptNo != null
-        && (Number((await db.getClipAiState(item.id) || {}).transcript_attempts) || 0) !== attemptNo;
+    let vodGeneration = null;
+    const superseded = async () => {
+        if (attemptNo == null) return false;
+        if (kind === 'clip') return (Number((await db.getClipAiState(item.id) || {}).transcript_attempts) || 0) !== attemptNo;
+        if (!vodGeneration) return false;
+        const row = await db.getVodAiState(item.id);
+        return row?.ai_generation_token !== vodGeneration.token || (Number(row?.transcript_attempts) || 0) !== attemptNo;
+    };
     try {
         const state = kind === 'vod' ? await db.getVodAiState(item.id) : await db.getClipAiState(item.id);
         // One AI run per attempt: a retry after a failure starts a new run, while a run still going when the poll
@@ -425,10 +484,12 @@ async function analyze(kind, item) {
                 attemptNo = await db.bumpClipTranscriptAttempt(item.id);
             }
         }
-        // Capture the generation proof BEFORE the run transcribes anything (#692):
-        // verified object, byte source, clock mapping and revision as one snapshot.
-        const proof = await captureProof(kind, item);
-        const src = await source(kind, item);
+        if (kind === 'vod') {
+            vodGeneration = await freezeVodProof(item, attemptNo, state);
+            if (!vodGeneration) return null; // a concurrent replacement already owns this row
+        }
+        const vodProof = vodGeneration?.proof;
+        const src = vodProof ? { url: vodProof.url } : await source(kind, item);
         const mediaUrl = src && src.url;
         if (!mediaUrl) throw new Error('Media did not provide a readable URL');
         // Capture the clip generation proof tightest to the byte source the run is
@@ -437,15 +498,17 @@ async function analyze(kind, item) {
         let genProof = null;
         if (kind === 'clip') genProof = await captureClipProof(item, attemptNo, src.binding, state);
         // The channel's language (C11): AI hears a Japanese recording as Japanese.
-        const language = await require('./transcribe').speechLanguage(item.user_id, { local: false });
+        const language = vodProof?.language || await require('./transcribe').speechLanguage(item.user_id, { local: false });
         // Ingest verification (#692): AI downloads and hashes the bytes before
         // reading them when media_sha256 is supplied, and reports the hash it
         // actually ingested -- the only proof of what the transcript came from.
-        const expectIngestHash = kind === 'clip' && genProof ? planContentHash(genProof.plan) : null;
+        const expectIngestHash = kind === 'clip' ? (genProof ? planContentHash(genProof.plan) : null) : vodProof?.hash;
         const runOpts = {
             target: { service: 'live', type: kind, id: String(item.id) },
-            attribution: aiService.ownerRef(item.user_id),
-            idempotencyKey: `live.media.analyze:${kind}:${item.id}:${attemptNo}`,
+            attribution: aiService.ownerRef(vodProof ? vodProof.userId : item.user_id),
+            // A legacy run may already exist under the ordinary key. A verified
+            // run has distinct immutable inputs and can never rejoin that run.
+            idempotencyKey: `live.media.analyze:${kind}:${item.id}:${attemptNo}${vodProof ? ':verified:' + vodGeneration.token : ''}`,
             // Up to a minute (a clip is usually done by then), never a poll loop: a longer analysis is re-joined
             // in 15 minutes by its key, so the backfill loop is never held for the length of a recording.
             waitMs: Math.max(0, Number(process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS ?? 60000) || 0), pollMs: 0,
@@ -479,6 +542,7 @@ async function analyze(kind, item) {
         // response unexpectedly includes a matching hash.
         const analyzedHash = !streamedFallback && expectIngestHash &&
             validAnalyzedHash(out.media_sha256) === expectIngestHash ? expectIngestHash : null;
+        const completedVodProof = vodProof && analyzedHash === vodProof.hash ? vodProof : null;
         const overview = out.overview.text.trim();
         const segments = out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text }));
         // An overview Live already has (a model's, or a person's edit) is kept: AI's fills only a missing one.
@@ -494,8 +558,10 @@ async function analyze(kind, item) {
         if (out.transcript.available && !partialSpeech) {
             const hasSpeech = !!(segments.length || String(out.transcript.text || '').trim());
             if (hasSpeech || !state || !state.ai_transcript_json) {
-                if (kind === 'vod') await db.setVodTranscriptWithProof(item.id, out.transcript.text || ' ', segments, proof);
-                else {
+                if (kind === 'vod') {
+                    const stored = await db.setVodTranscriptWithProof(item.id, out.transcript.text || ' ', segments, attemptNo, vodGeneration.token, completedVodProof);
+                    if (!stored || Number(stored.changes) !== 1) return null;
+                } else {
                     // Transcript + provenance in ONE attempt-guarded write: if a
                     // newer attempt owns the row by now, store nothing (superseded).
                     const stored = await db.setClipTranscriptWithProof(item.id, out.transcript.text || ' ', segments, attemptNo, genProof, analyzedHash);
@@ -505,22 +571,19 @@ async function analyze(kind, item) {
             // Tracks publish whenever the transcript landed (22:21): captions skip on empty
             // speech internally, but descriptions still owe their attempt -- gating on
             // hasSpeech used to lose the descriptions retry entirely on a silent replay.
-            // Re-read the metadata the VOD proof is checked against: a source
-            // replaced while the run transcribed publishes unstamped, never under
-            // the old stamp. An unreadable re-read verifies nothing (empty item
-            // -> no stamp). Clips stamp through the persisted generation proof.
-            let verifyItem = {};
-            try {
-                const fresh = kind === 'vod' ? await media.getVod(item.id) : await media.getClip(item.id);
-                if (fresh) verifyItem = { ...fresh, id: item.id };
-            } catch { /* keep the empty verification item: unstamped */ }
-            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language, kind === 'clip' ? genProof : proof, kind === 'clip' ? analyzedHash : null, verifyItem);
+            const isCurrent = kind === 'vod' ? () => superseded().then(moved => !moved).catch(() => false) : null;
+            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language,
+                kind === 'clip' ? genProof : completedVodProof, kind === 'clip' ? analyzedHash : null, isCurrent);
+            if (publishOutcome === 'stale') return null;
             await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
             if (kind === 'clip' && publishOutcome !== 'retry') clipGenerations.delete(clipGenerationKey(item.id, attemptNo));
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {
             if (!state || !state.ai_transcript_json) {
-                if (kind === 'vod') await db.setVodTranscript(item.id, ' ', []);
+                if (kind === 'vod') {
+                    const stored = await db.setVodTranscriptWithProof(item.id, ' ', [], attemptNo, vodGeneration.token, null);
+                    if (!stored || Number(stored.changes) !== 1) return null;
+                }
                 else await db.setClipTranscript(item.id, ' ', []);
             }
             await status(item.id, state && state.ai_transcript_json ? 'done' : 'empty', 'no audio stream');

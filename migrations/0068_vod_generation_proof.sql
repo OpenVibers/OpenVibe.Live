@@ -1,9 +1,9 @@
 -- phase: expand
--- Generation proof for VOD captions/descriptions stamps (Live #1541): the proof captured
--- before analysis (resolved object, clock identity, source revision) persisted ON the
--- vod_ai_state row in the same write as the transcript it describes, so a registration
--- retry stamps the generation that produced the stored words -- never a replacement
--- run's proof held only in process memory. NULL = unstamped (pre-proof transcripts).
+-- Before submission, freeze one VOD generation (including the unproved case).
+-- The completed transcript's proof is separate: retries never borrow pending proof.
+ALTER TABLE vod_ai_state ADD COLUMN IF NOT EXISTS ai_generation_attempt integer;
+ALTER TABLE vod_ai_state ADD COLUMN IF NOT EXISTS ai_generation_token text;
+ALTER TABLE vod_ai_state ADD COLUMN IF NOT EXISTS ai_generation_proof_json text;
 ALTER TABLE vod_ai_state ADD COLUMN IF NOT EXISTS ai_proof_object_id text;
-ALTER TABLE vod_ai_state ADD COLUMN IF NOT EXISTS ai_proof_clock text;
 ALTER TABLE vod_ai_state ADD COLUMN IF NOT EXISTS ai_proof_revision text;
+ALTER TABLE vod_ai_state ADD COLUMN IF NOT EXISTS ai_proof_sha256 text;
