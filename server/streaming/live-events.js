@@ -266,14 +266,15 @@ async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
                     WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
                       AND (broadcast_id = ? OR id = ?)
                     ORDER BY id DESC LIMIT 1`, [row.user_id, id, broadcastId, broadcastId]);
-                prev = await db.pendingBroadcastPartEnd(id, broadcastId, prev?.id || 0) || prev;
+                const timing = await db.verifiedBroadcastTiming(id, broadcastId);
+                if (timing && Number(timing.id) >= Number(prev?.id || 0)) prev = timing;
             } catch { await deferResumeCard(db, row); return null; }   // transient lookup failure: retry with backoff
             if (!prev || !prev.ended_at) {
                 await db.clearBroadcastResumePending(id).catch(() => {});
                 return null;
             }
             const endMs = stampMs(prev.ended_at);
-            const startMs = stampMs(row.started_at || row.created_at);
+            const startMs = stampMs(prev.resumed_at || row.started_at || row.created_at);
             if (!Number.isFinite(endMs) || !Number.isFinite(startMs)) {
                 await db.clearBroadcastResumePending(id).catch(() => {});
                 return null;

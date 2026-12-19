@@ -572,34 +572,67 @@ async function pendingBroadcastResumeIds(limit = 50, now = new Date().toISOStrin
 const BROADCAST_MAX_HOPS = 64;
 // Each hop (regardless of ingest engine) uses the same first-after-stop rule and
 // strictly descends the stream ID. A cap isn't evidence of a new broadcast.
+// OpenRestream occurrence clocks, not receipt order or RTMP preallocation,
+// decide which proved window to join. An unproved overlapping local stop may
+// still be its predecessor: never issue an irreversible ID while it is unknown.
 const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
-    SELECT s.id, s.user_id, s.managed_stream_id, s.created_at, s.ended_at, s.broadcast_id,
+    SELECT s.id, s.user_id, s.managed_stream_id, s.created_at, s.started_at, s.ended_at, s.broadcast_id, m.started_at AS openre_started_at,
            NULL::text COLLATE "C" AS openre_session_id, NULL::text COLLATE "C" AS openre_state, NULL::bigint AS openre_revision, 0 AS depth
-      FROM streams s WHERE s.id = ?
+      FROM streams s
+      LEFT JOIN LATERAL (
+        SELECT started_at FROM openre_sessions WHERE stream_id = s.id ORDER BY updated_at DESC, session_id DESC LIMIT 1
+      ) m ON true
+     WHERE s.id = ?
     UNION ALL
     SELECT prior.*, c.depth + 1
       FROM path c
       CROSS JOIN LATERAL (
-        SELECT p.id, p.user_id, p.managed_stream_id, p.created_at, p.ended_at, p.broadcast_id,
-               o.session_id AS openre_session_id, o.state AS openre_state, o.revision AS openre_revision
+        SELECT p.id, p.user_id, p.managed_stream_id, p.created_at, p.started_at, edge.ended_at, p.broadcast_id,
+               o.started_at AS openre_started_at, o.session_id AS openre_session_id,
+               o.state AS openre_state, o.revision AS openre_revision
           FROM streams p
           LEFT JOIN LATERAL (
-            SELECT session_id, state, revision FROM openre_sessions WHERE stream_id = p.id
+            SELECT session_id, state, revision, started_at, ended_at FROM openre_sessions WHERE stream_id = p.id
             ORDER BY updated_at DESC, session_id DESC LIMIT 1
           ) o ON true
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN o.state IN ('ended', 'failed') THEN COALESCE(o.ended_at, p.ended_at) ELSE p.ended_at END AS ended_at,
+                   CASE WHEN o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL
+                        THEN COALESCE(c.openre_started_at, c.started_at, c.created_at) ELSE c.created_at END AS successor_start,
+                   o.session_id IS NOT NULL AND o.state NOT IN ('ended', 'failed') AS awaiting,
+                   COALESCE(o.started_at, p.started_at, p.created_at) AS predecessor_start
+          ) edge
+          CROSS JOIN LATERAL (
+            -- A native successor persists its start at whole-second resolution.
+            -- Match at that same precision only when an authoritative successor
+            -- clock is unavailable; two mirrored clocks retain milliseconds.
+            SELECT CASE WHEN o.session_id IS NOT NULL AND c.openre_started_at IS NULL
+                        THEN date_trunc('second', ov_ts(edge.ended_at)) ELSE ov_ts(edge.ended_at) END AS ended_at,
+                   CASE WHEN o.session_id IS NOT NULL AND c.openre_started_at IS NULL
+                        THEN date_trunc('second', ov_ts(edge.predecessor_start)) ELSE ov_ts(edge.predecessor_start) END AS predecessor_start,
+                   ov_ts(edge.successor_start) AS successor_start
+          ) clock
           WHERE p.user_id = c.user_id AND p.id < c.id AND p.ended_at IS NOT NULL
-            AND ov_ts(p.ended_at) <= ov_ts(c.created_at)
-            AND ov_ts(p.ended_at) > ov_ts(c.created_at) - INTERVAL '30 minutes'
+            AND (clock.ended_at <= clock.successor_start
+                 OR (edge.awaiting AND clock.predecessor_start <= clock.successor_start))
+            AND clock.ended_at > clock.successor_start - INTERVAL '30 minutes'
             AND (p.end_reason NOT IN ('streamer', 'staff') OR (p.end_reason IS NULL AND o.session_id IS NOT NULL))
             AND COALESCE(p.deliberate_end, 0) <> 1
             AND p.managed_stream_id IS NOT DISTINCT FROM c.managed_stream_id
             AND NOT EXISTS (
-                SELECT 1 FROM streams between_parts
-                WHERE between_parts.user_id = p.user_id AND between_parts.id > p.id AND between_parts.id < c.id
-                  AND between_parts.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
-                  AND ov_ts(between_parts.created_at) >= ov_ts(p.ended_at)
-                  AND ov_ts(between_parts.created_at) <= ov_ts(c.created_at))
-          ORDER BY p.ended_at DESC, p.id DESC LIMIT 1
+                SELECT 1 FROM streams b
+                LEFT JOIN LATERAL (
+                    SELECT started_at FROM openre_sessions WHERE stream_id = b.id ORDER BY updated_at DESC, session_id DESC LIMIT 1
+                ) m ON (o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL)
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL
+                                THEN COALESCE(m.started_at, b.started_at, b.created_at) ELSE b.created_at END AS started_at
+                ) mid
+                WHERE b.user_id = p.user_id AND b.id > p.id AND b.id < c.id
+                  AND b.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
+                  AND ov_ts(mid.started_at) >= (CASE WHEN edge.awaiting THEN clock.predecessor_start ELSE clock.ended_at END)
+                  AND ov_ts(mid.started_at) <= clock.successor_start)
+          ORDER BY edge.ended_at DESC, p.id DESC LIMIT 1
       ) prior
       WHERE c.depth < ${BROADCAST_MAX_HOPS} AND (${followIssuedStart ? 'c.depth = 0 OR ' : ''}c.broadcast_id IS NULL)
         AND (c.openre_session_id IS NULL OR c.openre_state IN ('ended', 'failed'))
@@ -614,16 +647,17 @@ async function streamBroadcastProof(streamId) {
           FROM oldest`, [streamId]);
 }
 
-async function pendingBroadcastPartEnd(streamId, broadcastId, knownPartId) {
-    // Only substitute an unassigned middle part if its same proven ancestry
-    // resolves to our stored root. Never invent a different persisted card.
+async function verifiedBroadcastTiming(streamId, broadcastId) {
+    // Use the same proven immediate edge for the gap and id, but never rewrite
+    // a stored card or substitute a different ancestry after the id was issued.
     return await get(`${broadcastPath(true)}
-        SELECT p.id, p.ended_at FROM path p CROSS JOIN oldest
-         WHERE p.depth = 1 AND p.id > ? AND p.broadcast_id IS NULL
+        SELECT p.id, p.ended_at, COALESCE(c.openre_started_at, c.started_at, c.created_at) AS resumed_at
+          FROM path p CROSS JOIN path c CROSS JOIN oldest
+         WHERE p.depth = 1 AND c.depth = 0
            AND COALESCE(oldest.broadcast_id, oldest.id) = ?
            AND (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
            AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)`,
-    [streamId, knownPartId, broadcastId]);
+    [streamId, broadcastId]);
 }
 
 async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
@@ -4410,7 +4444,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, streamBroadcastProof, pendingBroadcastPartEnd, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

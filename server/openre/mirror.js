@@ -49,7 +49,7 @@ function slotRef(payload) {
 // Disconnects, lease loss and drain expiry remain resumable transport endings.
 const isDeliberateEnd = (type, reason) => type === 'openre.session.ended' && reason === 'end_requested';
 
-const toSqlTime = (iso) => { const d = iso ? new Date(iso) : new Date(); return Number.isNaN(d.getTime()) ? null : d.toISOString().replace('T', ' ').slice(0, 19); };
+const sourceTime = (value) => { const d = value == null ? null : new Date(value); return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null; };
 
 /**
  * Apply one event (inside the inbox transaction). Returns { outcome, after? } where after() runs
@@ -99,8 +99,8 @@ async function apply(event) {
         }
         await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, confirmed_at, updated_at)
             VALUES (?, ?, ?, 'live', ?, ?, ov_now(), ov_now())
-            ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, confirmed_at = ov_now(), updated_at = ov_now()`,
-        [sessionId, slot.id, streamId, revision, toSqlTime(p.started_at)]);
+            ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, started_at = excluded.started_at, confirmed_at = ov_now(), updated_at = ov_now()`,
+        [sessionId, slot.id, streamId, revision, sourceTime(p.started_at)]);
         const ended = await db.endOtherLiveStreamsForSlot(slot.id, streamId);
         return {
             outcome: created ? 'created' : 'attached',
@@ -127,7 +127,7 @@ async function apply(event) {
         WHERE openre_sessions.revision < excluded.revision
           AND openre_sessions.stream_id IS NOT DISTINCT FROM excluded.stream_id
         RETURNING session_id`,
-    [sessionId, known ? known.managed_stream_id : slotRef(p), streamId, state, revision, toSqlTime(p.ended_at)]);
+    [sessionId, known ? known.managed_stream_id : slotRef(p), streamId, state, revision, sourceTime(p.ended_at)]);
     if (!saved) return { outcome: 'stale' };
     if (!streamId) return { outcome: 'recorded' };
     const row = await db.getStreamById(streamId);
@@ -263,7 +263,6 @@ async function announceCurrentSuccessor(streamId) {
     const next = await db.get(`SELECT n.id FROM streams p JOIN streams n ON n.user_id = p.user_id
         AND n.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
         WHERE p.id = ? AND n.id > p.id AND n.is_live = 1 AND n.broadcast_announced_at IS NULL
-        AND ov_ts(n.created_at) >= ov_ts(p.ended_at)
         AND (n.media_seen_at IS NOT NULL OR EXISTS (
             SELECT 1 FROM openre_sessions o WHERE o.stream_id = n.id AND o.state = 'live'))
         ORDER BY n.id DESC LIMIT 1`, [streamId]);

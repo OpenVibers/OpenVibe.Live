@@ -2718,8 +2718,11 @@ async function createGoLive(req, managedStream, { title, description, category, 
     });
     try { require('../integrations/ai-chatbot-service').startForStream(stream); } catch (aiErr) { console.warn('[AI-Bots] start failed:', aiErr.message); }
 
-    // Cross-site on-screen "went live" notification (rate-limited per slot/hour).
-    try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
+    // A row reserved for OpenRestream is not a publication. Its authenticated
+    // start event supplies the actual clock before announcing this slot.
+    if (openreAuthority.authorityOf(managedStream) !== 'openre') {
+        try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
+    }
 
     return { status: 201, body: { stream, endpoint } };
 }
