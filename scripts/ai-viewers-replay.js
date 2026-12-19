@@ -7,13 +7,15 @@
  * context service, director, posting checks and scheduler run unmodified.
  * Metrics are observations, not test gates: V1 should expose the old failure.
  *
- * Usage: node scripts/ai-viewers-replay.js --fixture sanitized-public-vod.json
+ * Usage: node scripts/ai-viewers-replay.js --fixture sanitized-public-vod.json [--root /exact/live/checkout]
  * Use the same fixture digest and seed on the baseline and candidate commits. Annotate
  * big-moment anchors and a three-minute quiet range from the source before replaying.
  * Audio or transcript segments enter context when their span ends. Real network,
  * classifier/transcription latency, past viewer memory and dollar cost are not measured.
  * Repetitions count any earlier occurrence of the same topic in this window; trigrams
  * don't cross messages. Anchors test lexical grounding, not a model's quality judgment.
+ * A documented public capture is 14–16 minutes. A sanitized owner export may cover
+ * up to 21 minutes; only explicitly verified empty audio can omit an input lane.
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -23,6 +25,9 @@ const vm = require('node:vm');
 
 const EPOCH = Date.UTC(2020, 0, 1);
 const QUIET_MS = 180_000;
+const PUBLIC_MIN_MS = 840_000;
+const PUBLIC_MAX_MS = 960_000;
+const OWNER_MAX_MS = 1_260_000;
 const GROUND_MS = 20_000;
 const SEED = 20261219;
 const TYPES = new Set(['transcript', 'audio', 'vision', 'chat', 'highlight', 'milestone']);
@@ -43,13 +48,15 @@ function validateFixture(fixture, { allowUnit = false } = {}) {
         'events', 'quiet_windows', 'big_moments'], 'fixture metadata must not contain raw source details');
     assert.ok(fixture.fixture_kind === 'public-vod' || (allowUnit && fixture.fixture_kind === 'unit'),
         'baseline needs an anonymized public-vod fixture; unit scenarios never count as baseline');
-    assert.ok(Number.isInteger(fixture.duration_ms) && fixture.duration_ms >= QUIET_MS && fixture.duration_ms <= 1_200_000);
+    assert.ok(Number.isInteger(fixture.duration_ms) && fixture.duration_ms >= QUIET_MS, 'invalid replay duration');
     if (fixture.fixture_kind === 'public-vod') {
         assert.ok(fixture.anonymized === true, 'public baseline must be anonymized');
         assert.ok(['documented-public-get', 'owner-sanitized-export'].includes(fixture.source_access), 'declare authorized provenance');
-        assert.ok(fixture.duration_ms >= 840_000 && fixture.duration_ms <= 960_000, 'choose about 15 minutes');
+        const ownerExport = fixture.source_access === 'owner-sanitized-export';
+        assert.ok(fixture.duration_ms >= PUBLIC_MIN_MS && fixture.duration_ms <= (ownerExport ? OWNER_MAX_MS : PUBLIC_MAX_MS),
+            ownerExport ? 'owner export must span 14–21 minutes' : 'documented public capture must span 14–16 minutes');
         knownKeys(fixture.coverage, ['transcript', 'audio', 'vision', 'chat'], 'declare source coverage without source identifiers');
-    }
+    } else assert.ok(fixture.duration_ms <= 1_200_000, 'unit fixture exceeds the replay limit');
     assert.ok(Array.isArray(fixture.events) && fixture.events.length > 0 && fixture.events.length <= 4000);
     let prior = -1;
     for (const e of fixture.events) {
@@ -71,9 +78,10 @@ function validateFixture(fixture, { allowUnit = false } = {}) {
     }
     if (fixture.fixture_kind === 'public-vod')
         for (const type of ['transcript', 'audio', 'vision', 'chat']) {
-            const present = fixture.events.some((e) => e.type === type && availableAt(e) < fixture.duration_ms);
-            const coverage = fixture.coverage[type];
-            assert.ok(present ? coverage === 'complete' : type === 'audio' && coverage === 'verified-empty',
+            const observed = fixture.events.some((e) => e.type === type && availableAt(e) < fixture.duration_ms);
+            const verifiedEmpty = type === 'audio' && fixture.coverage.audio === 'verified-empty' &&
+                !fixture.events.some((e) => e.type === 'audio');
+            assert.ok((observed && fixture.coverage[type] === 'complete') || verifiedEmpty,
                 'public VOD is missing verified ' + type + ' coverage');
         }
     assert.ok(Array.isArray(fixture.quiet_windows) && fixture.quiet_windows.length, 'annotate a real three-minute quiet stretch');
@@ -127,11 +135,13 @@ function measure(fixture, emitted) {
         seenTopics.add(topic);
         while (nHuman < humanAt.length && humanAt[nHuman] <= l.at_ms) lastHuman = humanAt[nHuman++];
         if (l.target === 'bot' || /^bot-(?:one|two|three)$/.test(l.reply_to || '') ||
-            (l.target === 'ambient' && priorBot > lastHuman && l.at_ms - priorBot <= GROUND_MS && generic.test(l.text))) echo++;
+            (['ambient', 'moment'].includes(l.target) && priorBot > lastHuman && l.at_ms - priorBot <= GROUND_MS && generic.test(l.text))) echo++;
         priorBot = l.at_ms;
         // Proof is independent of the stub's claimed target/reason/topic: a source annotation's
         // meaningful words must actually appear in the posted line near past source evidence.
         if (fixture.events.some((e) => availableAt(e) <= l.at_ms && l.at_ms - e.at_ms <= GROUND_MS &&
+               // Repeating a static frame description isn't a reaction to a new moment.
+               (e.type !== 'vision' || e.visualChange === true || ['scene_change', 'ocr'].includes(e.kind)) &&
                match(l.text, e.tags || [])) ||
             big.some((m) => m.ready_ms <= l.at_ms && l.at_ms - m.at_ms <= GROUND_MS && match(l.text, m.anchors))) grounded++;
         for (const m of big)
@@ -228,9 +238,12 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     let seq = 0, planCalls = 0, quickCalls = 0, memoryReads = 0, ignoredControlCommands = 0;
     const topics = new Map();
     const stats = Object.fromEntries([...TYPES].map((s) => [s, 0]));
+    const messageFields = () => ({
+        stream_id: stream.id, message_type: 'chat', timestamp: new Date(EPOCH + clock.now()).toISOString(),
+    });
     const no = async () => null, empty = async () => [], zero = async () => 0;
     const db = {
-        getSetting: no, getChannelAiConfig: async () => config, getStreamById: async () => stream, updateAiViewerCount: no,
+        all: empty, getSetting: no, getChannelAiConfig: async () => config, getStreamById: async () => stream, updateAiViewerCount: no,
         getStreamerOverview: no, getState: no, getChannelByUserId: no, getRecentClosedAiViewerThreads: empty,
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
@@ -248,7 +261,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const mocked = new Map([
         ['server/db/database.js', db],
         ['server/chat/chat-reads.js', { channelMaxIdPeek: zero, channelMaxId: zero,
-            channelMessagesPeek: async (_uid, limit = 40) => chat.slice(-limit), firstChatPeek: no }],
+            channelMessagesPeek: (_uid, limit = 40) => chat.slice(-limit), firstChatPeek: no }],
         ['server/chat/insight-client.js', { peekGlobal: () => null, peekUser: () => null, peekAnon: () => null, peekRelay: () => null }],
         ['server/ai/viewers/roster.js', { ensureRoster: async () => bots }],
         ['server/ai/viewers/budget.js', { status: async () => ({ active: true, mode: 'normal' }), byoProvider: no }],
@@ -260,7 +273,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
             getStreamViewerCount: () => 0, slowModeByStream: new Map(),
             message: (row) => {
                 const id = ++seq;
-                chat.push({ ...row, id });
+                chat.push({ ...messageFields(), ...row, id });
                 delivered.push({ id, text: row.message });
                 return Promise.resolve(id);
             },
@@ -289,7 +302,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const permitted = new Set([
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
-        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/context/index.js',
+        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/sound-captions.js', 'server/ai/clip-score.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL,
@@ -319,9 +332,15 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     let memoryId = 0;
     for (const [i, e] of fixture.events.entries()) clock.add(availableAt(e), () => {
         stats[e.type]++;
+        let nativeLabel = e.label;
+        let nativeConfidence = e.confidence;
         if (['transcript', 'audio'].includes(e.type)) {
             const label = e.label || e.text.replace(/^\[|\]$/g, '');
             // Public sound cues already passed the source's classifier threshold. No detector score is exported.
+            if (e.type === 'audio') {
+                nativeLabel = SOUND_LABEL[label] || label;
+                nativeConfidence ??= 1;
+            }
             timeline.push({ kind: e.type === 'transcript' ? 'speech' : 'sound', text: e.text,
                 label: SOUND_LABEL[label] || label, confidence: e.confidence ?? 1,
                 start_sec: e.at_ms / 1000, end_sec: (e.end_ms ?? e.at_ms) / 1000 });
@@ -331,17 +350,20 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
             const username = e.actor || 'viewer';
             const bot = username.startsWith('historical-bot');
             const id = ++seq;
-            chat.push({ id, message: e.text, username, source_platform: bot ? 'ai' : null, user_id: username === 'streamer' ? 1 : null });
+            const isStreamer = username === 'streamer';
+            chat.push({ ...messageFields(), id, message: e.text, username, source_platform: bot ? 'ai' : null,
+                user_id: isStreamer ? stream.user_id : null, anon_id: !bot && !isStreamer ? username : null });
             // Historical text isn't a current moderator command. Keep it as context but never invoke a control action.
             if (/^!ai\b/i.test(e.text)) ignoredControlCommands++;
-            else engine.onChatEvent(stream.id, { message: e.text, username, isBot: bot, isStreamer: username === 'streamer', msgId: id });
+            else engine.onChatEvent(stream.id, { message: e.text, username, isBot: bot, isStreamer, msgId: id });
         }
         // V1 main uses the warm timeline/context reads above. Moment-driven successors receive exactly
         // the same observed event as it becomes visible, through their real producer intake.
         if (e.type !== 'chat' && typeof engine.onMoment === 'function') {
             const source = e.type === 'transcript' ? 'speech' : e.type;
-            Promise.resolve(engine.onMoment(stream.id, { id: 'replay-' + (i + 1), source, at: EPOCH + clock.now(),
-                kind: e.kind, text: e.text, label: e.label, confidence: e.confidence, tags: e.tags, ocr: e.ocr, visualChange: e.visualChange,
+            const kind = e.kind || (e.type === 'highlight' ? 'salient' : e.type === 'milestone' ? 'milestone' : undefined);
+            Promise.resolve(engine.onMoment(stream.id, { id: 'replay-' + (i + 1), source, at: EPOCH + e.at_ms,
+                kind, text: e.text, label: nativeLabel, confidence: nativeConfidence, tags: e.tags, ocr: e.ocr, visualChange: e.visualChange,
             })).catch((err) => warnings.push('moment intake failed: ' + err.message));
         }
     });
@@ -373,10 +395,12 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
 
 if (require.main === module) {
     (async () => {
-        const [flag, file, ...extra] = process.argv.slice(2);
-        assert.ok(flag === '--fixture' && file && extra.length === 0,
-            'Usage: node scripts/ai-viewers-replay.js --fixture path/to/anonymized-public-vod.json');
-        const { report } = await runReplay(JSON.parse(fs.readFileSync(file, 'utf8')));
+        const [flag, file, rootFlag, rootFile, ...extra] = process.argv.slice(2);
+        assert.ok(flag === '--fixture' && file && extra.length === 0 &&
+            (rootFlag === undefined || (rootFlag === '--root' && rootFile)),
+        'Usage: node scripts/ai-viewers-replay.js --fixture path/to/anonymized-public-vod.json [--root /exact/live/checkout]');
+        const { report } = await runReplay(JSON.parse(fs.readFileSync(file, 'utf8')),
+            { root: rootFile === undefined ? ROOT : path.resolve(rootFile) });
         console.log(JSON.stringify(report, null, 2));
     })().catch((err) => { console.error(err.message); process.exitCode = 1; });
 }

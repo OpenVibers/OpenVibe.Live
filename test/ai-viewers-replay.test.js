@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const test = require('node:test');
+const owner = require('./fixtures/ai-viewers-replay/window-1.json');
 const { validateFixture, measure, runReplay } = require('../scripts/ai-viewers-replay');
 
 const unit = {
@@ -22,11 +24,31 @@ const unit = {
     big_moments: [{ id: 'm1', at_ms: 10_000, type: 'audio', label: 'laughter', anchors: ['laugh', 'laughter'] }],
 };
 
-(async () => {
+test('rejects synthetic baseline input and malformed fixture data', () => {
     assert.throws(() => validateFixture(unit), /never count as baseline/);
     assert.throws(() => validateFixture({ ...unit, big_moments: [{ ...unit.big_moments[0], at_ms: 10_001 }] }, { allowUnit: true }), /source|fixture event/);
     assert.throws(() => validateFixture({ ...unit, events: [{ at_ms: 0, type: 'chat', text: 'visit https://example.com' }] }, { allowUnit: true }), /unsanitized/);
     assert.throws(() => validateFixture({ ...unit, quiet_windows: [{ start_ms: 10, end_ms: 1000 }] }, { allowUnit: true }), /quiet window/);
+});
+
+test('sanitized owner export retains true duration and verified-empty audio', () => {
+    assert.equal(validateFixture(owner), owner);
+    assert.equal(owner.duration_ms, 1_227_000);
+    assert.deepEqual(owner.coverage, { transcript: 'complete', audio: 'verified-empty', vision: 'complete', chat: 'complete' });
+    assert.deepEqual(Object.fromEntries(['transcript', 'audio', 'vision', 'chat'].map((type) =>
+        [type, owner.events.filter((e) => e.type === type).length])), { transcript: 69, audio: 0, vision: 6, chat: 9 });
+    assert.ok(owner.quiet_windows.every((w) => owner.events.every((e) =>
+        e.at_ms >= w.end_ms || Math.max(e.at_ms + 1, e.end_ms || 0) <= w.start_ms)));
+    assert.throws(() => validateFixture({ ...owner, source_access: 'documented-public-get' }), /14–16 minutes/);
+    assert.throws(() => validateFixture({ ...owner, duration_ms: 1_260_001 }), /14–21 minutes/);
+    assert.throws(() => validateFixture({ ...owner, coverage: { ...owner.coverage, audio: 'complete' } }), /audio coverage/);
+    assert.throws(() => validateFixture({ ...owner, events: [...owner.events,
+        { type: 'audio', at_ms: owner.duration_ms - 1, end_ms: owner.duration_ms, text: 'laughter' },
+    ] }), /audio coverage/, 'an audio row, even one completed after replay, disproves verified-empty');
+    assert.throws(() => validateFixture({ ...owner, source: 'unsanitized owner source metadata' }), /raw source details/);
+});
+
+test('scores lexical grounding, bot echo, silence, and reaction timing with shared rules', () => {
 
     const scores = measure(unit, [
         { at_ms: 4_000, text: 'purple lighting looks bright', target: 'ambient', topic: 'purple lighting' },
@@ -38,7 +60,7 @@ const unit = {
     assert.deepEqual(scores.repeated_topics, { count: 1, total: 5, share: 0.2, pass: false });
     assert.deepEqual(scores.distinct_trigrams, { unique: 10, total: 12, share: 10 / 12, pass: false });
     assert.deepEqual(scores.bot_echo, { count: 1, total: 5, share: 0.2, pass: false });
-    assert.deepEqual(scores.moment_tied, { count: 3, total: 5, share: 0.6, pass: false });
+    assert.deepEqual(scores.moment_tied, { count: 1, total: 5, share: 0.2, pass: false });
     assert.deepEqual(scores.median_words, { value: 4, pass: true });
     assert.deepEqual(scores.quiet_stretch, { windows: [{ start_ms: 180000, end_ms: 360000, lines: 1 }], pass: false });
     assert.deepEqual(scores.big_moment_latency, { moments: [{ id: 'm1', latency_ms: 3000 }], worst_ms: 3000, pass: true });
@@ -50,6 +72,17 @@ const unit = {
     const notYetHeard = { ...unit, events: unit.events.map((e) => e.type === 'audio' ? { ...e, end_ms: 15_000 } : e) };
     assert.equal(measure(notYetHeard, [{ at_ms: 13_000, text: 'that laugh got me' }]).big_moment_latency.pass, false,
         'the complete cue cannot ground a reaction before it becomes available');
+    const purpleLine = [{ at_ms: 4_000, text: 'purple lighting looks bright', target: 'moment' }];
+    assert.equal(measure(unit, purpleLine).moment_tied.count, 0, 'a static shot does not ground a lighting loop');
+    const changed = { ...unit, events: unit.events.map((e, i) => i === 0 ? { ...e, visualChange: true } : e) };
+    assert.equal(measure(changed, purpleLine).moment_tied.count, 1, 'a confirmed visual change can ground a reaction');
+    const echo = [{ at_ms: 1_000, text: 'purple lighting here', target: 'ambient' },
+        { at_ms: 1_300, text: 'agreed purple lighting here', target: 'moment' }];
+    assert.deepEqual(measure(unit, echo).bot_echo, measure(unit, [echo[0], { ...echo[1], target: 'ambient' }]).bot_echo);
+    assert.equal(measure(unit, echo).bot_echo.count, 1, 'the new unaddressed target name does not hide agreement');
+});
+
+test('same unit input and seed exercise real old-main behavior deterministically', async () => {
 
     const first = await runReplay(unit, { allowUnit: true });
     const second = await runReplay(unit, { allowUnit: true });
@@ -60,5 +93,4 @@ const unit = {
     assert.ok(first.report.metrics.repeated_topics.count > 0, 'fixed plans exercise the old repetitive purple-lighting behavior');
     assert.ok(first.report.metrics.bot_echo.count > 0, 'fixed plans exercise bot echoes');
     assert.ok(first.emitted.every(({ at_ms }) => at_ms >= 0 && at_ms < unit.duration_ms));
-    console.log('ai-viewers-replay: real engine, deterministic fake clock, topic/echo regression, strict metric boundaries and no synthetic baseline');
-})().catch((err) => { console.error(err); process.exitCode = 1; });
+});
