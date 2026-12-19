@@ -202,28 +202,48 @@ async function verifiedSourceRevision(vod, mediaPlan, { readVod, presentCurrent,
     finally { clearTimeout(timer); }
 }
 
-/** The presented clip plan: clip id, source vod id and the exact window, validated
- * like the VOD timeline (blank/bool/object values are unknown, never coerced).
- * Null when any part is unknown or the window is empty/inverted. */
-function clipPlanOf(clip) {
+/** The verified clip object binding: the clip's own Media object (med_ id) and its
+ * content hash, only when Media's readiness verifies the bytes (a verified copy whose
+ * checksum equals the hash). A same-window replacement of the clip file changes the
+ * hash (or unverifies it) -- either way there is no binding and no stamp. */
+function clipObjectBinding(obj) {
+    const id = obj && typeof obj.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(obj.id) ? obj.id : null;
+    const hash = obj && typeof obj.content_hash === 'string' && /^[0-9a-fA-F]{64}$/.test(obj.content_hash) ? obj.content_hash.toLowerCase() : null;
+    const r = obj && obj.readiness;
+    if (!id || !hash || !r || r.bytes_verified !== true || r.hash_verified !== true) return null;
+    return { id, content_hash: hash };
+}
+function bindingOf(binding) {
+    const id = binding && typeof binding.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(binding.id) ? binding.id : null;
+    const hash = binding && typeof binding.content_hash === 'string' && /^[0-9a-fA-F]{64}$/.test(binding.content_hash) ? binding.content_hash.toLowerCase() : null;
+    return id && hash ? { id, content_hash: hash } : null;
+}
+
+/** The presented clip plan: clip id, source vod id, the exact window and the verified
+ * clip object, validated like the VOD timeline (blank/bool/object values are
+ * unknown, never coerced). Null when any part is unknown, the window is
+ * empty/inverted, or the clip object is missing/unverified. */
+function clipPlanOf(clip, binding) {
     const id = idOf(clip?.id);
     const vodId = idOf(clip?.vod_id);
     const start = num(clip?.start_time);
     const end = num(clip?.end_time);
-    if (!id || !vodId || start == null || start < 0 || end == null || end <= start) return null;
-    return JSON.stringify({ id, vod_id: vodId, start_time: start, end_time: end });
+    const b = bindingOf(binding);
+    if (!id || !vodId || start == null || start < 0 || end == null || end <= start || !b) return null;
+    return JSON.stringify({ id, vod_id: vodId, start_time: start, end_time: end, clip_object: b.id, clip_content_hash: b.content_hash });
 }
 
-/** The clip snapshot stamp (#692 clip gating): the clip id and its exact presented
- * window bound to the source recording's verified revision -- a re-trim, a re-pointed
- * source or a replaced source file each move it. The VOD stamp alone proves nothing
- * about a clip's window, so clips never borrow it directly. */
-function clipSourceRevisionOf(clip, sourceStamp) {
-    const plan = clipPlanOf(clip);
+/** The clip snapshot stamp (#692 clip gating): the clip id, its exact presented
+ * window and its verified clip object bound to the source recording's verified
+ * revision -- a re-trim, a re-pointed or replaced source, or a same-window
+ * replacement of the clip's own bytes each move it. The VOD stamp alone proves
+ * nothing about a clip's window, so clips never borrow it directly. */
+function clipSourceRevisionOf(clip, binding, sourceStamp) {
+    const plan = clipPlanOf(clip, binding);
     const rev = revOf(sourceStamp);
     if (!plan || !rev) return null;
-    const { id, vod_id, start_time, end_time } = JSON.parse(plan);
-    const canonical = { v: 1, kind: 'clip', id, vod_id, start_time, end_time, source_revision: rev };
+    const { id, vod_id, start_time, end_time, clip_object, clip_content_hash } = JSON.parse(plan);
+    const canonical = { v: 2, kind: 'clip', id, vod_id, start_time, end_time, clip_object, clip_content_hash, source_revision: rev };
     return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
@@ -231,7 +251,7 @@ function clipSourceRevisionOf(clip, sourceStamp) {
  * presented clip plan must still verify after the source's own stamp is proved fresh,
  * inside one short deadline. Optional proof only -- expiry or any mismatch is no
  * stamp, and the detail answer is never held past the budget. */
-async function verifiedClipSourceRevision(clip, clipPlan, { readClip, readVod, presentCurrent, timeoutMs = 1500 }) {
+async function verifiedClipSourceRevision(clip, clipPlan, { readClip, readVod, readClipObject, presentCurrent, stillVisible, timeoutMs = 1500 }) {
     if (!clipPlan) return null;
     const ctl = new AbortController();
     let timer;
@@ -240,7 +260,9 @@ async function verifiedClipSourceRevision(clip, clipPlan, { readClip, readVod, p
     });
     const prove = async () => {
         const before = await readClip(clip.id, ctl.signal);
-        if (ctl.signal.aborted || clipPlanOf(before) !== clipPlan) return null;
+        if (ctl.signal.aborted) return null;
+        const objectBefore = clipObjectBinding(await readClipObject(clip.id, ctl.signal).catch(() => null));
+        if (ctl.signal.aborted || clipPlanOf(before, objectBefore) !== clipPlan) return null;
         const vodId = idOf(before.vod_id);
         if (!vodId) return null;
         const sourceRaw = await readVod(vodId, ctl.signal);
@@ -255,11 +277,22 @@ async function verifiedClipSourceRevision(clip, clipPlan, { readClip, readVod, p
         const sourceStamp = await verifiedSourceRevision(presented, sourcePlan, { readVod, presentCurrent, timeoutMs });
         if (ctl.signal.aborted || !sourceStamp) return null;
         const after = await readClip(clip.id, ctl.signal);
-        if (ctl.signal.aborted || clipPlanOf(after) !== clipPlan) return null;
-        return clipSourceRevisionOf(after, sourceStamp);
+        if (ctl.signal.aborted) return null;
+        const objectAfter = clipObjectBinding(await readClipObject(clip.id, ctl.signal).catch(() => null));
+        if (clipPlanOf(after, objectAfter) !== clipPlan) return null;
+        // Final-read access (#1544): service reads prove content, but the stamp must
+        // never issue for a clip or source this viewer can no longer see -- re-check
+        // both on fresh final reads before anything is stamped.
+        if (stillVisible) {
+            const sourceFinal = await readVod(vodId, ctl.signal).catch(() => null);
+            if (ctl.signal.aborted) return null;
+            const visible = await stillVisible(after, sourceFinal).catch(() => false);
+            if (!visible) return null;
+        }
+        return clipSourceRevisionOf(after, objectAfter, sourceStamp);
     };
     try { return await Promise.race([prove().catch(() => null), deadline]); }
     finally { clearTimeout(timer); }
 }
 
-module.exports = { sourceRevisionOf, mediaPlanOf, verifiedSourceRevision, clipPlanOf, clipSourceRevisionOf, verifiedClipSourceRevision };
+module.exports = { sourceRevisionOf, mediaPlanOf, verifiedSourceRevision, clipPlanOf, clipSourceRevisionOf, verifiedClipSourceRevision, clipObjectBinding };

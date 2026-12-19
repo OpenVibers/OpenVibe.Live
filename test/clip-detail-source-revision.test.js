@@ -23,6 +23,12 @@ const vodBacking = { id: 301, app_id: 'live', user_id: 3, stream_id: 910, title:
 const clipBacking = { id: 401, app_id: 'live', user_id: 3, channel_user_id: 3, stream_id: null, vod_id: 301, title: 'Stamp clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12, created_at: '2026-10-26T11:00:00.000Z' };
 let slowProofReads = false;
 let trimOnProofReads = false;
+let replaceClipObjectOnProof = false;
+let revokeClipOnProof = false;
+let revokeSourceOnProof = false;
+let objectUnverified = false;
+const MED_ID = 'med_' + '0'.repeat(26);
+const CLIP_HASH = 'd'.repeat(64);
 
 (async () => {
     const db = require('../server/db/database');
@@ -35,6 +41,7 @@ let trimOnProofReads = false;
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     media.getVod = async (id, opts) => {
         if (Number(id) !== 301) throw notFound('VOD');
+        if (revokeSourceOnProof && opts?.signal) return { ...vodBacking, visibility: 'private', is_public: 0 };
         if (slowProofReads && opts?.signal) await new Promise((resolve, reject) => {
             const timer = setTimeout(resolve, 3000);
             opts.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
@@ -43,13 +50,14 @@ let trimOnProofReads = false;
     };
     media.getClip = async (id, opts) => {
         if (Number(id) !== 401) throw notFound('Clip');
+        if (revokeClipOnProof && opts?.signal) return { ...clipBacking, visibility: 'private', is_public: 0 };
         const clip = { ...clipBacking };
         if (trimOnProofReads && opts?.signal) { clip.start_time = 9; clip.end_time = 21; }
         return clip;
     };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
-    media.getObjectV2 = async () => { throw new Error('no object projection in test'); };
+    media.getObjectV2 = async (ref, opts) => ({ id: MED_ID, content_hash: replaceClipObjectOnProof && opts?.signal ? 'e'.repeat(64) : CLIP_HASH, readiness: { bytes_verified: true, hash_verified: !objectUnverified } });
 
     const commentsPath = require.resolve('../server/media-proxy/comments');
     require.cache[commentsPath] = { id: commentsPath, filename: commentsPath, loaded: true, exports: { commentCount: async () => 0 } };
@@ -78,13 +86,13 @@ let trimOnProofReads = false;
         assert.match(vodStamp, /^[0-9a-f]{64}$/, 'the source recording stamps');
         r = await get('/api/clips/401?fresh=1');
         assert.strictEqual(r.status, 200, 'clip detail serves');
-        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), vodStamp), 'clip stamp binds id + window + source revision');
+        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), { id: MED_ID, content_hash: CLIP_HASH }, vodStamp), 'clip stamp binds id + window + verified clip object + source revision');
         const firstStamp = r.body.clip.source_revision;
 
         // A re-trim moves the clip stamp; the source stamp does not move.
         clipBacking.start_time = 8; clipBacking.end_time = 20;
         r = await get('/api/clips/401?fresh=1');
-        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), vodStamp), 'the re-trimmed window stamps at its new bounds');
+        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), { id: MED_ID, content_hash: CLIP_HASH }, vodStamp), 'the re-trimmed window stamps at its new bounds');
         assert.notStrictEqual(r.body.clip.source_revision, firstStamp, 'and differs from the old window stamp');
 
         // A replaced source file moves both stamps together.
@@ -92,7 +100,7 @@ let trimOnProofReads = false;
         const r3 = await get('/api/vods/301?fresh=1');
         assert.notStrictEqual(r3.body.vod.source_revision, vodStamp, 'source replacement moved the VOD stamp');
         r = await get('/api/clips/401?fresh=1');
-        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), r3.body.vod.source_revision), 'clip stamp follows the new source revision');
+        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), { id: MED_ID, content_hash: CLIP_HASH }, r3.body.vod.source_revision), 'clip stamp follows the new source revision');
 
         // No complete proof, no stamp.
         delete vodBacking.content_revision;
@@ -131,12 +139,35 @@ let trimOnProofReads = false;
         assert.ok(!('source_revision' in r.body.clip), 'a proof that outlives the deadline stamps nothing');
         assert.ok(elapsed < 2200, `the detail answered inside the proof budget (${elapsed}ms)`);
 
+        // A same-window replacement of the clip's own bytes during the proof: no stamp.
+        replaceClipObjectOnProof = true;
+        r = await get('/api/clips/401?fresh=1');
+        replaceClipObjectOnProof = false;
+        assert.ok(!('source_revision' in r.body.clip), 'clip object replaced mid-proof (same window): unstamped');
+        objectUnverified = true;
+        r = await get('/api/clips/401?fresh=1');
+        objectUnverified = false;
+        assert.ok(!('source_revision' in r.body.clip), 'an unverified clip object stamps nothing');
+
+        // Revoked during the proof: the final reads fail access, so no stamp leaks --
+        // the detail itself (authorized at presented-read time) still answers.
+        revokeClipOnProof = true;
+        r = await get('/api/clips/401?fresh=1');
+        revokeClipOnProof = false;
+        assert.strictEqual(r.status, 200, 'clip revoked mid-proof: detail still answers');
+        assert.ok(!('source_revision' in r.body.clip), 'clip revoked during the proof: unstamped');
+        revokeSourceOnProof = true;
+        r = await get('/api/clips/401?fresh=1');
+        revokeSourceOnProof = false;
+        assert.strictEqual(r.status, 200, 'source revoked mid-proof: detail still answers');
+        assert.ok(!('source_revision' in r.body.clip), 'source revoked during the proof: unstamped');
+
         // And the happy path still stamps afterwards (no sticky state).
         r = await get('/api/vods/301?fresh=1');
         const vodStamp2 = r.body.vod.source_revision;
         r = await get('/api/clips/401?fresh=1');
-        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), vodStamp2), 'stamping recovers once proof completes again');
-        console.log('clip-detail-source-revision: clip id + exact window bound to the verified source revision; unstamped without complete bounded proof');
+        assert.strictEqual(r.body.clip.source_revision, clipSourceRevisionOf(clipNow(), { id: MED_ID, content_hash: CLIP_HASH }, vodStamp2), 'stamping recovers once proof completes again');
+        console.log('clip-detail-source-revision: clip id + exact window + verified clip object bound to the verified source revision; unstamped without complete bounded proof or final-read access');
     } finally {
         server.close();
     }

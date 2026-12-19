@@ -17,7 +17,7 @@ const contentLabels = require('../labels');
 const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
-const { clipPlanOf, verifiedClipSourceRevision } = require('./source-revision');
+const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('./source-revision');
 
 const router = express.Router();
 
@@ -325,9 +325,12 @@ router.get('/:id', optionalAuth, async (req, res) => {
         }
         if (!clip || !await access.canView(req.user, clip)) return clipNotFound(res);
         if (access.isPrivate(clip)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
-        // The presented clip snapshot (id + source + exact window) the stamp binds to,
-        // captured raw before Live enrichment. Only Live issues source_revision.
-        const presentedClipPlan = clipPlanOf(clip);
+        // The presented clip snapshot (id + source + exact window + the verified clip
+        // object) the stamp binds to, captured raw before Live enrichment. Only Live
+        // issues source_revision.
+        let presentedClipObject = null;
+        try { presentedClipObject = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }); } catch { presentedClipObject = null; }
+        const presentedClipPlan = clipPlanOf(clip, clipObjectBinding(presentedClipObject));
         delete clip.source_revision;
         // Independent lookups, run together (one after another before, Community's comment count included).
         const ip = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
@@ -407,22 +410,28 @@ router.get('/:id', optionalAuth, async (req, res) => {
         }
 
         // Project the Media object id (M41, as the VOD detail): consumers downstream need the
-        // authoritative med_ id under the same visibility gate already applied above.
-        try {
-            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 });
-            const oid = obj && (obj.id || obj.object_id);
-            if (typeof oid === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(oid)) clip.object_id = oid;
-        } catch { /* best-effort projection */ }
+        // authoritative med_ id under the same visibility gate already applied above (the
+        // read captured with the presented snapshot).
+        if (presentedClipObject && typeof presentedClipObject.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(presentedClipObject.id)) clip.object_id = presentedClipObject.id;
 
         // Clip snapshot stamp (#692): bound to this clip id + its exact presented
-        // window + the source recording's verified revision, proved fresh inside a
-        // short deadline. Optional proof only -- slow/down Media or any change during
-        // the proof answers unstamped, never a delayed or wrong-source stamp. A stamp
-        // is content identity, never authorization (access above already decided).
+        // window + the verified clip object + the source recording's verified
+        // revision, proved fresh inside a short deadline and only while this viewer
+        // can still see both clip and source on the final reads. Optional proof only
+        // -- slow/down Media or any change during the proof answers unstamped, never
+        // a delayed or wrong-source stamp.
         try {
             const clipRevision = await verifiedClipSourceRevision(clip, presentedClipPlan, {
                 readClip: (id, signal) => media.getClip(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
                 readVod: (id, signal) => media.getVod(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
+                readClipObject: (id, signal) => media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${id}`, { signal }),
+                // Final-read access: the service proof reads must never stamp a clip or
+                // source this viewer can no longer see (revocation during the proof).
+                stillVisible: async (clipRaw, sourceRaw) => {
+                    if (!await access.canView(req.user, clipRaw)) return false;
+                    if (sourceRaw && !await access.canView(req.user, sourceRaw)) return false;
+                    return true;
+                },
                 presentCurrent: (raw) => db.tx(async () => {
                     if (!raw.stream_id) return null;
                     const history = require('../streaming/stream-history');
