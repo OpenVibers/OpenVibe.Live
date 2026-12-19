@@ -1733,11 +1733,15 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
     );
 }
 
-/** The last device class recorded for a logical broadcast (Task AA): key is the show's live stream id. */
-async function getBroadcastDevice(broadcastKey) {
-    if (!broadcastKey) return null;
-    const row = await get('SELECT device FROM broadcast_device_state WHERE broadcast_key = ?', [String(broadcastKey)]);
-    return row && ['desktop', 'phone', 'tablet'].includes(row.device) ? row.device : null;
+/** The last device class recorded for a logical broadcast (Task AA); the legacy row-keyed device is read beside it. */
+async function getBroadcastDevice(broadcastKey, legacyKey = null) {
+    const keys = [...new Set([broadcastKey, legacyKey].filter(Boolean).map(String))];
+    if (!keys.length) return null;
+    const rows = await all(`SELECT device FROM broadcast_device_state
+        WHERE broadcast_key IN (${keys.map(() => '?').join(', ')})
+        ORDER BY updated_at DESC, CASE WHEN broadcast_key = ? THEN 0 ELSE 1 END`, [...keys, keys[0]]);
+    const valid = (rows || []).find((row) => row && ['desktop', 'phone', 'tablet'].includes(row.device));
+    return valid ? valid.device : null;
 }
 async function setBroadcastDevice(broadcastKey, device) {
     if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;

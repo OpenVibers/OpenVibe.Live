@@ -2989,20 +2989,29 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 // reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
 // scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
 // persisted by logical broadcast so a fresh studio on another device emits the switch card.
-/** The durable broadcast key for a stream, resolving a fresh or resumed part's chain before device state or rate limits. */
+/** The durable broadcast key for a stream; a lookup failure must never fall back to a different key for writes. */
 async function broadcastKeyFor(stream) {
     if (!stream) return null;
+    const key = broadcastEvents.broadcastKey(stream);
     if (stream.broadcast_id == null) {
-        try {
-            const id = await db.resolveStreamBroadcastId(stream);
-            if (id != null) stream.broadcast_id = id;
-        } catch { /* fall back to the stream row */ }
+        const id = await db.resolveStreamBroadcastId(stream);
+        if (id == null) throw new Error('Broadcast identity unresolved');
+        stream.broadcast_id = id;
     }
-    return broadcastEvents.broadcastKey(stream);
+    return broadcastEvents.broadcastKey(stream) || key;
+}
+/** The active part for a broadcast write: an ended or superseded stream must not write state or claim a bucket. */
+async function activeBroadcastPart(stream) {
+    if (!stream) return null;
+    const current = await db.getCurrentBroadcastAnnounceStream(stream.id);
+    return current && Number(current.user_id) === Number(stream.user_id) ? current : null;
 }
 async function attachBroadcastDevice(stream) {
     if (!stream) return stream;
-    stream.broadcast_device = await db.getBroadcastDevice(await broadcastKeyFor(stream)).catch(() => null);
+    const legacyKey = broadcastEvents.broadcastKey({ id: stream.id });
+    let key = null;
+    try { key = await broadcastKeyFor(stream); } catch { /* read the legacy device without inventing a write key */ }
+    stream.broadcast_device = await db.getBroadcastDevice(key || legacyKey, key ? legacyKey : null).catch(() => null);
     return stream;
 }
 router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
@@ -3013,7 +3022,10 @@ router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
         if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
         const device = req.body && req.body.device;
         if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
-        await db.setBroadcastDevice(await broadcastKeyFor(stream), device);
+        if (!await activeBroadcastPart(stream)) return res.status(409).json({ error: 'Stream is no longer the active part' });
+        const broadcastKey = await broadcastKeyFor(stream);
+        if (!await activeBroadcastPart(stream)) return res.status(409).json({ error: 'Stream is no longer the active part' });
+        await db.setBroadcastDevice(broadcastKey, device);
         res.json({ ok: true, device });
     } catch (err) {
         console.error('[Streaming]', err.message);
@@ -3033,7 +3045,9 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         const ownerName = owner && (owner.display_name || owner.username);
         if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
         else delete event.name;
+        if (!await activeBroadcastPart(stream)) return res.status(409).json({ error: 'Stream is no longer the active part' });
         const broadcastKey = await broadcastKeyFor(stream);
+        if (!await activeBroadcastPart(stream)) return res.status(409).json({ error: 'Stream is no longer the active part' });
         if (event.kind === 'device' && event.device) {
             await db.setBroadcastDevice(broadcastKey, event.device).catch(() => {});
         }

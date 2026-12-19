@@ -56,10 +56,22 @@ console.warn = () => {};
     assert.strictEqual(events.allow(`s:${afterDrop}`, 'source', 510000), true, 'another broadcast has its own bucket');
     assert.strictEqual(events.allow(`s:${beforeDrop}`, 'source', 530000), false, 'the durable broadcast key is rate-limited across parts');
     events._reset();
+    // A legacy row stored under the stream row key stays visible beside the durable broadcast key, newest valid wins.
+    await raw.prepare("UPDATE broadcast_device_state SET updated_at = '2026-12-19 01:00:00' WHERE broadcast_key = ?").run(`s:${beforeDrop}`);
+    await db.setBroadcastDevice(`s:${afterDrop}`, 'phone');
+    await raw.prepare("UPDATE broadcast_device_state SET updated_at = '2026-12-19 02:00:00' WHERE broadcast_key = ?").run(`s:${afterDrop}`);
+    assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`, `s:${afterDrop}`), 'phone', 'the latest valid legacy device is preserved');
+    await raw.prepare("UPDATE broadcast_device_state SET updated_at = '2026-12-19 03:00:00' WHERE broadcast_key = ?").run(`s:${beforeDrop}`);
+    assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`, `s:${afterDrop}`), 'desktop', 'a newer broadcast-key device wins over an older legacy row');
+    await raw.prepare('DELETE FROM broadcast_device_state WHERE broadcast_key = ?').run(`s:${beforeDrop}`);
+    assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`, `s:${afterDrop}`), 'phone', 'a missing broadcast-key row falls back to the stream-row legacy device');
     const routes = require('fs').readFileSync(require('path').join(__dirname, '../server/streaming/routes.js'), 'utf8');
-    assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.setBroadcastDevice\(await broadcastKeyFor\(stream\), device\)/.test(routes), 'the broadcast-device route persists by logical broadcast key');
+    assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.setBroadcastDevice\(broadcastKey, device\)/.test(routes), 'the broadcast-device route persists by the resolved broadcast key');
     assert.ok(/attachBroadcastDevice\(stream\)/.test(routes), 'stream responses attach the remembered device for the owner');
-    assert.ok(/async function broadcastKeyFor\(stream\)/.test(routes) && /resolveStreamBroadcastId\(stream\)/.test(routes) && /broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes), 'stream routing resolves the durable broadcast key for device state and rate limits');
+    assert.ok(/getBroadcastDevice\(key \|\| legacyKey, key \? legacyKey : null\)/.test(routes), 'device reads preserve the legacy stream-row device beside the broadcast key');
+    assert.ok(/if \(!await activeBroadcastPart\(stream\)\) return res\.status\(409\)/.test(routes), 'writes check the active part before writing state or claiming a bucket');
+    assert.ok(/resolveStreamBroadcastId\(stream\)/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
+    assert.ok(/broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes), 'rate limits use the resolved broadcast key after the active check');
     console.log('broadcast-device-state: device state is keyed per broadcast (durable chain), never shared across shows on one slot');
     try { await db.close(); } catch { /* */ }
     process.exit(0);
