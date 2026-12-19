@@ -4,14 +4,30 @@
  * the cross-site traffic driver: openvibe.live, openvibe.tools, openvibe.games, etc.
  * all subscribe to this one feed (CORS-open) and show an on-screen notification.
  *
- * Rate-limited to once per stream slot per hour so a flappy stream can't spam.
+ * One announce per BROADCAST WINDOW (continuity, plan-continuity-1217): a resumed
+ * part in a new slot within the 30-minute grace is the same broadcast -- repeats
+ * are marked, not re-announced, and the chat live-link dedupes on the window key.
+ * A deliberate end clears the window (announceEnded), so the next deliberate
+ * go-live announces fresh however soon it comes.
  */
 'use strict';
 
 const clients = new Set();          // Set<http.ServerResponse>
-const lastAnnounced = new Map();    // slotKey -> timestamp(ms)
+const lastAnnounced = new Map();    // userKey -> last non-repeat announce timestamp(ms)
+const broadcastWindow = new Map();  // userKey -> window start timestamp(ms)
 const HEARTBEAT_MS = 25000;
 const ONE_HOUR_MS = 3600 * 1000;
+const GRACE_MS = 30 * 60 * 1000;    // the continuity grace: resumes inside it are one broadcast
+
+function userKeyOf(stream, streamer) {
+    const id = (stream && stream.user_id) || (streamer && streamer.id) || null;
+    return id != null ? `u${id}` : `s${stream && stream.id}`;
+}
+function windowStartFor(userKey, now) {
+    let start = broadcastWindow.get(userKey);
+    if (start == null || now - start >= GRACE_MS) { start = now; broadcastWindow.set(userKey, start); }
+    return start;
+}
 
 // SSE subscribe handler (GET /api/live-events).
 // A crawler's renderer held this open for 26 s a page, 1,683 times in nine days, instead of reading the page (2026-12-06, crawlers
@@ -56,13 +72,14 @@ function broadcast(event, data) {
 // the event.
 function announceGoLive(stream, streamer) {
     if (!stream) return;
-    const slotKey = String(stream.managed_stream_id || `s${stream.id}`);
+    const userKey = userKeyOf(stream, streamer);
     const now = Date.now();
-    const repeat = now - (lastAnnounced.get(slotKey) || 0) < ONE_HOUR_MS;
-    if (!repeat) lastAnnounced.set(slotKey, now);
-    // occasional cleanup so the Map can't grow unbounded
+    const repeat = now - (lastAnnounced.get(userKey) || 0) < GRACE_MS;
+    if (!repeat) { lastAnnounced.set(userKey, now); broadcastWindow.set(userKey, now); }
+    // occasional cleanup so the Maps can't grow unbounded
     if (lastAnnounced.size > 500) {
         for (const [k, t] of lastAnnounced) if (now - t > ONE_HOUR_MS) lastAnnounced.delete(k);
+        for (const [k, t] of broadcastWindow) if (now - t > ONE_HOUR_MS) broadcastWindow.delete(k);
     }
     try {
         broadcast('stream-live', {
@@ -79,6 +96,15 @@ function announceGoLive(stream, streamer) {
         console.log(`[LiveEvents] Announced go-live: ${(streamer && streamer.username) || stream.username} (${clients.size} subscribers)`);
     } catch (e) { console.warn('[LiveEvents] announce failed:', e.message); }
     if (!repeat) postLiveLink(stream, streamer);
+}
+
+/** A deliberate end closes the broadcast window: the next go-live is a new
+ *  broadcast and announces fresh, however soon it comes (continuity). */
+function announceEnded(stream) {
+    if (!stream) return;
+    const userKey = userKeyOf(stream, null);
+    lastAnnounced.delete(userKey);
+    broadcastWindow.delete(userKey);
 }
 
 /**
@@ -107,7 +133,9 @@ async function postLiveLink(stream, streamer) {
             stream_id: stream.id, channel_user_id: channelUserId, user_id: null, username: 'OpenVibe.Live',
             message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480), message_type: 'system',
             // 12-16: the streamer's name, title and first frame, for the card (the poster is OpenVibe.Live).
-            metadata: { kind: 'live_link', url, name, username, streamer_subject: streamerSubject, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${stream.id}`,
+            // The dedupe key is per broadcast WINDOW (channel + window start): a resumed part in a new slot
+            // posts under the same key, so chat keeps one live line per broadcast (continuity).
+            metadata: { kind: 'live_link', url, name, username, streamer_subject: streamerSubject, thumb: `${base}/api/thumbnails/first-${Number(stream.id)}.jpg`, ...(stream.title ? { title: String(stream.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, key: `live:link:${channelUserId}:${windowStartFor(userKeyOf(stream, streamer), Date.now())}`,
         }), () => {});
     } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
     // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).
@@ -120,4 +148,4 @@ function closeAll() {
     clients.clear();
 }
 
-module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, closeAll, clientCount: () => clients.size };
+module.exports = { subscribe, broadcast, announceGoLive, announceEnded, postLiveLink, closeAll, clientCount: () => clients.size };
