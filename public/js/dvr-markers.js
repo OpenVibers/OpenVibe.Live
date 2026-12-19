@@ -100,46 +100,84 @@ function _dvrIndexedTransitions(feed, ranges, gaps) {
     const edgeSet = new Set([0]);
     for (const r of ranges) { edgeSet.add(r.from); edgeSet.add(r.to); }
     for (const g of gaps) { edgeSet.add(g.from); edgeSet.add(g.to); }
-    const liveEdge = Math.max(...edgeSet);
+    const edges = [...edgeSet].sort((a, b) => a - b);
+    const liveEdge = edges[edges.length - 1];
     const activeId = feed.activeVodId != null ? String(feed.activeVodId) : null;
     const candidates = [];
     for (const p of feed.parts) candidates.push({ part: p, verified: true });
     for (const p of feed.pending || []) candidates.push({ part: p, verified: false });
     candidates.sort((a, b) => a.part.start_sec - b.part.start_sec || (a.verified === b.verified ? 0 : a.verified ? -1 : 1));
-    let reach = new Set([0]);
-    const transitions = [];
-    for (const c of candidates) {
+    // A verified finished part with no exact full-duration placement anywhere may have been indexed
+    // only partially (a previous active part after a reconnect): its partial placements compete for the
+    // marker as unverified ambiguity so an older part of the same indexed span cannot win.
+    const partialCapable = new Set();
+    candidates.forEach((c, i) => {
+        if (!c.verified) return;
+        if (activeId != null && String(c.part.vod_id) === activeId) return;
         const durationMs = Math.round(c.part.duration_sec * 1000);
+        if (!Number.isSafeInteger(durationMs) || durationMs <= 0) return;
+        for (const start of edges) if (edgeSet.has(start + durationMs)) return;
+        partialCapable.add(i);
+    });
+    const transitions = [];
+    candidates.forEach((c, i) => {
+        const durationMs = Math.round(c.part.duration_sec * 1000);
+        if (!Number.isSafeInteger(durationMs) || durationMs <= 0) return;
         const isActive = activeId != null && String(c.part.vod_id) === activeId;
-        const next = new Set(reach);
-        if (isActive && Number.isSafeInteger(durationMs) && durationMs > 0) {
-            // The active recording part is indexed only as far as its fragments have been published:
-            // it may span from its canonical start up to the snapshot's live edge, bounded by its length.
-            for (const start of reach) {
-                if (liveEdge > start && liveEdge - start <= durationMs) {
-                    transitions.push({ part: c.part, verified: c.verified, start, end: liveEdge });
-                    next.add(liveEdge);
-                }
-            }
-        } else if (!isActive && Number.isSafeInteger(durationMs) && durationMs > 0) {
-            for (const start of reach) {
-                const end = start + durationMs;
-                if (!edgeSet.has(end)) continue;
-                transitions.push({ part: c.part, verified: c.verified, start, end });
-                next.add(end);
-            }
-        } else if (isActive && Number.isFinite(c.part.duration_sec) && c.part.duration_sec > 0) {
-            const fullMs = Math.round(c.part.duration_sec * 1000);
-            for (const start of reach) {
-                if (liveEdge > start && liveEdge - start <= fullMs) {
-                    transitions.push({ part: c.part, verified: c.verified, start, end: liveEdge });
-                    next.add(liveEdge);
+        const rawStartMs = Math.round(c.part.start_sec * 1000);
+        if (partialCapable.has(i)) {
+            for (const start of edges) {
+                for (const end of edges) {
+                    if (end > start && end - start <= durationMs) transitions.push({ i, part: c.part, verified: false, start, end });
                 }
             }
         }
-        reach = next;
+        if (isActive) {
+            for (const start of edges) {
+                if (!c.verified && start !== rawStartMs) continue;
+                if (liveEdge > start && liveEdge - start <= durationMs) {
+                    transitions.push({ i, part: c.part, verified: c.verified, start, end: liveEdge });
+                }
+            }
+        }
+        // Finished parts (and exact active spans) use their full-duration placement on a boundary.
+        for (const start of edges) {
+            const end = start + durationMs;
+            if (end > liveEdge || !edgeSet.has(end)) continue;
+            transitions.push({ i, part: c.part, verified: c.verified, start, end });
+        }
+    });
+    // Only transitions that can be part of a complete 0..liveEdge chain in part order are proven.
+    const byCandidate = candidates.map(() => []);
+    const seen = new Set();
+    for (const t of transitions) {
+        const key = `${t.i}|${t.start}|${t.end}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        byCandidate[t.i].push(t);
     }
-    return transitions;
+    const before = new Array(candidates.length + 1);
+    before[0] = new Set([0]);
+    for (let i = 0; i < candidates.length; i++) {
+        const next = new Set(before[i]);
+        for (const t of byCandidate[i]) if (before[i].has(t.start)) next.add(t.end);
+        before[i + 1] = next;
+    }
+    if (!before[candidates.length].has(liveEdge)) return [];
+    const after = new Array(candidates.length + 1);
+    after[candidates.length] = new Set([liveEdge]);
+    for (let i = candidates.length - 1; i >= 0; i--) {
+        const prev = new Set(after[i + 1]);
+        for (const t of byCandidate[i]) if (after[i + 1].has(t.end)) prev.add(t.start);
+        after[i] = prev;
+    }
+    const proven = [];
+    for (let i = 0; i < candidates.length; i++) {
+        for (const t of byCandidate[i]) {
+            if (before[i].has(t.start) && after[i + 1].has(t.end)) proven.push(t);
+        }
+    }
+    return proven;
 }
 
 /** Bind a marker feed's marker to its unique verified indexed part and local offset; unproven/gap markers are left out. */
