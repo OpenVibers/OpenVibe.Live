@@ -175,12 +175,10 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .streamer-group-stream-time { font-size: 0.75rem; }
 .hero-rotate {
     display: inline-block;
-    opacity: 0;
-    transform: translateY(6px);
-    transition: opacity var(--ov-dur-3, 0.35s) var(--ov-ease-out, ease), transform var(--ov-dur-3, 0.35s) var(--ov-ease-out, ease);
     color: var(--accent);
     font-weight: 650;
-    white-space: nowrap;
+    max-width: 100%;
+    overflow-wrap: anywhere;
 }
 .hero-float-title { font-size: .75rem; font-weight: 650; color: #fff; line-height: 1.2; overflow: hidden;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; text-shadow: 0 1px 3px rgba(0,0,0,0.8); }
@@ -381,11 +379,22 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .streamer-group-goal .goal-bar { flex: 1; }
 .sgg-title { color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 42%; }
 .sgg-pct { font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
-/* The secondary text at full strength (12-09, UI note #444, Codex's light-theme walk: muted at 0.8 opacity read about
-   3.5:1 on the pale hero). */
+/* Reserve room for the optional rotation control from the first paint. */
+.hero-copy-controls {
+    display: flex; gap: .5rem; align-items: center; justify-content: center;
+    margin: -14px 0 22px; min-block-size: 32px;
+}
+.hero-copy-pause {
+    flex: none; min-block-size: 32px; min-inline-size: 6.5rem; padding: 2px .5rem;
+    border: 1px solid var(--text-secondary); border-radius: 6px; cursor: pointer;
+    color: var(--text-primary); background: var(--bg-secondary); font: inherit; font-size: .75rem;
+}
+.hero-copy-pause[hidden] { display: none; }
+.hero-copy-pause[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.hero-copy-pause:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* At full strength; transparency made this hard to read in light themes. */
 .hero-slogan-timer {
-    margin: -14px 0 22px; font-size: .75rem; letter-spacing: 0.02em;
-    line-height: 1.5; min-block-size: 1.5em;
+    font-size: .75rem; letter-spacing: 0.02em; line-height: 1.5; min-block-size: 1.5em;
     color: var(--text-secondary);
 }
 .hero-slogan-timer[aria-hidden="true"] { visibility: hidden; }
@@ -659,7 +668,6 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 @media (max-width: 640px) {
     .hero-stats { min-height: 182px; }
 }
-.hero-rotate-wrap { display: inline; }
 .hero-tagline { text-wrap: balance; overflow-wrap: break-word; }
 /* 12-18 (the owner: "Update and expand beyond Live"): what else OpenVibe is, under the go-live promise. Each word is its
    own site in its own colour (the network home's words, the same order); Live is marked as the one you are on. */
@@ -1292,7 +1300,7 @@ html[data-ov-motion=off] .star-petals{display: none}
     .hero-stat-strip .hero-stat > i { width: 22px; height: 22px; }
 }
 /* Hero rhythm: one consistent vertical beat between title → tagline → buttons → links → receipt → stats. */
-.hero-slogan-timer { margin: -4px 0 16px; }
+.hero-copy-controls { margin: -4px 0 16px; }
 .hero-philosophy-links { margin-top: 18px; }
 
 /* ── Hero rhythm ──────────────────────────────────────────────────────────────

@@ -30,11 +30,15 @@ const future = { slogans: { ...overdueWithQuips.slogans, updated_at: now - 60 * 
 const stale = { slogans: { ...ready.slogans, audiences: ['obsolete synthetic audience'], updated_at: ready.slogans.updated_at - 1 } };
 const invalid = { slogans: { ...ready.slogans, audiences: [{ bad: true }, '  '], updated_at: ready.slogans.updated_at + 1 } };
 
-function installFixture() {
+function installFixture(scheme) {
+    if (location.origin !== 'null') {
+        localStorage.setItem('ov_theme', JSON.stringify({ id: scheme === 'light' ? 'snowfall' : 'frost' }));
+        localStorage.setItem('ov_display', JSON.stringify({ scheme: 'manual', motion: 'full' }));
+    }
     const nativeFetch = window.fetch.bind(window), nativeSet = window.setTimeout.bind(window), nativeClear = window.clearTimeout.bind(window);
     const nativeInterval = window.setInterval.bind(window), nativeClearInterval = window.clearInterval.bind(window);
-    const scheduled = new Map(), rotations = new Map(), quips = new Map();
-    let id = -1, next, pending, hold = true, finishQuipFade, calls = 0;
+    const scheduled = new Map(), rotations = new Map();
+    let id = -1, next, pending, hold = true, calls = 0;
     window.fetch = (input, options) => {
         const target = new URL(typeof input === 'string' ? input : input.url || input, location.href);
         if (target.origin !== location.origin || target.pathname !== '/api/home/hero') return nativeFetch(input, options);
@@ -45,35 +49,21 @@ function installFixture() {
         return new Promise(resolve => { pending = value => resolve(respond(value)); });
     };
     window.setTimeout = (fn, delay, ...args) => {
-        if (typeof fn === 'function' && delay === 400 && fn.toString().includes('_heroQuipIdx')) {
-            finishQuipFade = () => fn(...args);
-            return id--;
-        }
         if (typeof fn !== 'function' || fn.name !== 'pollHeroSlogans') return nativeSet(fn, delay, ...args);
         scheduled.set(id, { fn, delay });
         return id--;
     };
     window.clearTimeout = (key) => scheduled.delete(key) || nativeClear(key);
     window.setInterval = (fn, delay, ...args) => {
-        if (typeof fn === 'function' && delay === 5000 && fn.toString().includes('_heroQuipIdx')) {
-            quips.set(id, fn);
-            return id--;
-        }
-        if (typeof fn !== 'function' || fn.name !== 'rotateHeroAudience') return nativeInterval(fn, delay, ...args);
+        if (typeof fn !== 'function' || fn.name !== 'rotateHeroCopy') return nativeInterval(fn, delay, ...args);
         rotations.set(id, { fn, delay });
         return id--;
     };
-    window.clearInterval = (key) => rotations.delete(key) || quips.delete(key) || nativeClearInterval(key);
+    window.clearInterval = (key) => rotations.delete(key) || nativeClearInterval(key);
     window.heroFixture = {
         calls: () => calls,
         ready: () => typeof pending === 'function',
         holdNext() { hold = true; },
-        fadeQuip() {
-            if (quips.size !== 1) throw new Error('expected one generated quip timer');
-            quips.values().next().value();
-            if (!finishQuipFade || document.getElementById('hero-quip').classList.contains('visible')) throw new Error('quip not fading');
-        },
-        finishQuipFade() { const finish = finishQuipFade; finishQuipFade = null; finish(); },
         initial(value) { const reply = pending; pending = null; reply(value); },
         async poll(value, delay) {
             const hit = [...scheduled];
@@ -83,10 +73,11 @@ function installFixture() {
             await hit[0][1].fn();
         },
         delays: () => [...scheduled.values()].map(t => t.delay),
-        rotate() {
-            const hit = [...rotations.values()];
-            if (hit.length !== 1 || hit[0].delay !== 3000) throw new Error('unexpected rotation cadence');
-            hit[0].fn();
+        intervals: () => [...rotations.values()].map(t => t.delay).sort((a, b) => a - b),
+        tick(delay) {
+            const hit = [...rotations.values()].find(t => t.delay === delay);
+            if (!hit) throw new Error('no timer at ' + delay + 'ms');
+            hit.fn();
         },
     };
 }
@@ -97,6 +88,7 @@ const read = `(() => {
     const g = document.querySelector('#hero-tagline-generated');
     const n = document.querySelector('#page-home .hero-net');
     const q = document.querySelector('#hero-quip');
+    const p = document.querySelector('#hero-copy-pause');
     const t = document.querySelector('#hero-slogan-timer');
     const btn = document.querySelector('#page-home .hb-stream').getBoundingClientRect();
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
@@ -109,7 +101,12 @@ const read = `(() => {
         height: h.getBoundingClientRect().height, fits: h.scrollWidth <= h.clientWidth + 1,
         buttonVisible: btn.bottom < innerHeight, buttonTop: btn.top, buttonLeft: btn.left,
         timerHeight: t.getBoundingClientRect().height, timerAria: t.getAttribute('aria-hidden'),
-        quip: q.textContent, quipVisible: q.classList.contains('visible') };
+        quip: q.textContent, quipVisible: q.classList.contains('visible'),
+        motion: document.documentElement.dataset.ovMotion, scheme: document.documentElement.dataset.themeMode,
+        pause: display(p), paused: p.getAttribute('aria-pressed'),
+        background: getComputedStyle(document.documentElement).getPropertyValue('--bg-primary').trim(),
+        rotationStyles: [...document.styleSheets].filter(x => x.href &&
+            ['/css/style.css', '/css/features/home.css'].includes(new URL(x.href).pathname)).length };
 })()`;
 
 (async () => {
@@ -124,13 +121,18 @@ const read = `(() => {
         // Connect to Chromium before LIVE_DRILL installs the server's outbound guards.
         browser = await h.launch({ args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
         const srv = await crawl.boot(tmp);
-        for (const [width, height] of [[390, 844], [1280, 900]]) {
+        for (const [width, height] of [[390, 844], [1280, 900]]) for (const scheme of ['light', 'dark']) {
             const context = await browser.newContext();
             const page = await h.openPage(browser, context, { width, height });
-            await page.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installFixture.toString() + ')()' });
+            await page.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installFixture.toString() + ')(' + JSON.stringify(scheme) + ')' });
+            // Run the public shell with just its first-paint styles until the AI reply lands.
+            await page.send('Network.enable');
+            await page.send('Network.setBlockedURLs', { urls: ['*/css/style.css*', '*/css/features/home.css*'] });
             const expect = async (generated, label, audience = 'copper radio makers') => {
                 const found = await page.evaluate(read);
                 assert.deepStrictEqual(found.viewport, [width, height]);
+                assert.strictEqual(found.scheme, scheme, label + ': actual theme');
+                assert.strictEqual(found.background, scheme === 'light' ? '#f2f8fb' : '#08111b', label + ': theme CSS tokens');
                 assert.strictEqual(found.h1, 1, label + ': one headline');
                 assert.strictEqual(found.text, generated ? 'Live streaming for ' + audience : authored, label);
                 assert.strictEqual(found.fallback, !generated, label);
@@ -163,9 +165,24 @@ const read = `(() => {
             await page.evaluate('heroFixture.poll(' + JSON.stringify(stale) + ', 240000)');
             await expect(true, 'an older successful result retains last good');
             assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [300000]);
-            await page.evaluate('heroFixture.rotate()');
-            await h.eventually(async () => assert.strictEqual((await page.evaluate(read)).text, 'Live streaming for night garden painters'), { timeout: 6000 });
-            await expect(true, 'a confirmed audience actually rotates', 'night garden painters');
+            assert.strictEqual(shown.rotationStyles, 0, 'the first AI phrase arrived before either full stylesheet');
+            assert.strictEqual(shown.buttonTop, first.buttonTop, 'first paint reserves the real CTA position as well as text height');
+            await page.send('Network.setBlockedURLs', { urls: [] });
+            await page.evaluate("Promise.all(['/css/style.css', '/css/features/home.css'].map(url => new Promise((resolve, reject) => { const link = document.createElement('link'); link.rel='stylesheet'; link.href=url; link.onload=resolve; link.onerror=reject; document.head.append(link); })))");
+            const loaded = await expect(true, 'late styles retain a single headline');
+            assert.equal(loaded.rotationStyles, 2);
+            assert.strictEqual(loaded.height, shown.height, 'late styles do not jump the headline');
+            await page.evaluate('heroFixture.tick(3000)');
+            await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'night garden painters');
+            const mode = motion => page.evaluate('OpenVibeThemeLoader.display.set({motion:' + JSON.stringify(motion) + '}, {local:true, noRepaint:true})');
+            await mode('off');
+            const off = await expect(true, 'Motion Off during rotation keeps the displayed AI copy', 'night garden painters');
+            assert.deepEqual([off.motion, off.pause, await page.evaluate('heroFixture.intervals()')], ['off', false, []]);
+            await mode('reduced');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [6000], 'Calm rotates at half pace');
+            await page.evaluate('heroFixture.tick(6000)');
+            await expect(true, 'Calm swaps without animation', 'wooden boat builders');
+            assert.equal(await page.evaluate("document.getElementById('hero-rotate').getAnimations().length"), 0);
             // A previous release wrote the full hero response into this cache. It must not reveal
             // generated copy before a fresh response, nor block an identical freshly confirmed batch.
             await page.evaluate('localStorage.setItem("ovswr:0:/home/hero", JSON.stringify({v:2, at:Date.now(), d:' + JSON.stringify(overdueWithQuips) + '}))');
@@ -175,6 +192,17 @@ const read = `(() => {
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
             await h.eventually(async () => assert.strictEqual((await page.evaluate(read)).generated, true), { timeout: 6000 });
             const beforeTimer = await expect(true, 'identical fresh response unlocks the generated audience');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'full motion starts both text loops');
+            // Activate the visible native button with the keyboard, in the middle of a Full-mode animation.
+            await page.evaluate("heroFixture.tick(5000); document.getElementById('hero-copy-pause').focus()");
+            await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+            await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+            const paused = await expect(true, 'Pause freezes both lines during rotation');
+            assert.deepEqual([paused.paused, paused.quip, paused.quipVisible, await page.evaluate('heroFixture.intervals()')],
+                ['true', 'Synthetic garden quip two', true, []]);
+            assert.equal(await page.evaluate("document.getElementById('hero-quip').getAnimations().length"), 0, 'Pause cancels the effect');
+            await page.evaluate("document.getElementById('hero-copy-pause').click()");
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'resume restarts both clocks');
 
             // Keep headline and quip text fixed across an on-time batch so this measures only the timer.
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');
@@ -187,16 +215,17 @@ const read = `(() => {
                 width + 'px: missing and overdue countdowns reserve the same height as the populated timer');
             compare([noTimer.timerAria, beforeTimer.timerAria, withTimer.timerAria], ['true', 'true', null],
                 width + 'px: placeholder is hidden from AT');
-            console.log(`hero-ai-headline: ${width}px CTA top ${beforeTimer.buttonTop} → ${withTimer.buttonTop}; timer slot ${beforeTimer.timerHeight} → ${withTimer.timerHeight}`);
+            console.log(`hero-ai-headline: ${width}px ${scheme} CTA top ${beforeTimer.buttonTop} → ${withTimer.buttonTop}; timer slot ${beforeTimer.timerHeight} → ${withTimer.timerHeight}`);
 
-            // Leave in the middle of a real quip fade, then come back to the retained home page.
-            await page.evaluate("heroFixture.fadeQuip(); window.keptHome = document.getElementById('page-home'); navigate('/content');");
+            // Leave during a real quip animation, then come back to the retained home page.
+            await page.evaluate("heroFixture.tick(5000); window.keptHome = document.getElementById('page-home'); navigate('/content');");
             await h.eventually(async () => assert.strictEqual(await page.evaluate("location.pathname === '/content' && !window.keptHome.classList.contains('active')"), true), { timeout: 6000 });
             await page.evaluate("heroFixture.holdNext(); navigate('/');");
             await h.eventually(async () => assert.strictEqual(await page.evaluate("window.keptHome === document.getElementById('page-home') && heroFixture.ready()"), true), { timeout: 12000 });
             const back = await expect(false, 'SPA re-entry waits for fresh AI copy');
             compare([back.quip, back.quipVisible], [authoredQuip, true], width + 'px: mid-fade teardown restores the authored quip');
-            await page.evaluate('heroFixture.finishQuipFade(); heroFixture.initial(' + JSON.stringify(unavailable) + ');');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [], 'old context has no clocks');
+            await page.evaluate('heroFixture.initial(' + JSON.stringify(unavailable) + ');');
             await h.eventually(async () => assert.strictEqual(await page.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
             const noBatch = await expect(false, 'SPA re-entry without an AI batch stays authored');
             compare([noBatch.quip, noBatch.quipVisible], [authoredQuip, true], width + 'px: the old fade cannot overwrite or hide authored copy');
@@ -204,7 +233,7 @@ const read = `(() => {
             await context.dispose();
         }
         if (regressions.length) throw new AggregateError(regressions, 'Hero countdown/re-entry regressions');
-        console.log('hero-ai-headline: real 390x844 and 1280x900 shells preserve authored paint, bounded recovery, accessibility and last-good copy');
+        console.log('hero-ai-headline: 390x844 and 1280x900 in light and dark, first paint, bounded recovery, motion and accessible pause');
     } finally {
         await browser?.close().catch(() => {});
         tmp.cleanup();
