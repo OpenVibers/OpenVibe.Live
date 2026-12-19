@@ -42,6 +42,8 @@ function makeContainer() {
     const state = {
         container,
         drawnEvents, drawnMessages,
+        chatStreamId: 502,
+        _chatRejoinGen: 0,
         getChatEl: () => ({ messages: state.container }),
         CSS: { escape: (v) => String(v) },
         chatSettings: { showTimestamps: false, autoScroll: true },
@@ -94,14 +96,51 @@ function makeContainer() {
     assert.deepStrictEqual(drawnEvents, [6, 8], 'event IDs already on screen (6 live-rendered, 7 pushed) are deduped');
     assert.deepStrictEqual(drawnMessages, [11, 12], 'only the new chat row is added');
 
-    // A fetch that resolves after a newer catch-up or a surface change is ignored.
+    // A late fetch for stream 503 must not append after navigating to stream 504, even on the same container.
     let release;
     deferred = { promise: new Promise((r) => { release = r; }) };
+    state.chatStreamId = 503;
     const waiting = vm.runInContext('_catchUpRejoinedStream(503, container)', state);
-    state.container = makeContainer();
+    state.chatStreamId = 504;   // initChat/destroyChat bumps this navigation generation too
+    vm.runInContext('_chatRejoinGen++', state);
     release({ messages: [{ id: 99, timestamp: '2026-12-18T10:03:00Z' }], events: [{ id: 99, kind: 'reconnect', gap_s: 1, timestamp: '2026-12-18T10:03:00Z' }] });
     await waiting;
-    assert.deepStrictEqual(drawnMessages, [11, 12], 'a stale fetch after the surface changed renders nothing');
+    assert.deepStrictEqual(drawnMessages, [11, 12], 'a late fetch from stream 503 never appends into stream 504');
+    assert.deepStrictEqual(drawnEvents, [6, 8], 'no stale event cards from the previous stream navigation');
+
+    // Donation/goal rows keep their message id on the DOM node for catch-up dedupe, and history/catch-up
+    // rendering suppresses their TTS (live donation rows still speak).
+    {
+        const nodes = [];
+        const spoken = [];
+        const ctx = {
+            window: { ovVibes: { text: (n) => String(n) } },
+            document: { getElementById: (id) => (id === 'tts-checkbox' ? { checked: true } : null), createElement: () => ({ dataset: {}, innerHTML: '', className: '', querySelector: () => null }) },
+            esc: (v) => String(v), parseEmotes: (v) => String(v), chatNameAttrs: () => '',
+            _chatUserScrolledUp: false, _onNewChatMessageWhileScrolledUp: () => {}, scrollChat: () => {},
+            queueFullscreenChatEntry: () => {}, speakTTS: (t) => spoken.push(t), spawnChatParticles: () => {},
+            goalArtHTML: () => '',
+            _loadingHistory: false,
+            getChatEl: () => ({ messages: { appendChild: (el) => nodes.push(el) } }),
+        };
+        vm.runInContext(`${fn('addDonationMessage')}\n${fn('addDonationGoalMessage')}\n${fn('_renderHistoryMainMsg')}`, vm.createContext(ctx));
+        ctx._loadingHistory = true;
+        vm.runInContext("_renderHistoryMainMsg({ id: 21, message_type: 'donation', metadata: { kind: 'donation', username: 'Ana', amount: 5, message: 'for the stream' } })", ctx);
+        assert.strictEqual(nodes.at(-1).dataset.msgId, '21', 'catch-up donation row keeps its message id');
+        assert.deepStrictEqual(spoken, [], 'history/catch-up donation does not replay TTS');
+        ctx._loadingHistory = false;
+        vm.runInContext("_renderHistoryMainMsg({ id: 22, message_type: 'donation', metadata: { kind: 'donation', username: 'Bea', amount: 3, message: 'live' } })", ctx);
+        assert.strictEqual(nodes.at(-1).dataset.msgId, '22');
+        assert.strictEqual(spoken.length, 1, 'a live donation row still speaks');
+        ctx._loadingHistory = true;
+        vm.runInContext("_renderHistoryMainMsg({ id: 23, message_type: 'donation', metadata: { kind: 'goal-reached', title: 'Rent', target: 100, by: 'chat' } })", ctx);
+        assert.strictEqual(nodes.at(-1).dataset.msgId, '23', 'catch-up goal card keeps its message id');
+        assert.strictEqual(spoken.length, 1, 'history/catch-up goal card does not replay TTS');
+        ctx._loadingHistory = false;
+        vm.runInContext("_renderHistoryMainMsg({ id: 24, message_type: 'donation', metadata: { kind: 'goal-reached', title: 'Rent', target: 100, by: 'chat' } })", ctx);
+        assert.strictEqual(nodes.at(-1).dataset.msgId, '24');
+        assert.strictEqual(spoken.length, 2, 'a live goal-reached card still speaks');
+    }
 
     console.log('chat rejoin catch-up: new part history/events merged, deduped by event and message IDs');
 })().catch((e) => { console.error(e); process.exit(1); });

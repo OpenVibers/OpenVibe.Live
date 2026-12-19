@@ -129,62 +129,110 @@ function resumeCardFrame(name, startMs, gap_s) {
     };
 }
 const resumeKey = (broadcastId, streamId) => `live:resume:${broadcastId}:${streamId}`;
+const RESUME_ROW_SQL = `SELECT s.id, s.user_id, s.broadcast_id, s.started_at, s.created_at,
+        s.broadcast_resume_pending, s.broadcast_resume_sent_at, s.broadcast_resume_key, s.broadcast_resume_payload,
+        s.broadcast_resume_attempts, s.broadcast_resume_next_at,
+        u.username AS owner_username, u.display_name AS owner_display_name
+    FROM streams s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?`;
+
+/** Retryable failure: bump attempts and back off so 50 failing cards never monopolize the batch. */
+async function deferResumeCard(db, row) {
+    const id = Number(row && row.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    const attempts = Number(row.broadcast_resume_attempts || 0) + 1;
+    const delayMs = Math.min(3600_000, 30_000 * 2 ** Math.min(7, attempts - 1));
+    try { await db.deferBroadcastResumeCard(id, attempts, new Date(Date.now() + delayMs).toISOString()); } catch { /* next sweep */ }
+}
 
 async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
     const db = dbArg || require('../db/database');
     try {
         const id = Number(stream && stream.id);
         if (!Number.isSafeInteger(id) || id <= 0) return null;
-        const row = await db.get(`SELECT s.id, s.user_id, s.broadcast_id, s.started_at, s.created_at,
-                s.broadcast_resume_pending, s.broadcast_resume_sent_at,
-                u.username AS owner_username, u.display_name AS owner_display_name
-            FROM streams s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?`, [id]);
+        let row = await db.get(RESUME_ROW_SQL, [id]);
         if (!row) return null;
         // Pending is set by the announcement claim only for a resumed row; an already-sent or
         // non-resumed row is a no-op (re-announces and retries keep the same key, never a new card).
         if (!Number(row.broadcast_resume_pending) || row.broadcast_resume_sent_at) return null;
-        const broadcastId = broadcastIdArg != null ? broadcastIdArg : row.broadcast_id;
-        if (broadcastId == null || Number(broadcastId) === id) {
-            await db.clearBroadcastResumePending(id).catch(() => {});
-            return null;
+        let key = row.broadcast_resume_key || null;
+        let frame = null;
+        if (row.broadcast_resume_payload) {
+            // The authoritative key and payload were persisted before the first send: a rename or
+            // changed predecessor while an ack was lost must not rebuild a different body under the key.
+            try { frame = JSON.parse(row.broadcast_resume_payload); } catch { frame = null; }
+            if (!frame || typeof frame !== 'object' || Array.isArray(frame) || !key) {
+                await db.clearBroadcastResumePending(id).catch(() => {});
+                return null;
+            }
+        } else {
+            const broadcastId = broadcastIdArg != null ? broadcastIdArg : row.broadcast_id;
+            if (broadcastId == null || Number(broadcastId) === id) {
+                await db.clearBroadcastResumePending(id).catch(() => {});
+                return null;
+            }
+            let prev = null;
+            try {
+                prev = await db.get(`SELECT id, ended_at FROM streams
+                    WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
+                      AND (broadcast_id = ? OR id = ?)
+                    ORDER BY id DESC LIMIT 1`, [row.user_id, id, broadcastId, broadcastId]);
+            } catch { await deferResumeCard(db, row); return null; }   // transient lookup failure: retry with backoff
+            if (!prev || !prev.ended_at) {
+                await db.clearBroadcastResumePending(id).catch(() => {});
+                return null;
+            }
+            const endMs = stampMs(prev.ended_at);
+            const startMs = stampMs(row.started_at || row.created_at);
+            if (!Number.isFinite(endMs) || !Number.isFinite(startMs)) {
+                await db.clearBroadcastResumePending(id).catch(() => {});
+                return null;
+            }
+            const gapMs = startMs - endMs;
+            if (gapMs < -1000 || gapMs > 86400000) {
+                await db.clearBroadcastResumePending(id).catch(() => {});
+                return null;
+            }
+            const gap_s = Math.min(86400, Math.max(1, Math.round(gapMs / 1000)));
+            const rawName = (streamer && (streamer.display_name || streamer.username))
+                || row.owner_display_name || row.owner_username || '';
+            frame = resumeCardFrame(rawName, startMs, gap_s);
+            key = resumeKey(broadcastId, id);
+            try { await db.saveBroadcastResumeCard(id, key, JSON.stringify(frame)); }
+            catch { await deferResumeCard(db, row); return null; }
+            let savedRow = null;
+            try { savedRow = await db.get(RESUME_ROW_SQL, [id]); } catch { await deferResumeCard(db, row); return null; }
+            if (!savedRow || !Number(savedRow.broadcast_resume_pending) || savedRow.broadcast_resume_sent_at) return null;
+            if (!savedRow.broadcast_resume_payload || !savedRow.broadcast_resume_key) {
+                await deferResumeCard(db, savedRow || row);
+                return null;
+            }
+            try { frame = JSON.parse(savedRow.broadcast_resume_payload); key = savedRow.broadcast_resume_key; }
+            catch { frame = null; }
+            if (!frame || typeof frame !== 'object' || Array.isArray(frame) || !key) {
+                await db.clearBroadcastResumePending(id).catch(() => {});
+                return null;
+            }
+            row = savedRow;
         }
-        let prev = null;
-        try {
-            prev = await db.get(`SELECT id, ended_at FROM streams
-                WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
-                  AND (broadcast_id = ? OR id = ?)
-                ORDER BY id DESC LIMIT 1`, [row.user_id, id, broadcastId, broadcastId]);
-        } catch { return null; }   // transient lookup failure: leave pending to retry
-        if (!prev || !prev.ended_at) {
-            await db.clearBroadcastResumePending(id).catch(() => {});
-            return null;
-        }
-        const endMs = stampMs(prev.ended_at);
-        const startMs = stampMs(row.started_at || row.created_at);
-        if (!Number.isFinite(endMs) || !Number.isFinite(startMs)) {
-            await db.clearBroadcastResumePending(id).catch(() => {});
-            return null;
-        }
-        const gapMs = startMs - endMs;
-        if (gapMs < -1000 || gapMs > 86400000) {
-            await db.clearBroadcastResumePending(id).catch(() => {});
-            return null;
-        }
-        const gap_s = Math.min(86400, Math.max(1, Math.round(gapMs / 1000)));
-        const rawName = (streamer && (streamer.display_name || streamer.username))
-            || row.owner_display_name || row.owner_username || '';
-        const frame = resumeCardFrame(rawName, startMs, gap_s);
-        const key = resumeKey(broadcastId, id);
         const delivery = require('../chat/chat-delivery');
-        if (!delivery || typeof delivery.event !== 'function') return null;
-        let ack = null;
-        try { ack = await delivery.event({ kind: 'stream', id }, frame, { key }); }
-        catch { return null; }   // transient delivery failure: retry the same key
+        if (!delivery || typeof delivery.event !== 'function') { await deferResumeCard(db, row); return null; }
+        let result = null;
+        try { result = await delivery.event({ kind: 'stream', id }, frame, { key, outcome: true }); }
+        catch { await deferResumeCard(db, row); return null; }   // transient delivery failure: retry the same key
         // Ack means Chat persisted the stream-event and returned its id (the ingress answer is
         // { ok: true, id, event }); a refusal or an unavailable Chat leaves the marker pending.
-        if (!ack || ack.ok === false || ack.id == null) return null;
-        await db.markBroadcastResumeSent(id).catch(() => {});
-        return frame;
+        const data = result && result.data && typeof result.data === 'object' && result.ok !== false ? result.data : result;
+        const acked = Boolean(result && result.ok !== false && data && data.ok !== false && data.id != null);
+        if (acked) {
+            await db.markBroadcastResumeSent(id).catch(() => {});
+            return frame;
+        }
+        const status = Number(result && result.status);
+        const terminal = Boolean(result && (result.terminal === true
+            || (Number.isFinite(status) && status >= 400 && status < 500 && ![408, 425, 429].includes(status))));
+        if (terminal) { await db.refuseBroadcastResumeCard(id).catch(() => {}); return null; }
+        await deferResumeCard(db, row);
+        return null;
     } catch (e) {
         try { console.warn('[LiveEvents] resume card failed:', e.message); } catch { /* */ }
         return null;
@@ -195,7 +243,7 @@ async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
 async function retryPendingResumeCards({ limit = 50 } = {}) {
     const db = require('../db/database');
     let ids = [];
-    try { ids = await db.pendingBroadcastResumeIds(limit); } catch { return 0; }
+    try { ids = await db.pendingBroadcastResumeIds(limit, new Date().toISOString()); } catch { return 0; }
     let sent = 0;
     for (const id of ids) {
         try { if (await postResumeCard({ id }, null, null, db)) sent++; } catch { /* next row */ }

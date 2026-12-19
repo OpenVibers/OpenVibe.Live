@@ -90,13 +90,20 @@ async function request(method, path, body, retried = false) {
 
 const sleep = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); if (t.unref) t.unref(); });
 
-/** POST one operation to /internal/chat/<family>, retrying 5xx/unreachable with the same key. Never rejects. */
-async function send(family, body, path = `/internal/chat/${family}`) {
-    if (drill()) return null;
-    if (!principal.configured()) { count(family, 'dropped'); note(`${family}: not configured (OV_OAUTH_CLIENT_SECRET unset); dropped`); return null; }
-    if (!CHAT_URL) { count(family, 'dropped'); note(`${family}: no Chat address (OV_CHAT_INTERNAL_URL is empty); dropped`); return null; }
+/**
+ * POST one operation to /internal/chat/<family>, retrying 5xx/unreachable with the same key. Never rejects.
+ * detailed=true returns { ok, status, data, terminal } so a caller can tell a final 4xx refusal from
+ * a retryable transport/5xx failure instead of seeing only null.
+ */
+async function send(family, body, path = `/internal/chat/${family}`, detailed = false) {
+    const result = (ok, status, data, extra = {}) => detailed
+        ? { ok, status, data, terminal: Boolean(extra.terminal), reason: extra.reason || null }
+        : (ok ? (data || { ok: true }) : null);
+    if (drill()) return result(false, 0, null, { reason: 'drill' });
+    if (!principal.configured()) { count(family, 'dropped'); note(`${family}: not configured (OV_OAUTH_CLIENT_SECRET unset); dropped`); return result(false, 0, null, { reason: 'unconfigured' }); }
+    if (!CHAT_URL) { count(family, 'dropped'); note(`${family}: no Chat address (OV_CHAT_INTERNAL_URL is empty); dropped`); return result(false, 0, null, { reason: 'no-url' }); }
     const payload = { ...body, key: body.key || key(family) };
-    if (waiting >= MAX_WAITING) { count(family, 'dropped'); note(`${family}: ${waiting} operations already waiting for Chat; dropped`); return null; }
+    if (waiting >= MAX_WAITING) { count(family, 'dropped'); note(`${family}: ${waiting} operations already waiting for Chat; dropped`); return result(false, 0, null, { reason: 'busy' }); }
     waiting++;
     try {
         for (let attempt = 0; ; attempt++) {
@@ -107,16 +114,16 @@ async function send(family, body, path = `/internal/chat/${family}`) {
                 ({ status, data } = await request('POST', path, payload));
                 why = `answered ${status}${data && data.error ? ` (${data.error})` : ''}`;
             } catch (err) { why = err.message; }
-            if (status >= 200 && status < 300) { count(family, 'sent'); lastLog = null; return data || { ok: true }; }
+            if (status >= 200 && status < 300) { count(family, 'sent'); lastLog = null; return result(true, status, data || { ok: true }); }
             if (status >= 400 && status < 500) {
                 count(family, 'refused');
                 note(`${family} ${payload.key}: Chat ${why}; not retried`);
-                return null;
+                return result(false, status, data, { terminal: ![408, 425, 429].includes(status), reason: why });
             }
             if (attempt >= retryMs.length) {
                 count(family, 'failed');
                 note(`${family} ${payload.key}: Chat ${why}; gave up after ${attempt + 1} attempts`);
-                return null;
+                return result(false, status, data, { terminal: false, reason: why });
             }
             stats.retried++;
             note(`${family}: Chat ${why}; retrying with the same key`);
@@ -251,6 +258,7 @@ module.exports = {
     stats,
     message: async (body) => await send('messages', body),
     event: async (body) => await send('events', body),
+    eventOutcome: async (body) => await send('events', body, '/internal/chat/events', true),
     moderation: async (body) => await send('moderation', body),
     invalidate: async (body) => await send('invalidate', body),
     presence,

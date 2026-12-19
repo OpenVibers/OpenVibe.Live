@@ -1103,6 +1103,7 @@ let _chatStaging = null;
 let _chatHydrating = false;
 let _chatLiveDuringHydrate = [];
 let _chatHydrateGen = 0;
+let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
 let _fcwHistoryBuffer = null;
 function _renderHistoryOffscreen(chatEl, fill, widget = true) {
@@ -1239,11 +1240,11 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
  */
 async function _catchUpRejoinedStream(streamId, container) {
     if (!streamId || !container) return;
-    const gen = (container._ovRejoinCatchUpGen || 0) + 1;
-    container._ovRejoinCatchUpGen = gen;
+    const gen = ++_chatRejoinGen;
+    const current = () => gen === _chatRejoinGen && chatStreamId === streamId && getChatEl().messages === container;
     let data = null;
     try { data = await api(`/chat/${streamId}/history?limit=500`); } catch { return; }
-    if (!data || container._ovRejoinCatchUpGen !== gen || getChatEl().messages !== container) return;
+    if (!data || !current()) return;
     const rows = [];
     const stamp = (v) => { const t = Date.parse(String(v || '').replace(' ', 'T')); return isNaN(t) ? 0 : t; };
     for (const ev of (data.events || [])) {
@@ -1259,7 +1260,7 @@ async function _catchUpRejoinedStream(streamId, container) {
     _loadingHistory = true;
     try {
         for (const row of rows) {
-            if (container._ovRejoinCatchUpGen !== gen || getChatEl().messages !== container) return;
+            if (!current()) return;
             if (row.kind === 'event') {
                 if (container.querySelector(`[data-stream-ev-id="${CSS.escape(row.id)}"]`)) continue;
                 renderStreamEventCard(row.ev, { isGlobal: !!chatSettings.showTimestamps });
@@ -1510,6 +1511,7 @@ let _chatReauthAt = 0;
 const CHAT_REAUTH_EVERY_MS = 60000;
 
 function initChat(streamId, channelUserId = null) {
+    _chatRejoinGen++;   // a navigation/init invalidates any catch-up still in flight for the old stream
     if (window.OVChatComposer) window.OVChatComposer.mount();
     const prevChannelUserId = chatChannelUserId;
     chatChannelUserId = channelUserId || null;
@@ -1877,6 +1879,7 @@ function _reconnectChatWs(streamId) {
 }
 
 function destroyChat(forceClose = false) {
+    _chatRejoinGen++;   // leaving the room invalidates any catch-up in flight
     _removeFeedCard();
     _chatIntentionalClose = true;
     _chatActive = false;
@@ -3854,6 +3857,7 @@ function addDonationMessage(msg) {
     if (!container) return;
     const el = document.createElement('div');
     el.className = 'chat-msg donation';
+    if (msg.id != null) el.dataset.msgId = String(msg.id);
 
     const donorName = esc(msg.username || msg.from || 'Anonymous');
     const donorAttrs = chatNameAttrs(msg, msg.core_username || null);
@@ -3874,8 +3878,8 @@ function addDonationMessage(msg) {
         html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
     });
 
-    // TTS for donations
-    if (document.getElementById('tts-checkbox')?.checked) {
+    // TTS for donations (never replay audio for a history/catch-up row)
+    if (!_loadingHistory && document.getElementById('tts-checkbox')?.checked) {
         speakTTS(`${donorName} ${hidden ? 'sent a tip' : `donated ${window.ovVibes.text(amount)} Vibes`}. ${msg.message || ''}`);
     }
 }
@@ -3896,6 +3900,7 @@ function addDonationGoalMessage(msg) {
         : (typeof goalArtHTML === 'function' ? goalArtHTML(g, 'cgr-media') : '');
     const el = document.createElement('div');
     el.className = 'chat-msg goal-reached-msg';
+    if (msg.id != null) el.dataset.msgId = String(msg.id);
     el.innerHTML = `
         <div class="cgr-card">
             <div class="cgr-shine"></div>
@@ -3914,7 +3919,7 @@ function addDonationGoalMessage(msg) {
         kind: 'goal-reached',
         html: `<div class="fullscreen-chat-text">🎉 <strong>Goal reached:</strong> ${title}${target ? ' (' + target + ')' : ''} — thanks to ${by}!</div>`,
     });
-    if (document.getElementById('tts-checkbox')?.checked) {
+    if (!_loadingHistory && document.getElementById('tts-checkbox')?.checked) {
         speakTTS(`Donation goal reached! ${g.title || ''}`);
     }
 }
@@ -4544,11 +4549,11 @@ function _renderHistoryMainMsg(m) {
         let meta = null;
         try { meta = typeof m.metadata === 'string' ? JSON.parse(m.metadata) : m.metadata; } catch { meta = null; }
         if (meta && meta.kind === 'goal-reached') {
-            addDonationGoalMessage({ goal: { title: meta.title, target_amount: meta.target, image_url: meta.image, media_type: meta.media_type }, by: meta.by });
+            addDonationGoalMessage({ id: m.id, goal: { title: meta.title, target_amount: meta.target, image_url: meta.image, media_type: meta.media_type }, by: meta.by });
             return;
         }
         if (meta && meta.kind === 'donation') {
-            addDonationMessage({ username: meta.username, amount: meta.amount, message: meta.message, avatar_url: meta.avatar_url, user_id: meta.user_id });
+            addDonationMessage({ id: m.id, username: meta.username, amount: meta.amount, message: meta.message, avatar_url: meta.avatar_url, user_id: meta.user_id });
             return;
         }
     }

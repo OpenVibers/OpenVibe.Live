@@ -53,7 +53,7 @@ function load({ streaming = false, overrides = {} } = {}) {
     };
     const names = ['chatWs', 'chatStreamId', 'chatChannelUserId', 'chatRenderTargetId', '_chatActive',
         '_chatIntentionalClose', '_chatReconnectDelay', '_chatReconnectTimer', '_bgBroadcastWs', '_bgBroadcastStreamId',
-        '_fullscreenChatRecent', '_suppressNextAuthNotice'];
+        '_fullscreenChatRecent', '_suppressNextAuthNotice', '_chatRejoinGen'];
     for (const n of names) state[n] = null;
     // Anything else the two functions touch (rendering, notices, widgets) is a no-op.
     const scope = new Proxy(state, {

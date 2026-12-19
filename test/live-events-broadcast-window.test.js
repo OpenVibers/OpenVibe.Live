@@ -250,15 +250,27 @@ const path = require('path');
         assert.strictEqual(events.length, evBeforeR0, 'no card was delivered on the failed lookup');
 
         // (b) Re-announcing the same row retries the pending card (claim already held); a Chat
-        // failure leaves it pending rather than losing it.
+        // failure leaves it pending, schedules a backoff, and persists the authoritative key+frame.
         const evBeforeRetry = events.length;
-        delivery.event = () => null;
+        const attempts = [];
+        delivery.event = (target, frame, opts) => { attempts.push({ target, frame, opts }); return null; };
         await liveEvents.announceGoLive(await rowOf(R1), ria);
         assert.strictEqual(events.length, evBeforeRetry, 'failed Chat delivery is not an acknowledgement');
         r1 = await rowOf(R1);
         assert.strictEqual(Number(r1.broadcast_resume_pending), 1, 'pending survives failed Chat delivery');
+        assert.ok(Number(r1.broadcast_resume_attempts) >= 1, 'the retryable failure is counted');
+        assert.ok(Date.parse(r1.broadcast_resume_next_at) > Date.now(), 'the retryable failure is scheduled into the future');
+        assert.strictEqual(attempts.length, 1, 'the first send attempted once');
+        assert.strictEqual(attempts[0].opts.key, `live:resume:${R0}:${R1}`);
+        assert.strictEqual(attempts[0].frame.gap_s, 12);
+        assert.ok(r1.broadcast_resume_payload && r1.broadcast_resume_key, 'the authoritative key and payload are persisted before send');
 
-        // (c) After a module reload (restart), the bounded retry job sends the same key and clears pending on ack.
+        // A rename before the retry must not rebuild a different card under the same key (Chat would 409 it).
+        await db.run("UPDATE users SET display_name = 'Ria Renamed' WHERE id = 11");
+        const dueNow = new Date(Date.now() - 1).toISOString();
+        await db.run('UPDATE streams SET broadcast_resume_next_at = ? WHERE id = ?', [dueNow, R1]);
+
+        // (c) After a module reload (restart), the bounded retry job sends the persisted frame and clears pending on ack.
         delivery.event = (target, frame, opts) => { events.push({ target, frame, opts }); return { ok: true, id: events.length }; };
         delete require.cache[liveEventsPath];
         liveEvents = require(liveEventsPath);
@@ -266,9 +278,11 @@ const path = require('path');
         assert.strictEqual(events.length, evBeforeRetry + 1, 'the retry delivered once');
         const retried = events.at(-1);
         assert.deepStrictEqual(retried.target, { kind: 'stream', id: R1 });
-        assert.strictEqual(retried.opts.key, `live:resume:${R0}:${R1}`, 'the retry uses the same Chat idempotency key');
+        assert.strictEqual(retried.opts.key, attempts[0].opts.key, 'the retry uses the same Chat idempotency key');
+        assert.deepStrictEqual(retried.frame, attempts[0].frame, 'the retry sends the exact persisted payload (rename ignored)');
         assert.strictEqual(retried.frame.kind, 'reconnect');
         assert.strictEqual(retried.frame.gap_s, 12, 'gap measured from previous ended_at to this part started_at');
+        assert.strictEqual(retried.frame.name, 'Ria', 'the name is the one captured before the first send');
         r1 = await rowOf(R1);
         assert.strictEqual(Number(r1.broadcast_resume_pending), 0, 'Chat acknowledgement clears pending');
         assert.ok(r1.broadcast_resume_sent_at, 'acknowledgement records when Chat persisted it');
@@ -276,6 +290,40 @@ const path = require('path');
         // (d) An acknowledged card is never sent again.
         await liveEvents.retryPendingResumeCards();
         assert.strictEqual(events.length, evBeforeRetry + 1, 'an acknowledged card is never resent');
+
+        // 13. Terminal refusal is not retried; retryable failures back off and do not starve newer cards.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (12, 'noa', 'Noa', ?)`, ['f'.repeat(32)]);
+        const noa = { id: 12, username: 'noa', display_name: 'Noa' };
+        const N0 = await mkStream(12);
+        await liveEvents.announceGoLive(await rowOf(N0), noa);
+        await db.endStream(N0, 'heartbeat_lost');
+        const N1 = await mkStream(12);
+        const nEnd = new Date(Date.now() - 40000); nEnd.setMilliseconds(0);
+        const nStart = new Date(nEnd.getTime() + 5000);
+        await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sqlTime(nEnd), N0]);
+        await db.run('UPDATE streams SET started_at = ? WHERE id = ?', [sqlTime(nStart), N1]);
+        delivery.event = () => ({ ok: false, status: 400, terminal: true, data: { ok: false, error: 'invalid' } });
+        await liveEvents.announceGoLive(await rowOf(N1), noa);
+        const n1 = await rowOf(N1);
+        assert.strictEqual(Number(n1.broadcast_resume_pending), 0, 'a terminal Chat refusal stops retrying');
+        assert.ok(n1.broadcast_resume_refused_at, 'the terminal refusal is recorded');
+        assert.ok(!n1.broadcast_resume_sent_at, 'a refusal is not an acknowledgement');
+        assert.ok(!(await db.pendingBroadcastResumeIds(50)).includes(Number(N1)), 'a refused card is not pending');
+
+        // Retryable failures with a future next_at stay out of the due batch; a newer due row comes first.
+        const dueLater = new Date(Date.now() + 60000).toISOString();
+        await db.run('UPDATE streams SET broadcast_resume_pending = 1, broadcast_resume_attempts = 5, broadcast_resume_next_at = ? WHERE id = ?', [dueLater, N1]);
+        assert.ok(!(await db.pendingBroadcastResumeIds(50)).includes(Number(N1)), 'a backed-off card is not due yet');
+        await db.run('UPDATE streams SET broadcast_resume_next_at = ? WHERE id = ?', [new Date(Date.now() - 1000).toISOString(), N1]);
+        const R0due = await db.pendingBroadcastResumeIds(50);
+        assert.ok(R0due.includes(Number(N1)), 'the card is due once its next_at arrives');
+        // With a one-row page, the less-attempted row wins over the five-attempt older one.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (13, 'new', 'New', ?)`, ['g'.repeat(32)]);
+        const N2 = await mkStream(13);
+        await db.run("UPDATE streams SET broadcast_resume_pending = 1, broadcast_resume_attempts = 0, broadcast_resume_refused_at = NULL WHERE id = ?", [N2]);
+        assert.strictEqual(Number((await db.pendingBroadcastResumeIds(1))[0]), Number(N2), 'least-attempted/newer work is not starved by older failures');
+        await db.run('UPDATE streams SET broadcast_resume_pending = 0 WHERE id = ?', [N2]);
+        await db.run('UPDATE streams SET broadcast_resume_pending = 0 WHERE id = ?', [N1]);
 
         console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry, resume retry all pass');
     } finally {

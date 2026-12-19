@@ -517,19 +517,41 @@ async function claimBroadcastAnnounce(streamId) {
 
 /** Mark a resumed part's quiet card acknowledged by Chat; clears the durable retry marker. */
 async function markBroadcastResumeSent(streamId) {
-    return await run(`UPDATE streams SET broadcast_resume_pending = 0, broadcast_resume_sent_at = ov_now()
+    return await run(`UPDATE streams SET broadcast_resume_pending = 0, broadcast_resume_sent_at = ov_now(), broadcast_resume_next_at = NULL
         WHERE id = ? AND broadcast_resume_pending = 1`, [streamId]);
 }
 
 /** A pending resume card whose predecessor/gap can never be derived is dropped instead of retried forever. */
 async function clearBroadcastResumePending(streamId) {
-    return await run('UPDATE streams SET broadcast_resume_pending = 0 WHERE id = ? AND broadcast_resume_pending = 1', [streamId]);
+    return await run('UPDATE streams SET broadcast_resume_pending = 0, broadcast_resume_next_at = NULL WHERE id = ? AND broadcast_resume_pending = 1', [streamId]);
 }
 
-/** A bounded page of resumed parts whose quiet card has not been acknowledged by Chat yet. */
-async function pendingBroadcastResumeIds(limit = 50) {
+/** Persist the authoritative idempotency key and frame before the first send; concurrent callers keep the winner's. */
+async function saveBroadcastResumeCard(streamId, key, payload) {
+    return await run(`UPDATE streams SET broadcast_resume_key = ?, broadcast_resume_payload = ?
+        WHERE id = ? AND broadcast_resume_pending = 1 AND broadcast_resume_sent_at IS NULL AND broadcast_resume_payload IS NULL`,
+    [key, payload, streamId]);
+}
+
+/** A retryable delivery/lookup failure: count it and move next_at into the future so newer cards are served first. */
+async function deferBroadcastResumeCard(streamId, attempts, nextAt) {
+    return await run(`UPDATE streams SET broadcast_resume_attempts = ?, broadcast_resume_next_at = ?
+        WHERE id = ? AND broadcast_resume_pending = 1 AND broadcast_resume_sent_at IS NULL`, [attempts, nextAt, streamId]);
+}
+
+/** A terminal Chat refusal: same key/payload can never succeed, so stop retrying and record why it stopped. */
+async function refuseBroadcastResumeCard(streamId) {
+    return await run(`UPDATE streams SET broadcast_resume_pending = 0, broadcast_resume_refused_at = ov_now(), broadcast_resume_next_at = NULL
+        WHERE id = ? AND broadcast_resume_pending = 1 AND broadcast_resume_sent_at IS NULL`, [streamId]);
+}
+
+/** A bounded page of owed resumed-part cards, only those due now; least-attempted/newest are not starved. */
+async function pendingBroadcastResumeIds(limit = 50, now = new Date().toISOString()) {
     const n = Math.max(1, Math.min(200, Number(limit) || 50));
-    const rows = await all('SELECT id FROM streams WHERE broadcast_resume_pending = 1 AND broadcast_resume_sent_at IS NULL ORDER BY id ASC LIMIT ?', [n]);
+    const rows = await all(`SELECT id FROM streams
+        WHERE broadcast_resume_pending = 1 AND broadcast_resume_sent_at IS NULL
+          AND (broadcast_resume_next_at IS NULL OR broadcast_resume_next_at <= ?)
+        ORDER BY broadcast_resume_attempts ASC, id ASC LIMIT ?`, [String(now), n]);
     return (rows || []).map((r) => Number(r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
@@ -4323,7 +4345,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
