@@ -17,6 +17,7 @@ const contentLabels = require('../labels');
 const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
+const { clipPlanOf, verifiedClipSourceRevision } = require('./source-revision');
 
 const router = express.Router();
 
@@ -324,6 +325,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         }
         if (!clip || !await access.canView(req.user, clip)) return clipNotFound(res);
         if (access.isPrivate(clip)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
+        // The presented clip snapshot (id + source + exact window) the stamp binds to,
+        // captured raw before Live enrichment. Only Live issues source_revision.
+        const presentedClipPlan = clipPlanOf(clip);
+        delete clip.source_revision;
         // Independent lookups, run together (one after another before, Community's comment count included).
         const ip = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
         const [, inserted, stream, st, comments] = await Promise.all([
@@ -408,6 +413,30 @@ router.get('/:id', optionalAuth, async (req, res) => {
             const oid = obj && (obj.id || obj.object_id);
             if (typeof oid === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(oid)) clip.object_id = oid;
         } catch { /* best-effort projection */ }
+
+        // Clip snapshot stamp (#692): bound to this clip id + its exact presented
+        // window + the source recording's verified revision, proved fresh inside a
+        // short deadline. Optional proof only -- slow/down Media or any change during
+        // the proof answers unstamped, never a delayed or wrong-source stamp. A stamp
+        // is content identity, never authorization (access above already decided).
+        try {
+            const clipRevision = await verifiedClipSourceRevision(clip, presentedClipPlan, {
+                readClip: (id, signal) => media.getClip(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
+                readVod: (id, signal) => media.getVod(id, { headers: { 'x-ov-fresh-read': '1' }, signal }),
+                presentCurrent: (raw) => db.tx(async () => {
+                    if (!raw.stream_id) return null;
+                    const history = require('../streaming/stream-history');
+                    const streamNow = await db.getStreamById(raw.stream_id);
+                    if (!streamNow) return null;
+                    const partNow = await history.partForVod(raw.id, { strict: true });
+                    const current = { ...raw, stream_started_at: streamNow.started_at, stream_ended_at: streamNow.ended_at };
+                    if (partNow) current.stream_offset_sec = partNow.at;
+                    await require('./vods').presentRecordingShape(current, { strict: true });
+                    return current;
+                }, { isolation: 'repeatable read', readOnly: true, retries: 0 }),
+            });
+            if (clipRevision) clip.source_revision = clipRevision;
+        } catch { /* unstamped */ }
 
         res.json({ clip });
     } catch {

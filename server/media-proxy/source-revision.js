@@ -202,4 +202,64 @@ async function verifiedSourceRevision(vod, mediaPlan, { readVod, presentCurrent,
     finally { clearTimeout(timer); }
 }
 
-module.exports = { sourceRevisionOf, mediaPlanOf, verifiedSourceRevision };
+/** The presented clip plan: clip id, source vod id and the exact window, validated
+ * like the VOD timeline (blank/bool/object values are unknown, never coerced).
+ * Null when any part is unknown or the window is empty/inverted. */
+function clipPlanOf(clip) {
+    const id = idOf(clip?.id);
+    const vodId = idOf(clip?.vod_id);
+    const start = num(clip?.start_time);
+    const end = num(clip?.end_time);
+    if (!id || !vodId || start == null || start < 0 || end == null || end <= start) return null;
+    return JSON.stringify({ id, vod_id: vodId, start_time: start, end_time: end });
+}
+
+/** The clip snapshot stamp (#692 clip gating): the clip id and its exact presented
+ * window bound to the source recording's verified revision -- a re-trim, a re-pointed
+ * source or a replaced source file each move it. The VOD stamp alone proves nothing
+ * about a clip's window, so clips never borrow it directly. */
+function clipSourceRevisionOf(clip, sourceStamp) {
+    const plan = clipPlanOf(clip);
+    const rev = revOf(sourceStamp);
+    if (!plan || !rev) return null;
+    const { id, vod_id, start_time, end_time } = JSON.parse(plan);
+    const canonical = { v: 1, kind: 'clip', id, vod_id, start_time, end_time, source_revision: rev };
+    return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+/** Bounded corroboration for the clip stamp, mirroring verifiedSourceRevision: the
+ * presented clip plan must still verify after the source's own stamp is proved fresh,
+ * inside one short deadline. Optional proof only -- expiry or any mismatch is no
+ * stamp, and the detail answer is never held past the budget. */
+async function verifiedClipSourceRevision(clip, clipPlan, { readClip, readVod, presentCurrent, timeoutMs = 1500 }) {
+    if (!clipPlan) return null;
+    const ctl = new AbortController();
+    let timer;
+    const deadline = new Promise((resolve) => {
+        timer = setTimeout(() => { ctl.abort(); resolve(null); }, timeoutMs);
+    });
+    const prove = async () => {
+        const before = await readClip(clip.id, ctl.signal);
+        if (ctl.signal.aborted || clipPlanOf(before) !== clipPlan) return null;
+        const vodId = idOf(before.vod_id);
+        if (!vodId) return null;
+        const sourceRaw = await readVod(vodId, ctl.signal);
+        if (ctl.signal.aborted || idOf(sourceRaw?.id) !== vodId) return null;
+        const sourcePlan = mediaPlanOf(sourceRaw);
+        if (!sourcePlan) return null;
+        // The presented source is the locally projected snapshot (stream timeline +
+        // part offset), as on the VOD detail read: the raw Media read alone carries
+        // no timeline to stamp. Its plan is the raw read's plan (times are not in it).
+        const presented = await presentCurrent(sourceRaw).catch(() => null);
+        if (ctl.signal.aborted || !presented || idOf(presented.id) !== vodId) return null;
+        const sourceStamp = await verifiedSourceRevision(presented, sourcePlan, { readVod, presentCurrent, timeoutMs });
+        if (ctl.signal.aborted || !sourceStamp) return null;
+        const after = await readClip(clip.id, ctl.signal);
+        if (ctl.signal.aborted || clipPlanOf(after) !== clipPlan) return null;
+        return clipSourceRevisionOf(after, sourceStamp);
+    };
+    try { return await Promise.race([prove().catch(() => null), deadline]); }
+    finally { clearTimeout(timer); }
+}
+
+module.exports = { sourceRevisionOf, mediaPlanOf, verifiedSourceRevision, clipPlanOf, clipSourceRevisionOf, verifiedClipSourceRevision };

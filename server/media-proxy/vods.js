@@ -1356,3 +1356,4 @@ module.exports = router;
 module.exports.isGhostVod = isGhostVod;
 module.exports.chunkOpensVod = chunkOpensVod;
 module.exports.pipsForVod = pipsForVod;
+module.exports.presentRecordingShape = presentRecordingShape;
