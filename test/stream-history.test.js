@@ -29,6 +29,13 @@ async function check(name, fn) {
     catch (e) { failures++; quiet('  ✗', name, '\n     ', e.stack || e.message); }
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// The clip cooldown and the shape throttle compare Date.now() (in-process), so advancing an
+// offset past them exercises the same expiry as waiting — without spending the seconds. The
+// burst test below still waits for real, because it asserts the pending-shape timer flush.
+const realNow = Date.now;
+let nowOffset = 0;
+Date.now = () => realNow() + nowOffset;
+const advance = (ms) => { nowOffset += ms; };
 
 (async () => {
     const db = require('../server/db/database');
@@ -173,7 +180,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     });
 
     await check('across the reconnect: the part that recorded the end, from its start', async () => {
-        await wait(2600);   // the per-user live clip cooldown (2.5 s)
+        advance(2600);   // past the per-user live clip cooldown (2.5 s), without waiting it out
         const r = await clipAt(690, 715);
         assert.strictEqual(r.status, 201, r.text);
         const c = made[made.length - 1];
@@ -181,7 +188,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     });
 
     await check('ending in the reconnect\'s gap (after part 1, before part 2): part 1 up to its end, as long as asked', async () => {
-        await wait(2600);
+        advance(2600);
         const r = await clipAt(692, 707.5);
         assert.strictEqual(r.status, 201, r.text);
         const c = made[made.length - 1];
@@ -189,7 +196,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     });
 
     await check('a live external part can be clipped past a prior closed part without publishing replay history', async () => {
-        await wait(2600);
+        advance(2600);
         const oldActive = recorder.getActiveRecording;
         recorder.getActiveRecording = (id) => Number(id) === sid
             ? { vodId: 6027, type: 'external', part: 3, mediaStartedAt: startMs + 1400 * 1000 }
@@ -211,7 +218,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     });
 
     await check('before anything was recorded: refused, nothing cut', async () => {
-        await wait(2600);
+        advance(2600);
         const n = made.length;
         const r = await clipAt(0, 10);
         assert.strictEqual(r.status, 409, r.text);
@@ -238,9 +245,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     });
 
     await check('a size change keeps why the browser chose it and the bitrate then; anything else is dropped (12-13)', async () => {
-        await wait(history.SHAPE_MIN_MS + 100);
+        advance(history.SHAPE_MIN_MS + 100);
         assert.strictEqual(history.shape(sid, 427, 240, { why: 'bandwidth', kbps: 412.6 }), true);
-        await wait(history.SHAPE_MIN_MS + 100);
+        advance(history.SHAPE_MIN_MS + 100);
         assert.strictEqual(history.shape(sid, 854, 480, { why: 'telepathy', kbps: -3 }), true);
         await wait(80);
         const shapes = (await history.forStream(sid)).shapes;

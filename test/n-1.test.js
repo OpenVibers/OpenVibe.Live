@@ -81,14 +81,20 @@ async function check(name, fn) {
             const broken = [];
             const n1Client = async (url) => {
                 const probe = await h.notFoundProbe(url);
-                for (const rec of client.calls) {
+                // The calls are independent requests to a local server: run them a few at a time
+                // (every call still made and checked) instead of one round trip after another.
+                const jobs = client.calls.filter((rec) =>
                     // A path Chat serves now (nginx routes /api/emotes and /api/chat/ there) is not
                     // this release's to answer; the fixture was recorded before that routing existed.
-                    if (!svc.keep(rec.path.split('?')[0])) continue;
-                    const got = await h.send(url, { method: rec.method, path: h.fillPath(rec.path, server.ids), headers: { ...(rec.accept ? { accept: 'text/html' } : {}), ...server.headers(rec.auth) }, body: rec.method === 'GET' ? undefined : {} });
-                    const problems = h.callProblems(rec, got, probe);
-                    if (problems.length) broken.push(`${rec.auth} ${rec.method} ${rec.path} (${rec.from.join(', ')}): ${problems.join('; ')}`);
-                }
+                    svc.keep(rec.path.split('?')[0]));
+                await Promise.all(Array.from({ length: 12 }, async () => {
+                    while (jobs.length) {
+                        const rec = jobs.shift();
+                        const got = await h.send(url, { method: rec.method, path: h.fillPath(rec.path, server.ids), headers: { ...(rec.accept ? { accept: 'text/html' } : {}), ...server.headers(rec.auth) }, body: rec.method === 'GET' ? undefined : {} });
+                        const problems = h.callProblems(rec, got, probe);
+                        if (problems.length) broken.push(`${rec.auth} ${rec.method} ${rec.path} (${rec.from.join(', ')}): ${problems.join('; ')}`);
+                    }
+                }));
                 for (const session of (client.ws && client.ws.sessions) || []) {
                     const messages = h.wsMessages(client.ws.sends, { order: svc.ws.order, values: server.wsValues(session.auth) });
                     const received = await h.wsSession({ url: url.replace(/^http/, 'ws') + client.ws.path, headers: svc.ws.headers, messages });
