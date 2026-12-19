@@ -63,10 +63,11 @@ function dropped(name, why = 'has no Chat ingress target and was dropped') {
     console.warn(`[Chat] ${name} ${why}`);
 }
 
-async function event(target, frame, { key, outcome = false } = {}) {
+async function event(target, frame, { key, outcome = false, once = false } = {}) {
     const t = { kind: target.kind };
     if (target.id != null) t.id = Number(target.id);
     const body = { key: key ? client.key('events', key) : undefined, target: t, frame: defined(frame) };
+    if (once && outcome && typeof client.eventOutcomeOnce === 'function') return await client.eventOutcomeOnce(body);
     if (outcome && typeof client.eventOutcome === 'function') return await client.eventOutcome(body);
     return await client.event(body);
 }

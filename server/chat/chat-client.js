@@ -95,10 +95,11 @@ const sleep = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, m
  * detailed=true returns { ok, status, data, terminal } so a caller can tell a final 4xx refusal from
  * a retryable transport/5xx failure instead of seeing only null.
  */
-async function send(family, body, path = `/internal/chat/${family}`, detailed = false) {
+async function send(family, body, path = `/internal/chat/${family}`, detailed = false, maxAttempts = null) {
     const result = (ok, status, data, extra = {}) => detailed
         ? { ok, status, data, terminal: Boolean(extra.terminal), reason: extra.reason || null }
         : (ok ? (data || { ok: true }) : null);
+    const retryLimit = maxAttempts == null ? retryMs.length : Math.max(0, Number(maxAttempts) - 1);
     if (drill()) return result(false, 0, null, { reason: 'drill' });
     if (!principal.configured()) { count(family, 'dropped'); note(`${family}: not configured (OV_OAUTH_CLIENT_SECRET unset); dropped`); return result(false, 0, null, { reason: 'unconfigured' }); }
     if (!CHAT_URL) { count(family, 'dropped'); note(`${family}: no Chat address (OV_CHAT_INTERNAL_URL is empty); dropped`); return result(false, 0, null, { reason: 'no-url' }); }
@@ -118,9 +119,10 @@ async function send(family, body, path = `/internal/chat/${family}`, detailed = 
             if (status >= 400 && status < 500) {
                 count(family, 'refused');
                 note(`${family} ${payload.key}: Chat ${why}; not retried`);
-                return result(false, status, data, { terminal: ![408, 425, 429].includes(status), reason: why });
+                // 404 can be a transient Chat-side cache miss for a stream Live just created: retryable.
+                return result(false, status, data, { terminal: ![404, 408, 425, 429].includes(status), reason: why });
             }
-            if (attempt >= retryMs.length) {
+            if (attempt >= retryLimit) {
                 count(family, 'failed');
                 note(`${family} ${payload.key}: Chat ${why}; gave up after ${attempt + 1} attempts`);
                 return result(false, status, data, { terminal: false, reason: why });
@@ -259,6 +261,8 @@ module.exports = {
     message: async (body) => await send('messages', body),
     event: async (body) => await send('events', body),
     eventOutcome: async (body) => await send('events', body, '/internal/chat/events', true),
+    /** One bounded attempt (no retry/backoff loop) for a durable queue that owns its own scheduling. */
+    eventOutcomeOnce: async (body) => await send('events', body, '/internal/chat/events', true, 1),
     moderation: async (body) => await send('moderation', body),
     invalidate: async (body) => await send('invalidate', body),
     presence,

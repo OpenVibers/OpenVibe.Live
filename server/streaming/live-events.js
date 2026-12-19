@@ -217,7 +217,7 @@ async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
         const delivery = require('../chat/chat-delivery');
         if (!delivery || typeof delivery.event !== 'function') { await deferResumeCard(db, row); return null; }
         let result = null;
-        try { result = await delivery.event({ kind: 'stream', id }, frame, { key, outcome: true }); }
+        try { result = await delivery.event({ kind: 'stream', id }, frame, { key, outcome: true, once: true }); }
         catch { await deferResumeCard(db, row); return null; }   // transient delivery failure: retry the same key
         // Ack means Chat persisted the stream-event and returned its id (the ingress answer is
         // { ok: true, id, event }); a refusal or an unavailable Chat leaves the marker pending.
@@ -228,8 +228,9 @@ async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
             return frame;
         }
         const status = Number(result && result.status);
+        // 404 from Chat is a transient cache miss for a stream Live just created, never a terminal refusal.
         const terminal = Boolean(result && (result.terminal === true
-            || (Number.isFinite(status) && status >= 400 && status < 500 && ![408, 425, 429].includes(status))));
+            || (Number.isFinite(status) && status >= 400 && status < 500 && ![404, 408, 425, 429].includes(status))));
         if (terminal) { await db.refuseBroadcastResumeCard(id).catch(() => {}); return null; }
         await deferResumeCard(db, row);
         return null;

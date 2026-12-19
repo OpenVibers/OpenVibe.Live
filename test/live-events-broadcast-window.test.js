@@ -261,6 +261,7 @@ const path = require('path');
         assert.ok(Number(r1.broadcast_resume_attempts) >= 1, 'the retryable failure is counted');
         assert.ok(Date.parse(r1.broadcast_resume_next_at) > Date.now(), 'the retryable failure is scheduled into the future');
         assert.strictEqual(attempts.length, 1, 'the first send attempted once');
+        assert.strictEqual(attempts[0].opts.once, true, 'the durable queue asks Chat for one bounded attempt');
         assert.strictEqual(attempts[0].opts.key, `live:resume:${R0}:${R1}`);
         assert.strictEqual(attempts[0].frame.gap_s, 12);
         assert.ok(r1.broadcast_resume_payload && r1.broadcast_resume_key, 'the authoritative key and payload are persisted before send');
@@ -309,6 +310,21 @@ const path = require('path');
         assert.ok(n1.broadcast_resume_refused_at, 'the terminal refusal is recorded');
         assert.ok(!n1.broadcast_resume_sent_at, 'a refusal is not an acknowledgement');
         assert.ok(!(await db.pendingBroadcastResumeIds(50)).includes(Number(N1)), 'a refused card is not pending');
+
+        // A 404 (Chat cache miss while Live is briefly unavailable) is retryable, not terminal.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (14, 'cache', 'Cache', ?)`, ['h'.repeat(32)]);
+        const cacheUser = { id: 14, username: 'cache', display_name: 'Cache' };
+        const C0 = await mkStream(14);
+        await liveEvents.announceGoLive(await rowOf(C0), cacheUser);
+        await db.endStream(C0, 'heartbeat_lost');
+        const C1 = await mkStream(14);
+        delivery.event = () => ({ ok: false, status: 404, terminal: false, data: { ok: false, error: 'Stream not found' } });
+        await liveEvents.announceGoLive(await rowOf(C1), cacheUser);
+        const c1 = await rowOf(C1);
+        assert.strictEqual(Number(c1.broadcast_resume_pending), 1, 'a Chat 404 keeps the card pending');
+        assert.ok(!c1.broadcast_resume_refused_at, 'a Chat 404 is not a terminal refusal');
+        assert.ok(Number(c1.broadcast_resume_attempts) >= 1, 'the 404 is scheduled with backoff');
+        await db.run('UPDATE streams SET broadcast_resume_pending = 0 WHERE id = ?', [C1]);
 
         // Retryable failures with a future next_at stay out of the due batch; a newer due row comes first.
         const dueLater = new Date(Date.now() + 60000).toISOString();

@@ -1511,7 +1511,6 @@ let _chatReauthAt = 0;
 const CHAT_REAUTH_EVERY_MS = 60000;
 
 function initChat(streamId, channelUserId = null) {
-    _chatRejoinGen++;   // a navigation/init invalidates any catch-up still in flight for the old stream
     if (window.OVChatComposer) window.OVChatComposer.mount();
     const prevChannelUserId = chatChannelUserId;
     chatChannelUserId = channelUserId || null;
@@ -1530,6 +1529,7 @@ function initChat(streamId, channelUserId = null) {
         const prevMsgs = prevTargetId ? document.getElementById(prevTargetId) : null;
         const prevInputId = _chatInputIdForTarget(prevTargetId);
         const prevInput = prevInputId ? document.getElementById(prevInputId) : null;
+        _chatRejoinGen++;   // the stream/render surface actually changed: invalidate the old catch-up
         chatStreamId = streamId;
         chatRenderTargetId = nextTargetId;
         _suppressNextAuthNotice = true;
@@ -1570,6 +1570,7 @@ function initChat(streamId, channelUserId = null) {
             const { messages } = getChatEl();
             const targetChanged = nextTargetId && nextTargetId !== chatRenderTargetId;
             const needsHydrate = chatWs.readyState === WebSocket.OPEN && (!messages || !messages.children.length);
+            if (targetChanged) _chatRejoinGen++;   // only a real surface change invalidates a catch-up
             chatRenderTargetId = nextTargetId;
             if (targetChanged || needsHydrate) {
                 hydrateActiveChatHistory(streamId, { clear: true }).catch(() => { });

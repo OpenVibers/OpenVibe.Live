@@ -138,6 +138,12 @@ function load({ streaming = false, overrides = {} } = {}) {
     assert.strictEqual(newBox.children[0] && newBox.children[0].kind, 'old-row', 'rendered scrollback was transplanted');
     assert.deepStrictEqual(calls, [[502, newBox]], 'the new part history/events are caught up after rejoin');
     assert.deepStrictEqual(sent.at(-1), { type: 'join', streamId: 502, channelUserId: 1, token: 'tok' });
+    const genAfterRejoin = state._chatRejoinGen;
+    const sentAfterRejoin = sent.length;
+    initChat(502, 1);   // same stream + same render target: an early return must not cancel the catch-up
+    assert.strictEqual(state._chatRejoinGen, genAfterRejoin, 'same-stream early init leaves the catch-up generation alone');
+    assert.strictEqual(sent.length, sentAfterRejoin, 'no second join for the same stream');
+    assert.deepStrictEqual(calls, [[502, newBox]], 'catch-up not restarted or cancelled');
 }
 
 // The callers that reopen a chat pass its channel on: the broadcast page (its own channel), the re-auth reconnect and
