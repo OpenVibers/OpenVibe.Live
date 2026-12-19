@@ -1,3 +1,4 @@
+const { logRelay } = require('../chat/relay-log');
 const https = require('https');
 const crypto = require('crypto');
 const WebSocket = require('ws');
@@ -653,14 +654,17 @@ class RobotStreamerService {
 
                 // Check if this relay user is hidden/banned: Chat's queue (a cached peek — fresh
                 // list, else the last good one; a cold cache fails open). Live keeps no local copy.
+                // 12-19 (the owner): hidden or banned keeps the line out of the room, never out of the public log.
+                let hidden = false;
                 try {
                     const channel = stream.channel_id
                         ? await db.getChannelById(stream.channel_id)
                         : await db.getChannelByUserId(stream.user_id);
-                    if (channel && chatReads.isRelayUserHidden(channel.id, 'rs', rawUsername)) {
-                        return; // Silently drop messages from hidden/banned relay users
-                    }
+                    hidden = !!(channel && chatReads.isRelayUserHidden(channel.id, 'rs', rawUsername));
                 } catch { /* non-critical — allow message through on error */ }
+                logRelay({ platform: 'rs', channel: data.robot_id ? String(data.robot_id) : bridge.robotId, channelName: data.stream_name || null,
+                    username: rawUsername, message: msgText, avatarUrl: data.avatar || null, streamId: stream.id, hidden });
+                if (hidden) return; // Silently drop messages from hidden/banned relay users
 
                 // Record this relay user (first message = join date) so RobotStreamer
                 // chatters get the same chat logs + AI insight as other relay users.
@@ -675,7 +679,7 @@ class RobotStreamerService {
                     const scmd = parts[0].slice(1).toLowerCase();
                     // Chat owns channel_sounds; ask its by-command read and WAIT for it. The cached peek returned null
                     // whenever the cache was cold, which for relayed chatters (who send a !sound now and then) was
-                    // nearly always: 12-16, 2GPSupreme's "!<sound>" from RobotStreamer showed as text while the same
+                    // nearly always: 12-16, a RobotStreamer viewer's "!<sound>" showed as text while the same
                     // command from an OpenVibe account played. Live's own frozen table is never a fallback — null means
                     // no sound (or Chat unreachable).
                     if (scmd && await chatReads.soundByCommand(stream.user_id, scmd)) {
