@@ -102,7 +102,7 @@ const aiServer = http.createServer((req, res) => {
         const m = /:clip:(\d+)$/.exec(String(ref));
         const c = m && byClip(m[1]);
         if (!c) throw notFound('Object');
-        return { id: c.objId, content_hash: c.hash, readiness: { bytes_verified: true, hash_verified: c.objectVerified } };
+        return { id: c.objId, content_hash: c.hash, lifecycle_status: 'ready', metadata: c.objMeta || {}, readiness: { bytes_verified: true, hash_verified: c.objectVerified } };
     };
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
@@ -297,16 +297,20 @@ const aiServer = http.createServer((req, res) => {
             fakeMediaServer.close();
         }
 
-        // 16. Served bytes changed under the same object (re-cut spliced new
-        // bytes while the hash field still names the captured version): the
-        // plan and stamp still match, but the bytes AI analyzed are not the
-        // captured version -- unstamped.
-        all[11].duringRun = (c) => { c.bytes = 'clip-bytes-v2-spliced'; };
-        const spliced = await analyzeCase(all[11]);
-        assert.ok(!('source_revision' in spliced), 'bytes case: served-bytes mismatch withholds the stamp');
+        // 16. Timeline-served (virtual, non-materialized) clip object: its served
+        // bytes are generated from the source timeline at fetch time and can
+        // change under the same object id, so no immutable input exists -- the
+        // generation lands unstamped however fresh every other read is.
+        all[11].objMeta = { virtual: true };
+        const virtualBody = await analyzeCase(all[11]);
+        assert.ok(!('source_revision' in virtualBody), 'virtual case: timeline-served object never stamps');
 
-        // 17. setClipAiOverview replacing transcript words clears provenance in
-        // the same write (all[10] stamped in case 13; its overview now replaced).
+        // 17a. An overview-only update (transcript unchanged) keeps the valid
+        // retry proof: provenance clears only on actual transcript replacement.
+        await db.setClipAiOverview(all[10].clipId, { overview: 'Overview only change' });
+        const st17a = await db.getClipAiState(all[10].clipId);
+        assert.ok(st17a.ai_transcript_generation != null && st17a.ai_proof_attempt != null, 'overview-only case: provenance survives when the transcript is unchanged');
+        // 17b. Replacing the transcript words clears provenance in the same write.
         await db.setClipAiOverview(all[10].clipId, { overview: 'Replacement words', segments: [{ start: 0, end: 1, text: 'x' }] });
         const st17 = await db.getClipAiState(all[10].clipId);
         assert.strictEqual(st17.ai_transcript_generation, null, 'overview case: generation cleared with the words');
