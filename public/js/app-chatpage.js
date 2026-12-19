@@ -18,6 +18,7 @@ function loadChatPage() {
 const CHAT_APP_ORIGIN = (typeof window !== 'undefined' && window.OV_CHAT_APP_ORIGIN) || 'https://openvibe.chat';
 let _chatApp = null;
 let _chatAppFailed = false;
+let _chatAppViewportState = null;
 
 function _chatAppToken() {
     try { return typeof getStoredAuthToken === 'function' ? (getStoredAuthToken() || null) : null; } catch { return null; }
@@ -31,7 +32,7 @@ function _chatAppMount() {
     const layout = document.querySelector('#page-chat .chat-voice-layout');
     const main = layout && layout.querySelector('.global-chat-main');
     if (!layout || !main || _chatAppFailed) return false;
-    if (_chatApp?.host.isConnected) return true;
+    if (_chatApp?.host.isConnected) { _chatAppViewport(); return true; }
     _chatAppUnmount();
     const embed = window.OpenVibeChatEmbed;
     if (typeof embed?.mount !== 'function') return false;
@@ -56,6 +57,7 @@ function _chatAppMount() {
     // The embed manages shared messages. Live only negotiates handling its own channel links.
     window.addEventListener('message', _chatAppOnNavigation);
     window.addEventListener('openvibe-auth-changed', _chatAppReload);
+    _chatAppViewport();
     return true;
 }
 
@@ -70,12 +72,48 @@ function _chatAppUnmount() {
     const state = _chatApp;
     if (!state) return;
     _chatApp = null;
+    _chatAppViewportState?.resize();
     window.removeEventListener('message', _chatAppOnNavigation);
     window.removeEventListener('openvibe-auth-changed', _chatAppReload);
     state.handle.destroy();
     state.host.remove();
     state.layout.classList.remove('is-app');
     state.main.hidden = false;
+}
+
+// A focused cross-origin iframe hides its text field from the host's typing detector.
+// Fit this route to the keyboard's visible viewport only while that iframe owns focus.
+function _chatAppViewport() {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const page = document.getElementById('page-chat');
+    const scope = window.ov?.scope?.();
+    if (!page || !scope) return;
+    if (scope === _chatAppViewportState?.scope) { _chatAppViewportState.resize(); return; }
+    let current = '';
+    const clear = () => {
+        current = '';
+        page.removeAttribute('data-chat-keyboard');
+        page.style.removeProperty('--chat-visible-bottom');
+    };
+    const resize = () => {
+        const bottom = Math.round(vv.offsetTop + vv.height);
+        if (!page.classList.contains('active') || !_chatApp?.frame?.isConnected || document.activeElement !== _chatApp.frame ||
+            Math.abs((vv.scale || 1) - 1) > 0.01 || window.innerHeight - bottom <= 120) { if (current) clear(); return; }
+        const next = bottom + 'px';
+        if (next === current) return;
+        current = next;
+        page.setAttribute('data-chat-keyboard', '');
+        page.style.setProperty('--chat-visible-bottom', next);
+    };
+    const state = _chatAppViewportState = { scope, resize };
+    scope.listen(vv, 'resize', resize);
+    scope.listen(vv, 'scroll', resize);
+    scope.listen(document, 'focusin', resize);
+    scope.onDispose(() => {
+        if (_chatAppViewportState === state) { clear(); _chatAppViewportState = null; }
+    });
+    resize();
 }
 
 function _chatAppOnNavigation(e) {

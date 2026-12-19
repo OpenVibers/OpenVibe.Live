@@ -1,161 +1,251 @@
 'use strict';
-// 12-18 H1: the home feed glimpse renders 3 cards on a phone and 6 in two columns on a computer from a fixture feed,
-// newest first, from the feed's own pages and sites, with Open the feed as the last item. Nothing is fetched until
-// the section comes near.
-//   node test/home-feed-glimpse-chrome.test.js
-const assert = require('assert');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const http = require('http');
+// Run Live's real homepage loader and fragment with the installed Shared renderer, CSS, navbar and marks.
+// Only the public response bytes and the thumbnail image are fixture data. Nothing uses a live service.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const { createHash } = require('node:crypto');
 const h = require('openvibe-shared/browser-harness');
+const shared = require('openvibe-shared/files');
+const { localChromeArgs, captureTimer } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('home-feed-glimpse-chrome: skipped (no Chrome)');
     process.exit(0);
 }
-const root = path.join(__dirname, '..');
-const source = fs.readFileSync(path.join(root, 'public/js/app-home.js'), 'utf8');
-const start = source.indexOf('let _feedGlimpseOn = false;');
-const end = source.indexOf('/* ── Community pulse', start);
-assert.ok(start >= 0 && end > start, 'the glimpse code is in app-home.js');
-const slice = source.slice(start, end);
-const html = fs.readFileSync(path.join(root, 'public/fragments/home.html'), 'utf8');
-const section = (html.match(/<section class="home-feed-glimpse" id="home-feed-glimpse"[\s\S]*?<\/section>/) || [''])[0];
-assert.ok(section.includes('On OpenVibe now'), 'the real home section markup is used');
 
+const root = path.join(__dirname, '../public');
+const read = (file) => fs.readFileSync(path.join(root, file));
+const registry = JSON.parse(read('features.json'));
+const feedScript = '/shared/ov-home.js';
+const feedHash = createHash('sha256').update(fs.readFileSync(shared.path('ov-home.js'))).digest('hex').slice(0, 12);
+const section = String(read('fragments/home.html')).match(/<section class="home-feed-glimpse" id="home-feed-glimpse"[\s\S]*?<\/section>/)?.[0];
+assert.ok(section?.includes('On OpenVibe now'), 'real Live home section');
 const now = Date.now();
-const at = (min) => new Date(now - min * 60000).toISOString();
+function item(site, id, age, title, extra = {}) {
+    return { id: 'f:' + site + ':post:' + id, site, kind: 'post', site_name: 'OpenVibe.' + site,
+        title, text: title + ' body', url: 'https://openvibe.' + site + '/p/' + id,
+        at: new Date(now - age * 60000).toISOString(), ...extra };
+}
+const primary = item('live', 'a', 10, 'A Live post', {
+    actor: { name: 'Alex Example', handle: 'alex-example', level: 23 },
+    media: { thumb: 'https://openvibe.media/fixture-feed.png' },
+    counts: { views: 41, likes: 7, comments: 3 },
+});
 const pages = {
     '': { items: [
-        { id: 'z', site: 'ghost', site_name: 'OpenVibe.Ghost', kind: 'post', title: 'Blank link', url: '   ', at: at(1) },
-        { id: 'a', site: 'deals', site_name: 'OpenVibe.Deals', kind: 'deal', title: 'Deal drop', text: 'A deal worth a look.', url: 'https://openvibe.deals/d1', at: at(10), media: { thumb: '   ' } },
-        { id: 'b', site: 'wiki', site_name: 'OpenVibe.Wiki', kind: 'wiki', title: 'Wiki page', url: 'https://openvibe.wiki/w/b', at: at(70) },
-        { id: 'c', site: 'media', site_name: 'OpenVibe.Media', kind: 'video', title: 'Media clip', url: 'https://openvibe.media/v/c', at: at(40) },
-        { id: 'd', site: 'chat', site_name: 'OpenVibe.Chat', kind: 'chat', title: 'Chat room', url: 'https://openvibe.chat/c/d', at: at(20) },
+        item('chat', 'b', 20, 'Chat update'),
+        primary,
+        item('wiki', 'c', 30, 'Wiki page'),
+        item('news', 'd', 40, 'News story'),
+        item('tools', 'blank', 1, 'Blank link', { url: '   ' }),
     ], next_cursor: 'p2' },
-    'p2': { items: [
-        { id: 'e', site: 'blog', site_name: 'OpenVibe.Blog', kind: 'post', title: 'Blog post', url: 'https://openvibe.blog/p/e', at: at(80) },
-        { id: 'f', site: 'tips', site_name: 'OpenVibe.Tips', kind: 'post', title: 'Tips list', url: 'https://openvibe.tips/t/f', at: at(90) },
-        { id: 'g', site: 'codes', site_name: 'OpenVibe.Codes', kind: 'post', title: 'Codes build', url: 'https://openvibe.codes/c/g', at: at(100) },
-        { id: 'h', site: 'deals', site_name: 'OpenVibe.Deals', kind: 'deal', title: 'Second deal', url: 'https://openvibe.deals/d2', at: at(110) },
-    ], next_cursor: null },
+    p2: { items: [
+        primary, // one repeated ID across pages must never create a second card
+        item('blog', 'e', 60, 'Blog story'),
+        item('report', 'f', 50, 'Report post'),
+        item('community', 'g', 90, 'Community post'),
+    ] },
 };
-const fixture = JSON.stringify(pages);
-
-const pageHtml = `<!doctype html><html data-theme-mode="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/home.css"></head>
-<body><div id="page-home" class="page active" style="display:block"><div class="container">${section}</div></div>
-<script>
-window.__fetches = [];
-window.__io = null; window.__ioOpts = null;
-class IO { constructor(cb, opts) { this.cb = cb; window.__ioOpts = opts; window.__io = this; } observe() {} disconnect() { window.__ioDisconnected = true; } }
-window.IntersectionObserver = IO;
-window.matchMedia = window.matchMedia || (() => ({ matches: false }));
-</script>
-<script>${slice}\nwindow.loadHomeFeedGlimpse = loadHomeFeedGlimpse; window.openHomeFeed = openHomeFeed;</script>
-<script>
-window.fetch = async (url) => {
-    const u = String(url);
-    window.__fetches.push(u);
-    const cursor = /[?&]cursor=([^&]*)/.exec(u);
-    const key = cursor ? decodeURIComponent(cursor[1]) : '';
-    const body = ${fixture}[key] || { items: [], next_cursor: null };
-    return { ok: true, status: 200, json: async () => body };
-};
-loadHomeFeedGlimpse();
-</script></body></html>`;
-
-const hungHtml = `<!doctype html><html data-theme-mode="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="/home.css"></head><body><div id="page-home" class="page active" style="display:block"><div class="container">${section}</div></div>
-<script>
-window.__io = null;
-class IO { constructor(cb) { this.cb = cb; window.__io = this; } observe() {} disconnect() {} }
-window.IntersectionObserver = IO;
-const _st = window.setTimeout.bind(window);
-window.setTimeout = (fn, ms, ...args) => _st(fn, ms > 200 ? 40 : ms, ...args);
-window.fetch = () => new Promise(() => {});
-</script>
-<script>${slice}\nwindow.loadHomeFeedGlimpse = loadHomeFeedGlimpse;</script>
-<script>loadHomeFeedGlimpse();</script></body></html>`;
+const expectedTitles = ['A Live post', 'Chat update', 'Wiki page', 'News story', 'Report post', 'Blog story'];
+const fixtureScript = [
+    'var currentUser = null;',
+    'window.__feedRequests = []; window.__open = []; window.__shared = []; window.__auth = []; window.__signin = 0; window.__held = null; window.__hold = location.pathname === "/held";',
+    'window.__routeHome = document.getElementById("page-home");',
+    'Object.defineProperty(navigator, "share", {value: async (data) => window.__shared.push(data)});',
+    'document.getElementById("openvibe-login-btn").onclick = () => { window.__signin++; };',
+    'const networkPages = ' + JSON.stringify(pages) + ';',
+    'window.signInFixture = () => { currentUser = { id: 77, username:"fixture" }; OpenVibeNavbar.setToken("fixture-only"); window.dispatchEvent(new CustomEvent("openvibe-auth-changed")); };',
+    'const plainFetch = window.fetch.bind(window);',
+    'window.fetch = (input, init) => {',
+    '  const u = new URL(input, location.href);',
+    '  if (u.origin === location.origin) return plainFetch(input, init);',
+    '  if (u.hostname !== "openvibe.network" || !u.pathname.startsWith("/api/frame/")) return Promise.reject(new Error("No external fixture transport"));',
+    '  if (init?.headers?.Authorization) window.__auth.push([u.pathname, init.headers.Authorization]);',
+    '  if (u.pathname === "/api/frame/comments/threads/cth_test/section-reactions") return Promise.resolve(Response.json({}));',
+    '  if (u.pathname === "/api/frame/comments/resolve") return Promise.resolve(Response.json({ thread: { id: "cth_test" } }));',
+    '  if (u.pathname === "/api/frame/comments/threads/cth_test") return Promise.resolve(Response.json({ thread: { comment_count: 3 }, comments: [{id:"comment_1", username:"guest", message:"A real fixture reply"}] }));',
+    '  if (u.pathname === "/api/frame/feed/examples") return Promise.resolve(Response.json({ examples: [] }));',
+    '  if (u.pathname === "/api/frame/feed/sites") return Promise.resolve(Response.json({ sites: {} }));',
+    '  if (u.pathname !== "/api/frame/feed") return Promise.reject(new Error("Unexpected feed request " + u.pathname));',
+    '  const key = u.searchParams.get("cursor") || ""; window.__feedRequests.push(key);',
+    '  if (window.__hold && !key) return new Promise((resolve) => { window.__held = resolve; });',
+    '  return Promise.resolve(Response.json(networkPages[key]));',
+    '};',
+    'window.endHold = () => { window.__hold = false; window.__held?.(Response.json({ items: [',
+    '  {...networkPages[""].items[1], id:"f:live:post:outdated", title:"Detached stale result"}], next_cursor:null })); };',
+    'window.OpenVibeNavbar.openSearch = (...args) => window.__open.push(args);',
+    'window.leaveHome = () => { ov.nextRoute(); window.__routeHome.classList.remove("active"); };',
+    'window.enterHome = () => { window.__routeHome.classList.add("active"); loadHomeFeedGlimpse(); };',
+    'window.enterHome();',
+].join('\n');
+const head = [
+    '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+    '<link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/shared/navbar.css">',
+    '<link rel="stylesheet" href="/css/features/home.css"><meta name="ov-css-anchor">',
+    '<script type="application/json" id="ov-assets">' + JSON.stringify({ v: { [feedScript]: feedHash }, features: registry.features, routes: [] }) + '</script>',
+    '<script src="/shared/web-runtime.js"></script><script src="/js/ov-loader.js"></script>',
+    '<script src="/shared/navbar.js"></script><script src="/shared/ov-mark.js"></script><script src="/js/app-home.js"></script>',
+];
+const markup = '<!doctype html><html data-theme-mode="dark"><head>' + head.join('') + '</head><body>' +
+    '<main id="page-home" class="page active"><div class="container"><div style="height:2100px"></div>' +
+    section + '</div></main><button id="openvibe-login-btn" hidden>Sign in</button><script src="/fixture.js"></script></body></html>';
+const localAssets = new Set(['/css/style.css', '/css/features/home.css', '/js/ov-loader.js', '/js/app-home.js']);
 const server = http.createServer((req, res) => {
-    const p = req.url.split('?')[0];
-    if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
-    if (p === '/home.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/home.css'))); }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(p === '/hung' ? hungHtml : pageHtml);
+    const url = new URL(req.url, 'http://test');
+    const p = url.pathname;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://openvibe.media data:; frame-src 'none'");
+    if (p === '/' || p === '/held') { res.setHeader('content-type', 'text/html'); return res.end(markup); }
+    if (p === '/fixture.js') { res.setHeader('content-type', 'text/javascript'); return res.end(fixtureScript); }
+    const s = p.startsWith('/shared/') && p.split('/').length === 3 ? path.basename(p) : null;
+    if (localAssets.has(p) || (s && shared.isBrowserFile(s))) {
+        res.setHeader('content-type', p.endsWith('.css') ? 'text/css' : p.endsWith('.js') ? 'text/javascript' : 'application/octet-stream');
+        return res.end(s ? fs.readFileSync(shared.path(s)) : read(p.slice(1)));
+    }
+    res.statusCode = 404; res.end();
 });
+const pixels = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC';
+const count = (n) => 'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length === ' + n;
+const scroll = (page) => page.evaluate("document.getElementById('home-feed-glimpse').scrollIntoView({block:'start'})");
+async function wait(page, js) {
+    try {
+        return await h.eventually(async () => {
+            assert.ok(await page.evaluate(js), js);
+        }, { timeout: 5500, every: 35 });
+    } catch (error) {
+        const state = await page.evaluate(`(() => {
+            const box = document.getElementById('home-feed-glimpse-list');
+            return { cards: box?.querySelectorAll('.ovfd-list > article').length, more: !!box?.querySelector('.ovfd-glimpse-more'),
+                shared: !!window.OpenVibeHome?.glimpse, styles: !!document.getElementById('ovh-styles')?.sheet,
+                hidden: document.getElementById('home-feed-glimpse')?.hidden, requests: window.__feedRequests,
+                images: Array.from(box?.querySelectorAll('img') || [], img => [img.src, img.naturalWidth]),
+                titles: box?.textContent.trim().slice(0, 300) };
+        })()`).catch(() => null);
+        error.message += ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')';
+        throw error;
+    }
+}
+async function imageFixture(page) {
+    page.on('Fetch.requestPaused', ({ requestId }) => {
+        page.send('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'image/png' }], body: pixels }).catch(() => {});
+    });
+    await page.send('Fetch.enable', { patterns: [{ urlPattern: 'https://openvibe.media/fixture-feed.png', resourceType: 'Image' }] });
+}
+async function checkCard(page, width) {
+    const info = await page.evaluate('(' + (() => {
+        const root = document.getElementById('home-feed-glimpse-list');
+        const list = root.querySelector('.ovfd-list');
+        const posts = [...list.querySelectorAll(':scope > article')];
+        const first = posts[0];
+        const brand = first.querySelector('.ov-site-chip.is-badge');
+        const long = brand.querySelector('.ovsc-long');
+        const short = brand.querySelector('.ovsc-short');
+        const picture = first.querySelector('.ovfd-media img');
+        const actions = first.querySelector('.ovfd-acts');
+        const button = root.querySelector('.ovfd-glimpse-more');
+        const box = list.getBoundingClientRect();
+        const labelRange = document.createRange(); labelRange.selectNodeContents(long);
+        const label = labelRange.getBoundingClientRect();
+        const header = first.querySelector('.ovfd-head').getBoundingClientRect();
+        return {
+            // Shared 4.473 moves a site-owned card's headline into its header, while person posts keep a body title.
+            titles: posts.map(x => (x.querySelector('.ovfd-title') || x.querySelector('.ovfd-who > b')).textContent),
+            templated: !!first.querySelector('a.ovfd-card') && !root.querySelector('.home-fg-card'),
+            sharedMounted: !!window.OpenVibeHome?.glimpse,
+            columns: getComputedStyle(list).gridTemplateColumns.split(' ').length,
+            visualBrand: (getComputedStyle(long).display === 'none' ? short : long).textContent,
+            longFits: label.width > 0 && label.right <= header.right + 1,
+            actualMark: brand.querySelector('.ov-mark')?.dataset.variant,
+            author: first.querySelector('.ovfd-name').textContent, level: first.querySelector('.ovfd-lvl').textContent,
+            photo: picture.complete && picture.naturalWidth > 0,
+            actions: [...actions.children].map(x => x.getAttribute('aria-label')),
+            cta: button.textContent.trim(), ctaHeight: button.getBoundingClientRect().height,
+            ctaBelow: button.getBoundingClientRect().top >= box.bottom - 1,
+            clipped: list.scrollWidth > list.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1,
+        };
+    }).toString() + ')()');
+    assert.deepEqual(info.titles, expectedTitles.slice(0, width === 390 ? 3 : 6));
+    assert.ok(info.templated && info.sharedMounted && info.photo, 'the actual Shared card and loaded picture');
+    assert.equal(info.columns, width === 390 ? 1 : 2);
+    assert.equal(info.actualMark, 'live', 'actual Shared OpenVibe.Live mark variant');
+    if (width === 1280) assert.deepEqual([info.visualBrand, info.longFits], ['OpenVibe.Live', true]);
+    assert.deepEqual([info.author, info.level], ['Alex Example', 'Lv 23']);
+    assert.deepEqual(info.actions, ['41 views', '3 comments', 'Like, 7 likes', 'Share']);
+    assert.ok(!info.clipped && info.ctaHeight >= 44 && info.ctaBelow, 'layout and touch target');
+    assert.equal(info.cta, 'Open the feed');
+}
 
 (async () => {
-    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-    const base = `http://127.0.0.1:${server.address().port}`;
-    const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-glimpse-h1-')) });
+    await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-home-shared-feed-'));
+    let browser;
     try {
-        const expect = {
-            390: { titles: ['Deal drop', 'Chat room', 'Media clip'], cols: 1, pages: 1 },
-            1280: { titles: ['Deal drop', 'Chat room', 'Media clip', 'Wiki page', 'Blog post', 'Tips list'], cols: 2, pages: 2 },
-        };
+        browser = await h.launch({ tmpDir: tmp, args: [...localChromeArgs, '--disable-dev-shm-usage'] });
         for (const width of [390, 1280]) {
-            const page = await h.openPage(browser, await browser.newContext(), { width, height: width === 390 ? 900 : 900 });
-            await page.goto(base, { maxMs: 5000 });
-            const before = JSON.parse(await page.evaluate(`JSON.stringify({ cards: document.querySelectorAll('.home-fg-card').length, fetches: window.__fetches.length, margin: window.__ioOpts && window.__ioOpts.rootMargin })`));
-            assert.strictEqual(before.cards, 0, `${width}: no card before the section comes near`);
-            assert.strictEqual(before.fetches, 0, `${width}: no feed request before the section comes near`);
-            assert.strictEqual(before.margin, '800px 0px', `${width}: loads 800 px before the section`);
-            await page.evaluate(`window.__io.cb([{ isIntersecting: true }])`);
-            await page.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { if (document.querySelectorAll('.home-fg-card').length) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('glimpse never rendered')); setTimeout(tick, 40); }; tick(); })`);
-            const got = JSON.parse(await page.evaluate(`JSON.stringify((() => {
-                const list = document.getElementById('home-feed-glimpse-list');
-                const cards = [...list.querySelectorAll('.home-fg-card')];
-                const grid = list.querySelector('.home-fg-list');
-                return {
-                    titles: cards.map((c) => c.querySelector('.home-fg-title').textContent),
-                    sites: cards.map((c) => c.querySelector('.home-fg-site-name').textContent),
-                    cols: getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length,
-                    top: cards.map((c) => Math.round(c.getBoundingClientRect().top)),
-                    lastClass: list.lastElementChild && list.lastElementChild.className,
-                    lastText: list.lastElementChild && list.lastElementChild.textContent,
-                    overflow: document.documentElement.scrollWidth - innerWidth,
-                    fetches: window.__fetches.length,
-                    imgs: list.querySelectorAll('img').length,
-                };
-            })())`));
-            const want = expect[width];
-            assert.deepStrictEqual(got.titles, want.titles, `${width}: newest cards in order`);
-            assert.strictEqual(new Set(got.sites).size, want.titles.length, `${width}: cards come from different sites in the fixture feed`);
-            assert.strictEqual(got.cols, want.cols, `${width}: ${want.cols} column(s)`);
-            if (want.cols === 2) assert.strictEqual(got.top[0], got.top[1], '1280: the first two cards share the first row');
-            if (width === 390) assert.ok(got.top[0] < got.top[1] && got.top[1] < got.top[2], '390: cards stack in one column');
-            assert.strictEqual(got.fetches, want.pages, `${width}: follows ${want.pages} feed page(s)`);
-            assert.strictEqual(got.lastClass, 'home-fg-more', `${width}: Open the feed is the last item`);
-            assert.strictEqual(got.lastText, 'Open the feed');
-            assert.ok(got.overflow <= 0, `${width}: no horizontal overflow (${got.overflow})`);
-            assert.strictEqual(got.imgs, 0, `${width}: a blank thumbnail never loads the Network homepage as an image`);
+            const page = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
+            await imageFixture(page);
+            await page.goto(base + '/', { maxMs: 5500 });
+            assert.deepEqual(await page.evaluate('[window.__feedRequests.length, !!window.OpenVibeHome]'), [0, false], 'below the first screen plus 800px, no requests or bundle');
+            await scroll(page);
+            const n = width === 390 ? 3 : 6;
+            await wait(page, count(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
+            await checkCard(page, width);
+            assert.deepEqual(page.state.urls.filter(url => url.startsWith(base + feedScript)), [base + feedScript + '?v=' + feedHash], 'one hashed Shared script load');
+            console.log('home-feed-glimpse-chrome: ' + width + 'px canonical cards and layout');
+            assert.deepEqual(await page.evaluate('window.__feedRequests'), width === 390 ? [''] : ['', 'p2']);
+            await page.evaluate("document.querySelector('.ovfd-glimpse-more').click()");
+            assert.deepEqual(await page.evaluate('window.__open'), [['', 'feed']]);
+            await page.evaluate("document.querySelector('.ovfd-like').click(); document.querySelector('[aria-label=Share]').click(); document.querySelector('.ovfd-reply').click();");
+            await wait(page, 'document.querySelector(".ovfd-sheet-list")?.textContent.includes("A real fixture reply")');
+            assert.deepEqual(await page.evaluate('[window.__signin, window.__shared]'), [1, [{ title: 'A Live post', url: 'https://openvibe.live/p/a' }]]);
+            const before = await page.evaluate('window.__feedRequests.length');
+            await page.evaluate('loadHomeFeedGlimpse(); leaveHome();');
+            assert.equal(await page.evaluate('document.getElementById("home-feed-glimpse-list").children.length'), 0, 'navigate away releases the active mount');
+            await wait(page, '!document.querySelector(".ovfd-sheet-wrap")');
+            await page.evaluate('enterHome();');
+            await scroll(page);
+            await wait(page, count(n));
+            assert.equal(await page.evaluate('window.__feedRequests.length'), before, 'same-width revisit reuses its one fresh Shared instance');
+            if (width === 390) {
+                await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+                await wait(page, count(6));
+                assert.deepEqual(await page.evaluate('window.__feedRequests'), ['', '', 'p2']);
+                await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 900, deviceScaleFactor: 1, mobile: false });
+                await wait(page, count(3));
+                assert.deepEqual(await page.evaluate('window.__feedRequests'), ['', '', 'p2'], 'a resize back uses the original viewport cache');
+                await page.evaluate('signInFixture()');
+                await wait(page, count(3) + ' && window.__auth.length === 2');
+                await page.evaluate("document.querySelector('.ovfd-like').click();");
+                await wait(page, 'window.__auth.length === 4 && document.querySelector(".ovfd-like").getAttribute("aria-pressed") === "true"');
+                assert.deepEqual(await page.evaluate('window.__auth'), [
+                    ['/api/frame/feed/examples', 'Bearer fixture-only'], ['/api/frame/feed', 'Bearer fixture-only'],
+                    ['/api/frame/comments/resolve', 'Bearer fixture-only'],
+                    ['/api/frame/comments/threads/cth_test/section-reactions', 'Bearer fixture-only'],
+                ], 'signed-in Shared action reads the real navbar token getter');
+                assert.equal(await page.evaluate('document.querySelector(".ovfd-like").getAttribute("aria-label")'), 'Liked, 8 likes');
+            }
             await page.close();
         }
-        // A viewport change updates the card count live: 3 on a phone, 6 (2 columns) on a computer, and back.
-        const resizing = await h.openPage(browser, await browser.newContext(), { width: 390, height: 900 });
-        await resizing.goto(base, { maxMs: 5000 });
-        await resizing.evaluate(`window.__io.cb([{ isIntersecting: true }])`);
-        await resizing.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { if (document.querySelectorAll('.home-fg-card').length === 3) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('no 3-card phone view')); setTimeout(tick, 30); }; tick(); })`);
-        await resizing.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-        await resizing.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { if (document.querySelectorAll('.home-fg-card').length === 6) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('card count did not grow to 6')); setTimeout(tick, 30); }; tick(); })`);
-        const grown = JSON.parse(await resizing.evaluate(`JSON.stringify({ n: document.querySelectorAll('.home-fg-card').length, cols: getComputedStyle(document.querySelector('.home-fg-list')).gridTemplateColumns.split(' ').filter(Boolean).length, fetches: window.__fetches.length })`));
-        assert.deepStrictEqual([grown.n, grown.cols, grown.fetches], [6, 2, 2], 'widening from 390 to 1280 fetches the next feed page and shows 6 in two columns');
-        await resizing.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 900, deviceScaleFactor: 1, mobile: true });
-        await resizing.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { const list = document.getElementById('home-feed-glimpse-list'); const cards = list && list.querySelectorAll('.home-fg-card'); if (cards && cards.length === 3 && innerWidth <= 500) return resolve(true); if (Date.now() - t0 > 8000) return reject(new Error('card count did not shrink to 3')); setTimeout(tick, 30); }; tick(); })`);
-        const narrowed = JSON.parse(await resizing.evaluate(`JSON.stringify({ n: document.querySelectorAll('.home-fg-card').length, cols: getComputedStyle(document.querySelector('.home-fg-list')).gridTemplateColumns.split(' ').filter(Boolean).length })`));
-        assert.deepStrictEqual([narrowed.n, narrowed.cols], [3, 1], 'narrowing back to 390 shows 3 in one column');
-        await resizing.close();
-        // A feed that hangs times out and takes the skeleton away (timeouts shortened in the page).
-        const hung = await h.openPage(browser, await browser.newContext(), { width: 390, height: 900 });
-        await hung.goto(base + '/hung', { maxMs: 5000 });
-        await hung.evaluate(`window.__io.cb([{ isIntersecting: true }])`);
-        const cleared = await hung.evaluate(`new Promise((resolve, reject) => { const t0 = Date.now(); const tick = () => { const s = document.getElementById('home-feed-glimpse'); if (s && s.hidden) return resolve(true); if (Date.now() - t0 > 3000) return reject(new Error('skeleton stranded')); setTimeout(tick, 20); }; tick(); })`);
-        assert.strictEqual(cleared, true, 'a hung feed page cannot leave the home skeleton up');
-        await hung.close();
-        console.log('home-feed-glimpse-chrome: 3 cards at 390 (1 col) and 6 at 1280 (2 cols), live viewport count, blank URLs rejected, hung fetch times out, Open the feed last');
+        const held = await h.openPage(browser, await browser.newContext(), { width: 390, height: 900 });
+        await imageFixture(held);
+        await captureTimer(held, { kind: 'timeout', contains: 'finish(false)', period: 8000 });
+        await held.goto(base + '/held', { maxMs: 5500 });
+        await scroll(held);
+        await wait(held, '!!window.__held');
+        assert.equal(await held.evaluate('advanceFixtureTimer()'), true);
+        await wait(held, 'document.getElementById("home-feed-glimpse").hidden');
+        await held.evaluate('leaveHome(); endHold(); enterHome();');
+        await scroll(held);
+        await wait(held, count(3));
+        assert.equal(await held.evaluate('document.getElementById("home-feed-glimpse-list").textContent.includes("Detached stale result")'), false);
+        assert.deepEqual(await held.evaluate('window.__feedRequests'), ['', ''], 'retry after a real failure, not for ordinary revisits');
+        await held.close();
+        console.log('home-feed-glimpse-chrome: 390/1280 Shared marks, level, picture, actions; 3/6, lazy/paged, fresh SPA reuse, resize, timeout and stale result suppression');
     } finally {
-        await browser.close();
-        server.close();
+        try { await browser?.close(); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
     }
-})().catch((e) => { console.error(e); process.exit(1); });
+})().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => server.close());
