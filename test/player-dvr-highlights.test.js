@@ -60,7 +60,7 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext([
     '_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar',
-    '_dvrGapAt', '_dvrMarkerFeedFromInfo', '_dvrVerifiedSpans', '_dvrIndexedParts', '_dvrBindMarkers', '_clearDvrMarkerRows', '_setDvrMarkerFeed',
+    '_dvrGapAt', '_dvrMarkerFeedFromInfo', '_dvrVerifiedSpans', '_dvrIndexedTransitions', '_dvrBindMarkers', '_clearDvrMarkerRows', '_setDvrMarkerFeed',
     '_updateDvrMarkerFeed', '_loadDvrMarkers', '_dvrNearMarker', '_dvrMarkerTarget', '_dvrMarkerRows', '_dvrMarkerNav',
     '_dvrStepMarker', '_dvrMarkersPaint',
 ].map(extract).join('\n'), ctx);
@@ -138,6 +138,7 @@ for (const [what, added] of [
     const partial = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [PARTS[0], added] } });
     assert.ok(partial, `a new part with ${what} keeps the earlier verified highlights`);
     assert.deepStrictEqual(partial.parts, earlyFeed.parts);
+    assert.strictEqual(partial.pending.length, what === 'unknown stream offset' ? 1 : 0, `a new part with ${what} keeps only its pending ambiguity data`);
     assert.strictEqual(partial.key, earlyFeed.key, `a new part with ${what} keeps the same marker feed key`);
 }
 assert.strictEqual(vm.runInContext(`_dvrVerifiedSpans([{from_ms:0,to_ms:10},{from_ms:5,to_ms:20}])`, ctx), null, 'overlapping ranges are not a verified proof');
@@ -154,17 +155,33 @@ assert.deepStrictEqual({ part: byId.intro.partVodId, local: byId.intro.localSec,
 assert.deepStrictEqual({ part: byId.early.partVodId, local: byId.early.localSec, stream: byId.early.streamSec }, { part: 6025, local: 3, stream: 5 }, 'an earlier part marker is bound to that earlier part');
 assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro.revision }, { recording: OBJ, revision: 3 });
 
-// ── An unindexed earlier part: Media measures markers from indexed fragments, so the full-duration part
-//    mapping is not proven and the marker is withheld instead of clicking 5 s into the wrong part. ──
+// ── An unindexed earlier part: Media measures markers over indexed fragments, so a later part with a
+//    different length maps uniquely to its verified VOD/local offset; equal lengths stay ambiguous. ──
 {
     const UNINDEXED = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [
         { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
         { vod_id: 6101, start_sec: 100, duration_sec: 50, stream_offset_sec: 110 },
     ] } });
     const marker = [{ id: 'second_part_5s', at_ms: 5000, kind: 'highlight' }];
-    const withheld = JSON.parse(JSON.stringify(vm.runInContext(
+    const boundSecond = JSON.parse(JSON.stringify(vm.runInContext(
         `_dvrBindMarkers(${JSON.stringify(marker)}, ${JSON.stringify(UNINDEXED)}, [{from:0,to:50000}], [], 2)`, ctx)));
-    assert.deepStrictEqual(withheld, [], 'a marker whose indexed part/local mapping is not proven is withheld');
+    assert.strictEqual(boundSecond.length, 1);
+    assert.deepStrictEqual({ part: boundSecond[0].partVodId, local: boundSecond[0].localSec, stream: boundSecond[0].streamSec },
+        { part: 6101, local: 5, stream: 115 }, 'the indexed later VOD is bound at its own local offset, not the earlier unindexed VOD');
+    const AMBIGUOUS = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [
+        { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+        { vod_id: 6101, start_sec: 100, duration_sec: 100, stream_offset_sec: 110 },
+    ] } });
+    const withheld = JSON.parse(JSON.stringify(vm.runInContext(
+        `_dvrBindMarkers(${JSON.stringify(marker)}, ${JSON.stringify(AMBIGUOUS)}, [{from:0,to:100000}], [], 2)`, ctx)));
+    assert.deepStrictEqual(withheld, [], 'matching range endpoints with two equal-length candidate parts stays ambiguous and withheld');
+    const PENDING = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [
+        { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+        { vod_id: 6101, start_sec: 100, duration_sec: 50, stream_offset_sec: null },
+    ] } });
+    const pendingWithheld = JSON.parse(JSON.stringify(vm.runInContext(
+        `_dvrBindMarkers(${JSON.stringify(marker)}, ${JSON.stringify(PENDING)}, [{from:0,to:50000}], [], 2)`, ctx)));
+    assert.deepStrictEqual(pendingWithheld, [], 'a later part with unknown stream offset cannot be clicked');
 }
 
 // ── The marker feed loader, refresh, stale-clearing and proof failures ─────
@@ -289,8 +306,9 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
     assert.strictEqual(vm.runInContext('_dvrStepMarker(1)', ctx), true);
     assert.deepStrictEqual(switched.pop(), { local: 3, part: 6025 }, 'an earlier part marker uses that part and its own offset');
 
-    // An unindexed earlier part with full-duration lengths proves no part boundary: the marker is withheld.
-    set({});
+    // An unindexed earlier part: a later indexed part with a distinct length binds to its own VOD/local
+    // offset, while two equal-length candidates make the marker ambiguous and withheld.
+    set({ earlier: [{ vodId: 6100, at: 0, end: 100, src: 'https://media.test/a', hls: false }], activeAt: 110, vodId: 6101, duration: 60, isLive: true, playingPart: null });
     const unindexedFeed = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [
         { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
         { vod_id: 6101, start_sec: 100, duration_sec: 50, stream_offset_sec: 110 },
@@ -300,10 +318,26 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
         live_edge_at: null, live_edge_ms: 50000, ranges: [{ from_ms: 0, to_ms: 50000 }], gaps: [],
         markers: [{ id: 'second_part_5s', at_ms: 5000, kind: 'highlight' }],
     }));
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(vm.runInContext('dvrState.markers', ctx))), [],
-        'a marker measured over indexed fragments from an unindexed earlier part is withheld');
+    const boundSecond = JSON.parse(JSON.stringify(vm.runInContext('dvrState.markers', ctx)));
+    assert.strictEqual(boundSecond.length, 1);
+    assert.deepStrictEqual({ part: boundSecond[0].partVodId, local: boundSecond[0].localSec, stream: boundSecond[0].streamSec },
+        { part: 6101, local: 5, stream: 115 }, 'a later indexed VOD binds at its own local offset');
     vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
-    assert.strictEqual(els['dvr-prev-marker'].hidden, true, 'withheld marker shows no control');
+    assert.strictEqual(els['dvr-prev-marker'].hidden, false, 'the uniquely mapped index marker is clickable');
+    assert.strictEqual(els['dvr-progress-markers'].children.length, 1);
+    const ambiguousFeed = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [
+        { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+        { vod_id: 6101, start_sec: 100, duration_sec: 100, stream_offset_sec: 110 },
+    ] } });
+    await loadFeed(ambiguousFeed, JSON.stringify({
+        object_id: OBJ, revision: 2, snapshot_at: '2026-12-18T00:00:00Z', started_at: null,
+        live_edge_at: null, live_edge_ms: 100000, ranges: [{ from_ms: 0, to_ms: 100000 }], gaps: [],
+        markers: [{ id: 'second_part_5s', at_ms: 5000, kind: 'highlight' }],
+    }));
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(vm.runInContext('dvrState.markers', ctx))), [],
+        'two equal-length candidate parts leave the marker ambiguous and withheld');
+    vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
+    assert.strictEqual(els['dvr-prev-marker'].hidden, true, 'ambiguous marker shows no control');
     assert.strictEqual(els['dvr-next-marker'].hidden, true);
     assert.strictEqual(els['dvr-progress-markers'].children.length, 0);
 

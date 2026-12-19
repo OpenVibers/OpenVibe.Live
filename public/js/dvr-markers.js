@@ -43,6 +43,7 @@ function _dvrMarkerFeedFromInfo(info) {
     } catch { return null; }
     if (!Array.isArray(f.parts) || !f.parts.length) return null;
     const parts = [];
+    const pending = [];
     const seen = new Set();
     const scalar = (v) => (v === null || v === undefined || v === '' ? NaN : Number(v));
     for (const p of f.parts) {
@@ -51,18 +52,23 @@ function _dvrMarkerFeedFromInfo(info) {
         if (!Number.isSafeInteger(vodId) || vodId <= 0 || seen.has(vodId)) return null;
         seen.add(vodId);
         const start = scalar(p.start_sec), duration = scalar(p.duration_sec), offset = scalar(p.stream_offset_sec);
-        // A new part starting (zero duration, not yet indexed, or unknown stream offset) must not hide
-        // the earlier verified parts' highlights: drop only that unverified part from the marker map.
-        if (!Number.isFinite(start) || start < 0 || !Number.isFinite(duration) || duration <= 0
-            || !Number.isFinite(offset) || offset < 0) continue;
+        if (!Number.isFinite(start) || start < 0 || !Number.isFinite(duration) || duration <= 0) continue;
+        // A new part without a verified stream offset must not hide earlier verified highlights, but it
+        // still occupies a duration on the indexed timeline, so keep it as a pending candidate for
+        // ambiguity proof while keying only verified parts.
+        if (!Number.isFinite(offset) || offset < 0) {
+            pending.push({ vod_id: vodId, start_sec: start, duration_sec: duration });
+            continue;
+        }
         parts.push({ vod_id: vodId, start_sec: start, duration_sec: duration, stream_offset_sec: offset });
     }
     if (!parts.length) return null;
     parts.sort((a, b) => a.start_sec - b.start_sec);
+    pending.sort((a, b) => a.start_sec - b.start_sec);
     for (let i = 1; i < parts.length; i++) {
         if (parts[i].start_sec < parts[i - 1].start_sec + parts[i - 1].duration_sec - 1e-6) return null;
     }
-    return { url, objectId, parts, key: JSON.stringify([url, objectId, parts]) };
+    return { url, objectId, parts, pending, key: JSON.stringify([url, objectId, parts]) };
 }
 
 /** Sorted nonoverlapping half-open integer-ms spans, or null when the proof is malformed. */
@@ -80,25 +86,42 @@ function _dvrVerifiedSpans(rows) {
 }
 
 /**
- * Which feed parts are proven to be the indexed parts of the canonical timeline: Media's elapsed markers
- * are measured over its indexed fragments, while Live/Media part lengths can fall back to full file
- * durations. A part maps only when the verified ranges start at its start and (except for the growing
- * last part) end at its end; an unindexed earlier part shifts every part after it and proves no boundary.
+ * Every placement of a feed part (or a pending part with a known duration but no verified stream offset)
+ * on the canonical indexed timeline that can be reached from 0 by earlier parts' durations meeting the
+ * snapshot's range/gap boundaries. Media measures markers over indexed fragments while part lengths may
+ * be full-file durations or omit unindexed parts, so a marker binds only to its unique placement on a
+ * verified VOD; competing placements make it ambiguous and leave it withheld.
  */
-function _dvrIndexedParts(feed, ranges) {
-    const aligned = (ms, edge) => ranges.some((r) => Math.abs(r[edge] - ms) <= 1);
-    return feed.parts.map((p, i) => {
-        const startMs = Math.round(p.start_sec * 1000);
-        const endMs = Math.round((p.start_sec + p.duration_sec) * 1000);
-        return aligned(startMs, 'from') && (i === feed.parts.length - 1 || aligned(endMs, 'to'));
-    });
+function _dvrIndexedTransitions(feed, ranges, gaps) {
+    const edgeSet = new Set([0]);
+    for (const r of ranges) { edgeSet.add(r.from); edgeSet.add(r.to); }
+    for (const g of gaps) { edgeSet.add(g.from); edgeSet.add(g.to); }
+    const candidates = [];
+    for (const p of feed.parts) candidates.push({ part: p, verified: true });
+    for (const p of feed.pending || []) candidates.push({ part: p, verified: false });
+    candidates.sort((a, b) => a.part.start_sec - b.part.start_sec || (a.verified === b.verified ? 0 : a.verified ? -1 : 1));
+    let reach = new Set([0]);
+    const transitions = [];
+    for (const c of candidates) {
+        const durationMs = Math.round(c.part.duration_sec * 1000);
+        if (!Number.isSafeInteger(durationMs) || durationMs <= 0) continue;
+        const next = new Set(reach);
+        for (const start of reach) {
+            const end = start + durationMs;
+            if (!edgeSet.has(end)) continue;
+            transitions.push({ part: c.part, verified: c.verified, start, end });
+            next.add(end);
+        }
+        reach = next;
+    }
+    return transitions;
 }
 
-/** Bind a marker feed's markers to their verified indexed part and local offset; unproven/gap markers are left out. */
+/** Bind a marker feed's marker to its unique verified indexed part and local offset; unproven/gap markers are left out. */
 function _dvrBindMarkers(rawMarkers, feed, ranges, gaps, revision) {
     if (!Array.isArray(rawMarkers)) return null;
-    const indexed = _dvrIndexedParts(feed, ranges);
-    if (!indexed.some(Boolean)) return [];
+    const transitions = _dvrIndexedTransitions(feed, ranges, gaps);
+    if (!transitions.length) return [];
     const seen = new Set();
     const rows = [];
     for (const m of rawMarkers) {
@@ -109,18 +132,16 @@ function _dvrBindMarkers(rawMarkers, feed, ranges, gaps, revision) {
         if (!['highlight', 'chapter', 'restart'].includes(m.kind)) return null;
         if (!ranges.some((r) => r.from <= atMs && atMs < r.to)) continue;
         if (gaps.some((g) => g.from <= atMs && atMs < g.to)) continue;
-        // Canonical recording time is on the recording object; only parts proven indexed on that
-        // timeline may bind their local offset (withhold the marker otherwise, never click an earlier part).
-        const recSec = atMs / 1000;
-        const idx = feed.parts.findIndex((p) => recSec >= p.start_sec && recSec < p.start_sec + p.duration_sec);
-        if (idx < 0 || !indexed[idx]) continue;
-        const part = feed.parts[idx];
-        const localSec = recSec - part.start_sec;
+        const options = transitions.filter((t) => atMs >= t.start && atMs < t.end);
+        if (options.length !== 1 || !options[0].verified) continue;
+        const t = options[0];
+        const part = t.part;
+        const localSec = (atMs - t.start) / 1000;
         const streamSec = part.stream_offset_sec + localSec;
         if (!Number.isFinite(localSec) || !Number.isFinite(streamSec)) continue;
         rows.push({
             id: m.id, atMs, recordingId: feed.objectId, revision, partVodId: part.vod_id,
-            partStartSec: part.start_sec, streamOffsetSec: part.stream_offset_sec, localSec, streamSec,
+            partStartSec: t.start / 1000, streamOffsetSec: part.stream_offset_sec, localSec, streamSec,
             kind: m.kind, label: m.label || m.title ? String(m.label || m.title) : '',
         });
     }
@@ -159,7 +180,17 @@ function _updateDvrMarkerFeed(feed) {
         _setDvrMarkerFeed(next);
         return;
     }
-    // Same URL and verified part map: refresh on the existing DVR poll (never only the first success).
+    // Same URL and verified part map: keep the current rows while a changed pending part re-proves them.
+    const pendingChanged = JSON.stringify(next.pending || []) !== JSON.stringify(dvrState.markerFeed.pending || []);
+    if (pendingChanged) {
+        dvrState.markerGen++;
+        if (dvrState.markerFlight) { try { dvrState.markerFlight.abort(); } catch { /* */ } dvrState.markerFlight = null; }
+        dvrState.markerFeed = next;
+        dvrState.markerReadAt = 0;
+        if (!document.hidden) _loadDvrMarkers();
+        return;
+    }
+    dvrState.markerFeed = next;
     if (!dvrState.markerFlight && !document.hidden) _loadDvrMarkers();
 }
 
