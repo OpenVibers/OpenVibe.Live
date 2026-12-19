@@ -122,27 +122,15 @@ const path = require('path');
         assert.strictEqual(await db.claimBroadcastAnnounce(A8), undefined, 'the announcement is already claimed');
         await liveEvents.announceGoLive(stale, sam);
         assert.strictEqual(broadcasts().at(-1).repeat, true, 'an existing claimed row still counts as a repeat');
-        const getStreamById = db.getStreamById;
-        let interruptedReads = 0;
-        try {
-            db.getStreamById = async (id) => {
-                if (id !== A8) return getStreamById(id);
-                interruptedReads++;
-                throw new Error('fixture: temporary DB read failure');
-            };
-            await liveEvents.announceGoLive(stale, sam);
-        } finally { db.getStreamById = getStreamById; }
-        assert.strictEqual(interruptedReads, 1, 'the failed read followed the losing claim');
-        assert.strictEqual(broadcasts().at(-1).repeat, true, 'an unavailable row check still refreshes the player as a repeat');
-        assert.strictEqual(sent.length, sentBefore, 'the unavailable row check does not post a second chat line');
+        assert.strictEqual(sent.length, sentBefore, 'the losing claim does not post a second chat line');
 
-        // A missing row is different from an unavailable existence check: keep the old sparse-snapshot fallback.
+        // A sparse announcement may recover a real stream, but never invent a missing row.
         const missingId = 900001;
         assert.strictEqual(await rowOf(missingId), undefined);
+        const beforeMissing = broadcasts().length;
         await liveEvents.announceGoLive({ id: missingId }, sam);
-        assert.strictEqual(broadcasts().at(-1).repeat, false, 'a confirmed missing row still announces normally');
-        assert.strictEqual(sent.length, sentBefore + 1);
-        assert.strictEqual(sent.at(-1).key, `live:link:8:${missingId}`);
+        assert.strictEqual(broadcasts().length, beforeMissing);
+        assert.strictEqual(sent.length, sentBefore);
 
         // 9. End clicked after a transport drop: deliberate_end persists even
         // though end_reason stays heartbeat_lost; the next start is fresh.
@@ -193,6 +181,127 @@ const path = require('path');
         await liveEvents.announceGoLive(await rowOf(D10), lee);
         assert.strictEqual(broadcasts().at(-1).repeat, true, 'same slot resumes; intervening unbound stream does not break the chain');
         assert.strictEqual(Number((await rowOf(D10)).broadcast_id), B10);
+
+        // 12. Follow-up: a delayed End of the predecessor must not rewrite the
+        // successor's already-issued broadcast ID on RTMP reconnect.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (11, 'max', 'Max', ?)`, ['e'.repeat(32)]);
+        const max = { id: 11, username: 'max', display_name: 'Max', subject_id: 'usr_' + 'E'.repeat(26) };
+        const P11 = await mkStream(11);
+        await liveEvents.announceGoLive(await rowOf(P11), max);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'max first go-live is fresh');
+        await db.endStream(P11, 'heartbeat_lost');
+        const S11 = await mkStream(11);
+        const sent11 = sent.length;
+        await liveEvents.announceGoLive(await rowOf(S11), max);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'resumed part joins the broadcast');
+        assert.strictEqual(Number((await rowOf(S11)).broadcast_id), P11, 'successor issued the predecessor broadcast id');
+        assert.strictEqual(sent.length, sent11, 'resume posts no chat line');
+        // The delayed End click lands on the predecessor now (after the drop):
+        await db.endStream(P11, 'streamer');
+        assert.strictEqual(Number((await rowOf(P11)).deliberate_end), 1, 'delayed End persisted on the predecessor');
+        // RTMP reconnect re-announces the successor row:
+        await liveEvents.announceGoLive(await rowOf(S11), max);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'reconnect keeps the issued broadcast (still a repeat)');
+        assert.strictEqual(broadcasts().at(-1).broadcast_id, P11, 'issued broadcast id preserved');
+        assert.strictEqual(Number((await rowOf(S11)).broadcast_id), P11, 'stored broadcast id not rewritten');
+        assert.strictEqual(sent.length, sent11, 'reconnect posts no second chat line');
+
+        // 13. A transient failure recovers playback once without guessing an ID or
+        // consuming the claim. The automatic retry resolves the resumed part.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (12, 'ned', 'Ned', ?)`, ['f'.repeat(32)]);
+        const ned = { id: 12, username: 'ned', display_name: 'Ned', subject_id: 'usr_' + 'F'.repeat(26) };
+        const P12 = await mkStream(12);
+        await liveEvents.announceGoLive(await rowOf(P12), ned);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'ned first go-live is fresh');
+        await db.endStream(P12, 'heartbeat_lost');
+        const S12 = await mkStream(12);
+        const sent12 = sent.length;
+        const bcBefore = broadcasts().length;
+        const resolveOrig = db.resolveStreamBroadcastId;
+        const part = await rowOf(S12);
+        let attempts = 0, allowRetry;
+        const retryGate = new Promise((resolve) => { allowRetry = resolve; });
+        const until = async (pred) => {
+            const deadline = Date.now() + 5000;
+            while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+            assert.ok(pred(), 'automatic announcement retry did not complete');
+        };
+        try {
+            db.resolveStreamBroadcastId = async (row, opts) => {
+                if (row.id === S12) {
+                    if (++attempts === 1) throw new Error('fixture: transient read');
+                    await retryGate;
+                }
+                return resolveOrig(row, opts);
+            };
+            await Promise.all([liveEvents.announceGoLive(part, ned), liveEvents.announceGoLive(part, ned)]);
+            assert.strictEqual(broadcasts().length, bcBefore + 1, 'one recovery despite two simultaneous callers');
+            const recovery = broadcasts().at(-1);
+            assert.strictEqual(recovery.repeat, true);
+            assert.strictEqual(recovery.stream_id, S12);
+            assert.strictEqual(Object.hasOwn(recovery, 'broadcast_id'), false, 'no invented identity');
+            assert.strictEqual(sent.length, sent12);
+            assert.strictEqual((await rowOf(S12)).broadcast_announced_at, null);
+            allowRetry();
+            await until(() => broadcasts().length === bcBefore + 2);
+            assert.strictEqual(attempts, 2, 'retried without a second announce call');
+            assert.strictEqual(broadcasts().at(-1).repeat, true);
+            assert.strictEqual(broadcasts().at(-1).broadcast_id, P12);
+            assert.strictEqual(sent.length, sent12);
+        } finally { allowRetry(); db.resolveStreamBroadcastId = resolveOrig; }
+
+        // A fresh stream gets its one announcement, even without another publish.
+        const F12 = await mkStream(12);
+        let freshAttempts = 0;
+        const freshCount = broadcasts().length;
+        try {
+            db.resolveStreamBroadcastId = async (row, opts) => {
+                if (row.id === F12 && ++freshAttempts === 1) throw new Error('fixture: transient read');
+                return resolveOrig(row, opts);
+            };
+            await liveEvents.announceGoLive(await rowOf(F12), ned);
+            assert.strictEqual(broadcasts().length, freshCount + 1);
+            assert.strictEqual(sent.length, sent12);
+            await until(() => sent.length === sent12 + 1);
+            assert.strictEqual(broadcasts().length, freshCount + 2);
+            assert.strictEqual(broadcasts().at(-1).repeat, false);
+            assert.strictEqual(broadcasts().at(-1).broadcast_id, F12);
+            assert.strictEqual(sent.at(-1).key, `live:link:12:${F12}`);
+        } finally { db.resolveStreamBroadcastId = resolveOrig; }
+
+        // End or replacement while delayed resolution is in flight: no stale claim or event.
+        const managed12 = (await db.get(`INSERT INTO managed_streams (user_id, slug, stream_key) VALUES (12, 'ned-slot', ?) RETURNING id`, ['n'.repeat(32)])).id;
+        const mkManaged = async () => (await db.get(`INSERT INTO streams (user_id, managed_stream_id, title, started_at, is_live) VALUES (12, ?, 't', ov_now(), 1) RETURNING id`, [managed12])).id;
+        const oldCurrent = db.getCurrentBroadcastAnnounceStream;
+        for (const replacement of [false, true]) {
+            const id = replacement ? await mkManaged() : await mkStream(12);
+            const startCount = broadcasts().length;
+            let attempts = 0, currentReads = 0;
+            try {
+                db.getCurrentBroadcastAnnounceStream = async (otherId) => {
+                    const row = await oldCurrent(otherId);
+                    if (otherId === id) currentReads++;
+                    return row;
+                };
+                db.resolveStreamBroadcastId = async (r, opts) => {
+                    if (r.id !== id) return resolveOrig(r, opts);
+                    if (++attempts === 1) throw new Error('fixture: transient read');
+                    if (replacement) await mkManaged();
+                    else await db.endStream(id, 'streamer');
+                    return resolveOrig(r, opts);
+                };
+                await liveEvents.announceGoLive(await rowOf(id), ned);
+                await until(() => currentReads >= 2);
+                assert.strictEqual(broadcasts().length, startCount + 1, 'only the original recovery reached viewers');
+                const stale = await rowOf(id);
+                assert.strictEqual(stale.broadcast_announced_at, null, 'stale retry did not claim');
+                assert.strictEqual(stale.broadcast_id, null, 'stale retry did not assign an identity');
+                assert.strictEqual(sent.length, sent12 + 1);
+            } finally {
+                db.resolveStreamBroadcastId = resolveOrig;
+                db.getCurrentBroadcastAnnounceStream = oldCurrent;
+            }
+        }
 
         console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
     } finally {

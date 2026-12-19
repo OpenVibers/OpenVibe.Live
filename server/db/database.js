@@ -509,13 +509,33 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
  * re-announces the SAME stream row; without this, repeat-by-id alone would
  * toast and chat-line a second time (continuity round 3).
  */
-async function claimBroadcastAnnounce(streamId) {
-    return await get('UPDATE streams SET broadcast_announced_at = ov_now() WHERE id = ? AND broadcast_announced_at IS NULL RETURNING id', [streamId]);
+// A delayed retry may touch only the original still-live row. Independent
+// unbound streams must not be treated as a single managed slot.
+const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL AND
+    (s.managed_stream_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
+          AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id))`;
+
+async function getCurrentBroadcastAnnounceStream(streamId) {
+    return await get(`SELECT s.*, u.username, u.display_name, u.avatar_url, ms.slug AS managed_stream_slug
+        FROM streams s JOIN users u ON u.id = s.user_id
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        WHERE s.id = ? AND ${CURRENT_ANNOUNCE}`, [streamId]);
+}
+async function claimBroadcastAnnounce(streamId, { onlyCurrent = false } = {}) {
+    return await get(`UPDATE streams AS s SET broadcast_announced_at = ov_now()
+        WHERE s.id = ? AND s.broadcast_announced_at IS NULL${onlyCurrent ? ' AND ' + CURRENT_ANNOUNCE : ''}
+        RETURNING s.id`, [streamId]);
 }
 
-async function resolveStreamBroadcastId(stream) {
+async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
+    // Preserve the first stored ID: once issued (SSE payload, chat live-line
+    // key), a later re-derivation must never rewrite it — a delayed End of the
+    // predecessor can change what the chain resolves to (below), and an RTMP
+    // reconnect re-announcing this stream would flip its broadcast identity.
+    if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
     // A stream joins an earlier part's broadcast when it is the FIRST stream the
     // channel created after that part's unexpected end, within the 30-minute
     // grace measured from the end. (A later simultaneous slot therefore never
@@ -538,8 +558,18 @@ async function resolveStreamBroadcastId(stream) {
         ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, id, stream.created_at]);
     const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
     // Persist so later announces (and later processes) derive the same identity.
-    await run('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS DISTINCT FROM ?', [result, id, result]);
-    return result;
+    // First stored ID wins: fill only a NULL, and answer with what the guarded
+    // UPDATE itself stored (RETURNING) — a separate read after the write is a
+    // second failure point that used to lose a just-saved predecessor ID.
+    const current = onlyCurrent ? ' AND ' + CURRENT_ANNOUNCE : '';
+    const written = await get(`UPDATE streams AS s SET broadcast_id = ? WHERE s.id = ? AND s.broadcast_id IS NULL${current}
+        RETURNING s.broadcast_id`, [result, id]);
+    if (written && written.broadcast_id != null) return Number(written.broadcast_id);
+    // Lost the race: another writer's ID is the stored one, and the winner lookup
+    // decides. A failed lookup THROWS (never a minted identity); a missing row
+    // (no stored ID after the guarded update matched nothing) has no durable identity.
+    const stored = await get(`SELECT s.broadcast_id FROM streams s WHERE s.id = ?${current}`, [id]);
+    return stored && stored.broadcast_id != null ? Number(stored.broadcast_id) : null;
 }
 
 /**
@@ -4303,7 +4333,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, claimBroadcastAnnounce, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
