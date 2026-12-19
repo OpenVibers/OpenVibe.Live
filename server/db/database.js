@@ -516,6 +516,11 @@ async function claimBroadcastAnnounce(streamId) {
 async function resolveStreamBroadcastId(stream) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
+    // Preserve the first stored ID: once issued (SSE payload, chat live-line
+    // key), a later re-derivation must never rewrite it — a delayed End of the
+    // predecessor can change what the chain resolves to (below), and an RTMP
+    // reconnect re-announcing this stream would flip its broadcast identity.
+    if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
     // A stream joins an earlier part's broadcast when it is the FIRST stream the
     // channel created after that part's unexpected end, within the 30-minute
     // grace measured from the end. (A later simultaneous slot therefore never
@@ -538,8 +543,10 @@ async function resolveStreamBroadcastId(stream) {
         ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, id, stream.created_at]);
     const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
     // Persist so later announces (and later processes) derive the same identity.
-    await run('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS DISTINCT FROM ?', [result, id, result]);
-    return result;
+    // First stored ID wins: only fill a NULL, then answer with what is stored.
+    await run('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS NULL', [result, id]);
+    const stored = await get('SELECT broadcast_id FROM streams WHERE id = ?', [id]);
+    return stored && stored.broadcast_id != null ? Number(stored.broadcast_id) : result;
 }
 
 /**
