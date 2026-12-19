@@ -1,5 +1,6 @@
 'use strict';
 const assert = require('assert');
+const { createHash } = require('node:crypto');
 const http = require('http');
 const db = require('../server/db/database');
 const media = require('../server/media-client');
@@ -179,7 +180,7 @@ const server = http.createServer((req, res) => {
             objectRefs.length = 0;
             const before808 = calls.length;
             await remote.analyze('vod', { id: 808, status: 'ready', user_id: 7, duration_seconds: 30 });
-            assert.deepStrictEqual(objectRefs, ['legacy:live:vod:808'], 'the object id resolves by legacy ref through Media');
+            assert.deepStrictEqual(objectRefs, ['legacy:live:vod:808'], 'an unstamped run resolves the registration object without probing byte proof');
             const pub808 = calls.slice(before808).filter((c) => c && c.object_id === 'med_resolved000000000000808');
             assert.strictEqual(pub808.length, 1, 'the resolved id is what registers');
             assert.strictEqual((await db.getVodAiState(808)).transcript_status, 'done');
@@ -189,8 +190,16 @@ const server = http.createServer((req, res) => {
             const realPost = aiService.postAudioRoute;
             const unitSegs = [{ start: 0, end: 1, text: 'x' }];
             const unitItem = { id: 900, object_id: 'med_unit000000000000000009' };
-            aiService.postAudioRoute = async () => ({ status: 200, body: {} });
+            let sentBody = null;
+            aiService.postAudioRoute = async (path, body) => { sentBody = body; return { status: 200, body: {} }; };
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { ...unitItem, source_revision: 'e'.repeat(64) }, unitSegs, 'en'), 'done');
+            assert.ok(!('source_revision' in sentBody), 'no captured generation proof: a bare item stamp is never sent');
+            sentBody = null;
             assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'done');
+            assert.ok(!('source_revision' in sentBody), 'no stamp on the snapshot: none sent (AI stores unstamped)');
+            sentBody = null;
+            assert.strictEqual(await remote.publishSourceCaptions('vod', { ...unitItem, source_revision: 'not-a-stamp' }, unitSegs, 'en'), 'done');
+            assert.ok(!('source_revision' in sentBody), 'a malformed stamp is never sent');
             aiService.postAudioRoute = async () => ({ status: 503, body: {} });
             assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'retry', 'a 503 is transient');
             aiService.postAudioRoute = async () => ({ status: 0, body: null });
@@ -198,6 +207,191 @@ const server = http.createServer((req, res) => {
             aiService.postAudioRoute = async () => ({ status: 403, body: {} });
             assert.strictEqual(await remote.publishSourceCaptions('vod', unitItem, unitSegs, 'en'), 'skip', 'a 403 is permanent');
             aiService.postAudioRoute = realPost;
+
+            // Only a proven single public file and the exact AI receipt are enough
+            // to stamp a VOD. All legacy jobs still run and publish unstamped.
+            {
+                const { sourceRevisionOf } = require('../server/media-proxy/source-revision');
+                const realGetVod = media.getVod, realObject = media.getObjectV2;
+                const realStream = db.getStreamById, realRun = aiService.run;
+                const start = '2026-12-01T01:00:00.000Z', end = '2026-12-01T01:00:30.000Z';
+                let state = 'A', ready = true, joined = false, malformed = false, shiftClock = false;
+                let receipt = null, queueNext = false, replaceWhileRunning = false, replaceOnRead = null;
+                const savedVodFlag = process.env.LIVE_VOD_CAPTION_REVISION;
+                delete process.env.LIVE_VOD_CAPTION_REVISION;
+                const runs = [];
+                const objectFor = () => ({
+                    id: 'med_' + state.repeat(26), content_hash: state.toLowerCase().repeat(64), size_bytes: 42,
+                    kind: 'vod', lifecycle_status: 'ready', visibility: 'public', readiness: { bytes_verified: ready, hash_verified: ready },
+                });
+                const raw = id => {
+                    const obj = objectFor();
+                    const content_revision = malformed ? 'malformed' : createHash('sha256').update(JSON.stringify({
+                        v: 2, oid: obj.id, content_hash: obj.content_hash, size_bytes: obj.size_bytes,
+                    })).digest('hex');
+                    return { id, status: 'ready', visibility: 'public', user_id: 7, stream_id: 55, duration_seconds: 30, content_revision,
+                        ...(joined ? { recording: { parts: [{ vod_id: id }, { vod_id: id + 1 }] } } : {}) };
+                };
+                const snapshot = id => {
+                    const v = raw(id);
+                    return { ...v, source_revision: sourceRevisionOf({ ...v, stream_started_at: start, stream_ended_at: end }, new Map()) };
+                };
+                const analyze = async (id, item = snapshot(id)) => {
+                    const before = calls.length;
+                    await remote.analyze('vod', item);
+                    return calls.slice(before).filter(c => Array.isArray(c?.segments));
+                };
+                const due = async (id) => {
+                    await db.run("UPDATE vod_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE vod_id = ?", [id]);
+                    const before = calls.length;
+                    assert.equal(await remote.publishDueRetries('vod'), 1);
+                    return calls.slice(before).filter(c => Array.isArray(c?.segments));
+                };
+                media.getVod = async id => {
+                    if (id === replaceOnRead) {
+                        replaceOnRead = null;
+                        await db.setVodTranscript(id, 'new local words', [{ start: 0, end: 1, text: 'new local words' }]);
+                    }
+                    return raw(id);
+                };
+                media.getObjectV2 = async () => objectFor();
+                db.getStreamById = async id => Number(id) === 55
+                    ? { started_at: shiftClock ? '2026-12-01T00:59:00.000Z' : start, ended_at: end } : realStream(id);
+                aiService.run = async (workflow, input, opts) => {
+                    runs.push({ input, key: opts.idempotencyKey });
+                    if (queueNext) { queueNext = false; return { status: 'queued' }; }
+                    const run = await realRun(workflow, input, opts);
+                    if (receipt && run?.output) run.output.media_sha256 = receipt;
+                    if (replaceWhileRunning) await db.bumpVodTranscriptAttempt(Number(opts.target.id));
+                    return run;
+                };
+                try {
+                    receipt = 'a'.repeat(64);
+                    let tracks = await analyze(826);
+                    assert.equal(tracks[0].source_revision, undefined, 'ordinary Media descriptions stay compatible by default');
+                    assert.equal(runs.at(-1).input.media_sha256, undefined, 'the opt-in adds no download cost while disabled');
+                    process.env.LIVE_VOD_CAPTION_REVISION = '1';
+                    tracks = await analyze(810);
+                    assert.equal(tracks[0].source_revision, snapshot(810).source_revision, 'confirmed receipt stamps the exact Live revision');
+                    assert.equal(new URL(runs.at(-1).input.media_url).pathname, '/o/' + objectFor().id, 'only the immutable object URL enters verified analysis');
+                    assert.equal(runs.at(-1).input.media_sha256, objectFor().content_hash);
+                    assert.match(runs.at(-1).key, /:verified:/, 'does not join older legacy runs');
+                    assert.equal((await db.getVodAiState(810)).ai_proof_sha256, objectFor().content_hash);
+
+                    const { content_revision: _ignored811, ...legacy811 } = raw(811);
+                    tracks = await analyze(811, legacy811);
+                    assert.equal(tracks[0].source_revision, undefined, 'raw production-shaped jobs are still unstamped');
+                    assert.equal(runs.at(-1).input.media_sha256, undefined);
+                    assert.equal(runs.at(-1).key, 'live.media.analyze:vod:811:0');
+
+                    receipt = 'b'.repeat(64);
+                    tracks = await analyze(812);
+                    assert.equal(tracks[0].source_revision, undefined, 'wrong receipt never stamps');
+                    assert.equal((await db.getVodAiState(812)).ai_proof_sha256, null);
+                    receipt = null;
+                    tracks = await analyze(813);
+                    assert.equal(tracks[0].source_revision, undefined, 'missing receipt never stamps');
+
+                    const revisionA = snapshot(814).source_revision;
+                    queueNext = true;
+                    assert.deepEqual(await analyze(814), []);
+                    const first = runs.at(-1);
+                    assert.equal((await db.getVodAiState(814)).ai_proof_revision, null, 'pending proof is not proof of stored words');
+                    state = 'B';
+                    receipt = 'a'.repeat(64); // the queued run actually read A
+                    tracks = await analyze(814);
+                    assert.deepEqual(runs.at(-1), first, 'rejoin retains the original immutable input, hash, and key despite replacement metadata');
+                    assert.equal(tracks[0].source_revision, undefined, 'replacement can never relabel A words as B');
+                    assert.equal((await db.getVodAiState(814)).ai_proof_revision, revisionA, 'stored words retain their own generation proof');
+                    state = 'A';
+
+                    queueNext = true;
+                    const { content_revision: _ignored815, ...legacy815 } = raw(815);
+                    await analyze(815, legacy815);
+                    const legacy = runs.at(-1);
+                    tracks = await analyze(815);
+                    assert.deepEqual(runs.at(-1), legacy, 'a rejoined unproved attempt does not acquire a newly available proof');
+                    assert.equal(tracks[0].source_revision, undefined);
+                    assert.equal((await db.getVodAiState(815)).ai_proof_revision, null);
+
+                    ready = false;
+                    tracks = await analyze(816);
+                    assert.equal(tracks[0].source_revision, undefined);
+                    assert.equal(runs.at(-1).input.media_sha256, undefined, 'unverified object keeps existing streaming');
+                    ready = true;
+                    const goodCandidate = snapshot(817);
+                    joined = true;
+                    tracks = await analyze(817, goodCandidate);
+                    assert.equal(tracks[0].source_revision, undefined, 'a joined presentation cannot borrow the primary file receipt');
+                    assert.equal(runs.at(-1).input.media_sha256, undefined);
+                    joined = false;
+
+                    refuseTranslate = true;
+                    await analyze(818);
+                    refuseTranslate = false;
+                    tracks = await due(818);
+                    assert.equal(tracks[0].source_revision, snapshot(818).source_revision, 'persisted verified proof survives a registration retry');
+                    delete process.env.LIVE_VOD_CAPTION_REVISION;
+                    tracks = await due(818);
+                    assert.equal(tracks[0].source_revision, undefined, 'turning the rollout off also withholds already-stored proof');
+                    process.env.LIVE_VOD_CAPTION_REVISION = '1';
+
+                    await analyze(825);
+                    replaceOnRead = 825;
+                    assert.deepEqual(await due(825), [], 'a replacement during fresh verification prevents even an unstamped stale write');
+                    assert.equal(JSON.parse((await db.getVodAiState(825)).ai_transcript_json)[0].text, 'new local words');
+                    await db.clearVodCaptionPublish(825, 'en');
+
+                    const old = snapshot(819);
+                    await analyze(819);
+                    shiftClock = true;
+                    tracks = await due(819);
+                    assert.equal(tracks[0].source_revision, undefined, 'current Live clock changed even though Media returned the same bytes');
+                    shiftClock = false;
+                    malformed = true;
+                    tracks = await due(819);
+                    assert.equal(tracks[0].source_revision, undefined, 'malformed fresh Media revision cannot verify the old proof');
+                    malformed = false;
+                    assert.equal((await db.getVodAiState(819)).ai_proof_revision, old.source_revision);
+
+                    await db.setVodTranscript(819, 'unproved replacement', [{ start: 0, end: 1, text: 'unproved replacement' }]);
+                    const rewritten = await db.getVodAiState(819);
+                    assert.equal(rewritten.ai_proof_object_id, null);
+                    assert.equal(rewritten.ai_proof_sha256, null);
+                    assert.equal(rewritten.ai_proof_revision, null);
+                    tracks = await due(819);
+                    assert.equal(tracks[0].segments[0].text, 'unproved replacement');
+                    assert.equal(tracks[0].source_revision, undefined, 'local transcript cannot borrow the preceding proof');
+
+                    tracks = await analyze(821, raw(821));
+                    assert.equal(tracks[0].source_revision, snapshot(821).source_revision, 'eligible raw Media input uses independently proved Live revision');
+
+                    const { content_revision: _eventContent, ...event } = raw(822);
+                    tracks = await analyze(822, { ...event, file_size: 42 });
+                    assert.equal(tracks[0].source_revision, snapshot(822).source_revision, 'vod.ready event needs no caller-supplied revision');
+                    tracks = await analyze(823, { ...event, id: 823, file_size: 4 * 1024 * 1024 * 1024 });
+                    assert.equal(tracks[0].source_revision, undefined);
+                    assert.equal(runs.at(-1).input.media_sha256, undefined, 'large finalized VODs retain the unverified streaming path');
+
+                    replaceWhileRunning = true;
+                    assert.deepEqual(await analyze(820), [], 'a displaced generation does not register its result');
+                    replaceWhileRunning = false;
+                    const displaced = await db.getVodAiState(820);
+                    assert.equal(displaced.ai_transcript_json, null);
+                    assert.equal(displaced.ai_proof_revision, null);
+                    // The replacement now owns this isolated fixture. Don't let
+                    // an unrelated final network-down assertion sweep it again.
+                    await db.setVodTranscriptStatus(820, 'processing');
+                } finally {
+                    refuseTranslate = false;
+                    if (savedVodFlag === undefined) delete process.env.LIVE_VOD_CAPTION_REVISION;
+                    else process.env.LIVE_VOD_CAPTION_REVISION = savedVodFlag;
+                    media.getVod = realGetVod;
+                    media.getObjectV2 = realObject;
+                    db.getStreamById = realStream;
+                    aiService.run = realRun;
+                }
+            }
 
             // Persisted retry (806 refused earlier): attempts+next_at recorded, then the
             // due sweep re-registers from the stored transcript — no re-transcription.
