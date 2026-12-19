@@ -1589,165 +1589,137 @@ async function loadHome() {
     startHomeRefresh(); // live grid + sections auto-update in real time
 }
 
-/* ── A glimpse of the feed (plan §V.1, the owner's #800; 12-18 H1) ──
-   The newest few items of the network's public feed under Live Now, fetched as the section comes within 800 px of the
-   screen: 3 cards on a phone and 6 in two columns on a computer, newest first, each its own card from its own site. The
-   feed API pages are time stretches, so we follow a few pages until the cards are filled and never drop a card for
-   variety; the last item is the way into the menu's Feed. A feed that does not answer takes the section away. */
-let _feedGlimpseOn = false;
+/* ── A glimpse of the same Feed as the menu (plan §V.1) ── */
+const _homeFeedGlimpses = new WeakMap();
 const HOME_FEED_TIMEOUT_MS = 8000;
+const HOME_FEED_RECENT_MS = 60000;
+
 function openHomeFeed() {
     if (window.OpenVibeNavbar && typeof OpenVibeNavbar.openSearch === 'function') { OpenVibeNavbar.openSearch('', 'feed'); return; }
     location.href = 'https://openvibe.network/feed';
 }
-function _homeFgUrl(value) {
-    const raw = String(value == null ? '' : value).trim();
-    if (!raw) return '';
-    try { const u = new URL(raw, 'https://openvibe.network'); return /^https?:$/.test(u.protocol) ? u.href : ''; } catch { return ''; }
+
+function _homeFeedMount(feed, glimpse, viewerKey) {
+    const el = document.createElement('div');
+    const entry = { el, viewerKey, until: Infinity, ready: null };
+    entry.ready = new Promise((resolve) => {
+        let observer, timer, ended = false;
+        const finish = (ready) => {
+            if (ended) return;
+            ended = true;
+            observer?.disconnect(); clearTimeout(timer);
+            entry.until = Date.now() + (ready ? HOME_FEED_RECENT_MS : 0);
+            resolve(ready);
+        };
+        const check = () => {
+            if (el.querySelector('.ovfd-glimpse-more')) { finish(true); return; }
+            // Shared leaves its partial page in place when a later page fails. Keep the actual
+            // Shared cards (not copies) and their actions, plus Live's usual way into the full feed.
+            const tail = el.querySelector('.ovfd-more > .ovh-note');
+            if (!tail) return;
+            const cards = el.querySelector('.ovfd-list')?.children.length;
+            if (!cards) { finish(false); return; }
+            const button = document.createElement('button');
+            button.className = 'ovfd-glimpse-more'; button.type = 'button'; button.textContent = 'Open the feed';
+            button.addEventListener('click', openHomeFeed); tail.replaceWith(button);
+            finish(true);
+        };
+        // The pinned Shared feed owns its transport and may finish late. Its one instance only
+        // writes to this private mount. After the deadline that element can never rejoin the page.
+        timer = setTimeout(() => finish(false), HOME_FEED_TIMEOUT_MS);
+        try {
+            if (typeof MutationObserver === 'function') { observer = new MutationObserver(check); observer.observe(el, { childList: true, subtree: true }); }
+            const nav = window.OpenVibeNavbar;
+            feed(el, {
+                glimpse, moreLabel: 'Open the feed', onMore: openHomeFeed, feedMissing: () => finish(false),
+                // The homepage already displays the public counts; the menu owns its preview-view beacons.
+                views: false,
+                get user() { return viewerKey && _homeFeedViewerKey() === viewerKey ? currentUser : null; },
+                get token() { return viewerKey && _homeFeedViewerKey() === viewerKey ? nav?.token?.() : null; },
+                sibling: (file) => nav?.sibling?.(file) || ov.url('/shared/' + file),
+                mountIcons: (box) => window.OpenVibeIcons?.mount?.(box),
+            });
+            check();
+        } catch { finish(false); }
+    });
+    return entry;
 }
-function _homeFgHue(value) {
-    let h = 0; for (const ch of String(value || 'openvibe')) h = (h * 31 + ch.codePointAt(0)) % 360;
-    return h;
+
+function _homeFeedViewerKey() {
+    const p = typeof currentUser !== 'undefined' ? currentUser : null;
+    return p && !p.is_anon ? String(p.subject_id || p.id || '') : '';
 }
-function _homeFgWhen(value) {
-    if (!value) return '';
-    if (typeof timeAgo === 'function') { try { const s = timeAgo(value); if (s) return s; } catch { /* fall back */ } }
-    const t = Date.parse(String(value)); if (!Number.isFinite(t)) return '';
-    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
-    if (m < 60) return m <= 1 ? 'just now' : `${m} min ago`;
-    const h = Math.round(m / 60); if (h < 24) return `${h} h ago`;
-    const d = Math.round(h / 24); return d === 1 ? 'yesterday' : `${d} d ago`;
-}
-function _homeFgCard(item) {
-    const url = _homeFgUrl(item && item.url);
-    if (!url) return null;
-    const site = String((item && (item.site_name || item.label || item.site)) || 'OpenVibe').trim() || 'OpenVibe';
-    const kind = String((item && item.kind) || '').toLowerCase();
-    const title = String((item && item.title) || '').trim();
-    const body = String((item && item.text) || '').trim();
-    const card = document.createElement('a');
-    card.className = 'home-fg-card';
-    card.href = url;
-    const head = document.createElement('span'); head.className = 'home-fg-head';
-    const siteBox = document.createElement('span'); siteBox.className = 'home-fg-site';
-    const mark = document.createElement('span'); mark.className = 'home-fg-mark';
-    mark.style.setProperty('--h', String(_homeFgHue((item && item.site) || site)));
-    mark.setAttribute('aria-hidden', 'true');
-    const markName = site.replace(/^OpenVibe\.?\s*/i, '').trim() || site;
-    mark.textContent = markName.charAt(0).toUpperCase();
-    const name = document.createElement('span'); name.className = 'home-fg-site-name'; name.textContent = site;
-    siteBox.append(mark, name);
-    if (kind === 'live' && item && item.live_now) { const live = document.createElement('span'); live.className = 'home-fg-live'; live.textContent = 'LIVE'; siteBox.append(live); }
-    const when = _homeFgWhen(item && item.at);
-    head.append(siteBox);
-    if (when) { const time = document.createElement('span'); time.className = 'home-fg-time'; time.textContent = when; head.append(time); }
-    card.append(head);
-    const thumb = _homeFgUrl(item && item.media && item.media.thumb);
-    if (thumb && /^https:/i.test(thumb)) {
-        const media = document.createElement('span'); media.className = 'home-fg-media';
-        const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = thumb;
-        img.addEventListener('error', () => media.remove());
-        media.append(img); card.append(media);
-    }
-    const heading = document.createElement('strong'); heading.className = 'home-fg-title';
-    heading.textContent = title || body || `${site} on OpenVibe`;
-    card.append(heading);
-    if (title && body && body !== title) { const p = document.createElement('span'); p.className = 'home-fg-text'; p.textContent = body; card.append(p); }
-    const actor = item && item.actor && item.actor.name && !/^system$/i.test(String(item.actor.name)) ? String(item.actor.name) : '';
-    if (actor && actor.toLowerCase() !== site.toLowerCase()) { const by = document.createElement('span'); by.className = 'home-fg-by'; by.textContent = actor; card.append(by); }
-    return card;
-}
-async function _homeFgFetchJson(url, timeout) {
-    const ms = Math.max(250, Number(timeout) || HOME_FEED_TIMEOUT_MS);
-    const init = { credentials: 'omit', headers: { Accept: 'application/json' } };
-    let ctrl = null, timer = null;
-    if (typeof AbortController === 'function') { ctrl = new AbortController(); init.signal = ctrl.signal; }
-    const work = (async () => {
-        const r = await fetch(url, init);
-        if (!r || !r.ok) throw new Error('feed unavailable');
-        return await r.json();
-    })();
-    try {
-        return await Promise.race([
-            work,
-            new Promise((_, reject) => {
-                timer = setTimeout(() => { try { if (ctrl) ctrl.abort(); } catch { /* */ } reject(new Error('feed timed out')); }, ms);
-            }),
-        ]);
-    } finally { if (timer) clearTimeout(timer); }
-}
+
 function loadHomeFeedGlimpse() {
     const section = document.getElementById('home-feed-glimpse');
     const list = document.getElementById('home-feed-glimpse-list');
-    if (!section || !list || _feedGlimpseOn) return;
-    _feedGlimpseOn = true;
-    const feedBase = 'https://openvibe.network/api/frame/feed';
-    const wideQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 700px)') : null;
-    const wanted = () => (wideQuery && wideQuery.matches) ? 6 : 3;
-    const seen = new Set(), got = [];
-    let cursor = null, pages = 0, done = false, loading = false, started = false;
-
-    const render = () => {
-        const want = wanted();
-        got.sort((a, b) => {
-            const ta = Date.parse(String((a && a.at) || '')), tb = Date.parse(String((b && b.at) || ''));
-            const fa = Number.isFinite(ta), fb = Number.isFinite(tb);
-            if (fa && fb) return tb - ta;
-            if (fa !== fb) return fa ? -1 : 1;
-            return 0;
-        });
-        const grid = document.createElement('div'); grid.className = 'home-fg-list';
-        for (const x of got.slice(0, want)) { const c = _homeFgCard(x); if (c) grid.append(c); }
-        if (!grid.children.length) { if (!got.length) section.hidden = true; return; }
-        const more = document.createElement('button'); more.type = 'button'; more.className = 'home-fg-more'; more.textContent = 'Open the feed';
-        more.addEventListener('click', openHomeFeed);
-        list.textContent = '';
-        list.classList.add('is-ready');
-        list.append(grid, more);
-        if (window.OpenVibeIcons) { try { OpenVibeIcons.mount(list); } catch { /* the marks stay letters */ } }
+    if (!section || !list || !window.ov) return;
+    const scope = ov.scope();
+    let state = _homeFeedGlimpses.get(list);
+    if (!state) {
+        state = { scope: null, sizes: new Map(), skeleton: list.firstElementChild?.cloneNode(true) };
+        _homeFeedGlimpses.set(list, state);
+    }
+    if (state.scope === scope) return;
+    state.scope = scope;
+    let near = false, serial = 0, ownComments = null;
+    const wide = window.matchMedia('(min-width: 700px)');
+    const live = () => !scope.disposed && list.isConnected && _homeIsActive();
+    const wait = () => {
+        section.hidden = false; list.classList.remove('is-ready');
+        list.replaceChildren(...(state.skeleton ? [state.skeleton.cloneNode(true)] : []));
     };
-
-    const loadMore = async () => {
-        if (loading || done || !started) return;
-        loading = true;
-        const deadline = Date.now() + HOME_FEED_TIMEOUT_MS;
+    const mount = async () => {
+        if (!near || !live()) return;
+        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        let entry = state.sizes.get(glimpse);
+        if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
+        if (!entry || list.firstElementChild !== entry.el) wait();
+        let scriptDeadline;
         try {
-            while (!done && pages < 4 && got.length < wanted()) {
-                const remaining = deadline - Date.now();
-                if (remaining <= 0) { done = true; break; }
-                const url = `${feedBase}?limit=12${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-                let j = null;
-                try { j = await _homeFgFetchJson(url, Math.min(6000, remaining)); }
-                catch (err) { done = true; break; }
-                pages++;
-                const items = j && Array.isArray(j.items) ? j.items : [];
-                for (const x of items) {
-                    if (!x || !_homeFgUrl(x.url)) continue;
-                    const key = x.id != null ? `id:${x.id}` : `u:${x.url}|${x.at || ''}`;
-                    if (seen.has(key)) continue;
-                    seen.add(key); got.push(x);
-                }
-                cursor = j && j.next_cursor != null && j.next_cursor !== '' ? String(j.next_cursor) : null;
-                if (!cursor) done = true;
+            // The menu may already have loaded this exact Shared module; don't ask for it again.
+            if (!window.OpenVibeHome?.glimpse) {
+                await Promise.race([
+                    ov.load('homeFeedGlimpse'),
+                    new Promise((_, reject) => { scriptDeadline = scope.timeout(() => reject(new Error('Shared feed did not load')), HOME_FEED_TIMEOUT_MS); }),
+                ]);
             }
-        } finally { loading = false; }
-        render();
+            if (!live() || id !== serial) return;
+            const feed = window.OpenVibeHome?.feed;
+            if (typeof feed !== 'function' || !window.OpenVibeHome.glimpse) throw new Error('Shared feed unavailable');
+            if (!entry) { entry = _homeFeedMount(feed, glimpse, viewerKey); state.sizes.set(glimpse, entry); }
+            const ready = await entry.ready;
+            if (!live() || id !== serial) return;
+            if (!ready) { section.hidden = true; list.replaceChildren(); return; }
+            list.classList.add('is-ready');
+            if (list.firstElementChild !== entry.el) list.replaceChildren(entry.el);
+        } catch { if (live() && id === serial) { section.hidden = true; list.replaceChildren(); } }
+        finally { clearTimeout(scriptDeadline); }
     };
-
-    const onWidthChange = () => {
-        if (!started || !got.length) return;
-        if (got.length >= wanted() || done) render();
-        else loadMore();
-    };
-    const start = () => {
-        if (started) return;
-        started = true;
-        if (wideQuery && typeof wideQuery.addEventListener === 'function') wideQuery.addEventListener('change', onWidthChange);
-        else if (wideQuery && typeof wideQuery.addListener === 'function') wideQuery.addListener(onWidthChange);
-        loadMore();
-    };
+    function closeComments() {
+        ownComments?.querySelector('button[aria-label="Close"]')?.click();
+        ownComments = null;
+    }
+    scope.listen(list, 'click', (event) => {
+        // Only close the body-level Shared comment sheet owned by this route's feed.
+        if (event.defaultPrevented && event.target.closest?.('.ovfd-reply')) {
+            ownComments = document.querySelector('.ovfd-sheet-wrap:not(.is-leaving)');
+        }
+    });
+    scope.onDispose(() => {
+        closeComments();
+        // A hidden SPA page must not keep a preview video playing or accept an older route's paint.
+        list.querySelectorAll('video').forEach((video) => video.pause());
+        list.replaceChildren();
+    });
+    scope.listen(wide, 'change', mount);
+    scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
+    wait();
+    const start = () => { if (!near && live()) { near = true; void mount(); } };
     if (typeof IntersectionObserver !== 'function') { start(); return; }
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); } }, { rootMargin: '800px 0px' });
+    const io = scope.observe(new IntersectionObserver((es) => {
+        if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); }
+    }, { rootMargin: '800px 0px' }));
     io.observe(section);
 }
 
