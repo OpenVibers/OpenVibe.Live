@@ -4218,6 +4218,11 @@ function jumpToLive() {
  * Clean up DVR state and timers.
  */
 function destroyDVR() {
+    // Let the return recap record a real in-app departure (Home / another route / stream switch) from the
+    // verified clock before the DVR session state is cleared.
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        try { window.dispatchEvent(new CustomEvent('ov-live:dvr-before-reset')); } catch { /* */ }
+    }
     dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
     dvrState.playerGen = null;
     if (dvrState.pollTimer) { clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; }

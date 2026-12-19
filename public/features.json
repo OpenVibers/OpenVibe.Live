@@ -184,7 +184,8 @@
         "/js/viewer-deck.js",
         "/js/bench-stream-watch.js",
         "/js/agent-cards.js",
-        "/js/dvr-chat-replay.js"
+        "/js/dvr-chat-replay.js",
+        "/js/dvr-recap.js"
       ],
       "stubs": [
         "editAboutFromTab",
