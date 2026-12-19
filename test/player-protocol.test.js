@@ -45,6 +45,8 @@ for (const [protocol, transport, endpoint] of [
     const stream = { id: 21, protocol, endpoint };
     assert.equal(ctx.initPlayer(stream), true);
     assert.equal(calls[0][0], 'destroy', 'existing player closes before the next offer');
+    assert.deepEqual(calls[1], ['views', stream], 'an accepted stream attaches views once after teardown');
+    assert.equal(calls.filter(([name]) => name === 'views').length, 1);
     assert.deepEqual(calls.filter(([name]) => ['jsmpeg', 'webrtc', 'hls'].includes(name)),
         [transport === 'webrtc' ? [transport, stream] : [transport, endpoint, stream]]);
     assert.equal(ctx.streamRef, stream);
