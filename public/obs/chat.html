@@ -455,7 +455,9 @@ html[data-ov-motion=off] .name-fx-twofat{filter: drop-shadow(0 0 3px rgba(255, 4
     .spoiler * { visibility: hidden; }
 </style>
 <!-- The OpenVibe glyphs draw every fa- icon here (no Font Awesome since 2026-11-01). -->
+<link rel="stylesheet" href="/shared/chat-ai-mark.css">
 <script src="/shared/ov-glyphs.js" defer></script>
+<script src="/shared/chat-ai-mark-client.js"></script>
 </head>
 <body>
 
@@ -792,7 +794,7 @@ html[data-ov-motion=off] .name-fx-twofat{filter: drop-shadow(0 0 3px rgba(255, 4
             replyHtml = `<div style="font-size:0.72em;opacity:0.6;margin-bottom:1px"><i class="fa-solid fa-reply fa-flip-horizontal" style="font-size:0.6em"></i> @${replyUser} ${replySnippet}</div>`;
         }
 
-        el.innerHTML = `${replyHtml}${streamTitleBadge}${platformBadge}${roleBadge}${hatHtml}${particleOpen}<span class="username${nameFXClass}" style="color:${esc(nameColor)}">${esc(cleanName)}</span>${particleClose}${sep}${text}`;
+        el.innerHTML = `${replyHtml}${streamTitleBadge}${platformBadge}${roleBadge}${window.ovChatAiMark.html(msg)}${hatHtml}${particleOpen}<span class="username${nameFXClass}" style="color:${esc(nameColor)}">${esc(cleanName)}</span>${particleClose}${sep}${text}`;
 
         // Spawn particles
         if (hasParticles) {
