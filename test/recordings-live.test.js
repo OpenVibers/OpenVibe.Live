@@ -156,6 +156,35 @@ async function check(name, fn) {
         joined = true;
     });
 
+    await check('live-info names the canonical recording timeline as the marker feed, with every earlier part', async () => {
+        const origGet = media.getVod;
+        const recId = 'med_' + 'A'.repeat(26);
+        try {
+            media.getVod = async (id) => ({ ...VODS[Number(id)], recording: { ...REC(), id: recId } });
+            const r = await call('/api/vods/7026/live-info');
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.marker_feed, {
+                url: `https://openvibe.media/v1/timelines/${recId}`,
+                object_id: recId,
+                parts: [
+                    { vod_id: 7025, start_sec: 0, duration_sec: 678, stream_offset_sec: 28 },
+                    { vod_id: 7026, start_sec: 678, duration_sec: 1221, stream_offset_sec: 709 },
+                ],
+            });
+            // The D15 frames snapshot URL is still the per-part object; it is not the marker feed.
+            media.getVod = async (id) => ({ ...VODS[Number(id)], is_recording: 1, status: 'recording', object_id: 'med_' + 'B'.repeat(26), recording: { ...REC(), id: recId } });
+            const frames = (await call('/api/vods/7026/live-info')).json;
+            assert.strictEqual(frames.frames_url, 'https://openvibe.media/v1/timelines/' + 'med_' + 'B'.repeat(26));
+            assert.strictEqual(frames.marker_feed.url, 'https://openvibe.media/v1/timelines/' + recId);
+        } finally { media.getVod = origGet; }
+    });
+
+    await check('live-info offers no marker feed without a verified Media recording object id', async () => {
+        const r = await call('/api/vods/7025/live-info');
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.json.marker_feed, null);
+    });
+
     await check('lists people see give the first part the whole video\'s length', async () => {
         const rows = [{ id: 7025, duration_seconds: 678, recording: { recording_id: 'med_REC', parts: 2, duration_ms: 1899000, first_vod_id: 7025 } }, { id: 9, duration_seconds: 50 }];
         assert.deepStrictEqual(rows.map(media.wholeVideo).map((v) => [v.id, v.duration_seconds, v.part_duration_seconds]), [[7025, 1899, 678], [9, 50, undefined]]);

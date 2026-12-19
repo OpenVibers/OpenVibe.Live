@@ -329,6 +329,24 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
         const vod = await loadVisibleVod(req, res, req.params.id);
         if (!vod) return;
         const recording = vod.status === 'recording' || !!vod.is_recording;
+        const publicVod = (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private';
+        // The canonical recording object's timeline is the current marker feed: it carries the saved
+        // markers (and every part, including earlier ones) whereas the D15 per-VOD frame projection
+        // omits saved markers. Its parts map canonical elapsed seconds to stream seconds.
+        let markerFeed = null;
+        try {
+            const rec = vod.recording;
+            if (rec && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(rec.id || '')) && publicVod) {
+                const parts = await require('../streaming/recordings').presentParts(rec);
+                if (parts.length && parts.every((p) => Number.isFinite(p.start_sec) && Number.isFinite(p.duration_sec) && Number.isFinite(p.stream_offset_sec))) {
+                    markerFeed = {
+                        url: media.vodTimelineUrl(rec.id),
+                        object_id: rec.id,
+                        parts: parts.map((p) => ({ vod_id: p.vod_id, start_sec: p.start_sec, duration_sec: p.duration_sec, stream_offset_sec: p.stream_offset_sec })),
+                    };
+                }
+            }
+        } catch { markerFeed = null; }
         res.json({
             id: vod.id,
             duration: vod.duration || vod.duration_seconds || 0,
@@ -342,11 +360,12 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
             seekable: !!vod.seekable || !recording || (Number(vod.file_size) || 0) > 0,
             // An MP4 recording (RTMP, OBS) seeks through Media's playlist over the file as it grows (/v/<id>/dvr.m3u8):
             // no copy of the recording per pass. Public and unlisted only: an HLS player sends no credentials.
-            dvr_hls: recording && /\.mp4$/i.test(String(vod.file_path || '')) && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private'
+            dvr_hls: recording && /\.mp4$/i.test(String(vod.file_path || '')) && publicVod
                 ? media.vodDvrPlaylistUrl(vod.id) : null,
             // Hover-preview frames index (M24): only when Media's row names the object (the endpoint lands with D15).
-            frames_url: recording && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(vod.object_id || '')) && (vod.visibility || (vod.is_public ? 'public' : 'private')) !== 'private'
+            frames_url: recording && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(vod.object_id || '')) && publicVod
                 ? media.vodTimelineUrl(vod.object_id) : null,
+            marker_feed: markerFeed,
         });
     } catch (err) {
         mediaErr(res, err, 'Failed to get live info');

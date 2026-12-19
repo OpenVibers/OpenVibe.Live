@@ -1,8 +1,8 @@
 'use strict';
 /**
- * The live DVR highlights track (plan-dvr §4/§5): snapshot markers map from the recording object to the bar's stream
- * time, draw as ticks, and the previous/next moment controls skip between watchable highlights without landing in a gap
- * or the pending tail.
+ * The live DVR highlights track (plan-dvr §4/§5): the canonical recording timeline is the marker feed, its markers
+ * are bound to a verified recording part and local offset, refreshed at the same URL across parts, validated through
+ * the real seek resolver and verified playable ranges, and drawn as ticks with previous/next controls.
  *
  *   node test/player-dvr-highlights.test.js
  */
@@ -13,15 +13,17 @@ const vm = require('vm');
 
 const root = path.join(__dirname, '..');
 const src = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
+const markerSrc = fs.readFileSync(path.join(root, 'public/js/dvr-markers.js'), 'utf8');
+const allSrc = src + '\n' + markerSrc;
 function extract(name) {
-    const m = new RegExp('(?:async )?function ' + name + '\\(').exec(src);
+    const m = new RegExp('(?:async )?function ' + name + '\\(').exec(allSrc);
     assert.ok(m, `${name}() must exist`);
     let i = m.index + m[0].length;
-    for (let parens = 1; parens; i++) { if (src[i] === '(') parens++; else if (src[i] === ')') parens--; }
-    i = src.indexOf('{', i);
-    for (let depth = 0; i < src.length; i++) {
-        if (src[i] === '{') depth++;
-        else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(m.index, i + 1); }
+    for (let parens = 1; parens; i++) { if (allSrc[i] === '(') parens++; else if (allSrc[i] === ')') parens--; }
+    i = allSrc.indexOf('{', i);
+    for (let depth = 0; i < allSrc.length; i++) {
+        if (allSrc[i] === '{') depth++;
+        else if (allSrc[i] === '}') { depth--; if (depth === 0) return allSrc.slice(m.index, i + 1); }
     }
     throw new Error(`unbalanced ${name}`);
 }
@@ -41,107 +43,246 @@ const els = {
     'dvr-prev-marker': { hidden: true, disabled: true, title: '', onclick: null },
     'dvr-next-marker': { hidden: true, disabled: true, title: '', onclick: null },
 };
-const seeked = [];
+const switched = [];
+let liveSec = 310;
+let fetchImpl = async () => { throw new Error('unexpected fetch'); };
 const ctx = {
-    Math, Number, document: {
-        getElementById: (id) => els[id] || null,
-        createElement: () => node(),
-    },
+    Math, Number, String, Date, JSON, Array, Set, Map, RegExp, Error, Promise, URL, AbortController,
+    setTimeout, clearTimeout,
+    document: { hidden: false, getElementById: (id) => els[id] || null, createElement: () => node() },
+    fetch: (url, opts) => fetchImpl(url, opts),
     OVDvrTime: require('../public/js/dvr-time.js'),
-    getLiveStreamElapsedSeconds: () => 0,
-    _dvrSeekBar: (barSec) => seeked.push(Math.round(barSec * 1000) / 1000),
+    getLiveStreamElapsedSeconds: () => liveSec,
+    switchToDVR: (t, part = null) => switched.push({ local: Math.round(t * 1000) / 1000, part: part ? part.vodId : null }),
+    jumpToLive: () => switched.push({ live: true }),
+    updateDVRUI: () => {},
 };
 vm.createContext(ctx);
-vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrGapAt', '_dvrMarkerRows', '_dvrMarkerNav', '_dvrStepMarker', '_dvrMarkersPaint'].map(extract).join('\n'), ctx);
+vm.runInContext([
+    '_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar',
+    '_dvrGapAt', '_dvrMarkerFeedFromInfo', '_dvrVerifiedSpans', '_dvrBindMarkers', '_clearDvrMarkerRows', '_setDvrMarkerFeed',
+    '_updateDvrMarkerFeed', '_loadDvrMarkers', '_dvrNearMarker', '_dvrMarkerTarget', '_dvrMarkerRows', '_dvrMarkerNav',
+    '_dvrStepMarker', '_dvrMarkersPaint',
+].map(extract).join('\n'), ctx);
 vm.runInContext(src.slice(src.indexOf('const _DVR_GAP_WORDS'), src.indexOf('\n', src.indexOf('const _DVR_GAP_WORDS')) + 1), ctx);
-const set = (state) => vm.runInContext('var dvrState = ' + JSON.stringify({
-    active: true, isLive: true, seekable: true, earlier: [], activeAt: null, playingPart: null,
-    duration: 300, recorded: 300, gap: null, gaps: null, markers: null, _mr: null,
-    ...state,
-}) + ';', ctx);
 
-// One recording object starting 10 s into the stream, with a gap and a marker in it / beyond the playable edge.
-const part1 = { vodId: 6025, at: 2, end: 9, src: 'https://media.test/p1', hls: true };
-const markers = [
-    { at_ms: 250000, kind: 'highlight', label: 'Laugh' },
-    { at_ms: 50000, kind: 'chapter', label: 'Intro' },
-    { at_ms: 125000, kind: 'highlight', label: 'In gap' },
-    { at_ms: 1000000, kind: 'highlight', label: 'Future' },
+const OBJ = 'med_' + 'A'.repeat(26);
+const PART1 = { vodId: 6025, at: 2, end: 9, src: 'https://media.test/p1', hls: true };
+// Canonical recording timeline: part 1 occupies 0..7 s (stream 2..9 s); the recording part 7..307 s (stream 10..310 s).
+const PARTS = [
+    { vod_id: 6025, start_sec: 0, duration_sec: 7, stream_offset_sec: 2 },
+    { vod_id: 6026, start_sec: 7, duration_sec: 300, stream_offset_sec: 10 },
 ];
-set({ earlier: [part1], activeAt: 10, duration: 300, recorded: 300, markers, gaps: [{ from: 120000, to: 150000, reason: 'restart' }] });
-let rows = vm.runInContext('_dvrMarkerRows(_dvrModel())', ctx);
-assert.strictEqual(JSON.stringify(rows.map((r) => r.label)), JSON.stringify(['Intro', 'Laugh']), 'watchable markers map to stream time, sorted, skipping gaps and beyond the edge');
-assert.strictEqual(rows[0].streamSec, 60, 'recording object elapsed 50 s starts at activeAt 10 s → stream second 60');
-assert.strictEqual(rows[1].streamSec, 260);
-assert.ok(rows[0].fraction > 0 && rows[0].fraction < rows[1].fraction);
+const FEED_INFO = { marker_feed: { url: `https://media.test/v1/timelines/${OBJ}`, object_id: OBJ, parts: PARTS } };
+const feedFrom = (info = FEED_INFO) => vm.runInContext('_dvrMarkerFeedFromInfo(' + JSON.stringify(info) + ')', ctx);
 
-// Live edge: next is disabled, previous lands on the last highlight.
-els['video-element'].currentTime = 0;
-let nav = vm.runInContext('_dvrMarkerNav(_dvrModel(), _dvrMarkerRows(_dvrModel()))', ctx);
-assert.strictEqual(nav.next, null);
-assert.strictEqual(nav.prev.label, 'Laugh');
-assert.strictEqual(vm.runInContext('_dvrStepMarker(1)', ctx), false, 'nothing ahead of the live edge');
-assert.strictEqual(seeked.length, 0);
-assert.strictEqual(vm.runInContext('_dvrStepMarker(-1)', ctx), true);
-assert.deepStrictEqual(seeked.pop(), 258, 'previous from live seeks the latest highlight in the recording time (260 - bar start 2)');
+const RANGES = [{ from_ms: 0, to_ms: 120000 }, { from_ms: 150000, to_ms: 307000 }];
+const GAPS = [{ from_ms: 120000, to_ms: 150000, reason: 'restart' }];
+const RAW = [
+    { id: 'intro', at_ms: 57000, kind: 'chapter', label: 'Intro' },       // canonical 57 s -> stream 60 s (local 50 s of part 6026)
+    { id: 'laugh', at_ms: 257000, kind: 'highlight', label: 'Laugh' },     // canonical 257 s -> stream 260 s (local 250)
+    { id: 'gap', at_ms: 130000, kind: 'highlight', label: 'In gap' },      // inside the canonical gap: left out
+    { id: 'future', at_ms: 400000, kind: 'highlight', label: 'Future' },   // beyond the verified ranges: left out
+    { id: 'early', at_ms: 3000, kind: 'highlight', label: 'Early' },       // part 6025 local 3 s -> stream 5 s
+    { id: 'edge', at_ms: 6999, kind: 'highlight', label: 'At part end' },  // resolves clamped to 6.5 s -> different moment: left out
+    { id: 'tail', at_ms: 306999, kind: 'highlight', label: 'At tail' },    // resolver clamps to newest playable moment: left out
+];
+const snap = (markers = RAW, extra = {}) => JSON.stringify({
+    object_id: OBJ, revision: 3, snapshot_at: '2026-12-18T00:00:00Z', started_at: null,
+    live_edge_at: null, live_edge_ms: 307000, ranges: RANGES, gaps: GAPS, markers, ...extra,
+});
+const set = (state) => {
+    const prev = vm.runInContext('(typeof dvrState === "undefined" || !dvrState ? null : ({ markers: dvrState.markers, markerFeed: dvrState.markerFeed, markerFeedKey: dvrState.markerFeedKey, markerObjectId: dvrState.markerObjectId, markerRevision: dvrState.markerRevision, markerGen: dvrState.markerGen }))', ctx);
+    const keep = prev ? JSON.parse(JSON.stringify(prev)) : {};
+    for (const k of Object.keys(keep)) if (k in state) delete keep[k];
+    return vm.runInContext('var dvrState = ' + JSON.stringify({
+        active: true, isLive: true, seekable: true, vodFile: '/api/vods/6026/file', hlsUrl: null, earlier: [PART1],
+        activeAt: 10, playingPart: null, duration: 300, recorded: 300, streamId: 9001, epoch: 1, vodId: 6026,
+        streamStartTime: 0, gaps: null, markers: null, markerFeed: null, markerFeedKey: null, markerObjectId: null,
+        markerRevision: null, markerGen: 0, markerFlight: null, _mr: null, _mkey: null, ...keep, ...state,
+    }) + ';', ctx);
+};
+const flush = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+async function waitFor(fn, ms = 500) {
+    const end = Date.now() + ms;
+    while (!fn()) { if (Date.now() > end) throw new Error('timed out waiting'); await new Promise((r) => setTimeout(r, 2)); }
+}
+async function loadFeed(feed, bodyText, opts = {}) {
+    fetchImpl = async () => {
+        if (opts.reject) throw new Error('Media down');
+        return { ok: opts.ok !== false, json: async () => JSON.parse(bodyText) };
+    };
+    vm.runInContext('_setDvrMarkerFeed(' + JSON.stringify(feed) + ')', ctx);
+    await flush();
+    await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+}
 
-// Rewound between highlights: previous and next step around the playhead.
-set({ isLive: false, playingPart: null, earlier: [part1], activeAt: 10, duration: 300, recorded: 300, markers, gaps: [{ from: 120000, to: 150000, reason: 'restart' }] });
-els['video-element'].currentTime = 100;   // stream 110
-nav = vm.runInContext('_dvrMarkerNav(_dvrModel(), _dvrMarkerRows(_dvrModel()))', ctx);
-assert.strictEqual(nav.prev.label, 'Intro');
-assert.strictEqual(nav.next.label, 'Laugh');
-vm.runInContext('_dvrStepMarker(1)', ctx);
-assert.deepStrictEqual(seeked.pop(), 258);
-vm.runInContext('_dvrStepMarker(-1)', ctx);
-assert.deepStrictEqual(seeked.pop(), 58);
-els['video-element'].currentTime = 50;   // exactly on Intro: tolerance skips the marker just passed
-nav = vm.runInContext('_dvrMarkerNav(_dvrModel(), _dvrMarkerRows(_dvrModel()))', ctx);
-assert.strictEqual(nav.prev, null, 'the marker within the 250 ms tolerance is not stepped back onto');
-assert.strictEqual(nav.next.label, 'Laugh');
+// ── Pure feed/marker binding ───────────────────────────────────────────────
+assert.ok(feedFrom(), 'a well-formed marker feed is accepted');
+assert.strictEqual(feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, url: 'http://media.test/v1/timelines/' + OBJ } }), null, 'plain http is refused');
+assert.strictEqual(feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, object_id: 'med_B' + 'A'.repeat(25) } }), null, 'the URL object id must match');
+assert.strictEqual(feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [{ ...PARTS[0], stream_offset_sec: null }] } }), null, 'every part needs a verified stream offset');
+assert.strictEqual(
+    feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [PARTS[1], PARTS[0]] } }).key,
+    feedFrom().key,
+    'parts are sorted into canonical order',
+);
+assert.strictEqual(vm.runInContext(`_dvrVerifiedSpans([{from_ms:0,to_ms:10},{from_ms:5,to_ms:20}])`, ctx), null, 'overlapping ranges are not a verified proof');
 
-// An earlier part has no highlight behind it; next reaches the recording's first highlight.
-set({ isLive: false, playingPart: part1, earlier: [part1], activeAt: 10, duration: 300, recorded: 300, markers, gaps: [{ from: 120000, to: 150000, reason: 'restart' }] });
-els['video-element'].currentTime = 2;   // stream 4
-nav = vm.runInContext('_dvrMarkerNav(_dvrModel(), _dvrMarkerRows(_dvrModel()))', ctx);
-assert.strictEqual(nav.prev, null);
-assert.strictEqual(nav.next.label, 'Intro');
-vm.runInContext('_dvrStepMarker(1)', ctx);
-assert.deepStrictEqual(seeked.pop(), 58);
-
-// Painting: ticks and buttons follow the rows; no markers hides the controls and clears stale ticks.
 els['dvr-progress-bar'] = node();
 els['dvr-progress-markers'] = node();
-els['dvr-prev-marker'] = { hidden: true, disabled: true, title: '' };
-els['dvr-next-marker'] = { hidden: true, disabled: true, title: '' };
-set({ earlier: [], activeAt: 0, duration: 300, recorded: 300, markers: [{ at_ms: 30000, kind: 'highlight', label: 'One' }, { at_ms: 120000, kind: 'chapter', label: 'Two' }] });
-vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
-assert.strictEqual(els['dvr-progress-markers'].children.length, 2);
-assert.strictEqual(els['dvr-progress-markers'].children[0].className, 'dvr-marker is-highlight');
-assert.strictEqual(els['dvr-progress-markers'].children[1].className, 'dvr-marker is-chapter');
-assert.ok(Math.abs(parseFloat(els['dvr-progress-markers'].children[0].style.left) - 10) < 1e-6, '30 s of a 300 s bar is 10%');
-assert.strictEqual(els['dvr-prev-marker'].hidden, false);
-assert.strictEqual(els['dvr-prev-marker'].disabled, false);
-assert.strictEqual(els['dvr-prev-marker'].title, 'Previous highlight: Two');
-assert.strictEqual(els['dvr-next-marker'].hidden, false);
-assert.strictEqual(els['dvr-next-marker'].disabled, true, 'nothing after the live edge');
-set({ earlier: [], activeAt: 0, duration: 300, recorded: 300, markers: [] });
-vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
-assert.strictEqual(els['dvr-progress-markers'].children.length, 0);
-assert.strictEqual(els['dvr-prev-marker'].hidden, true);
-assert.strictEqual(els['dvr-next-marker'].hidden, true);
+set({});
+const feed = feedFrom();
+let bound = vm.runInContext(`_dvrBindMarkers(${JSON.stringify(RAW)}, ${JSON.stringify(feed)}, ${JSON.stringify(RANGES.map(r => ({ from: r.from_ms, to: r.to_ms })))}, ${JSON.stringify(GAPS.map(g => ({ from: g.from_ms, to: g.to_ms, reason: g.reason })))}, 3)`, ctx);
+bound = JSON.parse(JSON.stringify(bound));
+assert.strictEqual(JSON.stringify(bound.map((m) => m.id)), JSON.stringify(['early', 'edge', 'intro', 'laugh', 'tail']), 'only markers inside verified ranges/parts bind; gap and future markers are left out');
+const byId = Object.fromEntries(bound.map((m) => [m.id, m]));
+assert.deepStrictEqual({ part: byId.intro.partVodId, local: byId.intro.localSec, stream: byId.intro.streamSec }, { part: 6026, local: 50, stream: 60 }, 'a recording marker is bound to its verified part and offset');
+assert.deepStrictEqual({ part: byId.early.partVodId, local: byId.early.localSec, stream: byId.early.streamSec }, { part: 6025, local: 3, stream: 5 }, 'an earlier part marker is bound to that earlier part');
+assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro.revision }, { recording: OBJ, revision: 3 });
 
-// Integration: the channel fragment carries the controls and rail; the player paints markers on the DVR tick and wires clicks.
-const frag = fs.readFileSync(path.join(root, 'public/fragments/channel.html'), 'utf8');
-assert.ok(frag.includes('id="dvr-progress-markers"') && frag.includes('id="dvr-prev-marker"') && frag.includes('id="dvr-next-marker"'));
-assert.ok(/id="dvr-prev-marker"[^>]*aria-label="Previous highlight"/.test(frag));
-assert.ok(/id="dvr-next-marker"[^>]*aria-label="Next highlight"/.test(frag));
-const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
-assert.match(css, /\.dvr-marker \{[^}]*position: absolute;[^}]*pointer-events: none|\.dvr-progress-markers \{[^}]*pointer-events: none;/);
-assert.match(css, /\.dvr-step-btn \{[^}]*width: 28px;/);
-assert.match(src, /_dvrGapPaint\(\);\n\s*if \(typeof _dvrMarkersPaint === 'function'\) _dvrMarkersPaint\(m\);/);
-assert.match(src, /prevMoment\.onclick = \(e\) =>[\s\S]*_dvrStepMarker\(-1\)/);
-assert.match(src, /nextMoment\.onclick = \(e\) =>[\s\S]*_dvrStepMarker\(1\)/);
-assert.match(src, /if \(dvrState\.active\) updateDVRUI\(\);/);
+// ── The marker feed loader, refresh, stale-clearing and proof failures ─────
+(async () => {
+    set({});
+    ctx.document.hidden = false;
+    await loadFeed(feed, snap());
+    vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
+    const state = { n: vm.runInContext('dvrState.markers.length', ctx), obj: vm.runInContext('dvrState.markerObjectId', ctx), rev: vm.runInContext('dvrState.markerRevision', ctx) };
+    assert.deepStrictEqual({ ...state, ticks: els['dvr-progress-markers'].children.length }, { n: 5, obj: OBJ, rev: 3, ticks: 3 });
 
-console.log('player-dvr-highlights: marker mapping, gap/future filtering, prev/next stepping, ticks, controls and wiring ok');
+    // The same URL is refreshed on the next DVR poll; a new marker appears.
+    const updated = snap([...RAW, { id: 'new', at_ms: 107000, kind: 'highlight', label: 'New' }], { revision: 4 });
+    fetchImpl = async () => ({ ok: true, json: async () => JSON.parse(updated) });
+    vm.runInContext(`_updateDvrMarkerFeed(${JSON.stringify(feed)})`, ctx);
+    await flush(); await waitFor(() => vm.runInContext('dvrState.markers && dvrState.markers.length === 6', ctx));
+    assert.strictEqual(vm.runInContext('dvrState.markerRevision', ctx), 4, 'the same feed URL refreshes to the newer snapshot');
+    assert.ok(vm.runInContext('dvrState.markers.some((m) => m.id === "new")', ctx), 'new saved markers appear without a URL change');
+
+    // A failed read clears old controls immediately (no stale enabled marker survives).
+    vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
+    assert.strictEqual(els['dvr-prev-marker'].hidden, false, 'controls were visible before the failed read');
+    fetchImpl = async () => { throw new Error('Media down'); };
+    vm.runInContext('_loadDvrMarkers().catch(() => {})', ctx);
+    await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+    assert.strictEqual(vm.runInContext('dvrState.markers', ctx), null, 'a failed marker read clears the bound markers');
+    assert.strictEqual(els['dvr-prev-marker'].hidden, true, 'a failed marker read hides the old controls');
+    assert.strictEqual(els['dvr-next-marker'].hidden, true);
+    assert.strictEqual(els['dvr-progress-markers'].children.length, 0, 'a failed marker read clears the stale ticks');
+
+    // A proof mismatch (wrong object id / stale revision / malformed ranges) also clears markers and controls.
+    set({});
+    await loadFeed(feed, snap());
+    assert.strictEqual(vm.runInContext('dvrState.markers.length', ctx), 5);
+    fetchImpl = async () => ({ ok: true, json: async () => JSON.parse(snap([], { object_id: 'med_' + 'B'.repeat(26) })) });
+    vm.runInContext(`_loadDvrMarkers()`, ctx);
+    await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+    assert.strictEqual(vm.runInContext('dvrState.markers', ctx), null, 'a mismatched object id fails the proof');
+    assert.strictEqual(els['dvr-prev-marker'].hidden, true);
+
+    set({});
+    await loadFeed(feed, snap());
+    fetchImpl = async () => ({ ok: true, json: async () => JSON.parse(snap([], { revision: 0 })) });
+    vm.runInContext('_loadDvrMarkers()', ctx);
+    await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+    assert.strictEqual(vm.runInContext('dvrState.markers', ctx), null, 'a missing revision fails the proof');
+
+    set({});
+    await loadFeed(feed, snap());
+    fetchImpl = async () => ({ ok: true, json: async () => JSON.parse(snap([RAW[0], RAW[0]])) });
+    vm.runInContext('_loadDvrMarkers()', ctx);
+    await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+    assert.strictEqual(vm.runInContext('dvrState.markers', ctx), null, 'duplicate marker ids fail the proof');
+
+    set({});
+    await loadFeed(feed, snap());
+    fetchImpl = async () => ({ ok: true, json: async () => JSON.parse(snap([], { started_at: 'not-a-time' })) });
+    vm.runInContext('_loadDvrMarkers()', ctx);
+    await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+    assert.strictEqual(vm.runInContext('dvrState.markers', ctx), null, 'a malformed started_at fails the proof');
+
+    // A changed part map clears old controls at once, before the replacement feed lands.
+    set({});
+    await loadFeed(feed, snap());
+    const feed2 = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [...PARTS, { vod_id: 6027, start_sec: 307, duration_sec: 10, stream_offset_sec: 320 }] } });
+    let release;
+    fetchImpl = async () => await new Promise((resolve) => { release = () => resolve({ ok: true, json: async () => JSON.parse(snap([], { revision: 5 })) }); });
+    vm.runInContext(`_updateDvrMarkerFeed(${JSON.stringify(feed2)})`, ctx);
+    assert.strictEqual(vm.runInContext('dvrState.markers', ctx), null, 'a new part map drops markers from the previous part map immediately');
+    assert.strictEqual(els['dvr-prev-marker'].hidden, true, 'and hides old controls before the new feed lands');
+    await waitFor(() => typeof release === 'function');
+    release();
+    await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+    assert.strictEqual(vm.runInContext('dvrState.markerRevision', ctx), 5, 'the replacement feed loads its own bound markers');
+
+    // ── Validation through the real seek resolver and controls ────────────
+    set({});
+    await loadFeed(feed, snap());
+    els['video-element'].currentTime = 0;
+    vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
+    assert.strictEqual(els['dvr-progress-markers'].children.length, 3, 'three watchable markers paint as ticks');
+    assert.strictEqual(els['dvr-progress-markers'].children[0].className, 'dvr-marker is-highlight');
+    assert.strictEqual(els['dvr-progress-markers'].children[1].className, 'dvr-marker is-chapter');
+    assert.strictEqual(els['dvr-prev-marker'].hidden, false);
+    assert.strictEqual(els['dvr-prev-marker'].disabled, false);
+    assert.strictEqual(els['dvr-prev-marker'].title, 'Previous highlight: Laugh');
+    assert.strictEqual(els['dvr-next-marker'].disabled, true, 'nothing after the live edge');
+
+    // Live → previous highlight: the actual resolver maps stream 260 s to the recording part at local 250 s.
+    assert.strictEqual(vm.runInContext('_dvrStepMarker(1)', ctx), false);
+    assert.strictEqual(vm.runInContext('_dvrStepMarker(-1)', ctx), true);
+    assert.deepStrictEqual(switched.pop(), { local: 250, part: null }, 'previous from live lands at the bound moment on the recording part');
+
+    // Rewound between markers: next and previous use the real resolver to land on each bound part/local offset.
+    set({ isLive: false, playingPart: null });
+    els['video-element'].currentTime = 100;   // stream 110; Intro is at 60, Laugh at 260
+    assert.strictEqual(vm.runInContext('_dvrStepMarker(1)', ctx), true);
+    assert.deepStrictEqual(switched.pop(), { local: 250, part: null });
+    assert.strictEqual(vm.runInContext('_dvrStepMarker(-1)', ctx), true);
+    assert.deepStrictEqual(switched.pop(), { local: 50, part: null });
+
+    // Playing an earlier part: next selects the marker bound to that earlier part, not the recording's offset.
+    set({ isLive: false, playingPart: PART1 });
+    els['video-element'].currentTime = 0;   // stream 2; Early is at stream 5 on part 6025
+    assert.strictEqual(vm.runInContext('_dvrStepMarker(1)', ctx), true);
+    assert.deepStrictEqual(switched.pop(), { local: 3, part: 6025 }, 'an earlier part marker uses that part and its own offset');
+
+    // A marker whose resolver clamps or lands on another part is never enabled even if it is in the feed.
+    set({ isLive: false, playingPart: PART1, activeAt: 10, recorded: 300, earlier: [PART1] });
+    const clamped = JSON.parse(JSON.stringify(vm.runInContext(`_dvrMarkerRows(_dvrModel())`, ctx)));
+    assert.ok(clamped.every((r) => Math.abs(r.localSec - (r.streamSec - (r.partVodId === 6025 ? 2 : 10))) < 1e-6));
+    // A marker outside the verified ranges or in a gap was never bound; a marker aimed at the pending tail is disabled.
+    set({ isLive: true, duration: 100 });  // recording part ends at stream 110; markers beyond are pending/tail
+    await loadFeed(feed, snap());
+    const tailRows = vm.runInContext('_dvrMarkerRows(_dvrModel()).map((r) => r.id)', ctx);
+    assert.ok(!tailRows.includes('laugh'), 'a marker past the currently playable recording end is disabled');
+    assert.ok(!tailRows.includes('edge') && !tailRows.includes('tail') && !tailRows.includes('gap'), 'clamped, tail and gap markers are not enabled');
+    vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
+    assert.strictEqual(els['dvr-next-marker'].disabled, true, 'no enabled next control for an unplayable target');
+
+    // Preview naming uses the bound stream moments, not stale object offsets.
+    set({});
+    await loadFeed(feed, snap());
+    assert.strictEqual(vm.runInContext('_dvrNearMarker(61) && _dvrNearMarker(61).label', ctx), 'Intro');
+    assert.strictEqual(vm.runInContext('_dvrNearMarker(30)', ctx), null, 'too far from any marker: no naming');
+
+    // Integration: fragment icon must be a glyph in the shared renderer (fa-backward-step is absent), controls wired, CSS present.
+    const frag = fs.readFileSync(path.join(root, 'public/fragments/channel.html'), 'utf8');
+    assert.ok(frag.includes('id="dvr-progress-markers"') && frag.includes('id="dvr-prev-marker"') && frag.includes('id="dvr-next-marker"'));
+    assert.ok(frag.includes('class="fa-solid fa-backward"') && !frag.includes('fa-backward-step'), 'Previous uses a supported shared glyph');
+    const glyphs = fs.readFileSync(path.join(root, 'node_modules/openvibe-shared/ov-glyphs-fa.css'), 'utf8');
+    assert.ok(glyphs.includes('.fa-backward::before') && glyphs.includes('.fa-forward-step::before'), 'both step glyphs exist in the shared renderer');
+    const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
+    assert.match(css, /\.dvr-progress-markers \{[^}]*pointer-events: none;/);
+    assert.match(css, /\.dvr-step-btn \{[^}]*width: 28px;/);
+    assert.match(src, /_dvrGapPaint\(\);\n\s*if \(typeof _dvrMarkersPaint === 'function'\) _dvrMarkersPaint\(m\);/);
+    assert.match(src, /prevMoment\.onclick = \(e\) =>[\s\S]*_dvrStepMarker\(-1\)/);
+    assert.match(src, /nextMoment\.onclick = \(e\) =>[\s\S]*_dvrStepMarker\(1\)/);
+    assert.match(src, /_updateDvrMarkerFeed\(_dvrMarkerFeedFromInfo\(info\)\)/);
+    assert.match(markerSrc, /marker_feed/);
+    const features = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8')).features;
+    const pjs = features.player.js;
+    assert.ok(pjs.includes('/js/dvr-markers.js') && pjs.indexOf('/js/stream-player.js') < pjs.indexOf('/js/dvr-markers.js'),
+        'the channel feature loads the markers track after the player (the embed does not)');
+
+    console.log('player-dvr-highlights: canonical marker feed binding, refresh/proof/stale clearing, resolver validation, ticks and controls ok');
+})().catch((err) => { console.error(err); process.exit(1); });
