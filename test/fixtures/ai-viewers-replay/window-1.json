@@ -1,0 +1,539 @@
+{
+ "schema_version": 1,
+ "fixture_kind": "public-vod",
+ "source_access": "owner-sanitized-export",
+ "anonymized": true,
+ "duration_ms": 1227000,
+ "coverage": {
+  "transcript": "complete",
+  "audio": "verified-empty",
+  "vision": "complete",
+  "chat": "complete"
+ },
+ "events": [
+  {
+   "at_ms": 1000,
+   "type": "vision",
+   "text": "The streamer is playing a coding-themed strategy game on a laptop placed on a messy bed with various blankets and pillows around."
+  },
+  {
+   "at_ms": 103000,
+   "type": "vision",
+   "text": "The streamer plays an AI-related game or application while sitting on a messy bed with a laptop open showing code."
+  },
+  {
+   "at_ms": 323200,
+   "end_ms": 326480,
+   "type": "transcript",
+   "text": "Stand was kind of like rocking backwards for a second, yeah."
+  },
+  {
+   "at_ms": 326800,
+   "end_ms": 328480,
+   "type": "transcript",
+   "text": "Yeah, it's a little sketch."
+  },
+  {
+   "at_ms": 330080,
+   "end_ms": 330480,
+   "type": "transcript",
+   "text": "What I like."
+  },
+  {
+   "at_ms": 385280,
+   "end_ms": 387680,
+   "type": "transcript",
+   "text": "It did not work as planned."
+  },
+  {
+   "at_ms": 389000,
+   "type": "vision",
+   "text": "The streamer is sitting on a bed using a laptop with AI model options overlaid on screen, while two people sit nearby, one eating and the other lying back."
+  },
+  {
+   "at_ms": 389280,
+   "end_ms": 389840,
+   "type": "transcript",
+   "text": "Or at all."
+  },
+  {
+   "at_ms": 390720,
+   "end_ms": 392800,
+   "type": "transcript",
+   "text": "Oh and rolls?"
+  },
+  {
+   "at_ms": 393200,
+   "end_ms": 394960,
+   "type": "transcript",
+   "text": "Yeah, they're just like too dry."
+  },
+  {
+   "at_ms": 418640,
+   "end_ms": 419840,
+   "type": "transcript",
+   "text": "That shit ain't gonna work."
+  },
+  {
+   "at_ms": 429000,
+   "type": "chat",
+   "text": "did you even warm the tortillias in the oven?",
+   "actor": "viewer-1"
+  },
+  {
+   "at_ms": 430160,
+   "end_ms": 432480,
+   "type": "transcript",
+   "text": "Did you even warm the tortillas in the oven?"
+  },
+  {
+   "at_ms": 432800,
+   "end_ms": 434160,
+   "type": "transcript",
+   "text": "Flour tortilla time."
+  },
+  {
+   "at_ms": 435040,
+   "end_ms": 436720,
+   "type": "transcript",
+   "text": "That's what I'm doing now."
+  },
+  {
+   "at_ms": 455000,
+   "type": "chat",
+   "text": "sheeeeeiit",
+   "actor": "viewer-2"
+  },
+  {
+   "at_ms": 500000,
+   "type": "chat",
+   "text": "sheeeeeiit",
+   "actor": "viewer-1"
+  },
+  {
+   "at_ms": 500880,
+   "end_ms": 502000,
+   "type": "transcript",
+   "text": "Si I had it."
+  },
+  {
+   "at_ms": 544000,
+   "type": "chat",
+   "text": "beep",
+   "actor": "viewer-1"
+  },
+  {
+   "at_ms": 544800,
+   "end_ms": 545360,
+   "type": "transcript",
+   "text": "Beep."
+  },
+  {
+   "at_ms": 546960,
+   "end_ms": 549200,
+   "type": "transcript",
+   "text": "The beep boops are sacred, bro."
+  },
+  {
+   "at_ms": 554000,
+   "type": "chat",
+   "text": "lol",
+   "actor": "viewer-1"
+  },
+  {
+   "at_ms": 554960,
+   "end_ms": 555440,
+   "type": "transcript",
+   "text": "Low"
+  },
+  {
+   "at_ms": 613000,
+   "type": "vision",
+   "text": "The streamer leans forward close to the camera with an overlay of AI model nodes and a small inset of the streamer standing in a kitchen."
+  },
+  {
+   "at_ms": 630080,
+   "end_ms": 630800,
+   "type": "transcript",
+   "text": "Oh that's a good"
+  },
+  {
+   "at_ms": 637840,
+   "end_ms": 639120,
+   "type": "transcript",
+   "text": "one Yeah, I need to get more"
+  },
+  {
+   "at_ms": 717360,
+   "end_ms": 718400,
+   "type": "transcript",
+   "text": "don't get"
+  },
+  {
+   "at_ms": 730800,
+   "end_ms": 733440,
+   "type": "transcript",
+   "text": "I don't want to do one more control."
+  },
+  {
+   "at_ms": 770560,
+   "end_ms": 776240,
+   "type": "transcript",
+   "text": "Okay, Thomas we should trace it to crack."
+  },
+  {
+   "at_ms": 777000,
+   "type": "vision",
+   "text": "The streamer is gaming on a laptop while sitting on a bed with two other people, one using a phone and a cat resting nearby, with the live stream visible in a corner showing all three."
+  },
+  {
+   "at_ms": 777840,
+   "end_ms": 779600,
+   "type": "transcript",
+   "text": "You are doing well as well."
+  },
+  {
+   "at_ms": 781920,
+   "end_ms": 782640,
+   "type": "transcript",
+   "text": "She's doing more."
+  },
+  {
+   "at_ms": 783840,
+   "end_ms": 785360,
+   "type": "transcript",
+   "text": "She's doing more so."
+  },
+  {
+   "at_ms": 801520,
+   "end_ms": 804240,
+   "type": "transcript",
+   "text": "Just take a colour and that we're looking for it."
+  },
+  {
+   "at_ms": 848480,
+   "end_ms": 849760,
+   "type": "transcript",
+   "text": "Geez, I was just done."
+  },
+  {
+   "at_ms": 851600,
+   "end_ms": 858240,
+   "type": "transcript",
+   "text": "I was just wondering, I haven't heard anything about my application and my attending stuff."
+  },
+  {
+   "at_ms": 870240,
+   "end_ms": 870800,
+   "type": "transcript",
+   "text": "There we go."
+  },
+  {
+   "at_ms": 871520,
+   "end_ms": 872640,
+   "type": "transcript",
+   "text": "Not this year."
+  },
+  {
+   "at_ms": 873040,
+   "end_ms": 874880,
+   "type": "transcript",
+   "text": "Sorry, something I heard."
+  },
+  {
+   "at_ms": 878080,
+   "end_ms": 879040,
+   "type": "transcript",
+   "text": "Dr."
+  },
+  {
+   "at_ms": 879200,
+   "end_ms": 879360,
+   "type": "transcript",
+   "text": "[person]."
+  },
+  {
+   "at_ms": 880320,
+   "end_ms": 881120,
+   "type": "transcript",
+   "text": "figure c'est clear."
+  },
+  {
+   "at_ms": 881680,
+   "end_ms": 883840,
+   "type": "transcript",
+   "text": "I didn't look up they paid me."
+  },
+  {
+   "at_ms": 884240,
+   "end_ms": 888160,
+   "type": "transcript",
+   "text": "I had basically been running on the change apartment all year."
+  },
+  {
+   "at_ms": 888400,
+   "end_ms": 889840,
+   "type": "transcript",
+   "text": "He is a dinosaur."
+  },
+  {
+   "at_ms": 909000,
+   "type": "chat",
+   "text": "What is that",
+   "actor": "viewer-3"
+  },
+  {
+   "at_ms": 909520,
+   "end_ms": 910080,
+   "type": "transcript",
+   "text": "Well, I'm not going to be able to"
+  },
+  {
+   "at_ms": 911360,
+   "end_ms": 918160,
+   "type": "transcript",
+   "text": "some mayo with chili lime or with chili sauce and now a lime."
+  },
+  {
+   "at_ms": 926560,
+   "end_ms": 927680,
+   "type": "transcript",
+   "text": "Yeah, I am."
+  },
+  {
+   "at_ms": 928160,
+   "end_ms": 928880,
+   "type": "transcript",
+   "text": "Super dog."
+  },
+  {
+   "at_ms": 940160,
+   "end_ms": 942080,
+   "type": "transcript",
+   "text": "Harbor AP and every other prize there is"
+  },
+  {
+   "at_ms": 945920,
+   "end_ms": 946400,
+   "type": "transcript",
+   "text": "a move."
+  },
+  {
+   "at_ms": 951000,
+   "type": "chat",
+   "text": "Put it in your eyes",
+   "actor": "viewer-3"
+  },
+  {
+   "at_ms": 952560,
+   "end_ms": 954400,
+   "type": "transcript",
+   "text": "Put it in your eyes."
+  },
+  {
+   "at_ms": 955040,
+   "end_ms": 956080,
+   "type": "transcript",
+   "text": "Good idea."
+  },
+  {
+   "at_ms": 997000,
+   "type": "chat",
+   "text": "Habanero sauce?",
+   "actor": "viewer-3"
+  },
+  {
+   "at_ms": 998560,
+   "end_ms": 999680,
+   "type": "transcript",
+   "text": "Have an arrow sauce."
+  },
+  {
+   "at_ms": 1001040,
+   "end_ms": 1002240,
+   "type": "transcript",
+   "text": "I know I'm just chilling."
+  },
+  {
+   "at_ms": 1002960,
+   "end_ms": 1005200,
+   "type": "transcript",
+   "text": "I taste this thing all the time."
+  },
+  {
+   "at_ms": 1011840,
+   "end_ms": 1018400,
+   "type": "transcript",
+   "text": "Sweet smiling and then and then I expect it again back to"
+  },
+  {
+   "at_ms": 1026320,
+   "end_ms": 1026960,
+   "type": "transcript",
+   "text": "I"
+  },
+  {
+   "at_ms": 1029440,
+   "end_ms": 1029520,
+   "type": "transcript",
+   "text": "right."
+  },
+  {
+   "at_ms": 1041840,
+   "end_ms": 1042640,
+   "type": "transcript",
+   "text": "God damn it."
+  },
+  {
+   "at_ms": 1043280,
+   "end_ms": 1043440,
+   "type": "transcript",
+   "text": "Bro."
+  },
+  {
+   "at_ms": 1048000,
+   "end_ms": 1049760,
+   "type": "transcript",
+   "text": "Did you order merge in 3D right?"
+  },
+  {
+   "at_ms": 1051680,
+   "end_ms": 1051920,
+   "type": "transcript",
+   "text": "Okay."
+  },
+  {
+   "at_ms": 1057440,
+   "end_ms": 1058640,
+   "type": "transcript",
+   "text": "So the game of the rolls."
+  },
+  {
+   "at_ms": 1075520,
+   "end_ms": 1076320,
+   "type": "transcript",
+   "text": "Don't you cry?"
+  },
+  {
+   "at_ms": 1102240,
+   "end_ms": 1104640,
+   "type": "transcript",
+   "text": "He actually got hit by a bunch, George!"
+  },
+  {
+   "at_ms": 1105040,
+   "end_ms": 1108240,
+   "type": "transcript",
+   "text": "Got hit by the mud now, actually, [person]!"
+  },
+  {
+   "at_ms": 1144880,
+   "end_ms": 1147360,
+   "type": "transcript",
+   "text": "Are mostly when you're not making goodly wet."
+  },
+  {
+   "at_ms": 1147680,
+   "end_ms": 1149600,
+   "type": "transcript",
+   "text": "They want the new wet too."
+  },
+  {
+   "at_ms": 1157440,
+   "end_ms": 1158000,
+   "type": "transcript",
+   "text": "Enjoy"
+  },
+  {
+   "at_ms": 1167360,
+   "end_ms": 1168160,
+   "type": "transcript",
+   "text": "Georgia's mother?"
+  },
+  {
+   "at_ms": 1168720,
+   "end_ms": 1169840,
+   "type": "transcript",
+   "text": "Of course, of course I'm sorry."
+  },
+  {
+   "at_ms": 1172400,
+   "end_ms": 1174160,
+   "type": "transcript",
+   "text": "I I well I I don't know."
+  },
+  {
+   "at_ms": 1174400,
+   "end_ms": 1175840,
+   "type": "transcript",
+   "text": "I don't mind me coming here to see you."
+  },
+  {
+   "at_ms": 1175920,
+   "end_ms": 1179680,
+   "type": "transcript",
+   "text": "I I know you have to search up under the people my Georgia."
+  },
+  {
+   "at_ms": 1187200,
+   "end_ms": 1187440,
+   "type": "transcript",
+   "text": "trouble."
+  },
+  {
+   "at_ms": 1194000,
+   "type": "chat",
+   "text": "Look at that placement",
+   "actor": "viewer-3"
+  },
+  {
+   "at_ms": 1194960,
+   "end_ms": 1196560,
+   "type": "transcript",
+   "text": "Look at that placement."
+  },
+  {
+   "at_ms": 1210160,
+   "end_ms": 1213840,
+   "type": "transcript",
+   "text": "Or do you think my voice would be fine?"
+  },
+  {
+   "at_ms": 1220400,
+   "end_ms": 1223120,
+   "type": "transcript",
+   "text": "And keep the company off George."
+  },
+  {
+   "at_ms": 1224000,
+   "type": "vision",
+   "text": "The streamer plays a coding strategy game with a chat comment on screen while preparing lime slices in the kitchen."
+  }
+ ],
+ "quiet_windows": [
+  {
+   "start_ms": 123100,
+   "end_ms": 303100
+  }
+ ],
+ "big_moments": [
+  {
+   "id": "m1",
+   "at_ms": 1102240,
+   "type": "transcript",
+   "label": "exclamation or laugh",
+   "anchors": [
+    "He actually got hit by a bunch, George!"
+   ]
+  },
+  {
+   "id": "m2",
+   "at_ms": 1105040,
+   "type": "transcript",
+   "label": "exclamation or laugh",
+   "anchors": [
+    "Got hit by the mud now, actually, John!"
+   ]
+  }
+ ]
+}
