@@ -761,12 +761,14 @@ async function _glossaryMeta() {
         + (terms.length ? `<dl class="glossary-list">${items}</dl>` : '<p>The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.</p>')
         + '<p>Every term links to its official page on the OpenVibe network. See also the <a href="https://openvibe.network/agents">OpenVibe network for agents</a> and <a href="/llms.txt">llms.txt</a>.</p>'
         + '</article>';
-    const remaining = typeof glossary.cacheTtlMs === 'function' ? glossary.cacheTtlMs(g) : CACHE_TTL_MS;
-    const cacheTtlMs = terms.length ? Math.min(CACHE_TTL_MS, Math.max(0, remaining)) : 0;
+    // Use the singleton's actual expiry, including the stale cutoff. Keep the
+    // absolute limit so rendering HTML cannot restart the glossary's clock.
+    const checkedAt = Date.now();
+    const cacheTtlMs = terms.length ? Math.min(CACHE_TTL_MS, glossary.cacheTtlMs(g)) : 0;
     return {
         title: `Glossary — ${SITE_NAME}`, description, canonicalPath: '/glossary', ogType: 'website', robots: 'index,follow',
         jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'Glossary', url: '/glossary' }])],
-        snapshot, cacheTtlMs,
+        snapshot, cacheTtlMs, cacheExpiresAt: checkedAt + cacheTtlMs,
     };
 }
 
@@ -1232,9 +1234,9 @@ const _cache = new Map(); // path (with ?page=N) -> { html, at, ttl }
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX = 500;
 function _cacheGet(key) { const e = _cache.get(key); return e && (Date.now() - e.at) < e.ttl ? e : null; }
-function _cacheSet(key, html, ttl = CACHE_TTL_MS) {
+function _cacheSet(key, html, ttl = CACHE_TTL_MS, at = Date.now()) {
     if (_cache.size >= CACHE_MAX) { const first = _cache.keys().next().value; _cache.delete(first); }
-    _cache.set(key, { html, at: Date.now(), ttl });
+    _cache.set(key, { html, at, ttl });
 }
 
 const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|glossary$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
@@ -1273,9 +1275,10 @@ async function middleware(req, res, next) {
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
     const noStore = req.liveIdentity || req.liveLocalProfile;
-    const send = (html, ttl) => {
+    const send = (html, ttl, expiresAt = Infinity) => {
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(ttl / 1000))}, must-revalidate`);
+        const remaining = Math.min(ttl, expiresAt - Date.now());
+        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
         res.set('Link', seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
@@ -1295,9 +1298,11 @@ async function middleware(req, res, next) {
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
         const html = render(meta, p);
         if (!html) return next();
-        const ttl = meta.cacheTtlMs ?? CACHE_TTL_MS;
-        if (!noStore && ttl > 0) _cacheSet(key, html, ttl);
-        return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl);
+        const now = Date.now();
+        const expiresAt = meta.cacheExpiresAt ?? Infinity;
+        const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, expiresAt - now));
+        if (!noStore && ttl > 0) _cacheSet(key, html, ttl, now);
+        return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl, expiresAt);
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);
         return next();

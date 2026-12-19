@@ -228,66 +228,83 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
         assert.strictEqual(r.headers['cache-control'], 'no-store', 'an empty glossary 200 is not cached');
     } finally { await new Promise((r) => emptyServer.close(r)); }
 
-    // The glossary page meta and middleware bound their cache TTL by the registry stale remaining time.
-    const pageGlossaryPath = require.resolve('../server/seo/glossary');
-    const savedGlossary = require.cache[pageGlossaryPath];
+    // Run the production composition: no injected glossary exports. The only
+    // substitutes are the registry response and the wall clock.
+    const glossaryPath = require.resolve('../server/seo/glossary');
+    const savedGlossary = require.cache[glossaryPath];
+    const savedDateNow = Date.now;
+    const savedFetch = globalThis.fetch;
+    const savedTermsUrl = process.env.LIVE_TERMS_URL;
     const pg = require('../server/seo/pages');
-    let globalTerms = clean;
-    let globalTtl = 60000;
-    require.cache[pageGlossaryPath] = {
-        id: pageGlossaryPath, filename: pageGlossaryPath, loaded: true,
-        exports: {
-            DEFAULT_SUMMARY,
-            get: async () => ({ version: 'v1', terms: globalTerms, at: Date.now() - 23 * 60 * 60 * 1000, fallback: false }),
-            cacheTtlMs: () => globalTtl,
-        },
-    };
+    let clock = 1_000_000;
+    let registry = 'full';
+    let pageServer;
+    const label = 'Test-only near-cutoff glossary term';
+    const request = (route) => new Promise((resolve, reject) => {
+        http.get('http://127.0.0.1:' + pageServer.address().port + route, (res) => {
+            let text = '';
+            res.on('data', (c) => { text += c; });
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
+        }).on('error', reject);
+    });
     try {
-        const cappedMeta = await pg._pageMeta('/glossary', {});
-        assert.strictEqual(cappedMeta.cacheTtlMs, 60000, 'the page meta carries the remaining stale budget');
-        globalTtl = 0;
-        const expiredMeta = await pg._pageMeta('/glossary', {});
-        assert.strictEqual(expiredMeta.cacheTtlMs, 0, 'no page cache time past the cutoff');
-        globalTtl = 60000;
-        globalTerms = [];
-        const emptyMeta = await pg._pageMeta('/glossary', {});
-        assert.strictEqual(emptyMeta.cacheTtlMs, 0, 'an empty glossary page is not cached');
-        globalTerms = clean;
+        Date.now = () => clock;
+        process.env.LIVE_TERMS_URL = 'https://registry.fixture.invalid/api/v1/terms';
+        globalThis.fetch = async (url) => {
+            assert.strictEqual(String(url), process.env.LIVE_TERMS_URL, 'only the test registry is read');
+            if (registry === 'down') throw new Error('test registry unavailable');
+            const terms = registry === 'full' ? [{ id: 'fixture-cutoff', label, summary: 'A fictional term.', url: 'https://openvibe.live/docs/fixture' }] : [];
+            return { ok: true, status: 200, json: async () => ({ version: 'fixture', terms }) };
+        };
+        delete require.cache[glossaryPath];
         pg._clearCache();
         const pageApp = express();
-        pageApp.use(pg.middleware);
-        const pageServer = await new Promise((resolve) => { const s = pageApp.listen(0, '127.0.0.1', () => resolve(s)); });
-        try {
-            const r = await new Promise((resolve, reject) => {
-                http.get(`http://127.0.0.1:${pageServer.address().port}/glossary`, (res) => {
-                    let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
-                }).on('error', reject);
-            });
-            assert.strictEqual(r.status, 200);
-            assert.match(r.headers['cache-control'] || '', /public, max-age=60\b/, 'the page Cache-Control is capped by the stale budget');
-            const realNow = Date.now;
-            let fakeNow = realNow();
-            Date.now = () => fakeNow;
-            try {
-                pg._clearCache();
-                const first2 = await new Promise((resolve, reject) => {
-                    http.get(`http://127.0.0.1:${pageServer.address().port}/glossary`, (res) => {
-                        let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
-                    }).on('error', reject);
-                });
-                assert.match(first2.headers['cache-control'] || '', /public, max-age=60\b/);
-                fakeNow += 59000;
-                const second = await new Promise((resolve, reject) => {
-                    http.get(`http://127.0.0.1:${pageServer.address().port}/glossary`, (res) => {
-                        let text = ''; res.on('data', (c) => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
-                    }).on('error', reject);
-                });
-                assert.strictEqual(second.status, 200);
-                assert.match(second.headers['cache-control'] || '', /public, max-age=1\b/, 'an SSR cache hit sends the remaining age, rounded down');
-            } finally { Date.now = realNow; }
-        } finally { await new Promise((r) => pageServer.close(r)); pg._clearCache(); }
+        require('../server/seo').register(pageApp);
+        pageServer = await new Promise((resolve) => { const s = pageApp.listen(0, '127.0.0.1', () => resolve(s)); });
+        const seed = await request('/api/glossary');
+        assert.strictEqual(seed.status, 200);
+        assert.strictEqual(JSON.parse(seed.text).terms[0].label, label);
+
+        registry = 'down';
+        clock += 24 * 60 * 60 * 1000 - 1000;
+        const oneSecond = await request('/api/glossary');
+        assert.strictEqual(oneSecond.headers['cache-control'], 'public, max-age=1');
+        const freshSsr = await request('/glossary');
+        assert.strictEqual(freshSsr.status, 200);
+        assert.match(freshSsr.text, /DefinedTermSet/);
+        assert.ok(freshSsr.text.includes(label), 'an unexpired registry term is still crawlable');
+        assert.strictEqual(freshSsr.headers['cache-control'], 'public, max-age=1, must-revalidate',
+            'fresh SSR uses the actual production singleton cutoff just like the API');
+        clock += 500;
+        const cached = await request('/glossary');
+        assert.ok(cached.text.includes(label), 'the last half second can still render the term');
+        assert.strictEqual(cached.headers['cache-control'], 'public, max-age=0, must-revalidate',
+            'the cached response rounds the remaining age down');
+        clock += 500;
+        const expired = await request('/glossary');
+        assert.strictEqual(expired.status, 200);
+        assert.ok(!expired.text.includes(label), 'the cached HTML expires at the same instant as the stale registry terms');
+        assert.ok(expired.text.includes(FALLBACK_TERMS[0].label));
+        const apiFallback = await request('/api/glossary');
+        assert.strictEqual(JSON.parse(apiFallback.text).version, null);
+
+        registry = 'empty';
+        clock += 5 * 60 * 1000; // expire the curated fallback and ask the registry again
+        const emptyAtApi = await request('/api/glossary');
+        assert.strictEqual(emptyAtApi.headers['cache-control'], 'no-store');
+        assert.deepStrictEqual(JSON.parse(emptyAtApi.text).terms, []);
+        const emptyAtSsr = await request('/glossary');
+        assert.strictEqual(emptyAtSsr.headers['cache-control'], 'public, max-age=0, must-revalidate');
+        assert.match(emptyAtSsr.text, /Try again/);
     } finally {
-        if (savedGlossary) require.cache[pageGlossaryPath] = savedGlossary; else delete require.cache[pageGlossaryPath];
+        if (pageServer) await new Promise((r) => pageServer.close(r));
+        Date.now = savedDateNow;
+        globalThis.fetch = savedFetch;
+        if (savedTermsUrl === undefined) delete process.env.LIVE_TERMS_URL;
+        else process.env.LIVE_TERMS_URL = savedTermsUrl;
+        pg._clearCache();
+        if (savedGlossary) require.cache[glossaryPath] = savedGlossary;
+        else delete require.cache[glossaryPath];
     }
     console.log('seo glossary: registry terms, DefinedTerm metadata, public API, llms/sitemap/footer and SPA wiring pass');
 })().catch((e) => { console.error(e); process.exit(1); });

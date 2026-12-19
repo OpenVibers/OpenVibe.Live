@@ -149,5 +149,6 @@ const singleton = createGlossary();
 module.exports = {
     createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS, DEFAULT_SUMMARY, SUMMARY_FIXES,
     get: () => singleton.get(), refresh: () => singleton.refresh(), register: (app) => singleton.register(app),
+    cacheTtlMs: singleton.cacheTtlMs,
     _url: DEFAULT_URL,
 };
