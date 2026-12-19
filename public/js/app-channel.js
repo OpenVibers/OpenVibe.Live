@@ -1206,6 +1206,8 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         _setupChannelMore(ch);
         _setWatchAlert(document.getElementById('ch-watch-chip-live'), ch.username);
         _setWatchAlert(document.getElementById('ch-watch-chip-offline'), ch.username);
+        _setChatHistoryLink(document.getElementById('ch-chat-history-live'), ch.username);
+        _setChatHistoryLink(document.getElementById('ch-chat-history-offline'), ch.username);
         _setChannelPresence(data, liveStreams);
 
         if (liveStreams.length > 0) {
@@ -4386,6 +4388,19 @@ function _wireAboutDrag() {
  * channel going live (the live.stream.started event, nothing polled). It reaches people where Live's own follow cannot:
  * an email, a webhook, or one of their agents woken up. Not on one's own channel.
  */
+// The channel person's public chat history on OpenVibe.Chat (plan-public-chat-1218
+// piece 5): the archive person page for this username. Shown on live and offline
+// headers alike, including to the owner.
+function _setChatHistoryLink(a, username) {
+    if (!a) return;
+    if (!username || !/^[A-Za-z0-9_]{1,32}$/.test(String(username))) { a.hidden = true; return; }
+    const origin = (typeof CHAT_APP_ORIGIN !== 'undefined' && CHAT_APP_ORIGIN) || 'https://openvibe.chat';
+    a.href = `${origin}/logs/u/${encodeURIComponent(username)}`;
+    a.title = `This person's public chat messages on OpenVibe.Chat`;
+    a.setAttribute('aria-label', `Chat history for @${username} on OpenVibe.Chat`);
+    a.hidden = false;
+}
+
 function _setWatchAlert(a, username) {
     if (!a) return;
     const own = !!(typeof currentUser !== 'undefined' && currentUser && currentUser.username === username);
