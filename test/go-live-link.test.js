@@ -4,7 +4,7 @@
  * the studio shows its address as /@name/studio, which opens the channel for anyone else (public/js/app.js), and the
  * studio's go-live card hands over the link (public/js/broadcast-studio.js celebrate).
  *
- *   node test/go-live-link.test.js
+ *   node --import ./test/helpers/pg-preload.mjs test/go-live-link.test.js
  */
 'use strict';
 const assert = require('assert');
@@ -27,19 +27,29 @@ process.env.NODE_ENV = 'test';
     require.cache[require.resolve('../server/streaming/live-global')] = { id: 'live-global', loaded: true, exports: { schedule: (id) => { scheduled.push(id); } } };
     const liveEvents = require('../server/streaming/live-events');
 
+    // Broadcast identity is durable now (streams.broadcast_id): this check runs
+    // against real rows, so a resumed part dedupes by broadcast, not by hour.
+    const db = require('../server/db/database');
+    await db.initDb();
+    await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (9, 'goosely', 'Goosely', ?)`, ['g'.repeat(32)]);
+    await db.run(`INSERT INTO managed_streams (id, user_id, slug, stream_key) OVERRIDING SYSTEM VALUE VALUES (77, 9, 'my-second-stream', ?)`, ['m'.repeat(32)]);
+    const insertStream = (id) => db.get(`INSERT INTO streams (id, user_id, managed_stream_id, title, started_at, is_live) OVERRIDING SYSTEM VALUE VALUES (?, 9, 77, 't', ov_now(), 1) RETURNING id`, [id]);
+    await insertStream(501);
+
     await check('a stream going live puts its plain link in the channel\'s chat, once', async () => {
-        liveEvents.announceGoLive({ id: 501, user_id: 9, managed_stream_id: 77, managed_stream_slug: 'my-second-stream' }, { id: 9, username: 'goosely', display_name: 'Goosely' });
-        for (let i = 0; i < 50 && !lines.length; i++) await new Promise((r) => setImmediate(r));
+        await liveEvents.announceGoLive(await db.getStreamById(501), { id: 9, username: 'goosely', display_name: 'Goosely' });
         assert.strictEqual(lines.length, 1);
         const l = lines[0];
         assert.match(l.message, /^🔴 Goosely is live\. Share the stream: https?:\/\/[^ ]+\/@goosely$/);
         assert.ok(!l.message.includes('my-second-stream'), 'never the stream\'s slug');
-        assert.deepStrictEqual([l.stream_id, l.channel_user_id, l.user_id, l.message_type, l.key], [501, 9, null, 'system', 'live:link:501']);
+        assert.deepStrictEqual([l.stream_id, l.channel_user_id, l.user_id, l.message_type, l.key], [501, 9, null, 'system', 'live:link:9:501']);
         assert.strictEqual(l.metadata.kind, 'live_link');
         assert.strictEqual(l.metadata.streamer_subject, null, 'no linked subject in the fixture: stamped null, never the sender');
-        liveEvents.announceGoLive({ id: 502, user_id: 9, managed_stream_id: 77 }, { id: 9, username: 'goosely' });
-        await new Promise((r) => setImmediate(r));
-        assert.strictEqual(lines.length, 1, 'a quick reconnect within the hour says nothing again');
+        await db.endStream(501, 'heartbeat_lost'); // the transport drops; the part resumes in a new stream row
+        await insertStream(502);
+        await liveEvents.announceGoLive(await db.getStreamById(502), { id: 9, username: 'goosely' });
+        assert.strictEqual(Number((await db.getStreamById(502)).broadcast_id), 501, 'the resumed row belongs to the first broadcast');
+        assert.strictEqual(lines.length, 1, 'a resumed part of the same broadcast says nothing again');
         assert.deepStrictEqual(scheduled, [501], 'global chat is asked once, for the first go-live only');
     });
 
