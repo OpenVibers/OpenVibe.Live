@@ -10,3 +10,4 @@ ALTER TABLE clip_ai_state ADD COLUMN IF NOT EXISTS ai_proof_plan text COLLATE "C
 ALTER TABLE clip_ai_state ADD COLUMN IF NOT EXISTS ai_proof_stamp text COLLATE "C";
 ALTER TABLE clip_ai_state ADD COLUMN IF NOT EXISTS ai_proof_object_id text COLLATE "C";
 ALTER TABLE clip_ai_state ADD COLUMN IF NOT EXISTS ai_transcript_generation bigint;
+ALTER TABLE clip_ai_state ADD COLUMN IF NOT EXISTS ai_analyzed_sha256 text COLLATE "C";

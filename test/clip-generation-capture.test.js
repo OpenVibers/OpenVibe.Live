@@ -42,6 +42,7 @@ const byVod = (id) => [...cases.values()].find((c) => c.vodId === Number(id));
 
 const translateBodies = [];
 const runUrls = [];
+const runInputs = [];
 const signedObjectCalls = [];
 let refuseNextTranslate = false;
 function answer(body) {
@@ -52,16 +53,19 @@ function answer(body) {
     }
     if (body && body.workflow === 'media.analyze') {
         runUrls.push(body.input && body.input.media_url);
+        runInputs.push(body.input || {});
         const targetId = Number(body.target && body.target.id);
         const c = byClip(targetId);
         if (c && c.holdRun) return { status: 202, body: { run: { id: `run_${targetId}`, status: 'running' } } };
         if (c && c.duringRun) { const fn = c.duringRun; c.duringRun = null; fn(c); }
+        const ingestedHash = crypto.createHash('sha256').update(Buffer.from((c && c.bytes) || 'clip-bytes-v1')).digest('hex');
+        if (c && c.flipBackAfterRun) c.bytes = 'clip-bytes-v1';
         return { status: 201, body: { run: {
             id: `run_${targetId}`, status: 'succeeded', synthetic: false,
             output: {
                 overview: { text: 'A creator explains the project. Then the stream ends.', source: 'local_model' },
                 transcript: { available: true, language: 'en', text: 'Welcome everyone.', segments: [{ start: 1.25, end: 2.8, text: 'Welcome' }, { start: 2.9, end: 4.1, text: 'everyone.' }] },
-                streams: { video: true, audio: true }, highlights: [], scenes: [], signals: {}, gaps: [], duration_seconds: 30, analyzed_seconds: 30, speech_ratio: 0.1,
+                streams: { video: true, audio: true }, highlights: [], scenes: [], signals: {}, gaps: [], duration_seconds: 30, analyzed_seconds: 30, speech_ratio: 0.1, media_sha256: ingestedHash,
             },
         } } };
     }
@@ -84,7 +88,7 @@ const aiServer = http.createServer((req, res) => {
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`).run(3, 'alice', 'alice', 'a'.repeat(32));
 
-    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10), makeCase(11)];
+    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10), makeCase(11), makeCase(12)];
     for (const c of all) {
         await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (?, 3, 'capture stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')", [c.streamId]);
         await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (?)', [c.clipId]);
@@ -148,6 +152,7 @@ const aiServer = http.createServer((req, res) => {
         assert.strictEqual(happy.source_revision, stamp0, 'happy: capture stamp equals the detail-issued stamp');
         assert.ok(signedObjectCalls.includes(all[0].objId), 'happy: byte source is the object-bound signed URL');
         assert.ok(String(runUrls[0]).includes(`/o/${all[0].objId}`), 'happy: the run reads the version-bound object URL, not the mutable clip id');
+        assert.strictEqual(runInputs[0].media_sha256, HASH_V1, 'happy: the captured content hash goes to ingest verification');
 
         // 2. Unverified clip object: no proof, unstamped, generation still lands.
         const unverified = await analyzeCase(all[1]);
@@ -315,6 +320,14 @@ const aiServer = http.createServer((req, res) => {
         const st17 = await db.getClipAiState(all[10].clipId);
         assert.strictEqual(st17.ai_transcript_generation, null, 'overview case: generation cleared with the words');
         assert.strictEqual(st17.ai_proof_attempt, null, 'overview case: proof cleared with the words');
+
+        // 18. Ingest flip-back: the bytes AI ingested were v2 (a re-cut landed
+        // before the fetch), restored to v1 before publication. Every
+        // publication-time read shows v1 again, but the ingest hash says v2 --
+        // the v2 words never carry the v1 stamp.
+        all[12].duringRun = (c) => { c.bytes = 'clip-bytes-v2'; c.flipBackAfterRun = true; };
+        const flipped = await analyzeCase(all[12]);
+        assert.ok(!('source_revision' in flipped), 'ingest case: flip-back after ingest never stamps the wrong version words');
 
         console.log('clip-generation-capture: all cases pass');
     } finally {

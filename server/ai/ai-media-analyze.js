@@ -170,11 +170,19 @@ async function captureClipProof(item, attemptNo, binding, stateRow) {
     }
     return proof;
 }
-async function clipStampBody(item, proof, objectId) {
+function planContentHash(plan) {
+    try { const h = JSON.parse(plan).clip_content_hash; return typeof h === 'string' && /^[0-9a-f]{64}$/.test(h) ? h : null; } catch { return null; }
+}
+function validAnalyzedHash(v) {
+    return typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v) ? v.toLowerCase() : null;
+}
+async function clipStampBody(item, proof, objectId, analyzedHash) {
     try {
         // The registration destination resolved separately must be the proven
-        // object itself, or the stamp stays off however fresh the reads are.
+        // object itself, and AI must have ingested exactly the captured bytes
+        // (its ingest hash, verified at ingest), or the stamp stays off.
         if (!proof || !proof.objectId || objectId !== proof.objectId) return {};
+        if (!analyzedHash || analyzedHash !== planContentHash(proof.plan)) return {};
         const clip = await media.getClip(item.id).catch(() => null);
         if (!clip) return {};
         const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null);
@@ -194,7 +202,7 @@ async function clipStampBody(item, proof, objectId) {
  * outcome may fail the analysis. The owning-app service authority for this write is
  * AI #917's pipelineTrack rule.
  */
-async function publishSourceCaptions(kind, item, segments, language, proof = null) {
+async function publishSourceCaptions(kind, item, segments, language, proof = null, analyzedHash = null) {
     if (!aiService.enabled()) return 'skip';
     const lang = String(language || '').trim();
     if (lang.toLowerCase() === 'auto' || !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang)) return 'skip';
@@ -209,7 +217,7 @@ async function publishSourceCaptions(kind, item, segments, language, proof = nul
     }
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return item && item.id != null ? 'retry' : 'skip';
-    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...(kind === 'clip' ? await clipStampBody(item, proof, objectId) : {}) }).catch(() => ({ status: 0 }));
+    const r = await aiService.postAudioRoute('/v1/audio/translate', { object_id: objectId, lang, source_lang: lang, segments: segs, ...(kind === 'clip' ? await clipStampBody(item, proof, objectId, analyzedHash) : {}) }).catch(() => ({ status: 0 }));
     const status = (r && r.status) || 0;
     if (status === 200 || status === 201 || status === 202) return 'done';
     if (status === 0 || status === 429 || status >= 500) return 'retry';
@@ -268,8 +276,8 @@ async function publishDescriptions(kind, item, lang) {
 /** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:
  *  a transient failure of either schedules the bounded retry (both re-register
  *  idempotently); a permanent skip of one does not block the other's landed state. */
-async function publishTracks(kind, item, segments, language, proof = null) {
-    const captions = await publishSourceCaptions(kind, item, segments, language, proof);
+async function publishTracks(kind, item, segments, language, proof = null, analyzedHash = null) {
+    const captions = await publishSourceCaptions(kind, item, segments, language, proof, analyzedHash);
     const lang = String(language || '').trim();
     const descriptions = await publishDescriptions(kind, item, lang).catch(() => 'skip');
     if (captions === 'retry' || descriptions === 'retry') return 'retry';
@@ -324,12 +332,13 @@ async function publishDueRetries(kind) {
         const proof = kind === 'clip' && row.ai_proof_attempt != null
             && Number(row.ai_transcript_generation) === Number(row.ai_proof_attempt)
             && row.ai_proof_plan && row.ai_proof_stamp && row.ai_proof_object_id
+            && validAnalyzedHash(row.ai_analyzed_sha256) === planContentHash(row.ai_proof_plan)
             ? { plan: row.ai_proof_plan, stamp: row.ai_proof_stamp, objectId: row.ai_proof_object_id }
             : null;
         // Empty stored speech skips only the captions registration (22:21): descriptions
         // still owe their attempt on the same bounded retry.
         const tracksOutcome = Array.isArray(segments) && segments.length
-            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang, proof)
+            ? await publishTracks(kind, dueItem, segments, row.caption_publish_lang, proof, validAnalyzedHash(row.ai_analyzed_sha256))
             : await publishDescriptions(kind, dueItem, row.caption_publish_lang).catch(() => 'retry');
         // Descriptions were never even attempted without the full Media view (21:53): a
         // captions success this round must not clear the owed retry.
@@ -379,7 +388,11 @@ async function analyze(kind, item) {
         if (kind === 'clip') genProof = await captureClipProof(item, attemptNo, src.binding, state);
         // The channel's language (C11): AI hears a Japanese recording as Japanese.
         const language = await require('./transcribe').speechLanguage(item.user_id, { local: false });
-        const run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false }, {
+        // Ingest verification (#692): AI downloads and hashes the bytes before
+        // reading them when media_sha256 is supplied, and reports the hash it
+        // actually ingested -- the only proof of what the transcript came from.
+        const expectIngestHash = kind === 'clip' && genProof ? planContentHash(genProof.plan) : null;
+        const run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false, ...(expectIngestHash ? { media_sha256: expectIngestHash } : {}) }, {
             target: { service: 'live', type: kind, id: String(item.id) },
             attribution: aiService.ownerRef(item.user_id),
             idempotencyKey: `live.media.analyze:${kind}:${item.id}:${attemptNo}`,
@@ -399,6 +412,7 @@ async function analyze(kind, item) {
         // The state setters derive ai_overview_short and store segments in the
         // existing [{start,end,text}] JSON format. AI signals/highlights have no
         // corresponding state columns; keep all other Live state untouched.
+        const analyzedHash = kind === 'clip' ? validAnalyzedHash(out.media_sha256) : null;
         const overview = out.overview.text.trim();
         const segments = out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text }));
         // An overview Live already has (a model's, or a person's edit) is kept: AI's fills only a missing one.
@@ -418,14 +432,14 @@ async function analyze(kind, item) {
                 else {
                     // Transcript + provenance in ONE attempt-guarded write: if a
                     // newer attempt owns the row by now, store nothing (superseded).
-                    const stored = await db.setClipTranscriptWithProof(item.id, out.transcript.text || ' ', segments, attemptNo, genProof);
+                    const stored = await db.setClipTranscriptWithProof(item.id, out.transcript.text || ' ', segments, attemptNo, genProof, analyzedHash);
                     if (!stored || Number(stored.changes) !== 1) return null;
                 }
             }
             // Tracks publish whenever the transcript landed (22:21): captions skip on empty
             // speech internally, but descriptions still owe their attempt -- gating on
             // hasSpeech used to lose the descriptions retry entirely on a silent replay.
-            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language, genProof);
+            const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language, genProof, analyzedHash);
             await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
             if (kind === 'clip' && publishOutcome !== 'retry') clipGenerations.delete(clipGenerationKey(item.id, attemptNo));
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
