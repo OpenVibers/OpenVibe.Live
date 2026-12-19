@@ -116,6 +116,34 @@ const path = require('path');
         assert.strictEqual(broadcasts().at(-1).repeat, true, 're-announce of the same row is a repeat');
         assert.strictEqual(sent.length, sentBefore, 're-announce posts no second chat line');
 
+        // A concurrent caller can hold a snapshot from before the winning claim. It should refresh
+        // the player but never send another toast or chat line, even if the existence read fails.
+        const stale = { ...(await rowOf(A8)), broadcast_announced_at: null };
+        assert.strictEqual(await db.claimBroadcastAnnounce(A8), undefined, 'the announcement is already claimed');
+        await liveEvents.announceGoLive(stale, sam);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'an existing claimed row still counts as a repeat');
+        const getStreamById = db.getStreamById;
+        let interruptedReads = 0;
+        try {
+            db.getStreamById = async (id) => {
+                if (id !== A8) return getStreamById(id);
+                interruptedReads++;
+                throw new Error('fixture: temporary DB read failure');
+            };
+            await liveEvents.announceGoLive(stale, sam);
+        } finally { db.getStreamById = getStreamById; }
+        assert.strictEqual(interruptedReads, 1, 'the failed read followed the losing claim');
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'an unavailable row check still refreshes the player as a repeat');
+        assert.strictEqual(sent.length, sentBefore, 'the unavailable row check does not post a second chat line');
+
+        // A missing row is different from an unavailable existence check: keep the old sparse-snapshot fallback.
+        const missingId = 900001;
+        assert.strictEqual(await rowOf(missingId), undefined);
+        await liveEvents.announceGoLive({ id: missingId }, sam);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'a confirmed missing row still announces normally');
+        assert.strictEqual(sent.length, sentBefore + 1);
+        assert.strictEqual(sent.at(-1).key, `live:link:8:${missingId}`);
+
         // 9. End clicked after a transport drop: deliberate_end persists even
         // though end_reason stays heartbeat_lost; the next start is fresh.
         const D8 = await mkSlot(slot1);

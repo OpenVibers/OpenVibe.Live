@@ -79,11 +79,12 @@ async function resolveAndAnnounce(stream, streamer) {
     if (!alreadyAnnounced) {
         try {
             if (!(await db.claimBroadcastAnnounce(stream.id))) {
-                // No row claimed: already announced when the stream row exists;
-                // a missing row (minimal snapshots) announces normally.
-                alreadyAnnounced = !!(await db.getStreamById(stream.id).catch(() => null));
+                // A lost claim is a repeat unless the lookup confirms there's no row
+                // (minimal snapshots). A read failure doesn't undo the losing claim.
+                alreadyAnnounced = true;
+                alreadyAnnounced = !!(await db.getStreamById(stream.id));
             }
-        } catch { /* fall back to id-only repeat */ }
+        } catch { /* preserve the claim result, or use id-only repeat if the claim threw */ }
     }
     const repeat = alreadyAnnounced || broadcastId !== stream.id;
     const now = Date.now();
