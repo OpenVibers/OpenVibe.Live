@@ -65,13 +65,32 @@ console.warn = () => {};
     assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`, `s:${afterDrop}`), 'desktop', 'a newer broadcast-key device wins over an older legacy row');
     await raw.prepare('DELETE FROM broadcast_device_state WHERE broadcast_key = ?').run(`s:${beforeDrop}`);
     assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`, `s:${afterDrop}`), 'phone', 'a missing broadcast-key row falls back to the stream-row legacy device');
+    // A later resumed part in the same chain also sees the middle part's legacy row-keyed device.
+    await db.endStream(afterDrop, 'heartbeat_lost');
+    const third = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: resumedSlot, title: 'Second resume', protocol: 'webrtc' })).lastInsertRowid);
+    const thirdRow = await db.getStreamById(third);
+    const thirdDurable = await db.resolveStreamBroadcastId(thirdRow);
+    assert.strictEqual(thirdDurable, beforeDrop, 'the next resumed part keeps the same durable broadcast');
+    assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`, `s:${third}`), 'phone', 'a middle resumed legacy part keeps its saved device across the chain');
+    // The active ownership check and device write are one atomic operation; ended or foreign callers cannot take the baseline.
+    assert.strictEqual(await db.isActiveBroadcastPart(third, userId), true, 'the live resumed part is the active owner');
+    assert.strictEqual(await db.setBroadcastDeviceIfActive(third, userId, `s:${beforeDrop}`, 'tablet'), true, 'the active part writes its baseline');
+    assert.strictEqual(await db.setBroadcastDeviceIfActive(beforeDrop, userId, `s:${beforeDrop}`, 'desktop'), false, 'an ended part cannot write the successor baseline');
+    assert.strictEqual(await db.setBroadcastDeviceIfActive(third, userId + 1, `s:${beforeDrop}`, 'desktop'), false, 'another user cannot write the active part baseline');
+    assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`), 'tablet', 'the active baseline is preserved');
+    await db.endStream(third, 'heartbeat_lost');
+    assert.strictEqual(await db.setBroadcastDeviceIfActive(third, userId, `s:${beforeDrop}`, 'desktop'), false, 'an ended part cannot write the shared baseline after ending');
+    assert.strictEqual(await db.isActiveBroadcastPart(third, userId), false, 'an ended part cannot claim a quota bucket');
+    assert.strictEqual(await db.getBroadcastDevice(`s:${beforeDrop}`), 'tablet', 'the saved successor baseline survives the ended part');
     const routes = require('fs').readFileSync(require('path').join(__dirname, '../server/streaming/routes.js'), 'utf8');
-    assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.setBroadcastDevice\(broadcastKey, device\)/.test(routes), 'the broadcast-device route persists by the resolved broadcast key');
+    assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.setBroadcastDeviceIfActive\(stream\.id, stream\.user_id, broadcastKey, device\)/.test(routes), 'the broadcast-device route checks ownership and persists in one atomic write');
     assert.ok(/attachBroadcastDevice\(stream\)/.test(routes), 'stream responses attach the remembered device for the owner');
     assert.ok(/getBroadcastDevice\(key \|\| legacyKey, key \? legacyKey : null\)/.test(routes), 'device reads preserve the legacy stream-row device beside the broadcast key');
-    assert.ok(/if \(!await activeBroadcastPart\(stream\)\) return res\.status\(409\)/.test(routes), 'writes check the active part before writing state or claiming a bucket');
-    assert.ok(/resolveStreamBroadcastId\(stream\)/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
-    assert.ok(/broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes), 'rate limits use the resolved broadcast key after the active check');
+    assert.ok(/db\.setBroadcastDeviceIfActive\(stream\.id, stream\.user_id, broadcastKey, event\.device\)/.test(routes), 'device events write state only when the stream is still the active part');
+    assert.ok(/db\.isActiveBroadcastPart\(stream\.id, stream\.user_id\)/.test(routes), 'other events check active ownership atomically before claiming a bucket');
+    assert.ok(/broadcastKeyFor\(stream, \{ onlyCurrent: true \}\)/.test(routes), 'write routes resolve the broadcast identity only while the part is current');
+    assert.ok(/resolveStreamBroadcastId\(stream/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
+    assert.ok(/broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes) && !/activeBroadcastPart\(stream\)/.test(routes), 'rate limits use the resolved broadcast key after one atomic active check');
     console.log('broadcast-device-state: device state is keyed per broadcast (durable chain), never shared across shows on one slot');
     try { await db.close(); } catch { /* */ }
     process.exit(0);

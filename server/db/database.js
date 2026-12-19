@@ -1733,13 +1733,22 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
     );
 }
 
-/** The last device class recorded for a logical broadcast (Task AA); the legacy row-keyed device is read beside it. */
+/** The last device class recorded for a logical broadcast (Task AA); every legacy row-keyed part of the chain is read beside it. */
 async function getBroadcastDevice(broadcastKey, legacyKey = null) {
-    const keys = [...new Set([broadcastKey, legacyKey].filter(Boolean).map(String))];
-    if (!keys.length) return null;
+    const keys = new Set([broadcastKey, legacyKey].filter(Boolean).map(String));
+    const root = /^s:(\d+)$/.exec(String(broadcastKey || ''));
+    if (root) {
+        const id = Number(root[1]);
+        if (Number.isSafeInteger(id) && id > 0) {
+            const rows = await all('SELECT id FROM streams WHERE id = ? OR broadcast_id = ?', [id, id]);
+            for (const row of rows || []) keys.add(`s:${Number(row.id)}`);
+        }
+    }
+    if (!keys.size) return null;
+    const list = [...keys];
     const rows = await all(`SELECT device FROM broadcast_device_state
-        WHERE broadcast_key IN (${keys.map(() => '?').join(', ')})
-        ORDER BY updated_at DESC, CASE WHEN broadcast_key = ? THEN 0 ELSE 1 END`, [...keys, keys[0]]);
+        WHERE broadcast_key IN (${list.map(() => '?').join(', ')})
+        ORDER BY updated_at DESC, CASE WHEN broadcast_key = ? THEN 0 ELSE 1 END`, [...list, String(broadcastKey || legacyKey || '')]);
     const valid = (rows || []).find((row) => row && ['desktop', 'phone', 'tablet'].includes(row.device));
     return valid ? valid.device : null;
 }
@@ -1748,6 +1757,25 @@ async function setBroadcastDevice(broadcastKey, device) {
     await run(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at) VALUES (?, ?, ov_now())
         ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()`, [String(broadcastKey), device]);
     return true;
+}
+/** Atomic active-part ownership + device write: an ended/superseded part cannot overwrite the successor's baseline. */
+async function setBroadcastDeviceIfActive(streamId, userId, broadcastKey, device) {
+    if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
+    const id = Number(streamId), uid = Number(userId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0) return false;
+    const row = await get(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at)
+        SELECT ?, ?, ov_now()
+        WHERE EXISTS (SELECT 1 FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE})
+        ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()
+        RETURNING broadcast_key`, [String(broadcastKey), device, id, uid]);
+    return !!row;
+}
+/** Atomic active-part ownership read for event quota claims (same current-part rule as writes). */
+async function isActiveBroadcastPart(streamId, userId) {
+    const id = Number(streamId), uid = Number(userId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0) return false;
+    const row = await get(`SELECT s.id FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE}`, [id, uid]);
+    return !!row;
 }
 
 async function countManagedStreamsByUser(userId) {
@@ -4373,7 +4401,7 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
-    getBroadcastDevice, setBroadcastDevice,
+    getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
