@@ -740,8 +740,10 @@ async function _homeMeta() {
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
 async function _glossaryMeta() {
-    const g = await require('./glossary').get();
+    const glossary = require('./glossary');
+    const g = await glossary.get();
     const terms = Array.isArray(g && g.terms) ? g.terms : [];
+    const fallbackSummary = glossary.DEFAULT_SUMMARY || 'Official page on the OpenVibe network.';
     const b = baseUrl();
     const description = 'OpenVibe.Live glossary: the OpenVibe sites, tools and streaming terms linked across the network, each with a plain summary and its official page.';
     const ld = {
@@ -749,11 +751,11 @@ async function _glossaryMeta() {
         name: 'OpenVibe.Live glossary', url: `${b}/glossary`, description,
         ...(terms.length ? { hasDefinedTerm: terms.map((t) => ({
             '@type': 'DefinedTerm', '@id': `${b}/glossary#${encodeURIComponent(t.id)}`, name: clean(t.label, 120),
-            description: clean(t.summary || t.label, 240), url: t.url, ...(t.sameAs ? { sameAs: t.sameAs } : {}),
+            description: clean(t.summary || fallbackSummary, 240), url: t.url, ...(t.sameAs ? { sameAs: t.sameAs } : {}),
         })) } : {}),
     };
     const items = terms.map((t) => `<div class="glossary-term"><dt><a href="${esc(t.url)}" rel="noopener">${esc(t.label)}</a></dt>`
-        + (t.summary ? `<dd>${esc(t.summary)}</dd>` : '') + '</div>').join('');
+        + `<dd>${esc(t.summary || fallbackSummary)}</dd></div>`).join('');
     const snapshot = `<article class="glossary-page"><h1>OpenVibe.Live glossary</h1>`
         + `<p>${esc(description)}</p>`
         + (terms.length ? `<dl class="glossary-list">${items}</dl>` : '<p>The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.</p>')

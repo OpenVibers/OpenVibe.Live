@@ -7,7 +7,8 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const express = require('express');
-const { createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS } = require('../server/seo/glossary');
+const vm = require('vm');
+const { createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS, DEFAULT_SUMMARY } = require('../server/seo/glossary');
 
 const PAYLOAD = {
     version: 'v1',
@@ -31,6 +32,12 @@ assert.strictEqual(isLiveTerm(PAYLOAD.terms[6]), false, 'no userinfo in a term U
 const clean = cleanTerms(PAYLOAD);
 assert.deepStrictEqual(clean.map((t) => t.id), ['site:live', 'whip'], 'safe Live terms only, deduped and ordered');
 assert.strictEqual(clean.find((t) => t.id === 'whip').sameAs, 'https://www.wikidata.org/wiki/Q1');
+const noSummary = cleanTerms({ terms: [{ id: 'no-summary', label: 'No summary', url: 'https://openvibe.live/docs/x', summary: '' }] });
+assert.strictEqual(noSummary[0].summary, DEFAULT_SUMMARY, 'a term without a summary gets a plain definition');
+const fixedSummary = cleanTerms({ terms: [{ id: 'vods-clips', label: 'VODs and clips', url: 'https://openvibe.live/docs/vods-and-clips', summary: 'Recordings and clips of every stream' }] });
+assert.ok(!/every stream/i.test(fixedSummary[0].summary) && /JSMPEG streams are not recorded/.test(fixedSummary[0].summary), 'the registry claim that every stream is recorded is corrected');
+const fallbackVods = FALLBACK_TERMS.find((t) => t.id === 'vods-clips');
+assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not recorded/.test(fallbackVods.summary), 'the fallback does not say every stream is recorded');
 
 (async () => {
     // The registry client caches by TTL and falls back to the curated Live terms if Network is down.
@@ -58,6 +65,23 @@ assert.strictEqual(clean.find((t) => t.id === 'whip').sameAs, 'https://www.wikid
     assert.strictEqual(downCalls, 2, 'after a failed retry the fallback is served without hammering Network');
     const malformed = createGlossary({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ nope: true }) }), termsUrl: 'https://openvibe.network/api/v1/terms' });
     assert.strictEqual((await malformed.get()).fallback, true, 'a malformed registry answer falls back instead of throwing');
+
+    // A failed retry may back off for the TTL, but it must not serve stale registry terms past 24 hours.
+    let staleNow = 1000, staleCalls = 0, staleDown = false;
+    const stale = createGlossary({
+        fetchImpl: async () => { staleCalls++; if (staleDown) throw new Error('down'); return { ok: true, status: 200, json: async () => PAYLOAD }; },
+        termsUrl: 'https://openvibe.network/api/v1/terms', now: () => staleNow,
+    });
+    await stale.get();
+    staleNow += 23 * 60 * 60 * 1000 + 59 * 60 * 1000;
+    staleDown = true;
+    const lastGood = await stale.get();
+    assert.strictEqual(lastGood.fallback, false);
+    assert.strictEqual(staleCalls, 2, 'the failed retry sets a backoff');
+    staleNow += 2 * 60 * 1000; // 24h 1m since the last good answer, inside the failed retry's TTL
+    const expired = await stale.get();
+    assert.strictEqual(staleCalls, 3, 'the stale limit is enforced even while the retry backoff runs');
+    assert.strictEqual(expired.fallback, true, 'past 24 hours the stale registry terms are replaced by the fallback');
 
     // The public API route returns the cached Live terms.
     const app = express();
@@ -117,5 +141,38 @@ assert.strictEqual(clean.find((t) => t.id === 'whip').sameAs, 'https://www.wikid
     assert.ok(fragment.includes('id="glossary-list"') && fragment.includes('glossary-page'), 'the glossary fragment has its list target');
     const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'glossary.css'), 'utf8');
     assert.ok(css.includes('.glossary-list') && css.includes('@media (max-width: 480px)'), 'the glossary stylesheet lays out cards and phones');
+    assert.ok(css.includes('minmax(min(260px, 100%), 1fr)') && css.includes('overflow-wrap: anywhere') && css.includes('min-width: 0'), 'long terms wrap and cannot overflow the page');
+
+    // The client retries after failed visits, keeps a successful load cached, and gives summary-less terms a definition.
+    const makeNode = (tag) => ({
+        tagName: tag, className: '', textContent: '', dataset: {}, children: [],
+        appendChild(child) { this.children.push(child); return child; },
+        replaceChildren(...nodes) { this.children = nodes; },
+    });
+    const host = makeNode('div'); host.id = 'glossary-list';
+    const document = { getElementById: (id) => (id === 'glossary-list' ? host : null), createElement: makeNode };
+    const window = {};
+    let fetches = 0;
+    let reply = async () => { throw new Error('offline'); };
+    vm.runInNewContext(client, { window, document, fetch: () => { fetches++; return reply(); }, Promise, Array, String, Error });
+    await window.loadGlossaryPage();
+    assert.strictEqual(fetches, 1);
+    assert.notStrictEqual(host.dataset.loaded, '1', 'a failed visit is not marked loaded');
+    assert.notStrictEqual(host.dataset.loading, '1');
+    reply = async () => ({ ok: false, status: 503 });
+    await window.loadGlossaryPage();
+    assert.strictEqual(fetches, 2, 'an HTTP failure also retries on the next SPA visit');
+    assert.notStrictEqual(host.dataset.loaded, '1');
+    reply = async () => ({ ok: true, json: async () => ({ terms: [{ label: 'No summary term', url: 'https://openvibe.live/docs/x', summary: '' }] }) });
+    await window.loadGlossaryPage();
+    assert.strictEqual(fetches, 3);
+    assert.strictEqual(host.dataset.loaded, '1');
+    const dl = host.children.find((c) => c.tagName === 'dl');
+    assert.ok(dl && dl.children.length === 1, 'the term is rendered in a definition list');
+    const card = dl.children[0];
+    const dd = card.children.find((c) => c.tagName === 'dd');
+    assert.ok(dd && dd.textContent.length > 0, 'a term without a summary still has a definition');
+    await window.loadGlossaryPage();
+    assert.strictEqual(fetches, 3, 'a successful load stays cached for the page lifetime');
     console.log('seo glossary: registry terms, DefinedTerm metadata, public API, llms/sitemap/footer and SPA wiring pass');
 })().catch((e) => { console.error(e); process.exit(1); });

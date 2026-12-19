@@ -11,6 +11,10 @@ const DEFAULT_URL = () => `${String(config.openvibeToolsUrl || process.env.OV_NE
 const TTL_MS = 5 * 60 * 1000;
 const STALE_MS = 24 * 60 * 60 * 1000;
 const TIMEOUT_MS = 4000;
+const DEFAULT_SUMMARY = 'Official page on the OpenVibe network.';
+const SUMMARY_FIXES = {
+    'vods-clips': 'Recordings and clips of recorded streams (browser, WHIP and RTMP; JSMPEG streams are not recorded).',
+};
 
 // The Live terms the registry curates; shown only if Network cannot be reached and nothing is cached yet.
 const FALLBACK_TERMS = [
@@ -20,7 +24,7 @@ const FALLBACK_TERMS = [
     { id: 'agent-streams', label: 'agent streams', url: 'https://openvibe.live/docs/agent-streams', summary: 'Live streams an AI agent runs for a person.', site: 'live', kind: 'page' },
     { id: 'rundown', label: 'The Rundown', url: 'https://openvibe.live/docs/rundown', summary: 'What streamers talked about, written up from their speech.', site: 'live', kind: 'page' },
     { id: 'restreaming', label: 'restreaming', url: 'https://openvibe.live/docs/restreaming', summary: 'Go live once and stream everywhere.', site: 'live', kind: 'page' },
-    { id: 'vods-clips', label: 'VODs and clips', url: 'https://openvibe.live/docs/vods-and-clips', summary: 'Recordings and clips of every stream.', site: 'live', kind: 'page' },
+    { id: 'vods-clips', label: 'VODs and clips', url: 'https://openvibe.live/docs/vods-and-clips', summary: SUMMARY_FIXES['vods-clips'], site: 'live', kind: 'page' },
     { id: 'api-tokens', label: 'API tokens', url: 'https://openvibe.live/docs/api-tokens', summary: 'Tokens for bots and integrations.', site: 'live', kind: 'page' },
 ];
 
@@ -49,7 +53,7 @@ function cleanTerms(payload) {
         const label = cleanText(t.label, 120);
         if (!id || !label || url.length > 500 || seen.has(id) || seen.has(url)) continue;
         seen.add(id); seen.add(url);
-        const summary = cleanText(t.summary, 240);
+        const summary = SUMMARY_FIXES[id] || cleanText(t.summary, 240) || DEFAULT_SUMMARY;
         const item = { id, label, url, summary, site: cleanText(t.site, 40), kind: cleanText(t.kind, 40) };
         if (typeof t.sameAs === 'string') {
             try {
@@ -84,7 +88,13 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
         }
     }
 
-    const fresh = () => cached && (now() - cached.at < ttlMs || (cached.retryAt && now() < cached.retryAt));
+    const fresh = () => {
+        if (!cached) return false;
+        const age = now() - cached.at;
+        if (cached.fallback) return age < ttlMs || (cached.retryAt && now() < cached.retryAt);
+        // A failed retry may back off for the TTL, but stale registry terms never outlive the 24h stale limit.
+        return age < ttlMs || (age < staleMs && cached.retryAt && now() < cached.retryAt);
+    };
 
     async function refresh() {
         if (pending) return pending;
@@ -123,7 +133,7 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
 
 const singleton = createGlossary();
 module.exports = {
-    createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS,
+    createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS, DEFAULT_SUMMARY, SUMMARY_FIXES,
     get: () => singleton.get(), refresh: () => singleton.refresh(), register: (app) => singleton.register(app),
     _url: DEFAULT_URL,
 };

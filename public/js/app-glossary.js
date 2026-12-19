@@ -1,6 +1,7 @@
 /* /glossary (plan-link-graph-1218 piece 7): the client view of the network term registry's Live terms. */
 (function () {
     'use strict';
+    var FALLBACK_DEFINITION = 'Official page on the OpenVibe network.';
     function el(tag, cls, text) {
         const node = document.createElement(tag);
         if (cls) node.className = cls;
@@ -26,7 +27,7 @@
             a.rel = 'noopener';
             dt.appendChild(a);
             card.appendChild(dt);
-            if (t.summary) card.appendChild(el('dd', null, String(t.summary)));
+            card.appendChild(el('dd', null, String(t.summary || FALLBACK_DEFINITION)));
             dl.appendChild(card);
         }
         if (dl.children.length) host.appendChild(dl);
@@ -35,16 +36,23 @@
     async function loadGlossaryPage() {
         const host = document.getElementById('glossary-list');
         if (!host) return;
-        if (host.dataset.loaded === '1') return;
-        host.dataset.loaded = '1';
+        if (host.dataset.loaded === '1' || host.dataset.loading === '1') return;
+        host.dataset.loading = '1';
         host.replaceChildren(el('p', 'glossary-empty', 'Loading glossary…'));
         try {
             const res = await fetch('/api/glossary', { headers: { Accept: 'application/json' } });
-            const data = res.ok ? await res.json() : null;
-            render(data && data.terms);
+            if (!res || !res.ok) throw new Error('glossary unavailable');
+            const data = await res.json();
+            if (!data || !Array.isArray(data.terms)) throw new Error('glossary malformed');
+            render(data.terms);
+            host.dataset.loaded = '1';
         } catch {
+            // A failed visit must stay retryable from the SPA (no reload needed).
+            delete host.dataset.loaded;
             host.replaceChildren();
             host.appendChild(el('p', 'glossary-empty', 'The glossary could not be loaded right now. Read the network terms on openvibe.network.'));
+        } finally {
+            delete host.dataset.loading;
         }
     }
     window.loadGlossaryPage = loadGlossaryPage;
