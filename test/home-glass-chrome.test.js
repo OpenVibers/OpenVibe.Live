@@ -77,7 +77,7 @@ const server = http.createServer((req, res) => {
         count: 1, next_in_ms: 60000,
     }));
     if (request.pathname === '/api/home/featured/chat') return send('application/json', JSON.stringify({
-        available: true, messages: [{ id: 1, username: 'viewer', display_name: 'Viewer', message: 'Good evening' }],
+        stream_id: 44, live: true, available: true, messages: [{ id: 1, username: 'viewer', display_name: 'Viewer', color: '#808080', message: 'Good evening' }],
     }));
     if (request.pathname === '/css/features/home.core.css') {
         const text = fs.readFileSync(path.join(src, 'public/css/features/home.css'), 'utf8');
@@ -92,16 +92,19 @@ const server = http.createServer((req, res) => {
     res.statusCode = 404; res.end();
 });
 
-function samples() {
-    const style = sel => getComputedStyle(document.querySelector(sel));
+function samples(featuredTheme) {
     const find = (sel, text, behind) => {
         const e = document.querySelector(sel);
-        if (!e) return null;
-        const s = getComputedStyle(e), ink = (text ? style(text) : s).color;
+        const label = text ? e?.querySelector(text) : e;
+        // The shared feed and featured chat are populated independently after navigation.
+        if (!e || !label) return null;
+        const s = getComputedStyle(e), ink = getComputedStyle(label).color;
         const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        ctx.fillStyle = behind;
-        ctx.fillRect(0, 0, 1, 1);
+        for (const layer of [].concat(behind)) {
+            ctx.fillStyle = layer;
+            ctx.fillRect(0, 0, 1, 1);
+        }
         ctx.fillStyle = s.backgroundColor;
         ctx.fillRect(0, 0, 1, 1);
         const background = ctx.getImageData(0, 0, 1, 1).data.slice(0, 3);
@@ -115,13 +118,30 @@ function samples() {
     };
     const t = getComputedStyle(document.documentElement);
     const bg = t.getPropertyValue('--bg-tertiary').trim();
+    let chatBg = t.getPropertyValue('--bg-card').trim();
+    const card = document.querySelector('#home-featured .hf');
+    if (featuredTheme && card) {
+        const [body, bg, primary, secondary] = featuredTheme;
+        for (const [name, color] of Object.entries({ '--bg-primary': body, '--bg-card': bg, '--text-primary': primary, '--text-secondary': secondary })) {
+            card.style.setProperty(name, color);
+        }
+        window.dispatchEvent(new Event('ov:theme'));
+        chatBg = [body, getComputedStyle(card).backgroundColor];
+    }
+    const unrelated = document.querySelector('#unrelated');
+    const nested = document.querySelector('#shared-glimpse .ovfd-post > .ovfd-card');
+    // Site-owned Shared cards lift their title into the header; older renders keep it in the body.
+    const shared = find('#shared-glimpse .ovfd-post', '.ovfd-title', bg) ||
+        find('#shared-glimpse .ovfd-post', '.ovfd-who > b', bg);
     return {
         stat: find('.hero-stat', '.hero-stat-label', bg),
         legacy: find('.home-fg-card', '.home-fg-text', bg),
-        shared: find('#shared-glimpse .ovfd-post', '.ovfd-title', bg),
-        chat: find('.hf-livechat', '.hf-lc-head', t.getPropertyValue('--bg-card').trim()),
-        unrelated: style('#unrelated').backdropFilter,
-        nested: document.querySelector('.ovfd-post > .ovfd-card') ? style('.ovfd-post > .ovfd-card').backdropFilter : null,
+        shared,
+        chat: find('.hf-livechat', '.hf-lc-head', chatBg),
+        chatName: find('.hf-livechat', '.hf-chat-name', chatBg),
+        chatInitial: find('.hf-chat-dot', null, chatBg),
+        unrelated: unrelated ? getComputedStyle(unrelated).backdropFilter : null,
+        nested: nested ? getComputedStyle(nested).backdropFilter : null,
         overflow: document.documentElement.scrollWidth > innerWidth,
     };
 }
@@ -133,8 +153,9 @@ function samples() {
     let browser;
     try {
         browser = await h.launch({ args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
-        const read = page => page.evaluate('(' + samples.toString() + ')()');
-        const hasAll = s => s.stat && s.legacy && s.shared && s.chat;
+        const read = (page, theme = null) => page.evaluate('(' + samples.toString() + ')(' + JSON.stringify(theme) + ')');
+        const hasAll = s => s.stat && s.legacy && s.shared && s.chat &&
+            s.chatName && s.chatInitial && s.unrelated !== null && s.nested !== null;
         for (const before of baseline ? [true, false] : [false]) {
             for (const width of [390, 1280]) for (const theme of ['light', 'dark']) {
                 const context = await browser.newContext();
@@ -143,7 +164,7 @@ function samples() {
                     const baseUrl = url + '/?theme=' + theme + (before ? '&before=1' : '');
                     await page.goto(baseUrl, { maxMs: 8000 });
                     let measured;
-                    await h.eventually(async () => { measured = await read(page); assert.ok(hasAll(measured)); }, { timeout: 5000 });
+                    await h.eventually(async () => { measured = await read(page); assert.ok(hasAll(measured), 'waiting for glass fixture: ' + JSON.stringify(measured)); }, { timeout: 5000 });
                     if (!before) {
                         assert.equal(measured.overflow, false);
                         for (const key of ['stat', 'legacy', 'shared', 'chat']) {
@@ -153,6 +174,8 @@ function samples() {
                             assert.notEqual(s.shadow, 'none');
                             assert.ok(s.contrast >= 4.5, key + ' contrast ' + s.contrast);
                         }
+                        assert.ok(measured.chatName.contrast >= 4.5, 'chat name contrast ' + measured.chatName.contrast);
+                        assert.ok(measured.chatInitial.contrast >= 4.5, 'chat initial contrast ' + measured.chatInitial.contrast);
                         assert.equal(measured.unrelated, 'none');
                         assert.equal(measured.nested, 'none', 'a Shared post does not blur both layers');
                     }
@@ -175,9 +198,19 @@ function samples() {
                         }
                         await page.goto(baseUrl + '&core=1', { maxMs: 8000 });
                         await h.eventually(async () => {
-                            const core = await read(page); assert.ok(hasAll(core));
+                            const core = await read(page); assert.ok(hasAll(core), 'waiting for first-paint glass fixture: ' + JSON.stringify(core));
                             for (const key of ['stat','legacy','shared','chat']) assert.match(core[key].filter, /blur\(14px\)/);
                         }, { timeout: 5000 });
+                    }
+                    if (!before && theme === 'dark') {
+                        // The real home test swaps the card's ink immediately without a poll. Recheck
+                        // those same light/dark overrides against glass, without booting any services.
+                        for (const palette of [['#fff', '#f1f5f9', '#172033', '#374151'], ['#0d1320', '#172033', '#f1f5f9', '#cbd5e1']]) {
+                            const swapped = await read(page, palette);
+                            assert.ok(swapped.chatName?.contrast >= 4.5, width + ' themed chat name contrast ' + swapped.chatName?.contrast);
+                            assert.ok(swapped.chatInitial?.contrast >= 4.5, width + ' themed chat initial contrast ' + swapped.chatInitial?.contrast);
+                            console.log('chat theme swap', width, palette[0], swapped.chatName.contrast, swapped.chatInitial.contrast);
+                        }
                     }
                 } finally { await context.dispose(); }
             }
