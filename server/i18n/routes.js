@@ -2,6 +2,10 @@
  * i18n/routes.js — on-demand translation for viewers (mounted at /api/i18n).
  *
  *   POST /api/i18n/translate { text, to }  → { from, to, text }   (text null when nothing to do)
+ *   POST /api/i18n/speak { text, to, voice? } → { from, to, text, same, voice, engine, mime, audio }
+ *     Voice translation (media brain item 162): the line is translated like /translate, then
+ *     spoken with the site's TTS voices (tts-engine). Same language skips the translation; no TTS
+ *     is ever a fake clip — when translation or speech is off the answer is 503.
  *
  * The chat auto-translation (server/i18n/translate.js) covers the two automatic directions
  * (foreign → English for everyone, English → the streamer's language). This route is the
@@ -66,6 +70,45 @@ router.post('/translate-batch', optionalAuth, async (req, res) => {
         res.json({ to, to_name: i18n.langName(to), results });
     } catch {
         res.status(500).json({ error: 'Translation failed' });
+    }
+});
+
+// Voice translation: translate then speak, one request. The same per-IP budget guards both
+// model and TTS spend (weight 2), and nothing is cached or stored.
+router.post('/speak', optionalAuth, async (req, res) => {
+    try {
+        if (!await i18n.available()) return res.status(503).json({ error: 'Translation is off right now' });
+        const raw = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+        if (!raw) return res.status(400).json({ error: 'Nothing to speak' });
+        const text = raw.slice(0, MAX_CHARS);
+        const to = String(req.body?.to || 'en').trim().toLowerCase();
+        if (!i18n.isAllowedLang(to) || to === 'auto') return res.status(400).json({ error: 'Unknown target language' });
+        const voice = req.body?.voice == null ? undefined : String(req.body.voice);
+        let tts;
+        try { tts = require('../chat/tts-engine'); } catch { tts = null; }
+        if (voice !== undefined && (!voice || !tts || !tts.VOICE_CATALOG || !tts.VOICE_CATALOG[voice])) {
+            return res.status(400).json({ error: 'Unknown voice' });
+        }
+        if (!allow(String(req.ip || ''), !!req.user, 2)) return res.status(429).json({ error: 'Slow down — too many translations' });
+        const from = i18n.detectLang(text) || 'auto';
+        const same = from === to;
+        let spoken = text;
+        if (!same) {
+            const out = await i18n.translate(text, { from, to, context: 'chat' });
+            if (!out) return res.status(503).json({ error: 'Translation is off right now' });
+            spoken = out;
+        }
+        const clip = tts ? await tts.synthesize(spoken, voice, undefined, MAX_CHARS) : null;
+        if (!clip || !clip.audio) return res.status(503).json({ error: 'Speech is off right now' });
+        res.set('Cache-Control', 'no-store');
+        res.json({
+            from, to, text: spoken, same,
+            voice: clip.voiceId || voice || null, engine: clip.engine || null, mime: clip.mimeType || 'audio/mpeg',
+            audio: clip.audio,
+            from_name: i18n.langName(from), to_name: i18n.langName(to),
+        });
+    } catch (err) {
+        res.status(500).json({ error: 'Voice translation failed' });
     }
 });
 
