@@ -38,7 +38,8 @@ if (!timelineJs) {
     process.exit(0);
 }
 
-const src = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
+const src = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8')
+    + '\n' + fs.readFileSync(path.join(root, 'public/js/dvr-markers.js'), 'utf8');
 function extract(name) {
     const m = new RegExp(`(?:async )?function ${name}\\(`).exec(src);
     assert.ok(m, `${name}() must exist`);

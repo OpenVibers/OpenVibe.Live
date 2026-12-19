@@ -158,6 +158,7 @@ const files = {
     '/js/dvr-time.js': 'public/js/dvr-time.js',
     '/js/stream-player.js': 'public/js/stream-player.js',
     '/js/vendor/hls-1.7.4.min.js': 'public/js/vendor/hls-1.7.4.min.js',
+    '/shared/player-prefs.js': 'node_modules/openvibe-shared/player-prefs.js',
 };
 const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>DVR seek</title>'
     + '<link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/channel.css"></head><body>'

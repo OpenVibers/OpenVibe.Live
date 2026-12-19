@@ -2187,6 +2187,27 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .dvr-share-btn.is-copied { background: color-mix(in srgb, var(--accent, #3b82f6) 70%, transparent); color: #fff; }
 .dvr-share-btn:disabled, .dvr-share-btn.is-unavailable { opacity: .55; cursor: not-allowed; }
 @media (pointer: coarse) { .dvr-share-btn { width: 32px; height: 32px; } }
+/* Highlights track (plan-dvr §4/§5): marker ticks on the bar and previous/next moment buttons. */
+.dvr-step-btn {
+    flex: none; width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center;
+    border: 0; border-radius: 50%; cursor: pointer; color: rgba(255,255,255,.86); background: rgba(255,255,255,.12);
+    font-size: 12px; line-height: 1; transition: background-color var(--ov-dur-1, 0.12s) ease, color var(--ov-dur-1, 0.12s) ease;
+}
+.dvr-step-btn[hidden] { display: none; }
+.dvr-step-btn:hover { background: rgba(255,255,255,.22); color: #fff; }
+.dvr-step-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.dvr-step-btn:disabled { opacity: .38; cursor: not-allowed; }
+@media (pointer: coarse) { .dvr-step-btn { width: 32px; height: 32px; } }
+.dvr-progress-markers { position: absolute; inset: 0; pointer-events: none; }
+.dvr-marker {
+    position: absolute; top: 50%; width: 2px; height: 9px; margin-left: -1px;
+    transform: translateY(-50%); border-radius: 1px; background: rgba(255,255,255,.88);
+    box-shadow: 0 0 0 1px rgba(0,0,0,.25);
+}
+.dvr-marker.is-highlight { background: #fbbf24; }
+.dvr-marker.is-chapter { background: #93c5fd; }
+.dvr-marker.is-restart { height: 6px; background: rgba(255,255,255,.45); }
+.dvr-progress-wrap:hover .dvr-marker { height: 11px; }
 .dvr-progress-fill {
     height: 100%; background: #e53e3e;
     border-radius: 2px; width: 100%;
