@@ -676,7 +676,9 @@ async function setClipAiOverview(clipId, { overview = null, transcript = null, s
     void transcript; // full transcript text lives in the segments JSON now
     await _ensureClipAiState(clipId);
     const full = (overview || '').trim() || null;
-    return await run('UPDATE clip_ai_state SET ai_overview = ?, ai_overview_short = ?, ai_transcript_json = COALESCE(?, ai_transcript_json) WHERE clip_id = ?',
+    // This write can replace transcript words: clear generation provenance in
+    // the same statement so no retry publishes replacement words under old proof.
+    return await run('UPDATE clip_ai_state SET ai_overview = ?, ai_overview_short = ?, ai_transcript_json = COALESCE(?, ai_transcript_json), ai_transcript_generation = NULL, ai_proof_attempt = NULL, ai_proof_plan = NULL, ai_proof_stamp = NULL, ai_proof_object_id = NULL WHERE clip_id = ?',
         [full, _shortOverview(overview), _segJson(segments), clipId]);
 }
 function _segJson(segments) {

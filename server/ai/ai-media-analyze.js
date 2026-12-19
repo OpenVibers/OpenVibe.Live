@@ -2,6 +2,7 @@
 
 // Finished Media recordings are analysed as one OpenVibe.AI workflow run. This
 // module never decodes media on Live; the signed URL also works for private items.
+const crypto = require('crypto');
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
@@ -164,6 +165,21 @@ async function clipStampBody(item, proof, objectId) {
         if (!clip) return {};
         const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null);
         if (clipPlanOf(clip, clipObjectBinding(obj)) !== proof.plan) return {};
+        // Verify the bytes AI analyzed (#692 round 4): the object address names
+        // the object, but a re-cut can serve different bytes under it while the
+        // hash field lags (or a timeline-generated clip serves current bytes).
+        // Re-fetch what is served now and hash it: only the captured version's
+        // bytes may carry the stamp. Any fetch failure fails closed.
+        if (typeof media.objectBytes !== 'function') return {};
+        let expectedHash = null;
+        try { expectedHash = JSON.parse(proof.plan).clip_content_hash; } catch { return {}; }
+        if (!expectedHash) return {};
+        let servedHash = null;
+        try {
+            const bytes = await media.objectBytes(proof.objectId);
+            servedHash = crypto.createHash('sha256').update(bytes).digest('hex');
+        } catch { return {}; }
+        if (servedHash !== expectedHash) return {};
         const stamp = await verifiedClipSourceRevision(clip, proof.plan, clipProofReads());
         return stamp && stamp === proof.stamp ? { source_revision: stamp } : {};
     } catch { return {}; }

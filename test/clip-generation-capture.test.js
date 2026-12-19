@@ -20,13 +20,15 @@ process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS = '0';   // a held fake run rejoins at o
 console.warn = () => {};
 
 const REV = (c) => c.repeat(64);
+const crypto = require('crypto');
+const HASH_V1 = crypto.createHash('sha256').update('clip-bytes-v1').digest('hex');
 
 // Backing Media state per case: clip -> vod -> stream, all stubbed below.
 const cases = new Map();
 function makeCase(n, opts = {}) {
     const c = {
         clipId: 401 + n, vodId: 301 + n, streamId: 910 + n,
-        hash: REV('d'), objectVerified: true, duringRun: null, refuseTranslateOnce: false,
+        hash: HASH_V1, bytes: 'clip-bytes-v1', objectVerified: true, duringRun: null, refuseTranslateOnce: false,
         ...opts,
     };
     c.clip = { id: c.clipId, app_id: 'live', user_id: 3, channel_user_id: 3, stream_id: null, vod_id: c.vodId, title: 'Capture clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12, created_at: '2026-10-26T11:00:00.000Z' };
@@ -82,7 +84,7 @@ const aiServer = http.createServer((req, res) => {
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`).run(3, 'alice', 'alice', 'a'.repeat(32));
 
-    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10)];
+    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10), makeCase(11)];
     for (const c of all) {
         await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (?, 3, 'capture stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')", [c.streamId]);
         await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (?)', [c.clipId]);
@@ -93,6 +95,7 @@ const aiServer = http.createServer((req, res) => {
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     media.signedMediaUrl = async (kind, id) => ({ url: `https://openvibe.media/${kind}/${id}?signature=test` });
     media.signedObjectUrl = async (objectId) => { signedObjectCalls.push(objectId); return { url: `https://openvibe.media/o/${objectId}?signature=test` }; };
+    media.objectBytes = async (objectId) => { const c = [...cases.values()].find((x) => x.objId === objectId); return Buffer.from((c && c.bytes) || 'clip-bytes-v1'); };
     media.getClip = async (id) => { const c = byClip(id); if (!c) throw notFound('Clip'); return { ...c.clip }; };
     media.getVod = async (id) => { const c = byVod(id); if (!c) throw notFound('VOD'); return { ...c.vod }; };
     media.getObjectV2 = async (ref) => {
@@ -293,6 +296,21 @@ const aiServer = http.createServer((req, res) => {
             if (originalMediaModule) require.cache[mediaPath] = originalMediaModule;
             fakeMediaServer.close();
         }
+
+        // 16. Served bytes changed under the same object (re-cut spliced new
+        // bytes while the hash field still names the captured version): the
+        // plan and stamp still match, but the bytes AI analyzed are not the
+        // captured version -- unstamped.
+        all[11].duringRun = (c) => { c.bytes = 'clip-bytes-v2-spliced'; };
+        const spliced = await analyzeCase(all[11]);
+        assert.ok(!('source_revision' in spliced), 'bytes case: served-bytes mismatch withholds the stamp');
+
+        // 17. setClipAiOverview replacing transcript words clears provenance in
+        // the same write (all[10] stamped in case 13; its overview now replaced).
+        await db.setClipAiOverview(all[10].clipId, { overview: 'Replacement words', segments: [{ start: 0, end: 1, text: 'x' }] });
+        const st17 = await db.getClipAiState(all[10].clipId);
+        assert.strictEqual(st17.ai_transcript_generation, null, 'overview case: generation cleared with the words');
+        assert.strictEqual(st17.ai_proof_attempt, null, 'overview case: proof cleared with the words');
 
         console.log('clip-generation-capture: all cases pass');
     } finally {
