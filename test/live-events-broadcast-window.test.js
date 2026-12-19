@@ -234,9 +234,11 @@ const path = require('path');
             db.resolveStreamBroadcastId = async () => { throw new Error('fixture: temporary resolver read failure'); };
             await liveEvents.announceGoLive(await rowOf(S12), ned);
         } finally { db.resolveStreamBroadcastId = resolveOrig; }
-        assert.strictEqual(broadcasts().length, bcBefore, 'failed resolution emits no announce at all');
+        assert.strictEqual(broadcasts().length, bcBefore + 1, 'failed resolution still emits the recovery event');
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'recovery event is marked repeat (no toast as a fresh broadcast)');
+        assert.strictEqual(broadcasts().at(-1).stream_id, S12, 'recovery event names this stream so players can swap');
         assert.strictEqual(sent.length, sent12, 'failed resolution posts no chat line');
-        assert.strictEqual((await rowOf(S12)).broadcast_announced_at, null, 'failed resolution does not claim the announce');
+        assert.strictEqual((await rowOf(S12)).broadcast_announced_at, null, 'recovery does not consume the announcement claim');
         await liveEvents.announceGoLive(await rowOf(S12), ned);
         assert.strictEqual(broadcasts().at(-1).repeat, true, 'retry announces as the resumed broadcast');
         assert.strictEqual(broadcasts().at(-1).broadcast_id, P12, 'retry carries the predecessor broadcast id');

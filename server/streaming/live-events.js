@@ -73,10 +73,25 @@ async function resolveAndAnnounce(stream, streamer) {
     let broadcastId;
     try { broadcastId = await db.resolveStreamBroadcastId(stream) || stream.id; } catch (e) {
         // Identity unresolved (a DB read failed): announcing as a fresh broadcast
-        // (stream.id) would double-toast and double-post a resumed part. Skip this
-        // announce entirely — the claim below has not run, so a later announce
-        // (reconnect, retry) resolves and announces once, correctly.
-        try { console.warn('[LiveEvents] broadcast identity unresolved, skipping announce:', e.message); } catch { /* */ }
+        // would double-toast and double-post a resumed part — but emitting nothing
+        // strands viewers on an ended player (app.js swaps the player on this
+        // event). Emit a recovery event marked repeat (no toast, no chat line)
+        // WITHOUT consuming the announcement claim, and return: the next
+        // announceGoLive while this stream remains live retries the authoritative
+        // resolution and claim cleanly.
+        try { console.warn('[LiveEvents] broadcast identity unresolved, recovery-only announce:', e.message); } catch { /* */ }
+        broadcast('stream-live', {
+            repeat: true,
+            broadcast_id: stream.id,
+            username: (streamer && streamer.username) || stream.username || null,
+            display_name: (streamer && streamer.display_name) || stream.display_name || null,
+            avatar_url: (streamer && streamer.avatar_url) || stream.avatar_url || null,
+            title: stream.title || null,
+            stream_id: stream.id,
+            slug: stream.managed_stream_slug || null,
+            managed_id: stream.managed_stream_id || null,
+            at: Date.now(),
+        });
         return;
     }
     // Persisted announced-claim: an RTMP reconnect re-announces the SAME stream
