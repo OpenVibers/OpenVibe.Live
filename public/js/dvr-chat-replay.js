@@ -251,7 +251,11 @@ function _dvrChatReplayPaint(streamSec) {
     let same = desired.length >= state.shown.length;
     if (same) {
         for (let i = 0; i < state.shown.length; i++) {
-            if (desired[i].key !== state.shown[i].key) { same = false; break; }
+            const a = desired[i], b = state.shown[i];
+            if (a.key !== b.key || a.kind !== b.kind || a.name !== b.name || a.text !== b.text || a.offset !== b.offset) {
+                same = false;
+                break;
+            }
         }
     }
     if (!same) {
@@ -302,7 +306,7 @@ async function _dvrChatReplayFetch(streamId, startMs, { refresh = false } = {}) 
     } catch {
         if (gen !== state.gen) return;
         state.retryAt = Date.now() + 15000;
-        if (!refresh || state.status !== 'ready') state.status = 'error';
+        state.status = 'error';
     } finally {
         if (gen === state.gen) state.fetching = false;
     }

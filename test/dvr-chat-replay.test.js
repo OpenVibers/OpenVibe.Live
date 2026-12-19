@@ -238,35 +238,62 @@ assert.strictEqual(vm.runInContext(`_dvrChatReplayEventText({ kind: 'reconnect',
     assert.ok(!texts().some((t) => t.includes('hello at 700')), 'a deleted message is gone after re-entering rewind');
     assert.ok(texts().some((t) => t === 'New | new 775'), 'a new message appears after re-entering rewind');
 
-    // ── While rewound, a stale successful read refreshes on its own ──
+    // ── While rewound, a stale successful read refreshes on its own and compares displayed fields ──
     replayReply = { ok: true, status: 200, body: { messages: [
         ...MESSAGES.filter((m) => m.id !== 2),
-        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775', message_type: 'chat' },
+        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775 edited', message_type: 'chat' },
         { id: 21, timestamp: at(776), username: 'fresh', display_name: 'Fresh', message: 'refreshed 776', message_type: 'chat' },
     ], events: EVENTS } };
     vm.runInContext('dvrChatReplayState.fetchedAt = Date.now() - 16000', ctx);
     tick();
     await flush();
     assert.strictEqual(fetchCalls.length, 3, 'a stale replay refreshes while rewound');
+    assert.ok(texts().some((t) => t === 'New | new 775 edited'), 'edited text replaces the old row even with the same message id');
+    assert.ok(!texts().some((t) => t === 'New | new 775'));
     assert.ok(texts().some((t) => t === 'Fresh | refreshed 776'));
     assert.strictEqual(timeEl.textContent, 'Up to 12:59');
+
+    // ── Repeated refresh failures mark the replay unavailable until a refresh succeeds ──
+    replayReply = { ok: false, status: 503, body: {} };
+    vm.runInContext('dvrChatReplayState.fetchedAt = Date.now() - 16000', ctx);
+    tick();
+    await flush();
+    assert.strictEqual(fetchCalls.length, 4, 'a failed refresh was attempted');
+    assert.strictEqual(timeEl.textContent, 'Unavailable');
+    assert.match(list.firstChild.textContent, /unavailable/i, 'obsolete messages are not shown under the normal replay clock');
+    vm.runInContext('dvrChatReplayState.retryAt = 0', ctx);
+    tick();
+    await flush();
+    assert.strictEqual(fetchCalls.length, 5, 'the failed refresh retries');
+    assert.strictEqual(timeEl.textContent, 'Unavailable', 'another failed refresh stays unavailable');
+    replayReply = { ok: true, status: 200, body: { messages: [
+        ...MESSAGES.filter((m) => m.id !== 2),
+        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775 edited', message_type: 'chat' },
+        { id: 21, timestamp: at(776), username: 'fresh', display_name: 'Fresh', message: 'refreshed 776', message_type: 'chat' },
+    ], events: EVENTS } };
+    vm.runInContext('dvrChatReplayState.retryAt = 0', ctx);
+    tick();
+    await flush();
+    assert.strictEqual(fetchCalls.length, 6, 'recovery fetch runs');
+    assert.strictEqual(timeEl.textContent, 'Up to 12:59', 'replay returns to normal after a successful refresh');
+    assert.ok(texts().some((t) => t === 'New | new 775 edited'));
 
     // ── Access changes invalidate (auth event and token storage event; unrelated storage does not) ──
     replayReply = { ok: true, status: 200, body: { messages: [
         ...MESSAGES.filter((m) => m.id !== 2),
-        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775', message_type: 'chat' },
+        { id: 20, timestamp: at(775), username: 'new', display_name: 'New', message: 'new 775 edited', message_type: 'chat' },
         { id: 21, timestamp: at(776), username: 'fresh', display_name: 'Fresh', message: 'refreshed 776', message_type: 'chat' },
         { id: 22, timestamp: at(777), username: 'auth', display_name: 'Auth', message: 'after auth', message_type: 'chat' },
     ], events: EVENTS } };
     fire('openvibe-auth-changed', { detail: {} });
     await flush();
-    assert.strictEqual(fetchCalls.length, 4, 'auth changes invalidate and refetch while rewound');
+    assert.strictEqual(fetchCalls.length, 7, 'auth changes invalidate and refetch while rewound');
     assert.ok(texts().some((t) => t === 'Auth | after auth'));
     fire('storage', { key: 'chat_settings', newValue: 'x' });
-    assert.strictEqual(fetchCalls.length, 4, 'unrelated storage does not refetch the replay');
+    assert.strictEqual(fetchCalls.length, 7, 'unrelated storage does not refetch the replay');
     fire('storage', { key: 'token', newValue: '' });
     await flush();
-    assert.strictEqual(fetchCalls.length, 5, 'a token storage change invalidates the replay');
+    assert.strictEqual(fetchCalls.length, 8, 'a token storage change invalidates the replay');
 
     // ── Moderation frames invalidate and refresh while rewound ──
     let handled = 0;
@@ -276,7 +303,7 @@ assert.strictEqual(vm.runInContext(`_dvrChatReplayEventText({ kind: 'reconnect',
     ctx.window.handleChatMessage({ type: 'delete-messages', ids: [20] });
     await flush();
     assert.strictEqual(handled, 1);
-    assert.strictEqual(fetchCalls.length, 6, 'a moderation frame invalidates and refetches the replay');
+    assert.strictEqual(fetchCalls.length, 9, 'a moderation frame invalidates and refetches the replay');
     assert.ok(!texts().some((t) => t.includes('new 775')), 'moderated message is gone after refresh');
 
     // ── A failed replay read says so and keeps live chat restorable ──
@@ -286,8 +313,8 @@ assert.strictEqual(vm.runInContext(`_dvrChatReplayEventText({ kind: 'reconnect',
     replayReply = { ok: false, status: 503, body: {} };
     tick();
     await flush();
-    assert.strictEqual(fetchCalls.length, 7);
-    assert.strictEqual(fetchCalls[6].url, '/api/chat/501/replay');
+    assert.strictEqual(fetchCalls.length, 10);
+    assert.strictEqual(fetchCalls[9].url, '/api/chat/501/replay');
     assert.strictEqual(timeEl.textContent, 'Unavailable');
     assert.match(list.firstChild.textContent, /unavailable/i);
     ctx.dvrState.isLive = true;
