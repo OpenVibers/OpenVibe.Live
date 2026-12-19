@@ -9,6 +9,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const http = require('http');
+const { once } = require('node:events');
 
 delete process.env.OPENRE_URL;
 delete process.env.OPENRE_EVENTS_SECRET;
@@ -382,17 +383,35 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.deepStrictEqual(await connectBroadcaster(browserOnLive, 'tok-602'), [], 'browser broadcaster on a Live slot is admitted');
 
     const relay = require('../server/streaming/jsmpeg-relay');
-    relay.nextVideoPort = 29710 + (process.pid % 1000) * 4;
-    relay.nextAudioPort = relay.nextVideoPort + 1;
     const post = (port, key) => new Promise((resolve, reject) => {
         const r = http.request({ host: '127.0.0.1', port, method: 'POST', path: `/${key}`, agent: false }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
         r.on('error', reject);
         r.end(Buffer.from('mpeg'));
     });
-    const openreCh = relay.createChannel('jsmpegopenre706');
-    const liveCh = relay.createChannel('jsmpeglive707');
-    const personalCh = relay.createChannel('personalkey601');
-    await new Promise(r => setTimeout(r, 200));
+    // For just the six fixture servers, bind the real relay handlers to OS-assigned loopback
+    // ports. Picking a port from the PID (or probing and releasing it) races other test processes.
+    const keys = ['jsmpegopenre706', 'jsmpeglive707', 'personalkey601'];
+    const createServer = http.createServer;
+    try {
+        http.createServer = (...args) => {
+            const s = createServer(...args);
+            const listen = s.listen;
+            s.listen = (_port, callback) => listen.call(s, 0, '127.0.0.1', callback);
+            return s;
+        };
+        for (const key of keys) relay.createChannel(key);
+    } finally {
+        http.createServer = createServer;
+    }
+    const portOf = async (s) => {
+        if (!s.listening) await once(s, 'listening');
+        return s.address().port;
+    };
+    const [openreCh, liveCh, personalCh] = await Promise.all(keys.map(async (key) => {
+        const { videoServer, audioServer } = relay.channels.get(key);
+        const [videoPort, audioPort] = await Promise.all([portOf(videoServer), portOf(audioServer)]);
+        return { videoPort, audioPort };
+    }));
     assert.strictEqual(await post(openreCh.videoPort, 'jsmpegopenre706'), 404, 'JSMPEG video: an OpenRestream slot key is refused');
     assert.strictEqual(await post(openreCh.audioPort, 'jsmpegopenre706'), 404, 'JSMPEG audio: an OpenRestream slot key is refused');
     assert.strictEqual(await post(personalCh.videoPort, 'personalkey601'), 404, "JSMPEG: the owner's personal key is refused while a slot is on OpenRestream");
