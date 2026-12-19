@@ -52,4 +52,29 @@ function publicOk(text) {
     return !RULES.some((re) => re.test(s));
 }
 
-module.exports = { publicOk, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT, HANDLE_EXPLICIT };
+// The prompt asks for generic activities, not named products. Catch familiar brands
+// here too; neither the model nor a fixed list is a comprehensive brand directory.
+const ACTIVITY_BRAND = /\b(?:open\s*vibe|youtube|twitch|tiktok|discord|instagram|facebook|snapchat|twitter|reddit|github|google|microsoft|nintendo|playstation|xbox|roblox|minecraft|fortnite|valorant|netflix|spotify|chatgpt|openai|tesla|steam deck|steam gaming|obs|grand theft auto)\b/i;
+const ACTIVITY_PHRASE = /^\p{L}[\p{L}\p{M}]*(?:[-'’][\p{L}\p{M}]+)*(?: \p{L}[\p{L}\p{M}]*(?:[-'’][\p{L}\p{M}]+)*){0,3}$/u;
+
+function cleanActivities(input) {
+    if (!Array.isArray(input)) return [];
+    const out = [], seen = new Set();
+    for (const raw of input) {
+        if (typeof raw !== 'string') continue;
+        const phrase = raw.normalize('NFC').trim().replace(/\s+/g, ' ')
+            .replace(/^["“‘]+|["”’.,;:!?]+$/g, '').trim();
+        if (phrase.length > 60 || !ACTIVITY_PHRASE.test(phrase) || ACTIVITY_BRAND.test(phrase) || !publicOk(phrase)) continue;
+        const key = phrase.toLowerCase();
+        if (seen.has(key)) continue;
+        const first = Array.from(key)[0];
+        const clean = first.toUpperCase() + key.slice(first.length);
+        if (clean.length > 60 || !ACTIVITY_PHRASE.test(clean) || !publicOk(clean)) continue;
+        seen.add(key);
+        out.push(clean);
+        if (out.length === 24) break;
+    }
+    return out;
+}
+
+module.exports = { publicOk, cleanActivities, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT, HANDLE_EXPLICIT };
