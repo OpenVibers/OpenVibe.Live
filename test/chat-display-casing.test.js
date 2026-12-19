@@ -8,15 +8,19 @@ const pick = (name) => {
     assert.notEqual(start, -1, name);
     return src.slice(start, src.indexOf('\n}', start) + 2);
 };
-const make = new Function('getBadgeHTML', 'relayColorFor', 'getRoleColor', 'ensureReadableColor',
+const browser = {};
+new Function('window', fs.readFileSync(require('openvibe-shared/files').path('chat-ai-mark-client.js'), 'utf8'))(browser);
+const make = new Function('window', 'getBadgeHTML', 'relayColorFor', 'getRoleColor', 'ensureReadableColor',
     'esc', 'relayBadgeHTML', 'chatNameAttrs', 'chatSettings', 'RELAY_BADGE',
     ['chatRawUsername', 'chatPersonLabel', 'isRelayPlatform', 'parseRelayUsername', 'buildFullscreenChatEntry'].map(pick).join('\n')
     + '\nreturn { chatRawUsername, chatPersonLabel, buildFullscreenChatEntry };');
 const blank = () => '';
-const { chatRawUsername, chatPersonLabel, buildFullscreenChatEntry } = make(blank, blank, blank, blank,
+const { chatRawUsername, chatPersonLabel, buildFullscreenChatEntry } = make(browser, blank, blank, blank, blank,
     (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;'), (p) => p ? '[' + p + ']' : '', blank, { showBadges: false }, { twitch: {}, yt: {}, robotstreamer: {} });
 const native = { username: 'mix_case', display_name: 'Mix_Case', message: 'hey' };
 assert.match(buildFullscreenChatEntry(native).html, />Mix_Case<\/span>/);
+assert.match(buildFullscreenChatEntry({ ...native, source_platform: 'ai' }).html, /class="chat-ai-badge"/);
+assert.doesNotMatch(buildFullscreenChatEntry({ ...native, username: '[AI] Human', is_ai: 'false' }).html, /chat-ai-badge/);
 assert.equal(chatRawUsername(native), 'mix_case', 'menu keeps the canonical/raw field');
 assert.match(buildFullscreenChatEntry({ username: 'legacy' }).html, />legacy<\/span>/);
 assert.match(buildFullscreenChatEntry({ anonId: '12' }).html, />anon12<\/span>/);

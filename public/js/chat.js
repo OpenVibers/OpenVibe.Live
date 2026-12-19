@@ -1066,7 +1066,7 @@ function buildFullscreenChatEntry(msg) {
     const nameAttrs = chatNameAttrs(msg);
     return {
         kind: 'chat',
-        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${(msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge">AI</span>' : ''}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
+        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
     };
 }
 
@@ -2756,7 +2756,7 @@ function buildChatMessageEl(msg, opts = {}) {
     // moderation still identifies the platform + external user.
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || '').platform || '').toLowerCase();
     const _relayBadge = relayBadgeHTML(_relayPlatform);
-    const _aiBadge = (msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge" title="AI chat viewer">AI</span>' : '';
+    const _aiBadge = window.ovChatAiMark.html(msg);
     const _visibleName = _relayBadge ? esc(_rawName) : displayName;
     const rawText = msg.message || msg.text || '';
     // Messages prefixed with "." skipped TTS — mark them muted and hide the "." marker.
@@ -4577,6 +4577,7 @@ function _renderHistoryMainMsg(m) {
         timestamp: m.timestamp,
         reply_to: m.reply_to || null,
         source_platform: m.source_platform || undefined,
+        is_ai: m.is_ai === true,
         // Cosmetics (name/particle/hat effects + tag) so history matches live
         nameFX: m.nameFX || undefined,
         particleFX: m.particleFX || undefined,
@@ -4700,6 +4701,7 @@ function _renderGlobalHistoryMessages(msgs) {
                 source_slug: m.source_slug || null,
                 source_managed_id: m.source_managed_id || null,
                 source_is_live: m.source_is_live ? 1 : 0,
+                is_ai: window.ovChatAiMark.isMessage(m),
                 hatFX: m.hatFX || null,
                 badgeFX: m.badgeFX || null,
                 nameFX: m.nameFX || null,
@@ -6101,7 +6103,7 @@ function _buildCrossfeedEl(msg) {
     const displayName = esc(chatPersonLabel(msg));
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || msg.displayName || '').platform || '').toLowerCase();
     const _relayBadge = relayBadgeHTML(_relayPlatform);
-    const _aiBadge = (msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge">AI</span>' : '';
+    const _aiBadge = window.ovChatAiMark.html(msg);
     const _visibleName = _relayBadge ? esc((msg.username || msg.displayName || '').replace(/^\[[^\]]+\]\s*/, '')) : displayName;
     const rawText = msg.message || msg.text || '';
     const text = (typeof parseEmotes === 'function') ? parseEmotes(rawText) : esc(rawText);
