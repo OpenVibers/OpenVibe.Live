@@ -181,6 +181,14 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
             { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
             { vod_id: 6101, start_sec: 100, duration_sec: 50, stream_offset_sec: null },
         ], [{ from: 0, to: 50000 }]],
+        ['a finished part matching a later span while also filling the full recording', [
+            { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+            { vod_id: 6101, start_sec: 100, duration_sec: 50, stream_offset_sec: 110 },
+        ], [{ from: 0, to: 50000 }, { from: 50000, to: 100000 }]],
+        ['a finished part whose full duration matches a later range span can still be partly indexed', [
+            { vod_id: 6100, start_sec: 0, duration_sec: 50, stream_offset_sec: 0 },
+            { vod_id: 6101, start_sec: 50, duration_sec: 40, stream_offset_sec: 110 },
+        ], [{ from: 0, to: 10000 }, { from: 10000, to: 50000 }]],
     ]) {
         const FEED = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: TUNABLE } });
         const withheld = JSON.parse(JSON.stringify(vm.runInContext(

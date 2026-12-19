@@ -107,28 +107,20 @@ function _dvrIndexedTransitions(feed, ranges, gaps) {
     for (const p of feed.parts) candidates.push({ part: p, verified: true });
     for (const p of feed.pending || []) candidates.push({ part: p, verified: false });
     candidates.sort((a, b) => a.part.start_sec - b.part.start_sec || (a.verified === b.verified ? 0 : a.verified ? -1 : 1));
-    // A verified finished part with no exact full-duration placement anywhere may have been indexed
-    // only partially (a previous active part after a reconnect): its partial placements compete for the
-    // marker as unverified ambiguity so an older part of the same indexed span cannot win.
-    const partialCapable = new Set();
-    candidates.forEach((c, i) => {
-        if (!c.verified) return;
-        if (activeId != null && String(c.part.vod_id) === activeId) return;
-        const durationMs = Math.round(c.part.duration_sec * 1000);
-        if (!Number.isSafeInteger(durationMs) || durationMs <= 0) return;
-        for (const start of edges) if (edgeSet.has(start + durationMs)) return;
-        partialCapable.add(i);
-    });
     const transitions = [];
     candidates.forEach((c, i) => {
         const durationMs = Math.round(c.part.duration_sec * 1000);
         if (!Number.isSafeInteger(durationMs) || durationMs <= 0) return;
         const isActive = activeId != null && String(c.part.vod_id) === activeId;
         const rawStartMs = Math.round(c.part.start_sec * 1000);
-        if (partialCapable.has(i)) {
+        // A finished verified part may have been indexed only partially (a previous active part after a
+        // reconnect), even when its full duration happens to match another span on the timeline. Any
+        // strictly shorter edge-bounded placement competes as unverified ambiguity so no older part can
+        // win a marker without a complete, unique 0..liveEdge chain.
+        if (c.verified && !isActive) {
             for (const start of edges) {
                 for (const end of edges) {
-                    if (end > start && end - start <= durationMs) transitions.push({ i, part: c.part, verified: false, start, end });
+                    if (end > start && end - start < durationMs) transitions.push({ i, part: c.part, verified: false, start, end });
                 }
             }
         }
