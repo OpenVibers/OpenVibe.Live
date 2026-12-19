@@ -1095,9 +1095,14 @@ function _applyLoaderThumb(stream) {
     const thumb = stream && stream.thumbnail_url;
     // Reset any previous stream's theming.
     placeholder.classList.remove('has-thumb');
-    ['--loader-thumb', '--loader-a', '--loader-c', '--accent-light'].forEach(v => placeholder.style.removeProperty(v));
+    ['--loader-thumb', '--loader-a', '--loader-b', '--loader-c', '--accent-light'].forEach(v => placeholder.style.removeProperty(v));
     delete placeholder.dataset.thumb;
-    if (!thumb) return;
+    if (!thumb) {
+        // Shared's reused loader has no clear-poster update. On the next render,
+        // mount it without a poster rather than retaining the last stream's.
+        placeholder._ovLoader?.destroy();
+        return;
+    }
     placeholder.style.setProperty('--loader-thumb', `url("${thumb}")`);
     placeholder.classList.add('has-thumb');
     placeholder.dataset.thumb = thumb;   // the shared loader's picture (loading.js), now or when it mounts
@@ -1106,6 +1111,7 @@ function _applyLoaderThumb(stream) {
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
+            if (placeholder.dataset.thumb !== thumb) return;
             // The thumbnail is the stream's shape: the box takes it until the picture arrives.
             if (window.OVPlayerShape && img.naturalWidth && img.naturalHeight) {
                 window.OVPlayerShape.hint(document.getElementById('video-container'), img.naturalWidth / img.naturalHeight);
@@ -1212,6 +1218,20 @@ function initPlayer(stream) {
     // Clips this browser asked for before a reload are still being cut: reattach to them.
     if (window.OVClipJobs && !initPlayer._clipsResumed) { initPlayer._clipsResumed = true; window.OVClipJobs.resume(_clipCutHandlers, { trim: _clipTrimHandlers }); }
     destroyPlayer();
+    const proto = stream?.protocol;
+    if (proto !== 'jsmpeg' && proto !== 'webrtc' && proto !== 'rtmp') {
+        // A missing or unknown format is not a JSMPEG offer. Keep the previous
+        // session torn down and don't start any new transports or viewer helpers.
+        _applyLoaderThumb(null);
+        _setPlayerStatus({
+            protocol: 'default',
+            phase: 'error',
+            title: 'Unsupported playback format',
+            detail: 'This stream did not provide a playback format this player can use.',
+            severity: 'error',
+        });
+        return false;
+    }
     _ovViewsLivePlayer(stream);
     // Camera overlay is a separate viewer session against another slot's live stream;
     // attach it alongside whichever protocol the main stream uses, and let it fail
@@ -1239,7 +1259,6 @@ function initPlayer(stream) {
     } catch { /* labels are a courtesy: never stop playback */ }
     _resetPlayerRevealState();
     _applyLoaderThumb(stream);
-    const proto = stream.protocol || 'jsmpeg';
     const endpoint = stream.endpoint || {};
     // Real-user measurements (js/ov-rum.js): when the player started, for a channel opened directly, so the time to the
     // first picture splits into the page and its data before this and the media after it (2026-11-19: p75 8-10 s, and
@@ -1266,16 +1285,13 @@ function initPlayer(stream) {
         case 'rtmp':
             initHLS(endpoint, stream);
             break;
-        default:
-            console.warn('Unknown protocol:', proto);
-            initJSMPEG(endpoint, stream); // fallback
     }
 
     setupVideoControls();
 
-    // Initialize DVR for all protocols — server-side recording handles JSMPEG & RTMP,
-    // client-side chunked upload handles WebRTC
+    // The timeline decides whether the selected stream actually offers DVR.
     initDVR(stream);
+    return true;
 }
 
 /* ── JSMPEG (FFmpeg → HTTP → WebSocket → Canvas) ─────────────── */
