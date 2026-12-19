@@ -58,7 +58,11 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
         if (!await allowed()) return null;
         try {
             if (!await allowed()) return null;
-            await db.mergeChannelAiConfigSettings(worker.userId, (current) => ({ ...current, channel_memory: clip(out.channel_memory, 600) }));
+            await db.mergeChannelAiConfigSettings(worker.userId, async (current) => {
+                // The row lock may have waited while the owner stopped the viewers: recheck after the lock.
+                if (!await allowed()) return undefined;
+                return { ...current, channel_memory: clip(out.channel_memory, 600) };
+            });
         } catch { /* */ }
     }
     return { updated, cost: r.cost || 0, usage: r.usage, model: r.model };

@@ -27,8 +27,8 @@ const path = require('path');
     await db.initDb();
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE
-        VALUES (961, 'aitoggle', 'AI Toggle', ?), (962, 'otherstreamer', 'Other Streamer', ?), (963, 'freshsetting', 'Fresh Setting', ?), (964, 'racesetting', 'Race Setting', ?)`)
-        .run('a'.repeat(32), 'b'.repeat(32), 'c'.repeat(32), 'd'.repeat(32));
+        VALUES (961, 'aitoggle', 'AI Toggle', ?), (962, 'otherstreamer', 'Other Streamer', ?), (963, 'freshsetting', 'Fresh Setting', ?), (964, 'racesetting', 'Race Setting', ?), (965, 'firstrace', 'First Race', ?), (966, 'foldrace', 'Fold Race', ?)`)
+        .run('a'.repeat(32), 'b'.repeat(32), 'c'.repeat(32), 'd'.repeat(32), 'e'.repeat(32), 'f'.repeat(32));
     await db.ensureChannel(961);
     await db.ensureChannel(962);
     const ch = await db.getChannelByUserId(961);
@@ -138,6 +138,45 @@ const path = require('path');
             assert.strictEqual(raced.channel_memory, 'remembered bits', 'the memory fold save survives as well');
         }
 
+        // Concurrent first saves both land without a unique-insert 500, and a count save beside a column save survives.
+        {
+            const rows = await Promise.all([
+                db.upsertChannelAiConfig(965, { enabled: 1 }),
+                db.upsertChannelAiConfig(965, { enabled: 1 }),
+                settings.updateSettings(965, { count_ai_viewers: false }),
+            ]);
+            assert.ok(rows.every(Boolean), 'both concurrent first saves resolved');
+            const firstRaced = await settings.getSettings(965);
+            assert.strictEqual(firstRaced.count_ai_viewers, false, 'the concurrent settings first save persisted');
+            assert.strictEqual(Number((await db.getChannelAiConfig(965)).enabled), 1, 'the column first save persisted beside it');
+        }
+
+        // A fold stopped while waiting for the settings row lock rechecks after the lock and writes no memory.
+        {
+            const aiRun = require('../server/ai/viewers/ai-run');
+            const prevRun = aiRun.viewerRun;
+            const foldPath = require.resolve('../server/ai/viewers/fold');
+            const cachedFold = require.cache[foldPath];
+            aiRun.viewerRun = async () => ({ output: { memories: [], channel_memory: 'must not persist' }, cost: 0, usage: { input: 1, output: 1 } });
+            delete require.cache[foldPath];
+            const fold = require(foldPath);
+            let alive = true;
+            const origMerge = db.mergeChannelAiConfigSettings;
+            db.mergeChannelAiConfigSettings = async (u, mutate) => { alive = false; return await origMerge(u, mutate); };
+            try {
+                await db.upsertChannelAiConfig(966, {});
+                const worker = { userId: 966, bots: [{ id: 'botf', username: 'botf', brain_json: '{}', msg_count: 1 }],
+                    botLines: new Map([['botf', ['one', 'two', 'three']]]), settings: {} };
+                await fold.foldAll(worker, { provider: null, guard: async () => alive });
+                const cfg = await db.getChannelAiConfig(966);
+                assert.ok(!String(cfg.settings_json).includes('must not persist'), 'a fold stopped while waiting for the row lock does not write memory');
+            } finally {
+                db.mergeChannelAiConfigSettings = origMerge;
+                aiRun.viewerRun = prevRun;
+                if (cachedFold) require.cache[foldPath] = cachedFold; else delete require.cache[foldPath];
+            }
+        }
+
         // The streamer turns it back on through their own panel API.
         const onAgain = await call('PUT', '/api/ai-viewers/config', 961, { settings: { count_ai_viewers: true } });
         assert.strictEqual(onAgain.status, 200, onAgain.text.slice(0, 300));
@@ -167,6 +206,25 @@ const path = require('path');
     assert.strictEqual(hctx._homeWatchTitle(12, 4), 'Viewers watching right now · includes 4 of 12 AI viewers');
     assert.ok(homeJs.includes('aiViewersIncludedNow'), 'initial and refreshed hero labels read the included count');
     assert.ok(!/tip\.title = `Viewers watching right now\$\{aiNow > 0 \? ` · includes \$\{aiNow\}/.test(homeJs), 'refreshed tooltip no longer uses raw AI as included');
+    assert.ok(homeJs.includes('_baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h'), 'initial hero baseline compares the analytics total');
+    assert.ok(homeJs.includes("['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]"), 'refreshed hero baseline compares the analytics total');
+    const homeRoutesSrc = fs.readFileSync(path.join(__dirname, '..', 'server/home/routes.js'), 'utf8');
+    assert.ok(homeRoutesSrc.includes('viewersAnalyticsNow = Number.isFinite(b.sampleTotal) ? b.sampleTotal : b.total'), 'hero stats carry the analytics comparison total separately');
+    assert.ok(homeRoutesSrc.includes('viewersAnalyticsNow: s.viewersAnalyticsNow'), 'stats-live returns the analytics comparison total');
+    // Like-for-like comparison: 8 people + 12 excluded AI is 20 for analytics; against a 20 average it is flat, not -60%.
+    const fnSource = (name) => {
+        const startIdx = homeJs.indexOf(`function ${name}(`);
+        assert.ok(startIdx >= 0, name);
+        let i = homeJs.indexOf('{', startIdx), depth = 0;
+        for (; i < homeJs.length; i++) { if (homeJs[i] === '{') depth++; else if (homeJs[i] === '}' && --depth === 0) break; }
+        return homeJs.slice(startIdx, i + 1);
+    };
+    const baseline = new Function('_fmtCount', 'esc',
+        `${['_heroHalf', '_heroPairHTML', '_baselineDeltaHTML'].map(fnSource).join('\n')}; return _baselineDeltaHTML;`)((n) => String(n), (s) => String(s));
+    const compared = baseline(20, 20, 30, '24h', 8);
+    assert.match(compared, /is-flat"><i><\/i>0%/, 'hero compares the analytics total with its baseline like for like');
+    assert.match(compared, /title="8 right now \(20 with all AI viewers\) · 20 on average over the last 24h · peak 30"/,
+        'hero names the displayed opt-out total and the analytics comparison total');
     console.log('ai-viewers-count-optional: totals on/off, the AI share visible, the panel label and owner-only change pass');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
