@@ -6,11 +6,13 @@
  */
 const KINDS = new Set(['device', 'orientation', 'source', 'reconnect']);
 const DEVICES = new Set(['desktop', 'phone', 'tablet']);
-/** The logical broadcast id: one show's live stream row. A reusable slot carries many shows, so keying by the
- *  slot would let a new show inherit the last show's device and report a false switch. */
+/** The logical broadcast id: the durable streams.broadcast_id chain across resumed parts, else the stream row.
+ *  A reusable slot carries many shows, so keying by the slot would let a new show inherit the last show's device
+ *  and report a false switch; a resumed part joins its predecessor's broadcast instead of starting a false baseline. */
 function broadcastKey(stream) {
-    const id = stream && Number(stream.id);
-    return Number.isFinite(id) && id > 0 ? `s:${id}` : null;
+    const positive = (v) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : null; };
+    const id = positive(stream && stream.broadcast_id) ?? positive(stream && stream.id);
+    return id == null ? null : `s:${id}`;
 }
 const ORIENTATIONS = new Set(['portrait', 'landscape']);
 const SOURCES = new Set(['camera', 'screen', 'audio', 'app']);
@@ -71,9 +73,10 @@ function normalize(body) {
     return ev;
 }
 
-/** True when an event of this kind may be sent for this stream now (one a minute per kind). */
+/** True when an event of this kind may be sent for this broadcast now (one a minute per kind). */
 function allow(streamId, kind, now = Date.now()) {
-    const key = `${Number(streamId)}:${kind}`;
+    const scope = typeof streamId === 'string' && streamId.startsWith('s:') ? streamId : String(Number(streamId));
+    const key = `${scope}:${kind}`;
     const prev = last.get(key);
     if (prev != null && now - prev < LIMIT_MS) return false;
     last.set(key, now);

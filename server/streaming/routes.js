@@ -2989,9 +2989,27 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 // reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
 // scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
 // persisted by logical broadcast so a fresh studio on another device emits the switch card.
+/** The durable broadcast key for a stream; a lookup failure must never fall back to a different key for writes. */
+async function broadcastKeyFor(stream, { onlyCurrent = false } = {}) {
+    if (!stream) return null;
+    const key = broadcastEvents.broadcastKey(stream);
+    if (stream.broadcast_id == null) {
+        const id = await db.resolveStreamBroadcastId(stream, { onlyCurrent });
+        if (id == null) {
+            const err = new Error(onlyCurrent ? 'Stream is no longer the active part' : 'Broadcast identity unresolved');
+            err.status = onlyCurrent ? 409 : 500;
+            throw err;
+        }
+        stream.broadcast_id = id;
+    }
+    return broadcastEvents.broadcastKey(stream) || key;
+}
 async function attachBroadcastDevice(stream) {
     if (!stream) return stream;
-    stream.broadcast_device = await db.getBroadcastDevice(broadcastEvents.broadcastKey(stream)).catch(() => null);
+    const legacyKey = broadcastEvents.broadcastKey({ id: stream.id });
+    let key = null;
+    try { key = await broadcastKeyFor(stream); } catch { /* read the legacy device without inventing a write key */ }
+    stream.broadcast_device = await db.getBroadcastDevice(key || legacyKey, key ? legacyKey : null).catch(() => null);
     return stream;
 }
 router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
@@ -3002,9 +3020,15 @@ router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
         if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
         const device = req.body && req.body.device;
         if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
-        await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), device);
+        const saved = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            await db.setBroadcastDevice(broadcastKey, device);
+            return true;
+        });
+        if (!saved) return res.status(409).json({ error: 'Stream is no longer the active part' });
         res.json({ ok: true, device });
     } catch (err) {
+        if (err && err.status === 409) return res.status(409).json({ error: 'Stream is no longer the active part' });
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not save broadcast device' });
     }
@@ -3022,10 +3046,15 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         const ownerName = owner && (owner.display_name || owner.username);
         if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
         else delete event.name;
-        if (event.kind === 'device' && event.device) {
-            await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), event.device).catch(() => {});
-        }
-        if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
+        // Ownership, state write and bucket claim run in one transaction under the broadcast lifecycle lock, so an
+        // ending or superseded part can never pass the check and then overwrite or spend the successor's state.
+        const outcome = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            if (event.kind === 'device') await db.setBroadcastDevice(broadcastKey, event.device);
+            return { broadcastKey, allowed: broadcastEvents.allow(broadcastKey, event.kind) };
+        });
+        if (!outcome) return res.status(409).json({ error: 'Stream is no longer the active part' });
+        if (!outcome.allowed) return res.json({ ok: true, rate_limited: true });
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
@@ -3036,6 +3065,7 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         });
         res.json({ ok: true, sent: !!sent });
     } catch (err) {
+        if (err && err.status === 409) return res.status(409).json({ error: 'Stream is no longer the active part' });
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not record broadcast event' });
     }

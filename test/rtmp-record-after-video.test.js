@@ -26,6 +26,8 @@ const made = [], pulled = [], stamped = [], warnings = [];
 let userLookup = async () => {};
 let readMode = async () => 'vod';
 let recordedElsewhere = async () => false;
+let mediaStatus = async () => ({ vods: [] });
+const reuses = [], cleaned = [];
 const db = {
     async getUserByStreamKey(key) { await userLookup(); return users.get(key); },
     async ensureChannel() {},
@@ -34,7 +36,14 @@ const db = {
         rows.set(id, { id, is_live: 1, ...data });
         return { lastInsertRowid: id };
     },
-    async getLiveStreamsByUserId(id) { return [...rows.values()].filter((row) => row.user_id === id); },
+    async getLiveStreamsByUserId(id) { return [...rows.values()].filter((row) => row.is_live && row.user_id === id); },
+    async reuseRtmpStreamIfActive(id, user, slot, options) {
+        const row = rows.get(id);
+        reuses.push({ id, user, slot, resetStart: options.resetStart });
+        return !!row?.is_live && !row.ended_at && row.user_id === user && row.managed_stream_id === slot &&
+            ![...rows.values()].some(other => slot != null && other.user_id === user && other.managed_stream_id === slot && other.id > id);
+    },
+    async endOtherLiveStreamsForSlot(slot, id) { cleaned.push({ slot, id }); return []; },
     async getLiveStreams() { return [...rows.values()]; },
     async getStreamById(id) { return rows.get(id); },
     async resolveStreamRecordingMode(row) { return readMode(row); },
@@ -60,7 +69,7 @@ stub('../server/media-client', {
     async createVod(vod) { made.push(vod); return { id: 'fixture-' + made.length }; },
     async ingestRtmp(id, url) { pulled.push({ id, url }); },
     async finalizeVod() {},
-    async listVods() { return { vods: [] }; },
+    listVods(args) { return mediaStatus(args); },
 });
 const recorder = require('../server/streaming/recorder');
 recorder._installProducerWatch = () => {};
@@ -162,6 +171,7 @@ console.warn = (...args) => warnings.push(args.join(' '));
     const replacement = publish('same-stream', 6);
     await ready('same-stream', replacement);
     assert.equal(rtmp.activeStreams.get('same-stream').streamId, sharedId, 'reconnect uses the same Live stream id');
+    assert.deepEqual(reuses.at(-1), { id: sharedId, user: 6, slot: null, resetStart: false });
     // The stale callback and a stale donePublish must not touch the replacement.
     modeGate.resolve('vod');
     context.nodeEvent.emit('donePublish', old.session.id, '/live/same-stream', {});
@@ -212,7 +222,37 @@ console.warn = (...args) => warnings.push(args.join(' '));
     await until(() => warnings.some((line) => /recording start.*db down/.test(line)), 'a mode error was not reported');
     assert.equal(made.length, 4);
     close(failed);
-    console.log('rtmp first picture: real parser, setup/reconcile, audio timeout, disconnects and recorder readiness passed');
+
+    // OBS selected its old waiting row before the Media read. A deliberate End and
+    // a successor commit while that read waits. The real prePublish path must refuse
+    // this encoder without binding its evidence, cleaning the new session, or recording.
+    const { lastInsertRowid: staleId } = await db.createStream({ user_id: 10, protocol: 'rtmp', managed_stream_id: 92 });
+    const reachedMedia = defer(), releaseMedia = defer();
+    mediaStatus = async ({ stream_id }) => {
+        assert.equal(stream_id, staleId);
+        reachedMedia.resolve();
+        return releaseMedia.promise;
+    };
+    const pending = publish('ended-during-lookup', 10);
+    let refused = false;
+    pending.session.reject = () => { refused = true; };
+    await reachedMedia.promise;
+    rows.get(staleId).is_live = 0;
+    rows.get(staleId).ended_at = '2026-12-19 12:00:00';
+    const { lastInsertRowid: nextId } = await db.createStream({ user_id: 10, protocol: 'rtmp', managed_stream_id: 92 });
+    const marks = stamped.length;
+    const cleanupCalls = cleaned.length;
+    publishPicture(pending);
+    releaseMedia.resolve({ vods: [] });
+    await until(() => refused, 'stale RTMP setup did not refuse the publisher');
+    assert.deepEqual(reuses.at(-1), { id: staleId, user: 10, slot: 92, resetStart: true });
+    assert.equal(rtmp.activeStreams.has('ended-during-lookup'), false);
+    assert.equal(stamped.length, marks, 'a refused encoder cannot stamp evidence on the old row');
+    assert.equal(cleaned.length, cleanupCalls, 'a refused encoder never runs slot dedup');
+    assert.equal(rows.get(nextId).is_live, 1);
+    assert.equal(made.length, 4, 'a refused encoder never reaches Media recording');
+    close(pending);
+    console.log('rtmp first picture: real parser, recorder readiness and rejected stale setup passed');
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(() => {
     console.warn = warn;
     for (const p of pubs) close(p);
