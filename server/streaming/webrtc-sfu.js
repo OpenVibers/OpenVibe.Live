@@ -206,7 +206,7 @@ class WebRTCSFU extends EventEmitter {
             iceParameters: transport.iceParameters,
             iceCandidates: transport.iceCandidates,
             dtlsParameters: transport.dtlsParameters,
-            ...(viewerCurrent ? { release } : {}),
+            ...(viewerCurrent ? { release, isUsable: () => room.transports.get(key) === transport && !transport.closed } : {}),
         };
     }
 
@@ -353,7 +353,11 @@ class WebRTCSFU extends EventEmitter {
             producerId: consumer.producerId,
             kind: consumer.kind,
             rtpParameters: consumer.rtpParameters,
-            ...(viewerCurrent ? { release } : {}),
+            ...(viewerCurrent ? {
+                release,
+                isUsable: () => room.consumers.get(consumer.id)?.consumer === consumer && !consumer.closed &&
+                    (!producer || (!producer.closed && room.producers.get(producerId)?.producer === producer)),
+            } : {}),
         };
     }
 
