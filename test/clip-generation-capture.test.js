@@ -43,6 +43,7 @@ const byVod = (id) => [...cases.values()].find((c) => c.vodId === Number(id));
 const translateBodies = [];
 const runUrls = [];
 const runInputs = [];
+const runKeys = [];
 const signedObjectCalls = [];
 let refuseNextTranslate = false;
 function answer(body) {
@@ -54,10 +55,15 @@ function answer(body) {
     if (body && body.workflow === 'media.analyze') {
         runUrls.push(body.input && body.input.media_url);
         runInputs.push(body.input || {});
+        runKeys.push(body.idempotency_key);
         const targetId = Number(body.target && body.target.id);
         const c = byClip(targetId);
         if (c && c.holdRun) return { status: 202, body: { run: { id: `run_${targetId}`, status: 'running' } } };
-        if (c && c.noSpaceOnVerify && body.input && body.input.media_sha256) return { status: 201, body: { run: { id: `run_${targetId}`, status: 'failed', error: { code: 'media.no_space', detail: 'not enough free disk' } } } };
+        if (c && c.verifyError && body.input && body.input.media_sha256) return { status: 201, body: { run: { id: `run_${targetId}`, status: 'failed', error: { code: c.verifyError, detail: 'verification refused' } } } };
+        if (c && c.holdFallbackOnce && !body.input?.media_sha256) {
+            c.holdFallbackOnce = false;
+            return { status: 202, body: { run: { id: `run_${targetId}_stream`, status: 'running' } } };
+        }
         if (c && c.duringRun) { const fn = c.duringRun; c.duringRun = null; fn(c); }
         const ingestedHash = crypto.createHash('sha256').update(Buffer.from((c && c.bytes) || 'clip-bytes-v1')).digest('hex');
         if (c && c.flipBackAfterRun) c.bytes = 'clip-bytes-v1';
@@ -66,7 +72,7 @@ function answer(body) {
             output: {
                 overview: { text: 'A creator explains the project. Then the stream ends.', source: 'local_model' },
                 transcript: { available: true, language: 'en', text: 'Welcome everyone.', segments: [{ start: 1.25, end: 2.8, text: 'Welcome' }, { start: 2.9, end: 4.1, text: 'everyone.' }] },
-                streams: { video: true, audio: true }, highlights: [], scenes: [], signals: {}, gaps: [], duration_seconds: 30, analyzed_seconds: 30, speech_ratio: 0.1, media_sha256: body.input && body.input.media_sha256 ? ingestedHash : null,
+                streams: { video: true, audio: true }, highlights: [], scenes: [], signals: {}, gaps: [], duration_seconds: 30, analyzed_seconds: 30, speech_ratio: 0.1, media_sha256: body.input?.media_sha256 || c?.unexpectedFallbackHash ? ingestedHash : null,
             },
         } } };
     }
@@ -89,7 +95,7 @@ const aiServer = http.createServer((req, res) => {
     const raw = db.getDb();
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`).run(3, 'alice', 'alice', 'a'.repeat(32));
 
-    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10), makeCase(11), makeCase(12), makeCase(13)];
+    const all = [makeCase(0), makeCase(1, { objectVerified: false }), makeCase(2), makeCase(3), makeCase(4), makeCase(5), makeCase(6), makeCase(7), makeCase(8), makeCase(9), makeCase(10), makeCase(11), makeCase(12), makeCase(13), makeCase(14), makeCase(15), makeCase(16)];
     for (const c of all) {
         await db.run("INSERT INTO streams (id, user_id, title, started_at, ended_at) OVERRIDING SYSTEM VALUE VALUES (?, 3, 'capture stream', '2026-10-26 11:00:00', '2026-10-26 11:01:00')", [c.streamId]);
         await db.run('INSERT INTO clip_ai_state (clip_id) VALUES (?)', [c.clipId]);
@@ -112,6 +118,10 @@ const aiServer = http.createServer((req, res) => {
     media.listClips = async () => ({ clips: [] });
     media.viewCounts = async () => ({});
     principal.serviceHeaders = async () => ({ Authorization: 'Bearer [REDACTED]' });
+
+    // Title generation is a separate delayed background job; keep it off this
+    // test's fixture servers and database so it cannot race their teardown.
+    require('../server/ai/clip-title').soon = () => {};
 
     const commentsPath = require.resolve('../server/media-proxy/comments');
     require.cache[commentsPath] = { id: commentsPath, filename: commentsPath, loaded: true, exports: { commentCount: async () => 0 } };
@@ -331,19 +341,51 @@ const aiServer = http.createServer((req, res) => {
         assert.ok(!('source_revision' in flipped), 'ingest case: flip-back after ingest never stamps the wrong version words');
 
         // 19. Capacity: AI refuses the verification download (media.no_space).
-        // Streaming still analyzes the clip, unstamped -- never a verified stamp.
-        all[13].noSpaceOnVerify = true;
+        // Streaming still analyzes the clip, unstamped even if the response
+        // unexpectedly includes a checksum. Neither durable retry may stamp it.
+        const c19 = all[13];
+        c19.verifyError = 'media.no_space';
+        c19.unexpectedFallbackHash = true;
+        refuseNextTranslate = true;
         const runsBefore19 = runUrls.length;
-        const body19 = await analyzeCase(all[13]);
+        const body19 = await analyzeCase(c19);
         assert.ok(!('source_revision' in body19), 'capacity case: streaming fallback publishes unstamped');
         assert.strictEqual(runUrls.length, runsBefore19 + 2, 'capacity case: verified attempt then streaming attempt');
         assert.ok(!runInputs[runInputs.length - 1].media_sha256, 'capacity case: the fallback run sends no ingest expectation');
+        assert.strictEqual(runKeys[runsBefore19 + 1], runKeys[runsBefore19] + ':stream', 'capacity case: the fallback uses a distinct idempotency key');
+        assert.strictEqual((await db.getClipAiState(c19.clipId)).ai_analyzed_sha256, null, 'capacity case: ignore unexpected fallback hash in durable state');
+        await db.run("UPDATE clip_ai_state SET caption_publish_next_at = '2000-01-01 00:00:00' WHERE clip_id = ?", [c19.clipId]);
+        assert.strictEqual(await remote.publishDueRetries('clip'), 1);
+        assert.ok(!('source_revision' in bodiesFor(c19).at(-1)), 'capacity case: publish retry stays unstamped');
+
+        // 20. A generic source.too_large can be an intentional bound rather than
+        // a disk refusal. Never switch to streaming on that or on a mismatch.
+        for (const [c, verifyError] of [[all[14], 'source.too_large'], [all[15], 'media.hash_mismatch']]) {
+            c.verifyError = verifyError;
+            const before = runKeys.length;
+            assert.strictEqual(await remote.analyze('clip', { ...c.clip }), null, verifyError);
+            assert.strictEqual(runKeys.length, before + 1, verifyError + ' must not trigger streaming');
+            assert.strictEqual(bodiesFor(c).length, 0, verifyError + ' must not register a track');
+        }
+
+        // 21. A queued fallback is rejoined under the same stream key.
+        const c21 = all[16];
+        c21.verifyError = 'media.no_space';
+        c21.holdFallbackOnce = true;
+        const before21 = runKeys.length;
+        assert.strictEqual(await remote.analyze('clip', { ...c21.clip }), null, 'queued fallback waits');
+        assert.strictEqual(bodiesFor(c21).length, 0, 'queued fallback registers nothing');
+        assert.ok(!('source_revision' in await analyzeCase(c21)), 'rejoined fallback stays unstamped');
+        const [first, streamed] = runKeys.slice(before21);
+        assert.deepStrictEqual(runKeys.slice(before21), [first, streamed, first, streamed], 'rejoin uses both original identities');
+        assert.strictEqual(streamed, first + ':stream');
 
         console.log('clip-generation-capture: all cases pass');
     } finally {
         aiServer.close();
         webServer.close();
-        await db.close();
-        await globalThis.__ovChatTestDbClose?.();
+        // Close the Live preload lease too, not just the adopted query pool.
+        if (globalThis.__ovLiveTestDbClose) await globalThis.__ovLiveTestDbClose();
+        else await db.close();
     }
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -401,13 +401,15 @@ async function analyze(kind, item) {
             waitMs: Math.max(0, Number(process.env.LIVE_MEDIA_ANALYSIS_WAIT_MS ?? 60000) || 0), pollMs: 0,
         };
         let run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false, ...(expectIngestHash ? { media_sha256: expectIngestHash } : {}) }, runOpts);
-        if (expectIngestHash && run && run.error && run.error.code === 'media.no_space' && !aiService.usable(run)) {
+        let streamedFallback = false;
+        if (expectIngestHash && run?.status === 'failed' && run.error?.code === 'media.no_space') {
             // Capacity fallback (#692): verifying ingest needs the full download,
-            // which AI cannot fit right now. Analyze by streaming instead --
-            // unstamped (no ingest hash comes back, so the stamp gate stays shut)
-            // -- rather than retrying a download that cannot fit and producing
-            // nothing for a clip streaming analyzed fine before. A checksum
-            // mismatch NEVER falls back: unverified stays unverified.
+            // which AI cannot fit right now. Analyze by streaming instead,
+            // unstamped, rather than retrying a download that cannot fit and
+            // producing nothing for a clip streaming analyzed fine before. A checksum
+            // mismatch NEVER falls back. Neither does source.too_large:
+            // AI may be enforcing an intentional size cap, not disk room.
+            streamedFallback = true;
             run = await aiService.run('media.analyze', { media_url: mediaUrl, language, allow_paid: false }, { ...runOpts, idempotencyKey: `${runOpts.idempotencyKey}:stream` });
         }
         if (run && (run.status === 'queued' || run.status === 'running')) {
@@ -422,7 +424,11 @@ async function analyze(kind, item) {
         // The state setters derive ai_overview_short and store segments in the
         // existing [{start,end,text}] JSON format. AI signals/highlights have no
         // corresponding state columns; keep all other Live state untouched.
-        const analyzedHash = kind === 'clip' ? validAnalyzedHash(out.media_sha256) : null;
+        // Trust an ingest receipt only from the run that was asked to verify
+        // these exact bytes. The streaming result is unstamped even if its
+        // response unexpectedly includes a matching hash.
+        const analyzedHash = !streamedFallback && expectIngestHash &&
+            validAnalyzedHash(out.media_sha256) === expectIngestHash ? expectIngestHash : null;
         const overview = out.overview.text.trim();
         const segments = out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text }));
         // An overview Live already has (a model's, or a person's edit) is kept: AI's fills only a missing one.
