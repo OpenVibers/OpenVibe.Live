@@ -337,8 +337,13 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
         try {
             const rec = vod.recording;
             if (rec && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(rec.id || '')) && publicVod) {
-                const parts = await require('../streaming/recordings').presentParts(rec);
-                if (parts.length && parts.every((p) => Number.isFinite(p.start_sec) && Number.isFinite(p.duration_sec) && Number.isFinite(p.stream_offset_sec))) {
+                // A new part without an indexed duration or a known stream offset must not hide the
+                // earlier verified parts' highlights: keep the verified parts in the marker map.
+                const parts = (await require('../streaming/recordings').presentParts(rec)).filter((p) =>
+                    Number.isFinite(p.start_sec) && p.start_sec >= 0
+                    && Number.isFinite(p.duration_sec) && p.duration_sec > 0
+                    && Number.isFinite(p.stream_offset_sec) && p.stream_offset_sec >= 0);
+                if (parts.length) {
                     markerFeed = {
                         url: media.vodTimelineUrl(rec.id),
                         object_id: rec.id,

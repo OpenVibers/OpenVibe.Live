@@ -46,12 +46,18 @@ function _dvrMarkerFeedFromInfo(info) {
     const seen = new Set();
     const scalar = (v) => (v === null || v === undefined || v === '' ? NaN : Number(v));
     for (const p of f.parts) {
-        const vodId = scalar(p && p.vod_id), start = scalar(p && p.start_sec), duration = scalar(p && p.duration_sec), offset = scalar(p && p.stream_offset_sec);
-        if (!Number.isSafeInteger(vodId) || vodId <= 0 || seen.has(vodId) || !Number.isFinite(start) || start < 0
-            || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(offset) || offset < 0) return null;
+        if (!p || typeof p !== 'object') return null;
+        const vodId = scalar(p.vod_id);
+        if (!Number.isSafeInteger(vodId) || vodId <= 0 || seen.has(vodId)) return null;
         seen.add(vodId);
+        const start = scalar(p.start_sec), duration = scalar(p.duration_sec), offset = scalar(p.stream_offset_sec);
+        // A new part starting (zero duration, not yet indexed, or unknown stream offset) must not hide
+        // the earlier verified parts' highlights: drop only that unverified part from the marker map.
+        if (!Number.isFinite(start) || start < 0 || !Number.isFinite(duration) || duration <= 0
+            || !Number.isFinite(offset) || offset < 0) continue;
         parts.push({ vod_id: vodId, start_sec: start, duration_sec: duration, stream_offset_sec: offset });
     }
+    if (!parts.length) return null;
     parts.sort((a, b) => a.start_sec - b.start_sec);
     for (let i = 1; i < parts.length; i++) {
         if (parts[i].start_sec < parts[i - 1].start_sec + parts[i - 1].duration_sec - 1e-6) return null;
@@ -73,9 +79,26 @@ function _dvrVerifiedSpans(rows) {
     return out;
 }
 
-/** Bind a marker feed's markers to their verified part and local offset; unusable/gap markers are left out. */
+/**
+ * Which feed parts are proven to be the indexed parts of the canonical timeline: Media's elapsed markers
+ * are measured over its indexed fragments, while Live/Media part lengths can fall back to full file
+ * durations. A part maps only when the verified ranges start at its start and (except for the growing
+ * last part) end at its end; an unindexed earlier part shifts every part after it and proves no boundary.
+ */
+function _dvrIndexedParts(feed, ranges) {
+    const aligned = (ms, edge) => ranges.some((r) => Math.abs(r[edge] - ms) <= 1);
+    return feed.parts.map((p, i) => {
+        const startMs = Math.round(p.start_sec * 1000);
+        const endMs = Math.round((p.start_sec + p.duration_sec) * 1000);
+        return aligned(startMs, 'from') && (i === feed.parts.length - 1 || aligned(endMs, 'to'));
+    });
+}
+
+/** Bind a marker feed's markers to their verified indexed part and local offset; unproven/gap markers are left out. */
 function _dvrBindMarkers(rawMarkers, feed, ranges, gaps, revision) {
     if (!Array.isArray(rawMarkers)) return null;
+    const indexed = _dvrIndexedParts(feed, ranges);
+    if (!indexed.some(Boolean)) return [];
     const seen = new Set();
     const rows = [];
     for (const m of rawMarkers) {
@@ -86,11 +109,12 @@ function _dvrBindMarkers(rawMarkers, feed, ranges, gaps, revision) {
         if (!['highlight', 'chapter', 'restart'].includes(m.kind)) return null;
         if (!ranges.some((r) => r.from <= atMs && atMs < r.to)) continue;
         if (gaps.some((g) => g.from <= atMs && atMs < g.to)) continue;
-        // Canonical recording time is on the recording object; its verified parts map that moment to the
-        // stream time and to the one part/local offset a seek must land on (gaps between parts skipped).
+        // Canonical recording time is on the recording object; only parts proven indexed on that
+        // timeline may bind their local offset (withhold the marker otherwise, never click an earlier part).
         const recSec = atMs / 1000;
-        const part = feed.parts.find((p) => recSec >= p.start_sec && recSec < p.start_sec + p.duration_sec) || null;
-        if (!part) continue;
+        const idx = feed.parts.findIndex((p) => recSec >= p.start_sec && recSec < p.start_sec + p.duration_sec);
+        if (idx < 0 || !indexed[idx]) continue;
+        const part = feed.parts[idx];
         const localSec = recSec - part.start_sec;
         const streamSec = part.stream_offset_sec + localSec;
         if (!Number.isFinite(localSec) || !Number.isFinite(streamSec)) continue;

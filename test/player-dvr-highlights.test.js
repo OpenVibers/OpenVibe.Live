@@ -60,7 +60,7 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext([
     '_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar',
-    '_dvrGapAt', '_dvrMarkerFeedFromInfo', '_dvrVerifiedSpans', '_dvrBindMarkers', '_clearDvrMarkerRows', '_setDvrMarkerFeed',
+    '_dvrGapAt', '_dvrMarkerFeedFromInfo', '_dvrVerifiedSpans', '_dvrIndexedParts', '_dvrBindMarkers', '_clearDvrMarkerRows', '_setDvrMarkerFeed',
     '_updateDvrMarkerFeed', '_loadDvrMarkers', '_dvrNearMarker', '_dvrMarkerTarget', '_dvrMarkerRows', '_dvrMarkerNav',
     '_dvrStepMarker', '_dvrMarkersPaint',
 ].map(extract).join('\n'), ctx);
@@ -76,7 +76,8 @@ const PARTS = [
 const FEED_INFO = { marker_feed: { url: `https://media.test/v1/timelines/${OBJ}`, object_id: OBJ, parts: PARTS } };
 const feedFrom = (info = FEED_INFO) => vm.runInContext('_dvrMarkerFeedFromInfo(' + JSON.stringify(info) + ')', ctx);
 
-const RANGES = [{ from_ms: 0, to_ms: 120000 }, { from_ms: 150000, to_ms: 307000 }];
+// Verified ranges split at the part boundary (Media's epochs) as well as at the gap.
+const RANGES = [{ from_ms: 0, to_ms: 7000 }, { from_ms: 7000, to_ms: 120000 }, { from_ms: 150000, to_ms: 307000 }];
 const GAPS = [{ from_ms: 120000, to_ms: 150000, reason: 'restart' }];
 const RAW = [
     { id: 'intro', at_ms: 57000, kind: 'chapter', label: 'Intro' },       // canonical 57 s -> stream 60 s (local 50 s of part 6026)
@@ -127,6 +128,18 @@ assert.strictEqual(
     feedFrom().key,
     'parts are sorted into canonical order',
 );
+// A rollover's new part with zero duration or an unknown stream offset is dropped, keeping earlier verified parts.
+const earlyFeed = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [PARTS[0]] } });
+assert.ok(earlyFeed && earlyFeed.parts.length === 1);
+for (const [what, added] of [
+    ['zero duration', { ...PARTS[1], duration_sec: 0 }],
+    ['unknown stream offset', { ...PARTS[1], stream_offset_sec: null }],
+]) {
+    const partial = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [PARTS[0], added] } });
+    assert.ok(partial, `a new part with ${what} keeps the earlier verified highlights`);
+    assert.deepStrictEqual(partial.parts, earlyFeed.parts);
+    assert.strictEqual(partial.key, earlyFeed.key, `a new part with ${what} keeps the same marker feed key`);
+}
 assert.strictEqual(vm.runInContext(`_dvrVerifiedSpans([{from_ms:0,to_ms:10},{from_ms:5,to_ms:20}])`, ctx), null, 'overlapping ranges are not a verified proof');
 
 els['dvr-progress-bar'] = node();
@@ -140,6 +153,19 @@ const byId = Object.fromEntries(bound.map((m) => [m.id, m]));
 assert.deepStrictEqual({ part: byId.intro.partVodId, local: byId.intro.localSec, stream: byId.intro.streamSec }, { part: 6026, local: 50, stream: 60 }, 'a recording marker is bound to its verified part and offset');
 assert.deepStrictEqual({ part: byId.early.partVodId, local: byId.early.localSec, stream: byId.early.streamSec }, { part: 6025, local: 3, stream: 5 }, 'an earlier part marker is bound to that earlier part');
 assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro.revision }, { recording: OBJ, revision: 3 });
+
+// ── An unindexed earlier part: Media measures markers from indexed fragments, so the full-duration part
+//    mapping is not proven and the marker is withheld instead of clicking 5 s into the wrong part. ──
+{
+    const UNINDEXED = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [
+        { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+        { vod_id: 6101, start_sec: 100, duration_sec: 50, stream_offset_sec: 110 },
+    ] } });
+    const marker = [{ id: 'second_part_5s', at_ms: 5000, kind: 'highlight' }];
+    const withheld = JSON.parse(JSON.stringify(vm.runInContext(
+        `_dvrBindMarkers(${JSON.stringify(marker)}, ${JSON.stringify(UNINDEXED)}, [{from:0,to:50000}], [], 2)`, ctx)));
+    assert.deepStrictEqual(withheld, [], 'a marker whose indexed part/local mapping is not proven is withheld');
+}
 
 // ── The marker feed loader, refresh, stale-clearing and proof failures ─────
 (async () => {
@@ -200,7 +226,24 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
     await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
     assert.strictEqual(vm.runInContext('dvrState.markers', ctx), null, 'a malformed started_at fails the proof');
 
-    // A changed part map clears old controls at once, before the replacement feed lands.
+    // A rollover new part that is not verified yet keeps the earlier part's highlights and controls.
+    set({});
+    await loadFeed(earlyFeed, snap());
+    vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
+    assert.strictEqual(vm.runInContext('dvrState.markers.some((m) => m.id === "early")', ctx), true);
+    assert.strictEqual(els['dvr-prev-marker'].hidden, false);
+    for (const added of [{ ...PARTS[1], duration_sec: 0 }, { ...PARTS[1], stream_offset_sec: null }]) {
+        const nextFeed = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [PARTS[0], added] } });
+        fetchImpl = async () => ({ ok: true, json: async () => JSON.parse(snap()) });
+        vm.runInContext(`_updateDvrMarkerFeed(${JSON.stringify(nextFeed)})`, ctx);
+        assert.strictEqual(vm.runInContext('dvrState.markerFeed.key', ctx), earlyFeed.key);
+        await flush(); await waitFor(() => vm.runInContext('dvrState.markerFlight === null', ctx));
+        assert.strictEqual(vm.runInContext('dvrState.markers.some((m) => m.id === "early")', ctx), true,
+            'an incomplete new part keeps earlier verified markers');
+        assert.strictEqual(els['dvr-progress-markers'].children.length > 0, true);
+    }
+
+    // A changed verified part map clears old controls at once, before the replacement feed lands.
     set({});
     await loadFeed(feed, snap());
     const feed2 = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [...PARTS, { vod_id: 6027, start_sec: 307, duration_sec: 10, stream_offset_sec: 320 }] } });
@@ -245,6 +288,24 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
     els['video-element'].currentTime = 0;   // stream 2; Early is at stream 5 on part 6025
     assert.strictEqual(vm.runInContext('_dvrStepMarker(1)', ctx), true);
     assert.deepStrictEqual(switched.pop(), { local: 3, part: 6025 }, 'an earlier part marker uses that part and its own offset');
+
+    // An unindexed earlier part with full-duration lengths proves no part boundary: the marker is withheld.
+    set({});
+    const unindexedFeed = feedFrom({ marker_feed: { ...FEED_INFO.marker_feed, parts: [
+        { vod_id: 6100, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
+        { vod_id: 6101, start_sec: 100, duration_sec: 50, stream_offset_sec: 110 },
+    ] } });
+    await loadFeed(unindexedFeed, JSON.stringify({
+        object_id: OBJ, revision: 2, snapshot_at: '2026-12-18T00:00:00Z', started_at: null,
+        live_edge_at: null, live_edge_ms: 50000, ranges: [{ from_ms: 0, to_ms: 50000 }], gaps: [],
+        markers: [{ id: 'second_part_5s', at_ms: 5000, kind: 'highlight' }],
+    }));
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(vm.runInContext('dvrState.markers', ctx))), [],
+        'a marker measured over indexed fragments from an unindexed earlier part is withheld');
+    vm.runInContext('_dvrMarkersPaint(_dvrModel())', ctx);
+    assert.strictEqual(els['dvr-prev-marker'].hidden, true, 'withheld marker shows no control');
+    assert.strictEqual(els['dvr-next-marker'].hidden, true);
+    assert.strictEqual(els['dvr-progress-markers'].children.length, 0);
 
     // A marker whose resolver clamps or lands on another part is never enabled even if it is in the feed.
     set({ isLive: false, playingPart: PART1, activeAt: 10, recorded: 300, earlier: [PART1] });

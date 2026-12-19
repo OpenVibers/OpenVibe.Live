@@ -171,6 +171,19 @@ async function check(name, fn) {
                     { vod_id: 7026, start_sec: 678, duration_sec: 1221, stream_offset_sec: 709 },
                 ],
             });
+            // A new part with zero duration or unknown stream offset keeps the earlier verified part.
+            media.getVod = async (id) => ({ ...VODS[Number(id)], recording: { ...REC(), id: recId, parts: [
+                REC().parts[0], { ...REC().parts[1], duration_ms: 0 },
+            ] } });
+            const zero = (await call('/api/vods/7025/live-info')).json.marker_feed;
+            assert.deepStrictEqual(zero.parts, [{ vod_id: 7025, start_sec: 0, duration_sec: 678, stream_offset_sec: 28 }],
+                'a zero-duration new part does not hide the earlier highlight part');
+            media.getVod = async (id) => ({ ...VODS[Number(id)], recording: { ...REC(), id: recId, parts: [
+                ...REC().parts, { seq: 3, vod_id: 7099, start_ms: 1899000, duration_ms: 1000, gap_before_ms: 1000, stream_offset_ms: null },
+            ] } });
+            const unknown = (await call('/api/vods/7025/live-info')).json.marker_feed;
+            assert.deepStrictEqual(unknown.parts.map((p) => p.vod_id), [7025, 7026],
+                'a new part with an unknown stream offset keeps the earlier verified parts');
             // The D15 frames snapshot URL is still the per-part object; it is not the marker feed.
             media.getVod = async (id) => ({ ...VODS[Number(id)], is_recording: 1, status: 'recording', object_id: 'med_' + 'B'.repeat(26), recording: { ...REC(), id: recId } });
             const frames = (await call('/api/vods/7026/live-info')).json;
