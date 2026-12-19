@@ -1,12 +1,16 @@
 {
   "packageScope": "be9e23126fbc766f1092cb54d27582050d7a4af9d01b646ef82ca28933a22a89",
-  "common": ["test/package.json","test/helpers/package.json","test/helpers/no-db-guard.js"],
+  "common": [
+    "test/package.json",
+    "test/helpers/package.json",
+    "test/helpers/no-db-guard.js"
+  ],
   "paths": {
-    "package.json": "be26f42c8a5af99fd2256d389b5715ad240cd61a4159a2cab1b2c24f6f4ec78d",
+    "package.json": "5ca7a4fe16c351ba6d329591ecb35fc874489eb2fd728bcb1e5206722cb096e7",
     "public/css/features/home.css": "74874b910b6cddfc528a5fb8c07a33711fa31d07bf6d8acf6775809a3e701ec9",
     "public/css/home-fx.css": "c3cc74408100fdcb40b1c0be97182a58ba7f5083ff23d1dacf30f537a92757f5",
-    "public/css/style.css": "3f8af7c0389322b5b90798bb330f873ae11e89bd4e7eca199b6887dc38935dc5",
-    "public/features.json": "966da15bc0240c083a6ee9c2d86c7cc5ace5c25fedec42d79752855337bef0db",
+    "public/css/style.css": "768f23cba9a50db7e663a832b92f0000abf2f9fac24fe83cfb90dd224583b977",
+    "public/features.json": "89ec24169001a0ca6e4b455c755788b2e97397c83cb55109f42e3bb6ed465867",
     "public/fragments/home.html": "6d5dd67f0ace8198acfca0e4d3f2abb6adae04089051f15824a33ce16555fc9c",
     "public/index.html": "2d2ce59375942dae347d7b3e2040cde609e2ebc6a2901df315e32d9850c0e1a9",
     "public/js/app-home.js": "0fed854d6395c364d2fd281fb461e8daa1ef20a380d868718b1d13930263f01d",
@@ -37,16 +41,57 @@
     "test/restream-issues.test.js": "29fad38a1d40d383ca5359f7f40bd088339d031e5e4265970cc4e47544be18f0"
   },
   "tests": {
-    "home-feature-ready.test.js": ["package.json","public/features.json","public/js/app-home.js"],
-    "home-featured-note.test.js": ["public/js/home-featured.js"],
-    "home-feed-glimpse.test.js": ["public/css/features/home.css","public/fragments/home.html","public/js/app-home.js"],
-    "home-idle-rests.test.js": ["public/css/home-fx.css"],
-    "home-lite.test.js": ["public/css/home-fx.css","public/css/style.css","public/index.html","public/js/home-fx.js"],
-    "home-live-order.test.js": ["public/fragments/home.html","public/js/app-home.js"],
-    "home-stage-live.test.js": ["public/css/style.css","public/js/app-home.js","server/bot/embed","server/bot/embed.js","server/bot/package.json","server/package.json","server/streaming/routes.js"],
-    "home-star-open.test.js": ["public/css/features/home.css","public/js/app-home.js"],
-    "home-stat-board.test.js": ["public/js/app-home.js","public/js/stats-nerds.js"],
-    "home-stat-quiet.test.js": ["public/js/app-home.js"],
-    "restream-issues.test.js": ["server/package.json","server/streaming/package.json","server/streaming/restream-issues","server/streaming/restream-issues.js"]
+    "home-feature-ready.test.js": [
+      "package.json",
+      "public/features.json",
+      "public/js/app-home.js"
+    ],
+    "home-featured-note.test.js": [
+      "public/js/home-featured.js"
+    ],
+    "home-feed-glimpse.test.js": [
+      "public/css/features/home.css",
+      "public/fragments/home.html",
+      "public/js/app-home.js"
+    ],
+    "home-idle-rests.test.js": [
+      "public/css/home-fx.css"
+    ],
+    "home-lite.test.js": [
+      "public/css/home-fx.css",
+      "public/css/style.css",
+      "public/index.html",
+      "public/js/home-fx.js"
+    ],
+    "home-live-order.test.js": [
+      "public/fragments/home.html",
+      "public/js/app-home.js"
+    ],
+    "home-stage-live.test.js": [
+      "public/css/style.css",
+      "public/js/app-home.js",
+      "server/bot/embed",
+      "server/bot/embed.js",
+      "server/bot/package.json",
+      "server/package.json",
+      "server/streaming/routes.js"
+    ],
+    "home-star-open.test.js": [
+      "public/css/features/home.css",
+      "public/js/app-home.js"
+    ],
+    "home-stat-board.test.js": [
+      "public/js/app-home.js",
+      "public/js/stats-nerds.js"
+    ],
+    "home-stat-quiet.test.js": [
+      "public/js/app-home.js"
+    ],
+    "restream-issues.test.js": [
+      "server/package.json",
+      "server/streaming/package.json",
+      "server/streaming/restream-issues",
+      "server/streaming/restream-issues.js"
+    ]
   }
 }
