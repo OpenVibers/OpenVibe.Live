@@ -140,6 +140,39 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
+let _heroRotateTimer = null;
+function startHeroRotation(words) {
+    const el = document.getElementById('hero-rotate');
+    const generated = document.getElementById('hero-tagline-generated');
+    const authored = document.getElementById('hero-tagline-static');
+    clearInterval(_heroRotateTimer);
+    _heroRotateTimer = null;
+    if (!el || !generated || !authored) return;
+    if (!words?.length) {
+        generated.hidden = true;
+        el.textContent = '';
+        authored.classList.remove('is-standby');
+        authored.removeAttribute('aria-hidden');
+        return;
+    }
+    let i = 0;
+    el.textContent = words[i];
+    el.classList.add('visible');
+    authored.classList.add('is-standby');
+    authored.setAttribute('aria-hidden', 'true');
+    generated.hidden = false;
+    if (words.length < 2) return;
+    const timer = _heroRotateTimer = setInterval(function rotateHeroAudience() {
+        el.classList.remove('visible');
+        setTimeout(() => {
+            if (_heroRotateTimer !== timer) return;
+            i = (i + 1) % words.length;
+            el.textContent = words[i];
+            el.classList.add('visible');
+        }, 400);
+    }, 3000);
+}
+
 // ── Hero quip rotator (funny AI-generated slogans) ──────────────
 const HERO_FALLBACK_QUIPS = [
     'No investors. No suits. Just vibes.',
@@ -837,6 +870,17 @@ function _heroParallaxInit() {
 }
 
 // ── Hero data: stats + collage + AI slogans (falls back gracefully) ──
+function _cleanAudiences(arr) {
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(s => typeof s === 'string')
+        .map(s => s
+            .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
+            .replace(/^\s*for\s+/i, '')
+            .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
+            .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
+            .replace(/[.!,;:]+$/, ''))
+        .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
+}
 let _heroSloganView = null;
 function _heroSlogansCurrent(view) {
     return _heroSloganView === view && view.page.classList.contains('active')
@@ -850,6 +894,7 @@ function _stopHeroSlogans(view) {
     clearTimeout(view.overdue);
     clearInterval(_heroQuipTimer);
     _heroQuipTimer = null;
+    startHeroRotation();
     const quip = view.page.querySelector('#hero-quip');
     if (quip) {
         if (quip.textContent !== HERO_FALLBACK_QUIPS[0]) quip.textContent = HERO_FALLBACK_QUIPS[0];
@@ -861,12 +906,11 @@ function _applyHeroSlogans(view, batch) {
     if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
         || batch.updated_at <= view.updatedAt || !Number.isSafeInteger(batch.next_at) || batch.next_at <= batch.updated_at) return false;
     // The API also sends authored arrays on ai:false. Only a real, dated batch can replace either line.
-    // 12-18: the hero no longer shows "Live streaming for {audience}" (the owner: "expand beyond Live"); only the quips change.
+    const words = _cleanAudiences(batch.audiences);
     const quips = Array.isArray(batch.quips) ? batch.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
-    // A batch still counts (and dates the countdown) when it carries a usable audience, though the hero no longer shows it.
-    const audiences = Array.isArray(batch.audiences) && batch.audiences.some(a => typeof a === 'string' && a.trim() && a.length <= 60);
-    if (!audiences && !quips.length) return false;
+    if (!words.length && !quips.length) return false;
     view.updatedAt = batch.updated_at;
+    if (words.length) startHeroRotation(words);
     if (quips.length) startHeroQuips(quips);
     startSloganCountdown(view, batch.next_at);
     return true;
