@@ -2989,9 +2989,20 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 // reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
 // scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
 // persisted by logical broadcast so a fresh studio on another device emits the switch card.
+/** The durable broadcast key for a stream, resolving a fresh or resumed part's chain before device state or rate limits. */
+async function broadcastKeyFor(stream) {
+    if (!stream) return null;
+    if (stream.broadcast_id == null) {
+        try {
+            const id = await db.resolveStreamBroadcastId(stream);
+            if (id != null) stream.broadcast_id = id;
+        } catch { /* fall back to the stream row */ }
+    }
+    return broadcastEvents.broadcastKey(stream);
+}
 async function attachBroadcastDevice(stream) {
     if (!stream) return stream;
-    stream.broadcast_device = await db.getBroadcastDevice(broadcastEvents.broadcastKey(stream)).catch(() => null);
+    stream.broadcast_device = await db.getBroadcastDevice(await broadcastKeyFor(stream)).catch(() => null);
     return stream;
 }
 router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
@@ -3002,7 +3013,7 @@ router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
         if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
         const device = req.body && req.body.device;
         if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
-        await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), device);
+        await db.setBroadcastDevice(await broadcastKeyFor(stream), device);
         res.json({ ok: true, device });
     } catch (err) {
         console.error('[Streaming]', err.message);
@@ -3022,10 +3033,11 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         const ownerName = owner && (owner.display_name || owner.username);
         if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
         else delete event.name;
+        const broadcastKey = await broadcastKeyFor(stream);
         if (event.kind === 'device' && event.device) {
-            await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), event.device).catch(() => {});
+            await db.setBroadcastDevice(broadcastKey, event.device).catch(() => {});
         }
-        if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
+        if (!broadcastEvents.allow(broadcastKey, event.kind)) return res.json({ ok: true, rate_limited: true });
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
