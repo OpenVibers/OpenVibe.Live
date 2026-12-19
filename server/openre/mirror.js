@@ -42,6 +42,10 @@ function slotRef(payload) {
     return Number.isInteger(id) && id > 0 ? id : null;
 }
 
+// All three OpenRestream workers report an accepted End request with this exact cause.
+// Disconnects, lease loss and drain expiry remain resumable transport endings.
+const isDeliberateEnd = (type, reason) => type === 'openre.session.ended' && reason === 'end_requested';
+
 const toSqlTime = (iso) => { const d = iso ? new Date(iso) : new Date(); return Number.isNaN(d.getTime()) ? null : d.toISOString().replace('T', ' ').slice(0, 19); };
 
 /**
@@ -117,7 +121,10 @@ async function apply(event) {
     [sessionId, known ? known.managed_stream_id : slotRef(p), streamId, state, revision, toSqlTime(p.ended_at)]);
     if (!streamId) return { outcome: 'recorded' };
     const row = await db.getStreamById(streamId);
-    if (row && row.is_live) await db.endStream(streamId, 'ingest_ended');
+    const deliberate = isDeliberateEnd(type, p.end_reason);
+    // If the heartbeat sweep got here first, endStream adds the deliberate boundary
+    // without changing when the stream ended or its first recorded transport reason.
+    if (row && (row.is_live || deliberate)) await db.endStream(streamId, deliberate ? 'streamer' : 'ingest_ended');
     return {
         outcome: 'ended',
         after: async () => {
@@ -227,25 +234,34 @@ async function reconcileOnce() {
     try { rows = await db.all("SELECT * FROM openre_sessions WHERE state = 'live'"); } catch { rows = []; }
     let n = 0;
     for (const r of rows) {
-        // Live ended the row itself (End Stream, or stale cleanup while OpenRestream was unreachable):
-        // stop tracking it rather than keeping a live mirror of an offline stream.
         const row = r.stream_id ? await db.getStreamById(r.stream_id) : null;
-        if (row && !row.is_live) { await db.run("UPDATE openre_sessions SET state = 'detached', updated_at = ov_now() WHERE session_id = ?", [r.session_id]); continue; }
+        const locallyEnded = row && !row.is_live;
+        const detach = () => db.run("UPDATE openre_sessions SET state = 'detached', updated_at = ov_now() WHERE session_id = ? AND state = 'live'", [r.session_id]);
+        if (locallyEnded && Number(row.deliberate_end) === 1) { await detach(); continue; }
         let s;
         try { s = await client.getSession(r.session_id); } catch (err) {
             if (err.status === 404) s = null;
-            else continue; // OpenRestream unreachable: keep the last known state (bounded by CONFIRM_WINDOW_MIN)
+            else {
+                // Keep the last confirmed state for a live row; do not reattach a locally stopped one.
+                if (locallyEnded) await detach();
+                continue;
+            }
         }
         // A session OpenRestream no longer knows (the SDK answers null for a 404; older clients threw) has failed: without this
         // the row stayed 'live', ownsStream() stayed true and Live never took its own restream/recording back.
         if (!s) s = { state: 'failed', revision: r.revision + 1, ended_at: null };
+        const terminal = ['ending', 'ended', 'failed'].includes(s.state);
+        const type = `openre.session.${s.state === 'failed' ? 'failed' : 'ended'}`;
+        // The heartbeat sweep can beat the upstream End event. Check for a deliberate
+        // upstream End once before detaching, but never turn a locally stopped row live again.
+        if (locallyEnded && !(terminal && isDeliberateEnd(type, s.end_reason))) { await detach(); continue; }
         if (s.state === 'live' || s.state === 'starting') {
             await db.run("UPDATE openre_sessions SET confirmed_at = ov_now() WHERE session_id = ?", [r.session_id]);
             if (r.stream_id) await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ? AND is_live = 1', [r.stream_id]);
             // As soon as OpenRestream names its recording, the stream has one: replay, Clip button, auto-clips.
             if (r.stream_id) await require('./recording-link').linkSession(r, s).catch(() => {});
-        } else if (['ending', 'ended', 'failed'].includes(s.state)) {
-            const event = { source: 'openre', event_type: `openre.session.${s.state === 'failed' ? 'failed' : 'ended'}`, subject: { type: 'ingest_session', id: r.session_id, revision: Math.max(Number(s.revision) || 0, r.revision + 1) }, payload: { session_id: r.session_id, ended_at: s.ended_at } };
+        } else if (terminal) {
+            const event = { source: 'openre', event_type: type, subject: { type: 'ingest_session', id: r.session_id, revision: Math.max(Number(s.revision) || 0, r.revision + 1) }, payload: { session_id: r.session_id, ended_at: s.ended_at, end_reason: s.end_reason } };
             const out = await db.getDb().tx(async () => await apply(event));
             if (out.after) out.after();
             n++;
