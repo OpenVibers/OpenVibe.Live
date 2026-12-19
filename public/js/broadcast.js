@@ -435,6 +435,9 @@ function attachLocalStreamRecoveryHandlers(streamId) {
                 if (ss2) {
                     ss2._videoTrackMutedAt = null;
                     ss2._watchdogResetRequested = true; // signal watchdog to reset timer
+                    if (ss2.vodDevice) Promise.resolve(ss2._vodStopping).then(() => {
+                        if (isStillCurrent() && currentStream.getVideoTracks().includes(track)) startVodRecording(streamId);
+                    });
                 }
             }
         });
@@ -2311,21 +2314,16 @@ function _detachVodForBackground(streamId) {
     const recorder = ss.vodRecorder;
     const streamDataId = ss.streamData?.id;
     const finalized = ss.vodFinalized;
-    const segmentId = ss.vodSegmentId || 0;
     const chunks = ss.vodChunks ? ss.vodChunks.splice(0) : [];
-
-    // Redirect any final ondataavailable events to our standalone array
     if (recorder) {
-        recorder.ondataavailable = (e) => {
-            if (e.data && e.data.size > 0) chunks.push(e.data);
-        };
+        const segmentId = ss.vodSegmentId;
+        recorder.ondataavailable = (e) => { if (e.data?.size) chunks.push({ segmentId, data: e.data }); };
     }
-
-    // Prevent cleanupStream from stopping the recorder or clearing chunks
+    // Stop first; cleanup below ends the devices. The final callback now belongs to this detached queue.
+    const stopped = _stopVodRecorder(recorder);
+    const uploading = ss.vodUploading;
     ss.vodRecorder = null;
-    ss.vodChunks = [];
-
-    return { recorder, chunks, streamDataId, finalized, segmentId };
+    return { stopped, uploading, chunks, streamDataId, finalized };
 }
 
 /**
@@ -2336,25 +2334,9 @@ function _backgroundStreamEnd(streamId, vodCtx) {
     (async () => {
         if (vodCtx) {
             try {
-                // Stop recorder — triggers final ondataavailable into vodCtx.chunks
-                if (vodCtx.recorder && vodCtx.recorder.state !== 'inactive') {
-                    try { vodCtx.recorder.stop(); } catch {}
-                    await new Promise(r => setTimeout(r, 600));
-                }
-
-                // Upload remaining chunks
-                if (vodCtx.chunks.length > 0 && vodCtx.streamDataId) {
-                    const blob = new Blob(vodCtx.chunks, { type: 'video/webm' });
-                    if (blob.size >= 100) {
-                        const fd = new FormData();
-                        fd.append('chunk', blob, `chunk-${streamId}-final.webm`);
-                        fd.append('segmentId', String(vodCtx.segmentId || 1));
-                        await fetch(`/api/vods/stream/${vodCtx.streamDataId}/chunk`, {
-                            method: 'POST',
-                            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
-                            body: fd,
-                        });
-                    }
+                await Promise.all([vodCtx.stopped, vodCtx.uploading]);
+                while (vodCtx.chunks.length && vodCtx.streamDataId) {
+                    await _postVodBatch(vodCtx.streamDataId, streamId, _takeVodBatch(vodCtx.chunks));
                 }
 
                 // Tell server to remux for seeking
@@ -3252,7 +3234,7 @@ function captureLiveThumbnail(streamId) {
 function startVodRecording(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.localStream) return;
-    if (ss.vodRecorder && ss.vodRecorder.state !== 'inactive') return;
+    if (ss.vodRecorder || ss._vodStopping || ss._vodInputChanges) return;
     if (ss.vodServerRecording) return;   // server ingest is recording this stream — no browser chunks
     if (ss.vodOff) return;               // the channel records nothing
     // This recorder is only the fallback for a stream the server does not record itself (Media ingest from the SFU):
@@ -3266,29 +3248,46 @@ function startVodRecording(streamId) {
         const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
         if (!mimeType) { console.warn('[VOD] No supported codec'); return; }
 
-        ss.vodChunks = [];          // pending chunks queue
-        ss.vodUploading = false;    // upload lock
-        ss.vodFinalized = false;    // prevent double finalize on actual stream end
-        ss.vodSegmentId = (ss.vodSegmentId || 0) + 1;
-        const recorder = new MediaRecorder(ss.localStream, {
+        // The broadcast controls mutate localStream. A recorder segment owns its track set.
+        const tracks = ss.localStream.getTracks();
+        const video = tracks.find((track) => track.kind === 'video');
+        if (video && (video.muted || video.readyState !== 'live' || (ss._compositeCanvas && document.hidden))) return;
+        const input = new MediaStream(tracks.filter((track) => track.readyState === 'live'));
+        if (!input.getTracks().length) return;
+        const segmentId = (ss.vodSegmentId || 0) + 1;
+        const recorder = new MediaRecorder(input, {
             mimeType,
             videoBitsPerSecond: Math.max(600000, Math.round(getTargetVideoBitrate() * 0.85)),
             audioBitsPerSecond: 128000,
         });
+        const stopped = new Promise((resolve) => recorder.addEventListener('stop', resolve, { once: true }));
+        _vodRecorderStopped.set(recorder, stopped);
+        const watch = new AbortController();
+        const stopForVideo = () => {
+            if (ss.vodRecorder === recorder) uploadVodRecording(streamId, { finalizeStream: false }).catch(() => {});
+        };
+        if (video) {
+            video.addEventListener('mute', stopForVideo, { signal: watch.signal });
+            video.addEventListener('ended', stopForVideo, { signal: watch.signal });
+        }
+        stopped.then(() => {
+            watch.abort();
+            if (ss.vodRecorder === recorder && !ss._vodStopping) ss.vodRecorder = null;
+        });
+        ss.vodChunks ||= [];
+        ss.vodSegmentId = segmentId;
         ss.vodRecorder = recorder;
-
+        ss.vodFinalized = false;
         recorder.ondataavailable = (e) => {
-            if (ss.vodRecorder !== recorder) return;   // a recorder replaced by restartVodRecording: its last slice is dropped
-            if (e.data.size > 0) {
-                ss.vodChunks.push(e.data);
-                uploadVodChunk(streamId);   // try to flush immediately
-            }
+            if (ss.vodRecorder !== recorder || !e.data?.size) return;
+            ss.vodChunks.push({ segmentId, data: e.data });
+            uploadVodChunk(streamId);
         };
 
         // Capture chunks every 30 seconds
         ss.vodRecorder.start(30000);
         console.log('[VOD] Incremental recording started for stream', streamId, 'segment', ss.vodSegmentId);
-    } catch (err) { console.warn('[VOD] Failed to start:', err); }
+    } catch (err) { ss.vodRecorder = null; console.warn('[VOD] Failed to start:', err); }
 }
 
 const VOD_ASK_TRIES = 4;          // 0, 8, 16, 24 s after going live: the server opens its recording within seconds
@@ -3373,133 +3372,107 @@ function _vodDeviceStop(streamId) {
     uploadVodRecording(streamId, { finalizeStream: false }).catch(() => {});
 }
 
-/**
- * Start a fresh MediaRecorder for a stream whose recording the server has to open again (needs-header): only a
- * recorder's first slice carries the WebM header, so the pending slices are dropped and the next upload starts a
- * playable file.
- */
-function restartVodRecording(streamId) {
-    const ss = getStreamState(streamId);
-    if (!ss) return;
-    const old = ss.vodRecorder;
-    ss.vodRecorder = null;
-    ss.vodChunks = [];
-    if (old && old.state !== 'inactive') { try { old.stop(); } catch {} }
-    console.log('[VOD] Restarting the browser recorder so the next slice starts a new file');
-    startVodRecording(streamId);
+const _vodRecorderStopped = new WeakMap();
+async function _stopVodRecorder(recorder) {
+    if (!recorder) return;
+    if (recorder.state !== 'inactive') { try { recorder.stop(); } catch { /* already stopped */ } }
+    const stopped = _vodRecorderStopped.get(recorder);
+    if (!stopped) return;
+    // MediaRecorder fires stop after its final dataavailable; a busy page need not finish in 500ms.
+    let limit;
+    try { await Promise.race([stopped, new Promise((resolve) => { limit = setTimeout(resolve, 5000); })]); }
+    finally { clearTimeout(limit); }
 }
 
-/**
- * Upload the next pending VOD chunk to the server.
- * Sequential — only one upload at a time per stream to maintain chunk order.
- */
-async function uploadVodChunk(streamId) {
+function _takeVodBatch(chunks) {
+    const { segmentId } = chunks[0];
+    let n = 1;
+    while (n < chunks.length && chunks[n].segmentId === segmentId) n++;
+    return { segmentId, blob: new Blob(chunks.splice(0, n).map((chunk) => chunk.data), { type: 'video/webm' }) };
+}
+
+function _postVodBatch(id, streamId, { segmentId, blob }) {
+    if (blob.size < 100) return null;
+    const fd = new FormData();
+    fd.append('chunk', blob, 'chunk-' + streamId + '-' + Date.now() + '.webm');
+    fd.append('segmentId', String(segmentId));
+    return fetch('/api/vods/stream/' + id + '/chunk', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }, body: fd,
+        signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(15000) : undefined,
+    });
+}
+
+// One upload at a time per broadcast. The segment ID travels with its bytes.
+function uploadVodChunk(streamId) {
     const ss = getStreamState(streamId);
-    if (!ss || ss.vodUploading || !ss.vodChunks.length || !ss.streamData) return;
-
-    ss.vodUploading = true;
-    try {
-        // Drain all pending chunks into one blob for this upload
-        const blob = new Blob(ss.vodChunks.splice(0), { type: 'video/webm' });
-        if (blob.size < 100) { ss.vodUploading = false; return; }
-
-        const fd = new FormData();
-        fd.append('chunk', blob, `chunk-${streamId}-${Date.now()}.webm`);
-        fd.append('segmentId', String(ss.vodSegmentId || 1));
-
-        const resp = await fetch(`/api/vods/stream/${ss.streamData.id}/chunk`, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
-            body: fd,
-        });
-
-        if (resp.ok) {
-            const data = await resp.json();
-            if (data.vodId) ss.vodId = data.vodId;
-            if (data.status === 'server-recording') {
-                // The server records this stream itself (Media ingest) — browser chunks are not
-                // needed and would only make orphan VOD shells. Stop the local recorder for good.
-                ss.vodServerRecording = true;
-                ss.vodDevice = false;
-                _bcRecOffer(streamId, null);
-                ss.vodChunks = [];
-                if (ss.vodRecorder && ss.vodRecorder.state !== 'inactive') { try { ss.vodRecorder.stop(); } catch {} }
-                ss.vodRecorder = null;
-                console.log('[VOD] Server-side recording active — browser chunk upload stopped');
-            }
-        } else if (resp.status === 403) {
-            // Recording is off for this channel (or the stream is not this account's): every later slice would be
-            // refused too, so the recorder stops instead of encoding and uploading for the rest of the stream.
-            ss.vodOff = true;
-            ss.vodChunks = [];
-            const old = ss.vodRecorder; ss.vodRecorder = null;
-            if (old && old.state !== 'inactive') { try { old.stop(); } catch {} }
-            console.log('[VOD] The server refuses this recording — browser recording stopped');
-        } else if (resp.status === 409) {
-            const data = await resp.json().catch(() => ({}));
-            if (data.status === 'stream-ended') {
-                // The server ended this stream: nothing more to record, and no new VOD should start from it.
-                ss.vodChunks = [];
-                const old = ss.vodRecorder; ss.vodRecorder = null;
-                if (old && old.state !== 'inactive') { try { old.stop(); } catch {} }
-                console.log('[VOD] The stream has ended on the server — browser recording stopped');
-            } else if (data.status === 'needs-header') {
-                restartVodRecording(streamId);
-            }
-        } else {
-            console.warn('[VOD] Chunk upload HTTP error:', resp.status);
+    if (!ss?.vodChunks?.length || !ss.streamData) return ss?.vodUploading;
+    if (ss.vodUploading) return ss.vodUploading;
+    let restart = false;
+    ss.vodUploading = (async () => {
+        while (getStreamState(streamId) === ss && ss.vodChunks.length) {
+            const part = _takeVodBatch(ss.vodChunks);
+            try {
+                const resp = await _postVodBatch(ss.streamData.id, streamId, part);
+                if (!resp) continue;
+                const data = await resp.json().catch(() => ({}));
+                if (getStreamState(streamId) !== ss) return;
+                if (data.vodId) ss.vodId = data.vodId;
+                if (data.status === 'server-recording' || resp.status === 403 || data.status === 'stream-ended') {
+                    if (data.status === 'server-recording') ss.vodServerRecording = true;
+                    else ss.vodOff = true;
+                    ss.vodDevice = false;
+                    _bcRecOffer(streamId, null);
+                    const old = ss.vodRecorder;
+                    ss.vodRecorder = null;
+                    ss.vodChunks = [];
+                    await _stopVodRecorder(old);
+                    return;
+                }
+                if (resp.status === 409 && data.status === 'needs-header') {
+                    // Drop only the refused part. Each later segment starts with its own header.
+                    ss.vodChunks = ss.vodChunks.filter((chunk) => chunk.segmentId !== part.segmentId);
+                    if (ss.vodSegmentId === part.segmentId) {
+                        const old = ss.vodRecorder;
+                        ss.vodRecorder = null;
+                        await _stopVodRecorder(old);
+                        restart = true;
+                    }
+                } else if (!resp.ok) console.warn('[VOD] Chunk upload HTTP error:', resp.status);
+            } catch (err) { console.warn('[VOD] Chunk upload failed:', err.message); }
         }
-    } catch (err) {
-        console.warn('[VOD] Chunk upload failed:', err.message);
-    }
-    ss.vodUploading = false;
-
-    // If more chunks arrived while we were uploading, flush again
-    if (ss.vodChunks.length > 0) uploadVodChunk(streamId);
+    })().finally(() => {
+        ss.vodUploading = null;
+        if (restart && getStreamState(streamId) === ss) startVodRecording(streamId);
+    });
+    return ss.vodUploading;
 }
 
-/**
- * Stop recording and finalize the VOD.
- * Flushes remaining chunks and tells the server to remux for seeking.
- */
 async function uploadVodRecording(streamId, { finalizeStream = true } = {}) {
     const ss = getStreamState(streamId);
     if (!ss) return;
-
-    // Stop the MediaRecorder (triggers final ondataavailable)
-    if (ss.vodRecorder && ss.vodRecorder.state !== 'inactive') {
-        try { ss.vodRecorder.stop(); } catch {}
-        await new Promise(r => setTimeout(r, 500)); // wait for final chunk
+    if (ss.vodRecorder && !ss._vodStopping) {
+        const recorder = ss.vodRecorder;
+        ss._vodStopping = _stopVodRecorder(recorder).finally(() => {
+            if (ss.vodRecorder === recorder) ss.vodRecorder = null;
+            ss._vodStopping = null;
+        });
     }
+    if (ss._vodStopping) await ss._vodStopping;
+    const uploading = uploadVodChunk(streamId) || ss.vodUploading;
+    // A source change needn't wait for network; the old bytes stay ahead of the new segment in the queue.
+    if (!finalizeStream || !ss.streamData || ss.vodFinalized) return;
+    ss.vodFinalized = true;
+    await uploading;
+    try {
+        await fetch('/api/vods/stream/' + ss.streamData.id + '/finalize', {
+            method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' },
+        });
+    } catch (err) { console.warn('[VOD] Finalize request failed (server will auto-finalize):', err.message); }
+}
 
-    // Flush any remaining chunks
-    if (ss.vodChunks && ss.vodChunks.length > 0) {
-        await uploadVodChunk(streamId);
-        // Wait for upload to complete
-        let retries = 0;
-        while (ss.vodUploading && retries++ < 20) await new Promise(r => setTimeout(r, 300));
-    }
-
-    // Tell server to finalize (remux for seeking, update duration)
-    if (finalizeStream && ss.streamData && !ss.vodFinalized) {
-        ss.vodFinalized = true;
-        try {
-            await fetch(`/api/vods/stream/${ss.streamData.id}/finalize`, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${localStorage.getItem('token')}`,
-                    'Content-Type': 'application/json',
-                },
-            });
-            console.log('[VOD] Finalized for stream', streamId);
-        } catch (err) {
-            console.warn('[VOD] Finalize request failed (server will auto-finalize):', err.message);
-        }
-    }
-
-    ss.vodChunks = [];
-    ss.vodRecorder = null;
-    if (finalizeStream) ss.vodSegmentId = 0;
+function _holdVodInput(ss) {
+    ss._vodInputChanges = (ss._vodInputChanges || 0) + 1;
+    return () => { ss._vodInputChanges--; };
 }
 
 // Upload last chunk on page unload as best-effort
@@ -3508,11 +3481,11 @@ if (typeof window !== 'undefined') {
         for (const [streamId, ss] of broadcastState.streams) {
             if (ss.vodChunks && ss.vodChunks.length > 0 && ss.streamData) {
                 // Use sendBeacon for reliable last-chance upload
-                const blob = new Blob(ss.vodChunks.splice(0), { type: 'video/webm' });
+                const { segmentId, blob } = _takeVodBatch(ss.vodChunks);
                 if (blob.size > 100) {
                     const fd = new FormData();
                     fd.append('chunk', blob, `chunk-${streamId}-final.webm`);
-                    fd.append('segmentId', String(ss.vodSegmentId || 1));
+                    fd.append('segmentId', String(segmentId));
                     navigator.sendBeacon(`/api/vods/stream/${ss.streamData.id}/chunk?token=${localStorage.getItem('token')}`, fd);
                 }
             }
@@ -5837,11 +5810,7 @@ async function _rebuildScreenShareAudio(audioId, streamId) {
 
     // Only touches anything on the one-off migration from a pre-mixer session.
     const published = ss.localStream?.getAudioTracks()[0] || null;
-    if (published !== finalAudioTrack && ss.localStream) {
-        if (published) ss.localStream.removeTrack(published);
-        ss.localStream.addTrack(finalAudioTrack);
-        _republishAudioTrack(streamId, finalAudioTrack);
-    }
+    if (published !== finalAudioTrack && ss.localStream) await _republishAudioTrack(streamId, finalAudioTrack);
     toast(newMicStream ? 'Microphone updated (screen share mode)' : 'Microphone off (screen share mode)', 'success');
 }
 
@@ -6350,7 +6319,13 @@ async function _switchActiveAudio(audioId) {
         }
     }
 
-    // Stop old audio track
+    const capture = ss.localStream;
+    const releaseVod = _holdVodInput(ss);
+    await uploadVodRecording(streamId, { finalizeStream: false }).finally(releaseVod);
+    if (getStreamState(streamId) !== ss || !capture || ss.localStream !== capture) {
+        newStream.getTracks().forEach((track) => track.stop());
+        return;
+    }
     const oldTrack = ss.localStream.getAudioTracks()[0];
     if (oldTrack) { oldTrack.stop(); ss.localStream.removeTrack(oldTrack); }
     ss.localStream.addTrack(newTrack);
@@ -6358,8 +6333,9 @@ async function _switchActiveAudio(audioId) {
     // Replace on all viewer connections, RobotStreamer, and SFU producers
     _replaceAllViewerTracks(streamId);
 
-    // Apply manual gain if enabled
+    // Apply manual gain before the next recorder takes its track snapshot.
     applyManualGain(streamId);
+    if (ss.vodDevice) startVodRecording(streamId);
 
     toast('Microphone switched', 'success');
 }
@@ -6413,7 +6389,8 @@ async function _switchActiveCamera(cameraId, opts = {}) {
 }
 
 async function _switchActiveCameraNow(cameraId, opts = {}) {
-    const ss = getActiveStreamState();
+    const streamId = broadcastState.activeStreamId;
+    const ss = getStreamState(streamId);
     if (!ss || !ss.localStream) return;
 
     // Block live camera replacement during screen share — screen mode owns the video track.
@@ -6422,7 +6399,9 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
         return;
     }
 
-    const videoTrack = ss.localStream.getVideoTracks()[0]; if (!videoTrack) return;
+    const capture = ss.localStream;
+    const stillCurrent = () => getStreamState(streamId) === ss && ss.localStream === capture;
+    const videoTrack = capture.getVideoTracks()[0]; if (!videoTrack) return;
     const oldSettings = videoTrack.getSettings();
     const oldDeviceId = oldSettings.deviceId;
     // `force` reopens the same camera: the phone gave it to another app and this tab's track ended or froze.
@@ -6452,9 +6431,9 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
 
     // A browser recording ends when its stream's tracks change (MediaRecorder stops with an error): close the
     // segment first and start the next one after the switch, as the screen share toggle does.
-    const streamId = broadcastState.activeStreamId;
-    const recording = !!(ss.vodRecorder && ss.vodRecorder.state !== 'inactive');
-    if (recording) await uploadVodRecording(streamId, { finalizeStream: false });
+    const releaseVod = _holdVodInput(ss);
+    const recording = !!ss.vodRecorder;
+    const closeVod = () => recording ? uploadVodRecording(streamId, { finalizeStream: false }) : null;
 
     // Open the new camera before stopping the old one where the phone allows it, and either way keep the old
     // track in the stream until the new camera delivers frames (12-17, stream 3407: a flip froze every viewer
@@ -6482,6 +6461,8 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
         let newStream = await tryOpen(3000);
         if (!newStream) {
             // The phone will not open a second camera beside the first: close it and open the new one now.
+            await closeVod();
+            if (!stillCurrent()) return;
             suppressRecovery();
             _stopBroadcastLight(ss);   // the light watch lets go of the camera it read before that camera stops (12-14)
             videoTrack.stop();
@@ -6492,6 +6473,11 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
 
         const newTrack = newStream.getVideoTracks()[0];
         await _bcWaitTrackFrames(newTrack);
+        await closeVod();
+        if (!stillCurrent()) {
+            newStream.getTracks().forEach((track) => track.stop());
+            return;
+        }
         if (!ss._suppressRecovery) suppressRecovery();
         _stopBroadcastLight(ss);
         if (videoTrack.readyState === 'live') videoTrack.stop();
@@ -6502,15 +6488,14 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
         ss._bcSwitchKeyframeBlip = !!(ns.width && ns.height && oldSettings.width && oldSettings.height
             && (ns.width !== oldSettings.width || ns.height !== oldSettings.height));
         ss.localStream.addTrack(newTrack);
-        syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-        _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+        syncRobotStreamerTracks(streamId).catch(() => {});
+        _syncSfuProducerTracks(streamId).catch(() => {});
         const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
         _detectBroadcastVerticalPreview(ss.localStream);
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;   // the frame watchdog counts from the new track now, never the stopped one
-        if (recording) startVodRecording(streamId);
         const appliedDeviceId = newTrack.getSettings?.().deviceId || cameraId || 'default';
         // Warn if browser gave us a different camera than requested
         if (cameraId && cameraId !== 'default' && appliedDeviceId && appliedDeviceId !== cameraId) {
@@ -6525,24 +6510,28 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
         console.error('[Broadcast] switch camera failed:', err);
         _bcCamDiag(ss, 'cam-switch-failed', { error: `${err && err.name}: ${String(err && err.message).slice(0, 100)}` });
         try {
+            if (!stillCurrent() || videoTrack.readyState === 'live') throw err;
             const recovery = await _getUserMediaWithTimeout({ video: { deviceId: oldDeviceId ? { ideal: oldDeviceId } : undefined, facingMode: { ideal: oldSettings.facingMode || 'user' }, width: { ideal: trackWidth }, height: { ideal: trackHeight }, frameRate: { ideal: trackFrameRate } } });
             const recoveryTrack = recovery.getVideoTracks()[0];
+            if (!stillCurrent()) { recoveryTrack.stop(); throw err; }
             const rs = recoveryTrack.getSettings?.() || {};
             ss._bcSwitchKeyframeBlip = !!(rs.width && rs.height && oldSettings.width && oldSettings.height
                 && (rs.width !== oldSettings.width || rs.height !== oldSettings.height));
             ss.localStream.addTrack(recoveryTrack);
-            syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-            _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+            syncRobotStreamerTracks(streamId).catch(() => {});
+            _syncSfuProducerTracks(streamId).catch(() => {});
             const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
             _detectBroadcastVerticalPreview(ss.localStream);
             _syncCameraSelectionUI(oldDeviceId || 'default');
         } catch { /* truly stuck — no video track */ }
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;
-        if (recording) startVodRecording(streamId);
         throw err;
+    } finally {
+        releaseVod();
+        if (getStreamState(streamId) === ss && (recording || ss.vodDevice)) startVodRecording(streamId);
     }
 }
 
@@ -6676,6 +6665,13 @@ function _bcSayAway(away) {
     }
 }
 document.addEventListener('visibilitychange', () => {
+    for (const [id, ss] of broadcastState.streams) {
+        if (!ss._compositeCanvas || !ss.vodDevice) continue;
+        if (document.hidden) uploadVodRecording(id, { finalizeStream: false }).catch(() => {});
+        else Promise.resolve(ss._vodStopping).then(() => {
+            if (getStreamState(id) === ss && !document.hidden) startVodRecording(id);
+        });
+    }
     if (document.hidden) { _bcHiddenAt = Date.now(); _bcSayAway(true); return; }
     const away = _bcHiddenAt ? Date.now() - _bcHiddenAt : 0;
     _bcHiddenAt = 0;
@@ -6886,6 +6882,8 @@ async function toggleCameraOverlay() {
     if (btn) btn.setAttribute('aria-busy', 'true');
     try {
         if (wasOn) {
+            if (ss._compositeCanvas) await uploadVodRecording(streamId, { finalizeStream: false });
+            if (!current()) return;
             // Remove only the camera. Leave the screen picker, mic and mixer alone.
             if (ss._compositeCanvas) {
                 const audio = _mixOutputTrack(ss) || ss.localStream.getAudioTracks()[0];
@@ -7137,11 +7135,7 @@ async function toggleScreenShareMic() {
         // tell the consumers that hold their own reference.
         const mixed = _mixOutputTrack(ss);
         const published = ss.localStream?.getAudioTracks()[0] || null;
-        if (mixed && published !== mixed && ss.localStream) {
-            if (published) ss.localStream.removeTrack(published);
-            ss.localStream.addTrack(mixed);
-            _republishAudioTrack(broadcastState.activeStreamId, mixed);
-        }
+        if (mixed && published !== mixed && ss.localStream) await _republishAudioTrack(broadcastState.activeStreamId, mixed);
         ss._micEnabled = true;
         toast('Mic unmuted', 'info');
     }
@@ -7156,34 +7150,24 @@ async function toggleScreenShareMic() {
  * tracks at all, so the VOD segment is rolled instead; the chunked uploader already
  * treats segments as independent, so this costs a segment boundary and nothing else.
  */
-function _republishAudioTrack(streamId, track) {
+async function _republishAudioTrack(streamId, track) {
     const ss = getStreamState(streamId);
-    if (!ss || !track) return;
-
-    // Local SFU producer
+    const capture = ss?.localStream;
+    const oldTrack = capture?.getAudioTracks()[0];
+    if (!capture || !track || oldTrack === track) return;
+    const releaseVod = _holdVodInput(ss);
     try {
+        await uploadVodRecording(streamId, { finalizeStream: false });
+        if (getStreamState(streamId) !== ss || ss.localStream !== capture) return;
+        if (oldTrack) capture.removeTrack(oldTrack);
+        capture.addTrack(track);
         const st = _sfuProduceStates.get(streamId);
         st?.audioProducer?.replaceTrack({ track }).catch((e) => console.warn('[Broadcast] SFU audio replaceTrack failed:', e.message));
-    } catch { /* */ }
-
-    // RobotStreamer producer
-    try {
         ss.robotStreamer?.audioProducer?.replaceTrack({ track }).catch((e) => console.warn('[RS Restream] audio replaceTrack failed:', e.message));
-    } catch { /* */ }
-
-    // VOD: MediaRecorder is bound to the tracks it was constructed with, so roll the
-    // segment. uploadVodRecording({finalizeStream:false}) flushes what has been captured
-    // so far without ending the recording server-side; startVodRecording() then opens a
-    // fresh segment around the new track. The chunk uploader already treats segments as
-    // independent units, so the cost is one segment boundary.
-    (async () => {
-        try {
-            if (!ss.vodRecorder || ss.vodRecorder.state === 'inactive') return;
-            console.log('[VOD] Rolling segment to pick up the new audio track');
-            await uploadVodRecording(streamId, { finalizeStream: false });
-            startVodRecording(streamId);
-        } catch (e) { console.warn('[VOD] Could not roll segment for audio change:', e.message); }
-    })();
+    } finally {
+        releaseVod();
+        if (getStreamState(streamId) === ss && ss.vodDevice) startVodRecording(streamId);
+    }
 }
 
 /** Release only the camera/composite; screen and microphone may still be live. */

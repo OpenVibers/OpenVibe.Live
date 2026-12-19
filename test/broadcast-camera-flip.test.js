@@ -179,7 +179,7 @@ function fakeStream(tracks) {
             setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
             _trackFrameCount: () => null,
             broadcastState: { activeStreamId: 7, settings: { screenShare: false } },
-            getActiveStreamState: () => ss,
+            getActiveStreamState: () => ss, getStreamState: () => ss,
             toast: () => {},
             _enumerateBroadcastVideoInputs: async () => [{ deviceId: 'front', label: 'camera2 1, facing front' }, { deviceId: 'back', label: 'camera2 0, facing back' }],
             _getCameraFacingHint: (d) => (d && /front/.test(d.label) ? 'user' : 'environment'),
@@ -194,13 +194,13 @@ function fakeStream(tracks) {
             _bcCamDiag: () => {}, _stopBroadcastLight: () => order.push('light watch stopped'),
         };
         vm.createContext(ctx);
-        vm.runInContext([extract(bc, '_bcWaitTrackFrames'), extract(bc, '_switchActiveCamera'), extract(bc, '_switchActiveCameraNow')].join('\n'), ctx);
+        vm.runInContext([extract(bc, '_holdVodInput'), extract(bc, '_bcWaitTrackFrames'), extract(bc, '_switchActiveCamera'), extract(bc, '_switchActiveCameraNow')].join('\n'), ctx);
         await ctx._switchActiveCamera('back');
 
         const v = asked[0].video;
         assert.deepStrictEqual([v.width.ideal, v.height.ideal], [1280, 720], 'landscape terms, whatever way the phone is held');
         assert.strictEqual(v.deviceId.exact, 'back');
-        assert.deepStrictEqual(order, ['segment closed (7, finalize false)', 'new camera opened', 'light watch stopped', 'old track stopped', 'next segment (7)'], 'the new camera opens before the old one stops: viewers keep the last frame through the flip');
+        assert.deepStrictEqual(order, ['new camera opened', 'segment closed (7, finalize false)', 'light watch stopped', 'old track stopped', 'next segment (7)'], 'the new camera opens before the old one stops: viewers keep the last frame through the flip');
         assert.strictEqual(ss.localStream.getVideoTracks()[0].getSettings().deviceId, 'back');
         console.log('  ✓ the switch asks the next camera for 1280×720 and closes and reopens the browser recording around it');
 

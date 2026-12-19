@@ -111,14 +111,17 @@ const track = { kind: 'video' };
     const recorderRun = async (answers) => {
         const made = [];
         const timers = [];
-        const ss = { localStream: { id: 'cam' }, streamData: { id: 42 } };
+        const track = { kind: 'video', readyState: 'live', addEventListener() {} };
+        const ss = { localStream: { getVideoTracks: () => [track], getTracks: () => [track] }, streamData: { id: 42 } };
         const ctx = {
             console: { log() {}, warn() {} },
             getStreamState: () => ss,
             setTimeout: (fn) => { timers.push(fn); return timers.length; },
             api: async (url) => { assert.strictEqual(url, '/vods/stream/42/recording'); const a = answers.shift(); if (a instanceof Error) throw a; return a; },
-            MediaRecorder: Object.assign(function (stream, opts) { made.push(opts); this.state = 'recording'; this.start = () => {}; }, { isTypeSupported: () => true }),
+            MediaRecorder: Object.assign(function (stream, opts) { made.push(opts); this.state = 'recording'; this.start = () => {}; this.addEventListener = () => {}; }, { isTypeSupported: () => true }),
             getTargetVideoBitrate: () => 2500000,
+            MediaStream: class { constructor(tracks) { this.tracks = tracks; } getTracks() { return this.tracks; } },
+            AbortController, _vodRecorderStopped: new WeakMap(),
             uploadVodChunk() {},
             clearTimeout() {}, offers: [],
             _bcRecOffer(id, mode) { ctx.offers.push(mode); },
@@ -152,7 +155,7 @@ const track = { kind: 'video' };
     r = await recorderRun([new Error('404 (an older server)'), { recording: true, server: true }]);
     assert.strictEqual(r.made, 0, 'the server could not be asked: it is asked again, and nothing records meanwhile');
     assert.strictEqual(r.ss.vodServerRecording, true, 'the second answer counts');
-    assert.ok(/resp\.status === 403\)[\s\S]{0,400}ss\.vodOff = true/.test(bc), 'a refused recording (403) stops the recorder for good');
+    assert.ok(/resp\.status === 403[\s\S]{0,400}ss\.vodOff = true/.test(bc), 'a refused recording (403) stops the recorder for good');
 
     // ── The route the browser asks ──
     const db = require('../server/db/database');
