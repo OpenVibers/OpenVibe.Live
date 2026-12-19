@@ -87,7 +87,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
     if (oldDbModule) require.cache[dbPath] = oldDbModule; else delete require.cache[dbPath];
     if (oldEgressModule) require.cache[egressPath] = oldEgressModule; else delete require.cache[egressPath];
 
-    const simulate = async (payload, preSound = false) => {
+    const simulate = async (payload, preSound = false, acceptsFormat = true) => {
         const elements = Object.fromEntries(['video-element', 'live', 'offline', 'gate', 'continue', 'video-container', 'btn-volume', 'btn-play-pause'].map((id) => [id, { hidden: false, style: {}, addEventListener() {}, click() {} }]));
         const listeners = {};
         const timers = [];
@@ -104,7 +104,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
             window: {},
             parent: { postMessage(data, target) { sent.push({ data, target }); } }, location: { pathname: '/embed/alice' },
             document: { getElementById(id) { return elements[id]; } }, addEventListener(type, fn) { if (type === 'message') message = fn; }, setInterval() {},
-            fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedForceMuted }); },
+            fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedForceMuted }); return acceptsFormat; },
             setTimeout(fn) { timers.push(fn); },
         };
         browser.window.parent = browser.parent;
@@ -116,6 +116,13 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
     const liveResult = await simulate({ channel: { username: 'alice', display_name: 'Alice' }, streams: [{ id: 2, is_live: true, title: 'Public show', viewer_count: 10, external_viewer_count: 2, ai_viewer_count: 5, total_viewer_count: 17 }] });
     assert.strictEqual(liveResult.playerCalls.length, 1, 'live channel starts the shared player');
     assert.strictEqual(liveResult.sent.at(-1).data.live, true, 'live state is announced to the parent');
+    assert.strictEqual(liveResult.sent.at(-1).data.playing, true, 'an accepted format starts playing');
+    const unsupported = await simulate({ streams: [{ id: 7, is_live: true, protocol: 'future-format' }] }, false, false);
+    assert.strictEqual(unsupported.playerCalls[0].stream.protocol, 'future-format', 'do not infer a format in the embed');
+    assert.strictEqual(unsupported.sent.at(-1).data.live, true, 'an unsupported live stream is not an offline channel');
+    assert.strictEqual(unsupported.sent.at(-1).data.playing, false, 'do not tell the parent rejected playback started');
+    unsupported.message({ origin: 'https://openvibe.live', source: unsupported.browser.parent, data: { type: 'ov-embed', cmd: 'play' } });
+    assert.strictEqual(unsupported.sent.at(-1).data.playing, false, 'a parent play request cannot start rejected playback');
     assert.strictEqual(liveResult.sent.at(-1).data.viewers, 17, 'the embed state gives the parent the total including AI');
     assert.strictEqual(liveResult.sent.at(-1).data.aiViewers, 5, 'and the AI viewers beside it');
     const carried = await simulate({ channel: { username: 'alice' }, streams: [{ id: 4, is_live: true }] }, true);
