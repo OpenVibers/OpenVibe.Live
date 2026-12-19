@@ -564,6 +564,7 @@ async function buildPulse() {
                 const t = totals.get(Number(c.stream_id));
                 c.external_viewer_count = t ? t.external : 0;
                 c.ai_viewer_count = t ? t.ai : 0;
+                c.ai_counted = !t || t.ai === 0 || t.total === t.native + t.external + t.ai;
                 c.total_viewer_count = t && t.total != null ? t.total : Number(c.viewer_count) || 0;
                 c.viewer_count_complete = !!(t && t.complete);
                 c.viewer_counts = t ? { native: t.native, external: t.external, ai: t.ai, total: t.total } : null;

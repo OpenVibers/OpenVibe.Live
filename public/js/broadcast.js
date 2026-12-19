@@ -6022,6 +6022,7 @@ function _mergeViewerPlaces(lists) {
             if (!same) { out.push({ ...p }); continue; }
             if (p.count != null) same.count = (same.count || 0) + p.count;
             if (!same.url) same.url = p.url;
+            if (p.counted === false) same.counted = false;
         }
     }
     return out;
@@ -6043,7 +6044,7 @@ function toggleBroadcastViewerPlaces(anchor) {
 
 function _updateTotalViewerCount() {
     const places = broadcastViewerPlaces();
-    const total = places.reduce((n, p) => n + (Number(p.count) || 0), 0);
+    const total = places.reduce((n, p) => n + (p.counted === false ? 0 : (Number(p.count) || 0)), 0);
     // The browser view's info bar, and the OBS / JSMPEG / WHIP panels' own counts.
     for (const id of ['bc-viewer-count', 'bc-rtmp-viewer-count', 'bc-jsmpeg-viewer-count', 'bc-whip-viewer-count']) {
         const el = document.getElementById(id);

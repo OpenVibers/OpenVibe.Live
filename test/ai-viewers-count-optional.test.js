@@ -1,0 +1,140 @@
+'use strict';
+// C1218-2115-AIV (the owner): AI viewers count toward a stream's viewer number only when the streamer chooses.
+//   - per-channel setting count_ai_viewers defaults to true;
+//   - viewer-totals reads it: AI still shows as `ai`, the viewer number excludes it when off;
+//   - the AI share stays visible (ai count, and the AI place stays in viewer_places marked counted:false);
+//   - the setting is on the streamer's AI viewers panel with the plain label, saved through their own config API;
+//   - another signed-in user cannot change the streamer's setting.
+//   node --import ./test/helpers/pg-preload.mjs test/ai-viewers-count-optional.test.js
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+(async () => {
+    const restream = require('../server/streaming/restream-manager');
+    const rs = require('../server/integrations/robotstreamer-service');
+    const bs = require('../server/streaming/broadcast-server');
+    restream.getExternalViewerCountsForUser = async () => ({ total: 3, breakdown: [{ platform: 'twitch', count: 3 }] });
+    rs.getRsViewerCount = () => 0;
+    rs.chatBridges = new Map();
+    rs._activePublish = new Set();
+    bs.getViewerCount = () => 0;
+    const engine = require('../server/ai/viewers/engine');
+    engine.activeViewerCount = (id) => (Number(id) === 9700 ? 12 : 0);
+    engine.applyConfigForUser = () => {};
+
+    const db = require('../server/db/database');
+    await db.initDb();
+    const raw = db.getDb();
+    await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE
+        VALUES (961, 'aitoggle', 'AI Toggle', ?), (962, 'otherstreamer', 'Other Streamer', ?), (963, 'freshsetting', 'Fresh Setting', ?)`)
+        .run('a'.repeat(32), 'b'.repeat(32), 'c'.repeat(32));
+    await db.ensureChannel(961);
+    await db.ensureChannel(962);
+    const ch = await db.getChannelByUserId(961);
+    await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, viewer_count, started_at)
+        OVERRIDING SYSTEM VALUE VALUES (9700, 961, ?, 'AI toggle live', 'irl', 'rtmp', 1, 5, ov_now())`).run(ch.id);
+
+    const settings = require('../server/ai/viewers/settings');
+    const vt = require('../server/streaming/viewer-totals');
+    const { viewerPlaces } = require('../server/streaming/viewer-places');
+    const live = { id: 9700, user_id: 961, managed_stream_id: null, viewer_count: 5 };
+
+    assert.strictEqual(settings.SCHEMA.count_ai_viewers.def, true, 'default is counted, as today');
+    assert.strictEqual((await settings.getSettings(961)).count_ai_viewers, true, 'default resolved for the channel');
+    assert.strictEqual((await settings.updateSettings(963, { count_ai_viewers: false })).count_ai_viewers, false,
+        'the setting persists on the first save for a channel with no config row yet');
+    const on = await vt.forStream(live);
+    assert.deepStrictEqual(on, { native: 5, external: 3, ai: 12, total: 20, complete: true }, 'setting on: total includes AI viewers');
+
+    // The streamer's own panel saves the setting (default on -> off).
+    const auth = require('../server/auth/auth');
+    const signIn = async (req) => {
+        const id = Number(req.headers['x-test-user'] || 0);
+        const u = id ? await db.getUserById(id) : null;
+        if (u) { req.user = u; req.authSource = 'network'; }
+        return u;
+    };
+    auth.requireAuth = (req, res, next) => { signIn(req).then((u) => (u ? next() : res.status(401).json({ error: 'Authentication required' }))).catch(next); };
+    auth.optionalAuth = (req, res, next) => { signIn(req).then(() => next()).catch(next); };
+
+    const express = require('express');
+    const http = require('http');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/ai-viewers', require('../server/ai/viewers/routes'));
+    app.use('/api/streams', require('../server/streaming/routes'));
+    const server = http.createServer(app).listen(0);
+    if (!server.listening) await new Promise((r) => server.once('listening', r));
+    const call = (method, p, user, body) => new Promise((resolve, reject) => {
+        const data = body ? JSON.stringify(body) : null;
+        const req = http.request({ port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', ...(user ? { 'x-test-user': String(user) } : {}) } }, (res) => {
+            let text = '';
+            res.on('data', (c) => { text += c; });
+            res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* */ } resolve({ status: res.statusCode, json, text }); });
+        });
+        req.on('error', reject);
+        if (data) req.write(data);
+        req.end();
+    });
+    try {
+        const off = await call('PUT', '/api/ai-viewers/config', 961, { settings: { count_ai_viewers: false } });
+        assert.strictEqual(off.status, 200, off.text.slice(0, 300));
+        assert.strictEqual(off.json.settings.count_ai_viewers, false, 'the streamer can turn counting off');
+        assert.deepStrictEqual(await vt.forStream(live), { native: 5, external: 3, ai: 12, total: 8, complete: true },
+            'setting off: the viewer number is people + external; the AI share stays in ai');
+        assert.strictEqual(await vt.liveTotal([live]), 8, 'site-wide total follows the setting');
+        assert.deepStrictEqual(await vt.liveBreakdown([live]), { native: 5, external: 3, ai: 12, total: 8 },
+            'site-wide breakdown keeps the AI share visible without counting it');
+        const rows = [{ ...live }];
+        await vt.attach(rows);
+        assert.deepStrictEqual([rows[0].viewer_count, rows[0].external_viewer_count, rows[0].ai_viewer_count, rows[0].total_viewer_count, rows[0].ai_counted],
+            [5, 3, 12, 8, false], 'attached rows keep the AI count and exclude it from the total');
+        assert.deepStrictEqual(rows[0].viewer_counts, { native: 5, external: 3, ai: 12, total: 8 });
+        const places = viewerPlaces({ native: 5, ai: 12, platforms: [{ platform: 'twitch', name: 'Twitch', count: 3, url: null }], countAi: false });
+        assert.deepStrictEqual(places.places.map((p) => [p.key, p.count, p.counted]), [['openvibe', 5, undefined], ['ai', 12, false], ['twitch', 3, undefined]],
+            'the AI place stays listed and is marked not counted');
+        assert.strictEqual(places.total, 8, 'viewer_places total excludes the uncounted AI place');
+
+        // The public channel and overlay answers read the same setting and still show the AI share.
+        const chan = await call('GET', '/api/streams/channel/aitoggle?pollOnly=1');
+        assert.strictEqual(chan.status, 200, chan.text.slice(0, 300));
+        const chLive = (chan.json.streams || []).find((s) => Number(s.id) === 9700);
+        assert.ok(chLive, 'channel answer carries the live stream');
+        assert.strictEqual(Number(chLive.ai_viewer_count), 12, 'channel still reports the AI viewers');
+        assert.strictEqual(Number(chLive.total_viewer_count), 8, 'channel total excludes uncounted AI');
+        assert.strictEqual(chLive.ai_counted, false);
+        assert.ok(chLive.viewer_places.places.some((p) => p.key === 'ai' && Number(p.count) === 12 && p.counted === false), 'channel places keep AI visible, uncounted');
+        assert.strictEqual(Number(chLive.viewer_places.total), 8);
+        const overlay = await call('GET', '/api/streams/channel/aitoggle/viewers');
+        assert.strictEqual(overlay.status, 200, overlay.text.slice(0, 300));
+        assert.strictEqual(Number(overlay.json.total), 8);
+        assert.ok(overlay.json.places.some((p) => p.key === 'ai' && Number(p.count) === 12 && p.counted === false), 'overlay keeps the AI place visible');
+
+        // A non-owner cannot change this channel's setting: their PUT only writes their own channel.
+        const other = await call('PUT', '/api/ai-viewers/config', 962, { user_id: 961, settings: { count_ai_viewers: true } });
+        assert.strictEqual(other.status, 200, other.text.slice(0, 300));
+        assert.strictEqual((await settings.getSettings(961)).count_ai_viewers, false, 'the streamer setting is unchanged by another user');
+        assert.deepStrictEqual(await vt.forStream(live), { native: 5, external: 3, ai: 12, total: 8, complete: true }, 'totals unchanged after another user save');
+        const anon = await call('PUT', '/api/ai-viewers/config', 0, { settings: { count_ai_viewers: true } });
+        assert.strictEqual(anon.status, 401, 'signed-out callers cannot change it');
+        assert.strictEqual((await settings.getSettings(961)).count_ai_viewers, false);
+
+        // The streamer turns it back on through their own panel API.
+        const onAgain = await call('PUT', '/api/ai-viewers/config', 961, { settings: { count_ai_viewers: true } });
+        assert.strictEqual(onAgain.status, 200, onAgain.text.slice(0, 300));
+        assert.strictEqual(onAgain.json.settings.count_ai_viewers, true);
+        assert.deepStrictEqual(await vt.forStream(live), { native: 5, external: 3, ai: 12, total: 20, complete: true }, 'setting on again includes AI');
+    } finally {
+        server.close();
+    }
+
+    // The streamer's AI viewers panel carries the setting with the plain label.
+    const ui = fs.readFileSync(path.join(__dirname, '..', 'public/js/ai-viewers.js'), 'utf8');
+    assert.ok(ui.includes("count_ai_viewers: 'Count AI viewers in my viewer number'"), 'dashboard panel label');
+    assert.ok(/GROUPS = \[[\s\S]*'behaviour'[\s\S]*'count_ai_viewers'/.test(ui), 'the setting is rendered in the settings groups');
+    assert.ok(ui.includes("<b>Count AI viewers in my viewer number</b>"), 'broadcast panel label');
+    assert.ok(ui.includes("aivSet('count_ai_viewers'"), 'the control saves the setting');
+    console.log('ai-viewers-count-optional: totals on/off, the AI share visible, the panel label and owner-only change pass');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

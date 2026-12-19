@@ -20,6 +20,15 @@ const aiViewerCount = (streamId) => {
         return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
     } catch { return 0; }
 };
+/** The channel's streamer setting: count AI viewers in the viewer number (default counted; failures keep today's count). */
+const aiCountedFor = async (userId) => {
+    if (userId == null) return true;
+    try {
+        const settings = require('../ai/viewers/settings');
+        if (typeof settings.countAiViewers === 'function') return (await settings.countAiViewers(userId)) !== false;
+        return (await settings.getSettings(userId)).count_ai_viewers !== false;
+    } catch { return true; }
+};
 
 /** A live stream's counts by place: the shape the channel page and the overlay use (viewer-places.js lists them). */
 async function liveCounts(ls) {
@@ -56,7 +65,9 @@ async function liveCounts(ls) {
     let sockets = 0;
     try { sockets = require('./broadcast-server').getViewerCount(ls.id) || 0; } catch { /* no signaling */ }
     const ai = aiViewerCount(ls.id);
-    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, sockets, ai };
+    // When no AI viewers are running the setting cannot change the number, so skip the read.
+    const aiCounted = ai > 0 ? await aiCountedFor(ls.user_id) : true;
+    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, sockets, ai, aiCounted };
 }
 
 /** { native, external, ai, total } for one live stream row (needs id, user_id, managed_stream_id, viewer_count). */
@@ -68,7 +79,9 @@ async function forStream(ls) {
     const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
     const ai = Math.max(0, Number(c.ai) || 0);
     const complete = c.externalComplete !== false;
-    return { native, external, ai, total: native + external + ai, complete };
+    // The AI share stays in `ai` either way; only the viewer number follows the streamer's setting.
+    const total = native + external + (c.aiCounted === false ? 0 : ai);
+    return { native, external, ai, total, complete };
 }
 
 /** Map of stream id → { native, external, ai, total (known subtotal), complete } for the given live streams. */
@@ -112,6 +125,7 @@ async function attach(rows) {
         s.viewer_count = c.native;
         s.external_viewer_count = c.external;
         s.ai_viewer_count = c.ai;
+        s.ai_counted = c.ai === 0 || c.total === c.native + c.external + c.ai;
         s.total_viewer_count = c.total;
         s.viewer_count_complete = c.complete;
         s.viewer_counts = { native: c.native, external: c.external, ai: c.ai, total: c.total };

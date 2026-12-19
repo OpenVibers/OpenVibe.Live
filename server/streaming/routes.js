@@ -439,7 +439,7 @@ async function channelPage(req, res) {
         const restreamManager = require('./restream-manager');
         const rsInfo = {};
         for (const ls of liveStreams) {
-            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets, ai } = await liveCounts(ls);
+            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets, ai, aiCounted } = await liveCounts(ls);
             if (rsActive) {
                 const integration = await db.getRobotStreamerIntegrationForStream(ls.user_id, slotId);
                 rsInfo[ls.id] = {
@@ -458,10 +458,11 @@ async function channelPage(req, res) {
             ls.platform_viewers = ext.breakdown;
             ls.external_viewer_count = ext.total + ls.rs_viewers;
             ls.ai_viewer_count = Math.max(0, Number(ai) || 0);
+            ls.ai_counted = aiCounted !== false;
             // Where it is watched, OpenVibe first (viewer-places.js): the player's count and the broadcaster's add these
             // up and list them on a tap. OpenVibe's own is the larger of Chat's count and the player sockets'; AI
-            // viewers are their own place beside it (Task CO), so the total is native + external + ai.
-            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown, ai: ls.ai_viewer_count });
+            // viewers are their own place beside it (Task CO), counted only if the streamer's channel setting says so.
+            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown, ai: ls.ai_viewer_count, countAi: ls.ai_counted });
             ls.total_viewer_count = ls.viewer_places.total;
             ls.viewer_counts = { native: Math.max(ls.viewer_count || 0, sockets), external: ls.external_viewer_count, ai: ls.ai_viewer_count, total: ls.total_viewer_count };
         }
@@ -788,18 +789,21 @@ router.get('/channel/:username/viewers', async (req, res) => {
         const byKey = new Map();
         for (const ls of liveStreams) {
             const c = await liveCounts(ls);
-            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown, ai: c.ai });
+            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown, ai: c.ai, countAi: c.aiCounted !== false });
             for (const p of places) {
                 const k = p.key === 'custom' ? `custom:${p.name}` : p.key;
                 const had = byKey.get(k);
-                if (!had) byKey.set(k, { key: p.key, name: p.name, count: p.count });
-                else had.count = had.count == null && p.count == null ? null : (had.count || 0) + (p.count || 0);
+                if (!had) byKey.set(k, { key: p.key, name: p.name, count: p.count, ...(p.counted === false ? { counted: false } : {}) });
+                else {
+                    had.count = had.count == null && p.count == null ? null : (had.count || 0) + (p.count || 0);
+                    if (p.counted === false) had.counted = false;
+                }
             }
         }
         const places = [...byKey.values()];
         res.json({
             username: channel.username, display_name: channel.display_name || channel.username, live: liveStreams.length > 0,
-            total: places.reduce((n, p) => n + (p.count || 0), 0), places,
+            total: places.reduce((n, p) => n + (p.counted === false ? 0 : (p.count || 0)), 0), places,
         });
     } catch (err) {
         console.error('[Channels] Viewers error:', err.message);
@@ -1349,6 +1353,7 @@ router.get('/', optionalAuth, async (req, res) => {
                 viewer_count: counts.native,
                 external_viewer_count: counts.external,
                 ai_viewer_count: counts.ai,
+                ai_counted: counts.ai === 0 || counts.total === counts.native + counts.external + counts.ai,
                 total_viewer_count: counts.total,
                 viewer_counts: { native: counts.native, external: counts.external, ai: counts.ai, total: counts.total },
                 ...(stageLive ? { stage_live: stageLive } : {}),
@@ -1429,11 +1434,13 @@ router.get('/mine', requireAuth, async (req, res) => {
                 const c = await require('./viewer-totals').liveCounts(s).catch(() => null);
                 if (!c) continue;
                 s.ai_viewer_count = Math.max(0, Number(c.ai) || 0);
+                s.ai_counted = c.aiCounted !== false;
                 s.viewer_places = viewerPlaces({
                     native: Math.max(s.viewer_count || 0, c.sockets),
                     rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null,
                     platforms: c.ext.breakdown || [],
                     ai: s.ai_viewer_count,
+                    countAi: s.ai_counted,
                 });
                 s.total_viewer_count = s.viewer_places.total;
                 s.viewer_counts = { native: Math.max(s.viewer_count || 0, c.sockets), external: (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? (Number(c.rsVc) || 0) : 0), ai: s.ai_viewer_count, total: s.total_viewer_count };
@@ -2515,7 +2522,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
                 const ai = Math.max(0, Number(c.ai) || 0);
                 stream.ai_viewer_count = ai;
-                stream.viewer_places = viewerPlaces({ native, rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null, platforms: (c.ext && c.ext.breakdown) || [], ai });
+                stream.ai_counted = c.aiCounted !== false;
+                stream.viewer_places = viewerPlaces({ native, rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null, platforms: (c.ext && c.ext.breakdown) || [], ai, countAi: stream.ai_counted });
                 stream.total_viewer_count = stream.viewer_places.total;
                 stream.viewer_count = native;
                 stream.external_viewer_count = external;

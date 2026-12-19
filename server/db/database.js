@@ -3284,11 +3284,12 @@ async function upsertChannelAiConfig(userId, fields) {
         await run(
             `INSERT INTO channel_ai_config
                 (user_id, enabled, num_ambient_bots, pacing_seconds, persona, transcribe_enabled, vision_enabled,
-                 use_shared_key, daily_budget_cents, byo_key, byo_base_url, byo_model)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 use_shared_key, daily_budget_cents, byo_key, byo_base_url, byo_model, byo_in_ai, settings_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [userId, merged.enabled, merged.num_ambient_bots, merged.pacing_seconds, merged.persona,
              merged.transcribe_enabled, merged.vision_enabled, merged.use_shared_key,
-             merged.daily_budget_cents, merged.byo_key, merged.byo_base_url, merged.byo_model]
+             merged.daily_budget_cents, merged.byo_key, merged.byo_base_url, merged.byo_model,
+             merged.byo_in_ai ? 1 : 0, merged.settings_json]
         );
     }
     return await getChannelAiConfig(userId);
