@@ -89,6 +89,58 @@ const path = require('path');
         assert.strictEqual(broadcasts().at(-1).repeat, false, 'past the grace from the unexpected end, a new broadcast starts');
         assert.strictEqual(Number((await rowOf(E)).broadcast_id), E);
 
+        // 7. Round 3: positive continuation identity. A different slot never
+        // joins an ended slot's broadcast; the same slot still resumes even
+        // though another slot started in between.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (8, 'sam', 'Sam', ?)`, ['b'.repeat(32)]);
+        const sam = { id: 8, username: 'sam', display_name: 'Sam', subject_id: 'usr_' + 'B'.repeat(26) };
+        const slot1 = (await db.get(`INSERT INTO managed_streams (user_id, slug, stream_key) VALUES (8, 'sam-1', ?) RETURNING id`, ['s1-' + 'x'.repeat(24)])).id;
+        const slot2 = (await db.get(`INSERT INTO managed_streams (user_id, slug, stream_key) VALUES (8, 'sam-2', ?) RETURNING id`, ['s2-' + 'x'.repeat(24)])).id;
+        const mkSlot = async (slot) => (await db.get(`INSERT INTO streams (user_id, managed_stream_id, title, started_at, is_live) VALUES (8, ?, 't', ov_now(), 1) RETURNING id`, [slot])).id;
+        const A8 = await mkSlot(slot1);
+        await liveEvents.announceGoLive(await rowOf(A8), sam);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'sam slot1 first go-live is fresh');
+        await db.endStream(A8, 'heartbeat_lost');
+        const B8 = await mkSlot(slot2);
+        await liveEvents.announceGoLive(await rowOf(B8), sam);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'different slot does not join the ended slot broadcast');
+        assert.strictEqual(Number((await rowOf(B8)).broadcast_id), B8, 'different slot is its own broadcast');
+        const C8 = await mkSlot(slot1);
+        await liveEvents.announceGoLive(await rowOf(C8), sam);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 'same slot resumes despite the other slot starting between');
+        assert.strictEqual(Number((await rowOf(C8)).broadcast_id), A8);
+
+        // 8. RTMP reconnect: re-announcing the SAME row is a repeat (persisted claim).
+        const sentBefore = sent.length;
+        await liveEvents.announceGoLive(await rowOf(A8), sam);
+        assert.strictEqual(broadcasts().at(-1).repeat, true, 're-announce of the same row is a repeat');
+        assert.strictEqual(sent.length, sentBefore, 're-announce posts no second chat line');
+
+        // 9. End clicked after a transport drop: deliberate_end persists even
+        // though end_reason stays heartbeat_lost; the next start is fresh.
+        const D8 = await mkSlot(slot1);
+        await liveEvents.announceGoLive(await rowOf(D8), sam);
+        await db.endStream(D8, 'heartbeat_lost');
+        await db.endStream(D8, 'streamer'); // the DELETE /:id path after the drop
+        const dRow = await rowOf(D8);
+        assert.strictEqual(Number(dRow.deliberate_end), 1, 'deliberate end persisted separately from the transport reason');
+        assert.strictEqual(dRow.end_reason, 'heartbeat_lost', 'original end reason kept for history');
+        const E8 = await mkSlot(slot1);
+        await liveEvents.announceGoLive(await rowOf(E8), sam);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'start after deliberate End does not inherit the dropped broadcast');
+
+        // 10. Same-second rows: a LATER id can never be the predecessor.
+        await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (9, 'kim', 'Kim', ?)`, ['c'.repeat(32)]);
+        const kim = { id: 9, username: 'kim', display_name: 'Kim', subject_id: 'usr_' + 'C'.repeat(26) };
+        const S9 = await mkStream(9);
+        const L9 = await mkStream(9); // later id, same second
+        await db.endStream(L9, 'heartbeat_lost');
+        const sRow = await rowOf(S9);
+        await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sRow.created_at, L9]);
+        await liveEvents.announceGoLive(await rowOf(S9), kim);
+        assert.strictEqual(broadcasts().at(-1).repeat, false, 'later-id same-second row is not a predecessor');
+        assert.strictEqual(Number((await rowOf(S9)).broadcast_id), S9);
+
         console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
     } finally {
         delivery.message = origMessage; delivery.after = origAfter;

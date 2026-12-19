@@ -475,14 +475,19 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
         // A stream that already ended keeps when it ended and how long it ran: a second end path (the stale sweep, a
         // slot dedup, the encoder's grace) only fills a missing reason. It used to move ended_at to now each time.
         const ended = !stream.is_live && stream.ended_at;
+        // A deliberate end (the owner clicked End, or staff force-ended) persists separately from
+        // end_reason: clicking End after a transport drop must not leave the transport's reason
+        // intact for a later start to "resume" this broadcast (continuity round 3).
+        const deliberate = (why === 'streamer' || why === 'staff') ? 1 : 0;
         const result = ended
-            ? await run('UPDATE streams SET end_reason = COALESCE(end_reason, ?) WHERE id = ?', [why, streamId])
+            ? await run('UPDATE streams SET end_reason = COALESCE(end_reason, ?), deliberate_end = CASE WHEN ? = 1 THEN 1 ELSE deliberate_end END WHERE id = ?', [why, deliberate, streamId])
             : await run(
                 `UPDATE streams SET is_live = 0, ended_at = ${end},
                  duration_seconds = CAST((julianday(${end}) - julianday(started_at)) * 86400 AS INTEGER),
-                 end_reason = COALESCE(end_reason, ?)
+                 end_reason = COALESCE(end_reason, ?),
+                 deliberate_end = CASE WHEN ? = 1 THEN 1 ELSE deliberate_end END
                  WHERE id = ?`,
-                [why, streamId]
+                [why, deliberate, streamId]
             );
         if (stream.is_live) await fireStreamLifecycle('ended', streamId);
         return result;
@@ -497,6 +502,16 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
  * never suppress each other). Resolved from persisted rows and written back,
  * so restarts and re-announces derive the same identity -- never process state.
  */
+/**
+ * Claim this stream's go-live announcement: sets broadcast_announced_at only if
+ * unset and returns the row when this caller won the claim. An RTMP reconnect
+ * re-announces the SAME stream row; without this, repeat-by-id alone would
+ * toast and chat-line a second time (continuity round 3).
+ */
+async function claimBroadcastAnnounce(streamId) {
+    return await get('UPDATE streams SET broadcast_announced_at = ov_now() WHERE id = ? AND broadcast_announced_at IS NULL RETURNING id', [streamId]);
+}
+
 async function resolveStreamBroadcastId(stream) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
@@ -505,17 +520,21 @@ async function resolveStreamBroadcastId(stream) {
     // grace measured from the end. (A later simultaneous slot therefore never
     // steals the chain, and an already-joined part keeps its broadcast however
     // many other slots exist now.)
+    const slot = stream.managed_stream_id == null ? null : Number(stream.managed_stream_id);
     const prev = await get(`
         SELECT p.id AS id, p.broadcast_id AS broadcast_id
         FROM streams p
-        WHERE p.user_id = ? AND p.id <> ? AND p.ended_at IS NOT NULL
+        WHERE p.user_id = ? AND p.id < ? AND p.ended_at IS NOT NULL
           AND ov_ts(p.ended_at) <= ov_ts(?) AND ov_ts(p.ended_at) > ov_ts(?) - INTERVAL '30 minutes'
           AND NOT (p.end_reason IN ('streamer', 'staff'))
+          AND COALESCE(p.deliberate_end, 0) <> 1
+          AND (p.managed_stream_id IS NULL OR CAST(? AS bigint) IS NULL OR p.managed_stream_id = CAST(? AS bigint))
           AND NOT EXISTS (
             SELECT 1 FROM streams o
             WHERE o.user_id = p.user_id AND o.id > p.id AND o.id < ?
+              AND (o.managed_stream_id IS NULL OR p.managed_stream_id IS NULL OR o.managed_stream_id = p.managed_stream_id)
               AND ov_ts(o.created_at) >= ov_ts(p.ended_at) AND ov_ts(o.created_at) <= ov_ts(?))
-        ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, id, stream.created_at]);
+        ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, slot, id, stream.created_at]);
     const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
     // Persist so later announces (and later processes) derive the same identity.
     await run('UPDATE streams SET broadcast_id = ? WHERE id = ? AND broadcast_id IS DISTINCT FROM ?', [result, id, result]);
@@ -4232,7 +4251,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, claimBroadcastAnnounce, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
