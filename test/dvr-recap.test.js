@@ -1,7 +1,8 @@
 'use strict';
-// "While you were away" return recap (plan-dvr §5): missed verified DVR highlights become a bounded ≤30 s recap
-// from the recording timeline, then the player lands back at live. Unit tests cover the missed-marker selection,
-// the wall-clock storage key and the bounded playback sequence; static checks pin the feature wiring.
+// "While you were away" return recap (plan-dvr §5): actual departures are recorded against the verified server clock
+// under the canonical channel key, uninterrupted viewing never pops the recap, hidden-tab unload keeps the checkpoint,
+// each replay marker is revalidated against the current session/recording part before seeking, and Skip dismisses in
+// place while live. Unit tests cover selection, departure/return lifecycle, revalidation, playback and feature wiring.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -12,29 +13,92 @@ const read = (f) => fs.readFileSync(path.join(root, f), 'utf8');
 const src = read('public/js/dvr-recap.js');
 
 const start = 1_000_000;
-const rows = [40, 120, 150, 200, 250, 280, 290].map((streamSec) => ({ id: 'm' + streamSec, streamSec, label: 'marker ' + streamSec }));
 let nowMs = start + 300 * 1000;
 const storage = new Map();
 let goCalls = [];
 let liveJumps = 0;
 let timers = [];
+let intervals = [];
+const listeners = new Map();
+
+function makeEl(tag) {
+    const el = {
+        tagName: String(tag).toUpperCase(), id: '', className: '', hidden: false, textContent: '', disabled: false,
+        type: '', children: [], parentNode: null, style: {}, _listeners: {},
+        setAttribute() {},
+        addEventListener(type, fn) { this._listeners[type] = fn; },
+        appendChild(child) { this.children.push(child); child.parentNode = this; return child; },
+        removeChild(child) {
+            const i = this.children.indexOf(child);
+            if (i >= 0) this.children.splice(i, 1);
+            if (child.parentNode === this) child.parentNode = null;
+            return child;
+        },
+        querySelector(sel) {
+            if (String(sel).startsWith('.')) {
+                const cls = String(sel).slice(1);
+                return this.children.find((c) => (' ' + c.className + ' ').includes(' ' + cls + ' ')) || null;
+            }
+            return null;
+        },
+    };
+    return el;
+}
+const box = makeEl('div'); box.id = 'video-container';
+const document = {
+    hidden: false,
+    getElementById(id) {
+        if (id === 'video-container') return box;
+        return box.children.find((c) => c.id === id) || null;
+    },
+    createElement: makeEl,
+    addEventListener(type, fn) { (listeners.get('doc:' + type) || listeners.set('doc:' + type, []).get('doc:' + type)).push(fn); },
+};
+const window = {
+    addEventListener(type, fn) { (listeners.get('win:' + type) || listeners.set('win:' + type, []).get('win:' + type)).push(fn); },
+};
+function fire(target, type, event = {}) {
+    for (const fn of listeners.get(target + ':' + type) || []) fn(event);
+}
+
+const mkRow = (streamSec) => ({
+    id: 'm' + streamSec, streamSec, localSec: streamSec - 10, recordingId: 'rec1', revision: 1, partVodId: 11,
+    partStartSec: 10, streamOffsetSec: 0, kind: 'highlight', label: 'marker ' + streamSec, atMs: start + streamSec * 1000,
+});
+let activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+const dvrState = {
+    active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0, serverNowAt: 0,
+    markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true,
+};
 const ctx = {
-    Number, Math, String, Array, Object, console,
-    currentUsername: 'alex',
-    dvrState: { active: true, markers: rows, streamStartTime: start },
+    Number, Math, String, Array, Object, JSON, decodeURIComponent, console,
+    currentChannelUsername: 'Alex',
+    location: { pathname: '/@Alex', search: '', href: 'https://openvibe.live/@Alex' },
+    dvrState,
+    document, window,
     localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => { storage.set(k, String(v)); } },
     _dvrLiveEdge: () => (nowMs - start) / 1000,
-    _dvrModel: () => ({ resolve: (sec) => ({ streamSec: sec, toLive: false, pending: false }) }),
-    _dvrMarkerRows: () => rows.slice(),
-    _dvrGo: (m, r) => { goCalls.push(r.streamSec); },
-    jumpToLive: () => { liveJumps++; },
+    _dvrModel: () => ({
+        resolve: (sec) => {
+            const row = activeRows.find((r) => Math.abs(r.streamSec - sec) <= 0.25);
+            return { streamSec: sec, localSec: row ? row.localSec : sec - 10, toLive: false, pending: false, partRef: { vodId: row ? row.partVodId : 11 } };
+        },
+    }),
+    _dvrMarkerRows: () => activeRows.slice(),
+    _dvrGo: (m, r) => { goCalls.push(r.streamSec); dvrState.isLive = false; },
+    jumpToLive: () => { liveJumps++; dvrState.isLive = true; },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimeout: () => {},
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+    clearInterval: () => {},
 };
 vm.createContext(ctx);
 vm.runInContext(src, ctx);
-vm.runInContext('this.api = { _dvrRecapCollect, _dvrRecapSeconds, _dvrRecapPlay, _dvrRecapSkip, _dvrRecapLoadLast, _dvrRecapSaveLast, dvrRecapState, DVR_RECAP_LIMIT, DVR_RECAP_STEP_MS, DVR_RECAP_MIN_AWAY_MS };', ctx);
+vm.runInContext('this.api = { _dvrRecapCollect, _dvrRecapSeconds, _dvrRecapPlay, _dvrRecapSkip, _dvrRecapHide, _dvrRecapLoadLast, _dvrRecapSaveLast, _dvrRecapStorageKey, _dvrRecapClockMs, _dvrRecapCheck, _dvrRecapRecordDeparture, _dvrRecapSessionKey, dvrRecapState, DVR_RECAP_LIMIT, DVR_RECAP_STEP_MS, DVR_RECAP_MIN_AWAY_MS };', ctx);
 const api = ctx.api;
+const panel = box.children.find((c) => c.id === 'dvr-recap');
+assert.ok(panel, 'init creates the recap panel');
+const tick = () => { for (const iv of intervals) iv.fn(); };
 
 assert.strictEqual(api.DVR_RECAP_LIMIT, 5);
 assert.strictEqual(api.DVR_RECAP_STEP_MS, 6000);
@@ -44,16 +108,97 @@ assert.strictEqual(api.DVR_RECAP_MIN_AWAY_MS, 30000);
 const lastSeen = start + 130 * 1000;
 const missed = api._dvrRecapCollect(lastSeen, nowMs);
 assert.deepStrictEqual(Array.from(missed, (r) => r.streamSec), [150, 200, 250, 280, 290], 'only highlights since the last visit, newest five for the reel');
-assert.strictEqual(api._dvrRecapCollect(start + 280 * 1000, nowMs).length, 0, 'a short away gap does not trigger a recap');
+assert.strictEqual(api._dvrRecapCollect(start + 380 * 1000, nowMs).length, 0, 'a short away gap does not trigger a recap');
 assert.strictEqual(api._dvrRecapCollect(nowMs, nowMs).length, 0, 'nothing missed, no recap');
 assert.strictEqual(api._dvrRecapSeconds(missed), 30, 'five highlights cap the recap at 30 seconds');
 assert.strictEqual(api._dvrRecapSeconds(missed.slice(0, 2)), 12, 'two highlights are a 12 second recap');
 
-// Last-seen wall-clock moment is saved per channel on the verified stream clock.
+// The checkpoint is canonical per channel (case and URL variant share one key) and uses the verified server clock.
+assert.strictEqual(api._dvrRecapStorageKey(), 'ov.dvr.lastSeen:alex', 'canonical lowercase channel key');
+ctx.currentChannelUsername = '';
+ctx.location.pathname = '/@ALEX/managed-slot';
+assert.strictEqual(api._dvrRecapStorageKey(), 'ov.dvr.lastSeen:alex', 'same channel URL variant shares the checkpoint');
+ctx.location.pathname = '/@alex/';
+assert.strictEqual(api._dvrRecapStorageKey(), 'ov.dvr.lastSeen:alex', 'trailing slash shares the checkpoint');
+ctx.currentChannelUsername = 'Alex';
+ctx.location.pathname = '/@Alex';
 assert.strictEqual(api._dvrRecapSaveLast(), true);
 assert.strictEqual(api._dvrRecapLoadLast(), Math.round(nowMs));
+const savedClock = Math.round(nowMs);
+dvrState.serverNow = null;
+assert.strictEqual(api._dvrRecapClockMs(), null, 'no verified server clock means no checkpoint clock');
+assert.strictEqual(api._dvrRecapSaveLast(), false, 'an unverified clock never overwrites the checkpoint');
+assert.strictEqual(api._dvrRecapLoadLast(), savedClock);
+dvrState.serverNow = 0;
+assert.strictEqual(Math.round(api._dvrRecapClockMs()), Math.round(nowMs));
 
-// Playback walks the markers with a 6 s step, seeks through the verified model, and ends at live.
+// Uninterrupted viewing never offers a recap (even after 30+ s with a stored checkpoint already handled).
+storage.clear();
+dvrState.isLive = true;
+api.dvrRecapState.arrivalPending = true;
+fire('win', 'ov-live:dvr-ready');
+assert.strictEqual(api.dvrRecapState.arrivalPending, false, 'first arrival with no checkpoint is handled');
+assert.strictEqual(panel.hidden, true);
+nowMs += 120 * 1000;
+fire('win', 'ov-live:dvr-ready');
+tick();
+assert.strictEqual(panel.hidden, true, 'uninterrupted viewing with no departure never pops the recap');
+assert.strictEqual(api.dvrRecapState.rows.length, 0);
+storage.set('ov.dvr.lastSeen:alex', String(start + 100 * 1000));
+api.dvrRecapState.arrivalPending = false;
+nowMs += 60 * 1000;
+fire('win', 'ov-live:dvr-ready');
+tick();
+assert.strictEqual(panel.hidden, true, 'an already-arrived viewer is not popped again without a new departure');
+
+// Refreshing the bound marker feed on return defers the check until the fetch finishes instead of deciding on stale rows.
+storage.set('ov.dvr.lastSeen:alex', String(nowMs));
+dvrState.markerFlight = { abort() {} };
+api.dvrRecapState.arrivalPending = true;
+tick();
+assert.strictEqual(panel.hidden, true, 'a marker-feed refresh in flight defers the arrival check');
+dvrState.markerFlight = null;
+tick();
+assert.strictEqual(panel.hidden, true, 'an unchanged checkpoint with no missed rows still offers nothing');
+
+// Actual departure saves the verified clock once; closing a hidden tab does not overwrite it; return offers the recap.
+storage.clear();
+nowMs = start + 300 * 1000;
+dvrState.isLive = true;
+document.hidden = true;
+fire('doc', 'visibilitychange');
+assert.strictEqual(api.dvrRecapState.away, true, 'hiding the tab records a departure');
+assert.strictEqual(api._dvrRecapLoadLast(), Math.round(nowMs), 'departure checkpoint uses the verified clock');
+const departure = api._dvrRecapLoadLast();
+nowMs += 120 * 1000;
+fire('win', 'pagehide');
+assert.strictEqual(api._dvrRecapLoadLast(), departure, 'closing the hidden tab keeps the departure checkpoint');
+assert.strictEqual(api._dvrRecapRecordDeparture(), false, 'a second departure while away does not overwrite');
+assert.strictEqual(api._dvrRecapLoadLast(), departure);
+document.hidden = false;
+fire('doc', 'visibilitychange');
+assert.strictEqual(api.dvrRecapState.away, false);
+assert.strictEqual(panel.hidden, false, 'returning after 30 s+ offers the missed-highlight recap');
+assert.deepStrictEqual(Array.from(api.dvrRecapState.rows, (r) => r.streamSec), [320, 360, 400], 'only markers missed while away');
+
+// Skip dismisses in place while already live: no HLS/FLV restart (jumpToLive is not called).
+liveJumps = 0;
+assert.strictEqual(dvrState.isLive, true);
+const beforeSkip = api._dvrRecapLoadLast();
+api._dvrRecapSkip();
+assert.strictEqual(liveJumps, 0, 'Skip while live does not restart the live player');
+assert.strictEqual(panel.hidden, true, 'Skip closes the recap panel');
+assert.ok(api._dvrRecapLoadLast() > beforeSkip, 'Skip records the new last-seen moment');
+
+// Playback walks the markers with a 6 s step, revalidates each marker, and ends at live only when rewound.
+activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+dvrState.markers = activeRows;
+nowMs = start + 420 * 1000;
+dvrState.isLive = true;
+goCalls = [];
+liveJumps = 0;
+timers = [];
+api._dvrRecapHide(false);
 api.dvrRecapState.rows = missed.slice(0, 2);
 assert.strictEqual(api._dvrRecapPlay(), true);
 assert.deepStrictEqual(goCalls, [150]);
@@ -65,12 +210,57 @@ timers[1].fn();
 assert.deepStrictEqual(goCalls, [150, 200]);
 assert.strictEqual(liveJumps, 1, 'the recap returns to the live edge after the last marker');
 assert.strictEqual(api.dvrRecapState.playing, false);
+
+// A queued seek is cancelled when the stream/session switches before the timer fires.
+goCalls = [];
+liveJumps = 0;
 timers = [];
-api.dvrRecapState.rows = missed.slice(0, 1);
+dvrState.isLive = true;
+api._dvrRecapHide(false);
+api.dvrRecapState.rows = missed.slice(0, 2);
 api._dvrRecapPlay();
+assert.deepStrictEqual(goCalls, [150]);
+dvrState.streamId = 's2';
+dvrState.epoch = 2;
+timers[0].fn();
+assert.deepStrictEqual(goCalls, [150], 'no queued seek survives a stream switch');
+assert.strictEqual(api.dvrRecapState.playing, false, 'playback is cancelled on session change');
+assert.strictEqual(liveJumps, 0, 'a stale session cancel does not jump the new stream live');
+
+// A changed recording part invalidates the next marker even within the same stream session.
+dvrState.streamId = 's1';
+dvrState.epoch = 1;
+dvrState.isLive = true;
+goCalls = [];
+liveJumps = 0;
+timers = [];
+api._dvrRecapHide(false);
+api.dvrRecapState.rows = missed.slice(0, 2);
+api._dvrRecapPlay();
+assert.deepStrictEqual(goCalls, [150]);
+activeRows = activeRows.map((r) => ({ ...r, partVodId: 12, localSec: r.localSec + 5 }));
+dvrState.markers = activeRows;
+timers[0].fn();
+assert.deepStrictEqual(goCalls, [150], 'no queued seek targets a changed recording part');
+assert.strictEqual(api.dvrRecapState.playing, false, 'playback cancels when a marker no longer binds to its part');
+
+// Skip while rewound returns live immediately and cancels the queued timer.
+activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+dvrState.markers = activeRows;
+dvrState.isLive = true;
+goCalls = [];
+liveJumps = 0;
+timers = [];
+api._dvrRecapHide(false);
+api.dvrRecapState.rows = missed.slice(0, 2);
+api._dvrRecapPlay();
+assert.strictEqual(dvrState.isLive, false, 'the first seek rewinded the player');
+const queued = timers[0];
 api._dvrRecapSkip();
-assert.strictEqual(liveJumps, 2, 'Skip jumps live immediately');
+assert.strictEqual(liveJumps, 1, 'Skip jumps live when the recap seek was rewound');
 assert.strictEqual(api.dvrRecapState.playing, false, 'Skip cancels the replay timer');
+queued.fn();
+assert.deepStrictEqual(goCalls, [150], 'the cancelled queued seek does not run');
 
 // Wiring: channel feature loads the module and its overlay CSS exists.
 const features = JSON.parse(read('public/features.json')).features;
@@ -78,6 +268,9 @@ assert.ok(features.channel.js.includes('/js/dvr-recap.js'), 'channel loads the r
 assert.ok(features.channel.deps.includes('player'), 'it runs after the player/dvr-marker modules');
 const css = read('public/css/features/channel.css');
 assert.ok(css.includes('.dvr-recap {') && css.includes('.dvr-recap[hidden] { display: none; }'), 'the recap overlay is styled and hidden when closed');
-assert.ok(src.includes('ov-live:dvr-ready') && src.includes("addEventListener('visibilitychange'"), 'recap checks on DVR readiness and tab return');
+assert.ok(src.includes('ov-live:dvr-ready') && src.includes("addEventListener('visibilitychange'") && src.includes("addEventListener('pagehide'"),
+    'recap checks on DVR readiness and real departures/return');
+assert.ok(src.includes('_dvrRecapRecordDeparture') && src.includes('_dvrRecapSessionKey') && src.includes('_dvrRecapMatchRow'),
+    'departures, canonical channel, verified clock and per-marker session revalidation are wired');
 
-console.log('dvr-recap: missed highlights, 30s bound, playback and feature wiring pass');
+console.log('dvr-recap: departures, canonical channel, revalidation, playback and feature wiring pass');
