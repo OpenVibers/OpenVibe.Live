@@ -264,27 +264,30 @@
         const panel = $('.hf-livechat');
         const css = read(panel);
         const color = rgbaOf(css?.backgroundColor);
-        if (color?.[3] === 1) return color;
+        if (color?.[3] === 1) return { rgb: color, target: 4.5 };
         const card = rgbaOf(read($('.hf'))?.backgroundColor);
         const base = rgbaOf(read(document.body)?.backgroundColor);
         const neutral = css?.colorScheme === 'light' ? white : black;
         const under = card ? blend(base ? blend(neutral, base, base[3]) : neutral, card, card[3]) : (base || neutral);
-        return color ? blend(under, color, color[3]) : under;
+        // Glass also paints a sheen over the blurred backdrop. The flat color sample
+        // is deliberately approximate, so leave contrast headroom on this surface.
+        const target = css?.backgroundImage && css.backgroundImage !== 'none' ? 5.25 : 4.5;
+        return { rgb: color ? blend(under, color, color[3]) : under, target };
     }
-    function readableColor(color, bg) {
+    function readableColor(color, bg, target = 4.5) {
         const c = rgbaOf(color) || [154, 154, 154, 1];
         const shown = blend(bg, c, c[3]);
         const lb = lum(bg);
         const edge = contrast(0, lb) >= contrast(1, lb) ? black : white;
-        // Small bold text still needs 4.5:1. Keep readable colours, otherwise change only as much as needed.
+        // Keep the sender color when it meets the target; otherwise blend toward the higher-contrast endpoint.
         let ink = shown;
-        for (let step = 1; step <= 20 && contrast(lum(ink), lb) < 4.5; step++) ink = blend(shown, edge, step / 20);
+        for (let step = 1; step <= 20 && contrast(lum(ink), lb) < target; step++) ink = blend(shown, edge, step / 20);
         const li = lum(ink);
         const initials = contrast(0, li) >= contrast(1, li) ? '#000' : '#fff';
         return { ink: `rgb(${ink.join(', ')})`, initials };
     }
-    function paintChatLine(li, bg) {
-        const { ink, initials } = readableColor(li._chatColor, bg);
+    function paintChatLine(li, { rgb, target }) {
+        const { ink, initials } = readableColor(li._chatColor, rgb, target);
         const name = li.querySelector('.hf-chat-name');
         const dot = li.querySelector('.hf-chat-dot');
         if (name) name.style.color = ink;
