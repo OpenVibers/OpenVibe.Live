@@ -141,7 +141,6 @@
         yt: { icon: 'play', label: 'YouTube' },
         rs: { icon: 'robot', label: 'RobotStreamer' },
         robotstreamer: { icon: 'robot', label: 'RobotStreamer' },
-        ai: { icon: 'spark', label: 'AI' },
         vip: { icon: 'crown', label: 'VIP' },
     };
     const safeChatColor = (c) => (typeof c === 'string' && SAFE_CHAT_COLOR.test(c.trim()) ? c.trim() : '');
@@ -312,7 +311,12 @@
         meta.className = 'hf-chat-meta';
         const badges = document.createElement('span');
         badges.className = 'hf-chat-badges';
-        for (const kind of (Array.isArray(m.badges) ? m.badges : [])) {
+        for (const kind of new Set(Array.isArray(m.badges) ? m.badges : [])) {
+            // The public preview API serializes Chat's authoritative AI flag as the "ai" badge.
+            if (kind === 'ai') {
+                badges.insertAdjacentHTML('beforeend', window.ovChatAiMark.html({ source_platform: 'ai' }));
+                continue;
+            }
             const metaBadge = CHAT_BADGES[String(kind)];
             if (!metaBadge) continue;
             const b = document.createElement('span');
