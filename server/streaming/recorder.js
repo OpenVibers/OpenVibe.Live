@@ -24,6 +24,15 @@ const utcTimeline = require('../media-proxy/utc-timeline');
 
 const WEBRTC_PROTOCOLS = new Set(['webrtc', 'browser', 'screen', 'whip']);
 
+/** A timing override from the environment, or its default when the value is not a positive
+ * number of milliseconds: a negative/zero/NaN override would expire every wait at once (late
+ * camera/mic tracks missed) or erase the retry cooldown, so anything but a finite positive
+ * falls back instead of being honoured. */
+function envPositiveMs(value, fallback) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 class StreamRecorder {
     constructor() {
         /**
@@ -346,17 +355,17 @@ class StreamRecorder {
         try { require('./broadcast-server').notifyBroadcaster(streamId, msg); } catch { /* the recording matters more than the notice */ }
     }
 
-    static get AUDIO_WAIT_MS() { return Number(process.env.VOD_AUDIO_WAIT_MS) || 5000; }
+    static get AUDIO_WAIT_MS() { return envPositiveMs(process.env.VOD_AUDIO_WAIT_MS, 5000); }
     // How long a recording waits for the camera before it records the sound alone (it rolls to a part with the picture
     // when the camera arrives). Was 60 s with no fallback, so a stream whose camera never arrived had no VOD at all.
-    static get VIDEO_WAIT_MS() { return Number(process.env.VOD_VIDEO_WAIT_MS) || 20000; }
+    static get VIDEO_WAIT_MS() { return envPositiveMs(process.env.VOD_VIDEO_WAIT_MS, 20000); }
     /** How often a WebRTC recording asks the broadcaster for a keyframe (webrtc-sfu.js createPlainConsumer); 0 turns it off. */
     /** How often a recording that lacks a picture or sound looks for a producer of that kind that started sending. */
-    static get SENDING_WATCH_MS() { return Number(process.env.VOD_SENDING_WATCH_MS) || 500; }
+    static get SENDING_WATCH_MS() { return envPositiveMs(process.env.VOD_SENDING_WATCH_MS, 500); }
     /** After a failed provisional ingest from the watch, how long before it tries again (no Media shells every poll). */
-    static get SENDING_RETRY_MS() { return Number(process.env.VOD_SENDING_RETRY_MS) || 3000; }
+    static get SENDING_RETRY_MS() { return envPositiveMs(process.env.VOD_SENDING_RETRY_MS, 3000); }
     /** How often a starting recording re-checks whether a producer has started sending. */
-    static get MEDIA_POLL_MS() { return Number(process.env.VOD_MEDIA_POLL_MS) || 150; }
+    static get MEDIA_POLL_MS() { return envPositiveMs(process.env.VOD_MEDIA_POLL_MS, 150); }
     static get KEYFRAME_SEC() { const v = process.env.VOD_KEYFRAME_SEC; const n = Number(v); return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : 4; }
     static get DISK_RETRY_DELAY_MS() { return 5 * 60 * 1000; }
     static get DISK_RETRY_MAX() { return 12; } // ≈ 1 h of a still-live stream

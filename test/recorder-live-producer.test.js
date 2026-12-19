@@ -129,6 +129,33 @@ const recorded = (roomId) => consumers.filter((c) => c.roomId === roomId).map((c
 const start = (id) => { live.add(id); recorder.startRecording(id, 'webrtc', {}, { mode: 'vod' }); };
 
 (async () => {
+    // ── Timing overrides: a valid positive value is honoured; zero, negative, non-numeric and
+    // infinite values fall back to the production default instead of expiring every wait at once
+    // (which would lose late camera/mic tracks) or erasing the watch's retry cooldown.
+    {
+        const saved = {};
+        const names = ['VOD_AUDIO_WAIT_MS', 'VOD_VIDEO_WAIT_MS', 'VOD_SENDING_WATCH_MS', 'VOD_SENDING_RETRY_MS', 'VOD_MEDIA_POLL_MS'];
+        for (const n of names) saved[n] = process.env[n];
+        try {
+            const SR = recorder.constructor;
+            for (const bad of ['0', '-5', 'abc', '', 'Infinity']) {
+                for (const n of names) process.env[n] = bad;
+                assert.strictEqual(SR.AUDIO_WAIT_MS, 5000, `AUDIO_WAIT_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.VIDEO_WAIT_MS, 20000, `VIDEO_WAIT_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.SENDING_WATCH_MS, 500, `SENDING_WATCH_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.SENDING_RETRY_MS, 3000, `SENDING_RETRY_MS with ${JSON.stringify(bad)}`);
+                assert.strictEqual(SR.MEDIA_POLL_MS, 150, `MEDIA_POLL_MS with ${JSON.stringify(bad)}`);
+            }
+            process.env.VOD_SENDING_WATCH_MS = '50';
+            process.env.VOD_SENDING_RETRY_MS = '200';
+            process.env.VOD_MEDIA_POLL_MS = '30';
+            assert.deepStrictEqual([SR.SENDING_WATCH_MS, SR.SENDING_RETRY_MS, SR.MEDIA_POLL_MS], [50, 200, 30], 'valid overrides are honoured');
+        } finally {
+            for (const n of names) { if (saved[n] === undefined) delete process.env[n]; else process.env[n] = saved[n]; }
+        }
+        console.log('✅ timing overrides: invalid values fall back to defaults, valid ones are honoured');
+    }
+
     // ── What counts as sending, waiting and dead ──
     const a = makeRoom();
     const observation = new Map();
