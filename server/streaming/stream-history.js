@@ -204,16 +204,21 @@ async function healthEvent(streamId, event, atMs = Date.now()) {
     }
 }
 
-async function healthForStream(streamId) {
+async function healthForStream(streamId, { strict = false } = {}) {
     let rows = [];
+    let complete = false;
     try {
-        rows = await db.all(`SELECT at_sec, detail FROM stream_history WHERE stream_id = ? AND kind = 'health' ORDER BY at_sec ASC, id ASC LIMIT 2000`, [streamId]);
-    } catch { /* none */ }
+        rows = await db.all(`SELECT at_sec, detail FROM stream_history WHERE stream_id = ? AND kind = 'health' ORDER BY at_sec ASC, id ASC LIMIT 2001`, [streamId]);
+        complete = rows.length <= 2000;
+    } catch (err) {
+        if (strict) throw err;
+    }
     const out = [];
-    for (const r of rows) {
+    for (const r of rows.slice(0, 2000)) {
         const d = parse(r.detail);
         if (d && typeof d === 'object') out.push({ at: Number(r.at_sec), ...d });
     }
+    Object.defineProperty(out, 'complete', { value: complete, enumerable: false, configurable: true });
     return out;
 }
 
@@ -226,13 +231,17 @@ function forget(streamId) {
 
 const parse = (detail) => { try { return detail ? JSON.parse(detail) : {}; } catch { return {}; } };
 
-async function forStream(streamId) {
+async function forStream(streamId, { strict = false } = {}) {
     let rows = [];
+    let complete = false;
     try {
-        rows = await db.all(`SELECT kind, at_sec, end_sec, vod_id, detail FROM stream_history WHERE stream_id = ? ORDER BY at_sec ASC, id ASC LIMIT 5000`, [streamId]);
-    } catch { /* none */ }
-    const out = { parts: [], shapes: [], reconnects: [] };
-    for (const r of rows) {
+        rows = await db.all(`SELECT kind, at_sec, end_sec, vod_id, detail FROM stream_history WHERE stream_id = ? ORDER BY at_sec ASC, id ASC LIMIT 5001`, [streamId]);
+        complete = rows.length <= 5000;
+    } catch (err) {
+        if (strict) throw err;
+    }
+    const out = { parts: [], shapes: [], reconnects: [], complete };
+    for (const r of rows.slice(0, 5000)) {
         const d = parse(r.detail);
         if (r.kind === 'part') out.parts.push({ part: d.part || out.parts.length + 1, vod_id: Number(r.vod_id) || null, at: Number(r.at_sec), end: r.end_sec == null ? null : Number(r.end_sec), ...(d.why ? { why: d.why } : {}) });
         else if (r.kind === 'shape') out.shapes.push({ at: Number(r.at_sec), width: d.width, height: d.height, vod_id: Number(r.vod_id) || null, ...(d.why ? { why: d.why } : {}), ...(d.kbps ? { kbps: d.kbps } : {}) });

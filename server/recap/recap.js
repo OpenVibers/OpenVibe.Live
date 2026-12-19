@@ -81,7 +81,8 @@ async function gather(streamId) {
     const health = await safe(async () => {
         const history = require('../streaming/stream-history');
         const streamHealth = require('../streaming/stream-health');
-        const [h, events] = await Promise.all([history.forStream(streamId), history.healthForStream(streamId)]);
+        const [h, events] = await Promise.all([history.forStream(streamId, { strict: true }), history.healthForStream(streamId, { strict: true })]);
+        if (!h || h.complete !== true || !events || events.complete !== true) return null;
         const summary = streamHealth.summarize(stream, { reconnects: h.reconnects || [], shapes: h.shapes || [], events: events || [], parts: h.parts || [] });
         const i = summary && summary.interruptions;
         return i ? { count: i.count, total_s: i.total_s, longest_s: i.longest_s, causes: i.causes } : null;
