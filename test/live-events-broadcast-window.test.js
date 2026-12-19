@@ -17,8 +17,10 @@ const path = require('path');
     await db.initDb();
     const delivery = require('../server/chat/chat-delivery');
     const sent = [];
-    const origMessage = delivery.message, origAfter = delivery.after;
+    const events = [];
+    const origMessage = delivery.message, origAfter = delivery.after, origEvent = delivery.event;
     delivery.message = (m) => { sent.push(m); return m; };
+    delivery.event = (target, frame, opts) => { events.push({ target, frame, opts }); return { ok: true, id: events.length }; };
     delivery.after = (p, cb) => { if (typeof cb === 'function') cb(); };
 
     const liveEventsPath = require.resolve('../server/streaming/live-events');
@@ -49,17 +51,27 @@ const path = require('path');
         // however long the first part ran -- grace is measured from its END.
         await db.endStream(A, 'heartbeat_lost');
         const B = await mkStream(7);
+        const sqlTime = (d) => d.toISOString().slice(0, 19).replace('T', ' ');
+        const endedAt = new Date(Date.now() - 60000); endedAt.setMilliseconds(0);
+        const startedAt = new Date(endedAt.getTime() + 25000);
+        await db.run('UPDATE streams SET ended_at = ? WHERE id = ?', [sqlTime(endedAt), A]);
+        await db.run('UPDATE streams SET started_at = ? WHERE id = ?', [sqlTime(startedAt), B]);
         await liveEvents.announceGoLive(await rowOf(B), alex);
         assert.strictEqual(broadcasts().at(-1).repeat, true, 'resumed part is a repeat of the same broadcast');
         assert.strictEqual(broadcasts().at(-1).broadcast_id, A, 'broadcast id follows the chain');
         assert.strictEqual(sent.length, 1, 'resume posts no second live line');
         assert.strictEqual(Number((await rowOf(B)).broadcast_id), A, 'resumed part persisted into the broadcast');
+        assert.strictEqual(events.length, 1, 'a resumed part posts one quiet resume card');
+        assert.deepStrictEqual(events[0].target, { kind: 'stream', id: B });
+        assert.deepStrictEqual(events[0].frame, { type: 'stream-event', kind: 'reconnect', gap_s: 25, name: 'Alex', timestamp: startedAt.toISOString() });
+        assert.strictEqual(events[0].opts.key, `live:resume:${A}:${B}`, 'the resume card has a stable broadcast+part key');
 
         // 3. A simultaneous independent slot (B still live) announces fresh.
         const C = await mkStream(7);
         await liveEvents.announceGoLive(await rowOf(C), alex);
         assert.strictEqual(broadcasts().at(-1).repeat, false, 'independent simultaneous slot is fresh');
         assert.strictEqual(Number((await rowOf(C)).broadcast_id), C, 'independent slot is its own broadcast');
+        assert.strictEqual(events.length, 1, 'an independent fresh slot posts no resume card');
 
         // 4. Restart derivation: fresh module, no memory -- B re-announced from
         // its persisted broadcast_id is still a repeat.
@@ -77,6 +89,7 @@ const path = require('path');
         await liveEvents.announceGoLive(await rowOf(D), alex);
         assert.strictEqual(broadcasts().at(-1).repeat, false, 'after deliberate ends the next go-live is fresh');
         assert.strictEqual(Number((await rowOf(D)).broadcast_id), D);
+        assert.strictEqual(events.length, 1, 'after a deliberate end there is no resume card');
 
         // 6. Grace expiry measured from the unexpected end: backdate A's end
         // beyond 30 minutes and a new part starts a new broadcast.
@@ -88,6 +101,7 @@ const path = require('path');
         await liveEvents.announceGoLive(await rowOf(E), alex);
         assert.strictEqual(broadcasts().at(-1).repeat, false, 'past the grace from the unexpected end, a new broadcast starts');
         assert.strictEqual(Number((await rowOf(E)).broadcast_id), E);
+        assert.strictEqual(events.length, 1, 'past the grace there is no resume card');
 
         // 7. Round 3: positive continuation identity. A different slot never
         // joins an ended slot's broadcast; the same slot still resumes even
@@ -105,16 +119,25 @@ const path = require('path');
         await liveEvents.announceGoLive(await rowOf(B8), sam);
         assert.strictEqual(broadcasts().at(-1).repeat, false, 'different slot does not join the ended slot broadcast');
         assert.strictEqual(Number((await rowOf(B8)).broadcast_id), B8, 'different slot is its own broadcast');
+        assert.strictEqual(events.length, 1, 'the different slot posts no resume card');
         const C8 = await mkSlot(slot1);
         await liveEvents.announceGoLive(await rowOf(C8), sam);
         assert.strictEqual(broadcasts().at(-1).repeat, true, 'same slot resumes despite the other slot starting between');
         assert.strictEqual(Number((await rowOf(C8)).broadcast_id), A8);
+        assert.strictEqual(events.length, 2, 'the same-slot resume posts its own quiet resume card');
+        assert.deepStrictEqual(events[1].target, { kind: 'stream', id: C8 });
+        assert.strictEqual(events[1].frame.kind, 'reconnect');
+        assert.ok(events[1].frame.gap_s >= 1 && events[1].frame.gap_s <= 1800, `resume gap is bounded (${events[1].frame.gap_s})`);
+        assert.strictEqual(events[1].opts.key, `live:resume:${A8}:${C8}`);
 
         // 8. RTMP reconnect: re-announcing the SAME row is a repeat (persisted claim).
         const sentBefore = sent.length;
+        const eventsBefore = events.length;
         await liveEvents.announceGoLive(await rowOf(A8), sam);
         assert.strictEqual(broadcasts().at(-1).repeat, true, 're-announce of the same row is a repeat');
         assert.strictEqual(sent.length, sentBefore, 're-announce posts no second chat line');
+        await liveEvents.announceGoLive(await rowOf(C8), sam);
+        assert.strictEqual(events.length, eventsBefore, 're-announcing a resumed row posts no second resume card');
 
         // A concurrent caller can hold a snapshot from before the winning claim. It should refresh
         // the player but never send another toast or chat line, even if the existence read fails.
@@ -196,7 +219,7 @@ const path = require('path');
 
         console.log('live-events-broadcast-window: durable broadcast dedupe, simultaneous slots, deliberate ends, expiry all pass');
     } finally {
-        delivery.message = origMessage; delivery.after = origAfter;
+        delivery.message = origMessage; delivery.after = origAfter; delivery.event = origEvent;
         for (const fn of closeHandlers) fn();
         liveEvents.closeAll();
         await db.close();

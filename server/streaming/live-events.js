@@ -76,6 +76,7 @@ async function resolveAndAnnounce(stream, streamer) {
     // row, where broadcastId === stream.id would look fresh. The claim makes
     // the second announce a repeat (no second toast, no second chat line).
     let alreadyAnnounced = !!stream.broadcast_announced_at;
+    let claimedNow = false;
     if (!alreadyAnnounced) {
         try {
             if (!(await db.claimBroadcastAnnounce(stream.id))) {
@@ -83,7 +84,7 @@ async function resolveAndAnnounce(stream, streamer) {
                 // (minimal snapshots). A read failure doesn't undo the losing claim.
                 alreadyAnnounced = true;
                 alreadyAnnounced = !!(await db.getStreamById(stream.id));
-            }
+            } else claimedNow = true;
         } catch { /* preserve the claim result, or use id-only repeat if the claim threw */ }
     }
     const repeat = alreadyAnnounced || broadcastId !== stream.id;
@@ -102,6 +103,53 @@ async function resolveAndAnnounce(stream, streamer) {
     });
     console.log(`[LiveEvents] Announced go-live: ${(streamer && streamer.username) || stream.username} (${clients.size} subscribers)`);
     if (!repeat) await postLiveLink(stream, streamer, broadcastId);
+    else if (claimedNow && broadcastId !== stream.id) await postResumeCard(stream, streamer, broadcastId, db);
+}
+
+function stampMs(v) {
+    if (!v) return NaN;
+    const s = String(v);
+    return new Date(/^\d{4}-\d{2}-\d{2} /.test(s) ? `${s.replace(' ', 'T')}Z` : s).getTime();
+}
+
+/**
+ * A resumed part (a new stream row that joined an earlier broadcast) gets the quiet,
+ * durable, grouped/hideable card the studio already uses after a drop: "Back after N s".
+ * It is not a new go-live announcement and carries no follower alert. Only the first
+ * announce of the resumed row posts it (the claim above stops repeats and retries), and
+ * the gap is measured between the previous part's end and this part's start.
+ */
+async function postResumeCard(stream, streamer, broadcastId, db) {
+    try {
+        if (!stream || !stream.id || !stream.user_id || broadcastId == null) return null;
+        if (Number(broadcastId) === Number(stream.id)) return null;
+        const prev = await db.get(`SELECT id, ended_at FROM streams
+            WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
+              AND (broadcast_id = ? OR id = ?)
+            ORDER BY id DESC LIMIT 1`, [stream.user_id, stream.id, broadcastId, broadcastId]);
+        if (!prev || !prev.ended_at) return null;
+        const endMs = stampMs(prev.ended_at);
+        const startMs = stampMs(stream.started_at || stream.created_at);
+        if (!Number.isFinite(endMs) || !Number.isFinite(startMs)) return null;
+        const gapMs = startMs - endMs;
+        if (gapMs < -1000 || gapMs > 86400000) return null;
+        const gap_s = Math.min(86400, Math.max(1, Math.round(gapMs / 1000)));
+        const rawName = (streamer && (streamer.display_name || streamer.username)) || stream.display_name || stream.username || '';
+        const name = String(rawName).replace(/[\u0000-\u001f\u007f<>]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const delivery = require('../chat/chat-delivery');
+        if (!delivery || typeof delivery.event !== 'function') return null;
+        const frame = {
+            type: 'stream-event', kind: 'reconnect', gap_s,
+            timestamp: new Date(startMs).toISOString(),
+            ...(name ? { name } : {}),
+        };
+        const sent = delivery.event({ kind: 'stream', id: stream.id }, frame, { key: `live:resume:${broadcastId}:${stream.id}` });
+        if (typeof delivery.after === 'function') delivery.after(sent, () => {});
+        return frame;
+    } catch (e) {
+        try { console.warn('[LiveEvents] resume card failed:', e.message); } catch { /* */ }
+        return null;
+    }
 }
 
 /**
@@ -145,4 +193,4 @@ function closeAll() {
     clients.clear();
 }
 
-module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, closeAll, clientCount: () => clients.size };
+module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, postResumeCard, closeAll, clientCount: () => clients.size };

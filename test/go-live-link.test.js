@@ -18,9 +18,14 @@ process.env.NODE_ENV = 'test';
     const check = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (err) { failures++; console.log(`  ✗ ${name}\n    ${err.stack}`); } };
 
     const lines = [];
+    const quiet = [];
     require.cache[require.resolve('../server/chat/chat-delivery')] = {
         id: 'chat-delivery', loaded: true,
-        exports: { message: async (line) => { lines.push(line); return 1; }, after: (v, fn) => (v && v.then ? v.then(fn) : fn(v)) },
+        exports: {
+            message: async (line) => { lines.push(line); return 1; },
+            event: (target, frame, opts) => { quiet.push({ target, frame, opts }); return { ok: true }; },
+            after: (v, fn) => (v && v.then ? v.then(fn) : fn(v)),
+        },
     };
     // Global chat hears it a minute later (live-global.js, its own test): only that it is asked to, here.
     const scheduled = [];
@@ -50,6 +55,11 @@ process.env.NODE_ENV = 'test';
         await liveEvents.announceGoLive(await db.getStreamById(502), { id: 9, username: 'goosely' });
         assert.strictEqual(Number((await db.getStreamById(502)).broadcast_id), 501, 'the resumed row belongs to the first broadcast');
         assert.strictEqual(lines.length, 1, 'a resumed part of the same broadcast says nothing again');
+        assert.strictEqual(quiet.length, 1, 'the resumed part posts one quiet resume card');
+        assert.deepStrictEqual(quiet[0].target, { kind: 'stream', id: 502 });
+        assert.strictEqual(quiet[0].frame.kind, 'reconnect');
+        assert.ok(quiet[0].frame.gap_s >= 1, 'the resume card carries the measured gap');
+        assert.strictEqual(quiet[0].opts.key, 'live:resume:501:502');
         assert.deepStrictEqual(scheduled, [501], 'global chat is asked once, for the first go-live only');
     });
 
