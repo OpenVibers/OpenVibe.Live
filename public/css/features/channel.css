@@ -2767,3 +2767,43 @@ html[data-ov-motion=off] #page-channel .ch-fab-icons > i, html[data-ov-motion=of
 html[data-ov-motion=off] #page-channel .ch-fab-icons > i:first-child { opacity: 1; }
 html[data-ov-motion=off] #page-channel .ch-fab-dots > i:first-child { opacity: 1; }
 .rs-lite #page-channel .ch-fab-icons > i { animation: none; } .rs-lite #page-channel .ch-fab-icons > i:first-child { opacity: 1; }
+
+/* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights. */
+.dvr-recap {
+    position: absolute;
+    left: 12px;
+    bottom: 64px;
+    z-index: 15;
+    max-width: min(420px, calc(100% - 24px));
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(10, 15, 28, 0.9);
+    color: #e6edf7;
+    font-size: 0.82rem;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+}
+.dvr-recap[hidden] { display: none; }
+.dvr-recap-title { margin: 0 0 2px; font-size: 0.88rem; font-weight: 700; }
+.dvr-recap-sub { margin: 0 0 8px; color: #b6c4da; font-size: 0.76rem; }
+.dvr-recap-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.dvr-recap-actions button {
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+    padding: 5px 10px;
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+.dvr-recap-actions button:hover { background: rgba(255, 255, 255, 0.16); }
+.dvr-recap-actions button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+.dvr-recap-actions button:disabled { opacity: 0.65; cursor: default; }
+.dvr-recap-actions .dvr-recap-primary { background: #3b82f6; border-color: #3b82f6; }
+.dvr-recap-actions .dvr-recap-primary:hover { background: #2563eb; }
+@media (max-width: 480px) {
+    .dvr-recap { left: 8px; right: 8px; bottom: 54px; max-width: none; padding: 9px 10px; }
+}
