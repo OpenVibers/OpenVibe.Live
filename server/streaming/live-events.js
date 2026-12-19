@@ -77,7 +77,13 @@ async function resolveAndAnnounce(stream, streamer) {
     // the second announce a repeat (no second toast, no second chat line).
     let alreadyAnnounced = !!stream.broadcast_announced_at;
     if (!alreadyAnnounced) {
-        try { alreadyAnnounced = !(await db.claimBroadcastAnnounce(stream.id)); } catch { /* fall back to id-only repeat */ }
+        try {
+            if (!(await db.claimBroadcastAnnounce(stream.id))) {
+                // No row claimed: already announced when the stream row exists;
+                // a missing row (minimal snapshots) announces normally.
+                alreadyAnnounced = !!(await db.getStreamById(stream.id).catch(() => null));
+            }
+        } catch { /* fall back to id-only repeat */ }
     }
     const repeat = alreadyAnnounced || broadcastId !== stream.id;
     const now = Date.now();
