@@ -35,6 +35,19 @@
                 { name: 'API docs', url: '/documentation', onclick: "return handleLinkClick(event, '/documentation')" },
             ],
         },
+        {
+            // Plan seo-agents-1216 §2: a small visible "For AI agents & developers" section in the shared footer
+            // on every page, pointing at the same public discovery files agents read.
+            heading: 'For AI agents & developers',
+            items: [
+                { name: 'Agent card', url: '/.well-known/agent.json' },
+                { name: 'MCP servers', url: '/.well-known/mcp.json' },
+                { name: 'llms.txt', url: '/llms.txt' },
+                { name: 'OpenAPI document', url: '/openapi.json' },
+                { name: 'API & CLI docs', url: '/documentation', onclick: "return handleLinkClick(event, '/documentation')" },
+                { name: 'OpenVibe for agents', url: 'https://openvibe.network/agents' },
+            ],
+        },
     ];
 
     /** Which footer this page deserves — compact where the footer is not the point. */
