@@ -470,6 +470,20 @@ require('./streaming/capabilities').mountPublicCapabilities(app, {
         rtmp: rtmpServer.hasIngestListener(),
     }),
 });
+// Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
+require('./streaming/capabilities').mountAdminCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    requireAuth,
+    requireAdmin: permissions.requireAdmin,
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 // WHIP ingest is keyed by the stream key, not by a cookie, so it is open to every origin —
 // that is what lets a static, backend-less site publish from the browser (docs/whip.md).
 // It must therefore bypass the credentialed allowlist below, which would 403 the preflight.
