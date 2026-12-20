@@ -416,6 +416,9 @@
         st.chat.messages = clean;
         st.chat.ready = true;
         repaintChatInk();
+        // 12-20: six lines in a bounded box: keep the newest at its bottom edge (an overflowing scroll box spills
+        // downward whatever the alignment), so the older lines are the ones that leave, through the fade at the top.
+        list.scrollTop = list.scrollHeight;
     }
     // The server chooses only the initial card. The local timer counts time spent watching this card.
     const ROTATE_MS = 14000;

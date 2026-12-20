@@ -202,3 +202,27 @@ html[data-ov-motion="off"] .hf-next::after { transition: none; }
 @media (pointer: coarse) { .hf-auto, .hf-sound, .hf-hide { width: 44px; height: 44px; } }
 
 .hf-tag.cat-chip > i { font-size: .85em; opacity: .85; }
+
+/* 12-20 (the owner: "more, add fade out chats above"): every kept line (six) is drawn in a bounded box with the newest at
+   the bottom; older lines slide up out of it through a tall fade instead of being cut off at three. The box's bound keeps
+   the panel from outgrowing the picture beside it (the 12-18 reason for three). */
+.hf-livechat-list .hf-chat-line:nth-last-child(n+4) { display: grid; }
+.hf-livechat-list {
+    max-height: 232px;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .35) 22%, #000 48%, #000 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .35) 22%, #000 48%, #000 100%);
+}
+@media (max-width: 860px) {
+    .hf-livechat-list .hf-chat-line:nth-last-child(n+4) { display: grid; }
+    .hf-livechat-list { max-height: 210px; }
+}
+/* 12-20 (the owner: "different bkg, improve"): the live card has its own surface, a warm live-red wash fading into the
+   card colour, a soft red rim and glow, so it reads as the one live thing on the page */
+.hf {
+    background:
+        radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, #ef4444 14%, transparent) 0%, transparent 55%),
+        linear-gradient(160deg, color-mix(in srgb, #ef4444 7%, var(--bg-card)) 0%, var(--bg-card) 60%);
+    border-color: color-mix(in srgb, #ef4444 38%, var(--border));
+    box-shadow: 0 24px 60px -30px rgba(0, 0, 0, .8), 0 0 0 1px color-mix(in srgb, #ef4444 12%, transparent), 0 18px 44px -26px color-mix(in srgb, #ef4444 55%, transparent);
+}
+html[data-theme-mode="light"] .hf { background: linear-gradient(160deg, color-mix(in srgb, #ef4444 6%, var(--bg-card)) 0%, var(--bg-card) 60%); }
