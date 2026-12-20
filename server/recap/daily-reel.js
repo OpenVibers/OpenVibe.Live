@@ -81,7 +81,7 @@ function buildDailyReel(recaps, day) {
         const key = String(c.clip_id);
         if (seen.has(key)) continue;
         if (totalUs + c._ms > MAX_SECONDS * 1000000) continue;
-        if (totalRaw + c._raw > MAX_SECONDS + 1e-9) continue;
+        if (totalRaw + c._raw > MAX_SECONDS) continue;
         seen.add(key);
         totalUs += c._ms;
         totalRaw += c._raw;
