@@ -64,6 +64,10 @@ const pxOf = (rule) => { const m = rule.match(/font-size:\s*([\d.]+)rem/); retur
     assert.match(toolsRow, /height:\s*44px/, 'global: chat tools-row buttons are 44px tall');
     assert.ok(!/\.video-controls > \.dvr-time-display,\s*\.video-controls > \.viewer-badge/.test(style), 'global: viewer badge is out of the shrink-to-zero readout group');
     assert.match(cssRule(style, '.video-controls > .viewer-badge'), /min-width:\s*44px/, 'global: viewer badge keeps a 44px floor in the player bar');
+    assert.match(cssRule(style, '.chat-input-area .chat-tools-row'), /min-height:\s*48px/, 'global: tools row reserves 48px incl. padding (44px buttons + 4px top padding, border-box)');
+    const chCss = read('public/css/features/channel.css');
+    assert.ok(chCss.includes('.video-controls { padding: 4px 6px 6px; flex-wrap: wrap; }'), 'channel: at <=480px the player bar may wrap rather than push fullscreen out (rewound DVR + bot + long badge text)');
+    assert.ok(chCss.includes('.video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; }'), 'channel: at <=480px the viewer badge caps and ellipsises instead of pushing fullscreen out');
     assert.match(cssRule(style, '.chat-tts-toggle'), /min-height:\s*44px/, 'global: TTS toggle is 44px tall');
     assert.match(cssRule(style, '.btn-openvibe-coins-mini'), /min-height:\s*44px/, 'global: coins mini button is a 44px target');
     const avatar = cssRule(style, '.openvibe-navbar.navbar .openvibe-navbar-avatar');

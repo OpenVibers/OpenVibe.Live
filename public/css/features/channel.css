@@ -2188,7 +2188,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .viewer-badge, .video-controls .uptime-badge { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: 12.5px !important; font-weight: 600;
     background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
-@media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 9px; } }
+@media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; } .video-controls .viewer-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .video-controls { padding: 4px 6px 6px; flex-wrap: wrap; } .video-controls .dvr-live-btn { padding: 0 8px 0 7px !important; gap: 5px; letter-spacing: .04em; } }
 /* ── A portrait stream on a phone, put right (11-10) ─────────────────────────────────────────────────────────────
    The owner, watching Maticus: the channel's whole header (chips, the title, a row of wide buttons) lay over the top
    of the picture and under the player's own controls, and the chat could not be folded. The rules of 11-08 and 11-09

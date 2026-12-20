@@ -50,18 +50,23 @@ const rows = [
     ...extractRows(channelFrag, 'chat-tools-row'),
     ...extractRows(read('public/fragments/broadcast.html'), 'chat-tools-row'),
     ...extractRows(channelFrag, 'pc-tools-row'),
+    ...extractRows(read('public/popout-chat.html'), 'chat-tools-row'),
 ];
 assert.ok(rows.length >= 3, `chat rows extracted (got ${rows.length})`);
 const searchFrag = read('public/fragments/search.html');
 const lsTypes = extractRows(searchFrag, 'ls-types');
 assert.ok(lsTypes.length === 1, 'search filter row extracted');
 
-const page = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Polish targets</title>'
+const page = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Polish targets</title>'
     + '<link rel="stylesheet" href="/css/style.css">'
     + '<link rel="stylesheet" href="/css/features/channel.css">'
-    + '<link rel="stylesheet" href="/css/features/search.css"></head><body>'
-    + `<div id="barwrap">${barHtml}</div>`
-    + rows.map((r, i) => `<div data-row="${i}">${r}</div>`).join('')
+    + '<link rel="stylesheet" href="/css/features/search.css">'
+    // The real channel page context: full-bleed video column, body margin 0, and the
+    // server-drawn eye glyph is 12px inside the viewer badge (the <i> here is empty).
+    + '<style>body{margin:0}#barwrap{width:100%}.viewer-badge i{display:inline-block;width:12px}</style></head><body>'
+    + `<div id="page-channel"><div id="barwrap">${barHtml}</div></div>`
+    + rows.map((r, i) => `<div data-row="${i}"><div class="chat-input-area">${r}</div></div>`).join('')
+    + '<div class="chat-input-area" id="empty-row-wrap"><div class="chat-tools-row"></div></div>'
     + `<div class="ls-wrap">${lsTypes[0]}</div>`
     + '</body></html>';
 const files = {
@@ -85,7 +90,7 @@ const MEASURE = `(() => {
     const bar = document.querySelector('.video-controls');
     const badge = bar && bar.querySelector('.viewer-badge');
     const fsBtn = document.getElementById('btn-fullscreen');
-    const rows = [...document.querySelectorAll('[data-row] > div')].map((row) =>
+    const rows = [...document.querySelectorAll('[data-row] .chat-tools-row')].map((row) =>
         [...row.querySelectorAll(':scope > button')].filter((b) => b.getClientRects().length)
             .map((b) => ({ cls: b.className, title: b.title || '', ...box(b) })));
     const pills = [...document.querySelectorAll('.ls-type')].filter((b) => b.getClientRects().length)
@@ -96,6 +101,8 @@ const MEASURE = `(() => {
         badgeVisible: !!(badge && badge.getClientRects().length),
         fullscreen: fsBtn ? box(fsBtn) : null,
         rows, pills,
+        emptyRowH: (() => { const el = document.querySelector('#empty-row-wrap .chat-tools-row'); return el ? el.getBoundingClientRect().height : 0; })(),
+        fullRowH: (() => { const el = document.querySelector('[data-row] .chat-tools-row'); return el ? el.getBoundingClientRect().height : 0; })(),
     };
 })()`;
 
@@ -112,7 +119,7 @@ const MEASURE = `(() => {
                     ? `document.documentElement.dataset.themeMode = 'light'`
                     : `document.documentElement.removeAttribute('data-theme-mode')`);
                 // The review scenario: rewound, so the DVR LIVE button shows in the bar.
-                await p.evaluate(`const d = document.getElementById('dvr-live-btn'); if (d) d.style.display = '';`);
+                await p.evaluate(`(() => { const d = document.getElementById('dvr-live-btn'); if (d) d.style.display = ''; })()`);
                 const m = await p.evaluate(MEASURE);
                 const at = `@${width} ${theme}`;
                 if (m.badgeVisible) {
@@ -124,6 +131,24 @@ const MEASURE = `(() => {
                     for (const b of row) {
                         assert.ok(b.w >= 44 && b.h >= 44, `${at}: chat row ${i} button "${b.title || b.cls}" is >=44x44 (got ${b.w}x${b.h})`);
                     }
+                }
+                if (width === 390) {
+                    assert.ok(Math.abs(m.fullRowH - m.emptyRowH) <= 0.5, `${at}: tools row keeps its reserved height with controls (empty ${m.emptyRowH}, full ${m.fullRowH})`);
+                    assert.ok(m.emptyRowH >= 48, `${at}: reserved tools row is 48px incl padding (got ${m.emptyRowH})`);
+                    // Rewound with the bot toggle on the video: every control reachable together.
+                    for (const [viewers, ai] of [['1', 0], ['17', 3]]) {
+                        await p.evaluate(`(() => {
+                            const d = document.getElementById('dvr-live-btn'); if (d) d.style.display = '';
+                            const bot = document.getElementById('ch-bot-mode-inline'); if (bot) bot.hidden = false;
+                            const t = document.getElementById('dvr-time-display'); if (t) { t.hidden = false; t.style.display = ''; t.textContent = '-12:34'; }
+                            const v = document.getElementById('vc-viewers'); if (v) v.textContent = '${viewers}';
+                            const a = document.getElementById('vc-ai'); if (a) { a.hidden = ${ai} === 0; a.textContent = ${ai} > 0 ? '· ${ai} AI' : ''; }
+                        })()`);
+                        const b = await p.evaluate(MEASURE);
+                        const over = b.fullscreen.right - b.bar.right;
+                        assert.ok(over <= 1, `${at}: rewound DVR + bot, ${viewers} viewers${ai ? ` + ${ai} AI` : ''}: fullscreen inside the bar (overflow ${Math.round(over * 10) / 10}px, badge ${b.badgeVisible ? `${b.badge.w}x${b.badge.h}` : 'hidden'})`);
+                    }
+                    await p.evaluate(`(() => { const d = document.getElementById('dvr-live-btn'); if (d) d.style.display = 'none'; })()`);
                 }
                 const all = m.pills.find((x) => x.text === 'All');
                 assert.ok(all && all.w >= 44 && all.h >= 44, `${at}: search All pill is >=44x44 (got ${all && `${all.w}x${all.h}`})`);
