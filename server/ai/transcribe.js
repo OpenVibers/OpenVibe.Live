@@ -160,8 +160,12 @@ const MAX_CONCURRENT = Math.max(1, parseInt(process.env.WHISPER_MAX_CONCURRENT, 
 // large model. When they shared one slot, a single VOD job (minutes to hours, and killed
 // + restarted from scratch on every deploy) held the slot and the live transcript simply
 // stopped — segments piled up in the spool and were discarded. Live never waits on batch.
+// 12-19 (the owner's AI viewers fell 2-7 minutes behind ailala: the transcriber ran 60-190 s behind and dropped audio
+// with two streams live; one 10 s segment took 13 s to decode at nice 15 on the loaded host): the live lane runs one
+// decode per live stream (up to AI_HEAR_LIVE_LANES, 3), so two streams never queue behind each other.
+const LIVE_LANES = Math.max(1, Math.min(6, parseInt(process.env.AI_HEAR_LIVE_LANES, 10) || 3));
 const _lanes = {
-    live:  { max: 1, running: 0, waiters: [] },
+    live:  { max: LIVE_LANES, running: 0, waiters: [] },
     batch: { max: MAX_CONCURRENT, running: 0, waiters: [] },
 };
 function _acquire(lane = 'batch') {
@@ -357,7 +361,9 @@ function _parakeetLocal(wavPath, { timeoutMs = 180000, offsetSec = 0, live = fal
         if (!parakeetAvailable() || !wavPath || !fs.existsSync(wavPath)) return resolve({ text: '', segments: [], ok: false, error: 'parakeet unavailable' });
         const args = ['-t', String(_threads(live)), '-ps', '-np', '-m', PARAKEET_MODEL, '-f', wavPath];
         let ff;
-        try { ff = _track(spawn('nice', ['-n', '15', PARAKEET_BIN, ...args], { stdio: ['ignore', 'ignore', 'pipe'] })); }
+        // 12-19: the live lane is the real-time path the AI viewers and captions wait on: normal priority (it lost to the
+        // restream encoders in Live's own cgroup at nice 15: 13 s per 10 s segment, 6.4 s at nice 0). Backfill stays niced.
+        try { ff = _track(spawn('nice', ['-n', live ? '0' : '15', PARAKEET_BIN, ...args], { stdio: ['ignore', 'ignore', 'pipe'] })); }
         catch (e) { return resolve({ text: '', segments: [], ok: false, error: e.message }); }
         const chunks = [];
         let size = 0;
