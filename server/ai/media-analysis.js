@@ -149,6 +149,7 @@ async function captureFrameMemories(src, times, { streamId = null, userId = null
                         stream_id: streamId, user_id: userId,
                         offset_seconds: Math.round(offsetBase + t),
                         description: r.description, tags: r.tags, thumbnail_url: null,
+                        source: 'recording',   // VOD/clip backfill: never a live observation
                     });
                 } catch { /* */ }
             }

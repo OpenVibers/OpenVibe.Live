@@ -150,10 +150,15 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
     try {
+        // Only an actually captured live frame has a verified observation clock (frameObservedAt); the cached
+        // thumbnail fallback has none and is stored as non-live 'cached' provenance so viewers ignore it.
+        const liveObserved = frameObservedAt != null;
         const stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
             description: memDesc, tags: r.tags, thumbnail_url: await _persistMomentFrame(image, stream.id, offset) || _stableThumb(stream.thumbnail_url),
             transcript_json: heardSegments,
+            source: liveObserved ? 'live' : 'cached',
+            captured_at: liveObserved ? new Date(frameObservedAt).toISOString() : null,
         });
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.

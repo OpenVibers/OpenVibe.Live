@@ -779,20 +779,64 @@ async function endOtherLiveStreamsForSlot(managedStreamId, keepStreamId) {
 }
 
 // ── AI analysis helpers ──────────────────────────────────────
-async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null }) {
+const STREAM_MEMORY_LIVE_MAX_AGE_MS = 5 * 60 * 1000;
+const STREAM_MEMORY_LIVE_FUTURE_SKEW_MS = 60 * 1000;
+function _memoryCapturedAt(value) {
+    if (value === undefined || value === null) return null;
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+    if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString();
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    return null;
+}
+async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null, source = null, live = undefined, captured_at, capturedAt }) {
     // OR IGNORE against idx_stream_memories_moment_unique: re-analysing a stream must not
     // store a second description of a moment already captured.
-    return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url, transcript_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`,
-        [stream_id, user_id, Math.max(0, Math.round(offset_seconds || 0)), description || '',
-         tags ? (typeof tags === 'string' ? tags : JSON.stringify(tags)) : null, thumbnail_url,
-         (transcript_json && typeof transcript_json !== 'string') ? JSON.stringify(transcript_json) : (transcript_json || null)]);
+    let memorySource = source;
+    if (memorySource == null && (live === true || live === 1)) memorySource = 'live';
+    if (memorySource != null) {
+        memorySource = typeof memorySource === 'string' ? memorySource.trim().toLowerCase().slice(0, 40) : null;
+        if (!memorySource) memorySource = null;
+    }
+    const hasCaptured = captured_at !== undefined || capturedAt !== undefined;
+    const rawCaptured = captured_at !== undefined ? captured_at : capturedAt;
+    const capturedExpr = hasCaptured ? '?' : 'ov_now()';
+    const params = [
+        stream_id, user_id, Math.max(0, Math.round(offset_seconds || 0)), description || '',
+        tags ? (typeof tags === 'string' ? tags : JSON.stringify(tags)) : null, thumbnail_url,
+        (transcript_json && typeof transcript_json !== 'string') ? JSON.stringify(transcript_json) : (transcript_json || null),
+        memorySource,
+    ];
+    if (hasCaptured) params.push(_memoryCapturedAt(rawCaptured));
+    return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url, transcript_json, source, captured_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${capturedExpr}) ON CONFLICT DO NOTHING RETURNING id`, params);
 }
 async function getStreamMemories(streamId) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? ORDER BY offset_seconds ASC', [streamId]);
 }
 async function getLatestStreamMemory(streamId) {
     return await get('SELECT * FROM stream_memories WHERE stream_id = ? ORDER BY offset_seconds DESC LIMIT 1', [streamId]);
+}
+/**
+ * Latest explicit LIVE stream memory, fresh relative to nowMs (default Date.now()): only rows whose `source` is
+ * exactly 'live' and whose `captured_at` parses and falls inside [now - maxAgeMs, now + maxFutureMs]. Recording/VOD
+ * backfill, cached-thumbnail rows and legacy unmarked rows never match. The general getLatestStreamMemory above keeps
+ * its existing latest-by-offset behavior for other callers.
+ */
+async function getLatestLiveStreamMemory(streamId, { maxAgeMs = STREAM_MEMORY_LIVE_MAX_AGE_MS, nowMs = Date.now(), maxFutureMs = STREAM_MEMORY_LIVE_FUTURE_SKEW_MS } = {}) {
+    let now = Number(nowMs);
+    if (!Number.isFinite(now)) now = Date.now();
+    let age = Number(maxAgeMs);
+    if (!Number.isFinite(age) || age < 0) age = STREAM_MEMORY_LIVE_MAX_AGE_MS;
+    let future = Number(maxFutureMs);
+    if (!Number.isFinite(future) || future < 0) future = STREAM_MEMORY_LIVE_FUTURE_SKEW_MS;
+    const from = new Date(now - age).toISOString();
+    const to = new Date(now + future).toISOString();
+    return await get(`SELECT * FROM stream_memories
+        WHERE stream_id = ? AND source = 'live' AND captured_at IS NOT NULL
+          AND ov_ts(captured_at) IS NOT NULL
+          AND ov_ts(captured_at) >= ov_ts(?::text)
+          AND ov_ts(captured_at) <= ov_ts(?::text)
+        ORDER BY ov_ts(captured_at) DESC, offset_seconds DESC, id DESC LIMIT 1`, [streamId, from, to]);
 }
 // AI text shown publicly is one paragraph of prose: a model that answered with a
 // list, headings or bold labels ("- Streamer handle: x (@x).") has its headings
@@ -4531,7 +4575,7 @@ module.exports = {
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
-    addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
+    addStreamMemory, getStreamMemories, getLatestStreamMemory, getLatestLiveStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
