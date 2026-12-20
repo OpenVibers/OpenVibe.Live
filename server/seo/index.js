@@ -13,6 +13,7 @@ function register(app) {
     discovery.register(app);
     feeds.register(app);
     require('./glossary').register(app);
+    app.use(pages.glossaryTwin);
     app.use(pages.middleware);
     console.log('[SEO] per-route meta + glossary + sitemap.xml + robots.txt + llms.txt + llms-full.txt + feeds registered');
 }

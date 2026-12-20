@@ -10,11 +10,11 @@
     }
     function render(terms) {
         const host = document.getElementById('glossary-list');
-        if (!host) return 0;
+        if (!host) return;
         host.replaceChildren();
         if (!Array.isArray(terms) || !terms.length) {
             host.appendChild(el('p', 'glossary-empty', 'The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.'));
-            return 0;
+            return;
         }
         const dl = el('dl', 'glossary-list');
         for (const t of terms) {
@@ -30,14 +30,15 @@
             card.appendChild(el('dd', null, String(t.summary || FALLBACK_DEFINITION)));
             dl.appendChild(card);
         }
-        if (dl.children.length) { host.appendChild(dl); return dl.children.length; }
-        host.appendChild(el('p', 'glossary-empty', 'The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.'));
-        return 0;
+        if (dl.children.length) host.appendChild(dl);
+        else host.appendChild(el('p', 'glossary-empty', 'The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.'));
     }
     async function loadGlossaryPage() {
         const host = document.getElementById('glossary-list');
         if (!host) return;
-        if (host.dataset.loaded === '1' || host.dataset.loading === '1') return;
+        if (host.dataset.loading === '1') return;
+        // The SPA reuses this fragment. Recheck on each visit and let the API's
+        // HTTP cache limit reuse; a loaded flag would keep expired terms forever.
         host.dataset.loading = '1';
         host.replaceChildren(el('p', 'glossary-empty', 'Loading glossary…'));
         try {
@@ -45,12 +46,9 @@
             if (!res || !res.ok) throw new Error('glossary unavailable');
             const data = await res.json();
             if (!data || !Array.isArray(data.terms)) throw new Error('glossary malformed');
-            const shown = render(data.terms);
-            if (shown > 0) host.dataset.loaded = '1';
-            else delete host.dataset.loaded;
+            render(data.terms);
         } catch {
             // A failed visit must stay retryable from the SPA (no reload needed).
-            delete host.dataset.loaded;
             host.replaceChildren();
             host.appendChild(el('p', 'glossary-empty', 'The glossary could not be loaded right now. Read the network terms on openvibe.network.'));
         } finally {

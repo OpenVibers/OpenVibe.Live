@@ -143,7 +143,7 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     assert.ok(css.includes('.glossary-list') && css.includes('@media (max-width: 480px)'), 'the glossary stylesheet lays out cards and phones');
     assert.ok(css.includes('minmax(min(260px, 100%), 1fr)') && css.includes('overflow-wrap: anywhere') && css.includes('min-width: 0'), 'long terms wrap and cannot overflow the page');
 
-    // The client retries after failed visits, keeps a successful load cached, and gives summary-less terms a definition.
+    // The client retries after failed visits, rechecks successful visits, and gives summary-less terms a definition.
     const makeNode = (tag) => ({
         tagName: tag, className: '', textContent: '', dataset: {}, children: [],
         appendChild(child) { this.children.push(child); return child; },
@@ -157,35 +157,30 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     vm.runInNewContext(client, { window, document, fetch: () => { fetches++; return reply(); }, Promise, Array, String, Error });
     await window.loadGlossaryPage();
     assert.strictEqual(fetches, 1);
-    assert.notStrictEqual(host.dataset.loaded, '1', 'a failed visit is not marked loaded');
     assert.notStrictEqual(host.dataset.loading, '1');
     reply = async () => ({ ok: false, status: 503 });
     await window.loadGlossaryPage();
     assert.strictEqual(fetches, 2, 'an HTTP failure also retries on the next SPA visit');
-    assert.notStrictEqual(host.dataset.loaded, '1');
     reply = async () => ({ ok: true, json: async () => ({ terms: [{ label: 'No summary term', url: 'https://openvibe.live/docs/x', summary: '' }] }) });
     await window.loadGlossaryPage();
     assert.strictEqual(fetches, 3);
-    assert.strictEqual(host.dataset.loaded, '1');
     const dl = host.children.find((c) => c.tagName === 'dl');
     assert.ok(dl && dl.children.length === 1, 'the term is rendered in a definition list');
     const card = dl.children[0];
     const dd = card.children.find((c) => c.tagName === 'dd');
     assert.ok(dd && dd.textContent.length > 0, 'a term without a summary still has a definition');
-    await window.loadGlossaryPage();
-    assert.strictEqual(fetches, 3, 'a successful load stays cached for the page lifetime');
-    delete host.dataset.loaded;
     reply = async () => ({ ok: true, json: async () => ({ terms: [] }) });
     await window.loadGlossaryPage();
-    assert.strictEqual(fetches, 4, 'an empty 200 still asks the API again on return');
-    assert.notStrictEqual(host.dataset.loaded, '1', 'an empty 200 is not cached as loaded');
+    assert.strictEqual(fetches, 4, 'the next SPA visit rechecks even after a successful load');
     assert.match(host.children[0].textContent, /Try again/);
     reply = async () => ({ ok: true, json: async () => ({ terms: [{ label: 'WHIP ingest', url: 'https://openvibe.live/docs/whip', summary: 'Publish with WHIP.' }] }) });
+    await Promise.all([window.loadGlossaryPage(), window.loadGlossaryPage()]);
+    assert.strictEqual(fetches, 5, 'a return retries the empty 200 without overlapping requests');
+    assert.deepStrictEqual(host.children[0].children.map((item) => item.children[0].children[0].textContent), ['WHIP ingest']);
+    reply = async () => ({ ok: true, json: async () => ({ terms: [{ label: 'Curated term', url: 'https://openvibe.live/docs/curated' }] }) });
     await window.loadGlossaryPage();
-    assert.strictEqual(fetches, 5, 'the return retries the empty 200');
-    assert.strictEqual(host.dataset.loaded, '1');
-    await window.loadGlossaryPage();
-    assert.strictEqual(fetches, 5, 'a non-empty answer stays cached');
+    assert.strictEqual(fetches, 6, 'a later visit can replace formerly available terms');
+    assert.deepStrictEqual(host.children[0].children.map((item) => item.children[0].children[0].textContent), ['Curated term']);
 
     // Near the 24-hour stale cutoff neither the API nor the page cache may extend terms past it.
     const ctrl = { at: 1000, down: false, calls: 0 };
@@ -236,30 +231,85 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     const savedFetch = globalThis.fetch;
     const savedTermsUrl = process.env.LIVE_TERMS_URL;
     const pg = require('../server/seo/pages');
+    const assets = require('../server/web/assets');
+    const savedCsp = assets.cspReportOnly;
+    const agentLayer = require('openvibe-shared/agent-layer');
+    const savedMarkdown = agentLayer.markdownTwin;
+    const DAY = 24 * 60 * 60 * 1000;
     let clock = 1_000_000;
     let registry = 'full';
     let pageServer;
+    let advanceAfterClockRead = false;
+    let advanceAfterCsp = false;
+    let advanceAfterMarkdown = false;
+    let sharedRefresh;
+    let upstreamCalls = 0;
     const label = 'Test-only near-cutoff glossary term';
-    const request = (route) => new Promise((resolve, reject) => {
-        http.get('http://127.0.0.1:' + pageServer.address().port + route, (res) => {
+    const request = (route, headers, method = 'GET') => new Promise((resolve, reject) => {
+        const req = http.request('http://127.0.0.1:' + pageServer.address().port + route, { headers, method, agent: false }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
         }).on('error', reject);
+        req.setTimeout(10000, () => req.destroy(new Error('glossary fixture timed out: ' + route)));
+        req.end();
     });
     try {
-        Date.now = () => clock;
+        Date.now = () => {
+            const at = clock;
+            if (advanceAfterClockRead) {
+                advanceAfterClockRead = false;
+                clock += 2;
+            }
+            return at;
+        };
+        assets.cspReportOnly = (html) => {
+            const result = savedCsp(html);
+            if (advanceAfterCsp && html.includes(label)) {
+                advanceAfterCsp = false;
+                clock += 2; // body is rendered; cross the cutoff before the route sends it
+            }
+            return result;
+        };
+        agentLayer.markdownTwin = (...args) => {
+            const result = savedMarkdown(...args);
+            if (advanceAfterMarkdown && result.includes(label)) {
+                advanceAfterMarkdown = false;
+                clock += 2;
+            }
+            return result;
+        };
         process.env.LIVE_TERMS_URL = 'https://registry.fixture.invalid/api/v1/terms';
         globalThis.fetch = async (url) => {
             assert.strictEqual(String(url), process.env.LIVE_TERMS_URL, 'only the test registry is read');
-            if (registry === 'down') throw new Error('test registry unavailable');
+            upstreamCalls++;
+            if (registry === 'down') {
+                if (sharedRefresh) {
+                    await sharedRefresh.gate;
+                    // The failure handler reads cutoff - 1 once and returns
+                    // the old data; both subscribers reach the response after expiry.
+                    advanceAfterClockRead = true;
+                }
+                throw new Error('test registry unavailable');
+            }
             const terms = registry === 'full' ? [{ id: 'fixture-cutoff', label, summary: 'A fictional term.', url: 'https://openvibe.live/docs/fixture' }] : [];
             return { ok: true, status: 200, json: async () => ({ version: 'fixture', terms }) };
         };
         delete require.cache[glossaryPath];
         pg._clearCache();
         const pageApp = express();
+        pageApp.use((req, _res, next) => {
+            if (req.headers['x-fixture-signed-in']) req.liveIdentity = { sub: 'fixture-user' };
+            if (sharedRefresh && req.path === '/api/glossary' && ++sharedRefresh.requests === 2) {
+                setImmediate(sharedRefresh.release);
+            }
+            next();
+        });
         require('../server/seo').register(pageApp);
+        const descriptor = require('../server/agent-descriptor');
+        agentLayer.mount(pageApp, {
+            descriptor, render: require('../server/agent-pages').createAgentPages().renderPublicPage,
+        });
         pageServer = await new Promise((resolve) => { const s = pageApp.listen(0, '127.0.0.1', () => resolve(s)); });
         const seed = await request('/api/glossary');
         assert.strictEqual(seed.status, 200);
@@ -275,6 +325,33 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
         assert.ok(freshSsr.text.includes(label), 'an unexpired registry term is still crawlable');
         assert.strictEqual(freshSsr.headers['cache-control'], 'public, max-age=1, must-revalidate',
             'fresh SSR uses the actual production singleton cutoff just like the API');
+        const twinRoutes = [
+            ['/glossary.md', {}, 'public'],
+            ['/glossary?format=markdown', {}, 'public'],
+            ['/glossary', { Accept: 'text/markdown' }, 'private'],
+        ];
+        const head = await request('/glossary', undefined, 'HEAD');
+        assert.deepStrictEqual([head.status, head.text, head.headers['cache-control']], [200, '', 'public, max-age=1, must-revalidate']);
+        const twins = await Promise.all(twinRoutes.map(async ([route, headers, scope]) => {
+            const twin = await request(route, headers);
+            assert.strictEqual(twin.status, 200);
+            assert.match(twin.headers['content-type'], /^text\/markdown/);
+            assert.match(twin.headers.link, /<\/glossary\.md>; rel="alternate"; type="text\/markdown"/);
+            assert.match(twin.headers.link, /<https:\/\/openvibe\.live\/glossary>; rel="canonical"/);
+            assert.strictEqual(twin.headers.vary, 'Accept');
+            assert.match(twin.headers.etag, /^W\/"md-/);
+            assert.ok(twin.text.includes(label), 'the twin agrees with HTML before cutoff');
+            return [scope, twin.headers['cache-control'], twin.headers.etag];
+        }));
+        assert.deepStrictEqual(twins.map(([scope, value]) => [scope, value]), [
+            ['public', 'public, max-age=1, must-revalidate'],
+            ['public', 'public, max-age=1, must-revalidate'],
+            ['private', 'private, max-age=1, must-revalidate'],
+        ], 'all Markdown representations respect the same glossary cutoff');
+        const unchangedTwin = await request('/glossary.md', { 'If-None-Match': twins[0][2] });
+        assert.deepStrictEqual([unchangedTwin.status, unchangedTwin.text], [304, '']);
+        const headTwin = await request('/glossary.md', undefined, 'HEAD');
+        assert.deepStrictEqual([headTwin.status, headTwin.text, headTwin.headers['cache-control']], [200, '', 'public, max-age=1, must-revalidate']);
         clock += 500;
         const cached = await request('/glossary');
         assert.ok(cached.text.includes(label), 'the last half second can still render the term');
@@ -287,6 +364,11 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
         assert.ok(expired.text.includes(FALLBACK_TERMS[0].label));
         const apiFallback = await request('/api/glossary');
         assert.strictEqual(JSON.parse(apiFallback.text).version, null);
+        for (const [index, [route, headers]] of twinRoutes.entries()) {
+            const twin = await request(route, { ...headers, 'If-None-Match': twins[index][2] });
+            assert.strictEqual(twin.status, 200, 'the expired representation cannot give its old ETag a 304');
+            assert.ok(!twin.text.includes(label) && twin.text.includes('WHIP ingest'));
+        }
 
         registry = 'empty';
         clock += 5 * 60 * 1000; // expire the curated fallback and ask the registry again
@@ -296,9 +378,70 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
         const emptyAtSsr = await request('/glossary');
         assert.strictEqual(emptyAtSsr.headers['cache-control'], 'public, max-age=0, must-revalidate');
         assert.match(emptyAtSsr.text, /Try again/);
+
+        const seedForBoundary = async () => {
+            registry = 'full';
+            clock += DAY;
+            const cutoff = clock + DAY;
+            const seed = await request('/api/glossary');
+            assert.strictEqual(JSON.parse(seed.text).terms[0].label, label);
+            registry = 'down';
+            return cutoff;
+        };
+        const outcomes = [];
+        for (const kind of ['fresh HTML', 'cached HTML', 'signed-in HTML']) {
+            const cutoff = await seedForBoundary();
+            clock = cutoff - 1000;
+            if (kind === 'cached HTML') {
+                const warm = await request('/glossary');
+                assert.ok(warm.text.includes(label), 'the original registry term warmed the page cache');
+                assert.strictEqual(warm.headers['cache-control'], 'public, max-age=1, must-revalidate');
+            }
+            clock = cutoff - 1;
+            advanceAfterCsp = true;
+            const r = await request('/glossary', kind === 'signed-in HTML' ? { 'x-fixture-signed-in': '1' } : undefined);
+            assert.strictEqual(clock, cutoff + 1, 'the HTML response really crossed the cutoff');
+            outcomes.push([kind, r.status, r.text.includes(label), r.text.includes('#fixture-cutoff'),
+                r.text.includes('WHIP ingest'), r.headers['cache-control']]);
+        }
+
+        for (const [route, headers, scope] of twinRoutes) {
+            const cutoff = await seedForBoundary();
+            clock = cutoff - 1;
+            advanceAfterMarkdown = true;
+            const twin = await request(route, headers);
+            assert.strictEqual(clock, cutoff + 1, 'the Markdown conversion crossed the cutoff');
+            assert.deepStrictEqual([twin.status, twin.text.includes(label), twin.text.includes('WHIP ingest'), twin.headers['cache-control']],
+                [200, false, true, scope + ', max-age=0, must-revalidate']);
+        }
+
+        const cutoff = await seedForBoundary();
+        clock = cutoff - 1;
+        let release;
+        const gate = new Promise((resolve) => { release = resolve; });
+        sharedRefresh = { gate, release, requests: 0 };
+        const before = upstreamCalls;
+        const api = await Promise.all([request('/api/glossary'), request('/api/glossary')]);
+        assert.strictEqual(sharedRefresh.requests, 2);
+        assert.strictEqual(upstreamCalls - before, 1, 'both API requests joined the same failed refresh');
+        assert.strictEqual(clock, cutoff + 1, 'the API response really crossed the cutoff');
+        for (const r of api) {
+            const result = JSON.parse(r.text);
+            outcomes.push(['shared-refresh API', r.status, result.version, result.terms.some((t) => t.id === 'fixture-cutoff'),
+                result.terms.some((t) => t.id === 'whip'), r.headers['cache-control']]);
+        }
+        assert.deepStrictEqual(outcomes, [
+            ['fresh HTML', 200, false, false, true, 'public, max-age=0, must-revalidate'],
+            ['cached HTML', 200, false, false, true, 'public, max-age=300, must-revalidate'],
+            ['signed-in HTML', 200, false, false, true, 'no-store'],
+            ['shared-refresh API', 200, null, false, true, 'no-store'],
+            ['shared-refresh API', 200, null, false, true, 'no-store'],
+        ], 'expired registry terms and their structured data are never emitted');
     } finally {
         if (pageServer) await new Promise((r) => pageServer.close(r));
         Date.now = savedDateNow;
+        assets.cspReportOnly = savedCsp;
+        agentLayer.markdownTwin = savedMarkdown;
         globalThis.fetch = savedFetch;
         if (savedTermsUrl === undefined) delete process.env.LIVE_TERMS_URL;
         else process.env.LIVE_TERMS_URL = savedTermsUrl;

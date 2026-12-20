@@ -88,12 +88,15 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
         }
     }
 
+    const fallbackAnswer = (at = now()) => ({ version: null, terms: FALLBACK_TERMS.slice(), at, fallback: true });
+    const registryExpiresAt = (g) => g && !g.fallback ? g.at + staleMs : Infinity;
+
     const fresh = () => {
         if (!cached) return false;
         const age = now() - cached.at;
         if (cached.fallback) return age < ttlMs || (cached.retryAt && now() < cached.retryAt);
         // A failed retry may back off for the TTL, but stale registry terms never outlive the 24h stale limit.
-        return age < ttlMs || (age < staleMs && cached.retryAt && now() < cached.retryAt);
+        return age < staleMs && (age < ttlMs || (cached.retryAt && now() < cached.retryAt));
     };
 
     async function refresh() {
@@ -108,7 +111,7 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
                     return cached;
                 }
                 // Network unavailable and no cache: keep the page useful and honest with the curated Live terms.
-                cached = { version: null, terms: FALLBACK_TERMS.slice(), at, fallback: true };
+                cached = fallbackAnswer(at);
                 return cached;
             },
         ).finally(() => { pending = null; });
@@ -121,34 +124,44 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
     }
 
     /** How long this answer may be cached without crossing the registry stale limit (or the fallback retry). */
-    function cacheTtlMs(g) {
+    function cacheTtlMs(g, t = now()) {
         if (!g) return 0;
-        const t = now();
         if (g.fallback) {
             const until = g.retryAt ? g.retryAt : g.at + ttlMs;
             return Math.max(0, Math.min(ttlMs, until - t));
         }
-        return Math.max(0, g.at + staleMs - t);
+        return Math.max(0, registryExpiresAt(g) - t);
     }
+
+    const encode = ({ version, terms }) => JSON.stringify({
+        version,
+        terms: terms.map(({ id, label, summary, url, site, kind, sameAs }) => ({ id, label, summary, url, site, kind, ...(sameAs ? { sameAs } : {}) })),
+    });
 
     function register(app) {
         app.get('/api/glossary', async (req, res) => {
             const g = await get();
-            const terms = Array.isArray(g && g.terms) ? g.terms : [];
-            const ttl = cacheTtlMs(g);
-            if (!terms.length || ttl <= 0) res.set('Cache-Control', 'no-store');
+            const body = encode(g);
+            // A shared refresh may resolve just before the stale cutoff.
+            // Check after serialization, for each response, not just when the cache was read.
+            const at = now();
+            if (at >= registryExpiresAt(g)) {
+                return res.set('Cache-Control', 'no-store').type('json').send(encode(fallbackAnswer(at)));
+            }
+            const ttl = cacheTtlMs(g, at);
+            if (!g.terms.length || ttl <= 0) res.set('Cache-Control', 'no-store');
             else res.set('Cache-Control', `public, max-age=${Math.floor(Math.min(300000, ttl) / 1000)}`);
-            res.json({ version: g.version, terms: terms.map(({ id, label, summary, url, site, kind, sameAs }) => ({ id, label, summary, url, site, kind, ...(sameAs ? { sameAs } : {}) })) });
+            return res.type('json').send(body);
         });
     }
 
-    return { get, refresh, register, url, cacheTtlMs };
+    return { get, refresh, register, url, cacheTtlMs, registryExpiresAt, fallbackAnswer };
 }
 
 const singleton = createGlossary();
 module.exports = {
     createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS, DEFAULT_SUMMARY, SUMMARY_FIXES,
     get: () => singleton.get(), refresh: () => singleton.refresh(), register: (app) => singleton.register(app),
-    cacheTtlMs: singleton.cacheTtlMs,
+    cacheTtlMs: singleton.cacheTtlMs, registryExpiresAt: singleton.registryExpiresAt, fallbackAnswer: singleton.fallbackAnswer,
     _url: DEFAULT_URL,
 };
