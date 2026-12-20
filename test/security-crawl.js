@@ -223,6 +223,9 @@ async function crawlAll(srv, paths, people, needlesFor, { concurrency = 12, time
     // One queue across every person (the full matrix, same order of checks per request):
     // crawling person-by-person left most of the concurrency idle between people.
     const jobs = [];
+    let asked = 0;
+    let heldOpen = 0;
+    const missed = [];
     for (const [who, headers] of Object.entries(people)) {
         const needles = needlesFor(who);
         for (const p of paths) jobs.push({ who, headers, needles, p });
@@ -230,15 +233,19 @@ async function crawlAll(srv, paths, people, needlesFor, { concurrency = 12, time
     await Promise.all(Array.from({ length: concurrency }, async () => {
         while (jobs.length) {
             const { who, headers, needles, p } = jobs.shift();
-            const r = await srv.request('GET', p, { headers, timeoutMs });
+            asked++;
+            let r;
+            try {
+                r = await srv.request('GET', p, { headers, timeoutMs });
+            } catch (e) { r = { status: 0, text: '', headers: {} }; missed.push(who + ' GET ' + p); }
             if (r.status) answered++;
-            if (r.timedOut) timedOut.add(p);
+            if (r.timedOut) { timedOut.add(p); heldOpen++; }
             const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
             statuses[cls] = (statuses[cls] || 0) + 1;
             for (const l of leaks(r, needles)) found.push(`${who}: GET ${p} → ${r.status} carries ${l.label} in its ${l.where}`);
         }
     }));
-    return { found, answered, timedOut: [...timedOut], statuses };
+    return { found, answered, asked, heldOpen, missed, timedOut: [...timedOut], statuses };
 }
 
 module.exports = { REPO, ISSUER, tempEnv, seed, networkKeys, boot, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };

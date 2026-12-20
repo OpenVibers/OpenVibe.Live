@@ -177,8 +177,21 @@ function hits(text, needles) {
     const logs = crawl.captureLogs();
     let result;
     let writes = [];
+    let writeAsked = 0;
+    let writeAnswered = 0;
+    const writeMissed = [];
+    const writeHeld = [];
+    let writeMatrix = 0;
     try {
         result = await crawl.crawlAll(srv, paths, people, (who) => (who === 'site owner' ? envNeedles : allNeedles));
+        // The matrix is counted, not assumed: every path was asked as every person, and every request
+        // got a response that could be read.
+        const matrix = paths.length * Object.keys(people).length;
+        assert.strictEqual(result.asked, matrix, `every path was asked as every person (${result.asked} of ${matrix})`);
+        // Two routes hold the connection open on purpose (the live event stream), so a request to them
+        // never ends: they are counted apart, and every other request must have got an answer.
+        assert.strictEqual(result.answered + result.heldOpen, matrix, `every request got a response or is one of the routes that hold the connection open (${result.answered} answered, ${result.heldOpen} held open, of ${matrix})`);
+        assert.deepStrictEqual(result.missed, [], `every request reached the app: ${result.missed.join(", ")}`);
         // Error paths of writes: a drill refuses them all, and the refusal (like a body-parser error)
         // must not echo anything.
         const writeJobs = [];
@@ -188,10 +201,16 @@ function hits(text, needles) {
                 for (const p of crawl.expand(r.path, values).slice(0, 1)) writeJobs.push({ who, headers, method, p });
             }
         }
+        writeMatrix = writeJobs.length;
         await Promise.all(Array.from({ length: 12 }, async () => {
             while (writeJobs.length) {
                 const { who, headers, method, p } = writeJobs.shift();
-                const res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
+                writeAsked++;
+                let res;
+                try {
+                    res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
+                } catch (e) { res = { status: 0, text: '', headers: {} }; writeMissed.push((who ? 'admin' : 'anonymous') + ' ' + method + ' ' + p); }
+                if (res.status) writeAnswered++; else writeHeld.push(method + ' ' + p);
                 for (const l of crawl.leaks(res, allNeedles)) writes.push(`${who}: ${method} ${p} → ${res.status} carries ${l.label} in its ${l.where}`);
             }
         }));
@@ -199,12 +218,17 @@ function hits(text, needles) {
     console.log(`  (answers: ${JSON.stringify(result.statuses)}; held open past the timeout: ${result.timedOut.join(', ') || 'none'})`);
 
     await check('the crawl reached the server (most requests answered)', () => {
+        process.stdout.write(`  ${paths.length * Object.keys(people).length} requests: ${paths.length} paths as ${Object.keys(people).length} people\n`);
         assert.ok(result.answered > paths.length * 5, `${result.answered} answers for ${paths.length * 6} requests`);
     });
     await check('no GET route, page, probe or error shows an environment secret to anyone, or a stored key to anyone but the site owner', () => {
         assert.deepStrictEqual(result.found, []);
     });
     await check('refused writes with broken bodies echo no secret', () => {
+        assert.strictEqual(writeAsked, writeMatrix, `every write route and path was asked as every identity (${writeAsked} of ${writeMatrix})`);
+        assert.strictEqual(writeAnswered + writeHeld.length, writeAsked, `every write request got a response or is one of the routes that hold the connection open (${writeAnswered} answered, ${writeHeld.length} held open, of ${writeAsked}): ${[...new Set(writeHeld)].join(", ")}`);
+        assert.deepStrictEqual(writeMissed, [], `every write request reached the app and its answer could be read: ${writeMissed.join(", ")}`);
+        process.stdout.write(`  ${writeAsked} write requests: every write route and path, as anonymous and as the admin\n`);
         assert.deepStrictEqual(writes, []);
     });
     await check('no log line written while serving those requests contains a secret', () => {

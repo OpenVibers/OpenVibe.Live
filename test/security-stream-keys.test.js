@@ -186,6 +186,12 @@ function hits(text, needles) {
     try {
         // Everyone else's own key is a secret to each person too, except their own.
         result = await crawl.crawlAll(srv, paths, people, (who) => Object.fromEntries(Object.entries(K).filter(([k]) => k !== own[who])));
+        // The matrix is counted, not assumed: every path was asked as every person, and every
+        // request either got a response or is one of the routes that hold the connection open.
+        const matrix = paths.length * Object.keys(people).length;
+        assert.strictEqual(result.asked, matrix, `every path was asked as every person (${result.asked} of ${matrix})`);
+        assert.strictEqual(result.answered + result.heldOpen, matrix, `every request got a response or is one of the routes that hold the connection open (${result.answered} answered, ${result.heldOpen} held open, of ${matrix})`);
+        assert.deepStrictEqual(result.missed, [], `every request reached the app: ${result.missed.join(", ")}`);
     } finally { logs.stop(); }
     const { found, answered } = result;
     console.log(`  (answers: ${JSON.stringify(result.statuses)}; held open past the timeout: ${result.timedOut.join(', ') || 'none'})`);
