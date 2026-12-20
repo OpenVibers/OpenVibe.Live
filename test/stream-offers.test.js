@@ -81,36 +81,61 @@ function hasOffer(registry) {
     await dropped(before, BASE);
     assert.equal('playback' in before[0], false, 'recheck active media after the awaited authority lookup');
 
-    // Codecs (streaming-core step 3): the offer names the producers' media codecs so a player can pick
-    // by device support; retransmission/FEC auxiliaries are not media codecs, and an unmappable codec
-    // omits the field rather than claiming a partial set.
-    const codecProducer = (kind, mimeTypes) => ({
-        ...readyProducer, kind,
-        rtpParameters: { codecs: mimeTypes.map((mimeType) => ({ mimeType })) },
+    // Codecs (streaming-core step 3): the offer names the media codecs of the tracks playback
+    // actually selects — one current producer per kind, as findProducerByKind picks it — in the
+    // getProducers summary shape the real SFU returns (codec mimeTypes, no rtpParameters).
+    // Retransmission/FEC auxiliaries are not media codecs, a stale reconnect track adds nothing,
+    // and an unmappable or unready selected track omits the field rather than claiming a subset.
+    const codecProducer = (id, kind, mimeTypes, extra = {}) => ({
+        ...readyProducer, id, kind, codecs: mimeTypes, ...extra,
+    });
+    const codecSfu = (list, current) => ({
+        ready: true,
+        getProducers: () => list,
+        findProducerByKind: (_room, kind) => (current[kind] ? { id: current[kind] } : null),
     });
     let capturedOffer = null;
     const captureContracts = { resolve: activeRegistry.resolve, validate: (_name, item) => { capturedOffer = item; return { valid: true }; } };
     const withCodecs = createPlaybackProjection({
         db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
-        sfu: { ready: true, getProducers: () => [
-            codecProducer('video', ['video/H264', 'video/rtx']),
-            codecProducer('audio', ['audio/opus']),
-            codecProducer('video', ['video/h264']),
-        ] },
+        sfu: codecSfu([
+            codecProducer('v-stale', 'video', ['video/VP8']),
+            codecProducer('v-cur', 'video', ['video/H264', 'video/rtx']),
+            codecProducer('a-cur', 'audio', ['audio/opus']),
+        ], { video: 'v-cur', audio: 'a-cur' }),
         contracts: captureContracts,
     });
     const codecStream = streamInputs();
     await withCodecs(codecStream, BASE);
-    assert.deepEqual(capturedOffer.offers[0].codecs, ['h264', 'opus'], 'deduped media codecs, auxiliaries ignored');
+    assert.deepEqual(capturedOffer.offers[0].codecs, ['h264', 'opus'], 'only the selected tracks\' codecs, auxiliaries ignored, stale track adds nothing');
     assert.deepEqual(codecStream[0].playback.offers[0].codecs, ['h264', 'opus']);
     capturedOffer = null;
     const unmappable = createPlaybackProjection({
         db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
-        sfu: { ready: true, getProducers: () => [codecProducer('video', ['video/H264', 'video/AV9X'])] },
+        sfu: codecSfu([codecProducer('v-cur', 'video', ['video/H264', 'video/AV9X'])], { video: 'v-cur' }),
         contracts: captureContracts,
     });
     await unmappable(streamInputs(), BASE);
     assert.equal('codecs' in capturedOffer.offers[0], false, 'an unmappable codec omits the field instead of claiming a subset');
+    capturedOffer = null;
+    const audioNotReady = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([
+            codecProducer('v-cur', 'video', ['video/H264']),
+            codecProducer('a-cur', 'audio', ['audio/opus'], { paused: true }),
+        ], { video: 'v-cur', audio: 'a-cur' }),
+        contracts: captureContracts,
+    });
+    await audioNotReady(streamInputs(), BASE);
+    assert.equal('codecs' in capturedOffer.offers[0], false, 'a published kind whose selected track is not ready omits the field, no partial list');
+    capturedOffer = null;
+    const noSelector = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: { ready: true, getProducers: () => [codecProducer('v-cur', 'video', ['video/H264'])] },
+        contracts: captureContracts,
+    });
+    await noSelector(streamInputs(), BASE);
+    assert.equal('codecs' in capturedOffer.offers[0], false, 'without the playback selector the selection cannot be proven, so nothing is claimed');
 
     assert.deepEqual(await endpointFor({ id: 20, protocol: 'rtmp' }, {}), { flvUrl: '/api/streams/rtmp-proxy/20.flv' });
     assert.equal(await endpointFor({ id: 21, protocol: 'jsmpeg' }, { key: 'publisher-fixture', jsmpegRelay: { getChannelInfo: () => null } }), null);

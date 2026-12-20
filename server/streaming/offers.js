@@ -59,16 +59,27 @@ function producerCodecs(sfu, id) {
     let producers;
     try { producers = sfu.getProducers(`stream-${id}`); }
     catch { return []; }
+    const list = Array.isArray(producers) ? producers : [];
     const out = [];
-    for (const p of producers || []) {
-        if (!producerReady(p)) continue;
-        for (const c of p.rtpParameters?.codecs || []) {
-            const sub = String(c?.mimeType || '').split('/')[1]?.toLowerCase();
+    // Mirror playback's own selection (broadcast-server): one current producer per kind —
+    // findProducerByKind's pick — never every ready producer a reconnect left behind, whose
+    // codecs playback will not use. A kind the stream publishes but whose selected track is
+    // not ready makes the selection incomplete: claim nothing rather than a partial set.
+    for (const kind of ['video', 'audio']) {
+        const present = list.filter((p) => p && p.kind === kind);
+        if (!present.length) continue;
+        let selectedId = null;
+        try { selectedId = sfu.findProducerByKind?.(`stream-${id}`, kind)?.id ?? null; }
+        catch { return []; }
+        const selected = selectedId ? present.find((p) => p.id === selectedId) : null;
+        if (!selected || !producerReady(selected)) return [];
+        for (const mime of selected.codecs || []) {
+            const sub = String(mime || '').split('/')[1]?.toLowerCase();
             if (!sub || AUX_CODECS.has(sub)) continue;
             if (!MEDIA_CODECS.has(sub)) return [];
             if (!out.includes(sub)) out.push(sub);
-            if (out.length >= 8) return out;
         }
+        if (out.length > 8) return [];
     }
     return out;
 }
