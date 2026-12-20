@@ -72,10 +72,11 @@ function renamable(clip, sources) {
  * full pass, else the captions heard live), the lines overlapping the window, and the stream it came from. A clip in a
  * recording's time (time_base 'recording') is read from the part its window starts in.
  */
-async function windowSummary(clip, stream) {
+async function windowSummary(clip, stream, win = null) {
     let vodId = clip.vod_id;
-    let a = Number(clip.start_time) || 0;
-    let b = Number(clip.end_time) || a + (Number(clip.duration_seconds) || 30);
+    // win (the trim dialog's in-clip seconds) reads the requested window instead of the clip's stored one.
+    let a = win ? (Number(clip.start_time) || 0) + (Number(win.a) || 0) : Number(clip.start_time) || 0;
+    let b = win ? (Number(clip.start_time) || 0) + (Number(win.b) || 0) : Number(clip.end_time) || a + (Number(clip.duration_seconds) || 30);
     if (clip.time_base === 'recording' && vodId) {
         try {
             const first = await media.getVod(vodId);
@@ -187,4 +188,85 @@ function start() {
     require('../utils/jobs').every('ai-clip-titles', SWEEP_MS, () => titleClips(), { initialDelayMs: 90_000, jitterMs: 20_000 });
 }
 
-module.exports = { isPlaceholder, renamable, sourceTitles, summaryOf, windowSummary, titleClips, soon, start, BATCH };
+/** Nearest frame/moment description to a source second (stream_memories), '' when none is known. */
+async function frameDescription(streamId, midSec) {
+    if (!streamId || !Number.isFinite(midSec)) return '';
+    try {
+        const nearest = (rows) => (rows && rows.length
+            ? rows.reduce((best, m) => (Math.abs(Number(m.offset_seconds) - midSec) < Math.abs(Number(best.offset_seconds) - midSec) ? m : best))
+            : null);
+        const pick = nearest(await db.getStreamMemoriesInRange(streamId, Math.max(0, midSec - 45), midSec + 45))
+            || nearest(await db.getStreamMemories(streamId));
+        return pick && pick.description ? String(pick.description).replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    } catch { return ''; }
+}
+
+/** The latest channel chat lines (Chat-owned, peeked): ambient context only, best-effort. */
+async function chatContext(stream) {
+    if (!stream || stream.user_id == null) return '';
+    try {
+        const rows = await require('../chat/chat-reads').channelMessagesPeek(stream.user_id, 8);
+        return (rows || []).map((r) => String(r.text || r.content || r.body || r.message || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean).slice(0, 8).join(' · ').slice(0, 400);
+    } catch { return ''; }
+}
+
+/** What the AI is told about one clip window: the stream's title, what is said in it, the nearest
+ *  frame description and the latest chat — each line only when actually known. */
+async function buildAssistContext(clip, stream, a, b) {
+    const parts = [];
+    try {
+        const said = await windowSummary(clip, stream, { a, b });
+        if (said) parts.push(`Said in the clip: ${said}`);
+    } catch { /* a transcript read failing never blocks the assist */ }
+    const frame = await frameDescription(clip.stream_id, (Number(clip.start_time) || 0) + ((Number(a) || 0) + (Number(b) || 0)) / 2);
+    if (frame) parts.push(`On screen: ${frame}`);
+    const chat = await chatContext(stream);
+    if (chat) parts.push(`Chat lately: ${chat}`);
+    return parts.join('\n').slice(0, 1500);
+}
+
+/** Who may ask the AI to improve this clip's title: its maker, or the channel's owner. Nobody else. */
+function canAssist(userId, clip, stream) {
+    return !!(userId != null && clip && (String(clip.user_id) === String(userId) || (stream && String(stream.user_id) === String(userId))));
+}
+
+const ASSIST_LIMIT = 12;                 // improved titles per person per hour
+const ASSIST_WINDOW_MS = 3600_000;
+const assistHits = new Map();
+function consumeTitleAssist(userId) {
+    const key = String(userId);
+    const t = Date.now();
+    const arr = (assistHits.get(key) || []).filter((x) => t - x < ASSIST_WINDOW_MS);
+    if (arr.length >= ASSIST_LIMIT) { assistHits.set(key, arr); return false; }
+    arr.push(t);
+    assistHits.set(key, arr);
+    return true;
+}
+function resetTitleAssist() { assistHits.clear(); }
+
+/** One dialog click: rewrite the maker's draft (or propose one) from the clip's context through
+ *  OpenVibe.AI's live.clip.title template. Returns { title } (unchanged:true when the draft itself was
+ *  the safe answer), or null when the AI is resting/unavailable. Throws coded 403/429 errors. */
+async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b = null }) {
+    if (!canAssist(userId, clip, stream)) {
+        const err = new Error('not your clip to title'); err.status = 403; err.code = 'clip.title_assist_forbidden'; throw err;
+    }
+    if (!consumeTitleAssist(userId)) {
+        const err = new Error('title assist rate limit'); err.status = 429; err.code = 'clip.title_assist_rate'; throw err;
+    }
+    const { structured } = require('./ai-service');
+    const context = await buildAssistContext(clip, stream, a, b == null ? Number(clip.duration) || 0 : b);
+    const out = await structured('live.clip.title', { draft: String(draft || '').slice(0, 200), context },
+        { meter: { kind: 'clip_title_assist', role: 'legacy', ownerUserId: userId } });
+    let title = out && typeof out.title === 'string'
+        ? out.title.replace(/^["'`\s]+/, '').replace(/["'`.\s]+$/, '').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    if (title && containsCoreSlur(title)) title = '';
+    if (!title) {
+        const fallback = String(draft || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        return fallback ? { title: fallback, unchanged: true } : null;
+    }
+    return { title };
+}
+
+module.exports = { isPlaceholder, renamable, sourceTitles, summaryOf, windowSummary, titleClips, soon, start, BATCH, buildAssistContext, canAssist, assistTitle, consumeTitleAssist, resetTitleAssist, ASSIST_LIMIT };

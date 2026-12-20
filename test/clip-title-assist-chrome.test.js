@@ -1,0 +1,116 @@
+'use strict';
+/**
+ * The clip dialog's AI title button (stream-player.js `_buildClipTrimModal`), in real Chrome at 1280 and 390 px:
+ *  - the sparkle sits inside the title field as a >=44 px target at both widths;
+ *  - clicking it shows the busy mark while the assist runs, then the improved title lands editable;
+ *  - Escape restores the person's own words; a second Escape closes the dialog;
+ *  - a refused assist (503) leaves the typed title untouched and toasts the server's reason.
+ * The assist endpoint is stubbed in the page (`window.fetch`); the save path is never exercised.
+ *
+ *   node test/clip-title-assist-chrome.test.js
+ */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const h = require('openvibe-shared/browser-harness');
+
+if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
+    console.log('clip-title-assist-chrome: skipped (no Chrome)');
+    process.exit(0);
+}
+const root = path.join(__dirname, '..');
+const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Clip trim</title>'
+    + '<link rel="stylesheet" href="/css/style.css"></head><body>'
+    + '<script src="/js/stream-player.js"></script></body></html>';
+const files = {
+    '/css/style.css': 'public/css/style.css',
+    '/js/stream-player.js': 'public/js/stream-player.js',
+    '/shared/ov-timeline.js': 'node_modules/openvibe-shared/ov-timeline.js',
+    '/shared/player-prefs.js': 'node_modules/openvibe-shared/player-prefs.js',
+};
+const server = http.createServer((req, res) => {
+    const u = req.url.split('?')[0];
+    if (u === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(html); }
+    if (u === '/favicon.ico') { res.writeHead(204); return res.end(); }
+    if (files[u]) {
+        res.writeHead(200, { 'content-type': u.endsWith('.css') ? 'text/css' : 'application/javascript', 'cache-control': 'no-store' });
+        return fs.createReadStream(path.join(root, files[u])).pipe(res);
+    }
+    res.writeHead(404); res.end();
+});
+
+const STUB = `(() => {
+    window.__toasts = [];
+    window.toast = (m) => { window.__toasts.push(String(m)); };
+    window.__assist = { mode: 'hold', calls: [], release: null };
+    const resp = (ok, status, body) => ({ ok, status, json: async () => body });
+    window.fetch = (url, opts = {}) => {
+        if (!String(url).includes('/title-assist')) return Promise.resolve(resp(false, 404, {}));
+        window.__assist.calls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null });
+        if (window.__assist.mode === 'hold') return new Promise((resolve) => {
+            window.__assist.release = () => resolve(resp(true, 200, { title: 'Desk Cat Chaos' }));
+        });
+        if (window.__assist.mode === 'err') return Promise.resolve(resp(false, 503, { error: 'The AI is resting.' }));
+        return Promise.resolve(resp(true, 200, { title: 'Desk Cat Chaos' }));
+    };
+})()`;
+
+const until = async (p, expr, what) => {
+    for (let i = 0; i < 100; i++) {
+        if (await p.evaluate(expr)) return;
+        await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.fail(what);
+};
+
+(async () => {
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-clip-ai-')) });
+    try {
+        for (const width of [1280, 390]) {
+            const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
+            await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
+            await p.evaluate(STUB);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'my rough clip'`);
+
+            const geo = await p.evaluate(`(() => {
+                const btn = document.getElementById('clip-trim-ai').getBoundingClientRect();
+                const input = document.getElementById('clip-trim-title').getBoundingClientRect();
+                return { bw: btn.width, bh: btn.height, btnRight: btn.right, btnLeft: btn.left, inRight: input.right, inLeft: input.left };
+            })()`);
+            assert.ok(geo.bw >= 44 && geo.bh >= 44, `${width}: AI button is a ${geo.bw}x${geo.bh} target`);
+            assert.ok(geo.btnRight <= geo.inRight + 1 && geo.btnLeft >= geo.inLeft, `${width}: AI button sits inside the title field`);
+
+            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
+            await until(p, `document.getElementById('clip-trim-ai').disabled === true`, `${width}: button disables while busy`);
+            assert.ok(await p.evaluate(`document.getElementById('clip-trim-ai').innerHTML.includes('ov-mark')`), `${width}: busy mark shows`);
+            const sent = await p.evaluate(`window.__assist.calls[0]`);
+            assert.strictEqual(sent.url, '/api/clips/42/title-assist');
+            assert.strictEqual(sent.body.title, 'my rough clip', `${width}: the typed draft is sent`);
+            assert.strictEqual(typeof sent.body.start, 'number');
+            await p.evaluate(`window.__assist.release()`);
+            await until(p, `document.getElementById('clip-trim-title').value === 'Desk Cat Chaos'`, `${width}: improved title lands`);
+            assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-ai').disabled`), false, `${width}: button re-enables`);
+
+            await p.evaluate(`document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'my rough clip', `${width}: Escape restores the draft`);
+            await p.evaluate(`document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: second Escape closes the dialog`);
+
+            await p.evaluate(`window.__assist.mode = 'err'`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'keep mine'`);
+            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
+            await until(p, `window.__toasts.includes('The AI is resting.')`, `${width}: refusal toasts the server reason`);
+            assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'keep mine', `${width}: refused assist keeps the draft`);
+            await p.close();
+        }
+        console.log('clip-title-assist-chrome: 44px inside-field button, busy-improved, Escape restores then closes, 503 keeps draft (1280 + 390)');
+    } finally {
+        await browser.close().catch(() => {});
+        server.close();
+    }
+})().catch((err) => { console.error(err); process.exit(1); });

@@ -4913,8 +4913,11 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
             <label style="display:block;font-size:0.78rem;opacity:0.7;margin:6px 0 2px">End</label>
             <input type="range" id="clip-trim-end" min="0" max="${dur}" step="0.1" value="${dur}" style="width:100%">
         </div>
-        <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
-               maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
+        <div style="position:relative;margin:10px 0 14px">
+            <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
+                   maxlength="200" style="width:100%;box-sizing:border-box;font-size:1rem;padding:10px 52px 10px 12px;height:44px">
+            <button type="button" id="clip-trim-ai" aria-label="Improve title with AI" title="Improve title with AI" style="position:absolute;right:4px;top:50%;transform:translateY(-50%);width:44px;height:44px;display:flex;align-items:center;justify-content:center;border:0;background:transparent;cursor:pointer;border-radius:10px;color:var(--ov-accent-text,#7dd3fc);font-size:1.05rem"><i class="fa-solid fa-wand-magic-sparkles"></i></button>
+        </div>
         <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
             <button id="clip-trim-skip" class="btn" style="opacity:0.7">Skip</button>
             <button id="clip-trim-save" class="btn btn-primary"><i class="fa-solid fa-check"></i> Save Clip</button>
@@ -5001,7 +5004,32 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
 
     saveBtn.onclick = doSave;
     skipBtn.onclick = close;
-    titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
+    // The sparkle inside the field: the AI rewrites the typed words (or proposes one) from the clip's
+    // context. The result stays editable; Escape puts the person's own words back (a second Escape closes).
+    const aiBtn = modal.querySelector('#clip-trim-ai');
+    let aiSnapshot = null, aiBusy = false;
+    aiBtn.onclick = async () => {
+        if (aiBusy) return;
+        const draftBefore = titleInput.value;
+        aiBusy = true; aiBtn.disabled = true;
+        const oldIcon = aiBtn.innerHTML;
+        aiBtn.innerHTML = '<span class="ov-mark" data-state="busy"></span>';
+        try {
+            const r = await fetch(`/api/clips/${Number(clipId)}/title-assist`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: draftBefore, start: startT, end: endT }) });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || !data.title) toast(data.error || 'The AI could not improve the title just now.');
+            else if (data.unchanged) toast('Kept your wording.');
+            else { aiSnapshot = draftBefore; titleInput.value = data.title; titleInput.focus(); }
+        } catch { toast('The AI could not improve the title just now.'); }
+        finally { aiBusy = false; aiBtn.disabled = false; aiBtn.innerHTML = oldIcon; }
+    };
+    titleInput.onkeydown = (e) => {
+        if (e.key === 'Enter') doSave();
+        if (e.key === 'Escape') {
+            if (aiSnapshot !== null) { e.preventDefault(); e.stopPropagation(); titleInput.value = aiSnapshot; aiSnapshot = null; toast('Your words are back.'); }
+            else close();
+        }
+    };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }
 

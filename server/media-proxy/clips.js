@@ -18,6 +18,7 @@ const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('./source-revision');
+const clipTitle = require('../ai/clip-title');
 
 const router = express.Router();
 
@@ -567,6 +568,36 @@ router.delete('/:id', requireAuth, async (req, res) => {
  *   body { start, end, title? }, seconds into the clip → { id, title, unchanged, status, job_id }; a job_id is the cut
  *   the editor follows (GET /api/clips/:id/job).
  */
+/** The trim dialog's sparkle button: improve (or propose) this clip's title from its context, through
+ *  OpenVibe.AI's live.clip.title. Maker or channel owner only, rate-limited per person; the result is a
+ *  suggestion the dialog shows editable — nothing is saved here. */
+router.post('/:id/title-assist', requireAuth, async (req, res) => {
+    const id = req.params.id;
+    if (!/^\d+$/.test(String(id))) return clipNotFound(res);
+    let clip;
+    try { clip = await media.getClip(id); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
+    const stream = clip && clip.stream_id ? await db.getStreamById(clip.stream_id).catch(() => null) : null;
+    if (!clipTitle.canAssist(req.user.id, clip, stream)) return await refuse(req, res, clip, 'Only the clip maker or the channel owner can improve this title');
+    const body = req.body || {};
+    const draft = body.title == null ? '' : String(body.title);
+    if (draft.length > 200) return res.status(422).json({ error: 'That title is too long to improve.' });
+    const dur = Number(clip.duration) || 0;
+    const clampT = (v, dflt) => { const n = Number(v); return Number.isFinite(n) ? Math.max(0, dur > 0 ? Math.min(n, dur) : n) : dflt; };
+    let a = clampT(body.start, 0);
+    let b = clampT(body.end, dur);
+    if (b < a) [a, b] = [b, a];
+    try {
+        const out = await clipTitle.assistTitle({ clip, stream, userId: req.user.id, draft, a, b });
+        if (!out) return res.status(503).json({ error: 'The AI is resting right now — try again in a moment.', code: 'ai.resting' });
+        return res.json(out);
+    } catch (err) {
+        if (err && err.code === 'clip.title_assist_rate') return res.status(429).json({ error: 'Slow down a little — many titles improved this hour already.', code: err.code });
+        if (err && err.code === 'clip.title_assist_forbidden') return await refuse(req, res, clip, 'Only the clip maker or the channel owner can improve this title');
+        console.warn('[Clips proxy] title-assist', err && err.message);
+        return res.status(502).json({ error: 'The AI could not improve the title just now.' });
+    }
+});
+
 router.post('/:id/trim', requireAuth, async (req, res) => {
     try {
         if (!/^\d+$/.test(req.params.id)) return clipNotFound(res);
