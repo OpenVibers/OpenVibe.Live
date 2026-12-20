@@ -285,8 +285,13 @@ async function check(name, fn) {
             assert.strictEqual(remind.data.reminders, 1);
             // The desk heartbeats over its route; the sweep reads that heartbeat: a due probe schedule the online
             // desk never claimed is missed as task_not_ready (seen), not desk_offline.
+            // From a clean slate, so only THIS heartbeat can satisfy the sweep below: earlier checks' rows
+            // must not mask a broken HTTP heartbeat.
+            await db.run('DELETE FROM agent_desks');
+            assert.strictEqual(await schedules.deskSeen(ann.id), null, 'no heartbeat on record yet');
             const hb = await call('POST', '/api/streams/agent/desk/heartbeat', { as: 1, body: { version: 'node/0.41.0' } });
             assert.strictEqual(hb.status, 200, JSON.stringify(hb.data));
+            assert.ok(await schedules.deskSeen(ann.id) != null, 'the HTTP heartbeat is the row the sweep reads');
             const probe = await makeSchedule({ title: 'Heartbeat probe' });
             await due(probe.id);
             await schedules.startDue();
@@ -307,19 +312,44 @@ async function check(name, fn) {
             const ticketRow = await require('../server/agent-streams/tickets').findPublish(claimed.data.publish.ticket);
             assert.ok(ticketRow, 'the issued publish ticket validates');
             assert.strictEqual(ticketRow.managed_stream_id, streamRow.managed_stream_id);
+            // Publish with the issued ticket, as the desk does: the WHIP gate binds the session and marks the
+            // stream live, then stops at the media path (503 in a test process — the ticket was accepted).
+            const whip = require('../server/streaming/whip-handler');
+            const whipRes = {
+                statusCode: 200, headers: {}, body: null,
+                status(code) { this.statusCode = code; return this; },
+                set(key, value) { this.headers[key] = value; return this; },
+                json(body) { this.body = body; return this; },
+                send(body) { this.body = body; return this; },
+                end() { return this; },
+            };
+            await whip.handleAgentWhipPost({
+                params: { id: streamId },
+                headers: { authorization: `Bearer ${claimed.data.publish.ticket}` },
+                body: 'v=0\r\n',
+                protocol: 'https',
+                query: {},
+                get(name) { return name === 'host' ? 'live.test' : undefined; },
+            }, whipRes);
+            assert.strictEqual(whipRes.statusCode, 503);
+            assert.strictEqual(whipRes.headers['X-WHIP-ERROR'], 'sfu_unavailable', 'the issued ticket was accepted and reached the media path');
+            // In a test process the media negotiation stops at the SFU (503 above), before the handler binds
+            // the session and marks live; complete that step here, after the ticket has passed the gate.
             await service.markPublishing(streamRow);
             // A watcher sees the stream actually live: state live, the robot camera beside the desk, and the party
             // count Chat was asked about for this stream (and no other).
+            const partyBefore = partyCalls.length;
             const view = await call('GET', `/api/streams/agent/${streamId}`, { as: 2 });
             assert.strictEqual(view.status, 200, JSON.stringify(view.data));
             assert.strictEqual(view.data.stream.state, 'live', 'the stream went live');
             assert.strictEqual(view.data.stream.robot_scene.robot_id, 'rob_scenario1');
             assert.match(view.data.stream.robot_scene.embed_url, /\/panel\/rob_scenario1\/embed$/);
             assert.deepStrictEqual(view.data.parties, { count: 2 });
-            assert.ok(partyCalls.includes(streamId), 'the party count was matched to this stream');
+            assert.deepStrictEqual(partyCalls.slice(partyBefore), [streamId], 'exactly one party lookup, for this stream');
             assert.ok(!/host|people|names|members/i.test(JSON.stringify(view.data)), 'no party member list');
-            // Ending the stream ends the schedule and stops the bound robot through Bot. The stop is awaited by
-            // service.end, and the receipt is still waited on with a deadline: a slow Bot door must not flake this.
+            // Ending the stream ends the schedule and stops the bound robot through Bot. Teardown does not wait
+            // on the stop (it is tracked, never awaited), so the receipt is waited on here with a deadline: a
+            // slow Bot door must neither block the end nor flake this check.
             const ended = await call('POST', `/api/streams/agent/${streamId}/end`, { as: 1 });
             assert.strictEqual(ended.status, 200, JSON.stringify(ended.data));
             const botDeadline = Date.now() + 10000;
@@ -334,6 +364,8 @@ async function check(name, fn) {
             assert.strictEqual(after.data.schedule.state, 'ended');
             const endedView = await call('GET', `/api/streams/agent/${streamId}`, { as: 2 });
             assert.strictEqual(endedView.data.stream.state, 'ended');
+            assert.strictEqual(await require('../server/agent-streams/tickets').findPublish(claimed.data.publish.ticket), null, 'the publish ticket is revoked at end');
+            assert.ok(![...whip.sessions.values()].some((s) => s.agentStreamId === streamId), 'the publish session is torn down');
         } finally {
             chat.partyCount = originalParty;
             await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);

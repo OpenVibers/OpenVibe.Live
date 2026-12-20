@@ -327,6 +327,20 @@ function reportClientFor() {
     return reportClient;
 }
 
+/** Bot stops launched by end() and not yet settled. Tracked so a failure is logged and a shutdown or a
+ * test can see them land — but never awaited by teardown: an optional external call must not hold up
+ * ingest, playback, curtain or chat closure on any end path (owner End, revoke, moderation, expiry). */
+const pendingBotStops = new Set();
+
+function trackBotStop(row) {
+    const stopped = Promise.resolve()
+        .then(() => require('../bot/kill').stop(row))
+        .catch((err) => { console.warn('[AgentStream] bot stop: ' + err.message); });
+    pendingBotStops.add(stopped);
+    stopped.finally(() => pendingBotStops.delete(stopped));
+    return stopped;
+}
+
 async function end(row, { reason = 'ended' } = {}) {
     if (row.state === 'ended') return row;
     const session = await liveSession(row.managed_stream_id);
@@ -341,7 +355,6 @@ async function end(row, { reason = 'ended' } = {}) {
     await require('./tickets').revokeAll(row.managed_stream_id);
     // S7: the schedule that started this stream ends with it, and a robot the channel is bound to is stopped.
     try { await require('./schedules').markEnded(row.managed_stream_id); } catch (err) { console.warn('[AgentStream] schedule end: ' + err.message); }
-    try { await require('../bot/kill').stop(row); } catch (err) { console.warn('[AgentStream] bot stop: ' + err.message); }
     if (session) {
         try {
             const whip = require('../streaming/whip-handler');
@@ -359,6 +372,9 @@ async function end(row, { reason = 'ended' } = {}) {
     } catch (err) {
         console.warn('[AgentStream] the session report of ' + row.public_id + ' failed: ' + String((err && err.message) || err).slice(0, 200));
     }
+    // Launched last, after every teardown step above: the stop runs alongside whatever comes next and is
+    // tracked by pendingBotStops, but nothing in end() waits on Bot.
+    trackBotStop(row);
     return next;
 }
 
@@ -506,6 +522,6 @@ module.exports = {
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
-    create, update, markPublishing, end, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
+    create, update, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
     mayView, syncChatRoom, closeChatRoom,
 };
