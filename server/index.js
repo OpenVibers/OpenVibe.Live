@@ -172,6 +172,7 @@ const server = http.createServer(app);
 // HTTP server still takes connections), a 4 s drain, then the close steps; past 5 s the process exits 1.
 // signals: false: shutdown() below installs the handlers, because a drill stops its own way.
 const { gracefulStop, telemetry } = require('openvibe-sdk/service');
+const { createAnalyticsCollector, withAnalyticsFlush } = require('./analytics-collect');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 let telemetryRetention = null;   // request telemetry's 14-day retention, started in start() (never under LIVE_DRILL)
 const stopper = gracefulStop({
@@ -227,15 +228,14 @@ const stopper = gracefulStop({
         try { webrtcSFU.closeAll(); } catch { /* */ }
         try { rtmpServer.stop(); } catch { /* */ }
     },
-    close: [
+    close: withAnalyticsFlush(() => p1Analytics, [
         async () => { try { await analyticsStore.close(); } catch (err) { console.error('[Analytics] Shutdown:', err); } },
-        async () => { try { if (p1Analytics) await p1Analytics.stop(); } catch (err) { console.error('[Analytics] P1 collector shutdown:', err); } },
         async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },   // request telemetry flushes while the database is open
         async () => {
             await db.close();
             console.log('[Server] Goodbye — keep the vibe alive.');
         },
-    ],
+    ]),
 });
 
 // What this server runs (ADR-016): GET /release.json below, and release_info in /metrics.
@@ -555,7 +555,7 @@ const analytics = analyticsStore.tracker;
 app.locals.analytics = analytics;
 if (!drill.enabled) app.use(analytics.middleware());
 // P1 shared counting (plan-analytics-1219): env-gated, alongside Live's own analytics above; null until turned on.
-const p1Analytics = require('./analytics-collect').createAnalyticsCollector({ config });
+const p1Analytics = createAnalyticsCollector({ config });
 if (p1Analytics) app.use(p1Analytics);
 
 app.use('/api/', apiLimiter);

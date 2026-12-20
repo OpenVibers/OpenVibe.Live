@@ -15,6 +15,7 @@
  * config, then the env here.
  */
 const { collect } = require('openvibe-sdk/analytics');
+const { within } = require('openvibe-sdk/service');
 const { serviceAuth } = require('openvibe-contracts');
 const drill = require('./drill');
 
@@ -29,29 +30,41 @@ function trustedClientIp(req) {
         || (req && req.ip) || '';
 }
 
-/**
- * Distinct route templates for Live's detail pages. The watch redirects mount as
- * /vod/:id, /vods/:id, /clip/:id, /clips/:id (server/web/video-handover.js) and the API
- * detail reads as /api/vods/:id, /api/clips/:id behind mounted routers whose relative
- * path is a bare `/:id`, so req.route.path alone merges clips and VODs (or drops the
- * redirect routes). The concrete first segments keep all six apart while still naming
- * no resolved identifier (templates carry :id/:handle/:slug, never the value).
- */
+const VIDEO_REDIRECTS = new Set(['/vod/:id', '/vods/:id', '/clip/:id', '/clips/:id']);
+
+// Express supplies static route patterns, not resolved params. Media's mounted routers need
+// their fixed prefix, and video-handover's trailing-slash aliases share one pattern each.
 function liveRouteTemplate(req) {
     const raw = String((req && (req.originalUrl || req.url)) || '').split('?', 1)[0];
-    const seg = raw.split('/').filter(Boolean);
-    if (!seg.length) return '/';
-    if (seg[0] === 'vod' && seg[1]) return '/vod/:id';
-    if (seg[0] === 'vods' && seg[1]) return '/vods/:id';
-    if (seg[0] === 'clip' && seg[1]) return '/clip/:id';
-    if (seg[0] === 'clips' && seg[1]) return '/clips/:id';
-    if (seg[0] === 'api' && (seg[1] === 'vods' || seg[1] === 'clips') && seg[2]) {
-        const rest = seg.slice(3, 6).filter((s) => /^[\w.-]+$/.test(s));
-        return `/api/${seg[1]}/:id${rest.length ? `/${rest.join('/')}` : ''}`;
+    const route = req?.route?.path;
+    const mount = /^\/api\/(vods|clips)(?:\/|$)/i.exec(raw);
+    if (mount) {
+        if (typeof route !== 'string' || !route.startsWith('/')) return null;
+        const prefix = mount[1].toLowerCase() === 'vods' ? '/api/vods' : '/api/clips';
+        return route === '/' ? prefix : prefix + route;
     }
-    if (seg[0] === 'p' && seg[1]) return '/p/:slug';
-    if (seg[0].startsWith('@')) return '/@:handle';
+    if (Array.isArray(route) && VIDEO_REDIRECTS.has(route[0])) return route[0];
+    if (raw.startsWith('/@')) return '/@:handle';
+    // Let the SDK use other matched patterns, including /p/:slug/raw and /p/:slug/screenshot.
     return undefined;
+}
+
+// Give the optional sender a short, best-effort flush after HTTP drain. Start it in
+// parallel with the required close steps; only join it after the database is closed.
+function withAnalyticsFlush(getCollector, closeSteps, log = console) {
+    let done;
+    return [
+        () => {
+            const collector = getCollector();
+            if (collector) {
+                done = within(250, Promise.resolve().then(() => collector.stop()).catch((err) => {
+                    log.error('[Analytics] P1 collector shutdown:', err);
+                }));
+            }
+        },
+        ...closeSteps,
+        () => done,
+    ];
 }
 
 function createAnalyticsCollector({ config, fetchImpl, log = console, env = process.env } = {}) {
@@ -88,4 +101,4 @@ function createAnalyticsCollector({ config, fetchImpl, log = console, env = proc
     }
 }
 
-module.exports = { createAnalyticsCollector, liveRouteTemplate, trustedClientIp };
+module.exports = { createAnalyticsCollector, liveRouteTemplate, trustedClientIp, withAnalyticsFlush };

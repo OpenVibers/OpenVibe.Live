@@ -13,7 +13,8 @@
 const assert = require('assert');
 const http = require('http');
 const express = require('express');
-const { createAnalyticsCollector } = require('../server/analytics-collect');
+const { gracefulStop } = require('openvibe-sdk/service');
+const { createAnalyticsCollector, withAnalyticsFlush } = require('../server/analytics-collect');
 
 const VISITOR_KEY = Buffer.alloc(32, 23).toString('base64url');
 const CONFIG = { baseUrl: 'https://openvibe.live' };
@@ -24,7 +25,7 @@ const LIVE_ENV = {
     OV_OAUTH_CLIENT_SECRET: 'shh',
 };
 
-function fakeFetch(calls, { tokenStatus = 200 } = {}) {
+function fakeFetch(calls, { tokenStatus = 200, onIngest } = {}) {
     return async (url, init = {}) => {
         const u = String(url);
         if (u.includes('/oauth/token')) {
@@ -37,6 +38,7 @@ function fakeFetch(calls, { tokenStatus = 200 } = {}) {
             auth: init.headers && typeof init.headers.get === 'function' ? init.headers.get('authorization') : (init.headers || {}).authorization,
             body: JSON.parse(String(init.body || '{}')),
         });
+        if (onIngest) await onIngest();
         return new Response(null, { status: 202 });
     };
 }
@@ -45,13 +47,72 @@ function builder(over = {}) {
     return createAnalyticsCollector({ config: CONFIG, log: silent, env: { ...LIVE_ENV }, ...over });
 }
 
-async function get(port, path, headers = {}) {
+async function request(port, path, headers = {}, method = 'GET') {
     return new Promise((resolve, reject) => {
-        http.get({ host: '127.0.0.1', port, path, headers }, (res) => {
+        http.request({ host: '127.0.0.1', port, path, headers, method }, (res) => {
             res.resume();
             res.on('end', () => resolve(res.statusCode));
-        }).on('error', reject);
+        }).on('error', reject).end();
     });
+}
+
+async function verifyShutdown() {
+    for (const mode of ['disabled', 'healthy', 'failed', 'stalled']) {
+        const calls = { tokens: [], ingest: [] };
+        let release;
+        let announce;
+        const held = new Promise((resolve) => { release = resolve; });
+        const started = new Promise((resolve) => { announce = resolve; });
+        const collector = mode === 'disabled' ? builder() : builder({
+            env: { ...LIVE_ENV, ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest', ANALYTICS_VISITOR_KEY: VISITOR_KEY },
+            fetchImpl: fakeFetch(calls, {
+                tokenStatus: mode === 'failed' ? 500 : 200,
+                onIngest: mode === 'stalled' ? () => { announce(); return held; } : undefined,
+            }),
+        });
+        const app = express();
+        if (collector) app.use(collector);
+        app.get('/api/ping', (_req, res) => res.send('ok'));
+        const phases = [];
+        const server = http.createServer(app);
+        const stopper = gracefulStop({
+            server, signals: false, drainMs: 4000, deadlineMs: 5000, exit() {}, log: silent,
+            close: withAnalyticsFlush(() => collector, [
+                () => phases.push('legacy analytics'),
+                () => phases.push('telemetry retention'),
+                () => phases.push('telemetry'),
+                () => phases.push('database'),
+            ], silent),
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        try {
+            assert.strictEqual(await request(server.address().port, '/api/ping'), 200, mode + ': the request succeeds');
+            if (mode === 'stalled') {
+                void collector.flush();
+                let watchdog;
+                try {
+                    await Promise.race([started, new Promise((_resolve, reject) => {
+                        watchdog = setTimeout(() => reject(new Error('test ingest did not start')), 3000);
+                    })]);
+                } finally {
+                    clearTimeout(watchdog);
+                }
+                assert.strictEqual(await request(server.address().port, '/api/ping'), 200);
+                assert.strictEqual(collector.stats().buffered, 2, 'one in-flight event and one queued');
+            }
+            assert.strictEqual(await stopper.stop(), 0, mode + ': required close did not hit the shutdown deadline');
+            assert.deepStrictEqual(phases, ['legacy analytics', 'telemetry retention', 'telemetry', 'database'], mode);
+            if (mode === 'disabled' || mode === 'failed') assert.strictEqual(calls.ingest.length, 0, mode);
+            if (mode === 'healthy') assert.strictEqual(collector.stats().delivered, 1, 'healthy shutdown flushes the queue');
+            if (mode === 'stalled') {
+                assert.strictEqual(collector.stats().buffered, 2, 'critical close completed while optional delivery was still stalled');
+            }
+        } finally {
+            release();
+            if (collector) await collector.stop();
+            if (server.listening) await new Promise((resolve) => server.close(resolve));
+        }
+    }
 }
 
 (async () => {
@@ -78,68 +139,80 @@ async function get(port, path, headers = {}) {
     const app = express();
     app.use(collector);
     app.get('/api/ping', (req, res) => res.json({ ok: true }));
-    // The real mounts: watch redirects (video-handover) and the API detail routers.
+    // The real handovers and Media routers, with only fictional upstream rows and no network calls.
+    const stub = (path, exports) => { require.cache[require.resolve(path)] = { loaded: true, exports }; };
+    stub('../server/db/database', {});
+    stub('../server/streaming/recorder', { getActiveRecording: () => null });
+    stub('../server/media-client', {
+        getVod: async () => null,
+        getClip: async () => null,
+        listVods: async () => ({ vods: [] }),
+        listClips: async () => ({ clips: [] }),
+    });
+    require('../server/web/paste-handover').register(app);
     require('../server/web/video-handover').register(app);
+    // These two handlers in server/index.js redirect; only the route metadata is relevant here.
+    app.get('/p/:slug/raw', (_req, res) => res.redirect('https://community.test'));
+    app.get('/p/:slug/screenshot', (_req, res) => res.redirect('https://media.test'));
     app.use('/api/vods', require('../server/media-proxy/vods'));
     app.use('/api/clips', require('../server/media-proxy/clips'));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => server.on('listening', r));
+    const cases = [
+        ['GET', '/api/ping', 200, '/api/ping'],
+        ['GET', '/vod/424242?t=123456', 301, '/vod/:id'],
+        ['GET', '/vod/424242', 301, '/vod/:id', { 'cf-connecting-ip': '203.0.113.9' }],
+        ['GET', '/vod/424242', 301, '/vod/:id', { 'x-forwarded-for': '203.0.113.7, 192.0.2.1' }],
+        ['HEAD', '/VOD/424242/', 301, '/vod/:id', { 'sec-gpc': '1' }],
+        ['GET', '/VoDs/424242', 301, '/vods/:id'],
+        ['GET', '/ClIp/515151', 301, '/clip/:id'],
+        ['GET', '/clips/515151/', 301, '/clips/:id'],
+        ['GET', '/api/vods/424242', 404, '/api/vods/:id'],
+        ['HEAD', '/aPi/CLIPS/515151', 404, '/api/clips/:id'],
+        ['GET', '/api/vods/424242/context', 404, '/api/vods/:id/context'],
+        ['GET', '/API/VODS/StReAm/616161/ReCoRdInG', 401, '/api/vods/stream/:streamId/recording'],
+        ['GET', '/api/vods/stream/616161/live', 404, '/api/vods/stream/:streamId/live'],
+        ['POST', '/api/vods/stream/616161/chunk', 401, '/api/vods/stream/:streamId/chunk'],
+        ['POST', '/api/vods/stream/616161/finalize', 401, '/api/vods/stream/:streamId/finalize'],
+        ['GET', '/api/vods/clips/stream/616161', 200, '/api/vods/clips/stream/:streamId'],
+        ['POST', '/API/VODS/ClIpS/515151/TrIm', 401, '/api/vods/clips/:id/trim'],
+        ['GET', '/api/vods', 200, '/api/vods'],
+        ['GET', '/api/clips/', 200, '/api/clips'],
+        ['GET', '/api/vods/MINE', 401, '/api/vods/mine'],
+        ['GET', '/api/clips/settings/channel', 401, '/api/clips/settings/channel'],
+        ['GET', '/api/vods/424242/synthetic-private-tail', 404, null],
+        ['GET', '/p/synthetic-paste', 301, '/p/:slug'],
+        ['GET', '/P/synthetic-paste/RAW', 302, '/p/:slug/raw'],
+        ['GET', '/p/synthetic-paste/screenshot', 302, '/p/:slug/screenshot'],
+    ];
     try {
-        assert.strictEqual(await get(server.address().port, '/api/ping'), 200);
-        const UA = { 'user-agent': 'parity-agent' };
-        for (const path of ['/vod/424242', '/vods/424242', '/clip/515151', '/clips/515151']) {
-            assert.strictEqual(await get(server.address().port, path, { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 301, `${path} redirect`);
+        for (const [method, path, status, , ip = { 'cf-connecting-ip': '203.0.113.7' }] of cases) {
+            assert.strictEqual(await request(server.address().port, path, { 'user-agent': 'parity-agent', ...ip }, method),
+                status, method + ' ' + path);
         }
-        assert.strictEqual(await get(server.address().port, '/vod/424242', { ...UA, 'cf-connecting-ip': '203.0.113.9' }), 301);
-        await get(server.address().port, '/api/vods/424242', { ...UA, 'cf-connecting-ip': '203.0.113.7' });
-        await get(server.address().port, '/api/clips/515151', { ...UA, 'cf-connecting-ip': '203.0.113.7' });
-        await collector.flush().catch(() => {});
-        // The collector batches on a timer; give the ingest one tick, then stop it flush-first.
-        await new Promise((r) => setTimeout(r, 50));
         await collector.stop();
     } finally {
-        server.close();
+        await new Promise((resolve) => server.close(resolve));
     }
     assert.ok(calls.tokens.length >= 1, 'a service token was minted');
     assert.match(calls.tokens[0].body, /scope=network\.analytics\.ingest|network\.analytics\.ingest/, 'token scoped to analytics ingest');
     assert.ok(calls.ingest.length >= 1, 'events were ingested');
     assert.strictEqual(calls.ingest[0].auth, 'Bearer svc-token-1');
-    const body = JSON.stringify(calls.ingest[0].body);
-    assert.ok(body.includes('openvibe.live'), 'event names the Live site');
-    assert.ok(!body.includes('127.0.0.1'), 'no raw client address in the payload');
-    const accounts = [];
-    (function walk(v) { if (Array.isArray(v)) return v.forEach(walk); if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) { if (k === 'account') accounts.push(x); else walk(x); } })(calls.ingest[0].body);
-    assert.ok(accounts.length >= 1 && accounts.every((a) => a === null), 'no account is named (account stays null without identify())');
+    const body = JSON.stringify(calls.ingest.map((c) => c.body));
     const events = calls.ingest.flatMap((c) => c.body.events || []);
-    const byRoute = (r) => events.filter((e) => e.route === r);
-    for (const template of ['/vod/:id', '/vods/:id', '/clip/:id', '/clips/:id', '/api/vods/:id', '/api/clips/:id']) {
-        assert.ok(byRoute(template).length >= 1, `template recorded: ${template} (seen: ${[...new Set(events.map((e) => e.route))].join(', ')})`);
-    }
-    assert.ok(!events.some((e) => /424242|515151/.test(String(e.route))), 'no resolved identifier in any route template');
-    const vVisitors = new Set(byRoute('/vod/:id').map((e) => e.visitor));
-    assert.ok(vVisitors.size >= 2, 'same user agent behind the proxy still splits into distinct visitors by trusted address');
-    const { liveRouteTemplate } = require('../server/analytics-collect');
-    assert.strictEqual(liveRouteTemplate({ originalUrl: '/api/vods/424242/context?x=1' }), '/api/vods/:id/context', 'API subpaths keep their literal tail');
-    assert.strictEqual(liveRouteTemplate({ originalUrl: '/vods' }), undefined, 'the /vods list keeps the SDK default template');
-
-    // Refused token endpoint: the request still succeeds (counting never breaks serving).
-    const calls2 = { tokens: [], ingest: [] };
-    const collector2 = builder({
-        fetchImpl: fakeFetch(calls2, { tokenStatus: 500 }),
-        env: { ...LIVE_ENV, ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest', ANALYTICS_VISITOR_KEY: VISITOR_KEY },
-    });
-    assert.ok(collector2, 'collector builds even though its token endpoint will fail');
-    const app2 = express();
-    app2.use(collector2);
-    app2.get('/api/ping', (req, res) => res.json({ ok: true }));
-    const server2 = app2.listen(0, '127.0.0.1');
-    await new Promise((r) => server2.on('listening', r));
-    try {
-        assert.strictEqual(await get(server2.address().port, '/api/ping'), 200, 'request unaffected by token failure');
-        await collector2.stop();
-    } finally {
-        server2.close();
-    }
+    assert.deepStrictEqual(events.map((e) => [e.method, e.status, e.route]),
+        cases.map(([method, , status, route]) => [method, status, route]), 'only real route patterns leave Live');
+    assert.ok(events.every((e) => e.site === 'openvibe.live' && e.account === null));
+    assert.doesNotMatch(body, /127\\.0\\.0\\.1|203\\.0\\.113\\.[79]|192\\.0\\.2\\.1|synthetic-|"(route|url)"[^,]*(424242|515151|616161|123456)/,
+        'no raw client address, URL, or resolved identifier is sent');
+    // Same user agent + trusted IP across proxy headers hashes to the same visitor; a different IP doesn't.
+    assert.match(events[1].visitor, /^[0-9a-f]{64}$/);
+    assert.notStrictEqual(events[1].visitor, events[2].visitor);
+    assert.strictEqual(events[1].visitor, events[3].visitor);
+    assert.strictEqual(events[4].anonymous, true);
+    assert.strictEqual(events[4].visitor, null);
+    assert.strictEqual(events[4].session, null);
+    await verifyShutdown();
 
     console.log('analytics-collect: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });
