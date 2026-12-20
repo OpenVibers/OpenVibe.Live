@@ -283,7 +283,7 @@
         const p = document.createElement('p'); p.className = 'ov-mp-chat-fallback';
         p.appendChild(document.createTextNode('Chat could not load here. '));
         const a = document.createElement('a');
-        a.href = `${chatBase()}/embed/channel/${encodeURIComponent(st.user)}`;
+        a.href = `${chatBase()}/channel/${encodeURIComponent(st.user)}`;
         a.target = '_blank'; a.rel = 'noopener';
         a.textContent = 'Open the channel chat';
         p.appendChild(a);
@@ -296,7 +296,7 @@
         try {
             st.chatEmbed = api.mount(holder, {
                 base: chatBase(),
-                path: `/embed/channel/${encodeURIComponent(st.user)}`,
+                path: `/channel/${encodeURIComponent(st.user)}`,
                 shell: 'channel',
                 title: `${st.title} chat`,
                 token: chatToken,

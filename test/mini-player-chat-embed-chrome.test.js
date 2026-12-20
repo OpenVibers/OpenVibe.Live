@@ -1,7 +1,7 @@
 'use strict';
 /* The mini player's chat is OpenVibe.Chat's channel embed (M8-PIPCHAT), never Live's /popout page in a
  * frame: a viewer walks away from a live channel, the picture follows into the mini player, and its Chat
- * button opens Chat's embeddable room for that channel (/embed/channel/:username), signed in silently
+ * button opens Chat's embeddable room for that channel (/channel/:username), signed in silently
  * with the token this site already holds, while the very same <video> keeps playing. In real Chrome with
  * a stand-in Chat on another origin answering the embed hello like embed-app.js.
  *
@@ -83,7 +83,7 @@ const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
             const frames = [...c.querySelectorAll('iframe')].map((f) => f.src);
             const videoMoved = !!document.querySelector('#ov-mini-player #video-element');
             return { frames, videoMoved, token: (window.__echo.find((x) => x.got.type === 'ov-chat-token') || {}).got }; })()`);
-        assert.ok(r.frames.some((src) => src.startsWith(`http://127.0.0.1:${chatPort}/embed/app?path=`) && decodeURIComponent(src).includes('/embed/channel/bob')),
+        assert.ok(r.frames.some((src) => src.startsWith(`http://127.0.0.1:${chatPort}/embed/app?path=`) && decodeURIComponent(src).includes('/channel/bob')),
             `the chat frames Chat's channel room (${JSON.stringify(r.frames)})`);
         assert.ok(!r.frames.some((src) => src.includes('/popout/')), 'Live\u2019s popout page is never framed');
         assert.deepStrictEqual(r.token, { type: 'ov-chat-token', token: 'tok.test' }, 'signed in silently with the site\u2019s token');
