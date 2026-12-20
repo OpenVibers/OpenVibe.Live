@@ -3,12 +3,14 @@
  * M2-1220-B follow-up (after Live#1636): the measured browser checks behind the static
  * live-polish-standalone assertions, in real Chrome at 390 and 1280 px, so CI catches a
  * regression the CSS text alone would miss (a winning override, a layout-viewport expansion):
- *  - /banned at 390: no sideways overflow after the slam-in stamp settles (its first-frame
- *    scale once expanded the layout viewport to 669px), and the small labels measure >= 12px;
- *  - legal pages (dmca/tos/privacy) at both widths: the topbar brand and every footer link
- *    measure >= 44px tall.
- * The pages are served from disk by a local static server (shared assets from node_modules);
- * no database, network or running site is involved.
+ *  - /banned at 390: innerWidth/scrollWidth sampled from load through settle — the stamp's
+ *    slam-in must never expand the layout viewport or overflow sideways — and EVERY story
+ *    and reason label measures >= 12px;
+ *  - legal pages (dmca/tos/privacy) at both widths in both themes: the topbar brand and
+ *    every expected footer link is present, visible and measures >= 44px (exact height,
+ *    no rounding).
+ * The pages are served from disk by a local static server (the two /shared/ scripts the
+ * pages reference, allowlisted by name); no database, network or running site is involved.
  *
  *   node test/live-polish-browser.test.js
  */
@@ -30,13 +32,15 @@ const PAGES = {
     '/tos': 'public/tos.html',
     '/privacy': 'public/privacy.html',
 };
+// Only the scripts the legal pages actually reference may be served from /shared/.
+const SHARED_OK = new Set(['ov-glyphs.js', 'ov-mark.js']);
 const server = http.createServer((req, res) => {
     const u = req.url.split('?')[0];
     if (PAGES[u]) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
         return fs.createReadStream(path.join(root, PAGES[u])).pipe(res);
     }
-    if (u.startsWith('/shared/')) {
+    if (u.startsWith('/shared/') && SHARED_OK.has(u.slice('/shared/'.length))) {
         const file = path.join(root, 'node_modules/openvibe-shared', u.slice('/shared/'.length));
         if (fs.existsSync(file) && fs.statSync(file).isFile()) {
             res.writeHead(200, { 'content-type': 'application/javascript', 'cache-control': 'no-store' });
@@ -46,6 +50,11 @@ const server = http.createServer((req, res) => {
     if (u === '/favicon.ico') { res.writeHead(204); return res.end(); }
     res.writeHead(404); res.end();
 });
+const EXPECTED_LINKS = {
+    dmca: ['OpenVibe.Live', 'Terms of Service', 'DMCA Policy', 'Open Source', 'Discord'],
+    tos: ['OpenVibe.Live', 'Terms of Service', 'DMCA Policy', 'Open Source', 'Discord'],
+    privacy: ['OpenVibe.Live', 'Terms of Service', 'Privacy Policy', 'DMCA Policy', 'Open Source', 'Discord'],
+};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -54,45 +63,68 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const base = `http://127.0.0.1:${server.address().port}`;
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-live-polish-')) });
     try {
-        // /banned at phone width: let the slam finish, then measure the settled layout.
+        // /banned at phone width: sample the layout viewport from load through settle.
+        // The stamp's slam-in used to expand the layout viewport to 669px on its first
+        // frame (and the expansion persists), which a settled scrollWidth sample misses
+        // when overflow is hidden — innerWidth gives it away at any sample.
         {
             const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
             await p.goto(`${base}/banned`, { maxMs: 8000 });
-            await sleep(1200);
-            const m = await p.evaluate(`(() => {
-                const fsOf = (sel) => { const el = document.querySelector(sel); return el ? parseFloat(getComputedStyle(el).fontSize) : 0; };
-                return {
-                    scrollWidth: document.documentElement.scrollWidth,
-                    innerWidth: window.innerWidth,
-                    msgSmall: fsOf('.msg small'),
-                    reasonSmall: fsOf('.reason small'),
-                };
-            })()`);
-            assert.ok(m.scrollWidth <= 390, `banned @390: no sideways overflow (scrollWidth ${m.scrollWidth}, innerWidth ${m.innerWidth})`);
-            assert.ok(m.msgSmall >= 12, `banned @390: message labels >= 12px (got ${m.msgSmall})`);
-            assert.ok(m.reasonSmall >= 12, `banned @390: reason label >= 12px (got ${m.reasonSmall})`);
+            let maxScroll = 0;
+            let badInner = null;
+            for (let i = 0; i < 40; i++) {
+                const s = await p.evaluate(`({ w: window.innerWidth, sw: document.documentElement.scrollWidth })`);
+                maxScroll = Math.max(maxScroll, s.sw);
+                if (s.w !== 390 && badInner === null) badInner = s.w;
+                await sleep(50);
+            }
+            assert.strictEqual(badInner, null, `banned @390: layout viewport never expands past 390 (saw innerWidth ${badInner})`);
+            assert.ok(maxScroll <= 390, `banned @390: no sideways overflow at any sample (max scrollWidth ${maxScroll})`);
+            const labels = await p.evaluate(`[...document.querySelectorAll('.msg small, .reason small')]
+                .map((el) => ({ text: el.textContent.trim(), fs: parseFloat(getComputedStyle(el).fontSize) }))`);
+            assert.ok(labels.length >= 6, `banned @390: every story/reason label present (got ${labels.length})`);
+            for (const l of labels) {
+                assert.ok(l.fs >= 12, `banned @390: label "${l.text}" >= 12px (got ${l.fs})`);
+            }
             await p.close();
         }
-        // Legal pages: brand and footer links are real 44px targets at both widths.
+        // Legal pages: brand and expected footer links are present, visible and exact-44px
+        // targets at both widths in both themes (no rounding: 43.594px must fail).
         for (const width of [390, 1280]) {
-            for (const page of ['dmca', 'tos', 'privacy']) {
-                const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
-                await p.goto(`${base}/${page}`, { maxMs: 8000 });
-                await sleep(300);
-                const m = await p.evaluate(`(() => {
-                    const brand = document.querySelector('.topbar-brand');
-                    const links = [...document.querySelectorAll('.page-footer a')]
-                        .filter((a) => a.getClientRects().length)
-                        .map((a) => Math.round(a.getBoundingClientRect().height));
-                    return { brand: brand ? Math.round(brand.getBoundingClientRect().height) : 0, links };
-                })()`);
-                assert.ok(m.brand >= 44, `${page} @${width}: topbar brand is a 44px target (got ${m.brand})`);
-                assert.ok(m.links.length > 0, `${page} @${width}: footer links present`);
-                assert.ok(m.links.every((x) => x >= 44), `${page} @${width}: footer links are 44px targets (got ${m.links.join(',')})`);
-                await p.close();
+            for (const theme of ['dark', 'light']) {
+                for (const page of ['dmca', 'tos', 'privacy']) {
+                    const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
+                    await p.goto(`${base}/${page}`, { maxMs: 8000 });
+                    await p.evaluate(theme === 'light'
+                        ? `document.documentElement.dataset.themeMode = 'light'`
+                        : `document.documentElement.removeAttribute('data-theme-mode')`);
+                    await sleep(300);
+                    const m = await p.evaluate(`(() => {
+                        const vis = (el) => { const cs = getComputedStyle(el); return el.getClientRects().length > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; };
+                        const brand = document.querySelector('.topbar-brand');
+                        const links = [...document.querySelectorAll('.page-footer a')].map((a) => ({
+                            text: a.textContent.replace(/\\s+/g, ' ').trim(),
+                            h: a.getBoundingClientRect().height,
+                            visible: vis(a),
+                        }));
+                        return { brandH: brand ? brand.getBoundingClientRect().height : 0, brandVisible: brand ? vis(brand) : false, links };
+                    })()`);
+                    const at = `${page} @${width} ${theme}`;
+                    assert.ok(m.brandVisible && m.brandH >= 44, `${at}: topbar brand visible and >=44px (got ${m.brandH})`);
+                    for (const want of EXPECTED_LINKS[page]) {
+                        const link = m.links.find((l) => l.text === want);
+                        assert.ok(link, `${at}: footer link "${want}" present (got ${m.links.map((l) => l.text).join(' | ')})`);
+                        assert.ok(link.visible, `${at}: footer link "${want}" is visible`);
+                        assert.ok(link.h >= 44, `${at}: footer link "${want}" >=44px (got ${link.h})`);
+                    }
+                    for (const l of m.links) {
+                        if (l.visible) assert.ok(l.h >= 44, `${at}: visible footer link "${l.text}" >=44px (got ${l.h})`);
+                    }
+                    await p.close();
+                }
             }
         }
-        console.log('live-polish-browser: banned fits 390 with >=12px labels; legal brand/footer >=44px at 390 + 1280');
+        console.log('live-polish-browser: banned viewport stable at 390 with all labels >=12px; legal brand/expected footer links visible >=44px (exact) at 390 + 1280 in both themes');
     } finally {
         await browser.close().catch(() => {});
         server.close();
