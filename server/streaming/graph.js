@@ -18,18 +18,33 @@ const MAX_OUTPUTS = 64;
 // The codecs that are a picture and the codecs that are a sound, so a flat list of codecs can be checked against
 // the right track of the part.
 const VIDEO = new Set(['h264', 'vp8', 'vp9', 'av1', 'mpeg1', 'mpeg2', 'hevc']);
-const AUDIO = new Set(['opus', 'aac', 'mp2', 'mp3', 'pcmu', 'pcma']);
+const AUDIO = new Set(['opus', 'aac', 'mp2', 'mp3', 'pcmu', 'pcma', 'pcm']);
+
+// H.265 is H.265 under two spellings, and PCM is the family of the two laws of it.
+const FAMILY = { h265: 'hevc', pcmu: 'pcm', pcma: 'pcm' };
 
 // The containers that can be repacked without touching the codecs. RTP is in its own line: the SFU repackets it.
+// The two directions are not symmetric: MPEG-2/MP2 in a TS cannot be carried in an FLV, while an FLV with
+// H.264/AAC can be carried in an fMP4 or a TS.
 const REPACK = {
     rtp: ['rtp'],
-    mpegts: ['mpegts', 'fmp4', 'mp4', 'flv'],
+    mpegts: ['mpegts', 'fmp4', 'mp4'],
     fmp4: ['fmp4', 'mp4', 'mpegts'],
     mp4: ['mp4', 'fmp4', 'mpegts'],
-    flv: ['flv', 'mpegts'],
+    flv: ['flv', 'fmp4', 'mp4', 'mpegts'],
 };
 
-const codec = (v) => String(v || '').trim().toLowerCase();
+// The containers the planner knows: an output that names another one is refused, never passed through.
+const CONTAINERS = new Set(Object.keys(REPACK));
+
+/** A codec as the family it belongs to: h265 is hevc, pcmu and pcma are pcm. */
+const codec = (v) => {
+    const c = String(v || '').trim().toLowerCase();
+    return FAMILY[c] || c;
+};
+
+/** The kind a codec belongs to: a picture, a sound, or neither. */
+const kindOf = (c) => (VIDEO.has(c) ? 'video' : AUDIO.has(c) ? 'audio' : null);
 
 /** The codecs the part carries, by kind. */
 function carried(part) {
@@ -37,9 +52,12 @@ function carried(part) {
     const audio = new Set();
     for (const track of Array.isArray(part?.tracks) ? part.tracks : []) {
         const c = codec(track?.codec);
-        if (!c) continue;
-        if (VIDEO.has(c)) video.add(c);
-        else if (AUDIO.has(c)) audio.add(c);
+        const kind = kindOf(c);
+        if (!kind) continue;
+        // A track that says one kind and carries another is not a track of that kind.
+        const type = String(track?.type || '').trim().toLowerCase();
+        if (type && type !== kind) continue;
+        (kind === 'video' ? video : audio).add(c);
     }
     return { video, audio };
 }
@@ -66,6 +84,17 @@ function mayTranscode(transcode, needed) {
 }
 
 /**
+ * The container this server may make. The codec allowlist says nothing about containers, so a container is checked
+ * on its own: a server that names the containers it can make may not make any other one.
+ */
+function mayMakeContainer(transcode, to) {
+    if (!transcode || transcode.allowed !== true) return false;
+    const containers = Array.isArray(transcode.containers) ? transcode.containers.map(codec).filter(Boolean) : [];
+    if (containers.length && !containers.includes(to)) return false;
+    return true;
+}
+
+/**
  * The path for one output: what it costs to feed it from this part.
  *   part:    { kind?, container?, tracks: [{ type, codec }] }
  *   output:  { tech, container?, codecs: [...] }
@@ -78,16 +107,27 @@ function pathFor(part, output, { transcode } = {}) {
     const base = { tech, from: from || null, to: to || null, missing: gone, wanted };
     if (!tech) return { ...base, path: null, reason: 'the output names no tech' };
     if (!wanted.length) return { ...base, path: null, reason: 'the output asks for no codec' };
-    if (!carried(part).video.size && !carried(part).audio.size) {
+    const have = carried(part);
+    if (!have.video.size && !have.audio.size) {
         return { ...base, path: null, reason: 'the part carries no codec' };
     }
+    // The container the output names has to be one the planner knows: an unknown container is not a passthrough.
+    if (to && !CONTAINERS.has(to)) return { ...base, path: null, reason: 'the output names an unknown container: ' + to };
     if (gone.length) {
+        // A codec can only be made from a track of its kind: a part with no picture cannot give a picture.
+        for (const c of gone) {
+            const kind = kindOf(c);
+            if (!kind) return { ...base, path: null, reason: 'this server cannot make ' + c };
+            if (kind === 'video' ? !have.video.size : !have.audio.size) {
+                return { ...base, path: null, reason: 'the part carries no ' + kind + ' track, so ' + c + ' cannot be made' };
+            }
+        }
         if (!mayTranscode(transcode, gone)) return { ...base, path: null, reason: 'this server may not transcode to ' + gone.join(', ') };
         return { ...base, path: 'transcode', reason: 'the codec does not fit: ' + gone.join(', ') };
     }
     if (!to || !from || to === from) return { ...base, path: 'passthrough', reason: 'the codec fits' };
     if ((REPACK[from] || []).includes(to)) return { ...base, path: 'remux', reason: 'only the container differs' };
-    if (!mayTranscode(transcode, [to])) return { ...base, path: null, reason: 'the container cannot be repacked and this server may not transcode' };
+    if (!mayMakeContainer(transcode, to)) return { ...base, path: null, reason: 'the container cannot be repacked and this server may not make it' };
     return { ...base, path: 'transcode', reason: 'the container cannot be repacked' };
 }
 
@@ -96,8 +136,17 @@ function pathFor(part, output, { transcode } = {}) {
  * refused one keeps its place so the caller can say which viewer will not get a picture.
  */
 function plan(part, outputs, { transcode } = {}) {
-    const list = Array.isArray(outputs) ? outputs.slice(0, MAX_OUTPUTS) : [];
-    return list.map((output) => pathFor(part, output, { transcode }));
+    const list = Array.isArray(outputs) ? outputs : [];
+    const out = list.slice(0, MAX_OUTPUTS).map((output) => pathFor(part, output, { transcode }));
+    // An output beyond the cap is refused, never dropped: the caller has to know which viewer gets no picture.
+    for (const output of list.slice(MAX_OUTPUTS)) {
+        out.push({
+            tech: String(output?.tech || '').trim() || null,
+            from: null, to: null, missing: [], wanted: [],
+            path: null, reason: 'the graph plans at most ' + MAX_OUTPUTS + ' outputs',
+        });
+    }
+    return out;
 }
 
 module.exports = { plan, pathFor, PATHS, REPACK, VIDEO, AUDIO };

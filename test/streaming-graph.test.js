@@ -70,4 +70,51 @@ assert.ok(graph.every((o) => o.path === null || PATHS.includes(o.path)), 'a path
 assert.equal(pathFor(filePart, { tech: 'hls', container: 'mpegts', codecs: ['h264'] }).path, 'remux', 'pathFor answers for one output');
 assert.equal(plan(webrtcPart, null).length, 0, 'no outputs, no plan');
 
+// H.265 is H.265 under two spellings, and PCM is the family of the two laws of it.
+const hevcPart = { kind: 'rtmp', container: 'mp4', tracks: [{ type: 'video', codec: 'hevc' }] };
+const [hevc] = plan(hevcPart, [{ tech: 'hls', container: 'mp4', codecs: ['h265'] }], { transcode: { allowed: true } });
+assert.equal(hevc.path, 'passthrough', 'H.265 matches H.265');
+const pcmPart = { kind: 'rtmp', container: 'mp4', tracks: [{ type: 'audio', codec: 'pcmu' }] };
+const [pcm] = plan(pcmPart, [{ tech: 'hls', container: 'mp4', codecs: ['pcm'] }], { transcode: { allowed: true } });
+assert.equal(pcm.path, 'passthrough', 'PCM matches PCM');
+
+// A track that says one kind and carries another is not a track of that kind.
+const lying = { kind: 'rtmp', container: 'mp4', tracks: [{ type: 'audio', codec: 'h264' }] };
+const [noPicture] = plan(lying, [{ tech: 'hls', container: 'fmp4', codecs: ['h264'] }], { transcode: { allowed: true } });
+assert.equal(noPicture.path, null, 'a track that lies about its kind is not carried');
+assert.match(noPicture.reason, /carries no codec/, 'the reason says why');
+
+// A codec of a kind the part has no track for cannot be made.
+const soundOnly = { kind: 'rtmp', container: 'mp4', tracks: [{ type: 'audio', codec: 'opus' }] };
+const [noVideo] = plan(soundOnly, [{ tech: 'hls', container: 'fmp4', codecs: ['h264'] }], { transcode: { allowed: true, targets: ['h264'] } });
+assert.equal(noVideo.path, null, 'a part with no picture cannot give a picture');
+assert.match(noVideo.reason, /no video track/, 'the reason says why');
+
+// An output that names a container nobody knows is refused.
+const [unknownContainer] = plan(filePart, [{ tech: 'hls', container: 'xyz', codecs: ['h264', 'aac'] }], { transcode: { allowed: true } });
+assert.equal(unknownContainer.path, null, 'an unknown container is refused');
+assert.match(unknownContainer.reason, /unknown container/, 'the reason says why');
+
+// MPEG-2/MP2 in a TS cannot be carried in an FLV; an FLV with H.264/AAC can be carried in an fMP4.
+const tsPart = { kind: 'rtmp', container: 'mpegts', tracks: [{ type: 'video', codec: 'mpeg2' }, { type: 'audio', codec: 'mp2' }] };
+const [tsToFlv] = plan(tsPart, [{ tech: 'rtmp', container: 'flv', codecs: ['mpeg2', 'mp2'] }], { transcode: { allowed: true } });
+assert.equal(tsToFlv.path, 'transcode', 'the TS to FLV remux does not hold');
+const flvPart = { kind: 'rtmp', container: 'flv', tracks: [{ type: 'video', codec: 'h264' }, { type: 'audio', codec: 'aac' }] };
+const [flvToFmp4] = plan(flvPart, [{ tech: 'hls', container: 'fmp4', codecs: ['h264', 'aac'] }], { transcode: { allowed: true } });
+assert.equal(flvToFmp4.path, 'remux', 'the FLV to fMP4 copy holds');
+
+// The codec allowlist says nothing about containers: a container is checked on its own.
+const [containerNarrow] = plan(filePart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true, targets: ['h264'] } });
+assert.equal(containerNarrow.path, 'transcode', 'the codec allowlist does not refuse a container');
+const [containerRefused] = plan(filePart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true, containers: ['fmp4'] } });
+assert.equal(containerRefused.path, null, 'a server that may not make the container refuses it');
+assert.match(containerRefused.reason, /may not make it/, 'the reason says why');
+
+// The 65th output is refused, not dropped.
+const many = Array.from({ length: 65 }, () => ({ tech: 'webrtc', container: 'rtp', codecs: ['h264', 'opus'] }));
+const capped = plan(webrtcPart, many, { transcode: { allowed: true } });
+assert.equal(capped.length, 65, 'every output is answered for');
+assert.equal(capped[64].path, null, 'the 65th output is refused');
+assert.match(capped[64].reason, /at most 64 outputs/, 'the reason says why');
+
 console.log('streaming graph: all checks passed');
