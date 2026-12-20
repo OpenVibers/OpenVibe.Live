@@ -5,7 +5,9 @@
  * description, and the utility pages carry structured data instead of none. A banned channel
  * stays noindex with no live VideoObject, and an unknown channel gets no meta at all.
  *
- *   node test/seo-keywords-rb.test.js
+ * Run through the test runner (ov test test/seo-keywords-rb.test.js), which preloads an
+ * isolated per-run database. Standalone against a shared development database this test
+ * refuses to write anything (see the guard below).
  */
 const assert = require('assert');
 process.env.NODE_ENV = 'test';
@@ -23,14 +25,19 @@ const seoPages = require('../server/seo/pages');
 const discovery = require('../server/seo/discovery');
 
 (async () => {
+    // Fixture writes only ever land in the runner's isolated per-run database
+    // (globalThis.__ovLiveTestDb, set by test/helpers/pg-preload.mjs). Standalone against
+    // the shared development database this test must not delete or insert anything.
+    if (!globalThis.__ovLiveTestDb) {
+        process.stdout.write('seo-keywords-rb: refusing to run without an isolated test database (run via ov test / npm test)\n');
+        process.exit(1);
+    }
     await db.initDb();
     const raw = db.getDb();
-    await raw.prepare(`DELETE FROM channels WHERE user_id IN (881001, 881002)`).run().catch(() => {});
-    await raw.prepare(`DELETE FROM users WHERE id IN (881001, 881002)`).run().catch(() => {});
     await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role, is_banned, created_at) OVERRIDING SYSTEM VALUE
-        VALUES (881001, 'm5alice', 'Alice', 'm5alice@x', 'x', 'streamer', 0, '2025-01-01 00:00:00')`).run();
+        VALUES (881001, 'm5alice', 'Alice', 'm5alice@x', 'x', 'streamer', 0, '2025-01-01 00:00:00') ON CONFLICT (id) DO NOTHING`).run();
     await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role, is_banned, created_at) OVERRIDING SYSTEM VALUE
-        VALUES (881002, 'm5bannedbob', 'Bob', 'm5bob@x', 'x', 'streamer', 1, '2025-01-01 00:00:00')`).run();
+        VALUES (881002, 'm5bannedbob', 'Bob', 'm5bob@x', 'x', 'streamer', 1, '2025-01-01 00:00:00') ON CONFLICT (id) DO NOTHING`).run();
     await db.ensureChannel(881001);
     await db.ensureChannel(881002);
 
