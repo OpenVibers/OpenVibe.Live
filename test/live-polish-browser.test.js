@@ -3,10 +3,12 @@
  * M2-1220-B follow-up (after Live#1636): the measured browser checks behind the static
  * live-polish-standalone assertions, in real Chrome at 390 and 1280 px, so CI catches a
  * regression the CSS text alone would miss (a winning override, a layout-viewport expansion):
- *  - /banned at 390: innerWidth/scrollWidth sampled from load through settle — the stamp's
- *    slam-in must never expand the layout viewport or overflow sideways — and EVERY story
- *    and reason label measures >= 12px;
- *  - legal pages (dmca/tos/privacy) at both widths in both themes: the topbar brand and
+ *  - /banned at 390 and 1280: innerWidth/scrollWidth recorded from BEFORE navigation
+ *    (a script-to-evaluate-on-new-document sampler) through settle — the stamp's slam-in
+ *    must never expand the layout viewport or overflow sideways on any frame — and EVERY
+ *    story and reason label measures >= 12px;
+ *  - legal pages (dmca/tos/privacy) at both widths, dark only (the pages ship one dark
+ *    scheme and ignore data-theme-mode; there is no light variant to check): the topbar brand and
  *    every expected footer link is present, visible and measures >= 44px (exact height,
  *    no rounding).
  * The pages are served from disk by a local static server (the two /shared/ scripts the
@@ -63,41 +65,43 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const base = `http://127.0.0.1:${server.address().port}`;
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-live-polish-')) });
     try {
-        // /banned at phone width: sample the layout viewport from load through settle.
-        // The stamp's slam-in used to expand the layout viewport to 669px on its first
-        // frame (and the expansion persists), which a settled scrollWidth sample misses
-        // when overflow is hidden — innerWidth gives it away at any sample.
-        {
-            const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+        // /banned: record the layout viewport from BEFORE navigation through settle, at
+        // both widths. The stamp's slam-in once expanded the layout viewport to 669px on
+        // its first frame (and the expansion persists); a sampler that starts after load
+        // misses a first-frame-only growth, and a settled scrollWidth sample misses it
+        // entirely under overflow:hidden — innerWidth gives it away at any sample.
+        for (const width of [390, 1280]) {
+            const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
+            await p.send('Page.addScriptToEvaluateOnNewDocument', {
+                source: 'window.__ovWidths = [];'
+                    + 'const __rec = () => { try { window.__ovWidths.push([window.innerWidth, document.documentElement.scrollWidth]); } catch (e) {} };'
+                    + '__rec();'
+                    + 'for (let i = 1; i <= 96; i++) setTimeout(__rec, i * 25);'
+                    + 'addEventListener("resize", __rec);',
+            });
             await p.goto(`${base}/banned`, { maxMs: 8000 });
-            let maxScroll = 0;
-            let badInner = null;
-            for (let i = 0; i < 40; i++) {
-                const s = await p.evaluate(`({ w: window.innerWidth, sw: document.documentElement.scrollWidth })`);
-                maxScroll = Math.max(maxScroll, s.sw);
-                if (s.w !== 390 && badInner === null) badInner = s.w;
-                await sleep(50);
+            await sleep(2600);
+            const samples = await p.evaluate(`window.__ovWidths || []`);
+            assert.ok(samples.length >= 40, `banned @${width}: viewport recorded from before navigation (${samples.length} samples)`);
+            for (const [iw, sw] of samples) {
+                assert.strictEqual(iw, width, `banned @${width}: layout viewport never leaves ${width} (saw innerWidth ${iw})`);
+                assert.ok(sw <= width, `banned @${width}: no sideways overflow at any sample (scrollWidth ${sw})`);
             }
-            assert.strictEqual(badInner, null, `banned @390: layout viewport never expands past 390 (saw innerWidth ${badInner})`);
-            assert.ok(maxScroll <= 390, `banned @390: no sideways overflow at any sample (max scrollWidth ${maxScroll})`);
             const labels = await p.evaluate(`[...document.querySelectorAll('.msg small, .reason small')]
                 .map((el) => ({ text: el.textContent.trim(), fs: parseFloat(getComputedStyle(el).fontSize) }))`);
-            assert.ok(labels.length >= 6, `banned @390: every story/reason label present (got ${labels.length})`);
+            assert.ok(labels.length >= 6, `banned @${width}: every story/reason label present (got ${labels.length})`);
             for (const l of labels) {
-                assert.ok(l.fs >= 12, `banned @390: label "${l.text}" >= 12px (got ${l.fs})`);
+                assert.ok(l.fs >= 12, `banned @${width}: label "${l.text}" >= 12px (got ${l.fs})`);
             }
             await p.close();
         }
         // Legal pages: brand and expected footer links are present, visible and exact-44px
         // targets at both widths in both themes (no rounding: 43.594px must fail).
         for (const width of [390, 1280]) {
-            for (const theme of ['dark', 'light']) {
+            {
                 for (const page of ['dmca', 'tos', 'privacy']) {
                     const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
                     await p.goto(`${base}/${page}`, { maxMs: 8000 });
-                    await p.evaluate(theme === 'light'
-                        ? `document.documentElement.dataset.themeMode = 'light'`
-                        : `document.documentElement.removeAttribute('data-theme-mode')`);
                     await sleep(300);
                     const m = await p.evaluate(`(() => {
                         const vis = (el) => { const cs = getComputedStyle(el); return el.getClientRects().length > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; };
@@ -109,7 +113,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
                         }));
                         return { brandH: brand ? brand.getBoundingClientRect().height : 0, brandVisible: brand ? vis(brand) : false, links };
                     })()`);
-                    const at = `${page} @${width} ${theme}`;
+                    const at = `${page} @${width} dark-only`;
                     assert.ok(m.brandVisible && m.brandH >= 44, `${at}: topbar brand visible and >=44px (got ${m.brandH})`);
                     for (const want of EXPECTED_LINKS[page]) {
                         const link = m.links.find((l) => l.text === want);
@@ -124,7 +128,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
                 }
             }
         }
-        console.log('live-polish-browser: banned viewport stable at 390 with all labels >=12px; legal brand/expected footer links visible >=44px (exact) at 390 + 1280 in both themes');
+        console.log('live-polish-browser: banned viewport stable from first frame through settle at 390 + 1280 with all labels >=12px; legal brand/expected footer links visible >=44px (exact, dark-only) at 390 + 1280');
     } finally {
         await browser.close().catch(() => {});
         server.close();
