@@ -117,6 +117,15 @@ const [containerRefused] = plan(filePart, [{ tech: 'rtmp', container: 'flv', cod
 assert.equal(containerRefused.path, null, 'a server that may not make the container refuses it');
 assert.match(containerRefused.reason, /may not make it/, 'the reason says why');
 
+// The container allowlist holds in the codec path too: a codec that may be made is not a promise to make it in a
+// container this server may not make.
+const [forbiddenContainer] = plan(webrtcPart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true, targets: ['aac'], containers: ['fmp4'] } });
+assert.equal(forbiddenContainer.path, null, 'a server that may not make the container refuses it');
+assert.match(forbiddenContainer.reason, /may not make the flv container/, 'the reason says why');
+// The same output is served when the server may make the container.
+const [allowedContainer] = plan(webrtcPart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true, targets: ['aac'], containers: ['flv'] } });
+assert.equal(allowedContainer.path, 'transcode', 'a server that may make the container serves it');
+
 // The 65th output is refused, not dropped.
 const many = Array.from({ length: 65 }, () => ({ tech: 'webrtc', container: 'rtp', codecs: ['h264', 'opus'] }));
 const capped = plan(webrtcPart, many, { transcode: { allowed: true } });

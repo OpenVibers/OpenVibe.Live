@@ -139,6 +139,9 @@ function pathFor(part, output, { transcode } = {}) {
             }
         }
         if (!mayTranscode(transcode, gone)) return { ...base, path: null, reason: 'this server may not transcode to ' + gone.join(', ') };
+        // The container the output names has to be one this server may make, the same as on the container-only path:
+        // a codec that may be made is not a promise to make it in a container this server may not make.
+        if (to && !mayMakeContainer(transcode, to)) return { ...base, path: null, reason: 'this server may not make the ' + to + ' container' };
         return { ...base, path: 'transcode', reason: 'the codec does not fit: ' + gone.join(', ') };
     }
     if (!to || !from || to === from) return { ...base, path: 'passthrough', reason: 'the codec fits' };
