@@ -509,8 +509,9 @@ async function noteStreamMedia(streamId, { afterPublication } = {}) {
 const END_REASONS = new Set(['streamer', 'staff', 'broadcaster_left', 'ingest_ended', 'heartbeat_lost', 'dead_air']);
 
 async function endStream(streamId, reason = null, { atLastHeartbeat = false } = {}) {
-    return await getDb().tx(async () => {
-        const stream = await get('SELECT started_at, ended_at, is_live FROM streams WHERE id = ? FOR UPDATE', [streamId]);
+    let endedLive = null;   // the live -> ended transition, announced after the transaction (M7-PIP)
+    const result = await getDb().tx(async () => {
+        const stream = await get('SELECT started_at, ended_at, is_live, managed_stream_id FROM streams WHERE id = ? FOR UPDATE', [streamId]);
         if (!stream) return null;
         // The first reason given stays: a stream another path already ended keeps why it ended.
         const why = END_REASONS.has(reason) ? reason : null;
@@ -537,11 +538,16 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
                  WHERE id = ?`,
                 [why, deliberate, streamId]
             );
+        if (stream.is_live && !ended) endedLive = { id: streamId, managed_stream_id: stream.managed_stream_id };
         if (stream.is_live && !await get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NULL', [streamId])) {
             await fireStreamLifecycle('ended', streamId);
         }
         return result;
     });
+    // Viewers carrying this stream as a picture-in-picture draw its box away now (M7-PIP); a repeat end of an
+    // already-ended stream announces nothing (endedLive is only set on the transition above).
+    if (endedLive) { try { require('../streaming/live-events').emitStreamEnded(endedLive); } catch { /* the poll still settles it */ } }
+    return result;
 }
 
 /**

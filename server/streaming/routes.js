@@ -2243,6 +2243,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             let d = {};
             try { d = fields.pip_defaults ? JSON.parse(fields.pip_defaults) : {}; } catch { d = {}; }
             await db.setPipsForManagedStream(msId, fields.pip_source_msid ? [{ source_msid: fields.pip_source_msid, ...d }] : []);
+            try { require('./live-events').emitPipsChanged(msId); } catch { /* the poll still settles it */ }
         }
         const updated = await db.getManagedStreamById(msId);
         if (fields.content_labels) await db.setLiveStreamsContentLabels(msId, contentLabels.labelsOf(updated).labels);
@@ -2307,6 +2308,8 @@ router.put('/managed/:id/pips', requireAuth, async (req, res) => {
             p.source_msid = src;
         }
         await db.setPipsForManagedStream(ms.id, list);
+        // Open viewers of this slot re-read their picture-in-picture list now (M7-PIP), not on the next poll.
+        try { require('./live-events').emitPipsChanged(ms.id); } catch { /* the poll still settles it */ }
         res.json({ pips: await db.getPipsForManagedStream(ms.id), max: db.MAX_PIPS });
     } catch (err) {
         console.error('[PiP] Save error:', err.message);
@@ -2410,7 +2413,8 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const stream = Number.isFinite(id) ? await db.get('SELECT id, managed_stream_id, is_live FROM streams WHERE id = ?', [id]) : null;
     if (!stream) return res.status(404).json({ error: 'Stream not found' });
-    res.set('Cache-Control', 'public, max-age=15');
+    // Never cached (M7-PIP): a push-triggered re-read that lands on a 15 s shared cache shows yesterday's list.
+    res.set('Cache-Control', 'no-store');
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });
 

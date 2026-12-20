@@ -8,8 +8,11 @@
    deliberately does not reuse stream-player.js's machinery, which is written around module-level singletons.
 
    The server sends every PIP with the stream (`pip_overlays`: source slot, its live stream or null, the streamer's
-   default place and sound). Only live ones are drawn; every 30 s the list is asked for again
-   (GET /api/streams/:id/pips), so one that goes live appears and one that ends goes.
+   default place and sound). Only live ones are drawn. The list is asked for again every 30 s
+   (GET /api/streams/:id/pips) AND at once when the page's live feed pushes news (M7-PIP, 12-20:
+   `stream-live`/`stream-ended` for a source slot, `pips-changed` when the streamer edits the list on Go Live),
+   so a source that ends and comes back as a new stream, and a list the streamer adds to, removes from or moves
+   while you watch, reach the page in seconds — including when the slot had no PIPs at all when the page opened.
 
    Anywhere (owner, 2026-11-11: "move it anywhere … on top of shit … more solid feeling and more responsive"): the move,
    tuck, size, keys and kept place are openvibe-shared/ov-float.js now (it is the same code, lifted). This file keeps
@@ -493,6 +496,9 @@
     /** Draw the live PIPs of `pips` and drop the rest; a PIP whose source restarted (a new stream) reconnects in place. */
     function sync(pips) {
         if (!host) return;
+        // Every listed source slot, live or not (M7-PIP): the push handler matches a go-live/ended for a slot
+        // that is listed but offline — it has no box yet, so the overlays map alone would miss it.
+        host.sources = new Set((Array.isArray(pips) ? pips : []).map((p) => p && Number(p.source_msid)).filter((n) => Number.isFinite(n)));
         const live = (Array.isArray(pips) ? pips : []).filter((p) => p && p.live && p.stream_id && p.source_msid);
         const keep = new Set(live.map((p) => p.source_msid));
         for (const [key, o] of host.overlays) {
@@ -501,7 +507,12 @@
         live.forEach((pip) => {
             const cur = host.overlays.get(pip.source_msid);
             if (cur) {
-                if (cur.pip.stream_id !== pip.stream_id) { cur.pip = pip; cur.tries = 0; connect(cur); }
+                // The list under this box may have changed (Go Live edit): take its new title and defaults
+                // either way, and reconnect in place only when the source restarted as a new stream (M7-PIP).
+                const restarted = cur.pip.stream_id !== pip.stream_id;
+                cur.pip = pip;
+                paintTitle(cur);
+                if (restarted) { cur.tries = 0; connect(cur); }
                 else if (cur.state === 'offline' && !cur.retryTimer) connect(cur);
                 return;
             }
@@ -511,6 +522,24 @@
             watchFrames(o);
             connect(o);
         });
+    }
+
+    /** The label on an existing box (and its tooltip) after the streamer's list changed under it (M7-PIP). */
+    function paintTitle(o) {
+        const t = o.el && o.el.querySelector('.ov-pip-title');
+        if (!t) return;
+        const label = o.pip.title || 'Picture-in-picture';
+        const link = t.querySelector('a');
+        if (link) link.textContent = label;
+        else for (const n of t.childNodes) if (n.nodeType === 3 && n.textContent.trim()) { n.textContent = ` ${label}`; break; }
+        t.title = label;
+    }
+
+    /** Re-read the list now (debounced): the push feed says something changed, or the page came back visible. */
+    function pollNow() {
+        if (!host || document.hidden) return;
+        clearTimeout(host.pollTimer);
+        host.pollTimer = setTimeout(() => { if (host) poll(); }, 250);
     }
 
     async function poll() {
@@ -536,14 +565,30 @@
         if (!container || !stream || !stream.id) return;
         const pips = Array.isArray(stream.pip_overlays) ? stream.pip_overlays
             : (stream.pip_overlay ? [Object.assign({ source_msid: stream.pip_overlay.source_msid || 0 }, stream.pip_overlay)] : []);
-        if (!pips.length) return;   // a slot with no PIPs never polls
-        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null };
+        // Always watch, even with no PIPs yet (M7-PIP): a streamer can add the first one on Go Live while this
+        // page is open, and a page that never polls never learns. One small request a poll (instant on push).
+        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null };
         host = h;
-        await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
+        if (pips.length) await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
         if (host !== h) return;
         sync(pips);
         h.timer = setInterval(poll, POLL_MS);
-        h.onVis = () => { if (host === h && !document.hidden) for (const o of h.overlays.values()) if (o.retryLater) { o.retryLater = false; connect(o); } };
+        // The page's live feed (openvibe:stream-live and friends, forwarded by live-notify.js): our slot or any
+        // slot we carry went live or ended, or a carried slot's PiP list changed — re-read at once.
+        h.onPush = (e) => {
+            if (host !== h) return;
+            const mid = Number(e && e.detail && e.detail.managed_id);
+            if (!Number.isFinite(mid)) return;
+            if (mid === h.slot || h.overlays.has(mid) || (h.sources && h.sources.has(mid))) pollNow();
+        };
+        window.addEventListener('openvibe:stream-live', h.onPush);
+        window.addEventListener('openvibe:stream-ended', h.onPush);
+        window.addEventListener('openvibe:pips-changed', h.onPush);
+        h.onVis = () => {
+            if (host !== h || document.hidden) return;
+            for (const o of h.overlays.values()) if (o.retryLater) { o.retryLater = false; connect(o); }
+            pollNow();   // polls were skipped while hidden; catch up at once on return
+        };
         document.addEventListener('visibilitychange', h.onVis);
     }
 
@@ -551,7 +596,11 @@
         gen++;
         if (!host) return;
         clearInterval(host.timer);
+        clearTimeout(host.pollTimer);
         document.removeEventListener('visibilitychange', host.onVis);
+        window.removeEventListener('openvibe:stream-live', host.onPush);
+        window.removeEventListener('openvibe:stream-ended', host.onPush);
+        window.removeEventListener('openvibe:pips-changed', host.onPush);
         for (const o of host.overlays.values()) close(o, false);
         try { host.container.classList.remove('ov-pip-dock-hint'); } catch { /* */ }
         host = null;

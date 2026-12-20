@@ -99,6 +99,28 @@ function emitLive(stream, streamer, repeat, broadcastId = null) {
     });
 }
 
+/**
+ * A stream ended (M7-PIP, 12-20): viewers of OTHER streams that carry this one as a picture-in-picture must
+ * learn it now, not on their next 30 s poll — the poll then draws the box away, and when the slot goes live
+ * again `stream-live` (managed_id) brings it back. Ids only: nothing personal rides this feed.
+ */
+function emitStreamEnded(stream) {
+    const streamId = positiveId(stream && stream.id);
+    if (!streamId) return;
+    broadcast('stream-ended', {
+        stream_id: streamId,
+        managed_id: positiveId(stream && stream.managed_stream_id),
+        at: Date.now(),
+    });
+}
+
+/** A slot's picture-in-picture list changed on the Go Live page (M7-PIP): open viewers re-read their list now. */
+function emitPipsChanged(managedId) {
+    const id = positiveId(managedId);
+    if (!id) return;
+    broadcast('pips-changed', { managed_id: id, at: Date.now() });
+}
+
 async function startAnnounce(job) {
     const db = require('../db/database');
     let recovering = false, stream = null;
@@ -363,4 +385,4 @@ function closeAll() {
     clients.clear();
 }
 
-module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, postResumeCard, retryPendingResumeCards, start, closeAll, clientCount: () => clients.size };
+module.exports = { subscribe, broadcast, announceGoLive, emitStreamEnded, emitPipsChanged, postLiveLink, postResumeCard, retryPendingResumeCards, start, closeAll, clientCount: () => clients.size };
