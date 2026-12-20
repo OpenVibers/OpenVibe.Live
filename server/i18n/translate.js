@@ -205,9 +205,29 @@ async function translateChatMessage(message, channelUserId) {
     return text ? { from, to, text } : null;
 }
 
+// Failed/cold batches: overlapping callers share one model job and a failed batch pauses retries briefly. The
+// deadline for a live-caption render is enforced by the caller (server/ai/live-captions.js), while the job still
+// fills the per-line cache for the next poll. Both maps are bounded.
+const BATCH_RETRY_MS = 5000;
+const _batchInflight = new Map();
+const _batchFailedAt = new Map();
+function _batchKey(to, context, entries) {
+    const lines = entries.map((n) => `${n.from}\u0000${n.t}`).sort();
+    return crypto.createHash('sha1').update(JSON.stringify([to, context, lines])).digest('hex');
+}
+function _noteBatchFailure(key, failed) {
+    if (failed) {
+        _batchFailedAt.set(key, Date.now());
+        if (_batchFailedAt.size > 500) _batchFailedAt.delete(_batchFailedAt.keys().next().value);
+    } else {
+        _batchFailedAt.delete(key);
+    }
+}
+
 /**
  * Translate an array of speech lines (one LLM call), returning an array aligned to the
- * input (null where a line could not be translated).
+ * input (null where a line could not be translated). A drifted multiline answer fails the
+ * batch instead of fanning out into one serial model call per line.
  */
 async function translateLines(lines, { from, to = 'en', context = 'speech' } = {}) {
     const src = (lines || []).map(l => String(l || '').trim());
@@ -219,49 +239,85 @@ async function translateLines(lines, { from, to = 'en', context = 'speech' } = {
     if (!t) return out;
     const parts = t.split('\n').map(x => x.trim()).filter(Boolean);
     if (parts.length === idx.length) { idx.forEach((i, k) => { out[i] = parts[k]; }); return out; }
-    // Line count drifted — fall back to one call per line (bounded).
-    for (const i of idx.slice(0, 8)) out[i] = await translate(src[i], { from, to, context });
     return out;
 }
 
 /**
  * Many chat lines to one language, for a viewer (the batch endpoint behind auto-translate). Each line is checked
  * before any model call: nothing to translate → null; already in `to` → { same: true }; cached → the cached text.
- * What is left goes to the model in ONE call (translateLines), and each line is cached on its own, so the next
- * viewer asking for the same line costs nothing.
+ * `froms` may supply known source languages per line (stored speech rows), so a short line the detector cannot
+ * place still reaches translation. What is left goes to the model in grouped calls (translateLines), overlapping
+ * callers of the same work share one job, failed jobs cool down, and each line is cached on its own.
  * @returns {Promise<Array<{from:string,text:string}|{same:true,from:string}|null>>} aligned to `texts`
  */
-async function translateMany(texts, { to = 'en', context = 'chat' } = {}) {
-    const out = texts.map(() => null);
+async function translateMany(texts, { to = 'en', context = 'chat', froms = null } = {}) {
+    const list = Array.isArray(texts) ? texts : [];
+    const out = list.map(() => null);
     const need = [];
-    for (const [i, t] of texts.entries()) {
-        if (!translatable(t)) continue;
-        const d = OVLang.detect(t);
-        if (!d.lang) continue;   // slang, emote names, one short word: no language to translate from, no call
-        const from = d.confidence >= 0.6 ? d.lang : 'auto';
+    for (let i = 0; i < list.length; i++) {
+        const raw = list[i];
+        if (!translatable(raw)) continue;
+        const t = String(raw || '').trim();
+        let from = null;
+        if (Array.isArray(froms) && typeof froms[i] === 'string') {
+            const known = froms[i].trim().toLowerCase();
+            if (known && known !== 'auto' && ALLOWED.has(known)) from = known;
+        }
+        if (!from) {
+            const d = OVLang.detect(t);
+            if (!d.lang) continue;   // slang, emote names, one short word: no language to translate from, no call
+            from = d.confidence >= 0.6 ? d.lang : 'auto';
+        }
         if (from === to) { out[i] = { same: true, from }; continue; }
         const hit = await cached(t, from, to);
         if (hit !== undefined) { out[i] = hit ? { from, text: hit } : { same: true, from }; continue; }
         need.push({ i, t, from });
     }
     if (!need.length || !await available()) return out;
-    // One model call per group whose joined text stays under the translate() input cap (1200 chars): a busy chat's
-    // batch of 20 lines used to exceed it, and the whole batch came back untranslated.
-    const groups = [];
-    let cur = [], len = 0;
-    for (const n of need) {
-        const l = n.t.length + 1;
-        if (cur.length && len + l > 1000) { groups.push(cur); cur = []; len = 0; }
-        cur.push(n); len += l;
+    const key = _batchKey(to, context, need);
+    const failedAt = _batchFailedAt.get(key);
+    if (failedAt && Date.now() - failedAt < BATCH_RETRY_MS) return out;
+    let job = _batchInflight.get(key);
+    if (!job) {
+        const run = async () => {
+            const results = new Map();
+            // One model call per group whose joined text stays under the translate() input cap (1200 chars).
+            const groups = [];
+            let cur = [], len = 0;
+            for (const n of need) {
+                const l = n.t.length + 1;
+                if (cur.length && len + l > 1000) { groups.push(cur); cur = []; len = 0; }
+                cur.push(n); len += l;
+            }
+            if (cur.length) groups.push(cur);
+            for (const g of groups) {
+                const distinctFrom = new Set(g.map((n) => n.from));
+                const from = distinctFrom.size === 1 ? [...distinctFrom][0] : 'auto';
+                let lines = [];
+                try { lines = await translateLines(g.map((n) => n.t), { from, to, context }); } catch { lines = []; }
+                for (const [k, n] of g.entries()) {
+                    if (!lines[k]) continue;
+                    await remember(n.t, n.from, to, lines[k]);
+                    results.set(`${n.from}\u0000${n.t}`, { from: n.from, text: lines[k] });
+                }
+            }
+            return results;
+        };
+        job = run().then((results) => {
+            _noteBatchFailure(key, results.size === 0);
+            return results;
+        }).catch(() => {
+            _noteBatchFailure(key, true);
+            return new Map();
+        }).finally(() => {
+            if (_batchInflight.get(key) === job) _batchInflight.delete(key);
+        });
+        _batchInflight.set(key, job);
     }
-    if (cur.length) groups.push(cur);
-    for (const g of groups) {
-        const lines = await translateLines(g.map((n) => n.t), { from: 'auto', to, context });
-        for (const [k, n] of g.entries()) {
-            if (!lines[k]) continue;
-            out[n.i] = { from: n.from, text: lines[k] };
-            await remember(n.t, n.from, to, lines[k]);
-        }
+    const results = await job;
+    for (const n of need) {
+        const got = results.get(`${n.from}\u0000${n.t}`);
+        if (got) out[n.i] = { from: n.from, text: got.text };
     }
     return out;
 }

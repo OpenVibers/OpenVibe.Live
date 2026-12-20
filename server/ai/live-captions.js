@@ -28,11 +28,14 @@ function normalizeTarget(raw, i18n) {
     return { target: code };
 }
 
-async function localizeLines(lines, to, { i18n } = {}) {
+const DEFAULT_DEADLINE_MS = Math.max(50, Math.min(10_000, Number(process.env.LIVE_CAPTION_DEADLINE_MS) || 1000));
+
+async function localizeLines(lines, to, { i18n, deadlineMs = DEFAULT_DEADLINE_MS } = {}) {
     const list = Array.isArray(lines) ? lines : [];
     if (!to) return list;
     const out = list.map((l) => ({ ...l }));
     const pending = [];
+    const pendingLangs = [];
     for (let i = 0; i < out.length; i++) {
         const l = out[i];
         if (!l || typeof l.text !== 'string') continue;
@@ -40,14 +43,27 @@ async function localizeLines(lines, to, { i18n } = {}) {
         if (lang === to) { l.text_to = l.text; continue; }
         if (to === 'en' && typeof l.text_en === 'string' && l.text_en.trim()) { l.text_to = l.text_en; continue; }
         pending.push(i);
+        pendingLangs.push(lang);
     }
     if (!pending.length) return out;
     let translated = null;
-    try {
-        if (i18n && typeof i18n.translateMany === 'function') {
-            translated = await i18n.translateMany(pending.map((i) => out[i].text), { to, context: 'speech' });
+    if (i18n && typeof i18n.translateMany === 'function') {
+        const work = Promise.resolve().then(() => i18n.translateMany(pending.map((i) => out[i].text), {
+            to, context: 'speech', froms: pendingLangs,
+        })).catch(() => null);
+        const limit = Number(deadlineMs);
+        if (Number.isFinite(limit) && limit > 0) {
+            let timer = null;
+            const timeout = new Promise((resolve) => {
+                timer = setTimeout(() => resolve(null), limit);
+                if (timer && timer.unref) timer.unref();
+            });
+            translated = await Promise.race([work, timeout]);
+            if (timer) clearTimeout(timer);
+        } else {
+            translated = await work;
         }
-    } catch { translated = null; }
+    }
     for (let k = 0; k < pending.length; k++) {
         const l = out[pending[k]];
         const t = translated && translated[k];
@@ -59,4 +75,4 @@ async function localizeLines(lines, to, { i18n } = {}) {
     return out;
 }
 
-module.exports = { supportedLanguages, normalizeTarget, localizeLines };
+module.exports = { supportedLanguages, normalizeTarget, localizeLines, DEFAULT_DEADLINE_MS };

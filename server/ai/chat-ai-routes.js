@@ -217,12 +217,14 @@ router.get('/live-captions/:username', async (req, res) => {
         const rows = (live && available) ? (await db.getTimelineSpeechSince(live.id, after, 40)).map(l => ({
             id: l.id, t: l.start_sec, text: l.text, text_en: l.text_en || null, lang: l.lang || 'en', at: l.created_at,
         })) : [];
-        const lines = wanted.target ? await liveCaptions.localizeLines(rows, wanted.target, { i18n }) : rows;
+        // An implicit HEAD is still a read-only header probe: never start model translation for it.
+        const target = req.method === 'HEAD' ? null : wanted.target;
+        const lines = target ? await liveCaptions.localizeLines(rows, target, { i18n }) : rows;
         res.set('Cache-Control', 'no-store');
         res.json({
             language: { code, name: i18n.langName(code), flag: i18n.langFlag(code) },
             languages: liveCaptions.supportedLanguages(i18n),
-            ...(wanted.target ? { target: { code: wanted.target, name: i18n.langName(wanted.target), flag: i18n.langFlag(wanted.target) } } : {}),
+            ...(target ? { target: { code: target, name: i18n.langName(target), flag: i18n.langFlag(target) } } : {}),
             available, live: !!live, stream_id: live ? live.id : null, lines,
         });
     } catch (err) {
