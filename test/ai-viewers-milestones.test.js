@@ -185,9 +185,11 @@ const M = require('../server/ai/viewers/milestones');
     assert.strictEqual(bc.speech(100, 124_999), null, 'old-part speech before new started_at is rejected');
     assert.strictEqual(bc.speech(101, 124_999), null, 'new-part speech before started_at is rejected');
     assert.strictEqual(bc.snapshot(101).lastSpeechAt, null, 'rejected old-part speech leaves the new session clock empty');
+    assert.strictEqual(bc.speech(100, 136_000), null, 'retired/old part speech is rejected even while its broadcast is live');
+    assert.strictEqual(bc.snapshot(101).lastSpeechAt, null, 'old-part speech does not seed the current capture part clock');
     assert.strictEqual(bc.speech(101, 126_000), null, 'new session speech baseline is quiet');
-    ev = bc.speech(100, 136_000);
-    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [101, 136_000, 'speaking again after 10s of silence'], 'prior stream id speech resolves the shared state');
+    ev = bc.speech(101, 136_000);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [101, 136_000, 'speaking again after 10s of silence'], 'current capture part speech emits the gap cue');
     bcClock = 140_000;
     assert.strictEqual(bc.observe({ id: 101, is_live: 0, title: 'Broadcast', broadcast_id: 555 }), null);
     bcClock = 141_000;
@@ -356,6 +358,347 @@ const M = require('../server/ai/viewers/milestones');
     titleClock = 710_000;
     ev = titles.observe({ id: 950, is_live: 1, title: 'Line\nBreak\tTitle' });
     assert.strictEqual(ev.text, 'new title: "Line Break Title"', 'title whitespace and control characters are collapsed');
+
+    // Known root, late root learned after Go Live, provisional/self root reconciled to an older root, and late root
+    // learned on a new part id: one state, one Go Live, preserving title/speech until a new capture part resets it.
+    let rootClock = 800_000;
+    const roots = M.createMilestoneTracker({ now: () => rootClock, silenceMs: 5_000 });
+    ev = roots.observe({ id: 1101, is_live: 1, title: 'Known root', broadcast_id: 1100, started_at: 800_000, published: true });
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [1101, 800_000, 'stream went live'], 'known root first live emits once');
+    rootClock = 800_500;
+    assert.strictEqual(roots.observe({ id: 1102, is_live: 1, title: 'Known root', broadcast_id: 1100, started_at: 800_500, published: true }), null, 'known root new part does not repeat Go Live');
+    assert.strictEqual(roots.snapshot(1101).live, true);
+    assert.strictEqual(roots.snapshot(1102).live, true);
+
+    rootClock = 810_000;
+    const lateRoot = M.createMilestoneTracker({ now: () => rootClock, silenceMs: 5_000 });
+    ev = lateRoot.observe({ id: 1201, is_live: 1, title: 'Late root', started_at: 810_000 });
+    assert.strictEqual(ev.text, 'stream went live');
+    assert.strictEqual(lateRoot.speech(1201, 810_500), null, 'speech baseline before root is learned');
+    rootClock = 811_000;
+    assert.strictEqual(lateRoot.observe({ id: 1201, is_live: 1, title: 'Late root', broadcast_id: 1200, started_at: 810_000 }), null, 'late root after Go Live does not repeat Go Live');
+    assert.strictEqual(lateRoot.snapshot(1201).live, true);
+    assert.strictEqual(lateRoot.snapshot(1200).live, true, 'root alias resolves the same broadcast state');
+    ev = lateRoot.speech({ id: 1201, broadcast_id: 1200 }, 820_500);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [1201, 820_500, 'speaking again after 10s of silence'], 'root reconciliation preserves the speech session boundary');
+
+    rootClock = 830_000;
+    const provisional = M.createMilestoneTracker({ now: () => rootClock, silenceMs: 5_000 });
+    ev = provisional.observe({ id: 1301, is_live: 1, title: 'Provisional', broadcast_id: 1301, started_at: 830_000 });
+    assert.strictEqual(ev.text, 'stream went live');
+    rootClock = 830_500;
+    assert.strictEqual(provisional.observe({ id: 1301, is_live: 1, title: 'Provisional', broadcast_id: 1300, started_at: 830_000 }), null, 'provisional/self root reconciled to an older root does not emit Go Live twice');
+    assert.strictEqual(provisional.snapshot(1301).live, true);
+    assert.strictEqual(provisional.snapshot(1300).live, true, 'older root alias resolves the reconciled state');
+    rootClock = 831_000;
+    assert.strictEqual(provisional.observe({ id: 1302, is_live: 1, title: 'Provisional', broadcast_id: 1300, started_at: 831_000 }), null, 'new part on the reconciled root is the same broadcast');
+    assert.strictEqual(provisional.snapshot(1302).live, true);
+    assert.strictEqual(provisional.speech(1301, 835_000), null, 'retired part speech rejected after new part on reconciled root');
+    assert.strictEqual(provisional.speech({ id: 1302, broadcast_id: 1300 }, 831_500), null, 'new part speech baseline');
+    ev = provisional.speech({ id: 1302, broadcast_id: 1300 }, 841_500);
+    assert.strictEqual(ev.text, 'speaking again after 10s of silence');
+
+    rootClock = 840_000;
+    const latePart = M.createMilestoneTracker({ now: () => rootClock, silenceMs: 5_000 });
+    ev = latePart.observe({ id: 1401, is_live: 1, title: 'Late part', started_at: 840_000 });
+    assert.strictEqual(ev.text, 'stream went live');
+    assert.strictEqual(latePart.speech(1401, 840_500), null);
+    rootClock = 840_200;
+    assert.strictEqual(latePart.observe({ id: 1402, is_live: 1, title: 'Late part', broadcast_id: 1401, started_at: 840_200 }), null, 'late root learned with a new part id does not repeat Go Live');
+    assert.strictEqual(latePart.snapshot(1402).live, true);
+    assert.strictEqual(latePart.snapshot(1402).lastSpeechAt, null, 'new capture part resets the speech session');
+    assert.strictEqual(latePart.speech(1401, 845_000), null, 'old part speech rejected after late root with new part');
+    assert.strictEqual(latePart.speech(1402, 840_100), null, 'new part rejects speech before its started_at');
+    assert.strictEqual(latePart.speech(1402, 840_200), null, 'new part speech at boundary is baseline');
+    ev = latePart.speech({ id: 1402, broadcast_id: 1401 }, 855_200);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [1402, 855_200, 'speaking again after 15s of silence'], 'new part gap after late root works');
+
+    // Cross-broadcast order: a distinct new broadcast after the old ends emits fresh Go Live; stale old broadcast
+    // snapshots and speech cannot rebind, rewind or seed the active broadcast.
+    let crossClock = 860_000;
+    const cross = M.createMilestoneTracker({ now: () => crossClock, silenceMs: 5_000 });
+    ev = cross.observe({ id: 1700, is_live: 1, title: 'Old broadcast', broadcast_id: 1700, started_at: 860_000 });
+    assert.strictEqual(ev.text, 'stream went live');
+    assert.strictEqual(cross.speech(1700, 861_000), null);
+    crossClock = 862_000;
+    assert.strictEqual(cross.observe({ id: 1700, is_live: 0, title: 'Old broadcast', broadcast_id: 1700 }), null, 'old broadcast going offline is quiet');
+    crossClock = 863_000;
+    ev = cross.observe({ id: 1700, is_live: 1, title: 'New broadcast', broadcast_id: 1701, started_at: 863_000 });
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [1700, 863_000, 'stream went live'], 'new distinct broadcast after old ends emits fresh Go Live');
+    assert.strictEqual(cross.snapshot(1700).lastSpeechAt, null);
+    assert.strictEqual(cross.speech({ id: 1700, broadcast_id: 1700 }, 866_000), null, 'old broadcast speech after relive is rejected');
+    assert.strictEqual(cross.speech({ broadcast_id: 1700 }, 866_000), null, 'old broadcast-only speech after relive is rejected');
+    assert.strictEqual(cross.snapshot(1700).lastSpeechAt, null, 'old broadcast speech cannot seed the new broadcast');
+    crossClock = 870_000;
+    const beforeStaleCross = cross.snapshot(1700);
+    assert.strictEqual(cross.observe({ id: 1700, is_live: 0, title: 'Old stale title', broadcast_id: 1700 }), null, 'stale old broadcast snapshot after new broadcast is rejected');
+    assert.deepStrictEqual(cross.snapshot(1700), beforeStaleCross, 'stale old broadcast snapshot does not rebind or rewind the active broadcast');
+    assert.strictEqual(cross.speech(1700, 870_000), null, 'new broadcast current part speech baseline');
+    ev = cross.speech(1700, 890_000);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [1700, 890_000, 'speaking again after 20s of silence'], 'new broadcast current part speech gap works');
+
+    // Stale parts: an old part snapshot/title/teardown cannot rebind the current capture part, emit a title edit or
+    // tear down the newer active part even with a later wall timestamp; retired part speech is rejected.
+    let partClock = 900_000;
+    const parts = M.createMilestoneTracker({ now: () => partClock, silenceMs: 5_000 });
+    ev = parts.observe({ id: 1901, is_live: 1, title: 'Part one', broadcast_id: 1900, started_at: 900_000 });
+    assert.strictEqual(ev.text, 'stream went live');
+    partClock = 900_500;
+    assert.strictEqual(parts.observe({ id: 1902, is_live: 1, title: 'Part one', broadcast_id: 1900, started_at: 900_500 }), null, 'new part of the same broadcast is quiet');
+    assert.deepStrictEqual([parts.snapshot(1902).live, parts.snapshot(1902).title], [true, 'Part one']);
+    assert.deepStrictEqual(parts.snapshot(1901), parts.snapshot(1902), 'old part id aliases current broadcast state');
+    const currentPart = parts.snapshot(1902);
+    partClock = 910_000;
+    assert.strictEqual(parts.observe({ id: 1901, is_live: 1, title: 'Old stale title', broadcast_id: 1900, started_at: 900_000 }, { at: 910_000 }), null, 'stale old part snapshot with a later wall timestamp is rejected');
+    assert.deepStrictEqual(parts.snapshot(1902), currentPart, 'stale old part snapshot does not rebind current part, title or timestamps');
+    partClock = 911_000;
+    assert.strictEqual(parts.observe({ id: 1901, is_live: 0, title: 'Old part offline', broadcast_id: 1900, started_at: 900_000 }, { at: 911_000 }), null, 'old part teardown after new part live is rejected');
+    assert.deepStrictEqual(parts.snapshot(1902), currentPart, 'old part offline snapshot cannot tear down the newer active part');
+    partClock = 912_000;
+    assert.strictEqual(parts.observe({ id: 1901, is_live: 1, title: 'Earlier stale', broadcast_id: 1900, started_at: 900_000 }, { at: 900_400 }), null, 'stale old part older than current part state is rejected');
+    assert.deepStrictEqual(parts.snapshot(1902), currentPart);
+    assert.strictEqual(parts.speech({ id: 1901, broadcast_id: 1900 }, 915_000), null, 'retired part speech object rejected');
+    assert.strictEqual(parts.speech(1901, 915_000), null, 'retired part speech by id rejected');
+    assert.strictEqual(parts.snapshot(1902).lastSpeechAt, null, 'retired part speech leaves active clock empty');
+    assert.strictEqual(parts.speech(1902, 900_499), null, 'current part speech before new started_at rejected');
+    assert.strictEqual(parts.speech(1902, 910_000), null, 'current part speech baseline');
+    ev = parts.speech({ id: 1902, broadcast_id: 1900 }, 930_000);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [1902, 930_000, 'speaking again after 20s of silence']);
+    partClock = 931_000;
+    assert.strictEqual(parts.observe({ id: 1902, is_live: 0, title: 'Part one', broadcast_id: 1900 }), null);
+    assert.strictEqual(parts.snapshot(1902).live, false);
+    assert.strictEqual(parts.snapshot(1902).lastSpeechAt, null);
+
+    // Forget semantics: forgetting an old part alias leaves the active broadcast live/title/speech intact; forgetting
+    // the current part tears down the broadcast state and all aliases; cross-broadcast forget is isolated.
+    let forgetClock = 950_000;
+    const forgotten = M.createMilestoneTracker({ now: () => forgetClock, silenceMs: 5_000 });
+    forgotten.observe({ id: 2001, is_live: 1, title: 'Forget title', broadcast_id: 2000, started_at: 950_000 });
+    forgetClock = 950_500;
+    assert.strictEqual(forgotten.observe({ id: 2002, is_live: 1, title: 'Forget title', broadcast_id: 2000, started_at: 950_500 }), null);
+    assert.strictEqual(forgotten.speech(2002, 951_000), null);
+    forgotten.forget(2001);
+    assert.strictEqual(forgotten.snapshot(2001), null, 'forgotten old part alias is detached');
+    assert.deepStrictEqual(forgotten.snapshot(2002), { live: true, title: 'Forget title', lastSpeechAt: 951_000, at: 951_000 }, 'forgetting an old part keeps active broadcast live/title/speech');
+    assert.strictEqual(forgotten.size(), 1);
+    assert.strictEqual(forgotten.observe({ id: 2001, is_live: 0, title: 'Stale after forget', broadcast_id: 2000, started_at: 950_000 }, { at: 960_000 }), null, 'stale forgotten old part snapshot is still rejected');
+    assert.deepStrictEqual(forgotten.snapshot(2002), { live: true, title: 'Forget title', lastSpeechAt: 951_000, at: 951_000 });
+    ev = forgotten.speech(2002, 971_000);
+    assert.strictEqual(ev.text, 'speaking again after 20s of silence', 'active speech still works after forgetting old part');
+    forgotten.forget(2002);
+    assert.strictEqual(forgotten.snapshot(2002), null, 'forgetting current part clears state');
+    assert.strictEqual(forgotten.snapshot(2000), null, 'forgetting current part clears broadcast alias');
+    assert.strictEqual(forgotten.snapshot(2001), null);
+    assert.strictEqual(forgotten.size(), 0);
+    assert.strictEqual(forgotten.speech(2002, 980_000), null, 'forgotten state rejects speech');
+    forgetClock = 990_000;
+    ev = forgotten.observe({ id: 2002, is_live: 1, title: 'Forget title', broadcast_id: 2000, started_at: 990_000 });
+    assert.deepStrictEqual([ev.at, ev.text], [990_000, 'stream went live'], 'observing again after forgetting current part is a fresh Go Live');
+
+    let crossForgetClock = 995_000;
+    const crossForget = M.createMilestoneTracker({ now: () => crossForgetClock, silenceMs: 5_000 });
+    crossForget.observe({ id: 2101, is_live: 1, title: 'Old fg', broadcast_id: 2100, started_at: 995_000 });
+    crossForget.observe({ id: 2201, is_live: 1, title: 'New fg', broadcast_id: 2200, started_at: 995_000 });
+    assert.strictEqual(crossForget.speech(2201, 996_000), null);
+    crossForget.forget(2101);
+    assert.strictEqual(crossForget.snapshot(2101), null);
+    assert.strictEqual(crossForget.snapshot(2100), null, 'old broadcast alias cleared with its active part');
+    assert.deepStrictEqual(crossForget.snapshot(2201), { live: true, title: 'New fg', lastSpeechAt: 996_000, at: 996_000 }, 'cross-broadcast forget leaves the other active broadcast intact');
+    crossForget.forget(2100);
+    assert.strictEqual(crossForget.snapshot(2201).live, true);
+    crossForget.forget(2201);
+    assert.strictEqual(crossForget.snapshot(2201), null);
+    assert.strictEqual(crossForget.snapshot(2200), null);
+    assert.strictEqual(crossForget.size(), 0);
+
+    // Reservations versus real publication: unpublished Go Live reservation rows (is_live=1 but pending) are ignored
+    // and create no state; confirmed publication emits Go Live once; a pending replay cannot rewind state.
+    let pubClock = 1_000_000;
+    const pub = M.createMilestoneTracker({ now: () => pubClock, silenceMs: 10_000 });
+    const pendingShapes = [
+        { id: 5001, is_live: 1, title: 'Reserved', broadcast_id: 5000, started_at: 990_000, reservation_pending: true },
+        { id: 5001, is_live: 1, title: 'Reserved', broadcast_id: 5000, reservation_pending: 1 },
+        { id: 5001, is_live: 1, title: 'Reserved', published: false },
+        { id: 5001, is_live: 1, title: 'Reserved', published: 0 },
+        { id: 5001, is_live: 1, title: 'Reserved', published_at: null },
+        { id: 5001, is_live: 1, title: 'Reserved', openre: { reservation_pending: true } },
+        { id: 5001, is_live: 1, title: 'Reserved', openre: { reservation: true } },
+        { id: 5001, is_live: 1, title: 'Reserved', openre: 'pending' },
+        { id: 5001, is_live: 1, title: 'Reserved', openre: true },
+    ];
+    for (const snapshot of pendingShapes) {
+        pubClock += 100;
+        assert.strictEqual(pub.observe(snapshot), null, 'unpublished Go Live reservation snapshot is ignored');
+    }
+    assert.strictEqual(pub.snapshot(5001), null);
+    assert.strictEqual(pub.snapshot(5000), null);
+    assert.strictEqual(pub.size(), 0, 'ignored reservations create no milestone state');
+    pubClock = 1_002_000;
+    ev = pub.observe({ id: 5001, is_live: 1, title: 'Reserved', broadcast_id: 5000, started_at: 990_000, published: true, reservation_pending: false });
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [5001, 1_002_000, 'stream went live'], 'confirmed publication emits Go Live once');
+    pubClock = 1_002_100;
+    assert.strictEqual(pub.observe({ id: 5001, is_live: 1, title: 'Reserved', broadcast_id: 5000, started_at: 990_000, published: true, reservation_pending: false }), null, 'published duplicate is quiet');
+    const beforePendingReplay = pub.snapshot(5001);
+    pubClock = 1_002_200;
+    assert.strictEqual(pub.observe({ id: 5001, is_live: 0, title: 'Reservation stale', broadcast_id: 5000, reservation_pending: true }), null, 'stale pending reservation snapshot after publication is ignored');
+    assert.deepStrictEqual(pub.snapshot(5001), beforePendingReplay, 'pending snapshot after publication cannot rewind or tear down state');
+    pubClock = 1_002_300;
+    ev = pub.observe({ id: 5002, is_live: 1, title: 'Openre live', broadcast_id: 5002, started_at: 1_002_300, openre: { published: true, reservation_pending: false } });
+    assert.strictEqual(ev.text, 'stream went live', 'openre published proof emits once');
+
+    // Native reservation started_at adjustment: pending reservation with the old start is ignored, publication emits
+    // once using the adjusted media start, and a stale pre-adjustment snapshot cannot duplicate or rewind.
+    let nativePubClock = 1_010_000;
+    const nativePub = M.createMilestoneTracker({ now: () => nativePubClock, silenceMs: 5_000 });
+    assert.strictEqual(nativePub.observe({
+        id: 5101, is_live: 1, title: 'Native reserved', broadcast_id: 5100,
+        started_at: '2026-03-01 00:00:00', reservation_pending: true,
+    }), null, 'pending native reservation with reservation start time is ignored');
+    nativePubClock = 1_010_500;
+    ev = nativePub.observe({
+        id: 5101, is_live: 1, title: 'Native reserved', broadcast_id: 5100,
+        started_at: '2026-03-01 00:05:00', published: true, reservation_pending: false,
+    });
+    assert.deepStrictEqual([ev.at, ev.text], [1_010_500, 'stream went live'], 'published native reservation emits once after started_at adjustment');
+    const adjustedStart = Date.UTC(2026, 2, 1, 0, 5, 0);
+    assert.strictEqual(nativePub.speech(5101, adjustedStart - 1), null, 'speech before the adjusted media start is rejected');
+    assert.strictEqual(nativePub.snapshot(5101).lastSpeechAt, null);
+    nativePubClock = 1_010_600;
+    assert.strictEqual(nativePub.observe({
+        id: 5101, is_live: 1, title: 'Native reserved', broadcast_id: 5100,
+        started_at: '2026-03-01 00:00:00', published: true, reservation_pending: false,
+    }), null, 'stale pre-adjustment started_at snapshot does not duplicate Go Live');
+    assert.strictEqual(nativePub.speech(5101, adjustedStart - 1), null, 'stale snapshot does not rewind the adjusted session boundary');
+    assert.strictEqual(nativePub.speech(5101, adjustedStart), null, 'adjusted session start speech baseline');
+    ev = nativePub.speech(5101, adjustedStart + 20_000);
+    assert.deepStrictEqual([ev.at, ev.text], [adjustedStart + 20_000, 'speaking again after 20s of silence'], 'speech after adjusted start works');
+
+    // Known/late roots after publication, reserved resume after teardown, and a new broadcast after teardown.
+    let pubRootClock = 1_020_000;
+    const pubRoot = M.createMilestoneTracker({ now: () => pubRootClock, silenceMs: 5_000 });
+    ev = pubRoot.observe({ id: 5201, is_live: 1, title: 'Pub late', started_at: 1_020_000, published: true });
+    assert.strictEqual(ev.text, 'stream went live');
+    assert.strictEqual(pubRoot.speech(5201, 1_020_500), null);
+    pubRootClock = 1_021_000;
+    assert.strictEqual(pubRoot.observe({ id: 5201, is_live: 1, title: 'Pub late', broadcast_id: 5200, started_at: 1_020_000, published: true }), null, 'late root after publication does not repeat Go Live');
+    ev = pubRoot.speech({ id: 5201, broadcast_id: 5200 }, 1_030_500);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [5201, 1_030_500, 'speaking again after 10s of silence']);
+    pubRootClock = 1_040_000;
+    assert.strictEqual(pubRoot.observe({ id: 5201, is_live: 0, title: 'Pub late', broadcast_id: 5200, published: true }), null, 'published broadcast teardown offline is quiet');
+    assert.strictEqual(pubRoot.snapshot(5201).live, false);
+    pubRootClock = 1_041_000;
+    assert.strictEqual(pubRoot.observe({ id: 5202, is_live: 1, title: 'Reserved resume', broadcast_id: 5200, started_at: 1_041_000, reservation_pending: true }), null, 'reserved next part is ignored before publication');
+    assert.strictEqual(pubRoot.snapshot(5202), null, 'pending next part is ignored and creates no state');
+    assert.strictEqual(pubRoot.snapshot(5201).live, false, 'pending next part does not revive the ended broadcast');
+    pubRootClock = 1_042_000;
+    assert.strictEqual(pubRoot.observe({ id: 5202, is_live: 1, title: 'Reserved resume', broadcast_id: 5200, started_at: 1_041_000, published: true, reservation_pending: false }), null, 'known root publication after teardown resumes without a second Go Live');
+    assert.strictEqual(pubRoot.snapshot(5202).live, true);
+    assert.strictEqual(pubRoot.snapshot(5202).lastSpeechAt, null, 'resumed published part starts a new speech session');
+    pubRootClock = 1_050_000;
+    assert.strictEqual(pubRoot.observe({ id: 5202, is_live: 0, title: 'Reserved resume', broadcast_id: 5200, published: true }), null);
+    pubRootClock = 1_051_000;
+    ev = pubRoot.observe({ id: 5203, is_live: 1, title: 'Brand new', broadcast_id: 5203, started_at: 1_051_000, published: true });
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [5203, 1_051_000, 'stream went live'], 'publication after teardown of a new distinct broadcast emits fresh Go Live');
+    pubRootClock = 1_052_000;
+    assert.strictEqual(pubRoot.observe({ id: 5202, is_live: 0, title: 'Stale old broadcast', broadcast_id: 5200, published: true }), null, 'stale old broadcast snapshot after a new published broadcast is rejected');
+    assert.strictEqual(pubRoot.snapshot(5203).live, true, 'stale old broadcast snapshot does not change active published broadcast');
+
+    let pubKnownClock = 1_060_000;
+    const pubKnown = M.createMilestoneTracker({ now: () => pubKnownClock, silenceMs: 5_000 });
+    assert.strictEqual(pubKnown.observe({ id: 5301, is_live: 1, title: 'Pub known', broadcast_id: 5300, started_at: 1_060_000, reservation_pending: true }), null);
+    pubKnownClock = 1_060_500;
+    ev = pubKnown.observe({ id: 5301, is_live: 1, title: 'Pub known', broadcast_id: 5300, started_at: 1_060_000, published: true, reservation_pending: false });
+    assert.strictEqual(ev.text, 'stream went live', 'known root published after pending reservation emits once');
+    pubKnownClock = 1_060_600;
+    assert.strictEqual(pubKnown.observe({ id: 5302, is_live: 1, title: 'Pub known', broadcast_id: 5300, started_at: 1_060_600, published: true }), null, 'known root new published part is quiet');
+
+    // Current capture part speech binding, relink updates, retired part rejection and broadcast-only speech.
+    let relinkClock = 1_100_000;
+    const relink = M.createMilestoneTracker({ now: () => relinkClock, silenceMs: 10_000 });
+    ev = relink.observe({ id: 6101, is_live: 1, title: 'Relink', started_at: 1_100_000 });
+    assert.strictEqual(ev.text, 'stream went live');
+    assert.strictEqual(relink.speech(6101, 1_101_000), null, 'current part speech baseline before relink');
+    relinkClock = 1_102_000;
+    assert.strictEqual(relink.observe({ id: 6101, is_live: 1, title: 'Relink', broadcast_id: 6100, started_at: 1_100_000 }), null, 'late root relink on current part is quiet');
+    ev = relink.speech({ id: 6101, broadcast_id: 6100 }, 1_121_000);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [6101, 1_121_000, 'speaking again after 20s of silence'], 'current part relink preserves the speech clock');
+    relinkClock = 1_122_000;
+    assert.strictEqual(relink.observe({ id: '6101', is_live: 1, title: 'Relink', broadcast_id: 6100, started_at: 1_100_000 }), null, 'same current part id in string form is not a new part');
+    assert.strictEqual(relink.snapshot(6101).lastSpeechAt, 1_121_000);
+    relinkClock = 1_122_500;
+    assert.strictEqual(relink.observe({ id: 6102, is_live: 1, title: 'Relink', broadcast_id: 6100, started_at: 1_122_500 }), null, 'part switch rebinds current capture part');
+    assert.strictEqual(relink.snapshot(6102).lastSpeechAt, null, 'part switch resets speech session');
+    assert.strictEqual(relink.speech(6101, 1_123_000), null, 'previous part speech after part switch is rejected');
+    assert.strictEqual(relink.speech({ id: 6101, broadcast_id: 6100 }, 1_130_000), null, 'previous part speech object after part switch is rejected');
+    assert.strictEqual(relink.speech({ id: 6102, broadcast_id: 6101 }, 1_123_000), null, 'speech with an unknown/mismatched broadcast id is rejected');
+    assert.strictEqual(relink.snapshot(6102).lastSpeechAt, null);
+    assert.strictEqual(relink.speech({ id: 6102, broadcast_id: 6100 }, 1_123_000), null, 'new current part speech baseline');
+    ev = relink.speech({ broadcast_id: 6100 }, 1_143_000);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [6102, 1_143_000, 'speaking again after 20s of silence'], 'broadcast-only speech resolves the unambiguous current capture part');
+    assert.strictEqual(relink.speech({ broadcast_id: 6100 }, 1_143_000), null, 'duplicate broadcast-only speech is quiet');
+
+    // UTC parsing: SQL naive UTC, ISO Z, ISO offsets and naive ISO all resolve to UTC without local timezone/DST
+    // drift; SQL/ISO mixed around UTC midnight and a month boundary agree with numeric speech timestamps.
+    const previousTz = process.env.TZ;
+    try {
+        process.env.TZ = 'America/Los_Angeles';
+        const utcStartMs = Date.UTC(2026, 2, 1, 0, 0, 0); // 2026-03-01T00:00:00Z
+        let utcClock = 1_200_000;
+        const utc = M.createMilestoneTracker({ now: () => utcClock, silenceMs: 30_000 });
+        ev = utc.observe({ id: 7001, is_live: 1, title: 'SQL UTC', broadcast_id: 7000, started_at: '2026-03-01 00:00:00' });
+        assert.strictEqual(ev.text, 'stream went live');
+        assert.strictEqual(utc.speech(7001, utcStartMs - 1), null, 'speech before SQL naive UTC started_at rejected under non-UTC TZ');
+        assert.strictEqual(utc.speech(7001, utcStartMs), null, 'speech at SQL naive UTC boundary accepted as UTC');
+        assert.strictEqual(utc.snapshot(7001).lastSpeechAt, utcStartMs);
+        utcClock = 1_200_500;
+        utc.observe({ id: 7002, is_live: 1, title: 'ISO Z', broadcast_id: 7002, started_at: '2026-03-01T00:00:00Z' });
+        assert.strictEqual(utc.speech(7002, utcStartMs - 1), null, 'speech before ISO Z boundary rejected');
+        assert.strictEqual(utc.snapshot(7002).lastSpeechAt, null);
+        assert.strictEqual(utc.speech(7002, utcStartMs), null, 'speech at ISO Z boundary accepted');
+        assert.strictEqual(utc.snapshot(7002).lastSpeechAt, utcStartMs);
+        utcClock = 1_201_000;
+        utc.observe({ id: 7003, is_live: 1, title: 'ISO plus', broadcast_id: 7003, started_at: '2026-03-01T01:00:00+01:00' });
+        assert.strictEqual(utc.speech(7003, utcStartMs - 1), null, 'speech before +01:00 boundary rejected');
+        assert.strictEqual(utc.snapshot(7003).lastSpeechAt, null);
+        assert.strictEqual(utc.speech(7003, utcStartMs), null, 'speech at +01:00 boundary accepted as UTC');
+        assert.strictEqual(utc.snapshot(7003).lastSpeechAt, utcStartMs);
+        utcClock = 1_201_500;
+        utc.observe({ id: 7004, is_live: 1, title: 'ISO minus', broadcast_id: 7004, started_at: '2026-02-28T19:00:00-05:00' });
+        assert.strictEqual(utc.speech(7004, utcStartMs - 1), null, 'speech before -05:00 boundary rejected');
+        assert.strictEqual(utc.snapshot(7004).lastSpeechAt, null);
+        assert.strictEqual(utc.speech(7004, utcStartMs), null, 'speech at -05:00 boundary accepted as UTC');
+        assert.strictEqual(utc.snapshot(7004).lastSpeechAt, utcStartMs);
+        utcClock = 1_202_000;
+        utc.observe({ id: 7005, is_live: 1, title: 'ISO naive', broadcast_id: 7005, started_at: '2026-03-01T00:00:00' });
+        assert.strictEqual(utc.speech(7005, utcStartMs - 1), null, 'speech before naive ISO started_at rejected under non-UTC TZ');
+        assert.strictEqual(utc.snapshot(7005).lastSpeechAt, null);
+        assert.strictEqual(utc.speech(7005, utcStartMs), null, 'naive ISO started_at is treated as UTC, not local time');
+        assert.strictEqual(utc.snapshot(7005).lastSpeechAt, utcStartMs);
+        utcClock = 1_202_500;
+        utc.observe({ id: 7006, is_live: 1, title: 'Created UTC', broadcast_id: 7006, created_at: '2026-03-01 00:00:00' });
+        assert.strictEqual(utc.speech(7006, utcStartMs - 1), null, 'created_at SQL naive UTC fallback rejects earlier speech');
+        assert.strictEqual(utc.snapshot(7006).lastSpeechAt, null);
+        assert.strictEqual(utc.speech(7006, utcStartMs), null, 'created_at SQL naive UTC fallback works');
+        assert.strictEqual(utc.snapshot(7006).lastSpeechAt, utcStartMs);
+        const monthStartIsoAt = Date.parse('2026-04-01T00:59:30+01:00'); // 2026-03-31T23:59:30Z
+        const monthBeforeMs = Date.parse('2026-03-31T18:59:29-05:00'); // 2026-03-31T23:59:29Z
+        let monthClock = 1_210_000;
+        const month = M.createMilestoneTracker({ now: () => monthClock, silenceMs: 30_000 });
+        ev = month.observe({ id: 7101, is_live: 1, title: 'Month boundary', broadcast_id: 7100, started_at: '2026-03-31 23:59:30' });
+        assert.strictEqual(ev.text, 'stream went live');
+        assert.strictEqual(month.speech(7101, monthBeforeMs), null, 'mixed SQL started_at rejects ISO-offset speech before UTC start across month boundary');
+        assert.strictEqual(month.snapshot(7101).lastSpeechAt, null);
+        assert.strictEqual(month.speech(7101, monthStartIsoAt), null, 'mixed SQL started_at accepts ISO-offset speech at UTC boundary');
+        assert.strictEqual(month.speech(7101, monthStartIsoAt + 10_000), null, 'ordinary speech inside threshold is quiet');
+        const monthCueAt = Date.parse('2026-04-01T00:00:15Z');
+        ev = month.speech(7101, monthCueAt);
+        assert.deepStrictEqual([ev.at, ev.text], [monthCueAt, 'speaking again after 35s of silence'], 'speech gap crossing UTC month boundary emits once');
+        assert.strictEqual(month.speech(7101, '2026-04-01T00:00:15Z'), null, 'ISO string speech at remains rejected (strict numeric speech timestamps)');
+        assert.strictEqual(month.snapshot(7101).lastSpeechAt, monthCueAt, 'rejected string timestamp leaves the speech clock unchanged');
+    } finally {
+        if (previousTz === undefined) delete process.env.TZ;
+        else process.env.TZ = previousTz;
+    }
 
     console.log('ai-viewers-milestones: going live, new title and long-silence-ending events are bounded and quiet otherwise');
 })().catch((e) => { console.error(e); process.exit(1); });
