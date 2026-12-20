@@ -376,7 +376,7 @@ async function check(name, fn) {
             'server/ai/ai-service.js': 'OpenVibe.AI (configured)',
             'server/ai/clip-evaluation.js': 'OpenVibe.Bench (configured LIVE_BENCH_URL): the AI\'s clip picks against people\'s, with Live\'s service token',
             'server/ai/llm.js': 'images are Live\'s own frames; a streamer\'s typed provider address (testProvider) goes through egress.postJson',
-            'server/ai/viewers/onscreen.js': 'OpenVibe.Vision local OCR (configured VISION_URL / OV_VISION_URL, loopback 5130 default): fixed /api/v1/ocr path, only Live\'s own captured frame data URL sent, no AI fallback and no caller-chosen URL',
+            'server/ai/viewers/onscreen.js': 'OpenVibe.Vision local OCR (configured VISION_URL / OV_VISION_URL, loopback 5130 default): fixed /api/v1/ocr path with retain:false non-retaining read, only Live\'s own captured frame data URL sent, no auth/cookie, no AI fallback and no caller-chosen URL',
             'server/chat/soundboard-service.js': '101soundboards (host allowlist; the audio download through safeLookup)',
             'server/chat/tts-engine.js': 'Google / AWS TTS (fixed hosts)',
             'server/meta/routes.js': 'GitHub API (fixed host)',
