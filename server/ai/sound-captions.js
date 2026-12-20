@@ -48,7 +48,7 @@ function tagOf(label) {
     return null;
 }
 
-function cues(events, { spanSec = 0 } = {}) {
+function cues(events, { spanSec = 0, bounds = null } = {}) {
     const list = (Array.isArray(events) ? events : []).filter((e) => e && Number.isFinite(Number(e.start_sec)));
     const rare = new Set(clipScore.rareSounds(list, spanSec).map((e) => String(e.label || '')));
     const raw = [];
@@ -65,19 +65,27 @@ function cues(events, { spanSec = 0 } = {}) {
         raw.push({ start, end, text: `[${t.tag}]` });
     }
     raw.sort((a, b) => a.start - b.start || a.text.localeCompare(b.text));
+    // Partition BEFORE merging (Live review): when the recorded parts are known, a cue merges
+    // only inside its own part — a matching cue in the previous part or the gap must not swallow
+    // the next part's opening. A cue starting outside every part stands alone; without bounds
+    // the merge is the stream-wide one it always was.
+    const parts = (Array.isArray(bounds) ? bounds : []).filter((b) => b && Number.isFinite(Number(b.start)) && Number.isFinite(Number(b.end)) && Number(b.end) > Number(b.start));
+    const partOf = (c) => parts.findIndex((b) => c.start >= Number(b.start) && c.start < Number(b.end));
     const out = [];
-    const last = new Map();   // tag → its latest cue, so a burst becomes one cue
-    for (const c of raw) {
-        const prev = last.get(c.text);
+    const last = new Map();   // part + tag → its latest cue, so a burst becomes one cue
+    raw.forEach((c, i) => {
+        const at = partOf(c);
+        const key = !parts.length ? c.text : (at >= 0 ? `part:${at}` : `gap:${i}`) + '|' + c.text;
+        const prev = last.get(key);
         if (prev && c.start - prev.end <= MERGE_GAP && c.text !== '[music]') {
             prev.end = Math.min(prev.start + MAX_LEN, Math.max(prev.end, c.end));
-            continue;
+            return;
         }
-        if (prev && c.text === '[music]' && c.start - prev.end <= MERGE_GAP) continue;
+        if (prev && c.text === '[music]' && c.start - prev.end <= MERGE_GAP) return;
         const cue = { start: c.start, end: Math.min(c.start + MAX_LEN, Math.max(c.start + MIN_LEN, c.end)), text: c.text };
         out.push(cue);
-        last.set(c.text, cue);
-    }
+        last.set(key, cue);
+    });
     // Preserve source time until Live assigns each cue to its recorded part.
     return out;
 }

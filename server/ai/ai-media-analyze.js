@@ -336,23 +336,51 @@ async function publishDescriptions(kind, item, lang, isCurrent = null) {
     try { mapped = await inVodTime(item, shaped, 'start', { round: false, mapping }); } catch { return 'retry'; }
     // Cap AFTER the recording filter: inVodTime already dropped gap/outside cues, so the
     // confidence cap spends only on events that will actually publish.
-    const evts = mapped
+    const capped = mapped
         .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
-        .slice(0, MAX_DESCRIPTION_EVENTS)
-        .sort((a, b) => Number(a.start) - Number(b.start))
-        .map((e) => ({ start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence }));
-    if (!evts.length) return 'skip';
-    const objectId = await resolveObjectId(kind, item);
-    if (!objectId) return 'retry';
-    const duration = playbackDuration(item) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
+        .slice(0, MAX_DESCRIPTION_EVENTS);
+    if (!capped.length) return 'skip';
     if (isCurrent && !await isCurrent()) return 'stale';
+    // Publish cue clock, duration and object TOGETHER (Live review): the joined track used to land
+    // on the first physical VOD — joined times and the joined length on part 1's object — and
+    // downstream rounding/padding moved its cues past what part 1 can play. A joined recording
+    // now publishes one slice per part: part-local clock, that part's exact duration, that
+    // part's object. Standalone keeps its single post, at the exact Media duration.
+    const posts = [];
+    if (mapping.parts) {
+        for (const pt of mapping.parts) {
+            const start = Number(pt.start_sec), dur = Number(pt.duration_sec);
+            const evts = capped
+                .filter((e) => Number(e.start) >= start && Number(e.start) < start + dur)
+                .sort((a, b) => Number(a.start) - Number(b.start))
+                .map((e) => ({ start_sec: Number(e.start) - start, end_sec: Number(e.end ?? e.start) - start, label: e.label, confidence: e.confidence }));
+            if (!evts.length) continue;
+            const objectId = await resolveObjectId(kind, Number(pt.vod_id) === Number(item.id) ? item : { id: pt.vod_id });
+            if (!objectId) return 'retry';
+            posts.push({ object_id: objectId, duration: dur, events: evts });
+        }
+        if (!posts.length) return 'skip';
+    } else {
+        const evts = capped
+            .sort((a, b) => Number(a.start) - Number(b.start))
+            .map((e) => ({ start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence }));
+        const objectId = await resolveObjectId(kind, item);
+        if (!objectId) return 'retry';
+        const duration = playbackDuration(item) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
+        posts.push({ object_id: objectId, duration, events: evts });
+    }
     // These cues come from Live's sound timeline, not from AI's verified file input.
-    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts }).catch(() => ({ status: 0 }));
-    const status = (r && r.status) || 0;
-    if (status === 200 || status === 201 || status === 202) return 'done';
-    if (status === 0 || status === 429 || status >= 500) return 'retry';
-    console.warn(`[AI media] ${kind} ${item.id}: descriptions registration refused (${status}); not retrying`);
-    return 'skip';
+    let outcome = 'done';
+    for (const post of posts) {
+        const r = await aiService.postAudioRoute('/v1/audio/descriptions', { ...post, lang }).catch(() => ({ status: 0 }));
+        const status = (r && r.status) || 0;
+        if (status === 0 || status === 429 || status >= 500) outcome = 'retry';
+        else if (status !== 200 && status !== 201 && status !== 202) {
+            console.warn(`[AI media] ${kind} ${item.id}: descriptions registration refused (${status}); not retrying`);
+            if (outcome === 'done') outcome = 'skip';
+        }
+    }
+    return outcome;
 }
 
 /** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:

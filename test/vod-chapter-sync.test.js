@@ -12,7 +12,7 @@
  * Pure mapping test (the mapping is injected, so no database): `node test/vod-chapter-sync.test.js`
  */
 const assert = require('assert');
-const { inVodTime } = require('../server/media-proxy/vod-time');
+const { inVodTime, playbackDuration } = require('../server/media-proxy/vod-time');
 const recordings = require('../server/streaming/recordings');
 
 (async () => {
@@ -77,6 +77,19 @@ const recordings = require('../server/streaming/recordings');
         [8.303, 8.703, 'opens new part'],
         [15.802, 15.803, 'clamped final cue'],
     ]);
+
+    // Standalone exact Media bound (Live review): an 8.3 s part whose duration_seconds rounds
+    // down to 8 keeps its playable tail — chapter clocks and sound cues alike.
+    const tailVod = { id: 6100, stream_id: 2795, duration_seconds: 8, duration_ms: 8300 };
+    const tail = await inVodTime(tailVod, [
+        { start_sec: 100, end: 100.4, title: 'opens' },
+        { start_sec: 108.2, end: 109, title: 'tail chapter' },
+        { start_sec: 108.3, title: 'exact end' },
+    ], 'start_sec', { round: false, mapping: { part: { at: 100, end: null, stream_id: 2795 } } });
+    assert.deepStrictEqual(tail.map((r) => [r.title, r.start_sec, r.end]), [
+        ['opens', 0, 0.4], ['tail chapter', 8.2, 8.3],
+    ], 'standalone: the exact duration_ms bound keeps the playable tail, half-open at the end');
+    assert.strictEqual(playbackDuration(tailVod), 8.3, 'standalone playback duration is the exact Media length');
 
     console.log('vod chapter sync: joined and per-part clocks agree across the join');
 })().catch((e) => { console.error(e); process.exit(1); });

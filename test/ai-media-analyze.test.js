@@ -517,6 +517,24 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(desc993.length, 0, 'no finite positive bound: no descriptions publish');
             db.getTimeline = realGetTimeline;
 
+            // Standalone exact Media bound: an 8.3 s part (duration_seconds rounds to 8) with an
+            // open history row keeps its playable tail at duration 8.3, half-open at the end.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, NULL, 992, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 7.9, end_sec: 8.2, label: 'TailStraddle', confidence: 0.99 },
+                { start_sec: 8.3, end_sec: 8.5, label: 'AtExactEnd', confidence: 0.9 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (992)');
+            const before992 = calls.length;
+            await remote.analyze('vod', { id: 992, status: 'ready', user_id: 7, duration_seconds: 8, duration_ms: 8300, stream_id: histStream, object_id: 'med_desc000000000000000017' });
+            const desc992 = calls.slice(before992).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc992.length, 1, 'the standalone exact-ms fixture publishes');
+            assert.strictEqual(desc992[0].duration, 8.3, 'published at the exact Media duration, not rounded seconds');
+            assert.deepStrictEqual(desc992[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[7.9, 8.2, 'TailStraddle']], 'playable tail kept; the exact-end start drops');
+            db.getTimeline = realGetTimeline;
+
             // Read failure is not verified-empty (04:36): with the timeline table
             // unreadable, the strict read throws and a caption run keeps the
             // descriptions retry owed instead of clearing it as completed-empty.
@@ -564,8 +582,11 @@ const server = http.createServer((req, res) => {
             await remote.analyze('vod', { id: 919, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000005',
                 recording: { vod_id: 919, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 919 }, { vod_id: 921 }] } });
             const desc919 = calls.slice(before919).filter((c) => c && Array.isArray(c.events));
-            assert.strictEqual(desc919.length, 1, 'the joined recording publishes');
-            assert.deepStrictEqual(desc919[0].events.map((e) => e.start_sec), [50, 120], 'gap dropped, part 2 at joined time');
+            assert.strictEqual(desc919.length, 2, 'the joined recording publishes one slice per part');
+            assert.deepStrictEqual(desc919.map((c) => [c.duration, c.events.map((e) => e.start_sec)]),
+                [[100, [50]], [100, [20]]], 'each part: part-local clock and its own duration (gap dropped, part 2 local)');
+            assert.strictEqual(desc919[0].object_id, 'med_desc000000000000000005', 'part 1 slice on part 1 object');
+            assert.strictEqual(desc919[1].object_id, 'med_resolved000000000000808', 'part 2 slice on part 2 object, not the first physical VOD');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
@@ -586,7 +607,7 @@ const server = http.createServer((req, res) => {
                 recording: { vod_id: 923, hls_url: 'https://example.test/hls.m3u8', duration_ms: 200000, parts: [{ vod_id: 923 }, { vod_id: 921 }] } });
             const desc923 = calls.slice(before923).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc923.length, 1, 'the join-rounding fixture publishes');
-            assert.strictEqual(desc923[0].duration, 200, 'published descriptions use the joined length, not the first part');
+            assert.strictEqual(desc923[0].duration, 100, 'published with its own part clock, duration and object together');
             assert.deepStrictEqual(desc923[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
                 [[98.2, 99.4, 'NearEdge'], [99.996, 99.999, 'Edge']], 'only the sub-ms cue collapses and is dropped');
             recordings.presentParts = realPresent;
@@ -629,10 +650,10 @@ const server = http.createServer((req, res) => {
             await remote.analyze('vod', { id: 929, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000010',
                 recording: { vod_id: 929, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 919 }, { vod_id: 921 }] } });
             const desc919b = calls.slice(before919b).filter((c) => c && Array.isArray(c.events));
-            assert.strictEqual(desc919b.length, 1, 'the boundary fixture publishes');
-            assert.deepStrictEqual(desc919b[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
-                [[95, 100, 'Straddle'], [199, 200, 'Part2Tail']],
-                'gap-edge cue dropped (never drawn over part 2); straddles clamp to their own part');
+            assert.strictEqual(desc919b.length, 2, 'the boundary fixture publishes one slice per part');
+            assert.deepStrictEqual(desc919b.map((c) => [c.duration, c.events.map((e) => [e.start_sec, e.end_sec, e.label])]),
+                [[100, [[95, 100, 'Straddle']]], [100, [[99, 100, 'Part2Tail']]]],
+                'gap-edge cue dropped (never drawn over part 2); straddles clamp to their own part, in part-local clocks');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
@@ -652,10 +673,10 @@ const server = http.createServer((req, res) => {
             await remote.analyze('vod', { id: 980, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000009',
                 recording: { vod_id: 980, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 980 }, { vod_id: 981 }] } });
             const desc970b = calls.slice(before970b).filter((c) => c && Array.isArray(c.events));
-            assert.strictEqual(desc970b.length, 1, 'the contiguous fixture publishes');
-            assert.deepStrictEqual(desc970b[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
-                [[95, 100, 'PreBoundary'], [100, 110, 'Boundary']],
-                'contiguous boundary cue sits in the part starting there, seam straddle clamped to part 1');
+            assert.strictEqual(desc970b.length, 2, 'the contiguous fixture publishes one slice per part');
+            assert.deepStrictEqual(desc970b.map((c) => c.events.map((e) => [e.start_sec, e.end_sec, e.label])),
+                [[[95, 100, 'PreBoundary']], [[0, 10, 'Boundary']]],
+                'contiguous boundary cue sits in the part starting there (local 0), seam straddle clamped to part 1');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
@@ -694,8 +715,8 @@ const server = http.createServer((req, res) => {
             const before940r = calls.length;
             await remote.publishDueRetries('vod');
             const desc940 = calls.slice(before940r).filter((c) => c && Array.isArray(c.events));
-            assert.strictEqual(desc940.length, 1, 'recovery publishes the descriptions');
-            assert.deepStrictEqual(desc940[0].events.map((e) => e.start_sec), [50, 120], 'joined timing on recovery (part 2 at 150-130+100)');
+            assert.strictEqual(desc940.length, 2, 'recovery publishes the descriptions, one slice per part');
+            assert.deepStrictEqual(desc940.map((c) => c.events.map((e) => e.start_sec)), [[50], [20]], 'part-local timing on recovery (part 2: 150-130)');
             const st940r = await db.getVodAiState(940);
             assert.strictEqual(Number(st940r.caption_publish_attempts) || 0, 0, 'success clears the owed retry');
             media.getVod = realGetVod940;
@@ -718,7 +739,7 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(await remote.publishDueRetries('vod'), 1, 'the empty-speech due retry runs');
             const desc950 = calls.slice(before950).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc950.length, 1, 'descriptions publish despite empty stored speech');
-            assert.deepStrictEqual(desc950[0].events.map((e) => e.start_sec), [120], 'joined timing on the empty-speech retry');
+            assert.deepStrictEqual(desc950[0].events.map((e) => e.start_sec), [20], 'part-local timing on the empty-speech retry (150-130)');
             assert.strictEqual(calls.slice(before950).filter((c) => c && Array.isArray(c.segments)).length, 0, 'no captions registration for empty speech');
             const st950 = await db.getVodAiState(950);
             assert.strictEqual(Number(st950.caption_publish_attempts) || 0, 0, 'success clears the retry');
@@ -755,8 +776,8 @@ const server = http.createServer((req, res) => {
             const before960r = calls.length;
             await remote.publishDueRetries('vod');
             const desc960 = calls.slice(before960r).filter((c) => c && Array.isArray(c.events));
-            assert.strictEqual(desc960.length, 1, 'recovery publishes the descriptions once the offset lands');
-            assert.deepStrictEqual(desc960[0].events.map((e) => e.start_sec), [50, 120], 'joined timing on recovery');
+            assert.strictEqual(desc960.length, 2, 'recovery publishes the descriptions once the offset lands, one slice per part');
+            assert.deepStrictEqual(desc960.map((c) => c.events.map((e) => e.start_sec)), [[50], [20]], 'part-local timing on recovery');
             media.getVod = realGetVod960;
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
@@ -777,8 +798,8 @@ const server = http.createServer((req, res) => {
             const before970 = calls.length;
             await remote.analyze('vod', joined970);
             const desc970 = calls.slice(before970).filter((c) => c && Array.isArray(c.events));
-            assert.strictEqual(desc970.length, 1, 'descriptions publish for the gapped recording');
-            assert.deepStrictEqual(desc970[0].events.map((e) => [e.start_sec, e.end_sec]), [[98, 100], [123, 128]], 'the pre-gap cue clips at its part boundary (100), never across the gap');
+            assert.strictEqual(desc970.length, 2, 'descriptions publish for the gapped recording, one slice per part');
+            assert.deepStrictEqual(desc970.map((c) => c.events.map((e) => [e.start_sec, e.end_sec])), [[[98, 100]], [[20, 25]]], 'the pre-gap cue clips at its part boundary (100), never across the gap');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
         }

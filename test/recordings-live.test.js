@@ -203,6 +203,71 @@ async function check(name, fn) {
         }
     });
 
+    await check('sounds partition at the join; a standalone 8.3 s part keeps its tail', async () => {
+        const oldMemories = db.getStreamMemories, oldTimeline = db.getTimeline, oldLinked = db.getTimelineByVod;
+        firstPartMs = 678303;
+        db.getStreamMemories = async () => [];
+        db.getTimelineByVod = async () => [];
+        db.getTimeline = async () => [
+            { start_sec: 705.5, end_sec: 706.2, label: 'Laughter', confidence: 0.99 },
+            { start_sec: 709, end_sec: 709.8, label: 'Laughter', confidence: 0.99 },
+        ];
+        try {
+            const sounds = async (id) => {
+                const r = await call(`/api/vods/${id}/sounds`);
+                assert.strictEqual(r.status, 200, r.text);
+                return r.json.cues.map((c) => [c.start, c.end, c.text]);
+            };
+            assert.deepStrictEqual(await sounds(7025), [
+                [677.5, 678.303, '[laughter]'], [678.303, 679.803, '[laughter]'],
+            ], 'part 2 opens with its own cue, not swallowed across the gap');
+            // Standalone exact-ms tail: part 3 plays 8.3 s while duration_seconds rounds to 8.
+            await history.partStarted(stream, { vodId: 7027, part: 3, atMs: startMs + 2000000 });
+            await history.partEnded(sid, 7027, startMs + 2008300);
+            VODS[7027] = { id: 7027, user_id: 90, stream_id: sid, title: 'Tail', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 8, duration_ms: 8300 };
+            db.getStreamMemories = async () => [[2000, 'Opens'], [2008.2, 'Tail chapter'], [2008.3, 'Exact end']]
+                .map(([offset_seconds, description]) => ({ offset_seconds, description }));
+            db.getTimeline = async () => [{ start_sec: 2008.1, end_sec: 2009, label: 'Applause', confidence: 0.99 }];
+            const memories = (await call('/api/vods/7027/memories')).json.memories.map((m) => [m.offset_seconds, m.description]);
+            assert.deepStrictEqual(memories, [[0, 'Opens'], [8.2, 'Tail chapter']], 'standalone: playable tail kept at the exact Media bound');
+            assert.deepStrictEqual(await sounds(7027), [[8.1, 8.3, '[applause]']], 'standalone sound clamped to the exact end, not dropped');
+        } finally {
+            firstPartMs = 678000;
+            db.getStreamMemories = oldMemories;
+            db.getTimeline = oldTimeline;
+            db.getTimelineByVod = oldLinked;
+            delete VODS[7027];
+        }
+    });
+
+    await check('a spoken line spanning the gap is speech in both parts (descriptions)', async () => {
+        const oldMemories = db.getStreamMemories, oldTimeline = db.getTimeline, oldLinked = db.getTimelineByVod;
+        firstPartMs = 678303;
+        db.getTimelineByVod = async () => [];
+        db.getTimeline = async () => [{ kind: 'speech', start_sec: 705, end_sec: 709.5, text: 'across the gap' }];
+        db.getStreamMemories = async () => [
+            { offset_seconds: 709.2, description: 'The door opens' },
+            { offset_seconds: 715, description: 'Birds sing' },
+        ];
+        try {
+            const vtt = await call('/api/vods/7025/descriptions.vtt');
+            assert.strictEqual(vtt.status, 200, vtt.text);
+            const sec = (h, m, s2, ms) => Number(h) * 3600 + Number(m) * 60 + Number(s2) + Number(ms) / 1000;
+            const cues = [...vtt.text.matchAll(/^(\d\d):(\d\d):(\d\d)\.(\d\d\d) --> (\d\d):(\d\d):(\d\d)\.(\d\d\d)\n(.+)$/gm)]
+                .map((m) => ({ start: sec(m[1], m[2], m[3], m[4]), end: sec(m[5], m[6], m[7], m[8]), text: m[9] }));
+            // The line's part-2 piece is joined speech [678.303, 678.803]: no description may
+            // talk over it, and the valid note in real silence after it must still be placed.
+            const door = cues.find((c) => c.text === 'The door opens');
+            assert.ok(!door || door.start >= 678.803, `a description never talks over the next part's opening speech (got ${door && door.start})`);
+            assert.ok(cues.some((c) => c.text === 'Birds sing'), 'valid VTT in real silence survives the spanning line');
+        } finally {
+            firstPartMs = 678000;
+            db.getStreamMemories = oldMemories;
+            db.getTimeline = oldTimeline;
+            db.getTimelineByVod = oldLinked;
+        }
+    });
+
     await check('a later part says where it starts in the whole', async () => {
         const v = (await call('/api/vods/7026')).json.vod;
         assert.deepStrictEqual([v.recording.vod_id, v.recording.start_sec, v.duration_seconds], [7025, 678, 1221], 'its own length, and where to send people');

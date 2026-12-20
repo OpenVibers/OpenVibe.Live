@@ -32,4 +32,10 @@ assert.deepStrictEqual(heard.map((e) => [e.start_sec, e.label]), [[20, 'laughter
 assert.deepStrictEqual(sc.evidence(shooter, { spanSec: 3600 }), [], 'a shooter\'s constant explosions are not evidence');
 assert.deepStrictEqual(sc.evidence(null), []);
 assert.strictEqual(sc.evidence([ev(5, 'Applause', 0.8)]).length, 1, 'no span given: the events\' own range');
+// Recorded-part bounds (Live review): repeats merge only inside their own part — a cue in
+// part 1 (or the gap) must not swallow part 2's opening.
+const partEvents = [ev(99, 'Laughter', 0.9, 100.5), ev(102, 'Laughter', 0.9, 103.5)];
+assert.deepStrictEqual(sc.cues(partEvents), [{ start: 99, end: 103.5, text: '[laughter]' }], 'unbounded: the stream-wide merge it always was');
+assert.deepStrictEqual(sc.cues(partEvents, { bounds: [{ start: 0, end: 100 }, { start: 102, end: 200 }] }),
+    [{ start: 99, end: 100.5, text: '[laughter]' }, { start: 102, end: 103.5, text: '[laughter]' }], 'bounded: part 2 opens with its own cue');
 console.log('sound captions: all checks passed');

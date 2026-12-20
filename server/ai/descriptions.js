@@ -173,16 +173,37 @@ async function vodVtt(vod) {
     const rows = spoken(linked) >= spoken(streamRows) && linked.length ? linked : streamRows;
     let memories = [];
     try { memories = await db.getStreamMemories(streamId) || []; } catch { memories = []; }
-    const { inVodTime, playbackDuration } = require('../media-proxy/vod-time');
+    const { inVodTime, playbackDuration, clockMapping } = require('../media-proxy/vod-time');
     const duration = playbackDuration(vod) || (rows.concat(memories.map((m) => ({ start_sec: m.offset_seconds }))).reduce((max, r) => Math.max(max, Number(r.start_sec || r.offset_seconds) || 0), 0) + 10);
     if (!memories.length || !(duration > 0)) return '';
     let shiftedRows = rows;
     let shiftedNotes = memories;
+    let joinedSpeech = null;
     try {
-        shiftedRows = await inVodTime(vod, rows, 'start_sec', { round: false });
-        shiftedNotes = await inVodTime(vod, memories.map((m) => ({ ...m, at: Number(m.offset_seconds) || 0 })), 'at', { round: false });
+        const mapping = await clockMapping(vod).catch(() => null);
+        if (mapping && mapping.parts) {
+            // Both speech bounds, clipped to EACH part (Live review): a line spanning the gap is
+            // speech in both parts' pieces. One span clamped at the first part let a description
+            // talk over the next part's opening and suppressed valid cues in real silence.
+            const ms = (v) => Math.round(Number(v) * 1000) / 1000;
+            joinedSpeech = [];
+            for (const r of rows) {
+                if (r.kind !== 'speech') continue;
+                const rs = Number(r.start_sec) || 0;
+                const re = Number(r.end_sec == null ? Number(r.start_sec) + 2 : r.end_sec);
+                if (!(re > rs)) continue;
+                for (const pt of mapping.parts) {
+                    const off = Number(pt.stream_offset_sec), start = Number(pt.start_sec), dur = Number(pt.duration_sec);
+                    const a = Math.max(rs, off), b = Math.min(re, off + dur);
+                    if (b > a) joinedSpeech.push({ start: ms(start + a - off), end: ms(start + b - off) });
+                }
+            }
+            joinedSpeech.sort((x, y) => x.start - y.start);
+        }
+        if (!joinedSpeech) shiftedRows = await inVodTime(vod, rows, 'start_sec', { round: false, ...(mapping ? { mapping } : {}) });
+        shiftedNotes = await inVodTime(vod, memories.map((m) => ({ ...m, at: Number(m.offset_seconds) || 0 })), 'at', { round: false, ...(mapping ? { mapping } : {}) });
     } catch { /* a broken part lookup: keep stream time rather than lose the track */ }
-    const speech = shiftedRows.filter((r) => r.kind === 'speech').map((r) => ({ start: r.start_sec, end: r.end_sec }));
+    const speech = joinedSpeech || shiftedRows.filter((r) => r.kind === 'speech').map((r) => ({ start: r.start_sec, end: r.end_sec }));
     const notes = shiftedNotes.filter((m) => Number(m.offset_seconds) >= 0).map((m) => ({ at: m.at != null ? m.at : m.offset_seconds, text: m.description }));
     return buildVtt(cueList(notes, speech, duration));
 }

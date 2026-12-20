@@ -35,10 +35,41 @@ function joinedRecording(vod) {
     return rec && Number(rec.vod_id) === Number(vod.id) && rec.hls_url && rec.parts?.length > 1 ? rec : null;
 }
 
+// The VOD's own exact playable length in ms: Media's duration_ms, never the rounded
+// duration_seconds (an 8.3 s part reports 8 there and would lose its playable tail).
+function exactVodMs(vod) {
+    const ms = Number(vod?.duration_ms);
+    if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+    const sec = Number(vod?.duration_seconds);
+    return Number.isFinite(sec) && sec > 0 ? clockMs(sec) : Infinity;
+}
+
 // Some Media VOD responses still carry the first part's length at top level.
 function playbackDuration(vod) {
     const joinedMs = Number(joinedRecording(vod)?.duration_ms);
-    return Number.isFinite(joinedMs) && joinedMs > 0 ? joinedMs / 1000 : Number(vod?.duration_seconds || vod?.duration) || 0;
+    if (Number.isFinite(joinedMs) && joinedMs > 0) return joinedMs / 1000;
+    const exact = exactVodMs(vod);
+    return Number.isFinite(exact) ? exact / 1000 : Number(vod?.duration) || 0;
+}
+
+/** The stream-time intervals the parts actually recorded, from one resolved mapping (or null).
+ *  Sound merging partitions by these BEFORE it merges, so a cue in one part (or the gap before
+ *  the next) can never swallow the next part's opening. */
+function streamBounds(vod, mapping) {
+    if (!mapping) return null;
+    if (mapping.parts) {
+        const bounds = mapping.parts.filter((pt) => pt.stream_offset_sec != null).map((pt) => {
+            const start = clockMs(pt.stream_offset_sec);
+            return { start: start / 1000, end: (start + clockMs(pt.duration_sec)) / 1000 };
+        });
+        return bounds.length ? bounds : null;
+    }
+    if ('part' in mapping && mapping.part) {
+        const start = clockMs(mapping.part.at);
+        const len = Math.min(mapping.part.end != null ? clockMs(mapping.part.end) - start : Infinity, exactVodMs(vod));
+        return Number.isFinite(len) && len > 0 ? [{ start: start / 1000, end: (start + len) / 1000 }] : null;
+    }
+    return null;
 }
 
 async function inVodTime(vod, rows, key, { round = true, mapping = undefined } = {}) {
@@ -81,9 +112,8 @@ async function inVodTime(vod, rows, key, { round = true, mapping = undefined } =
     if (!part || !partMatchesVod(part, vod)) return rows;
     // The shorter VERIFIED playable bound (03:51): an open history row (no end) must not
     // bypass the finalized VOD's own duration -- a 60 s VOD accepts no cue past 60 s.
-    const vodLen = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
     const start = clockMs(part.at);
-    const len = Math.min(part.end != null ? clockMs(part.end) - start : Infinity, clockMs(vodLen));
+    const len = Math.min(part.end != null ? clockMs(part.end) - start : Infinity, exactVodMs(vod));
     if (!Number.isFinite(len) || !(len > 0)) return []; // no finite bound: expose no cues (04:08)
     // Same half-open bounds as the joined branch (03:27): a start at the part's exact
     // end instant is outside it, and an end past the part clamps to the part end --
@@ -133,11 +163,11 @@ async function clockMapping(vod) {
     // A verified playable bound must exist (03:51): the history row's end, or the
     // finalized VOD's duration -- an open row on a durationless vod waits, never maps.
     const endBound = part.end != null && Number.isFinite(Number(part.end)) ? Number(part.end) - at : Infinity;
-    const vodBound = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
+    const vodBound = exactVodMs(vod) / 1000;
     // Finite AND positive (04:08): both bounds missing must not pass as a verified
     // bound -- Infinity > 0 is not timing a publisher may expose cues against.
     const bound = Math.min(endBound, vodBound);
     return Number.isFinite(bound) && bound > 0 ? { part } : null;
 }
 
-module.exports = { inVodTime, mappingVerified, clockMapping, playbackDuration };
+module.exports = { inVodTime, mappingVerified, clockMapping, playbackDuration, streamBounds, exactVodMs };
