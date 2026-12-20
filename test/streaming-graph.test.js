@@ -1,0 +1,73 @@
+'use strict';
+/**
+ * The codec graph (plan-streaming-core-1218.md, module 4): the cheapest path from a part to each output.
+ *   node test/streaming-graph.test.js
+ */
+const assert = require('node:assert/strict');
+const { plan, pathFor, PATHS } = require('../server/streaming/graph');
+
+// A browser on Live: H.264 and Opus, repacketed by the SFU.
+const webrtcPart = { kind: 'webrtc', container: 'rtp', tracks: [{ type: 'video', codec: 'h264' }, { type: 'audio', codec: 'opus' }] };
+// The same part on a phone over WHIP.
+const whipPart = { kind: 'whip', container: 'rtp', tracks: [{ type: 'video', codec: 'h264' }, { type: 'audio', codec: 'opus' }] };
+// A part recorded to a file and played back from it.
+const filePart = { kind: 'rtmp', container: 'mp4', tracks: [{ type: 'video', codec: 'h264' }, { type: 'audio', codec: 'aac' }] };
+
+// The codec fits: the picture goes out as it came in.
+const [webrtc] = plan(webrtcPart, [{ tech: 'webrtc', container: 'rtp', codecs: ['h264', 'opus'] }], { transcode: { allowed: true } });
+assert.equal(webrtc.path, 'passthrough', 'the codec fits');
+assert.equal(webrtc.reason, 'the codec fits');
+assert.deepEqual(webrtc.missing, [], 'nothing is missing');
+
+// A restream target wants AAC: the sound is transcoded, the picture is not.
+const [restream] = plan(webrtcPart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true } });
+assert.equal(restream.path, 'transcode', 'the sound does not fit');
+assert.deepEqual(restream.missing, ['aac'], 'the missing codec is named');
+
+// And a server that may not transcode says so instead of pretending.
+const [refused] = plan(webrtcPart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: false } });
+assert.equal(refused.path, null, 'no transcode, no path');
+assert.match(refused.reason, /may not transcode/, 'the reason says why');
+
+// A server that may only make some codecs refuses the others.
+const [narrow] = plan(webrtcPart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true, targets: ['h264'] } });
+assert.equal(narrow.path, null, 'aac is not a target, so the output is refused');
+
+// Only the container differs: the file is repacked, never re-encoded.
+const [hls] = plan(filePart, [{ tech: 'hls', container: 'mpegts', codecs: ['h264', 'aac'] }], { transcode: { allowed: true } });
+assert.equal(hls.path, 'remux', 'only the container differs');
+assert.equal(hls.reason, 'only the container differs');
+
+// The same container: nothing to do.
+const [same] = plan(filePart, [{ tech: 'mp4', container: 'mp4', codecs: ['h264', 'aac'] }], { transcode: { allowed: true } });
+assert.equal(same.path, 'passthrough', 'the same container needs no work');
+
+// The oldest players: a canvas wants MPEG-1, and only a server that may make it can serve them.
+const [canvas] = plan(filePart, [{ tech: 'jsmpeg', container: 'mpegts', codecs: ['mpeg1'] }], { transcode: { allowed: true, targets: ['mpeg1'] } });
+assert.equal(canvas.path, 'transcode', 'the codec does not fit');
+const [noCanvas] = plan(filePart, [{ tech: 'jsmpeg', container: 'mpegts', codecs: ['mpeg1'] }], { transcode: { allowed: true, targets: ['h264'] } });
+assert.equal(noCanvas.path, null, 'a server that may not make MPEG-1 refuses the canvas');
+
+// A part that carries nothing, and an output that asks for nothing, are both refused.
+const [emptyPart] = plan({ kind: 'webrtc', tracks: [] }, [{ tech: 'webrtc', container: 'rtp', codecs: ['h264'] }], { transcode: { allowed: true } });
+assert.equal(emptyPart.path, null, 'a part with no codec');
+assert.match(emptyPart.reason, /carries no codec/, 'the reason says why');
+const [emptyOutput] = plan(webrtcPart, [{ tech: 'webrtc', container: 'rtp', codecs: [] }], { transcode: { allowed: true } });
+assert.equal(emptyOutput.path, null, 'an output that asks for no codec');
+
+// Every output keeps its place, and every path is one the contract knows.
+const graph = plan(whipPart, [
+    { tech: 'webrtc', container: 'rtp', codecs: ['h264', 'opus'] },
+    { tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] },
+    { tech: 'webrtc', container: 'rtp', codecs: ['vp9'] },
+], { transcode: { allowed: true } });
+assert.equal(graph.length, 3, 'every output is planned');
+assert.deepEqual(graph.map((o) => o.tech), ['webrtc', 'rtmp', 'webrtc'], 'the outputs keep their order');
+assert.deepEqual(graph.map((o) => o.path), ['passthrough', 'transcode', 'transcode'], 'each output gets its own path');
+assert.ok(graph.every((o) => o.path === null || PATHS.includes(o.path)), 'a path is one the contract knows');
+
+// One output on its own.
+assert.equal(pathFor(filePart, { tech: 'hls', container: 'mpegts', codecs: ['h264'] }).path, 'remux', 'pathFor answers for one output');
+assert.equal(plan(webrtcPart, null).length, 0, 'no outputs, no plan');
+
+console.log('streaming graph: all checks passed');
