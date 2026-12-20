@@ -317,7 +317,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 .btn-success { background: var(--success); color: #fff; }
 .btn-success:hover { background: #27ae60; transform: translateY(-1px); }
 .btn-lg { padding: 12px 24px; font-size: 1rem; }
-.btn-small { padding: 4px 8px; font-size: 0.8rem; }
+.btn-small { padding: 4px 8px; font-size: 0.8rem; min-height: 44px; }
 .btn-follow { background: var(--live-red-fill); color: #fff; }
 .btn-follow.following { background: var(--bg-hover); color: var(--text-secondary); }
 .btn-subscribe { background: var(--accent); color: #000; }
@@ -328,6 +328,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 }
 .btn-openvibe-bucks-mini {
     flex-shrink: 0;
+    min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
     padding: 6px 8px; background: transparent;
     border: 1px solid var(--border); border-radius: var(--radius);
     color: var(--accent); font-size: 0.85rem; cursor: pointer;
@@ -3246,6 +3247,7 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
 
 .chat-tts-toggle {
     flex-shrink: 0;
+    min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
     padding: 6px 8px;
     background: transparent;
     border: 1px solid var(--border);
@@ -5277,6 +5279,7 @@ body.theme-light .btn-outline:hover {
 /* Coin mini button (next to chat) */
 .btn-openvibe-coins-mini {
     flex-shrink: 0;
+    min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
     padding: 6px 8px; background: transparent;
     border: 1px solid #6c3fb5; border-radius: var(--radius);
     color: color-mix(in srgb, #b388ff 55%, var(--text-primary)); font-size: 0.85rem; cursor: pointer;
@@ -9980,7 +9983,7 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
 .openvibe-navbar.navbar .openvibe-navbar-links a.ovnav-link { font-size: 0.86rem; padding: 7px 11px; border-radius: 10px; }
 .openvibe-navbar.navbar .openvibe-navbar-links a.ovnav-link.active { color: var(--text-primary); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .openvibe-navbar.navbar .openvibe-navbar-dropdown { position: fixed; top: calc(var(--navbar-h) + 6px); right: 8px; }
-.openvibe-navbar.navbar .openvibe-navbar-avatar { width: 36px; height: 36px; border-radius: 50%; cursor: pointer; object-fit: cover; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); }
+.openvibe-navbar.navbar .openvibe-navbar-avatar { width: 44px; height: 44px; border-radius: 50%; cursor: pointer; object-fit: cover; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); }
 /* The site switcher stays beside the logo on a phone: the two balance chips fold into one there (Shared 4.16.0). */
 @media (max-width: 560px) { .openvibe-navbar.navbar .ovnav-chip { padding: 0 8px; } }
 

@@ -567,7 +567,7 @@
 }
 /* The viewer count is a button: a tap lists where the stream is watched (viewer-places.js). */
 button.viewer-badge {
-    background: none; border: 0; border-radius: 6px; margin: 0; min-height: 28px;
+    background: none; border: 0; border-radius: 6px; margin: 0; min-height: 44px;
     font-family: inherit; line-height: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent;
 }
 button.viewer-badge:hover, button.viewer-badge[aria-expanded="true"] { background: rgba(255,255,255,0.14); color: #fff; }
@@ -1499,7 +1499,7 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 .ch-social-ico.has-face { padding: 0; overflow: hidden; border-radius: 50%; background: var(--bg-secondary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--sc) 55%, transparent); }
 .ch-social-ico.has-face img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .ch-social-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
-.ch-social-chips > span { padding: 1px 7px; border-radius: 999px; font-size: .7rem; font-weight: 700; line-height: 1.5; color: var(--text-secondary);
+.ch-social-chips > span { padding: 1px 7px; border-radius: 999px; font-size: .75rem; font-weight: 700; line-height: 1.5; color: var(--text-secondary);
     background: color-mix(in srgb, var(--sc) 10%, transparent); border: 1px solid color-mix(in srgb, var(--sc) 24%, transparent); white-space: nowrap; }
 .ch-social-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(44px, 56px)); gap: 6px; }
 .ch-social-tile { --r: #9ca3af; position: relative; aspect-ratio: 1; display: grid; place-items: center; border-radius: 10px; text-decoration: none;
@@ -2076,7 +2076,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
     background: var(--bg-card); color: var(--text-primary); box-shadow: none; font: inherit; font-size: 13px; font-weight: 700;
     line-height: 1; white-space: nowrap; text-decoration: none; cursor: pointer;
 }
-#page-channel :is(.ch-info-bar-right, .ch-actions) :is(.ch-action, .ovk-ask) :is(svg, i) { flex: none; width: 16px; height: 16px; font-size: 15px; line-height: 16px; text-align: center; }
+#page-channel :is(.ch-info-bar-right, .ch-actions) :is(.ch-action, .ovk-ask) :is(svg, i) { flex: none; width: 20px; height: 20px; font-size: 20px; line-height: 20px; text-align: center; }
 #page-channel :is(.ch-info-bar-right, .ch-actions) :is(.ch-action, .ovk-ask):hover { background: var(--bg-hover); color: var(--text-primary); }
 #page-channel :is(.ch-info-bar-right, .ch-actions) .ch-action--follow:not(.following) { border-color: var(--accent-strong, var(--accent)); background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, #fff); }
 #page-channel :is(.ch-info-bar-right, .ch-actions) .ch-action--primary { border-color: var(--accent-strong, var(--accent)); background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, #fff); }
@@ -2175,7 +2175,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .vc-btn { width: 40px; height: 40px; min-width: 40px; min-height: 40px; padding: 0; border-radius: 12px; font-size: 18px; line-height: 1; }
 .video-controls .vc-btn > i { width: 20px; text-align: center; }
 @media (pointer: coarse) { .video-controls .vc-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; } }
-.video-controls .dvr-live-btn { width: auto !important; height: 28px !important; min-height: 28px !important; padding: 0 11px 0 9px !important; gap: 7px;
+.video-controls .dvr-live-btn { width: auto !important; height: 44px !important; min-height: 44px !important; padding: 0 11px 0 9px !important; gap: 7px;
     background: var(--live-red, #e5484d) !important; font-size: 12px !important; letter-spacing: .08em; box-shadow: 0 2px 10px rgba(229, 72, 77, .35); }
 /* The LIVE dot breathes with a ring on ::after that scales and fades (the compositor runs it); a box-shadow pulse
    repainted the page every frame (12-02). */
@@ -2185,7 +2185,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .dvr-live-btn.dvr-behind { background: rgba(255, 255, 255, .16) !important; box-shadow: none; }
 @keyframes vc-live-breathe { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(2.2); opacity: 0; } }
 /* A solid pill, no blur of the picture behind it (12-15): a backdrop blur over a playing video is redrawn every frame. */
-.video-controls .viewer-badge, .video-controls .uptime-badge { height: 28px; min-height: 28px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: 12.5px !important; font-weight: 600;
+.video-controls .viewer-badge, .video-controls .uptime-badge { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: 12.5px !important; font-weight: 600;
     background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
 @media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 9px; } }
@@ -2325,20 +2325,23 @@ html[data-ov-motion="off"] .ch-bot-tabs-ink { transition: none; }
     #page-channel.ch-is-live .chat-sidebar .chat-header :is(.ch-bot-tabs button, .chat-settings-btn) {
         display: inline-flex; align-items: center; width: auto; height: auto;
         flex-direction: column; justify-content: center; gap: 3px; min-width: 52px; min-height: 48px; padding: 4px 6px;
-        font-size: 11px; font-weight: 700; line-height: 1; letter-spacing: .01em; }
+        font-size: 12px; font-weight: 700; line-height: 1; letter-spacing: .01em; }
     #page-channel.ch-is-live .chat-sidebar .chat-header .ch-bot-tabs button > span,
     #page-channel.ch-is-live .chat-sidebar .chat-header .ch-bot-tabs button:not([aria-selected="true"]) > span { max-width: none; opacity: 1; }
     #page-channel.ch-is-live .chat-sidebar .chat-header .ch-act-l { display: block; color: var(--text-secondary); }
     #page-channel.ch-is-live .chat-sidebar .chat-header .chat-settings-btn > i:not(.ch-ic-side) { font-size: 17px; width: 20px; height: 20px; display: inline-grid; place-items: center; }
 }
 html[data-ov-motion="off"] .ch-bot-tabs button > :is(i, svg) { animation: none; }
-.ch-bot-switch { display: inline-flex; flex: none; gap: 2px; padding: 3px; border-radius: 12px; background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); }
-.ch-bot-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 36px; min-height: 34px; padding: 0 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text-secondary); font-size: .78rem; font-weight: 600; }
+.ch-bot-switch { display: inline-flex; flex: none; gap: 2px; padding: 3px;
+ border-radius: 12px; background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); }
+/* Kit glyphs beside words (Share in the channel head) measure 20px. */
+#page-channel .ovk-btn .ovk-i { width: 20px; height: 20px; }
+.ch-bot-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 44px; min-height: 44px; padding: 0 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text-secondary); font-size: .78rem; font-weight: 600; }
 .ch-bot-switch button:hover { color: var(--text-primary); }
 .ch-bot-switch button[aria-pressed="true"] { background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, #fff); }
 /* Pop out, hide, the robot's own page: icons beside the two places (12-01). A pressed one is lit like a place. */
 .ch-bot-icons { display: inline-flex; flex: none; align-items: center; gap: 2px; }
-.ch-bot-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--text-secondary); text-decoration: none; font-size: 15px; cursor: pointer; transition: background var(--ov-dur-2, .15s), color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s) var(--ov-ease-spring, ease); }
+.ch-bot-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--text-secondary); text-decoration: none; font-size: 15px; cursor: pointer; transition: background var(--ov-dur-2, .15s), color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s) var(--ov-ease-spring, ease); }
 .ch-bot-icon:hover, .ch-bot-icon:focus-visible { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); }
 .ch-bot-icon:active { transform: scale(.94); }
 .ch-bot-icon[aria-pressed="true"] { background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, #fff); }
@@ -2712,7 +2715,7 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
 /* A stream's titles over time, on its timeline card (12-11, Auto title). The rows are the timeline's moment rows. */
 .ai-tl-titles { margin: 6px 0 2px; }
 .ai-tl-titles-h { font-size: .72rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); margin-bottom: 2px; }
-.ai-tl-title-ai { flex: none; align-self: center; padding: 1px 6px; border-radius: 999px; font-size: .7rem; font-weight: 700;
+.ai-tl-title-ai { flex: none; align-self: center; padding: 1px 6px; border-radius: 999px; font-size: .75rem; font-weight: 700;
     color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 
 /* A game over the video while its player sits still (12-12, plan 10j; the owner on Maticus's cockpit: "immersion

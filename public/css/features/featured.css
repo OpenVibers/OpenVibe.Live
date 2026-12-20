@@ -50,7 +50,7 @@
 .hf-panel { display: flex; flex-direction: column; gap: 10px; padding: 16px 16px 14px; min-width: 0; }
 .hf-title { margin: 0; font-size: clamp(1.05rem, 1.8vw, 1.4rem); font-weight: 800; line-height: 1.2; letter-spacing: -0.01em; color: #fff; text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6); overflow-wrap: anywhere; }
 .hf-who { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; font-size: 0.84rem; color: rgba(255, 255, 255, 0.85); min-width: 0; }
-.hf-who .stream-card-avatar { width: 24px; height: 24px; font-size: 0.7rem; box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35); }
+.hf-who .stream-card-avatar { width: 24px; height: 24px; font-size: 0.75rem; box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35); }
 .hf-who b { color: #fff; overflow-wrap: anywhere; }
 .hf-up { margin-left: auto; font-size: .75rem; white-space: nowrap; color: rgba(255, 255, 255, 0.8); }
 /* A wide screen has the panel beside the picture: the title and who head it there, and the picture carries only its
@@ -95,7 +95,7 @@
 }
 .hf-livechat:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .hf-livechat:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.hf-lc-head { flex: none; display: flex; align-items: center; gap: 7px; font-size: .72rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); }
+.hf-lc-head { flex: none; display: flex; align-items: center; gap: 7px; font-size: .75rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--text-secondary); }
 .hf-lc-pulse { position: relative; width: 8px; height: 8px; border-radius: 50%; background: #22c55e; }
 .hf-lc-pulse::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid #22c55e; opacity: 0; animation: hfPulse 2s var(--ov-ease-out, ease-out) infinite; }
 @keyframes hfPulse { 0% { transform: scale(.4); opacity: .7; } 100% { transform: scale(1.3); opacity: 0; } }

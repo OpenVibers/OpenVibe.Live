@@ -1,0 +1,68 @@
+'use strict';
+// M2-1220-B L2 (app pages): the polish-audit fixes as assertions —
+//  - channel: viewer badge and DVR live button are 44px targets (including the
+//    .video-controls overrides), bot switch/icon buttons 44px, social/AI chips >= 12px text;
+//  - dashboard copy button, docs tabs/arrows/copy buttons, search type pills: 44px targets;
+//  - featured hero: avatar/inner-chat labels >= 12px text;
+//  - global: small/coin/tts buttons 44px, signed-in navbar avatar 44px.
+// Reverting any of those changes fails this suite (verified against origin/main copies).
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.join(__dirname, '..');
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+const cssRule = (css, sel) => { const m = css.match(new RegExp(sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{([^}]*)\\}')); return m ? m[1] : ''; };
+const pxOf = (rule) => { const m = rule.match(/font-size:\s*([\d.]+)rem/); return m ? Number(m[1]) * 16 : 0; };
+
+{
+    const ch = read('public/css/features/channel.css');
+    assert.match(cssRule(ch, 'button.viewer-badge'), /min-height:\s*44px/, 'channel: viewer-count button is a 44px target');
+    assert.match(cssRule(ch, '.video-controls .viewer-badge, .video-controls .uptime-badge'), /height:\s*44px/, 'channel: video-controls badges are 44px (the override that kept them 28px)');
+    assert.match(cssRule(ch, '.video-controls .viewer-badge, .video-controls .uptime-badge'), /min-height:\s*44px/, 'channel: video-controls badges min-height 44px');
+    assert.match(cssRule(ch, '.video-controls .dvr-live-btn'), /height:\s*44px\s*!important/, 'channel: DVR live button is 44px tall');
+    assert.match(cssRule(ch, '.ch-bot-switch button'), /min-height:\s*44px/, 'channel: bot switch buttons are 44px targets');
+    assert.match(cssRule(ch, '.ch-bot-icon'), /width:\s*44px/, 'channel: bot icon buttons are 44px wide');
+    assert.match(cssRule(ch, '.ch-bot-icon'), /height:\s*44px/, 'channel: bot icon buttons are 44px tall');
+    assert.ok(pxOf(cssRule(ch, '.ch-social-chips > span')) >= 12, 'channel: social chips text >= 12px');
+    assert.ok(pxOf(cssRule(ch, '.ai-tl-title-ai')) >= 12, 'channel: AI title chip text >= 12px');
+    assert.match(cssRule(ch, '#page-channel :is(.ch-info-bar-right, .ch-actions) :is(.ch-action, .ovk-ask) :is(svg, i)'), /width:\s*20px/, 'channel: Share/Ask action glyphs are 20px beside their words (was capped at 16px)');
+}
+
+{
+    const dash = read('public/css/features/dashboard.css');
+    assert.match(cssRule(dash, '.pc-copy-btn'), /min-height:\s*44px/, 'dashboard: copy button is a 44px target');
+}
+
+{
+    const docs = read('public/css/features/docs.css');
+    assert.match(cssRule(docs, '.docs-tab-arrow'), /width:\s*44px/, 'docs: tab arrows are 44px wide');
+    assert.match(cssRule(docs, '.docs-tab-arrow'), /min-height:\s*44px/, 'docs: tab arrows are 44px tall');
+    assert.match(cssRule(docs, '.docs-tab'), /min-height:\s*44px/, 'docs: tabs are 44px targets');
+    assert.match(cssRule(docs, '#docs-copy-btn, #docs-copy-section-btn'), /min-height:\s*44px/, 'docs: copy buttons are 44px targets');
+}
+
+{
+    const search = read('public/css/features/search.css');
+    assert.match(cssRule(search, '.ls-type'), /min-height:\s*44px/, 'search: type pills are 44px targets');
+}
+
+{
+    const feat = read('public/css/features/featured.css');
+    assert.ok(pxOf(cssRule(feat, '.hf-who .stream-card-avatar')) >= 12, 'featured: hero avatar letters >= 12px');
+    assert.ok(pxOf(cssRule(feat, '.hf-lc-head')) >= 12, 'featured: live-chat head label >= 12px');
+}
+
+{
+    const style = read('public/css/style.css');
+    assert.match(cssRule(style, '.btn-small'), /min-height:\s*44px/, 'global: small buttons are 44px targets');
+    assert.match(cssRule(style, '.btn-openvibe-bucks-mini'), /min-height:\s*44px/, 'global: bucks mini button is a 44px target');
+    assert.match(cssRule(style, '.chat-tts-toggle'), /min-width:\s*44px/, 'global: TTS toggle is 44px wide');
+    assert.match(cssRule(style, '.chat-tts-toggle'), /min-height:\s*44px/, 'global: TTS toggle is 44px tall');
+    assert.match(cssRule(style, '.btn-openvibe-coins-mini'), /min-height:\s*44px/, 'global: coins mini button is a 44px target');
+    const avatar = cssRule(style, '.openvibe-navbar.navbar .openvibe-navbar-avatar');
+    assert.match(avatar, /width:\s*44px/, 'global: signed-in navbar avatar override is 44px wide (was 36px)');
+    assert.match(avatar, /height:\s*44px/, 'global: signed-in navbar avatar override is 44px tall');
+}
+
+console.log('live-polish-app: channel, dashboard, docs, search, featured and global targets/text pass');
