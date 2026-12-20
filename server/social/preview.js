@@ -164,15 +164,22 @@ const ADAPTERS = {
         // '31 items' and 'on openvibe' could be compact cards that go next to their username … just show their avatar
         // there"): each item's own art from Media, its rarity for the frame, its name and kind for the tooltip; the
         // counts as chips; the rest of the inventory one tile away.
-        const showcase = (Array.isArray(p.showcase) ? p.showcase : []).slice(0, 8);
+        const showcase = Array.isArray(p.showcase) ? p.showcase : [];
+        // What they wear first, then the rest of what they own (12-20, the owner: "show more, decor
+        // included"): Network's collection carries owned items the showcase does not (unequipped decor);
+        // dedupe by instance, falling back to definition for older profile responses without instance_id.
+        const wornInst = new Set(showcase.map((s) => s.instance_id).filter(Boolean));
+        const wornDef = new Set(showcase.map((s) => s.definition_id).filter(Boolean));
+        const extra = (Array.isArray(p.collection) ? p.collection : []).filter((c) => !wornInst.has(c.instance_id) && !wornDef.has(c.definition_id));
         const art = (s) => (s.art && /^med_[A-Za-z0-9]+$/.test(String(s.art.media_id || '')) ? `https://openvibe.media/o/${s.art.media_id}` : null);
-        const tiles = showcase.map((s) => ({
+        const tileOf = (s) => ({
             name: clip(String(s.name || 'Item'), 60),
             rarity: RARITY[s.rarity] ? s.rarity : 'common',
             kind: clip(String(s.kind_name || ''), 40),
             image: art(s),
             url: httpsOnly(s.url),
-        }));
+        });
+        const tiles = [...showcase.map(tileOf), ...extra.map(tileOf)].slice(0, 24);
         const rest = n === null ? 0 : Math.max(0, n - tiles.length);
         return {
             title,

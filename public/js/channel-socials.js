@@ -129,7 +129,7 @@
             if (p.live.title) bits.push(`<p class="ch-social-livetitle">${escH(p.live.title)}</p>`);
         }
         // OpenVibe's card (12-15): the person's picture takes the icon's place, the counts sit by their name as chips, and
-        // what they wear is an inventory grid; no line under the header that only says it again.
+        // their inventory is a grid; no line under the header that only says it again.
         if (link.kind === 'openvibe' && (p.image || (p.chips || []).length || (p.tiles || []).length)) {
             const ico = card.querySelector('.ch-social-ico');
             if (ico && p.image) { ico.classList.add('has-face'); ico.innerHTML = `<img src="${escH(p.image)}" alt="" loading="lazy">`; }
@@ -141,7 +141,7 @@
                 return `<a class="ch-social-tile" data-rarity="${escH(t.rarity)}" href="${escH(t.url || link.url)}" target="_blank" rel="noopener" title="${escH(tip)}" aria-label="${escH(tip)}" data-ov-tip="${escH(tip)}">${pic}</a>`;
             });
             if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}</a>`);
-            if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="What they wear">${tiles.join('')}</div>`);
+            if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="Their inventory">${tiles.join('')}</div>`);
         } else if ((p.title && p.title.trim().toLowerCase() !== String(link.name || '').trim().toLowerCase() && p.title.trim().replace(/^@/, '').toLowerCase() !== String(link.handle || '').replace(/^@/, '').toLowerCase()) || p.subtitle) {
             bits.push(`<div class="ch-social-meta">${p.image && !(p.live && p.live.live) ? `<img class="ch-social-avatar" src="${escH(p.image)}" alt="" loading="lazy">` : ''}<div>${p.title ? `<b>${escH(p.title)}</b>` : ''}${p.subtitle ? `<small>${escH(p.subtitle)}</small>` : ''}</div></div>`);
         }
