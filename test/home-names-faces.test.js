@@ -20,7 +20,8 @@ const identity = require('../server/auth/identity-sync');
     const pulse = home.slice(home.indexOf('function _renderHomePulse('), home.indexOf('/* ── "While you were away" digest'));
     assert.ok(/const name = String\(person\.display_name \|\| person\.username \|\| person\.name \|\| 'OpenVibe'\);/.test(pulse), 'the display name');
     assert.ok(!/'@' \+ person\.username\)?\s*:/.test(pulse) && !/String\(person\.username \? '@'/.test(pulse), 'never "@alex" as the name');
-    assert.ok(/img\.onerror = \(\) => \{ img\.remove\(\); face\.textContent = initial; \};/.test(pulse) && /\} else face\.textContent = initial;/.test(pulse), 'the initial only without a picture');
+    // 12-20: a picture that fails to load leaves the initial on the person's own tint (home-pulse-face-fallback-chrome)
+    assert.ok(/img\.onerror = \(\) => \{ img\.remove\(\); face\.classList\.remove\('has-pic'\); face\.textContent = initial;/.test(pulse) && /\} else \{ face\.textContent = initial;/.test(pulse), 'the initial only without a picture');
     assert.ok(/if \(person\.subject\) label\.dataset\.ovSubject = person\.subject;/.test(pulse) && /homeDecorateNames\(grid\);/.test(pulse));
 
     // Recently Online: the same, the name on its own line so a hat sits beside it.
