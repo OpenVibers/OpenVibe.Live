@@ -78,16 +78,21 @@ async function get(port, path, headers = {}) {
     const app = express();
     app.use(collector);
     app.get('/api/ping', (req, res) => res.json({ ok: true }));
-    app.get(['/v/:id', '/c/:id', '/@:handle'], (req, res) => res.json({ ok: true }));
+    // The real mounts: watch redirects (video-handover) and the API detail routers.
+    require('../server/web/video-handover').register(app);
+    app.use('/api/vods', require('../server/media-proxy/vods'));
+    app.use('/api/clips', require('../server/media-proxy/clips'));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => server.on('listening', r));
     try {
         assert.strictEqual(await get(server.address().port, '/api/ping'), 200);
         const UA = { 'user-agent': 'parity-agent' };
-        assert.strictEqual(await get(server.address().port, '/v/12345', { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 200);
-        assert.strictEqual(await get(server.address().port, '/v/12345', { ...UA, 'cf-connecting-ip': '203.0.113.9' }), 200);
-        assert.strictEqual(await get(server.address().port, '/c/67890', { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 200);
-        assert.strictEqual(await get(server.address().port, '/@someone', { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 200);
+        for (const path of ['/vod/424242', '/vods/424242', '/clip/515151', '/clips/515151']) {
+            assert.strictEqual(await get(server.address().port, path, { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 301, `${path} redirect`);
+        }
+        assert.strictEqual(await get(server.address().port, '/vod/424242', { ...UA, 'cf-connecting-ip': '203.0.113.9' }), 301);
+        await get(server.address().port, '/api/vods/424242', { ...UA, 'cf-connecting-ip': '203.0.113.7' });
+        await get(server.address().port, '/api/clips/515151', { ...UA, 'cf-connecting-ip': '203.0.113.7' });
         await collector.flush().catch(() => {});
         // The collector batches on a timer; give the ingest one tick, then stop it flush-first.
         await new Promise((r) => setTimeout(r, 50));
@@ -107,11 +112,15 @@ async function get(port, path, headers = {}) {
     assert.ok(accounts.length >= 1 && accounts.every((a) => a === null), 'no account is named (account stays null without identify())');
     const events = calls.ingest.flatMap((c) => c.body.events || []);
     const byRoute = (r) => events.filter((e) => e.route === r);
-    assert.ok(byRoute('/v/:id').length >= 2 && byRoute('/c/:id').length >= 1 && byRoute('/@:handle').length >= 1,
-        `distinct templates kept: ${[...new Set(events.map((e) => e.route))].join(', ')}`);
-    assert.ok(!events.some((e) => /12345|67890|someone/.test(String(e.route))), 'no resolved identifier in any route template');
-    const vVisitors = new Set(byRoute('/v/:id').map((e) => e.visitor));
+    for (const template of ['/vod/:id', '/vods/:id', '/clip/:id', '/clips/:id', '/api/vods/:id', '/api/clips/:id']) {
+        assert.ok(byRoute(template).length >= 1, `template recorded: ${template} (seen: ${[...new Set(events.map((e) => e.route))].join(', ')})`);
+    }
+    assert.ok(!events.some((e) => /424242|515151/.test(String(e.route))), 'no resolved identifier in any route template');
+    const vVisitors = new Set(byRoute('/vod/:id').map((e) => e.visitor));
     assert.ok(vVisitors.size >= 2, 'same user agent behind the proxy still splits into distinct visitors by trusted address');
+    const { liveRouteTemplate } = require('../server/analytics-collect');
+    assert.strictEqual(liveRouteTemplate({ originalUrl: '/api/vods/424242/context?x=1' }), '/api/vods/:id/context', 'API subpaths keep their literal tail');
+    assert.strictEqual(liveRouteTemplate({ originalUrl: '/vods' }), undefined, 'the /vods list keeps the SDK default template');
 
     // Refused token endpoint: the request still succeeds (counting never breaks serving).
     const calls2 = { tokens: [], ingest: [] };

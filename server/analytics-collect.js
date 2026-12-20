@@ -30,18 +30,26 @@ function trustedClientIp(req) {
 }
 
 /**
- * Distinct route templates for Live's detail pages. Both watch families mount behind one
- * `/:id` pattern, so req.route.path alone merges clips and VODs into a single `/:id`
- * bucket; the concrete first segments keep them apart while still naming no resolved
- * identifier (the template carries :id/:handle/:slug, never the value).
+ * Distinct route templates for Live's detail pages. The watch redirects mount as
+ * /vod/:id, /vods/:id, /clip/:id, /clips/:id (server/web/video-handover.js) and the API
+ * detail reads as /api/vods/:id, /api/clips/:id behind mounted routers whose relative
+ * path is a bare `/:id`, so req.route.path alone merges clips and VODs (or drops the
+ * redirect routes). The concrete first segments keep all six apart while still naming
+ * no resolved identifier (templates carry :id/:handle/:slug, never the value).
  */
 function liveRouteTemplate(req) {
     const raw = String((req && (req.originalUrl || req.url)) || '').split('?', 1)[0];
     const seg = raw.split('/').filter(Boolean);
     if (!seg.length) return '/';
-    if (seg[0] === 'v') return '/v/:id';
-    if (seg[0] === 'c') return '/c/:id';
-    if (seg[0] === 'p') return '/p/:slug';
+    if (seg[0] === 'vod' && seg[1]) return '/vod/:id';
+    if (seg[0] === 'vods' && seg[1]) return '/vods/:id';
+    if (seg[0] === 'clip' && seg[1]) return '/clip/:id';
+    if (seg[0] === 'clips' && seg[1]) return '/clips/:id';
+    if (seg[0] === 'api' && (seg[1] === 'vods' || seg[1] === 'clips') && seg[2]) {
+        const rest = seg.slice(3, 6).filter((s) => /^[\w.-]+$/.test(s));
+        return `/api/${seg[1]}/:id${rest.length ? `/${rest.join('/')}` : ''}`;
+    }
+    if (seg[0] === 'p' && seg[1]) return '/p/:slug';
     if (seg[0].startsWith('@')) return '/@:handle';
     return undefined;
 }
@@ -80,4 +88,4 @@ function createAnalyticsCollector({ config, fetchImpl, log = console, env = proc
     }
 }
 
-module.exports = { createAnalyticsCollector };
+module.exports = { createAnalyticsCollector, liveRouteTemplate, trustedClientIp };
