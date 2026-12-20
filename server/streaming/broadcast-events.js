@@ -12,6 +12,11 @@ function broadcastKey(stream) {
     const id = stream && Number(stream.id);
     return Number.isFinite(id) && id > 0 ? `s:${id}` : null;
 }
+/** The durable chain key to stamp on a forwarded event (Chat attaches replay to the broadcast), else null. */
+function chainIdOf(stream) {
+    const id = stream && Number(stream.broadcast_id);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
 const ORIENTATIONS = new Set(['portrait', 'landscape']);
 const SOURCES = new Set(['camera', 'screen', 'audio', 'app']);
 const FIELDS = ['kind', 'name', 'device', 'from_device', 'to_device', 'orientation', 'from_source', 'to_source', 'gap_s', 'timestamp'];
@@ -85,4 +90,4 @@ function allow(streamId, kind, now = Date.now()) {
 }
 function _reset() { last.clear(); }
 
-module.exports = { KINDS, DEVICES, ORIENTATIONS, SOURCES, FIELDS, LIMIT_MS, broadcastKey, normalize, allow, _reset };
+module.exports = { KINDS, DEVICES, ORIENTATIONS, SOURCES, FIELDS, LIMIT_MS, broadcastKey, chainIdOf, normalize, allow, _reset };

@@ -3034,6 +3034,9 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
+        // Attach the event to its broadcast chain when the durable id is resolved (Chat replays by it).
+        const chainId = broadcastEvents.chainIdOf(stream);
+        if (chainId) event.broadcast_id = chainId;
         const sent = await require('../chat/chat-client').event({
             key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
             target: { kind: 'stream', id: stream.id },

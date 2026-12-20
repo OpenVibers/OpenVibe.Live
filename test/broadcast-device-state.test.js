@@ -40,6 +40,11 @@ console.warn = () => {};
     const routes = require('fs').readFileSync(require('path').join(__dirname, '../server/streaming/routes.js'), 'utf8');
     assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.setBroadcastDevice\(broadcastEvents\.broadcastKey\(stream\), device\)/.test(routes), 'the broadcast-device route persists by logical broadcast key');
     assert.ok(/attachBroadcastDevice\(stream\)/.test(routes), 'stream responses attach the remembered device for the owner');
+    // The forwarded Chat event carries the durable chain key when the stream row has one resolved.
+    assert.strictEqual(events.chainIdOf({ broadcast_id: a }), a, 'the chain key is the durable broadcast_id');
+    assert.strictEqual(events.chainIdOf({ broadcast_id: null, id: b }), null, 'an unresolved stream stamps nothing');
+    assert.strictEqual(events.chainIdOf({}), null);
+    assert.ok(/chainIdOf\(stream\)/.test(routes) && /event\.broadcast_id = chainId/.test(routes), 'the broadcast-event route stamps the chain key onto the forwarded frame');
     console.log('broadcast-device-state: device state is keyed per show (stream id), never shared across shows on one slot');
     try { await db.close(); } catch { /* */ }
     process.exit(0);
