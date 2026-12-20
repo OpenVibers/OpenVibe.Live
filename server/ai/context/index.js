@@ -64,6 +64,24 @@ async function streamerBlock(userId) {
     } catch { /* */ }
     return parts.join('\n');
 }
+// 12-19 (the owner: the AI viewers must be much better than ailala, a chat bot that answered "wtf is this platform" and
+// "what's your kick" for newcomers): the host answers such questions from facts only: what the site is, the streamer's
+// page here, and their channels elsewhere (the enabled restream destinations' public channel addresses; never a key
+// or an ingest address).
+async function factsBlock(userId) {
+    const parts = ['About this site: OpenVibe.Live, a free and open live-streaming site where anyone can go live straight from the browser, nothing to install.'];
+    try {
+        const u = await db.getUserById(userId);
+        if (u && u.username) parts.push(`The streamer's page here: https://openvibe.live/@${u.username}`);
+    } catch { /* */ }
+    try {
+        const dests = await db.getRestreamDestinationsByUserId(userId);
+        const urls = [...new Set((dests || []).filter(d => d && Number(d.enabled) && /^https:\/\/[^\s]+$/i.test(String(d.channel_url || '')))
+            .map(d => clip(d.channel_url, 120)))].slice(0, 6);
+        if (urls.length) parts.push(`The streamer's channels elsewhere (this stream is restreamed there): ${urls.join(' · ')}`);
+    } catch { /* */ }
+    return `Facts the host may share when asked (never invent any other link, name or fact):\n${parts.join('\n')}`;
+}
 function sessionBlock(stream) {
     if (!stream) return '';
     const parts = [];
@@ -117,6 +135,7 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const text = [
         await streamerBlock(userId),
         sessionBlock(stream),
+        await factsBlock(userId),
         `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings)}`,
         rulesBlock(settings),
         await runningBitsBlock(userId),
