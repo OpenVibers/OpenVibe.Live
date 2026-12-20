@@ -180,6 +180,38 @@
         } catch { return null; }
     }
 
+    /**
+     * A live edge that does not jump (12-20, the owner's phone note: the rewound seek thumb jumped by itself
+     * with no touch): polls re-anchor the edge every 20 s, and each correction used to move the bar's total
+     * under the thumb. The tracked edge advances with the wall clock between reads, never goes backward, and
+     * slews a forward correction in by at most 1 s per read beyond that growth — so a thumb paused mid-stream
+     * is still, except for the bar's real growth, and never jumps. One adoption is instant: the first
+     * server-clock candidate after elapsed-clock reads (the history's first answer, before anyone is rewound
+     * against the estimate). `key` scopes the tracker to one stream session; a new key re-anchors.
+     */
+    function edgeTracker() {
+        let smooth = null; let atMs = null; let key = null; let server = false;
+        return function edge(candidate, nowMs, opts) {
+            const o = opts || {};
+            const cand = num(candidate); const now = num(nowMs);
+            if (cand == null || now == null) return smooth != null ? smooth : (cand || 0);
+            const k = o.key != null ? String(o.key) : '';
+            if (smooth == null || k !== key) { smooth = cand; atMs = now; key = k; server = !!o.server; return smooth; }
+            const dt = Math.max(0, (now - atMs) / 1000);
+            atMs = now;
+            if (o.server && !server) { smooth = cand; server = true; return smooth; }
+            const expect = smooth + dt;
+            const diff = cand - expect;
+            // A correction beyond a minute is a session/clock reset, not poll jitter: adopt it at once.
+            // Smaller corrections slew in at most 1 s per read beyond the wall-clock growth, either way,
+            // so the bar's total never jumps under the thumb.
+            if (Math.abs(diff) > 60) { smooth = cand; return smooth; }
+            const slew = Math.max(1, dt);
+            smooth = expect + Math.max(-slew, Math.min(diff, slew));
+            return smooth;
+        };
+    }
+
     /** A playlist's own total: the sum of its #EXTINF durations (what a player can reach), its segment count, and whether it has ended. */
     function playlist(text) {
         let total = 0;
@@ -194,5 +226,5 @@
         return { total, segments, ended };
     }
 
-    return { model, playlist, parseSeek, momentIso, momentLink, samePart, LIVE_SLACK, END_MARGIN };
+    return { model, edgeTracker, playlist, parseSeek, momentIso, momentLink, samePart, LIVE_SLACK, END_MARGIN };
 });

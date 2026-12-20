@@ -3304,10 +3304,18 @@ async function _probeDvrPlaylist() {
     } catch { /* the last measurement stands */ }
 }
 
-/** The stream's live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
+/** The stream's live edge in stream seconds: the server's clock when the history gave it, else the uptime's,
+ * smoothed through the edge tracker (12-20, the owner's phone note): the 20 s poll re-anchors the edge and
+ * each re-anchor used to jump the bar's total under a rewound thumb; tracked, the edge never goes backward
+ * and forward corrections slew in, so the thumb moves only as the playhead really does. The tracker rides on
+ * dvrState (lazily created) so the vm-loaded extracts in the DVR tests see the same one. */
 function _dvrLiveEdge() {
-    if (dvrState.serverNow != null) return dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000);
-    return getLiveStreamElapsedSeconds();
+    const server = dvrState.serverNow != null;
+    const cand = server
+        ? dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000)
+        : getLiveStreamElapsedSeconds();
+    if (!dvrState._edgeTracker) dvrState._edgeTracker = OVDvrTime.edgeTracker();
+    return dvrState._edgeTracker(cand, Date.now(), { key: `${dvrState.epoch}:${dvrState.streamId}`, server });
 }
 
 /** The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the live edge. */
