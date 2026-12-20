@@ -4,7 +4,7 @@
 // s:<streamId>), and pin the known-after-start timing the report derives. Pure analyzer over
 // fixture rows — the CLI's database walk mirrors scripts/broadcast-merge-dryrun.js.
 const assert = require('assert');
-const { analyzeDeviceRows } = require('../scripts/broadcast-device-eval');
+const { analyzeDeviceRows, inWindowOf, deviceInWindow, sinceDayOf } = require('../scripts/broadcast-device-eval');
 
 const T0 = Date.parse('2026-12-20T00:00:00Z');
 const at = (min) => new Date(T0 + min * 60000).toISOString();
@@ -125,4 +125,24 @@ assert.deepStrictEqual(win.totals, { shows: 1, multiPart: 1, switches: 1, partsW
 assert.deepStrictEqual(win.shows[0].switches.map((w) => [w.fromId, w.toId]), [[2, 3]], 'only the consecutive in-window pair can switch (tablet->phone across the boundary is not compared)');
 assert.deepStrictEqual(win.timing, { samples: 2, medianMs: 60000, maxMs: 60000 }, 'ancestor lags are not timing samples');
 
-console.log('broadcast-device-eval: final-class changes, last-observation lag timing (even median), window-flagged stats, malformed/missing evidence gated: passed');
+// Review round 3 on #1645: SQL text comparison of naive columns against an ISO cutoff omitted
+// the boundary day; JS window decisions over normalized instants must not. Naive text at 15:00
+// on the cutoff day is in-window (space < 'T' made the old predicate drop the whole day).
+const CUTOFF = Date.parse('2026-11-20T14:00:00Z');
+assert.strictEqual(inWindowOf({ created_at: '2026-11-20 15:00:00' }, CUTOFF), true, 'naive boundary-day row is in-window');
+assert.strictEqual(inWindowOf({ ended_at: '2026-11-20T14:00:00.000Z' }, CUTOFF), true, 'a part ending exactly at the cutoff overlaps the window');
+assert.strictEqual(inWindowOf({ ended_at: '2026-11-20 13:59:59', started_at: '2026-11-20 13:00:00' }, CUTOFF), false, 'a part ending 1s before the cutoff is out');
+assert.strictEqual(inWindowOf({ created_at: 'not-a-date' }, CUTOFF), false, 'unparseable times never claim window membership');
+assert.strictEqual(sinceDayOf(CUTOFF), '2026-11-20', 'coarse SQL day is the UTC cutoff day');
+assert.strictEqual(deviceInWindow({ updated_at: '2026-11-20 15:00:00' }, CUTOFF), true, 'naive device update on the boundary day counts');
+assert.strictEqual(deviceInWindow({ updated_at: '2026-11-20 13:59:59' }, CUTOFF), false, 'device update before the cutoff does not');
+assert.strictEqual(deviceInWindow({ updated_at: 'garbage' }, CUTOFF), true, 'unparseable device rows surface as evidence instead of being filtered away');
+
+const malformed = analyzeDeviceRows({
+    streams: [{ id: 701, broadcast_id: null, started_at: 'not-a-date', created_at: at(0) }],
+    devices: [],
+});
+assert.strictEqual(malformed.ok, false, 'a malformed part timestamp fails the verdict');
+assert.deepStrictEqual(malformed.anomalies.map((a) => a.type), ['bad-part-timestamp'], 'malformed evidence is flagged, not silently dropped');
+
+console.log('broadcast-device-eval: final-class changes, last-observation lag timing (even median), window-flagged stats, JS cutoff decisions (boundary day, malformed flagged): passed');

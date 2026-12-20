@@ -41,6 +41,22 @@ const msOf = (v) => {
 };
 const keyOf = (id) => `s:${id}`;
 
+// Window membership is decided in JS over normalized instants (review round on #1645: text
+// comparison of naive 'YYYY-MM-DD HH:MM:SS' columns against an ISO 'T…Z' cutoff omits the whole
+// boundary day, because ' ' < 'T'). The CLI fetches with a coarse day-prefix predicate that
+// cannot omit the boundary day, then flags rows here. Overlap-inclusive: a part touching the
+// window (created, started or ended at/after the cutoff) is in it.
+const inWindowOf = (row, sinceMs) => [row.created_at, row.started_at, row.ended_at].some((v) => {
+    const ms = msOf(v);
+    return ms != null && ms >= sinceMs;
+});
+const deviceInWindow = (d, sinceMs) => {
+    const ms = msOf(d.updated_at);
+    return ms == null || ms >= sinceMs; // unparseable rows stay as (malformed) evidence, never silently dropped
+};
+// The coarse SQL predicate's day text (YYYY-MM-DD in UTC) for a cutoff instant.
+const sinceDayOf = (sinceMs) => new Date(sinceMs).toISOString().slice(0, 10);
+
 /**
  * streams: [{ id, broadcast_id, started_at, created_at, in_window? }] (times ms or ISO), closed
  * under broadcast_id; in_window marks the window's own parts (ancestors fetched for closure are
@@ -59,6 +75,11 @@ function analyzeDeviceRows(input) {
     for (const r of streams) {
         const id = r.id;
         if (id == null || byId.has(String(id))) continue;
+        // A present-but-unparseable timestamp is corrupted evidence, not a silent non-event:
+        // flag it instead of letting the row sort/filter as if the time were absent.
+        for (const col of ['started_at', 'created_at', 'ended_at']) {
+            if (r[col] != null && msOf(r[col]) == null) anomalies.push({ type: 'bad-part-timestamp', streamId: id, detail: `${col} ${JSON.stringify(r[col])} is not a parseable timestamp` });
+        }
         byId.set(String(id), {
             id,
             parent: r.broadcast_id != null && String(r.broadcast_id) !== String(id) ? r.broadcast_id : null,
@@ -173,11 +194,17 @@ async function main() {
     const silent = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
     await db.initDb({ script: true, log: silent });
     const conn = db.getDb();
-    const since = new Date(Date.now() - days * 86400000).toISOString();
+    const sinceMs = Date.now() - days * 86400000;
+    const since = new Date(sinceMs).toISOString();
     const cols = 'id, broadcast_id, started_at, ended_at, created_at';
-    // Boundary-day parts overlapping the cutoff are in scope even when created before it.
-    let rows = (await conn.prepare(`SELECT ${cols} FROM streams WHERE created_at >= ? OR started_at >= ? OR ended_at >= ? ORDER BY id`).all(since, since, since))
-        .map((r) => ({ ...r, in_window: true }));
+    // Coarse day-prefix fetch (review round on #1645): text-comparing naive UTC columns against
+    // an ISO cutoff omits the boundary day (' ' < 'T'), so SQL only narrows to the cutoff day
+    // onward and JS (inWindowOf) decides membership over normalized instants — overlap-inclusive
+    // and shape-proof for both naive and ISO rows.
+    const day = sinceDayOf(sinceMs);
+    const dayOf = (col) => `substr(replace(${col}, 'T', ' '), 1, 10) >= ?`;
+    let rows = (await conn.prepare(`SELECT ${cols} FROM streams WHERE ${dayOf('created_at')} OR ${dayOf('started_at')} OR ${dayOf('ended_at')} ORDER BY id`).all(day, day, day))
+        .map((r) => ({ ...r, in_window: inWindowOf(r, sinceMs) }));
     const seen = new Set(rows.map((r) => String(r.id)));
     for (let hop = 0; hop < MAX_HOPS; hop++) {
         const want = [...new Set(rows.map((r) => r.broadcast_id).filter((id) => id != null && !seen.has(String(id))))];
@@ -185,7 +212,7 @@ async function main() {
         const parents = await conn.prepare(`SELECT ${cols} FROM streams WHERE id IN (${want.map(() => '?').join(',')})`).all(...want);
         if (!parents.length) break;
         for (const p of parents) seen.add(String(p.id));
-        rows = rows.concat(parents.map((p) => ({ ...p, in_window: false })));
+        rows = rows.concat(parents.map((p) => ({ ...p, in_window: inWindowOf(p, sinceMs) })));
     }
     const keys = rows.map((r) => keyOf(r.id));
     const byKey = new Map();
@@ -193,9 +220,10 @@ async function main() {
         for (const d of await conn.prepare(`SELECT broadcast_key, device, updated_at FROM broadcast_device_state WHERE broadcast_key IN (${keys.map(() => '?').join(',')})`).all(...keys)) byKey.set(String(d.broadcast_key), d);
     }
     // Rows updated inside the window for parts the stream fetch did not return (missing or
-    // deleted parts) are evidence too — filtering to generated keys would hide them.
-    for (const d of await conn.prepare('SELECT broadcast_key, device, updated_at FROM broadcast_device_state WHERE updated_at >= ?').all(since)) {
-        if (!byKey.has(String(d.broadcast_key))) byKey.set(String(d.broadcast_key), d);
+    // deleted parts) are evidence too — filtering to generated keys would hide them. Same coarse
+    // day fetch as streams; deviceInWindow decides membership in JS.
+    for (const d of await conn.prepare(`SELECT broadcast_key, device, updated_at FROM broadcast_device_state WHERE ${dayOf('updated_at')}`).all(day)) {
+        if (!byKey.has(String(d.broadcast_key)) && deviceInWindow(d, sinceMs)) byKey.set(String(d.broadcast_key), d);
     }
     const devices = [...byKey.values()];
     const report = analyzeDeviceRows({ streams: rows, devices });
@@ -219,5 +247,5 @@ async function main() {
 if (require.main === module) {
     main().catch((e) => { console.error(e); process.exit(2); });
 } else {
-    module.exports = { analyzeDeviceRows, MAX_HOPS };
+    module.exports = { analyzeDeviceRows, inWindowOf, deviceInWindow, sinceDayOf, MAX_HOPS };
 }
