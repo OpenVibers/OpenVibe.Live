@@ -14,8 +14,10 @@
     border-radius: 14px;
     overflow: hidden;
     background: #05070c;
-    border: 1px solid rgba(255, 255, 255, .16);
-    box-shadow: 0 1px 0 rgba(255, 255, 255, .06) inset, 0 10px 28px -8px rgba(0, 0, 0, .7), 0 2px 6px rgba(0, 0, 0, .35);
+    /* M7-PIP part 2 (owner, 12-20): the border follows the theme — a tint of the site accent over the
+       theme's own line — with a soft accent glow, instead of a fixed white that looked wrong in light. */
+    border: 1px solid color-mix(in srgb, var(--accent, #3b82f6) 32%, var(--border-light, #2c3d5c));
+    box-shadow: 0 1px 0 rgba(255, 255, 255, .06) inset, 0 0 0 1px color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent), 0 0 22px -6px color-mix(in srgb, var(--accent, #3b82f6) 45%, transparent), 0 10px 28px -8px rgba(0, 0, 0, .7), 0 2px 6px rgba(0, 0, 0, .35);
     cursor: grab;
     touch-action: none;               /* pointer events drive the move, the pinch and the size */
     -webkit-user-select: none; user-select: none;
@@ -28,7 +30,7 @@
 .ov-pip.is-popped { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--ov-dur-2, .2s), visibility 0s linear var(--ov-dur-2, .2s); }
 .ov-pip.is-floating { position: fixed; z-index: 900; }
 .ov-pip.is-lifted { position: fixed; z-index: 905; will-change: transform; transition: none; }
-.ov-pip:hover { border-color: rgba(255, 255, 255, .3); }
+.ov-pip:hover { border-color: color-mix(in srgb, var(--accent, #3b82f6) 55%, var(--border-light, #2c3d5c)); }
 .ov-pip.is-dragging {
     cursor: grabbing; border-color: color-mix(in srgb, var(--accent, #3b82f6) 70%, transparent);
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #3b82f6) 45%, transparent), 0 26px 50px -14px rgba(0, 0, 0, .8), 0 6px 14px rgba(0, 0, 0, .4);
@@ -57,39 +59,59 @@
 }
 .ov-pip:hover .ov-pip-bar, .ov-pip:focus-within .ov-pip-bar, .ov-pip.is-active .ov-pip-bar, .ov-pip.is-dragging .ov-pip-bar,
 .ov-pip:not([data-state="live"]) .ov-pip-bar { opacity: 1; translate: 0 0; pointer-events: auto; }
+/* The title as one small glass pill with its live dot (M7-PIP part 2). Over the picture, so the glass stays
+   dark in both themes; the dot is the site's live red and breathes unless motion is off. */
 .ov-pip-title {
-    min-width: 0; display: inline-flex; align-items: center; gap: 5px;
+    min-width: 0; display: inline-flex; align-items: center; gap: 6px;
     font-size: .75rem; color: #fff; font-weight: 700; letter-spacing: .01em;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, .8);
+    padding: 3px 9px 3px 7px; border-radius: 999px;
+    background: rgba(8, 10, 16, .55); border: 1px solid rgba(255, 255, 255, .16);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
 }
-.ov-pip-title i { opacity: .85; font-size: .66rem; }
+.ov-pip-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--live-red, #ef4444); box-shadow: 0 0 6px color-mix(in srgb, var(--live-red, #ef4444) 80%, transparent); animation: ovPipDot 1.8s ease-in-out infinite; }
+@keyframes ovPipDot { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
+@media (prefers-reduced-motion: reduce) { html:not([data-ov-motion="on"]) .ov-pip-dot { animation: none; } }
 .ov-pip-title a { color: inherit; text-decoration: none; overflow: hidden; text-overflow: ellipsis; }
 .ov-pip-title a:hover, .ov-pip-title a:focus-visible { text-decoration: underline; }
 .ov-pip.is-portrait .ov-pip-bar { padding-inline: 5px; }
-.ov-pip-actions { display: flex; gap: 4px; flex-shrink: 0; }
-.ov-pip-actions button {
-    width: 26px; height: 26px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .16); cursor: pointer;
-    background: rgba(10, 12, 18, .55); color: #fff; font-size: .75rem; display: grid; place-items: center;
+/* The buttons grouped in one glass pill (M7-PIP part 2): the pill carries the glass and the border, the
+   buttons inside are flat with accent hovers, at least 30 px targets (36 px, 40 px to a finger). */
+.ov-pip-actions {
+    display: flex; gap: 2px; flex-shrink: 0; padding: 3px; border-radius: 999px;
+    background: rgba(8, 10, 16, .55); border: 1px solid rgba(255, 255, 255, .16);
     -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+.ov-pip-actions button {
+    width: 36px; height: 36px; border-radius: 50%; border: 0; cursor: pointer;
+    background: transparent; color: #fff; font-size: .78rem; display: grid; place-items: center;
     transition: background var(--ov-dur-1, .12s) var(--ov-ease-out, ease), transform var(--ov-dur-1, .12s) var(--ov-ease-spring, ease);
 }
-.ov-pip-actions button:hover { background: rgba(255, 255, 255, .22); transform: translateY(-1px); }
+.ov-pip-actions button:hover { background: color-mix(in srgb, var(--accent, #3b82f6) 38%, transparent); transform: translateY(-1px); }
 .ov-pip-actions button:active { transform: scale(.92); }
-.ov-pip-actions button[aria-pressed="true"] { background: var(--accent, #3b82f6); border-color: transparent; }
+.ov-pip-actions button[aria-pressed="true"] { background: var(--accent, #3b82f6); }
 /* Listening: this PIP has the sound; a ring says so while it lasts. */
-.ov-pip.is-listening { box-shadow: 0 0 0 2px var(--accent, #3b82f6), 0 10px 28px -8px rgba(0, 0, 0, .7); }
+.ov-pip.is-listening { box-shadow: 0 0 0 2px var(--accent, #3b82f6), 0 0 22px -6px color-mix(in srgb, var(--accent, #3b82f6) 45%, transparent), 0 10px 28px -8px rgba(0, 0, 0, .7); }
 
-/* The corner that sizes it: a soft grip that shows on hover and is always there to a finger. */
+/* The corner that sizes it (M7-PIP part 2): a clean rounded bracket echoing the box's own corner radius,
+   instead of the striped grip. Quiet at rest, accent on hover/drag, and always there to a finger. */
 .ov-pip-resize {
     position: absolute; right: 0; bottom: 0; z-index: 3;
-    width: 22px; height: 22px; cursor: nwse-resize; touch-action: none;
-    background:
-        linear-gradient(135deg, transparent 52%, rgba(255, 255, 255, .7) 52%, rgba(255, 255, 255, .7) 60%,
-                        transparent 60%, transparent 70%, rgba(255, 255, 255, .7) 70%, rgba(255, 255, 255, .7) 78%, transparent 78%);
+    width: 28px; height: 28px; cursor: nwse-resize; touch-action: none;
     opacity: 0; transition: opacity var(--ov-dur-2, .15s) var(--ov-ease-out, ease);
 }
+.ov-pip-resize::after {
+    content: ""; position: absolute; right: 3px; bottom: 3px; width: 15px; height: 15px;
+    border-right: 2px solid color-mix(in srgb, #fff 72%, transparent);
+    border-bottom: 2px solid color-mix(in srgb, #fff 72%, transparent);
+    border-bottom-right-radius: 11px;
+    transition: border-color var(--ov-dur-1, .12s) var(--ov-ease-out, ease), transform var(--ov-dur-1, .12s) var(--ov-ease-out, ease);
+}
 .ov-pip:hover .ov-pip-resize, .ov-pip.is-active .ov-pip-resize, .ov-pip.is-resizing .ov-pip-resize { opacity: 1; }
+.ov-pip:hover .ov-pip-resize::after, .ov-pip.is-active .ov-pip-resize::after, .ov-pip.is-resizing .ov-pip-resize::after {
+    border-color: var(--accent, #3b82f6); transform: scale(1.12);
+}
 
 /* Waiting: the mark at work over its last picture, never a black box. Connecting and waiting for frames are "busy";
    a dropped connection is the mark asleep while it tries again. */
@@ -148,7 +170,7 @@
 
 /* Touch: the controls are always reachable (no hover) and big enough for a finger. */
 @media (pointer: coarse) {
-    .ov-pip-actions button { width: 32px; height: 32px; font-size: .78rem; }
+    .ov-pip-actions button { width: 40px; height: 40px; font-size: .84rem; }
     .ov-pip-resize { width: 30px; height: 30px; opacity: .85; }
 }
 @media (max-width: 640px) {

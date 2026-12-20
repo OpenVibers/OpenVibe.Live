@@ -1,0 +1,151 @@
+'use strict';
+/**
+ * M7-PIP part 2 (owner, 12-20), in real Chrome: the PiP container matches the site in both themes.
+ *   - the border is theme-tinted (accent over the theme line), never the old fixed white, with a soft
+ *     accent glow in box-shadow;
+ *   - the title is a small glass pill with a 7 px live dot;
+ *   - the buttons sit flat in one glass pill, raised targets (36 px mouse, 40 px to a finger), accent hover;
+ *   - the resize corner is a clean rounded bracket (no striped gradient), quiet at rest.
+ * Measured at 390 + 1280, dark (default Vibe tokens) and light (daylight tokens as theme-loader applies
+ * them), docked in the player. Skips (exit 0) without Playwright/Chrome unless OV_REQUIRE_BROWSER=1.
+ */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+
+function findPlaywright() {
+    for (const where of [process.env.PLAYWRIGHT_PATH, process.env.PLAYWRIGHT_MODULE, 'playwright', 'playwright-core', '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright']) {
+        if (!where) continue;
+        try { return require(where); } catch { /* next */ }
+    }
+    return null;
+}
+const playwright = findPlaywright();
+const chrome = process.env.CHROME_BIN || '/usr/bin/google-chrome';
+const root = path.join(__dirname, '..');
+if (!playwright || !fs.existsSync(chrome)) {
+    const why = !playwright ? 'no Playwright' : 'no Chrome';
+    if (process.env.OV_REQUIRE_BROWSER === '1') {
+        process.stderr.write(`stream-pip-style-chrome: FAIL (not skipped): ${why}\n`);
+        process.exit(1);
+    }
+    console.log(`stream-pip-style-chrome: skipped (${why}; set PLAYWRIGHT_PATH / CHROME_BIN)`);
+    process.exit(0);
+}
+
+const builtin = require(path.join(root, 'node_modules/openvibe-shared/builtin-themes.js'));
+const themeVars = (slug) => {
+    const t = builtin.BUILTIN_THEMES.find((x) => x.slug === slug);
+    return { ...t.variables, ...builtin.deriveTokens(t.variables) };
+};
+const hexRgb = (h) => { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+
+const pipJs = fs.readFileSync(path.join(root, 'public/js/stream-pip.js'), 'utf8');
+const pipCss = fs.readFileSync(path.join(root, 'public/css/features/pip.css'), 'utf8');
+const page = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PiP style</title>
+<style>body{margin:0;background:#0a0f1c;font:14px system-ui}#video-container{position:relative;width:100%;height:540px;background:#111}</style>
+<div id="video-container"><video id="main" muted playsinline></video></div>
+<script>
+window.OVFloat = { attach(el, opts) {
+    const geom = { x: .6, y: .65, w: .25, mode: 'dock', tuck: null, muted: true, at: 0 };
+    const small = window.innerWidth < 500;
+    el.style.position = 'absolute'; el.style.left = small ? '52%' : '60%'; el.style.top = '62%';
+    el.style.width = small ? '150px' : '300px'; el.style.height = small ? '86px' : '170px';
+    opts.frame && opts.frame.appendChild(el);
+    return { geom: () => ({ ...geom }), set(p) { Object.assign(geom, p); },
+        settle() {}, save() {}, destroy() {}, tuck() {}, untuck() {}, reset() {}, toggleMode() {}, setAspect() {}, metrics: () => ({ rw: 960 }) };
+} };
+window.flvjs = { isSupported: () => true, Events: { ERROR: 'error' }, createPlayer() { return { on() {}, attachMediaElement() {}, load() {}, destroy() {} }; } };
+window.fetch = async () => ({ ok: true, json: async () => ({ pips: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] }) });
+</script>
+<style>${pipCss}</style>
+<script>${pipJs}</script>`;
+
+const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(page); });
+
+async function measure(browser, { width, theme, touch }) {
+    const slug = theme === 'light' ? 'daylight' : 'vibe';
+    const vars = themeVars(slug);
+    const ctx = await browser.newContext({
+        viewport: { width, height: 800 },
+        hasTouch: !!touch, isMobile: !!touch,
+        colorScheme: theme,
+    });
+    const pg = await ctx.newPage();
+    const errors = [];
+    pg.on('pageerror', (e) => errors.push(e.message));
+    await pg.goto(`http://127.0.0.1:${server.address().port}/`);
+    await pg.evaluate((v) => {
+        const root_ = document.documentElement;
+        for (const [k, val] of Object.entries(v)) root_.style.setProperty(k, val);
+        root_.setAttribute('data-theme-mode', '${theme}');
+    }, vars);
+    await pg.evaluate(async () => {
+        await window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] });
+    });
+    await pg.waitForFunction(() => !!document.querySelector('.ov-pip'), null, { timeout: 8000 });
+    await pg.hover('.ov-pip').catch(() => {});
+    const m = await pg.evaluate(() => {
+        const el = document.querySelector('.ov-pip');
+        const cs = getComputedStyle(el);
+        const title = el.querySelector('.ov-pip-title');
+        const tcs = getComputedStyle(title);
+        const dot = title.querySelector('.ov-pip-dot');
+        const actions = el.querySelector('.ov-pip-actions');
+        const acs = getComputedStyle(actions);
+        const btn = actions.querySelector('[data-act="mute"]') || actions.querySelector('button');   // the extras hide on a small PiP
+        const br = btn.getBoundingClientRect();
+        const grip = el.querySelector('.ov-pip-resize');
+        const after = getComputedStyle(grip, '::after');
+        return {
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            border: cs.borderTopColor, shadow: cs.boxShadow,
+            titleRadius: tcs.borderTopLeftRadius, titleBg: tcs.backgroundColor, titleDisplay: tcs.display,
+            dot: dot ? [Math.round(dot.getBoundingClientRect().width), Math.round(dot.getBoundingClientRect().height)] : null,
+            pillRadius: acs.borderTopLeftRadius, pillBg: acs.backgroundColor,
+            btn: [Math.round(br.width), Math.round(br.height)],
+            gripBg: getComputedStyle(grip).backgroundImage, gripBorderR: after.borderRightWidth, gripRadius: after.borderBottomRightRadius,
+            errors: [],
+        };
+    });
+    m.errors = errors;
+    await pg.screenshot({ path: `/tmp/m7-pip-style-${theme}-${width}${touch ? '-touch' : ''}.png` });
+    await ctx.close();
+    return { m, vars };
+}
+
+(async () => {
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const browser = await playwright.chromium.launch({ executablePath: chrome, args: ['--no-sandbox'] });
+    try {
+        for (const theme of ['dark', 'light']) {
+            for (const width of [390, 1280]) {
+                const { m, vars } = await measure(browser, { width, theme, touch: width === 390 });
+                const [ar, ag, ab] = hexRgb(vars['--accent']);
+                const label = `${theme} ${width}px`;
+                assert.strictEqual(m.overflow, 0, `${label}: no sideways overflow`);
+                assert.deepStrictEqual(m.errors, [], `${label}: no page errors`);
+                assert.notStrictEqual(m.border, 'rgba(255, 255, 255, 0.16)', `${label}: border is not the old fixed white (got ${m.border})`);
+                const srgb = [ar, ag, ab].map((v) => (v / 255).toFixed(6)).join(' ');
+                assert.ok(m.shadow.includes(`color(srgb ${srgb}`) || m.shadow.includes(`rgb(${ar}, ${ag}, ${ab})`), `${label}: soft accent glow in shadow (got ${m.shadow.slice(0, 90)}...)`);
+                assert.strictEqual(m.titleRadius, '999px', `${label}: title is a pill`);
+                assert.strictEqual(m.titleBg, 'rgba(8, 10, 16, 0.55)', `${label}: title glass over the picture`);
+                if (width === 1280) assert.deepStrictEqual(m.dot, [7, 7], `${label}: live dot 7px`);
+                else assert.strictEqual(m.titleDisplay, 'none', `${label}: a 150px PiP hides its title by design (container query)`);
+                assert.strictEqual(m.pillRadius, '999px', `${label}: actions grouped in one pill`);
+                assert.strictEqual(m.pillBg, 'rgba(8, 10, 16, 0.55)', `${label}: actions glass`);
+                const minBtn = width === 390 ? 40 : 36;
+                assert.ok(m.btn[0] >= minBtn && m.btn[1] >= minBtn, `${label}: button targets >= ${minBtn}px (got ${m.btn})`);
+                assert.strictEqual(m.gripBg, 'none', `${label}: corner has no striped gradient`);
+                assert.strictEqual(m.gripBorderR, '2px', `${label}: corner bracket drawn`);
+                console.log(`ok ${label}: border=${m.border} btn=${m.btn[0]}x${m.btn[1]} dot=${m.dot} grip=${m.gripBorderR}/${m.gripRadius}`);
+            }
+        }
+        console.log('stream-pip-style-chrome: theme border+glow, title pill+dot, button pill targets, corner bracket, both themes at 390/1280: passed');
+    } finally {
+        await browser.close();
+        server.close();
+    }
+})().catch((e) => { console.error(e); process.exit(1); });
