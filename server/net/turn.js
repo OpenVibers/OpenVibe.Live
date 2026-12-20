@@ -27,13 +27,20 @@ function turnCredentials(tag = 'anon') {
     return null;
 }
 
-/** [{ urls, username, credential }] for a TURN URL (udp + tcp), or [] when it cannot be authenticated. */
+/** [{ urls, username, credential }] for a TURN URL, or [] when it cannot be authenticated. A `turn:` URL gets
+ * its UDP entry and a TCP fallback; one that already names transport=tcp (including a `turns:` TLS address such as
+ * turns:turn.openvibe.live:443?transport=tcp) is left as the single entry, with no duplicate transport parameter. */
 function turnEntries(url, tag) {
     if (!url) return [];
     const creds = turnCredentials(tag);
     if (!creds) return [];
-    const tcp = url.includes('?') ? `${url}&transport=tcp` : `${url}?transport=tcp`;
-    return [{ urls: url, username: creds.username, credential: creds.credential }, { urls: tcp, username: creds.username, credential: creds.credential }];
+    const split = url.indexOf('?');
+    const base = split < 0 ? url : url.slice(0, split);
+    const query = new URLSearchParams(split < 0 ? '' : url.slice(split + 1));
+    const configuredTcp = query.getAll('transport').length === 1 && query.get('transport').toLowerCase() === 'tcp';
+    query.set('transport', 'tcp');
+    const tcp = `${base}?${query}`;
+    return (configuredTcp ? [url] : [url, tcp]).map((urls) => ({ urls, username: creds.username, credential: creds.credential }));
 }
 
 module.exports = { turnCredentials, turnEntries, TTL_SECONDS };
