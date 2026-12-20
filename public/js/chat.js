@@ -514,6 +514,8 @@ function applyChatSettings() {
     });
     // ... and the room around it: the sheet's header, the goal bar and the channel line take less (ask 366).
     document.documentElement.classList.toggle('chat-compact', !!chatSettings.compactMode);
+    // Term chips: the user's setting turns the site/feature links on or off without re-rendering messages.
+    if (typeof _chatSyncTermChips === 'function') _chatSyncTermChips(document);
     // Sync all settings panel checkboxes/selects if any are open
     syncSettingsPanelUI();
     updateFullscreenChatOverlayState();
@@ -937,6 +939,7 @@ function renderFullscreenChatRecent() {
         const el = document.createElement('div');
         el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
         el.innerHTML = entry.html;
+        if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
         messages.appendChild(el);
         scheduleFullscreenChatFade(el);
     });
@@ -1037,6 +1040,7 @@ function queueFullscreenChatEntry(entry) {
     const el = document.createElement('div');
     el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
     el.innerHTML = entry.html;
+    if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
     // Upright: follow the newest unless the viewer scrolled up to read.
     const upright = _fsPortrait();
     const atEnd = !upright || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
@@ -2180,6 +2184,8 @@ function _applyChatEdited(evt) {
         el.classList.toggle('chat-msg-tts-off', muted);
         const shown = muted ? raw.replace(/^\s*\.\s?/, '') : raw;
         text.innerHTML = typeof parseEmotes === 'function' ? parseEmotes(shown) : esc(shown);
+        text.removeAttribute('data-chat-terms');
+        _chatLinkTerms(text);
         _chatEditedMark(el, m.edited_at);
         el._ovRaw = raw;
         if (el._ovMsg) el._ovMsg.message = raw.slice(0, 100);
@@ -2639,6 +2645,127 @@ function _friendlyToggleInfo(btn) {
     btn.setAttribute('aria-expanded', String(!text.hidden));
 }
 
+/* ── Term chips (plan-link-graph-1218 piece 5): OpenVibe site names and features as light chips in live chat ──
+   The registry is Network's public GET /api/v1/terms. We keep only site and feature terms, compile the shared
+   ov-terms matcher once, and link each message's rendered .chat-text DOM (OVTerms.linkDom skips existing links,
+   code, quotes and headings). The user's "Site and feature chips" setting removes/restores the anchors' hrefs, so
+   off leaves plain text, not hidden words. Any failure leaves the chat text untouched. */
+const CHAT_TERM_KINDS = new Set(['site', 'feature']);
+const CHAT_TERM_DEFAULT_REGISTRY = 'https://openvibe.network/api/v1/terms';
+const _chatTermState = { matcher: null, pending: null, script: null, started: false, done: false, failedAt: 0 };
+
+function _chatTermRegistryUrl() {
+    const meta = document.querySelector ? document.querySelector('meta[name="ov-terms-url"]') : null;
+    return (meta && meta.content) || CHAT_TERM_DEFAULT_REGISTRY;
+}
+
+function _chatEnsureOVTerms() {
+    if (window.OVTerms && typeof window.OVTerms.compile === 'function') return Promise.resolve(window.OVTerms);
+    if (_chatTermState.script) return _chatTermState.script;
+    _chatTermState.script = new Promise((resolve) => {
+        const s = document.createElement('script');
+        s.src = '/shared/ov-terms.js';
+        s.async = true;
+        s.onload = () => { _chatTermState.script = null; resolve(window.OVTerms || null); };
+        s.onerror = () => { _chatTermState.script = null; resolve(null); };
+        (document.head || document.documentElement).appendChild(s);
+    });
+    return _chatTermState.script;
+}
+
+function _chatLoadTermMatcher() {
+    if (_chatTermState.matcher) return Promise.resolve(_chatTermState.matcher);
+    if (_chatTermState.pending) return _chatTermState.pending;
+    if (_chatTermState.done || Date.now() - _chatTermState.failedAt < 60000) return Promise.resolve(null);
+    _chatTermState.pending = (async () => {
+        const terms = await _chatEnsureOVTerms();
+        if (!terms || typeof terms.compile !== 'function') return null;
+        const res = await fetch(_chatTermRegistryUrl(), {
+            credentials: 'omit',
+            headers: { Accept: 'application/json' },
+        });
+        if (!res || !res.ok) throw new Error('terms registry unavailable');
+        const body = await res.json();
+        if (!body || !Array.isArray(body.terms)) throw new Error('terms registry malformed');
+        const publicTerms = body.terms.filter((t) => t && CHAT_TERM_KINDS.has(String(t.kind || '')));
+        _chatTermState.done = true;
+        if (!publicTerms.length) return null;
+        const matcher = terms.compile(publicTerms, { version: typeof body.version === 'string' ? body.version : null });
+        _chatTermState.matcher = matcher && matcher.size ? matcher : null;
+        return _chatTermState.matcher;
+    })().catch(() => {
+        _chatTermState.failedAt = Date.now();
+        return null;
+    }).finally(() => { _chatTermState.pending = null; });
+    return _chatTermState.pending;
+}
+
+function _chatSyncTermChips(root) {
+    const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    const links = [];
+    if (scope.matches && scope.matches('a.ov-term')) links.push(scope);
+    for (const a of scope.querySelectorAll('a.ov-term')) links.push(a);
+    const on = chatSettings.chatTermChips !== false;
+    for (const a of links) {
+        if (!a.hasAttribute('data-ov-href')) {
+            const href = a.getAttribute('href');
+            if (!href) continue;
+            a.setAttribute('data-ov-href', href);
+        }
+        const href = a.getAttribute('data-ov-href');
+        if (!href) continue;
+        if (on) {
+            if (a.getAttribute('href') !== href) a.setAttribute('href', href);
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener noreferrer');
+        } else {
+            a.removeAttribute('href');
+            a.removeAttribute('target');
+            a.removeAttribute('rel');
+        }
+    }
+}
+
+function _chatApplyTermChips(scope, matcher) {
+    if (!scope || typeof scope.querySelectorAll !== 'function' || !matcher || !window.OVTerms ||
+        typeof window.OVTerms.linkDom !== 'function') return 0;
+    const targets = [];
+    if (scope.matches && scope.matches('.chat-text, .fullscreen-chat-text') && !scope.dataset.chatTerms) targets.push(scope);
+    for (const el of scope.querySelectorAll('.chat-text, .fullscreen-chat-text')) if (!el.dataset.chatTerms) targets.push(el);
+    let linked = 0;
+    for (const el of targets) {
+        if (!el.textContent || !el.textContent.trim()) continue;
+        el.dataset.chatTerms = '1';
+        try {
+            const mentions = window.OVTerms.linkDom(el, { matcher, density: 0 });
+            linked += Array.isArray(mentions) ? mentions.length : 0;
+        } catch { /* leave the message plain */ }
+    }
+    return linked;
+}
+
+/** Link the message text in `root` with the cached matcher, loading it once; safe to call per render. */
+function _chatLinkTerms(root) {
+    const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    if (_chatTermState.matcher) {
+        _chatApplyTermChips(scope, _chatTermState.matcher);
+        _chatSyncTermChips(scope);
+        return;
+    }
+    if (_chatTermState.done || _chatTermState.started || Date.now() - _chatTermState.failedAt < 60000) return;
+    _chatTermState.started = true;
+    _chatLoadTermMatcher().then((matcher) => {
+        _chatTermState.started = false;
+        if (!matcher) return;
+        _chatApplyTermChips(document, matcher);
+        _chatSyncTermChips(document);
+    });
+}
+
+if (typeof document !== 'undefined') _chatLinkTerms(document);
+/* ── end term chips ── */
+
 /**
  * Build one chat row. Shared by every surface — the stream/channel chat, the global /chat page,
  * the popout, the broadcast desk and the floating widget (opts.widget: compact, no avatar,
@@ -2901,6 +3028,7 @@ function buildChatMessageEl(msg, opts = {}) {
     // tts-off messages drop the ":" so it reads "name 🔇 message" after the mute marker.
     const separator = (ttsOff || msg.message_type === 'soundboard' || msg.message_type === 'channel-sound') ? ' ' : ': ';
     el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}${separator}<span class="chat-text">${text}</span>`;
+    _chatLinkTerms(el);
     if (msg.edited_at) _chatEditedMark(el, msg.edited_at);
 
     // Auto-translation under the message (live 'chat_translation' event, or persisted
@@ -6126,6 +6254,7 @@ function _buildCrossfeedEl(msg) {
     const cfCore = msg.core_username || (isRelayMsg ? '' : (msg.username || ''));
     const cfNameAttrs = chatNameAttrs(msg);
     el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}"${cfNameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
+    _chatLinkTerms(el);
     if (msg.id && (!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
         el._ovMsg = { id: msg.id, username: msg.username, user_id: msg.user_id, message: rawText.slice(0, 100) };
         el._ovRaw = rawText;
@@ -6726,6 +6855,10 @@ function buildSettingsPanelHTML() {
             <label class="csp-row">
                 <span>Show stream events</span>
                 <input type="checkbox" data-setting="showStreamEvents" onchange="onChatSettingChange(this)">
+            </label>
+            <label class="csp-row" title="Show OpenVibe site names and features as light chips in chat. Off leaves the words as plain text.">
+                <span>Site and feature chips</span>
+                <input type="checkbox" data-setting="chatTermChips" onchange="onChatSettingChange(this)">
             </label>
             <label class="csp-row">
                 <span>Highlight @Mentions</span>
