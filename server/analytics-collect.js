@@ -49,21 +49,32 @@ function liveRouteTemplate(req) {
     return undefined;
 }
 
-// Give the optional sender a short, best-effort flush after HTTP drain. Start it in
-// parallel with the required close steps; only join it after the database is closed.
-function withAnalyticsFlush(getCollector, closeSteps, log = console) {
+// Start the best-effort send after HTTP drain, in parallel with required close steps.
+// Its 250 ms budget is also bounded by the original shutdown deadline, with time
+// left for gracefulStop to report a clean exit after the required steps finish.
+function withAnalyticsFlush(getCollector, closeSteps, { shutdownDeadline, log = console }) {
+    const flushMs = 250;
+    const exitReserveMs = 50;
     let done;
+    let flushUntil;
     return [
         () => {
+            const now = performance.now();
+            if (shutdownDeadline() - now <= exitReserveMs) return;
             const collector = getCollector();
             if (collector) {
-                done = within(250, Promise.resolve().then(() => collector.stop()).catch((err) => {
+                flushUntil = now + flushMs;
+                done = Promise.resolve().then(() => collector.stop()).catch((err) => {
                     log.error('[Analytics] P1 collector shutdown:', err);
-                }));
+                });
             }
         },
         ...closeSteps,
-        () => done,
+        () => {
+            if (!done) return;
+            const waitMs = Math.floor(Math.min(flushUntil, shutdownDeadline() - exitReserveMs) - performance.now());
+            if (waitMs > 0) return within(waitMs, done);
+        },
     ];
 }
 

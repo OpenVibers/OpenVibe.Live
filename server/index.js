@@ -175,12 +175,14 @@ const { gracefulStop, telemetry } = require('openvibe-sdk/service');
 const { createAnalyticsCollector, withAnalyticsFlush } = require('./analytics-collect');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 let telemetryRetention = null;   // request telemetry's 14-day retention, started in start() (never under LIVE_DRILL)
+const SHUTDOWN_DEADLINE_MS = 5000;
+let shutdownDeadline;
 const stopper = gracefulStop({
     name: 'Live',
     server,
     signals: false,
     drainMs: 4000,
-    deadlineMs: 5000,
+    deadlineMs: SHUTDOWN_DEADLINE_MS,
     deadlineExitCode: 1,
     stop: [
         () => {
@@ -235,7 +237,7 @@ const stopper = gracefulStop({
             await db.close();
             console.log('[Server] Goodbye — keep the vibe alive.');
         },
-    ]),
+    ], { shutdownDeadline: () => shutdownDeadline }),
 });
 
 // What this server runs (ADR-016): GET /release.json below, and release_info in /metrics.
@@ -1916,6 +1918,8 @@ function shutdown(signal) {
         setTimeout(() => process.exit(0), 3000).unref();
         return;
     }
+    // Repeated signals reuse the SDK's stop; they must not extend its optional budget.
+    if (!stopper.stopping()) shutdownDeadline = performance.now() + SHUTDOWN_DEADLINE_MS;
     stopper.stop(signal); // floating-ok: stop() never rejects
 }
 

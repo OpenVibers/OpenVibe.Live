@@ -57,7 +57,14 @@ async function request(port, path, headers = {}, method = 'GET') {
 }
 
 async function verifyShutdown() {
-    for (const mode of ['disabled', 'healthy', 'failed', 'stalled']) {
+    const modes = ['disabled', 'healthy', 'failed', 'stalled'];
+    for (const [tight, mode] of [false, true].flatMap((tight) => modes.map((mode) => [tight, mode]))) {
+        const caseName = (tight ? 'short' : 'ordinary') + ' shutdown budget, collector ' + mode;
+        const drainMs = tight ? 100 : 4000;
+        const deadlineMs = tight ? 750 : 5000;
+        let shutdownDeadline;
+        let slowRequest;
+        let entered;
         const calls = { tokens: [], ingest: [] };
         let release;
         let announce;
@@ -67,22 +74,31 @@ async function verifyShutdown() {
             env: { ...LIVE_ENV, ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest', ANALYTICS_VISITOR_KEY: VISITOR_KEY },
             fetchImpl: fakeFetch(calls, {
                 tokenStatus: mode === 'failed' ? 500 : 200,
-                onIngest: mode === 'stalled' ? () => { announce(); return held; } : undefined,
+                onIngest: mode === 'stalled' ? () => { announce(); return held; }
+                    : mode === 'healthy' ? () => new Promise((resolve) => setTimeout(resolve, 25)) : undefined,
             }),
         });
         const app = express();
         if (collector) app.use(collector);
         app.get('/api/ping', (_req, res) => res.send('ok'));
+        const slowEntered = new Promise((resolve) => { entered = resolve; });
+        app.get('/held', () => entered());
         const phases = [];
+        const finish = (name) => async () => {
+            if (tight) await new Promise((resolve) => setTimeout(resolve, 12));
+            phases.push(name);
+        };
         const server = http.createServer(app);
         const stopper = gracefulStop({
-            server, signals: false, drainMs: 4000, deadlineMs: 5000, exit() {}, log: silent,
+            server, signals: false, drainMs, deadlineMs, exit() {}, log: silent,
+            // Model a slow required stop step and a request that uses the entire HTTP drain.
+            stop: tight ? [() => new Promise((resolve) => setTimeout(resolve, 450))] : [],
             close: withAnalyticsFlush(() => collector, [
-                () => phases.push('legacy analytics'),
-                () => phases.push('telemetry retention'),
-                () => phases.push('telemetry'),
-                () => phases.push('database'),
-            ], silent),
+                finish('legacy analytics'),
+                finish('telemetry retention'),
+                finish('telemetry'),
+                finish('database'),
+            ], { shutdownDeadline: () => shutdownDeadline, log: silent }),
         });
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
         try {
@@ -100,19 +116,33 @@ async function verifyShutdown() {
                 assert.strictEqual(await request(server.address().port, '/api/ping'), 200);
                 assert.strictEqual(collector.stats().buffered, 2, 'one in-flight event and one queued');
             }
-            assert.strictEqual(await stopper.stop(), 0, mode + ': required close did not hit the shutdown deadline');
-            assert.deepStrictEqual(phases, ['legacy analytics', 'telemetry retention', 'telemetry', 'database'], mode);
+            if (tight) {
+                slowRequest = http.get({ host: '127.0.0.1', port: server.address().port, path: '/held' });
+                slowRequest.on('error', () => {}); // the real SDK cuts the unfinished request at drainMs
+                await slowEntered;
+            }
+            shutdownDeadline = performance.now() + deadlineMs;
+            assert.strictEqual(await stopper.stop(), 0, caseName + ': required close did not hit the shutdown deadline');
+            assert.deepStrictEqual(phases, ['legacy analytics', 'telemetry retention', 'telemetry', 'database'], caseName);
             if (mode === 'disabled' || mode === 'failed') assert.strictEqual(calls.ingest.length, 0, mode);
             if (mode === 'healthy') assert.strictEqual(collector.stats().delivered, 1, 'healthy shutdown flushes the queue');
             if (mode === 'stalled') {
                 assert.strictEqual(collector.stats().buffered, 2, 'critical close completed while optional delivery was still stalled');
             }
         } finally {
+            slowRequest?.destroy();
             release();
             if (collector) await collector.stop();
             if (server.listening) await new Promise((resolve) => server.close(resolve));
         }
     }
+
+    const stages = [];
+    const expired = withAnalyticsFlush(() => ({ stop() { stages.push('optional'); } }), [
+        () => stages.push('required'),
+    ], { shutdownDeadline: () => performance.now(), log: silent });
+    for (const step of expired) await step();
+    assert.deepStrictEqual(stages, ['required'], 'optional work is skipped if it would cut into required close time');
 }
 
 (async () => {
