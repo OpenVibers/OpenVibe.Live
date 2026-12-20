@@ -19,14 +19,14 @@ if (!h.findChrome()) throw new Error('Chrome is required for chat-live-chip-real
         await page.send('Page.addScriptToEvaluateOnNewDocument', { source: seed });
         await page.goto(srv.base + '/chat?classic=1', { maxMs: 20000 });
         // Condition, not a fixed 1.2 s sleep (MU-T1): the classic route and its handler are loaded.
-        await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=() => { const classic=!!document.querySelector('#page-chat .global-chat-main:not([hidden])'); if (classic && typeof hopToStreamSlot==='function') return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the classic /chat route never became ready')); setTimeout(wait,50); }; wait(); })`);
+        await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=() => { const classic=!!document.querySelector('#page-chat .global-chat-main:not([hidden])'); if (classic && typeof hopToStreamSlot==='function') return resolve(true); if (Date.now()-t0>5000) return reject(new Error('the classic /chat route never became ready')); setTimeout(wait,50); }; wait(); })`, 15000);
         const ready = JSON.parse(await page.evaluate(`JSON.stringify({path:location.pathname,classic:!!document.querySelector('#page-chat .global-chat-main:not([hidden])'),frame:document.querySelectorAll('.chat-app-frame').length,navbars:document.querySelectorAll('.openvibe-navbar').length,handler:typeof hopToStreamSlot})`));
         assert.strictEqual(ready.path, '/chat');
         assert.strictEqual(ready.classic, true, 'the explicit classic route uses Live\'s own chat');
         assert.strictEqual(ready.frame, 0, 'classic does not mount the embedded Chat app');
         assert.strictEqual(ready.navbars, 1, 'the real /chat page has one navbar');
         assert.strictEqual(ready.handler, 'function', 'the real chat handler is loaded');
-        await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=() => { const chip=document.querySelector('.chat-stream-badge-live'); if (chip) return resolve(true); if (Date.now()-t0>8000) return reject(new Error('the app never rendered a live chip')); setTimeout(wait,50); }; wait(); })`);
+        await page.evaluate(`new Promise((resolve, reject) => { const t0=Date.now(); const wait=() => { const chip=document.querySelector('.chat-stream-badge-live'); if (chip) return resolve(true); if (Date.now()-t0>5000) return reject(new Error('the app never rendered a live chip')); setTimeout(wait,50); }; wait(); })`, 15000);
         const chip = JSON.parse(await page.evaluate(`(() => { const c=document.querySelector('.chat-stream-badge-live'); return JSON.stringify({tag:c.tagName, href:c.getAttribute('href'), text:c.textContent,channel:c.dataset.channel,ref:c.dataset.ref}); })()`));
         assert.strictEqual(chip.tag, 'A', 'the live chip is a real anchor');
         assert.strictEqual(chip.href, '/@alex/irl');
