@@ -12,6 +12,20 @@ jobs:
     with:
       syntax-dirs: server scripts public/js
       contracts-service: live
+  # The PiP style proof in real Chrome (review round on #1629): the shared lane above has no
+  # Playwright driver for Live's browser tests, so this lane installs playwright-core (no
+  # browser download; drives the runner's system Chrome) and runs it with OV_REQUIRE_BROWSER=1
+  # so a missing driver/Chrome fails instead of skipping.
+  chrome:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.1
+      - run: npm ci --no-audit --no-fund
+      - run: npm install --no-save --no-audit --no-fund playwright-core@1.62.1
+      - run: OV_REQUIRE_BROWSER=1 node test/stream-pip-style-chrome.test.js
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@0584043496d2b737dc667380b1bf2f700aaafcda

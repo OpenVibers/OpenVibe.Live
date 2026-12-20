@@ -196,8 +196,8 @@
             <video class="ov-pip-video" autoplay playsinline muted></video>
             <div class="ov-pip-state" aria-live="polite"><span class="ov-mark" data-size="34" data-state="busy" aria-hidden="true"></span><span class="ov-pip-state-t"></span></div>
             <div class="ov-pip-bar">
-                <span class="ov-pip-title" title="${escapeHtml(label)}"><span class="ov-pip-dot" aria-hidden="true"></span> ${href
-                    ? `<a href="${escapeHtml(href)}" onclick="return handleLinkClick(event, '${escapeHtml(href)}')">${escapeHtml(label)}</a>` : escapeHtml(label)}</span>
+                <span class="ov-pip-title" title="${escapeHtml(label)}"><span class="ov-pip-dot" aria-hidden="true"></span><span class="ov-pip-title-t">${href
+                    ? `<a href="${escapeHtml(href)}" onclick="return handleLinkClick(event, '${escapeHtml(href)}')">${escapeHtml(label)}</a>` : escapeHtml(label)}</span></span>
                 <span class="ov-pip-actions">
                     <button type="button" class="is-extra" data-act="listen" aria-pressed="false" title="Listen to ${escapeHtml(label)} instead of the stream" aria-label="Listen to ${escapeHtml(label)} instead of the stream"><i class="fa-solid fa-headphones"></i></button>
                     ${typeof document !== 'undefined' && document.pictureInPictureEnabled ? `<button type="button" class="is-extra" data-act="popout" title="Out of the browser: ${escapeHtml(label)} in its own window on top of everything" aria-label="Pop ${escapeHtml(label)} out of the browser"><i class="fa-solid fa-up-right-from-square"></i></button>` : ''}

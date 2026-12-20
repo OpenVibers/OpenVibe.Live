@@ -62,18 +62,23 @@
 /* The title as one small glass pill with its live dot (M7-PIP part 2). Over the picture, so the glass stays
    dark in both themes; the dot is the site's live red and breathes unless motion is off. */
 .ov-pip-title {
-    min-width: 0; display: inline-flex; align-items: center; gap: 6px;
+    flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 6px;
     font-size: .75rem; color: #fff; font-weight: 700; letter-spacing: .01em;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     padding: 3px 9px 3px 7px; border-radius: 999px;
     background: rgba(8, 10, 16, .55); border: 1px solid rgba(255, 255, 255, .16);
     -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
 }
+/* The label shrinks with ellipsis inside its own box (round on #1629): as a bare text node /
+   inline link it kept its min-content (pushing Tuck out) or, with overflow hidden, collapsed
+   to zero. */
+.ov-pip-title-t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-pip-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--live-red, #ef4444); box-shadow: 0 0 6px color-mix(in srgb, var(--live-red, #ef4444) 80%, transparent); animation: ovPipDot 1.8s ease-in-out infinite; }
+/* The pulse is for live frames only (round on #1629): waiting or dropped, the dot rests dim. */
+.ov-pip:not([data-state="live"]) .ov-pip-dot { animation: none; opacity: .5; box-shadow: none; }
 @keyframes ovPipDot { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
 html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
 @media (prefers-reduced-motion: reduce) { html:not([data-ov-motion="on"]) .ov-pip-dot { animation: none; } }
-.ov-pip-title a { color: inherit; text-decoration: none; overflow: hidden; text-overflow: ellipsis; }
+.ov-pip-title a { color: inherit; text-decoration: none; }
 .ov-pip-title a:hover, .ov-pip-title a:focus-visible { text-decoration: underline; }
 .ov-pip.is-portrait .ov-pip-bar { padding-inline: 5px; }
 /* The buttons grouped in one glass pill (M7-PIP part 2): the pill carries the glass and the border, the
@@ -156,6 +161,17 @@ html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
 /* The player glows while a PIP is held over it: let go and it docks there. */
 .video-container.ov-pip-dock-hint { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent, #3b82f6) 70%, transparent); }
 
+/* Mid-size PIPs (round on #1629): five buttons plus the title pill do not fit, and the title
+   used to push Tuck out of the box. The name goes first; every button stays. The breakpoint
+   follows the button size: 262px at mouse targets, 300px at finger targets. */
+@container ovpip (max-width: 262px) {
+    .ov-pip-title { display: none; }
+}
+@media (pointer: coarse) {
+    @container ovpip (max-width: 300px) {
+        .ov-pip-title { display: none; }
+    }
+}
 /* A small PIP (a phone's 150 px): the buttons keep the bar, the name goes (it is on the PIP's label and its wait), and a
    wait is the mark alone. */
 @container ovpip (max-width: 230px) {
@@ -172,6 +188,11 @@ html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
 @media (pointer: coarse) {
     .ov-pip-actions button { width: 40px; height: 40px; font-size: .84rem; }
     .ov-pip-resize { width: 30px; height: 30px; opacity: .85; }
+}
+/* Very small PIPs (round on #1629): three 40px buttons overflow a ~110px portrait box and
+   Mute clipped out entirely. Under 140px targets step down to 32px — still finger-usable. */
+@container ovpip (max-width: 140px) {
+    .ov-pip .ov-pip-actions button { width: 32px; height: 32px; }
 }
 @media (max-width: 640px) {
     .ov-pip { border-radius: 12px; }

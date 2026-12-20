@@ -26,7 +26,7 @@ const chrome = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const root = path.join(__dirname, '..');
 if (!playwright || !fs.existsSync(chrome)) {
     const why = !playwright ? 'no Playwright' : 'no Chrome';
-    if (process.env.OV_REQUIRE_BROWSER === '1') {
+    if (process.env.OV_REQUIRE_BROWSER === '1' || process.env.OV_REQUIRE_CHROME === '1') {
         process.stderr.write(`stream-pip-style-chrome: FAIL (not skipped): ${why}\n`);
         process.exit(1);
     }
@@ -48,24 +48,27 @@ const page = `<!doctype html><meta charset="utf-8"><meta name="viewport" content
 <style>body{margin:0;background:#0a0f1c;font:14px system-ui}#video-container{position:relative;width:100%;height:540px;background:#111}</style>
 <div id="video-container"><video id="main" muted playsinline></video></div>
 <script>
+const __q = new URLSearchParams(location.search);
+if (__q.get('popout') === '1') { try { Object.defineProperty(document, 'pictureInPictureEnabled', { value: true, configurable: true }); } catch {} }
 window.OVFloat = { attach(el, opts) {
     const geom = { x: .6, y: .65, w: .25, mode: 'dock', tuck: null, muted: true, at: 0 };
     const small = window.innerWidth < 500;
     el.style.position = 'absolute'; el.style.left = small ? '52%' : '60%'; el.style.top = '62%';
-    el.style.width = small ? '150px' : '300px'; el.style.height = small ? '86px' : '170px';
+    el.style.width = __q.get('w') ? __q.get('w') + 'px' : (small ? '150px' : '300px');
+    el.style.height = __q.get('h') ? __q.get('h') + 'px' : (small ? '86px' : '170px');
     opts.frame && opts.frame.appendChild(el);
     return { geom: () => ({ ...geom }), set(p) { Object.assign(geom, p); },
         settle() {}, save() {}, destroy() {}, tuck() {}, untuck() {}, reset() {}, toggleMode() {}, setAspect() {}, metrics: () => ({ rw: 960 }) };
 } };
 window.flvjs = { isSupported: () => true, Events: { ERROR: 'error' }, createPlayer() { return { on() {}, attachMediaElement() {}, load() {}, destroy() {} }; } };
-window.fetch = async () => ({ ok: true, json: async () => ({ pips: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] }) });
+window.fetch = async () => ({ ok: true, json: async () => ({ pips: [{ source_msid: 222, title: __q.get('title') || 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] }) });
 </script>
 <style>${pipCss}</style>
 <script>${pipJs}</script>`;
 
 const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(page); });
 
-async function measure(browser, { width, theme, touch }) {
+async function measure(browser, { width, theme, touch, query = '', state = null }) {
     const slug = theme === 'light' ? 'daylight' : 'vibe';
     const vars = themeVars(slug);
     const ctx = await browser.newContext({
@@ -76,7 +79,7 @@ async function measure(browser, { width, theme, touch }) {
     const pg = await ctx.newPage();
     const errors = [];
     pg.on('pageerror', (e) => errors.push(e.message));
-    await pg.goto(`http://127.0.0.1:${server.address().port}/`);
+    await pg.goto(`http://127.0.0.1:${server.address().port}/${query}`);
     await pg.evaluate((v) => {
         const root_ = document.documentElement;
         for (const [k, val] of Object.entries(v)) root_.style.setProperty(k, val);
@@ -86,6 +89,7 @@ async function measure(browser, { width, theme, touch }) {
         await window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] });
     });
     await pg.waitForFunction(() => !!document.querySelector('.ov-pip'), null, { timeout: 8000 });
+    if (state) await pg.evaluate((s) => { document.querySelector('.ov-pip').dataset.state = s; }, state);
     await pg.hover('.ov-pip').catch(() => {});
     const m = await pg.evaluate(() => {
         const el = document.querySelector('.ov-pip');
@@ -99,14 +103,24 @@ async function measure(browser, { width, theme, touch }) {
         const br = btn.getBoundingClientRect();
         const grip = el.querySelector('.ov-pip-resize');
         const after = getComputedStyle(grip, '::after');
+        const pr = el.getBoundingClientRect();
+        const link = title.querySelector('a') || title;
+        const lr = link.getBoundingClientRect();
         return {
             overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
             border: cs.borderTopColor, shadow: cs.boxShadow,
             titleRadius: tcs.borderTopLeftRadius, titleBg: tcs.backgroundColor, titleDisplay: tcs.display,
             dot: dot ? [Math.round(dot.getBoundingClientRect().width), Math.round(dot.getBoundingClientRect().height)] : null,
+            dotAnim: dot ? getComputedStyle(dot).animationName : null,
             pillRadius: acs.borderTopLeftRadius, pillBg: acs.backgroundColor,
             btn: [Math.round(br.width), Math.round(br.height)],
             gripBg: getComputedStyle(grip).backgroundImage, gripBorderR: after.borderRightWidth, gripRadius: after.borderBottomRightRadius,
+            pip: [Math.round(pr.left), Math.round(pr.top), Math.round(pr.right), Math.round(pr.bottom)],
+            titleLinkW: tcs.display === 'none' ? null : Math.round(lr.width),
+            buttons: [...actions.querySelectorAll('button')].filter((b) => getComputedStyle(b).display !== 'none').map((b) => {
+                const r = b.getBoundingClientRect();
+                return { act: b.dataset.act, x: Math.round(r.x), w: Math.round(r.width), inside: r.left >= pr.left - 1 && r.right <= pr.right + 1 && r.top >= pr.top - 1 };
+            }),
             errors: [],
         };
     });
@@ -143,7 +157,34 @@ async function measure(browser, { width, theme, touch }) {
                 console.log(`ok ${label}: border=${m.border} btn=${m.btn[0]}x${m.btn[1]} dot=${m.dot} grip=${m.gripBorderR}/${m.gripRadius}`);
             }
         }
-        console.log('stream-pip-style-chrome: theme border+glow, title pill+dot, button pill targets, corner bracket, both themes at 390/1280: passed');
+        // Size/state matrix (review round on #1629): every visible control inside the box at
+        // every size, portrait included; the title link never collapses to zero while shown;
+        // the dot pulses only for live frames.
+        const sizes = [[110, 196], [150, 86], [150, 267], [234, 132], [240, 135], [260, 146], [300, 169], [480, 270]];
+        for (const width of [390, 1280]) for (const popout of [false, true]) for (const [w, hgt] of sizes) {
+            const query = `?w=${w}&h=${hgt}${popout ? '&popout=1' : ''}`;
+            const { m } = await measure(browser, { width, theme: 'dark', touch: width === 390, query });
+            const label = `${width}px pip ${w}x${hgt} popout=${popout}`;
+            for (const b of m.buttons) {
+                assert.ok(b.inside, `${label}: ${b.act} inside the PiP (x=${b.x} w=${b.w}, pip=${m.pip})`);
+                assert.ok(b.w >= 30, `${label}: ${b.act} target >= 30px (got ${b.w})`);
+            }
+            if (m.titleLinkW != null) assert.ok(m.titleLinkW >= 10, `${label}: title link not collapsed (w=${m.titleLinkW})`);
+            assert.deepStrictEqual(m.errors, [], `${label}: no page errors`);
+        }
+        // A long channel/cam name ellipsizes in the pill; it never collapses the link to zero.
+        for (const [w, hgt] of [[320, 180], [480, 270], [900, 506]]) {
+            const { m } = await measure(browser, { width: 1280, theme: 'dark', touch: false, query: `?w=${w}&h=${hgt}&title=${encodeURIComponent('A very long camera name that keeps going')}` });
+            assert.ok(m.titleLinkW >= 10, `long title at ${w}px: link ellipsizes, not zero (w=${m.titleLinkW})`);
+            for (const b of m.buttons) assert.ok(b.inside, `long title at ${w}px: ${b.act} inside`);
+        }
+        for (const state of ['waiting', 'offline']) {
+            const { m } = await measure(browser, { width: 1280, theme: 'dark', touch: false, query: '?w=300&h=169', state });
+            assert.strictEqual(m.dotAnim, 'none', `${state}: live dot does not pulse without live frames (got ${m.dotAnim})`);
+        }
+        const live = await measure(browser, { width: 1280, theme: 'dark', touch: false, query: '?w=300&h=169', state: 'live' });
+        assert.notStrictEqual(live.m.dotAnim, 'none', `live: dot pulses (got ${live.m.dotAnim})`);
+        console.log('stream-pip-style-chrome: theme border+glow, title pill+dot, button pill targets, corner bracket, both themes at 390/1280 + size/popout/state matrix: passed');
     } finally {
         await browser.close();
         server.close();
