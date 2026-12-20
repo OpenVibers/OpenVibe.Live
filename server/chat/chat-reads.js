@@ -401,35 +401,25 @@ function channelMessages(channelUserId, limit = 40) {
         return out.messages.slice().reverse();   // Chat answers newest-first; the caller wants oldest-first
     }, () => []);
 }
-/**
- * Visible messages of ONE stream inside [fromMs, toMs) (epoch ms, UTC), oldest first, at most `limit`
- * kept from the window's start. Stream-scoped (never the channel's newest page, which mixes other
- * streams and misses older clips): pages backwards from the newest until the window is covered,
- * Chat excludes deleted rows server-side, and rows are bucketed by their UTC timestamp text.
- */
+/** A bounded sample of Chat's visible replay for exactly one stream's playable window. */
 async function streamMessagesInWindow(streamId, fromMs, toMs, limit = 8) {
-    const id = Number(streamId) || 0;
-    if (!id || !(Number(toMs) > Number(fromMs))) return [];
-    const found = [];
-    let beforeId = null;
+    const id = Number(streamId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !(toMs > fromMs)) return [];
+    const end = Math.min(toMs, fromMs + 60_000);
+    const timestamp = (value) => {
+        const t = String(value || '').replace(' ', 'T');
+        return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(t) ? t : t + 'Z');
+    };
     try {
-        for (let page = 0; page < 4; page++) {
-            const out = await client.readMessages({ stream_id: id, limit: 500, types: ['chat', 'donation'], ...(beforeId ? { before_id: beforeId } : {}) });
-            if (!out || !Array.isArray(out.messages)) return [];
-            if (!out.messages.length) break;
-            // Chat answers newest first; walk the page, remembering the oldest row for the next page.
-            let oldestTs = Infinity, oldestId = null;
-            for (const r of out.messages) {
-                const ts = Date.parse(String(r.timestamp || '').replace(' ', 'T') + 'Z');
-                if (Number.isFinite(ts) && ts < oldestTs) { oldestTs = ts; oldestId = r.id; }
-                if (Number.isFinite(ts) && ts >= fromMs && ts < toMs) found.push({ ts, r });
-            }
-            if (!Number.isFinite(oldestTs) || oldestTs <= fromMs || oldestId == null) break;
-            beforeId = oldestId;
-        }
+        const out = await client.readClipReplay(id, fromMs, end);
+        if (!Array.isArray(out?.messages)) return [];
+        return out.messages.map((r) => ({ r, ts: timestamp(r?.timestamp), id: Number(r?.id) }))
+            .filter(({ r, ts, id: messageId }) => Number(r?.stream_id) === id && Number.isSafeInteger(messageId) && messageId > 0 &&
+                ts >= fromMs && ts < end && !Number(r.is_deleted) && !Number(r.is_filtered) &&
+                (r.auto_delete_at == null || timestamp(r.auto_delete_at) > Date.now()))
+            .sort((x, y) => x.ts - y.ts || x.id - y.id)
+            .slice(0, Math.min(8, Math.max(1, Number(limit) || 8))).map(({ r }) => r);
     } catch { return []; }
-    found.sort((x, y) => x.ts - y.ts || x.r.id - y.r.id);
-    return found.slice(0, Math.max(1, Number(limit) || 8)).map((x) => x.r);
 }
 
 /** The sync peek twin is not offered for windowed reads (paging is inherently async). */

@@ -67,82 +67,103 @@ function renamable(clip, sources) {
     return isPlaceholder(clip.title, sources) || !!clip.auto_generated;
 }
 
-/**
- * What was said inside a clip's window, for a clip with no overview: the transcript of the video it was cut from (its
- * full pass, else the captions heard live), the lines overlapping the window, and the stream it came from. A clip in a
- * recording's time (time_base 'recording') is read from the part its window starts in.
- */
-async function windowSummary(clip, stream, win = null) {
-    const srcVodId = clip.vod_id;   // the clip's own VOD (the recording a joined clip was cut from), before part resolution
-    // win (the trim dialog's in-clip seconds) reads the requested window instead of the clip's stored one.
-    const baseA = win ? (Number(clip.start_time) || 0) + (Number(win.a) || 0) : Number(clip.start_time) || 0;
-    const baseB = win ? (Number(clip.start_time) || 0) + (Number(win.b) || 0)
-        : Number(clip.end_time) || baseA + (Number(clip.duration_seconds) || 30);
-    // Each source VOD part the window touches, with BOTH ends mapped into that part's own clock: a
-    // joined recording's window can span parts (and gaps), so every selected part is fetched — mapping
-    // only the start through one part admitted speech from outside the trim and missed later parts.
-    let parts = [{ vodId: clip.vod_id, a: baseA, b: baseB }];
-    if (clip.time_base === 'recording' && clip.vod_id) {
-        try {
-            const first = await media.getVod(clip.vod_id);
-            const rows = (first && first.recording && first.recording.parts) || [];
-            const hit = rows
-                .filter((x) => baseB * 1000 > Number(x.start_ms) && baseA * 1000 < Number(x.start_ms) + Number(x.duration_ms))
-                .map((x) => {
-                    const s = Number(x.start_ms) / 1000;
-                    return { vodId: x.vod_id, a: Math.max(0, baseA - s), b: Math.min(Number(x.duration_ms) / 1000, baseB - s) };
-                })
-                .filter((x) => x.b > x.a);
-            if (hit.length) parts = hit;
-        } catch { /* read as the first part */ }
+/** Resolve the requested clip time into half-open windows on its playable VOD parts. */
+async function clipWindow(clip, stream, win, mayReadVod) {
+    const start = Number(clip.start_time) || 0;
+    const a = win ? start + (Number(win.a) || 0) : start;
+    const b = win ? start + (Number(win.b) || 0)
+        : Number(clip.end_time) || a + (Number(clip.duration_seconds ?? clip.duration) || 30);
+    const slices = [];
+    const middle = (a + b) / 2;
+    if (!(b > a)) return { stream, slices, middle };
+
+    const vod = clip.vod_id ? await media.getVod(clip.vod_id).catch(() => null) : null;
+    // Renaming the clip doesn't itself grant access to a now-private source.
+    if (clip.vod_id && mayReadVod && (!vod || !await Promise.resolve().then(() => mayReadVod(vod)).catch(() => false))) {
+        return { stream: null, slices, middle, unavailable: true };
     }
-    let said = '';
-    for (const part of parts) {
-        if (!part.vodId || said.length >= 400) continue;
-        let lines = [];
+    if (!stream && clip.stream_id) stream = await db.getStreamById(clip.stream_id).catch(() => null);
+    if (!stream && vod?.stream_id) stream = await db.getStreamById(vod.stream_id).catch(() => null);
+    if (stream?.id && vod?.stream_id && Number(stream.id) !== Number(vod.stream_id)) return { stream: null, slices, middle, unavailable: true };
+
+    const num = (n) => n != null && String(n).trim() !== '' && Number.isFinite(Number(n)) ? Number(n) : null;
+    const add = (vodId, start, duration, offset = null) => {
+        if (!(duration > 0) || start == null || start < 0) return;
+        const from = Math.max(0, a - start);
+        const to = Math.min(duration, b - start);
+        if (to > from) slices.push({ vodId, start, duration, from, to, offset: offset != null && offset >= 0 ? offset : null });
+    };
+    const joined = clip.time_base === 'recording';
+    const rec = vod?.recording;
+    const sibling = Array.isArray(rec?.parts) ? rec.parts.find((p) => Number(p.vod_id) === Number(clip.vod_id)) : null;
+    if (joined && rec && Number(rec.vod_id) === Number(clip.vod_id) && rec.parts?.length) {
+        const parts = await require('../streaming/recordings').presentParts(rec).catch(() => []);
+        for (const p of parts) add(p.vod_id, num(p.start_sec), num(p.duration_sec), num(p.stream_offset_sec));
+    } else if (clip.vod_id && (!joined || sibling)) {
+        const part = await require('../streaming/stream-history').partForVod(clip.vod_id).catch(() => null);
+        const sameStream = part && stream?.id && Number(part.stream_id) === Number(stream.id);
+        const recordedOffset = num(sibling?.stream_offset_ms);
+        const offset = recordedOffset == null ? sameStream ? num(part.at) : null : recordedOffset / 1000;
+        const partEnd = sameStream ? num(part.end) : null;
+        const bounds = [num(vod?.part_duration_seconds ?? vod?.duration_seconds ?? vod?.duration),
+            num(sibling?.duration_ms) == null ? null : num(sibling.duration_ms) / 1000,
+            partEnd == null || offset == null ? null : partEnd - offset].filter((n) => n != null && n > 0);
+        const duration = Math.min(...bounds);
+        // An old clip's stored part-local bounds still let it use that part's
+        // transcript; don't assume a stream clock without a finite playable bound.
+        add(clip.vod_id, 0, duration, Number.isFinite(duration) ? offset : null);
+    } else if (!clip.vod_id && !joined && stream) {
+        add(null, 0, Infinity, 0);
+    }
+    return { stream, slices: slices.sort((x, y) => x.start - y.start), middle };
+}
+
+async function windowSummary(clip, stream, win = null, view = null) {
+    const { stream: source, slices } = view || await clipWindow(clip, stream, win);
+    const cleaned = (rows) => rows.map((r) => String(r.text || '').trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').slice(0, 400);
+    const overlaps = (start, end, from, to) => start < to && end > from && end > start;
+    const localLines = [];
+    for (const p of slices) {
+        if (!p.vodId || cleaned(localLines).length >= 400) break;
+        let lines;
         try {
-            const st = await db.getVodAiState(part.vodId);
+            const st = await db.getVodAiState(p.vodId);
             lines = st && st.ai_transcript_json ? JSON.parse(st.ai_transcript_json) : [];
         } catch { lines = []; }
-        if (!lines.length) {
+        if ((!Array.isArray(lines) || !lines.length) && p.offset != null) {
             try {
-                const history = require('../streaming/stream-history');
-                const offset = (await history.vodOffsets([part.vodId])).get(Number(part.vodId)) || 0;
-                lines = (await db.getTimelineByVod(part.vodId)).filter((r) => r.kind === 'speech')
-                    .map((r) => ({ start: history.vodTime(r.start_sec, offset), end: r.end_sec == null ? null : history.vodTime(r.end_sec, offset), text: r.text }));
+                lines = (await db.getTimelineByVod(p.vodId)).filter((r) => r.kind === 'speech' && r.start_sec != null)
+                    .map((r) => ({ start: Number(r.start_sec) - p.offset, end: r.end_sec == null ? null : Number(r.end_sec) - p.offset, text: r.text }));
             } catch { lines = []; }
         }
-        const partSaid = (Array.isArray(lines) ? lines : [])
-            .filter((l) => l && String(l.text || '').trim() && Number(l.start) < part.b && (l.end == null ? Number(l.start) + 5 : Number(l.end)) > part.a)
-            .map((l) => String(l.text).trim()).join(' ').replace(/\s+/g, ' ');
-        if (partSaid) said = `${said ? `${said} ` : ''}${partSaid}`.slice(0, 400);
+        if (Array.isArray(lines)) {
+            localLines.push(...lines.filter((l) => l && l.start != null && Number(l.start) >= 0 &&
+                overlaps(Number(l.start), l.end == null ? Number(l.start) + 5 : Number(l.end), p.from, p.to)));
+        }
     }
-    // Stream-timeline speech: for a joined recording the speech rows live on the STREAM (in stream
-    // seconds), not on a part VOD — read them through the same vod-time mapping descriptions.js uses,
-    // and take whichever source actually heard more inside this window.
-    let streamSaid = '';
-    if (clip.stream_id) {
+    // Both endpoints use the same part's clock, capped at its playable end; a
+    // cue starting in a stream gap never becomes speech from the next part.
+    const spoken = [];
+    if (source?.id && slices.some((p) => p.offset != null)) {
         try {
-            const rows = ((await db.getTimeline(Number(clip.stream_id), { limit: 20000 })) || [])
-                .filter((r) => r && r.kind === 'speech' && String(r.text || '').trim());
-            if (rows.length) {
-                let mapped = rows;
-                if (srcVodId) {
-                    try {
-                        const vod = await media.getVod(srcVodId);
-                        if (vod) mapped = await require('../media-proxy/vod-time').inVodTime(vod, rows, 'start_sec', { round: false });
-                    } catch { mapped = []; }
-                } else if (clip.time_base === 'recording') mapped = [];   // unmappable clock: never guess
-                streamSaid = mapped
-                    .filter((r) => Number(r.start_sec) < baseB && (r.end_sec == null ? Number(r.start_sec) + 5 : Number(r.end_sec)) > baseA)
-                    .map((r) => String(r.text).trim()).join(' ').replace(/\s+/g, ' ').slice(0, 400);
+            const rows = await db.getTimeline(Number(source.id), { kind: 'speech', limit: 20000 });
+            for (const p of slices) {
+                if (p.offset == null) continue;
+                for (const r of rows || []) {
+                    if (r?.kind !== 'speech' || r.start_sec == null) continue;
+                    const at = Number(r.start_sec) - p.offset;
+                    const end = r.end_sec == null ? at + 5 : Number(r.end_sec) - p.offset;
+                    if (at >= 0 && at < p.duration && overlaps(at, Math.min(end, p.duration), p.from, p.to)) spoken.push(r);
+                }
             }
-        } catch { streamSaid = ''; }
+        } catch { /* speech is optional */ }
     }
-    const saidBest = streamSaid.length > said.length ? streamSaid : said;
+    const localText = cleaned(localLines), streamText = cleaned(spoken);
+    const said = streamText.length > localText.length ? streamText : localText;
     return [
-        saidBest ? `Said in the clip: "${saidBest}"` : 'A short moment with nothing said.',
-        stream && stream.title ? `From the stream "${String(stream.title).replace(/\s+/g, ' ').slice(0, 80)}"${stream.category ? ` (${stream.category})` : ''}.` : '',
+        said ? 'Said in the clip: "' + said + '"' : 'A short moment with nothing said.',
+        source?.title ? 'From the stream "' + String(source.title).replace(/\s+/g, ' ').slice(0, 80) + '"' +
+            (source.category ? ' (' + source.category + ')' : '') + '.' : '',
     ].filter(Boolean).join(' ').slice(0, 1000);
 }
 
@@ -225,81 +246,49 @@ function start() {
     require('../utils/jobs').every('ai-clip-titles', SWEEP_MS, () => titleClips(), { initialDelayMs: 90_000, jitterMs: 20_000 });
 }
 
-/** Nearest frame/moment description inside [fromSec, toSec] (stream_memories, stream seconds), '' when
- *  none falls in the window — a far-away frame must never enter the prompt as if it were this clip. */
-async function frameDescription(streamId, midSec, fromSec, toSec) {
-    if (!streamId || !Number.isFinite(midSec) || !Number.isFinite(fromSec) || !Number.isFinite(toSec)) return '';
-    try {
-        const rows = await db.getStreamMemoriesInRange(streamId, fromSec, toSec);
-        if (!rows || !rows.length) return '';
-        const pick = rows.reduce((best, m) => (Math.abs(Number(m.offset_seconds) - midSec) < Math.abs(Number(best.offset_seconds) - midSec) ? m : best));
-        return pick && pick.description ? String(pick.description).replace(/\s+/g, ' ').trim().slice(0, 300) : '';
-    } catch { return ''; }
-}
+/** Frames and chat use each selected half-open playable slice, never the wall clock gap. */
+async function buildAssistContext(clip, stream, a, b, view = null) {
+    const win = { a, b };
+    const mapped = view || await clipWindow(clip, stream, win);
+    const source = mapped.stream;
+    const text = [await windowSummary(clip, source, win, mapped).catch(() => '')];
+    const playable = mapped.slices.filter((p) => p.offset != null);
+    if (!source?.id || !playable.length) return text.filter(Boolean).join('\n');
 
-/** The clip window in stream seconds (for frames/chat): a plain clip's start_time already is stream
- *  time; a recording clip maps through its part's stream offset when Media carries it, else null —
- *  no frame or chat at all rather than unrelated ones. */
-async function streamWindow(clip, a, b) {
-    const base = Number(clip.start_time) || 0;
-    const from = base + (Number(a) || 0), to = base + (Number(b) || 0);
-    if (clip.time_base !== 'recording' || !clip.vod_id) return { from, to };
-    try {
-        const vod = await media.getVod(clip.vod_id);
-        const parts = (vod && vod.recording && vod.recording.parts) || [];
-        const at = (sec) => parts.find((x) => sec * 1000 >= Number(x.start_ms) && sec * 1000 < Number(x.start_ms) + Number(x.duration_ms));
-        const shift = (x) => (Number(x.start_ms) - Number(x.stream_offset_ms)) / 1000;
-        // Both ends map through the part each falls in (a window spanning a join or a gap must not
-        // read the far end through the near part's offset); an end in a gap clamps to its part's end.
-        const pFrom = at(from);
-        if (!pFrom || pFrom.stream_offset_ms == null) return null;
-        const f = from - shift(pFrom);
-        const pTo = at(to);
-        let t;
-        if (pTo && pTo.stream_offset_ms != null) t = to - shift(pTo);
-        else if (pTo) return null;
-        else t = (Number(pFrom.start_ms) + Number(pFrom.duration_ms)) / 1000 - shift(pFrom);
-        return { from: f, to: Math.max(f, t) };
-    } catch { /* unmappable */ }
-    return null;
-}
-
-/** Chat lines inside the clip window: stream-scoped, visible (Chat excludes deleted), paged back to
- *  the window's UTC wall clock — an older clip's chat is reached by paging, never by the newest page. */
-async function chatContext(stream, win) {
-    if (!stream || stream.id == null || !win) return '';
-    const started = Date.parse(String(stream.started_at || '').replace(' ', 'T') + (String(stream.started_at || '').includes('T') ? '' : 'Z'));
-    if (!Number.isFinite(started)) return '';
-    try {
-        const rows = await require('../chat/chat-reads').streamMessagesInWindow(Number(stream.id), started + win.from * 1000, started + win.to * 1000, 8);
-        return (rows || []).map((r) => String(r.message || r.text || r.content || r.body || '').replace(/\s+/g, ' ').trim())
+    let frame = '', nearest = Infinity;
+    for (const p of playable) {
+        const from = p.offset + p.from, to = p.offset + p.to;
+        try {
+            const rows = await db.getStreamMemoriesInRange(source.id, from, to);
+            for (const f of rows || []) {
+                const t = f.offset_seconds == null ? NaN : Number(f.offset_seconds);
+                const delta = Math.abs(p.start + t - p.offset - mapped.middle);
+                if (t >= from && t < to && delta < nearest && f.description) {
+                    nearest = delta;
+                    frame = String(f.description).replace(/\s+/g, ' ').trim().slice(0, 300);
+                }
+            }
+        } catch { /* frames are optional */ }
+    }
+    if (frame) text.push('On screen: ' + frame);
+    const stamp = String(source.started_at || '').replace(' ', 'T');
+    const started = Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(stamp) ? stamp : stamp + 'Z');
+    if (Number.isFinite(started)) {
+        const read = require('../chat/chat-reads').streamMessagesInWindow;
+        const parts = await Promise.all(playable.slice(0, 8).map((p) =>
+            read(Number(source.id), started + (p.offset + p.from) * 1000, started + (p.offset + p.to) * 1000)));
+        const chat = parts.flat().slice(0, 8).map((m) => String(m.message || '').replace(/\s+/g, ' ').trim())
             .filter(Boolean).join(' · ').slice(0, 400);
-    } catch { return ''; }
+        if (chat) text.push('Chat in the clip: ' + chat);
+    }
+    return text.filter(Boolean).join('\n').slice(0, 1500);
 }
 
-/** What the AI is told about one clip window: the stream's title, what is said in it, the nearest
- *  frame description and the chat inside it — each line only when actually known. */
-async function buildAssistContext(clip, stream, a, b) {
-    const parts = [];
-    try {
-        const said = await windowSummary(clip, stream, { a, b });
-        if (said) parts.push(said);
-    } catch { /* a transcript read failing never blocks the assist */ }
-    const win = await streamWindow(clip, a, b).catch(() => null);
-    const frame = win ? await frameDescription(clip.stream_id, (win.from + win.to) / 2, win.from, win.to) : '';
-    if (frame) parts.push(`On screen: ${frame}`);
-    const chat = await chatContext(stream, win);
-    if (chat) parts.push(`Chat in the clip: ${chat}`);
-    return parts.join('\n').slice(0, 1500);
-}
-
-/** Who may ask the AI to improve this clip's title: its maker, the channel owner (stream, or lineage
- *  through the VOD parent), the managed slot's owner, or the recorded VOD's owner — the same owners
- *  Save (trim) accepts, resolved by the route. Nobody else. */
-function canAssist(userId, clip, stream, owners = {}) {
+/** Maker or the one channel owner resolved by Save, not all candidate owner IDs. */
+function canAssist(userId, clip, channelOwnerId = null) {
     if (userId == null || !clip) return false;
     const eq = (v) => v != null && String(v) === String(userId);
-    return eq(clip.user_id) || eq(stream && stream.user_id) || eq(owners.lineageOwnerId) || eq(owners.slotOwnerId) || eq(owners.vodOwnerId);
+    return eq(clip.user_id) || eq(channelOwnerId);
 }
 
 const ASSIST_LIMIT = 12;                 // improved titles per person per hour
@@ -319,8 +308,8 @@ function resetTitleAssist() { assistHits.clear(); }
 /** One dialog click: rewrite the maker's draft (or propose one) from the clip's context through
  *  OpenVibe.AI's live.clip.title template. Returns { title } (unchanged:true when the draft itself was
  *  the safe answer), or null when the AI is resting/unavailable. Throws coded 403/429 errors. */
-async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b = null, owners = {} }) {
-    if (!canAssist(userId, clip, stream, owners)) {
+async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b = null, channelOwnerId = null, mayReadVod = null }) {
+    if (!canAssist(userId, clip, channelOwnerId)) {
         const err = new Error('not your clip to title'); err.status = 403; err.code = 'clip.title_assist_forbidden'; throw err;
     }
     // Live's own AI admission (the same gate every other dispatch honours): AI off or the spend budget
@@ -331,7 +320,10 @@ async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b =
         const err = new Error('title assist rate limit'); err.status = 429; err.code = 'clip.title_assist_rate'; throw err;
     }
     const { structured } = require('./ai-service');
-    const context = await buildAssistContext(clip, stream, a, b == null ? Number(clip.duration) || 0 : b);
+    b ??= Number(clip.duration_seconds ?? clip.duration) || 0;
+    const view = await clipWindow(clip, stream, { a, b }, mayReadVod);
+    if (view.unavailable) return null;
+    const context = await buildAssistContext(clip, stream, a, b, view);
     const out = await structured('live.clip.title', { draft: String(draft || '').slice(0, 200), context },
         { meter: { kind: 'clip_title_assist', role: 'legacy', ownerUserId: userId } });
     let title = out && typeof out.title === 'string'

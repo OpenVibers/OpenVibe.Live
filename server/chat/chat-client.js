@@ -184,6 +184,32 @@ async function readStats(body) {
     return null;
 }
 
+// Clip-title context uses Chat's public replay policy, not the moderation read API
+// (whose rows omit filter/expiry status). No credentials go on this public read.
+async function readClipReplay(streamId, fromMs, toMs) {
+    if (!available() || !Number.isSafeInteger(streamId) || streamId <= 0 ||
+        !Number.isFinite(fromMs) || !Number.isFinite(toMs) || !(toMs > fromMs) || toMs - fromMs > 60_000) return null;
+    const utc = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+    const from = utc(Math.floor(fromMs / 1000) * 1000);
+    const to = utc(Math.ceil(toMs / 1000) * 1000);
+    try {
+        const res = await fetch(CHAT_URL + '/api/chat/' + streamId + '/replay' + qs({ from, to }), {
+            headers: { Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+        if (!res.ok || !res.body) { await res.body?.cancel(); return null; }
+        // A crowded second may contain far more rows than we need. Bound the entire
+        // replay body; partial/oversized answers supply no context.
+        const chunks = [];
+        let bytes = 0;
+        for await (const chunk of res.body) {
+            bytes += chunk.byteLength;
+            if (bytes > 256 * 1024) return null;
+            chunks.push(chunk);
+        }
+        return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch { return null; }
+}
+
 const readMessages = async (params) => await read('messages', `/internal/chat/messages${qs(params)}`);
 const readTimeline = async (params) => await read('timeline', `/internal/chat/timeline${qs(params)}`);
 const readFirstChat = async (params) => await read('first-chat', `/internal/chat/first-chat${qs(params)}`);
@@ -266,7 +292,7 @@ module.exports = {
     moderation: async (body) => await send('moderation', body),
     invalidate: async (body) => await send('invalidate', body),
     presence,
-    readStats, readMessages, readTimeline, readFirstChat, readFirstChats, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
+    readStats, readMessages, readClipReplay, readTimeline, readFirstChat, readFirstChats, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
     readSounds, readSoundByCommand, readDmBlockState, soundAsset, agentRoom, partyCount,
     _setRetryMs(ms) { retryMs = ms || RETRY_MS; },
 };

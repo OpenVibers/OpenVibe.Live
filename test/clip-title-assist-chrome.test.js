@@ -5,7 +5,7 @@
  *  - clicking it shows the busy mark while the assist runs, then the improved title lands editable;
  *  - Escape restores the person's own words; a second Escape closes the dialog;
  *  - a refused assist (503) leaves the typed title untouched and toasts the server's reason.
- * The assist endpoint is stubbed in the page (`window.fetch`); the save path is never exercised.
+ * Assist and Save responses are held in the page: no network writes or AI calls.
  *
  *   node test/clip-title-assist-chrome.test.js
  */
@@ -15,6 +15,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('clip-title-assist-chrome: skipped (no Chrome)');
@@ -27,6 +28,7 @@ const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>
 const files = {
     '/css/style.css': 'public/css/style.css',
     '/js/stream-player.js': 'public/js/stream-player.js',
+    '/js/clip-trim.js': 'public/js/clip-trim.js',
     '/shared/ov-timeline.js': 'node_modules/openvibe-shared/ov-timeline.js',
     '/shared/player-prefs.js': 'node_modules/openvibe-shared/player-prefs.js',
 };
@@ -45,8 +47,13 @@ const STUB = `(() => {
     window.__toasts = [];
     window.toast = (m) => { window.__toasts.push(String(m)); };
     window.__assist = { mode: 'hold', calls: [], release: null };
+    window.__save = { calls: 0, release: null };
     const resp = (ok, status, body) => ({ ok, status, json: async () => body });
     window.fetch = (url, opts = {}) => {
+        if (String(url).endsWith('/trim')) {
+            window.__save.calls++;
+            return new Promise((resolve) => { window.__save.release = () => resolve(resp(false, 503, { error: 'Save unavailable' })); });
+        }
         if (!String(url).includes('/title-assist')) return Promise.resolve(resp(false, 404, {}));
         window.__assist.calls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null, headers: opts.headers || {} });
         if (window.__assist.mode === 'hold' || window.__assist.mode === 'hold-err') return new Promise((resolve) => {
@@ -71,9 +78,12 @@ const until = async (p, expr, what) => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-clip-ai-')) });
     try {
-        for (const width of [1280, 390]) {
+        for (const width of [1280, 390]) for (const theme of ['dark', 'light']) {
             const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
             await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
+            const palette = BUILTIN_THEMES.find((t) => t.mode === theme).variables;
+            await p.evaluate('(() => { const el = document.documentElement; el.dataset.themeMode = ' + JSON.stringify(theme) +
+                '; for (const [k,v] of Object.entries(' + JSON.stringify(palette) + ')) el.style.setProperty(k, v); })()');
             await p.evaluate(STUB);
             await p.evaluate(`localStorage.setItem('token', 'tok-123')`);
             await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
@@ -82,8 +92,10 @@ const until = async (p, expr, what) => {
             const geo = await p.evaluate(`(() => {
                 const btn = document.getElementById('clip-trim-ai').getBoundingClientRect();
                 const input = document.getElementById('clip-trim-title').getBoundingClientRect();
-                return { bw: btn.width, bh: btn.height, btnRight: btn.right, btnLeft: btn.left, inRight: input.right, inLeft: input.left };
+                return { bw: btn.width, bh: btn.height, btnRight: btn.right, btnLeft: btn.left, inRight: input.right, inLeft: input.left, overflow: document.documentElement.scrollWidth - innerWidth, bg: getComputedStyle(document.documentElement).getPropertyValue('--bg-card').trim() };
             })()`);
+            assert.strictEqual(geo.bg, palette['--bg-card']);
+            assert.ok(geo.overflow <= 0, width + ':' + theme + ': no sideways scroll');
             assert.ok(geo.bw >= 44 && geo.bh >= 44, `${width}: AI button is a ${geo.bw}x${geo.bh} target`);
             assert.ok(geo.btnRight <= geo.inRight + 1 && geo.btnLeft >= geo.inLeft, `${width}: AI button sits inside the title field`);
 
@@ -147,18 +159,26 @@ const until = async (p, expr, what) => {
             assert.ok(!(await p.evaluate(`window.__toasts.join(' | ')`)).includes('resting'), `${width}: obsolete error toast suppressed after editing`);
             assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'edited since');
 
-            // A save attempted while the assist runs kills its reply: a failed save never revives it.
-            await p.evaluate(`window.__assist.mode = 'hold'`);
-            await p.evaluate(`document.getElementById('clip-trim-title').value = 'draft two'`);
-            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
-            await p.evaluate(`document.getElementById('clip-trim-save').click()`);
-            await until(p, `document.getElementById('clip-trim-save').disabled === false`, `${width}: failed save settles`);
-            await p.evaluate(`window.__assist.release()`);
-            await until(p, `document.getElementById('clip-trim-ai').disabled === false`, `${width}: assist settles after save`);
-            assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'draft two', `${width}: a save attempt kills the late suggestion`);
+            // Save invalidates the old assist, blocks new sends while pending, then
+            // allows a deliberate new request even if the old transport ignores abort.
+            await p.evaluate("window.__assist.mode = 'hold'; document.getElementById('clip-trim-title').value = 'draft two'");
+            await p.evaluate("document.getElementById('clip-trim-ai').click(); window.__oldAssist = window.__assist.release");
+            const before = await p.evaluate('window.__assist.calls.length');
+            await p.evaluate("document.getElementById('clip-trim-save').click(); document.getElementById('clip-trim-ai').click()");
+            assert.strictEqual(await p.evaluate('window.__assist.calls.length'), before, 'no assist can be sent during save');
+            assert.strictEqual(await p.evaluate('window.__save.calls'), 1);
+            await p.evaluate('window.__save.release()');
+            await until(p, "document.getElementById('clip-trim-save').disabled === false", width + ': failed save settles');
+            await p.evaluate("document.getElementById('clip-trim-title').value = 'draft after failed save'; document.getElementById('clip-trim-ai').click()");
+            assert.strictEqual(await p.evaluate('window.__assist.calls.length'), before + 1, 'a fresh assist can start');
+            await p.evaluate('window.__oldAssist()');
+            assert.strictEqual(await p.evaluate("document.getElementById('clip-trim-title').value"), 'draft after failed save');
+            assert.strictEqual(await p.evaluate("document.getElementById('clip-trim-ai').disabled"), true, 'old completion cannot unlock the new request');
+            await p.evaluate('window.__assist.release()');
+            await until(p, "document.getElementById('clip-trim-title').value === 'Desk Cat Chaos'", width + ':' + theme + ': fresh suggestion applies');
             await p.close();
         }
-        console.log('clip-title-assist-chrome: 44px inside-field button, busy-improved, Escape restores then closes, 503 keeps draft (1280 + 390)');
+        console.log('clip-title-assist-chrome: 44px inside-field button, busy-improved, Escape restores then closes, failed save allows fresh assist (1280 + 390, dark + light)');
     } finally {
         await browser.close().catch(() => {});
         server.close();
