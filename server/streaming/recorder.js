@@ -818,6 +818,20 @@ class StreamRecorder {
     }
 
     /**
+     * Does this stream still have a source to record? The room keeps its state for the resume
+     * grace, but with the producer gone there is no media: a new part would only fail after the
+     * wait and leave the owner another empty part (production, 12-18: stream 3445 healed at
+     * 08:52, 08:53 and 08:55, every attempt ending in "recording not started").
+     */
+    _hasLiveProducer(streamId) {
+        try {
+            const sfu = require('./webrtc-sfu');
+            if (typeof sfu.hasProducers !== 'function') return true;
+            return !!sfu.hasProducers('stream-' + streamId);
+        } catch { return true; }
+    }
+
+    /**
      * Heal recordings for live streams that should be recording but aren't (server
      * restart / Media restart). RTMP re-points Media at the still-connected publisher;
      * WebRTC re-creates PlainRTP consumers via a fresh rtp ingest.
@@ -839,6 +853,10 @@ class StreamRecorder {
             const proto = stream.protocol;
             if (await this._recordedElsewhere(sid)) continue;
             if (WEBRTC_PROTOCOLS.has(proto)) {
+                // A part needs media. The RTMP branch below checks that its publisher is still
+                // there; the WebRTC branch must check the same, or a stream whose broadcaster is
+                // gone grows a new (empty) part on every heal.
+                if (!this._hasLiveProducer(sid)) continue;
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing recording for live ${proto} stream ${sid} (mode: ${mode})`);
                 try { await this.startRecording(sid, proto, {}, { mode }); }
