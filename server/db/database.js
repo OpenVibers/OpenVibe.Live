@@ -430,7 +430,7 @@ async function fireStreamLifecycle(kind, streamId) {
     try { await getDb().tx(() => streamLifecycleHook(kind, streamId)); } catch (err) { console.warn(`[Events] stream ${kind} event for ${streamId} not queued:`, err.message); }
 }
 
-async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null }) {
+async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null, awaitOpenrePublication = false }) {
     const result = await getDb().tx(async () => {
         await lockBroadcastLifecycle(user_id);
         // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
@@ -445,13 +445,44 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ov_now()) RETURNING id`,
             [user_id, channel_id || null, managed_stream_id || null, title || 'Untitled Stream', description || '', category || null, protocol || 'webrtc', is_nsfw ? 1 : 0, thumbnail_url || null, labelJson, place_name, place_url]
         );
-        await fireStreamLifecycle('started', result.lastInsertRowid);
+        if (awaitOpenrePublication) {
+            await run('INSERT INTO stream_openre_reservations (stream_id) VALUES (?)', [result.lastInsertRowid]);
+        } else {
+            await fireStreamLifecycle('started', result.lastInsertRowid);
+        }
         return result;
     });
     // IndexNow (12-17, M16): a fresh broadcast pings its channel page. Not awaited — a search-engine
     // ping must never slow or fail going live; the notifier swallows its own errors.
-    try { require('../indexnow-notify').pingStreamStarted(user_id); } catch { /* pinging is optional */ }
+    if (!awaitOpenrePublication) pingStreamStarted(user_id);
     return result;
+}
+
+function pingStreamStarted(userId) {
+    try { require('../indexnow-notify').pingStreamStarted(userId); } catch { /* pinging is optional */ }
+}
+
+/**
+ * Release a reserved row once actual native media or its signed mirror binding is persisted.
+ * Call inside the same transaction, after locking/filling the stream row.
+ * Keep the reservation's origin even after publication (also used for ancestry).
+ */
+async function confirmOpenrePublication(streamId, { native = false, afterPublication } = {}) {
+    const won = await get(`UPDATE stream_openre_reservations AS r SET published_at = ov_now()
+        FROM streams s WHERE s.id = r.stream_id AND r.stream_id = ? AND r.published_at IS NULL
+          AND s.is_live = 1 AND s.ended_at IS NULL
+          AND (s.media_seen_at IS NOT NULL OR EXISTS (
+              SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))
+        RETURNING s.user_id`, [streamId]);
+    if (!won) return false;
+    // A reused native reservation started when its producer really delivered media, not at Go Live.
+    if (native) await run('UPDATE streams SET started_at = media_seen_at WHERE id = ?', [streamId]);
+    await fireStreamLifecycle('started', streamId);
+    getDb().afterCommit(() => {
+        pingStreamStarted(won.user_id);
+        if (afterPublication) afterPublication(streamId);
+    });
+    return true;
 }
 
 /**
@@ -459,15 +490,31 @@ async function createStream({ user_id, channel_id, managed_stream_id, title, des
  * anything arrives (server/streaming/first-media.js says who). → true when this call is the one that stamped it.
  * "already" proves a prior stamp, false is no matching row, and null means retryable database failure.
  */
-async function noteStreamMedia(streamId) {
+async function noteStreamMedia(streamId, { afterPublication } = {}) {
     const id = Number(streamId);
     if (!Number.isInteger(id) || id <= 0) return false;
     try {
-        const result = await run('UPDATE streams SET media_seen_at = ov_now() WHERE id = ? AND media_seen_at IS NULL', [id]);
-        if (result?.changes > 0) return true;
-        // Another process may have stamped while the UPDATE was waiting, so check in a fresh statement.
-        const row = await get('SELECT media_seen_at FROM streams WHERE id = ?', [id]);
-        return row?.media_seen_at != null ? 'already' : false;
+        return await getDb().tx(async () => {
+            // A native rollback can use an unmarked row. If the previous source's End arrived
+            // before this payload, its wake skipped this then-empty part. The first payload
+            // supplies the other wake, but only for an unannounced successor of a real binding.
+            const row = await get(`UPDATE streams AS s SET media_seen_at = ov_now()
+                WHERE s.id = ? AND s.media_seen_at IS NULL
+                RETURNING s.id, (s.is_live = 1 AND s.ended_at IS NULL AND s.broadcast_announced_at IS NULL
+                    AND s.managed_stream_id IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM openre_sessions o JOIN streams p ON p.id = o.stream_id
+                        WHERE o.managed_stream_id = s.managed_stream_id AND p.user_id = s.user_id AND p.id < s.id)
+                    AND NOT EXISTS (SELECT 1 FROM openre_sessions own
+                        WHERE own.managed_stream_id = s.managed_stream_id AND own.stream_id = s.id)) AS wake_native`, [id]);
+            if (row) {
+                const published = await confirmOpenrePublication(id, { native: true, afterPublication });
+                if (!published && row.wake_native && afterPublication) getDb().afterCommit(() => afterPublication(id));
+                return true;
+            }
+            // Another process may have stamped while the UPDATE was waiting, so check in a fresh statement.
+            const existing = await get('SELECT media_seen_at FROM streams WHERE id = ?', [id]);
+            return existing?.media_seen_at != null ? 'already' : false;
+        });
     } catch (err) {
         console.warn('[DB] media_seen_at for stream', id, 'not written:', err.message);
         return null;
@@ -482,7 +529,7 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
         const owner = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]);
         if (!owner) return null;
         await lockBroadcastLifecycle(owner.user_id);
-        const stream = await get('SELECT started_at, ended_at, is_live FROM streams WHERE id = ?', [streamId]);
+        const stream = await get('SELECT started_at, ended_at, is_live FROM streams WHERE id = ? FOR UPDATE', [streamId]);
         if (!stream) return null;
         // The first reason given stays: a stream another path already ended keeps why it ended.
         const why = END_REASONS.has(reason) ? reason : null;
@@ -509,7 +556,9 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
                  WHERE id = ?`,
                 [why, deliberate, streamId]
             );
-        if (stream.is_live) await fireStreamLifecycle('ended', streamId);
+        if (stream.is_live && !await get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NULL', [streamId])) {
+            await fireStreamLifecycle('ended', streamId);
+        }
         return result;
     });
 }
@@ -529,11 +578,31 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
  * toast and chat-line a second time (continuity round 3).
  */
 // A delayed retry may touch only the original still-live row. Independent
-// unbound streams must not be treated as a single managed slot.
-const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL AND
+// unbound streams must not be treated as a single managed slot. A Go Live
+// reservation sets started_at and heartbeat without publishing anything. Only a
+// mirrored slot requires publication evidence; native-only slots keep their rule.
+// A slot can roll back to Live while an old reservation still exists. Keep
+// that row's origin until deletion instead of inferring it from today's slot.
+const reservedForOpenre = alias => `EXISTS (SELECT 1 FROM stream_openre_reservations r WHERE r.stream_id = ${alias}.id)`;
+async function isOpenreReservation(streamId) {
+    return Boolean(await get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ?', [streamId]));
+}
+// The rollback switch preserves the definition ID; persisted bindings also cover older slots.
+// Before the marker was introduced, an empty reservation can look identical to a native part.
+// Once a slot has OpenRestream history, only media or the bound source proves publication there.
+const hasOpenreHistory = slot => `(EXISTS (SELECT 1 FROM managed_streams ms WHERE ms.id = ${slot}
+        AND (ms.ingest_authority = 'openre' OR ms.openre_stream_id IS NOT NULL))
+    OR EXISTS (SELECT 1 FROM openre_sessions prior WHERE prior.managed_stream_id = ${slot} AND prior.stream_id IS NOT NULL))`;
+const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL) AND
     (s.managed_stream_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
-          AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id))`;
+          AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id
+          AND (newer.media_seen_at IS NOT NULL OR EXISTS (
+              SELECT 1 FROM openre_sessions published WHERE published.stream_id = newer.id)
+              OR (NOT ${reservedForOpenre('newer')}
+                  AND NOT ${hasOpenreHistory('s.managed_stream_id')}
+                  AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
 
 async function getCurrentBroadcastAnnounceStream(streamId) {
     return await get(`SELECT s.*, u.username, u.display_name, u.avatar_url, ms.slug AS managed_stream_slug
@@ -588,48 +657,141 @@ async function pendingBroadcastResumeIds(limit = 50, now = new Date().toISOStrin
     return (rows || []).map((r) => Number(r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
-async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
+const BROADCAST_MAX_HOPS = 64;
+// Each hop (regardless of ingest engine) uses the same first-after-stop rule and
+// strictly descends the stream ID. A cap isn't evidence of a new broadcast.
+// OpenRestream occurrence clocks, not receipt order or RTMP preallocation,
+// decide which proved window to join. An unproved overlapping local stop may
+// still be its predecessor: never issue an irreversible ID while it is unknown.
+const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
+    SELECT s.id, s.user_id, s.managed_stream_id, s.created_at, s.started_at, s.ended_at, s.broadcast_id, m.started_at AS openre_started_at,
+           m.session_id IS NOT NULL AS openre_bound, r.published_at,
+           ${hasOpenreHistory('s.managed_stream_id')} AS openre_history,
+           NULL::text COLLATE "C" AS openre_session_id, NULL::text COLLATE "C" AS openre_state, NULL::bigint AS openre_revision, 0 AS depth
+      FROM streams s
+      LEFT JOIN LATERAL (
+        SELECT session_id, started_at FROM openre_sessions WHERE stream_id = s.id ORDER BY updated_at DESC, session_id DESC LIMIT 1
+      ) m ON true
+      LEFT JOIN stream_openre_reservations r ON r.stream_id = s.id
+     WHERE s.id = ?
+    UNION ALL
+    SELECT prior.*, c.depth + 1
+      FROM path c
+      CROSS JOIN LATERAL (
+        SELECT p.id, p.user_id, p.managed_stream_id, p.created_at, p.started_at, edge.ended_at, p.broadcast_id,
+               o.started_at AS openre_started_at, o.session_id IS NOT NULL AS openre_bound, r.published_at, c.openre_history, o.session_id AS openre_session_id,
+               o.state AS openre_state, o.revision AS openre_revision
+          FROM streams p
+          LEFT JOIN LATERAL (
+            SELECT session_id, state, revision, started_at, ended_at FROM openre_sessions WHERE stream_id = p.id
+            ORDER BY updated_at DESC, session_id DESC LIMIT 1
+          ) o ON true
+          LEFT JOIN stream_openre_reservations r ON r.stream_id = p.id
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN o.state IN ('ended', 'failed') THEN COALESCE(o.ended_at, p.ended_at) ELSE p.ended_at END AS ended_at,
+                   CASE WHEN o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL
+                        THEN COALESCE(c.openre_started_at, c.published_at, c.started_at, c.created_at)
+                        ELSE COALESCE(c.published_at, c.created_at) END AS successor_start,
+                   o.session_id IS NOT NULL AND o.state NOT IN ('ended', 'failed') AS awaiting,
+                   COALESCE(o.started_at, r.published_at, p.started_at, p.created_at) AS predecessor_start
+          ) edge
+          CROSS JOIN LATERAL (
+            -- A native successor persists its start at whole-second resolution.
+            -- Match at that same precision only when an authoritative successor
+            -- clock is unavailable; two mirrored clocks retain milliseconds.
+            SELECT CASE WHEN o.session_id IS NOT NULL AND c.openre_started_at IS NULL
+                        THEN date_trunc('second', ov_ts(edge.ended_at)) ELSE ov_ts(edge.ended_at) END AS ended_at,
+                   CASE WHEN o.session_id IS NOT NULL AND c.openre_started_at IS NULL
+                        THEN date_trunc('second', ov_ts(edge.predecessor_start)) ELSE ov_ts(edge.predecessor_start) END AS predecessor_start,
+                   ov_ts(edge.successor_start) AS successor_start
+          ) clock
+          WHERE p.user_id = c.user_id AND p.id < c.id AND p.ended_at IS NOT NULL
+            AND (clock.ended_at <= clock.successor_start
+                 OR (edge.awaiting AND clock.predecessor_start <= clock.successor_start))
+            AND clock.ended_at > clock.successor_start - INTERVAL '30 minutes'
+            AND (p.end_reason NOT IN ('streamer', 'staff') OR (p.end_reason IS NULL AND o.session_id IS NOT NULL))
+            AND COALESCE(p.deliberate_end, 0) <> 1
+            AND p.managed_stream_id IS NOT DISTINCT FROM c.managed_stream_id
+            -- Even after the slot rolls back, a reserved row without publication cannot be a root.
+            AND ((NOT c.openre_bound AND NOT c.openre_history AND r.stream_id IS NULL)
+                 OR p.media_seen_at IS NOT NULL OR o.session_id IS NOT NULL)
+            AND NOT EXISTS (
+                SELECT 1 FROM streams b
+                LEFT JOIN LATERAL (
+                    SELECT session_id, started_at FROM openre_sessions WHERE stream_id = b.id
+                    ORDER BY updated_at DESC, session_id DESC LIMIT 1
+                ) m ON true
+                LEFT JOIN stream_openre_reservations mid_r ON mid_r.stream_id = b.id
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN m.session_id IS NOT NULL OR o.session_id IS NOT NULL OR c.openre_started_at IS NOT NULL
+                                THEN COALESCE(m.started_at, mid_r.published_at, b.started_at, b.created_at)
+                                ELSE COALESCE(mid_r.published_at, b.created_at) END AS started_at
+                ) mid
+                WHERE b.user_id = p.user_id AND b.id > p.id AND b.id < c.id
+                  AND b.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
+                  -- A historically reserved row is not a publication even across rollback.
+                  -- Keep native-only fencing for rows not reserved for OpenRestream.
+                  AND ((NOT c.openre_bound AND NOT c.openre_history AND o.session_id IS NULL AND mid_r.stream_id IS NULL)
+                       OR b.media_seen_at IS NOT NULL OR m.session_id IS NOT NULL)
+                  AND ov_ts(mid.started_at) >= (CASE WHEN edge.awaiting THEN clock.predecessor_start ELSE clock.ended_at END)
+                  AND ov_ts(mid.started_at) <= clock.successor_start)
+          -- Source ISO and native SQL text sort differently within a UTC day.
+          -- Compare parsed instants, but return the original proof timestamp.
+          ORDER BY ov_ts(edge.ended_at) DESC, p.id DESC LIMIT 1
+      ) prior
+      WHERE c.depth < ${BROADCAST_MAX_HOPS} AND (${followIssuedStart ? 'c.depth = 0 OR ' : ''}c.broadcast_id IS NULL)
+        AND (c.openre_session_id IS NULL OR c.openre_state IN ('ended', 'failed'))
+), oldest AS (SELECT * FROM path ORDER BY depth DESC LIMIT 1)`;
+
+async function streamBroadcastProof(streamId) {
+    // For a blocked chain, verify its upstream-most unresolved session, not just the immediate prior part.
+    return await get(`${broadcastPath()}
+        SELECT id, openre_session_id, openre_state, openre_revision,
+               openre_session_id IS NOT NULL AND openre_state NOT IN ('ended', 'failed') AS awaiting,
+               depth = ${BROADCAST_MAX_HOPS} AND broadcast_id IS NULL AS capped
+          FROM oldest`, [streamId]);
+}
+
+async function verifiedBroadcastTiming(streamId, broadcastId) {
+    // Use the same proven immediate edge for the gap and id, but never rewrite
+    // a stored card or substitute a different ancestry after the id was issued.
+    return await get(`${broadcastPath(true)}
+        SELECT p.id, p.ended_at, COALESCE(c.openre_started_at, c.published_at, c.started_at, c.created_at) AS resumed_at
+          FROM path p CROSS JOIN path c CROSS JOIN oldest
+         WHERE p.depth = 1 AND c.depth = 0
+           AND COALESCE(oldest.broadcast_id, oldest.id) = ?
+           AND (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+           AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)`,
+    [streamId, broadcastId]);
+}
+
+async function resolveStreamBroadcastId(stream, { onlyCurrent = false, persist = true } = {}) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
-    // Preserve the first stored ID: once issued (SSE payload, chat live-line
-    // key), a later re-derivation must never rewrite it — a delayed End of the
-    // predecessor can change what the chain resolves to (below), and an RTMP
-    // reconnect re-announcing this stream would flip its broadcast identity.
+    // Already issued IDs are immutable. New IDs come from the oldest known root
+    // in the same statement that writes them; a middle part may itself have
+    // ended while waiting for proof and does not establish a fresh broadcast.
     if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
-    // A stream joins an earlier part's broadcast when it is the FIRST stream the
-    // channel created after that part's unexpected end, within the 30-minute
-    // grace measured from the end. (A later simultaneous slot therefore never
-    // steals the chain, and an already-joined part keeps its broadcast however
-    // many other slots exist now.)
-    const slot = stream.managed_stream_id == null ? null : Number(stream.managed_stream_id);
-    const prev = await get(`
-        SELECT p.id AS id, p.broadcast_id AS broadcast_id
-        FROM streams p
-        WHERE p.user_id = ? AND p.id < ? AND p.ended_at IS NOT NULL
-          AND ov_ts(p.ended_at) <= ov_ts(?) AND ov_ts(p.ended_at) > ov_ts(?) - INTERVAL '30 minutes'
-          AND NOT (p.end_reason IN ('streamer', 'staff'))
-          AND COALESCE(p.deliberate_end, 0) <> 1
-          AND p.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint)
-          AND NOT EXISTS (
-            SELECT 1 FROM streams o
-            WHERE o.user_id = p.user_id AND o.id > p.id AND o.id < ?
-              AND o.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
-              AND ov_ts(o.created_at) >= ov_ts(p.ended_at) AND ov_ts(o.created_at) <= ov_ts(?))
-        ORDER BY p.ended_at DESC LIMIT 1`, [userId, id, stream.created_at, stream.created_at, slot, id, stream.created_at]);
-    const result = prev ? (Number(prev.broadcast_id) || Number(prev.id)) : id;
-    // Persist so later announces (and later processes) derive the same identity.
-    // First stored ID wins: fill only a NULL, and answer with what the guarded
-    // UPDATE itself stored (RETURNING) — a separate read after the write is a
-    // second failure point that used to lose a just-saved predecessor ID.
+    if (!persist) {
+        // Read-only resolution (attaching the remembered device to a stream view): never mint an identity for a
+        // reserved or unpublished row; a persisted broadcast_id is issued only by the announce/claim path.
+        const found = await get(`${broadcastPath()}
+            SELECT COALESCE(oldest.broadcast_id, oldest.id) AS broadcast_id
+              FROM oldest
+             WHERE (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+               AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)`, [id]);
+        return found?.broadcast_id == null ? null : Number(found.broadcast_id);
+    }
     const current = onlyCurrent ? ' AND ' + CURRENT_ANNOUNCE : '';
-    const written = await get(`UPDATE streams AS s SET broadcast_id = ? WHERE s.id = ? AND s.broadcast_id IS NULL${current}
-        RETURNING s.broadcast_id`, [result, id]);
-    if (written && written.broadcast_id != null) return Number(written.broadcast_id);
-    // Lost the race: another writer's ID is the stored one, and the winner lookup
-    // decides. A failed lookup THROWS (never a minted identity); a missing row
-    // (no stored ID after the guarded update matched nothing) has no durable identity.
+    const written = await get(`${broadcastPath()}
+        UPDATE streams AS s SET broadcast_id = COALESCE(oldest.broadcast_id, oldest.id)
+          FROM oldest WHERE s.id = ? AND s.broadcast_id IS NULL${current}
+            AND (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+            AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)
+          RETURNING s.broadcast_id`, [id, id]);
+    if (written?.broadcast_id != null) return Number(written.broadcast_id);
     const stored = await get(`SELECT s.broadcast_id FROM streams s WHERE s.id = ?${current}`, [id]);
-    return stored && stored.broadcast_id != null ? Number(stored.broadcast_id) : null;
+    return stored?.broadcast_id == null ? null : Number(stored.broadcast_id);
 }
 
 /**
@@ -4451,7 +4613,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, endStream, resolveStreamBroadcastId, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

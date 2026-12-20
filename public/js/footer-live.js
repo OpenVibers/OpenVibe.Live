@@ -22,6 +22,7 @@
                 { name: 'VODs, clips & pastes', url: '/content', onclick: "return handleLinkClick(event, '/content')" },
                 { name: 'AI Moments', url: '/moments', onclick: "return handleLinkClick(event, '/moments')" },
                 { name: 'The Rundown', url: '/rundown', onclick: "return handleLinkClick(event, '/rundown')" },
+                { name: 'Glossary', url: '/glossary', onclick: "return handleLinkClick(event, '/glossary')" },
                 { name: 'Global chat', url: '/chat', onclick: "return handleLinkClick(event, '/chat')" },
             ],
         },

@@ -29,7 +29,19 @@ const SETTLE = Number(opt('--settle', 7000));
 const WIDTHS = [[412, 900, true], [820, 1180, true], [1366, 900, false], [1920, 1080, false]];
 // States the server can draw at first paint that a run may not see: the "No one is streaming" panel's go-live pill
 // shows only when no one is live (server/seo/pages.js _liveGrid), so a run while someone streams would drop it.
-const SERVER_DRAWN = { 'features/home.css': ['.empty-state .ovg-firstlive', '.empty-state .ovg-firstlive i', '.empty-state .ovg-firstlive > i:first-of-type', '.empty-state .ovg-firstlive > span', '.empty-state .ovg-firstlive-go'] };
+const SERVER_DRAWN = { 'features/home.css': [
+    '.empty-state .ovg-firstlive', '.empty-state .ovg-firstlive i', '.empty-state .ovg-firstlive > i:first-of-type', '.empty-state .ovg-firstlive > span', '.empty-state .ovg-firstlive-go',
+    // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
+    '#page-home',
+    '#page-home .hero-stats.is-swapping',
+    'html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home',
+    'html[data-ov-contrast=more] #page-home',
+    '#page-home :is(.hero-stats .hero-stat, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-post, .home-featured .hf-livechat)',
+    '#page-home .home-feed-glimpse .ovfd-post',
+    '#page-home :is(.hero-stats .hero-stat, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-post, .home-featured .hf-livechat):hover',
+    '#page-home :is(.hero-stats .hero-stat--clickable, .home-feed-glimpse .home-fg-card, .home-feed-glimpse .ovfd-card, .home-featured .hf-livechat):focus-visible',
+    '#page-home :is(.hero-stats .hero-stat-label, .home-feed-glimpse .home-fg-text, .home-featured .hf-lc-head)',
+] };
 
 // In the page: which of these selectors match an element on screen. A selector the page cannot read is kept.
 function onScreen(parts) {

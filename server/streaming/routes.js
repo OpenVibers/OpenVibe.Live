@@ -2672,6 +2672,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
 
     // Use managed stream's settings as defaults, allow per-session overrides
     const streamProtocol = protocol || cleanProtocol(managedStream.protocol) || cleanProtocol(channel.protocol) || 'webrtc';
+    const awaitOpenrePublication = openreAuthority.authorityOf(managedStream) === 'openre';
     const streamCategory = category || cleanText(managedStream.category, { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(channel.category, { maxLength: MAX_CATEGORY_LENGTH }) || null;   // null → the AI classifies the stream from what it shows
 
     const result = await db.createStream({
@@ -2682,6 +2683,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
         description: description ?? cleanText(managedStream.description, { maxLength: MAX_DESCRIPTION_LENGTH, allowEmpty: true }) ?? '',
         category: streamCategory,
         protocol: streamProtocol,
+        awaitOpenrePublication,
         is_nsfw: channel.force_nsfw ? 1 : (hasOwn(req.body, 'is_nsfw') ? cleanBooleanFlag(req.body.is_nsfw) : !!channel.is_nsfw),
         place_name: placeName || null,
         place_url: placeUrl || null,
@@ -2718,8 +2720,11 @@ async function createGoLive(req, managedStream, { title, description, category, 
     });
     try { require('../integrations/ai-chatbot-service').startForStream(stream); } catch (aiErr) { console.warn('[AI-Bots] start failed:', aiErr.message); }
 
-    // Cross-site on-screen "went live" notification (rate-limited per slot/hour).
-    try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
+    // A row reserved for OpenRestream is not a publication. Its authenticated
+    // start event supplies the actual clock before announcing this slot.
+    if (!awaitOpenrePublication) {
+        try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
+    }
 
     return { status: 201, body: { stream, endpoint } };
 }
@@ -2990,16 +2995,18 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 // scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
 // persisted by logical broadcast so a fresh studio on another device emits the switch card.
 /** The durable broadcast key for a stream; a lookup failure must never fall back to a different key for writes. */
-async function broadcastKeyFor(stream, { onlyCurrent = false } = {}) {
+async function broadcastKeyFor(stream, { onlyCurrent = false, persist = true } = {}) {
     if (!stream) return null;
     const key = broadcastEvents.broadcastKey(stream);
     if (stream.broadcast_id == null) {
-        const id = await db.resolveStreamBroadcastId(stream, { onlyCurrent });
+        const id = await db.resolveStreamBroadcastId(stream, { onlyCurrent, persist });
         if (id == null) {
+            if (!persist) return key;
             const err = new Error(onlyCurrent ? 'Stream is no longer the active part' : 'Broadcast identity unresolved');
             err.status = onlyCurrent ? 409 : 500;
             throw err;
         }
+        if (!persist) return broadcastEvents.broadcastKey({ ...stream, broadcast_id: id }) || key;
         stream.broadcast_id = id;
     }
     return broadcastEvents.broadcastKey(stream) || key;
@@ -3008,7 +3015,7 @@ async function attachBroadcastDevice(stream) {
     if (!stream) return stream;
     const legacyKey = broadcastEvents.broadcastKey({ id: stream.id });
     let key = null;
-    try { key = await broadcastKeyFor(stream); } catch { /* read the legacy device without inventing a write key */ }
+    try { key = await broadcastKeyFor(stream, { persist: false }); } catch { /* read the legacy device without inventing a write key */ }
     stream.broadcast_device = await db.getBroadcastDevice(key || legacyKey, key ? legacyKey : null).catch(() => null);
     return stream;
 }

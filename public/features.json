@@ -76,6 +76,9 @@
         "openHomeFeed"
       ]
     },
+    "homeFeedGlimpse": {
+      "js": ["/shared/ov-home.js"]
+    },
     "feeds": {
       "css": [
         "/css/features/content.css"
@@ -448,6 +451,15 @@
     "updates": {
       "fragment": "updates"
     },
+    "glossary": {
+      "fragment": "glossary",
+      "css": [
+        "/css/features/glossary.css"
+      ],
+      "js": [
+        "/js/app-glossary.js"
+      ]
+    },
     "docs": {
       "fragment": "documentation",
       "css": [
@@ -597,6 +609,12 @@
       "path": "^/documentation",
       "features": [
         "docs"
+      ]
+    },
+    {
+      "path": "^/glossary",
+      "features": [
+        "glossary"
       ]
     },
     {

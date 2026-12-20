@@ -203,6 +203,7 @@ async function _pageMeta(routePath, { page = 1, query = null, identity = null } 
 
     // Home
     if (p === '/') return await _homeMeta();
+    if (p === '/glossary') return _glossaryMeta(await require('./glossary').get());
     // List pages (content sourced from OpenVibe.Media, canonical URLs stay on openvibe.live)
     if (p === '/vods') return await _listMeta('vods', 'VODs', 'Browse recorded live streams (VODs) on OpenVibe.Live — auto-recorded broadcasts with AI overviews and searchable transcripts.', async () => (await _vodList(30) || []).map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: v.display_name || v.username, meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
     if (p === '/clips') return await _listMeta('clips', 'Clips', 'Watch the best clips from OpenVibe.Live live streams — the moments viewers clipped.', async () => (await _clipList(30) || []).map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: c.display_name || c.username || c.streamer_username, meta: _fmtDur(c.duration_seconds || c.duration), desc: c.ai_overview_short })));
@@ -737,6 +738,39 @@ async function _homeMeta() {
     return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
+/** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
+function _glossaryMeta(g) {
+    const glossary = require('./glossary');
+    const terms = Array.isArray(g && g.terms) ? g.terms : [];
+    const fallbackSummary = glossary.DEFAULT_SUMMARY || 'Official page on the OpenVibe network.';
+    const b = baseUrl();
+    const description = 'OpenVibe.Live glossary: the OpenVibe sites, tools and streaming terms linked across the network, each with a plain summary and its official page.';
+    const ld = {
+        '@context': 'https://schema.org', '@type': 'DefinedTermSet', '@id': `${b}/glossary#termset`,
+        name: 'OpenVibe.Live glossary', url: `${b}/glossary`, description,
+        ...(terms.length ? { hasDefinedTerm: terms.map((t) => ({
+            '@type': 'DefinedTerm', '@id': `${b}/glossary#${encodeURIComponent(t.id)}`, name: clean(t.label, 120),
+            description: clean(t.summary || fallbackSummary, 240), url: t.url, ...(t.sameAs ? { sameAs: t.sameAs } : {}),
+        })) } : {}),
+    };
+    const items = terms.map((t) => `<div class="glossary-term"><dt><a href="${esc(t.url)}" rel="noopener">${esc(t.label)}</a></dt>`
+        + `<dd>${esc(t.summary || fallbackSummary)}</dd></div>`).join('');
+    const snapshot = `<article class="glossary-page"><h1>OpenVibe.Live glossary</h1>`
+        + `<p>${esc(description)}</p>`
+        + (terms.length ? `<dl class="glossary-list">${items}</dl>` : '<p>The glossary is being rebuilt from the OpenVibe term registry. Try again in a few minutes.</p>')
+        + '<p>Every term links to its official page on the OpenVibe network. See also the <a href="https://openvibe.network/agents">OpenVibe network for agents</a> and <a href="/llms.txt">llms.txt</a>.</p>'
+        + '</article>';
+    // Use the singleton's actual expiry, including the stale cutoff. Keep the
+    // absolute limit so rendering HTML cannot restart the glossary's clock.
+    const checkedAt = Date.now();
+    const cacheTtlMs = terms.length ? Math.min(CACHE_TTL_MS, glossary.cacheTtlMs(g)) : 0;
+    return {
+        title: `Glossary — ${SITE_NAME}`, description, canonicalPath: '/glossary', ogType: 'website', robots: 'index,follow',
+        jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'Glossary', url: '/glossary' }])],
+        snapshot, cacheTtlMs, cacheExpiresAt: checkedAt + cacheTtlMs, registryExpiresAt: glossary.registryExpiresAt(g),
+    };
+}
+
 /**
  * A list page. `itemsFn` gives an array, or { items, more } for a paged list (page N of it: ?page=N,
  * self-canonical, with newer/older links; a page past the end is not rendered here).
@@ -1195,16 +1229,16 @@ async function shellHtml(urlPath, status) {
 }
 
 // ── Cache (rendered HTML per path, short TTL) ───────────────────────────────────────────────
-const _cache = new Map(); // path (with ?page=N) -> { html, at, ttl }
+const _cache = new Map(); // path (with ?page=N) -> rendered page and its cache deadlines
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX = 500;
 function _cacheGet(key) { const e = _cache.get(key); return e && (Date.now() - e.at) < e.ttl ? e : null; }
-function _cacheSet(key, html, ttl = CACHE_TTL_MS) {
+function _cacheSet(key, entry) {
     if (_cache.size >= CACHE_MAX) { const first = _cache.keys().next().value; _cache.delete(first); }
-    _cache.set(key, { html, at: Date.now(), ttl });
+    _cache.set(key, entry);
 }
 
-const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
+const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|glossary$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
 
 /** ?page=N on a channel, Content, Moments or the Rundown; 1 on other pages. */
 function _pageParam(p, query) {
@@ -1215,11 +1249,60 @@ function _pageParam(p, query) {
     return /^\d{1,4}$/.test(raw) ? Math.min(rundown ? 100 : (feed ? FEED_MAX_PAGE : CHANNEL_MAX_PAGE), Math.max(1, parseInt(raw, 10))) : 1;
 }
 
+/** Glossary twins need the same hard cache limit as the page; the generic agent layer uses 300s. */
+async function glossaryTwin(req, res, next) {
+    if (!['GET', 'HEAD'].includes(req.method)) return next();
+    let url;
+    try { url = new URL(req.url, 'https://agent.invalid'); } catch { return next(); }
+    // Normalize the same aliases as the Shared twin and Live's page renderer.
+    // Otherwise /glossary/.md can fall through to Shared's longer cache lifetime.
+    const p = url.pathname.replace(/\.md$/, '').replace(/\/+$/, '');
+    if (p !== '/glossary') return next();
+    const named = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown';
+    if (!named && req.accepts(['html', 'text/markdown']) !== 'text/markdown') return next();
+    try {
+        url.searchParams.delete('format');
+        const twin = require('openvibe-shared/agent-layer');
+        const descriptor = require('../agent-descriptor');
+        const { home, llms } = twin.agentManifest(descriptor);
+        const canonical = new URL(p + url.search, home).href;
+        const agents = descriptor.forAgents === false ? null : { ...descriptor, home };
+        const glossary = require('./glossary');
+        const decorate = (g) => {
+            const meta = _glossaryMeta(g);
+            const html = render(meta, '/glossary');
+            if (!html) return null;
+            const body = twin.markdownTwin({ html, title: meta.title, canonical, agents });
+            const digest = require('node:crypto').createHash('sha1').update(body).digest('base64url').slice(0, 22);
+            return { body, tag: `W/"md-${digest}"`, meta };
+        };
+        let page = decorate(await glossary.get());
+        if (!page) return next();
+        const now = Date.now();
+        const expired = now >= page.meta.registryExpiresAt;
+        if (expired) page = decorate(glossary.fallbackAnswer());
+        const until = Math.min(page.meta.cacheExpiresAt, page.meta.registryExpiresAt);
+        const age = expired ? 0 : Math.max(0, Math.floor((until - now) / 1000));
+        res.set('Link', twin.linkHeaderTags(p + url.search, llms).header + `, <${canonical}>; rel="canonical"`);
+        res.set('Vary', 'Accept');
+        res.set('Cache-Control', `${named ? 'public' : 'private'}, max-age=${age}, must-revalidate`);
+        res.set('ETag', page.tag);
+        res.set('Content-Signal', 'search=yes, ai-input=yes, ai-train=yes');
+        res.set('X-Markdown-Tokens', String(Math.ceil(page.body.length / 4)));
+        const tags = String(req.headers['if-none-match'] || '').split(/,\s*/);
+        if (tags.includes(page.tag) || tags.includes('*')) return res.status(304).end();
+        res.set('Content-Type', 'text/markdown; charset=utf-8');
+        return res.end(req.method === 'HEAD' ? undefined : page.body);
+    } catch (err) {
+        return next(err);
+    }
+}
+
 async function middleware(req, res, next) {
-    if (req.method !== 'GET') return next();
+    const p = (req.path || '/').replace(/\/+$/, '') || '/';
+    if (req.method !== 'GET' && !(req.method === 'HEAD' && p === '/glossary')) return next();
     // A Markdown twin request (openvibe-shared/agent-layer answers it after this middleware).
     if ((req.query && req.query.format === 'markdown') || req.accepts(['html', 'text/markdown']) === 'text/markdown') return next();
-    const p = (req.path || '/').replace(/\/+$/, '') || '/';
     // A recording or clip page a crawler fetched (Task 11, 12-16): /vod/<id>, /clip/<id> (and the old /vods, /clips
     // shapes) normally 301s to OpenVibe.Video before this runs; if one reaches the SEO renderer, it still counts one
     // public bot view, fire and forget. Person browsers send nothing.
@@ -1240,14 +1323,21 @@ async function middleware(req, res, next) {
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
     const noStore = req.liveIdentity || req.liveLocalProfile;
-    const send = (html, ttl) => {
+    const send = ({ html, ttl, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
+        const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
+        const csp = assets.cspReportOnly(html);
+        // Rendering (or preparing a cached page) may have crossed the glossary's
+        // hard deadline. Zeroing max-age alone still sends the expired body.
+        const now = Date.now();
+        if (now >= registryExpiresAt) return false;
+        const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.round(ttl / 1000))}, must-revalidate`);
-        res.set('Link', seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header);
+        res.set('Cache-Control', noStore ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        res.set('Link', link);
         res.set('Vary', 'Accept');
-        res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
-        res.type('html');
-        return res.send(html);
+        res.set('Content-Security-Policy-Report-Only', csp);
+        res.type('html').send(html);
+        return true;
     };
     try {
         // Check for a changed index.html before trusting the page cache: a cache hit would otherwise
@@ -1255,16 +1345,26 @@ async function middleware(req, res, next) {
         _base();
         const cached = noStore ? null : _cacheGet(key);
         if (cached) {
-            if (!cached.html.includes('"isLiveBroadcast":true')) return send(cached.html, cached.ttl);
+            if (!cached.html.includes('"isLiveBroadcast":true') && send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
         const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
         const html = render(meta, p);
         if (!html) return next();
-        const ttl = meta.cacheTtlMs || CACHE_TTL_MS;
-        if (!noStore) _cacheSet(key, html, ttl);
-        return send(html, html.includes('"isLiveBroadcast":true') ? 0 : ttl);
+        const at = Date.now();
+        const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
+        const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
+        const entry = { html, at, ttl, cacheExpiresAt, registryExpiresAt };
+        if (send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
+            if (!noStore && ttl > 0) _cacheSet(key, entry);
+            return;
+        }
+        // Only glossary metadata carries a hard deadline. If it expired during
+        // this response, render curated terms once without caching or retrying.
+        const fallback = render(_glossaryMeta(require('./glossary').fallbackAnswer()), p);
+        if (!fallback) return next();
+        send({ html: fallback, at, ttl: 0 });
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);
         return next();
@@ -1275,4 +1375,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
