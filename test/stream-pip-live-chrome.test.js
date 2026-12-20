@@ -8,6 +8,9 @@
  *   - FIX: a viewer who never placed the box follows the streamer's new place/sound defaults; a viewer
  *     who placed it (or chose its sound) keeps theirs;
  *   - a rename lands without reconnect; removal goes; the main stream restarting keeps the PiP.
+ *   - FIX round 2: a go-live during the pending first listing is not ignored; saved local settings and a late
+ *     account layout/sound survive polls; an owner mute edit does not silence Listen; Reset/Home use the
+ *     current owner defaults and a rename reaches every accessible label.
  * The harness stubs the shared float engine and the FLV player (presence, geometry calls and the stream
  * each box connected to are asserted, not decoded frames) and drives the poll list + push events.
  */
@@ -84,8 +87,11 @@ async function waitNoBox(p, timeout = 9000) {
 }
 const push = (p, name, detail, list) => ev(p, `(() => { ${list ? `window.__pipsList = ${list};` : ''} window.__push(${JSON.stringify(name)}, ${JSON.stringify(detail)}); })()`);
 
-async function flow(p, width) {
+async function flow(p, width, url) {
     const L = `${width}px`;
+    // A fresh page per round-2 scenario: the account module caches its layout read for the visit, and the
+    // stubs/counters are per-page state.
+    const fresh = async () => { await gotoReady(p, url, { timeout: 20000 }); };   // Page.navigate to the same URL reloads
     // 1. Attach with NO pips: the page must still watch (the old code returned and never polled again).
     await ev(p, `window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [] })`);
     assert.strictEqual(await boxTitle(p), null, `${L}: no PiP configured, no box`);
@@ -131,16 +137,17 @@ async function flow(p, width) {
     await ev(p, `new Promise((r) => setTimeout(r, 150))`);   // the fetch resolves and syncs just after the counter moves
     const newSets = await ev(p, `window.__floatSets.slice(${setsBefore})`);
     assert.ok(!newSets.some((s) => s.x !== undefined || s.y !== undefined || s.w !== undefined), `${L}: a placed box keeps its own place when defaults move again (new sets: ${JSON.stringify(newSets)})`);
-    // Their own sound choice is theirs too: the muted default above reached the still-untouched sound
-    // (muted true); the viewer turns sound on themselves, and the next muted default must not override it.
-    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), true, `${L}: untouched sound took the muted default`);
+    // Their own sound choice is theirs too, exactly like their place (review FIX round 2): the onChange above
+    // saved muted:false in their local settings, so the poll's muted:true default must not reach the video at
+    // all. The viewer then taps mute themselves (muted true), and a later unmuted default must not override that.
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: saved local sound survives the muted default`);
     await ev(p, `document.querySelector('[data-act="mute"]').click()`);
-    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: viewer turned the sound on themselves`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), true, `${L}: viewer muted it themselves`);
     const pollsBefore2 = await ev(p, `window.__polls`);
-    await push(p, 'pips-changed', { managed_id: 111 }, `[window.__pip({ title: 'MovedCam', defaults: { x: .9, y: .9, w: .25 }, muted: true })]`);
+    await push(p, 'pips-changed', { managed_id: 111 }, `[window.__pip({ title: 'MovedCam', defaults: { x: .9, y: .9, w: .25 }, muted: false })]`);
     await h.eventually(async () => assert.ok(await ev(p, `window.__polls`) > pollsBefore2, 'list applied again (poll landed)'), { timeout: 9000, every: 50 });
     await ev(p, `new Promise((r) => setTimeout(r, 400))`);
-    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: viewer's sound choice survives a later muted default`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), true, `${L}: viewer's sound choice survives a later unmuted default`);
 
     // 6. Source ends, returns as a NEW stream, rename without reconnect, removal, main restart keeps it.
     await push(p, 'stream-ended', { managed_id: 222, stream_id: 900 }, `[window.__pip({ live: false, stream_id: null })]`);
@@ -155,6 +162,85 @@ async function flow(p, width) {
     await waitBox(p, 'Cam Two');
     await ev(p, `window.streamPip.attach({ id: 556, managed_stream_id: 111, pip_overlays: window.__pipsList })`);
     assert.ok(await boxTitle(p), `${L}: the PiP survives the main stream restarting`);
+
+    // 7. FIX round 2 (1): a newly configured source goes live while its first offline listing is still
+    // pending (held poll in flight). The push must not be ignored: the box appears at once, not on the
+    // 30-second poll.
+    await fresh();
+    await ev(p, `window.__pipsList = [window.__pip({ live: false, stream_id: null })]; window.__holdNext = true;`);
+    await ev(p, `window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [window.__pip({ live: false, stream_id: null })] })`);
+    await h.eventually(async () => assert.ok(await ev(p, `typeof window.__releaseHold === 'function'`), 'first listing held in flight'), { timeout: 9000, every: 50 });
+    await push(p, 'stream-live', { managed_id: 222, stream_id: 900 }, `[window.__pip()]`);
+    await waitBox(p, 'Cam2');
+    await ev(p, `window.__releaseHold && window.__releaseHold()`);   // the stale offline listing lands after; harmless
+
+    // 8. FIX round 2 (2a): saved LOCAL sound/place are the viewer's, not the streamer's: the first poll's
+    // defaults must not overwrite them (the legacy saved geom is what a returning viewer's box is drawn from).
+    await fresh();
+    await ev(p, `localStorage.setItem('ov-pip-geom-555-222', JSON.stringify({ x: .5, y: .5, w: .25, mode: 'dock', tuck: null, muted: false, at: 12345 }));
+        window.__pipsList = [window.__pip({ muted: true })];`);
+    await ev(p, `window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [window.__pip({ muted: true })] })`);
+    await waitBox(p, 'Cam2');
+    await h.eventually(async () => assert.ok(await ev(p, `window.__polls >= 1`), 'first poll landed'), { timeout: 9000, every: 50 });
+    await ev(p, `new Promise((r) => setTimeout(r, 400))`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: first poll did not overwrite saved local sound`);
+    assert.strictEqual(await ev(p, `window.__geomNow().x`), 0.5, `${L}: first poll did not overwrite saved local place`);
+
+    // 9. FIX round 2 (2b): the account read lands AFTER the 900 ms setup race (slow layout). The saved account
+    // place + sound must still reach the box, and the next poll must not wash them away.
+    await fresh();
+    await ev(p, `localStorage.clear(); window.currentUser = { username: 'kim' };
+        window.api = () => new Promise((res) => setTimeout(() => res({ pip: { '111:222': { x: .21, y: .22, w: .3, mode: 'dock', tuck: null, muted: false, at: 999888 } } }), 1500));
+        window.__pipsList = [window.__pip({ muted: true })];`);
+    await ev(p, `window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [window.__pip({ muted: true })] })`);
+    await waitBox(p, 'Cam2');
+    await h.eventually(async () => assert.strictEqual(await ev(p, `window.__geomNow().x`), 0.21, 'late account place applied'), { timeout: 12000, every: 50 });
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: late account sound reached the video`);
+    const pollsBefore3 = await ev(p, `window.__polls`);
+    await push(p, 'pips-changed', { managed_id: 111 });
+    await h.eventually(async () => assert.ok(await ev(p, `window.__polls`) > pollsBefore3, 'next poll landed'), { timeout: 9000, every: 50 });
+    await ev(p, `new Promise((r) => setTimeout(r, 400))`);
+    assert.strictEqual(await ev(p, `window.__geomNow().x`), 0.21, `${L}: account place survives the next poll`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: account sound survives the next poll`);
+
+    // 10. FIX round 2 (3): an owner mute edit must not silence Listen (main stays muted, button stays pressed,
+    // and this PiP keeps sounding).
+    await fresh();
+    await ev(p, `localStorage.clear(); window.__pipsList = [window.__pip({ muted: false })];`);
+    await ev(p, `window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [window.__pip({ muted: false })] })`);
+    await waitBox(p, 'Cam2');
+    await ev(p, `document.querySelector('[data-act="listen"]').click()`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: Listen unmutes this PiP`);
+    assert.strictEqual(await ev(p, `document.getElementById('main').muted`), true, `${L}: Listen mutes the main stream`);
+    const pollsBefore4 = await ev(p, `window.__polls`);
+    await push(p, 'pips-changed', { managed_id: 111 }, `[window.__pip({ muted: true })]`);
+    await h.eventually(async () => assert.ok(await ev(p, `window.__polls`) > pollsBefore4, 'mute edit poll landed'), { timeout: 9000, every: 50 });
+    await ev(p, `new Promise((r) => setTimeout(r, 400))`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: owner mute edit did not silence Listen`);
+    assert.strictEqual(await ev(p, `document.getElementById('main').muted`), true, `${L}: main stays muted under Listen`);
+    assert.strictEqual(await ev(p, `document.querySelector('[data-act="listen"]').getAttribute('aria-pressed')`), 'true', `${L}: Listen button stays pressed`);
+
+    // 11. FIX round 2 (4): Reset/Home go to the streamer's CURRENT defaults (moved since attach), and a rename
+    // reaches every accessible label (box, buttons), not just the title pill.
+    await fresh();
+    await ev(p, `localStorage.clear(); window.__pipsList = [window.__pip({ defaults: { x: .7, y: .7, w: .25 }, muted: true })];`);
+    await ev(p, `window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [window.__pip({ defaults: { x: .7, y: .7, w: .25 }, muted: true })] })`);
+    await waitBox(p, 'Cam2');
+    await push(p, 'pips-changed', { managed_id: 111 }, `[window.__pip({ defaults: { x: .15, y: .16, w: .3 }, muted: false })]`);
+    await h.eventually(async () => assert.strictEqual(await ev(p, `window.__geomNow().x`), 0.15, 'untouched box followed the moved defaults'), { timeout: 9000, every: 50 });
+    await ev(p, `window.__floatOpts.onChange({ x: .55, y: .55, w: .25, mode: 'dock', tuck: null, muted: true, at: Date.now() })`);
+    await ev(p, `document.querySelector('[data-act="reset"]').click()`);
+    assert.strictEqual(await ev(p, `window.__geomNow().x`), 0.15, `${L}: Reset uses the current owner place, not attach-time`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip-video').muted`), false, `${L}: Reset restores the current owner sound`);
+    await ev(p, `window.__floatOpts.onChange({ x: .55, y: .55, w: .25, mode: 'dock', tuck: null, muted: true, at: Date.now() });
+        document.querySelector('.ov-pip').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }))`);
+    assert.strictEqual(await ev(p, `window.__geomNow().x`), 0.15, `${L}: Home uses the current owner place`);
+    await push(p, 'pips-changed', { managed_id: 111 }, `[window.__pip({ title: 'StudioCam', defaults: { x: .15, y: .16, w: .3 }, muted: false })]`);
+    await waitBox(p, 'StudioCam');
+    const labels = await ev(p, `(() => { const el = document.querySelector('.ov-pip');
+        return { box: el.getAttribute('aria-label') || '', listen: el.querySelector('[data-act="listen"]').getAttribute('aria-label') || '',
+                 mute: el.querySelector('[data-act="mute"]').title || '', tab: el.querySelector('[data-ov-float-tab]').getAttribute('aria-label') || '' }; })()`);
+    for (const [k, v] of Object.entries(labels)) assert.ok(v.includes('StudioCam') && !v.includes('Cam2'), `${L}: renamed label reached ${k} (${JSON.stringify(v)})`);
 }
 
 (async () => {
@@ -168,13 +254,13 @@ async function flow(p, width) {
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height: 800 });
             await gotoReady(p, url, { timeout: 20000 });
-            await flow(p, width);
+            await flow(p, width, url);
             assert.deepStrictEqual(p.state.errors.filter((e) => e.source === 'exception'), [], `${width}: no uncaught page exceptions`);
             await p.close();
             await context.dispose();
             console.log(`ok ${width}px`);
         }
-        console.log('stream-pip-live-chrome: added appears, stale poll cannot resurrect, setup edit caught, untouched follows defaults / placed keeps theirs, restart+rename+remove+main-restart: passed at 1280 and 390');
+        console.log('stream-pip-live-chrome: added appears, stale poll cannot resurrect, setup edit caught, untouched follows defaults / placed keeps theirs, restart+rename+remove+main-restart, pending-first-listing push, saved-local + late-account layers, Listen survives owner mute, Reset/Home current defaults + rename labels: passed at 1280 and 390');
     } finally {
         if (browser) await browser.close().catch(() => {});
         server.close();

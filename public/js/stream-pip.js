@@ -127,6 +127,7 @@
 
     /** This browser's copy, the streamer's place and the account are the engine's; Live keeps its own events and slots. */
     function saveGeom(o) {
+        o.savedThisPage = true;   // this page's own choice outranks every layer read later (account, polls)
         o.geom.at = Date.now();
         try { localStorage.setItem(LS_KEY(o.slot, o.pip.source_msid), JSON.stringify(o.geom)); } catch { /* */ }
         account.put(`${o.slot}:${o.pip.source_msid}`, o.geom);
@@ -212,6 +213,7 @@
             <button type="button" class="ov-pip-tab" data-ov-float-tab title="Bring ${escapeHtml(label)} back" aria-label="Bring ${escapeHtml(label)} back"><span class="ov-pip-tab-l"><i class="fa-solid fa-chevron-left"></i></span><span class="ov-pip-tab-r"><i class="fa-solid fa-chevron-right"></i></span></button>
             <div class="ov-pip-resize" data-ov-float-resize title="Drag to resize" aria-hidden="true"></div>`;
         o.el = el;
+        o.label = label;
         o.container = container;
         el.tabIndex = 0;
         el.setAttribute('role', 'group');
@@ -288,6 +290,7 @@
             const k = e.key;
             if (k === 'm' || k === 'M') { e.preventDefault(); act(o, 'mute'); }
             else if (k === 'l' || k === 'L') { e.preventDefault(); act(o, 'listen'); }
+            else if (k === 'Home') { e.preventDefault(); act(o, 'reset'); }   // after the engine's own Home (attach-time defaults): re-place at the streamer's current defaults
             else if ((k === 'p' || k === 'P') && document.pictureInPictureEnabled) { e.preventDefault(); act(o, 'popout'); }
         });
     }
@@ -314,7 +317,18 @@
         }
         if (!o.float) return;
         if (what === 'tuck') o.float.tuck();
-        else if (what === 'reset') o.float.reset();
+        else if (what === 'reset') {
+            // Home / the reset button: the streamer's place NOW (their Go Live defaults may have moved since
+            // this box was drawn; the engine's attach-time defaults are stale), the viewer's own choices cleared.
+            const d = defaultsOf(o.pip);
+            o.mutedTouched = false;
+            o.float.set({ x: d.x, y: d.y, w: d.w, mode: d.mode, tuck: d.tuck, muted: d.muted });
+            o.geom = o.float.geom();
+            const v = o.el.querySelector('.ov-pip-video');
+            if (v && !o.listening) v.muted = d.muted;
+            muteButton(o.el.querySelector('[data-act="mute"]'), d.muted, o.pip.title || 'Picture-in-picture');
+            saveGeom(o);
+        }
         else if (what === 'float') { o.float.toggleMode(); }
         else if (what === 'mute') {
             o.mutedTouched = true;   // the viewer's own sound choice: a later Go Live default must not override it
@@ -523,7 +537,10 @@
                     cur.float.set({ x: nd.x, y: nd.y, w: nd.w, mode: nd.mode, tuck: nd.tuck });
                     cur.geom = cur.float.geom();
                 }
-                if (!cur.mutedTouched && cur.geom && cur.geom.muted !== nd.muted) {
+                // Owner defaults reach only a viewer with no layer of their own: not while Listen owns the sound
+                // (main stays muted, the button stays pressed), not after their own mute tap, and not when saved
+                // settings exist (geom.at) — those are local/account settings, preserved separately below.
+                if (!cur.listening && !cur.mutedTouched && !(cur.geom && cur.geom.at) && cur.geom && cur.geom.muted !== nd.muted) {
                     cur.geom.muted = nd.muted;
                     if (cur.float) cur.float.set({ muted: nd.muted });   // the engine's geom stays the mute toggle's truth
                     const v = cur.el && cur.el.querySelector('.ov-pip-video');
@@ -552,6 +569,40 @@
         if (link) link.textContent = label;
         else for (const n of t.childNodes) if (n.nodeType === 3 && n.textContent.trim()) { n.textContent = ` ${label}`; break; }
         t.title = label;
+        // The buttons and the box itself carry the label too (screen-reader names, tooltips): a rename must
+        // reach them all, or they keep announcing the old source name (review FIX, 12-20).
+        const prev = o.label || '';
+        o.label = label;
+        if (prev && prev !== label && o.el) {
+            const swap = (el2, attr) => { const v2 = el2.getAttribute(attr); if (v2 && v2.includes(prev)) el2.setAttribute(attr, v2.split(prev).join(label)); };
+            swap(o.el, 'aria-label');
+            for (const b of o.el.querySelectorAll('[data-act], [data-ov-float-tab]')) { swap(b, 'title'); swap(b, 'aria-label'); }
+            const mb = o.el.querySelector('[data-act="mute"]');
+            if (mb && o.geom) muteButton(mb, o.geom.muted, label);
+        }
+    }
+
+    /**
+     * The account's saved place landing after the box was drawn (the setup race timed out at 900 ms): apply it
+     * over the streamer's defaults a poll may already have applied — unless this page already chose its own
+     * (a drag, a mute tap) or this browser's saved place exists (geom.at; the browser's copy wins). Keeping the
+     * saved `at` stops the next poll's default-follow from washing it away (review FIX, 12-20).
+     */
+    function retuneSaved(o) {
+        if (!o || o.savedThisPage || !o.float || !o.el || (o.geom && o.geom.at)) return;
+        const saved = pipStore.get(`${o.slot}:${o.pip.source_msid}`);
+        if (!saved) return;
+        const g = shapeGeom(saved, defaultsOf(o.pip));
+        o.float.set({ x: g.x, y: g.y, w: g.w, mode: g.mode, tuck: g.tuck });
+        if (!o.mutedTouched) {
+            o.float.set({ muted: g.muted });
+            const v = o.el.querySelector('.ov-pip-video');
+            if (v && !o.listening) v.muted = g.muted;
+            const mb = o.el.querySelector('[data-act="mute"]');
+            if (mb) muteButton(mb, g.muted, o.pip.title || 'Picture-in-picture');
+        }
+        o.geom = o.float.geom();
+        if (g.at) o.geom.at = g.at;
     }
 
     /** Re-read the list now (debounced): the push feed says something changed, or the page came back visible. */
@@ -571,7 +622,12 @@
             const r = await fetch(`/api/streams/${encodeURIComponent(host.streamId)}/pips`, { credentials: 'same-origin' });
             if (!r.ok) return;
             const d = await r.json();
-            if (host && host.gen === myGen && host.pollSeq === seq) { host.applied = true; sync(d.pips); }
+            if (host && host.gen === myGen && host.pollSeq === seq) {
+                host.applied = true; sync(d.pips);
+                // A push that arrived while this poll was in flight (or before the first one applied) may
+                // describe a newer state than this response: read once more instead of waiting out the poll.
+                if (host.dirtyPush) { host.dirtyPush = false; pollNow(); }
+            }
         } catch { /* the next poll tries again */ }
     }
 
@@ -589,7 +645,7 @@
             : (stream.pip_overlay ? [Object.assign({ source_msid: stream.pip_overlay.source_msid || 0 }, stream.pip_overlay)] : []);
         // Always watch, even with no PIPs yet (M7-PIP): a streamer can add the first one on Go Live while this
         // page is open, and a page that never polls never learns. One small request a poll (instant on push).
-        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null, pollSeq: 0, applied: false };
+        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null, pollSeq: 0, applied: false, dirtyPush: false, sources: new Set(pips.map((p) => p && Number(p.source_msid)).filter(Number.isFinite)) };
         host = h;
         // Watch from the first instant (review FIX, 12-20): the push listeners and the poll timer go in BEFORE
         // the account read below, so an edit landing during page setup triggers a re-read instead of being
@@ -599,6 +655,7 @@
             const mid = Number(e && e.detail && e.detail.managed_id);
             if (!Number.isFinite(mid)) return;
             if (mid === h.slot || h.overlays.has(mid) || (h.sources && h.sources.has(mid))) pollNow();
+            else if (!h.applied) { h.dirtyPush = true; pollNow(); }   // first listing still pending: this push may be newer than it — re-read after it lands
         };
         window.addEventListener('openvibe:stream-live', h.onPush);
         window.addEventListener('openvibe:stream-ended', h.onPush);
@@ -611,6 +668,7 @@
         document.addEventListener('visibilitychange', h.onVis);
         h.timer = setInterval(poll, POLL_MS);
         if (pips.length) await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
+        account.load().then(() => { if (host === h) for (const o of h.overlays.values()) retuneSaved(o); }).catch(() => {});
         if (host !== h) return;
         if (!h.applied) sync(pips);   // a poll that already applied fresher data during setup wins over this payload
         pollNow();
