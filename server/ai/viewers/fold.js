@@ -6,6 +6,7 @@
 'use strict';
 const db = require('../../db/database');
 const { viewerRun } = require('./ai-run');
+const pastStreams = require('./past-streams');
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 
@@ -29,11 +30,15 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
     try { channelMemory = (JSON.parse((await db.getChannelAiConfig(worker.userId)).settings_json || '{}') || {}).channel_memory || ''; } catch { /* */ }
     // A stop/Kill during the settings read must not dispatch the provider-facing fold run.
     if (!await allowed()) return null;
+    // Real public past streams (Rundown episodes/takes + ended streams' overviews) let each bot remember what
+    // this channel actually streamed before, across sessions. A failed lookup leaves the fold as it was.
+    const past = await pastStreams.digest(worker.userId, { excludeStreamId: worker.streamId || null });
+    if (!await allowed()) return null;
 
     // The fold instructions and schema are OpenVibe.AI's versioned template live.viewers.fold (WS-O task 2).
     const r = await viewerRun('live.viewers.fold', {
         channel_memory: clip(channelMemory, 2000),
-        personas: entries.slice(0, 30).map(e => ({ username: clip(e.bot.username, 80), memory: clip(e.memory, 2000), lines: e.lines.map(l => clip(l, 400)).slice(-20) })),
+        personas: entries.slice(0, 30).map(e => ({ username: clip(e.bot.username, 80), memory: pastStreams.memoryWithHistory(e.memory, past), lines: e.lines.map(l => clip(l, 400)).slice(-20) })),
     }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: allowed });
     if (!r || !await allowed()) return null;
     const out = r.output;
