@@ -190,6 +190,7 @@
         "/js/card-preview.js",
         "/shared/ov-tabs.js",
         "/js/app-channel.js",
+        "/js/channel-terms.js",
         "/js/viewer-deck.js",
         "/js/bench-stream-watch.js",
         "/js/agent-cards.js",

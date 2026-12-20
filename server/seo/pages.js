@@ -18,6 +18,7 @@
 const seo = require('openvibe-shared/seo');
 const kit = require('openvibe-shared/kit');
 const glyphs = require('openvibe-shared/glyphs');
+const termsLinker = require('../terms-linker').shared;
 const { esc } = seo;
 const { setRobotsHeader } = require('../web/robots-header');
 const db = require('../db/database');
@@ -333,6 +334,13 @@ async function _channelMeta(username, page = 1, identity) {
     try { live = acct.banned ? [] : (await db.getLiveStreamsByUserId(acct.userId) || []); } catch { live = []; }
     const bio = clean(acct.bio || '', 300);
     const aiShort = clean((ov && (ov.overview_short || ov.overview)) || '', 220);
+    // The crawlable channel description links registry terms with the same rules and density the visible About bio uses
+    // (public/js/channel-terms.js): existing URLs stay anchors, quotes/code are skipped by the shared linker. A registry
+    // failure leaves the plain escaped bio and adds no mentions.
+    const linkedBio = bio
+        ? await termsLinker.linkHtml(esc(bio).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>'))
+        : { html: esc(bio), mentions: [] };
+    const bioMentions = termsLinker.jsonLd(linkedBio.mentions);
 
     // What the channel has made: its videos (this page of them), the clips people took of its
     // streams, then what the AI cut from them, labelled (roadmap 33.6: made, then derived).
@@ -370,7 +378,8 @@ async function _channelMeta(username, page = 1, identity) {
         description: about,
         interactionStatistic: followers ? { '@type': 'InteractionCounter', interactionType: 'https://schema.org/FollowAction', userInteractionCount: followers } : undefined,
     };
-    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath) }), mainEntity: person };
+    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath) }), mainEntity: person,
+        ...(bioMentions.length ? { mentions: bioMentions } : {}) };
     const ld = [profile];
     const liveStart = liveNow && isoDate(liveNow.started_at);
     if (page === 1 && liveNow && liveStart && !acct.banned) {
@@ -405,7 +414,7 @@ async function _channelMeta(username, page = 1, identity) {
     }
     if (facts.filter(Boolean).length) body += `<p class="byline">${esc(facts.filter(Boolean).join(' · '))}</p>`;
     if (acct.banned) body += '<p>This account is suspended.</p>';
-    if (bio) body += `<p>${esc(bio)}</p>`;
+    if (bio) body += `<p>${linkedBio.html}</p>`;
     if (page === 1 && ov && ov.overview && String(ov.overview).trim()) {
         body += `<section><h2>AI overview</h2><p class="ai-disclosure">Written by OpenVibe's AI from ${esc(name)}'s past streams.</p><p>${esc(clean(ov.overview, 1200))}</p></section>`;
     }
