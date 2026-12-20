@@ -18,7 +18,7 @@
      • resize it: the handle on its inner corner (a mouse), two fingers (a phone), or a double
        tap for small or large; the size and corner are remembered on this device;
      • a tap shows its controls (always shown under a mouse hover): sound, the channel's chat,
-       back to the channel, close. The chat opens the channel's own chat (/popout/<name>)
+       back to the channel, close. The chat opens OpenVibe.Chat's embeddable room for the channel
        beside it, or as a sheet above the app bar on a phone, while the picture keeps playing.
 
    Rules:
@@ -106,6 +106,10 @@
 .ov-mp-chat-h .ov-mp-b{background:transparent;color:inherit;width:30px;height:30px}
 .ov-mp-chat-h .ov-mp-b:hover{background:rgba(127,127,127,.18)}
 .ov-mp-chat iframe{flex:1;width:100%;border:0;background:transparent}
+.ov-mp-chat-embed{flex:1;min-height:0;display:flex;flex-direction:column}
+.ov-mp-chat-embed .ov-chat-embed{flex:1;min-height:0}
+.ov-mp-chat-fallback{margin:0;padding:16px;color:var(--text-secondary,#9fb0c8);font:400 14px/1.5 system-ui,sans-serif}
+.ov-mp-chat-fallback a{color:var(--accent,#60a5fa)}
 `;
         (document.head || document.documentElement).appendChild(st.styleEl);
     }
@@ -257,11 +261,55 @@
     }
 
     // ── The channel's chat beside the picture (a sheet above the app bar on a phone) ──
+    // The room is OpenVibe.Chat's embeddable channel page (M8-PIPCHAT), signed in silently with the token
+    // this site already holds — never Live's /popout page in a frame (the same room the portable overlay
+    // opens on other sites; one room, every surface).
+    const chatBase = () => String(window.OpenVibeChatBase || 'https://openvibe.chat').replace(/\/+$/, '');
+    const chatToken = () => { try { return typeof getStoredAuthToken === 'function' ? getStoredAuthToken() : null; } catch { return null; } };
+    let chatEmbedLoading = null;
+    function loadChatEmbed() {
+        if (window.OpenVibeChatEmbed) return Promise.resolve(window.OpenVibeChatEmbed);
+        if (!chatEmbedLoading) chatEmbedLoading = new Promise((ok) => {
+            const sc = document.createElement('script');
+            sc.src = '/shared/ov-chat-embed.js';
+            sc.onload = () => ok(window.OpenVibeChatEmbed || null);
+            sc.onerror = () => ok(null);
+            document.head.appendChild(sc);
+        });
+        return chatEmbedLoading;
+    }
+    function chatFallback(holder) {
+        holder.textContent = '';
+        const p = document.createElement('p'); p.className = 'ov-mp-chat-fallback';
+        p.appendChild(document.createTextNode('Chat could not load here. '));
+        const a = document.createElement('a');
+        a.href = `${chatBase()}/embed/channel/${encodeURIComponent(st.user)}`;
+        a.target = '_blank'; a.rel = 'noopener';
+        a.textContent = 'Open the channel chat';
+        p.appendChild(a);
+        holder.appendChild(p);
+    }
+    async function openChannelChat(holder) {
+        const api = await loadChatEmbed();
+        if (!st.chat || st.chat.querySelector('.ov-mp-chat-embed') !== holder) return;   // closed while loading
+        if (!api || typeof api.mount !== 'function') { chatFallback(holder); return; }
+        try {
+            st.chatEmbed = api.mount(holder, {
+                base: chatBase(),
+                path: `/embed/channel/${encodeURIComponent(st.user)}`,
+                shell: 'channel',
+                title: `${st.title} chat`,
+                token: chatToken,
+                onFallback: () => { if (st.chatEmbed) { try { st.chatEmbed.destroy(); } catch { /* */ } st.chatEmbed = null; } if (st.chat && st.chat.querySelector('.ov-mp-chat-embed') === holder) chatFallback(holder); },
+            });
+        } catch { chatFallback(holder); }
+    }
     function toggleChat(force) {
         const open = force != null ? force : !st.chat;
         const btn = st.box && st.box.querySelector('[data-mp="chat"]');
         if (!open) {
             const c = st.chat; st.chat = null;
+            if (st.chatEmbed) { try { st.chatEmbed.destroy(); } catch { /* */ } st.chatEmbed = null; }
             if (btn) btn.setAttribute('aria-pressed', 'false');
             if (c) { c.classList.remove('is-open'); setTimeout(() => c.remove(), reduced() ? 0 : 260); }
             if (c && st.box) settle(st.corner, st.w);      // back to its corner from above the sheet
@@ -276,13 +324,12 @@
         const x = document.createElement('button'); x.type = 'button'; x.className = 'ov-mp-b'; x.setAttribute('aria-label', 'Close the chat'); x.innerHTML = ICON.close;
         x.addEventListener('click', () => toggleChat(false));
         h.append(t, x);
-        const f = document.createElement('iframe');
-        f.title = `${st.title}'s chat`;
-        f.src = `/popout/${encodeURIComponent(st.user)}`;
-        f.loading = 'eager';
-        c.append(h, f);
+        const holder = document.createElement('div');
+        holder.className = 'ov-mp-chat-embed';
+        c.append(h, holder);
         document.body.appendChild(c);
         st.chat = c;
+        openChannelChat(holder);
         if (btn) btn.setAttribute('aria-pressed', 'true');
         placeChat();
         requestAnimationFrame(() => requestAnimationFrame(() => c.classList.add('is-open')));
