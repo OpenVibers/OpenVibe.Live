@@ -2995,7 +2995,7 @@ function startGlobalDisplayTimers() {
                     if (bitrateKbps >= 500 && fps >= 20) {
                         health = 'Good'; color = '#22c55e';
                     } else if (bitrateKbps >= 200 || fps >= 10) {
-                        health = 'Fair'; color = '#f59e0b';
+                        health = 'Weak'; color = '#f59e0b';   // 12-20: the same word as the studio's pill (it said Weak, this Fair)
                     } else if (bitrateKbps > 0 || fps > 0) {
                         health = 'Poor'; color = '#ef4444';
                     } else {
@@ -3013,7 +3013,7 @@ function startGlobalDisplayTimers() {
                 const ing = ss.ingestHealth && ss.ingestHealth.video;
                 healthEl.title = ing && ing.kbps != null ? `The server receives ${ing.kbps >= 1000 ? (ing.kbps / 1000).toFixed(1) + ' Mbps' : ing.kbps + ' kbps'} of video` : '';
                 const card = document.getElementById('bc-stats-overlay');
-                if (card) card.dataset.health = ({ Good: 'good', Fair: 'fair', Poor: 'poor', Offline: 'offline', 'No picture': 'poor' })[health] || 'checking';
+                if (card) card.dataset.health = ({ Good: 'good', Weak: 'fair', Fair: 'fair', Poor: 'poor', Offline: 'offline', 'No picture': 'poor' })[health] || 'checking';
             }
             _checkLowBitrate(ss, hasStats ? bitrateKbps : 0, connState);
         } finally {

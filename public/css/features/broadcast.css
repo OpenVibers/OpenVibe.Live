@@ -4126,3 +4126,16 @@ html[data-ov-motion=off] .glvp { animation: none; }
 html[data-ov-motion="off"] .ovri-auto i { animation: none; }
 .ovri--compact { margin-top: 6px; padding: 8px 10px; }
 @media (pointer: coarse) { .ovri-act { min-height: 44px; } }
+
+/* 12-20 (the owner, on the phone studio: "conflicts, status messages, improve and redo and optimize"): one column of status.
+   The camera notes sit under the mic and camera flags (broadcast-studio.js sets --bcs-flags-h); the health card opened
+   from its pill is solid and above them (it closes by itself after 8 s); full screen keeps only what you must know. */
+body.bc-studio-on .bc-notes { top: calc(56px + env(safe-area-inset-top, 0px) + var(--bcs-flags-h, 8px)); }
+body.bc-studio-on #bc-stats-overlay.bc-stats-overlay { z-index: 1260; background: rgba(10, 14, 22, 0.97); }
+body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer { display: none !important; }
+@media (max-width: 420px) { body.bcs-clean .bcs-focus .bcs-focus-t { display: inline; } }
+/* old chat on a phone: each line fades 20 s after it arrives, until a tap on the chat (bcs-chat-peek) shows them again */
+body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > * { animation: bcsChatAge 0.8s ease 20s forwards; }
+body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar.bcs-chat-peek .chat-messages > * { animation: none; opacity: 1; }
+@keyframes bcsChatAge { to { opacity: 0; } }
+html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > * { animation-duration: 0.01s; }

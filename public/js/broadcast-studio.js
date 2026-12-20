@@ -492,6 +492,19 @@
     }
     /** A tap on the picture brings the controls back (a double tap is the zoom's: wait to see which it is). */
     let cleanTap = 0;
+    // 12-20 (the owner, on the phone studio: "on mobile hide old chats unless you tap in area"): each message fades 20 s
+    // after it arrives (CSS); a tap where the chat is shows them all again for 20 s.
+    let chatPeek = 0;
+    function onChatPeek(e) {
+        const side = document.getElementById('bc-chat-sidebar');
+        const list = side && side.querySelector('.chat-messages');
+        if (!list) return;
+        const r = list.getBoundingClientRect();
+        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+        side.classList.add('bcs-chat-peek');
+        clearTimeout(chatPeek);
+        chatPeek = setTimeout(() => side.classList.remove('bcs-chat-peek'), 20000);
+    }
     function onPictureTap(e) {
         if (!st.clean || !st.root) return;
         if (e.target.closest('#bc-chat-sidebar, .bcs-top, button, a, input, textarea')) return;
@@ -736,6 +749,7 @@
         // Asked for on a bigger screen (a tablet, a computer): the chat as a column beside the picture, as sideways on a phone.
         document.body.classList.toggle('bcs-columns', !NARROW.matches);
         document.addEventListener('click', onPictureTap, true);
+        document.addEventListener('pointerdown', onChatPeek, true);
         document.addEventListener('dblclick', onPictureDoubleTap, true);
         st.root = build();
         document.body.append(st.root);
@@ -763,6 +777,7 @@
         closeViewer();
         document.body.classList.remove('bc-studio-on', 'bc-studio-chat-off', 'bcs-columns');
         document.removeEventListener('click', onPictureTap, true);
+        document.removeEventListener('pointerdown', onChatPeek, true);
         document.removeEventListener('dblclick', onPictureDoubleTap, true);
         clearTimeout(cleanTap);
         if (st.clean) setClean(false);
@@ -810,7 +825,7 @@
         return null;
     }
     const HEALTH = {
-        good: ['is-ok', 'Good'], fair: ['is-warn', 'Weak'], poor: ['is-bad', 'Poor'], offline: ['is-bad', 'Offline'],
+        good: ['is-ok', 'Good'], fair: ['is-warn', 'Weak'], weak: ['is-warn', 'Weak'], poor: ['is-bad', 'Poor'], offline: ['is-bad', 'Offline'],
         connecting: ['is-warn', 'Connecting'], measuring: ['is-warn', 'Checking'],
         'no picture': ['is-bad', 'No picture'],   // the server gets no video while the camera is on (ingest-health)
     };
@@ -916,6 +931,8 @@
         if (box.dataset.sig !== sig) {
             box.dataset.sig = sig;
             box.replaceChildren(...flags.map(([i, t, kind]) => el('span', { class: kind === 'info' ? 'bcs-flag is-info' : 'bcs-flag' }, icon(i), t)));
+            // 12-20: the camera notes stack under these flags, never on top of them (they shared the same top)
+            document.body.style.setProperty('--bcs-flags-h', flags.length ? `${box.offsetHeight + 8}px` : '8px');
         }
         if (v) v.classList.toggle('bcs-mirror', mirrored());
     }
@@ -1045,7 +1062,8 @@
             tile('fa-film', 'Media requests', after(() => toggleMediaPip())),
             tile('fa-scissors', 'Clip last minute', after(() => quickClip(60))),
             tile(previewHidden ? 'fa-eye' : 'fa-eye-slash', previewHidden ? 'Show my preview' : 'Hide my preview', after(() => toggleBroadcastPreview()), previewHidden ? null : 'Saves battery'),
-            tile('fa-left-right', mirrorWanted() ? 'Show it as viewers see it' : 'Mirror my preview', after(() => toggleMirror()), mirrorWanted() ? 'Your preview is mirrored now' : 'Like a selfie: only you see it mirrored'),
+            // 12-20 (the owner, on this tile beside "Watch as a viewer": "why two"): it says what it is and whether it is on
+            tile('fa-left-right', mirrorWanted() ? 'Mirror my preview: on' : 'Mirror my preview: off', after(() => toggleMirror()), mirrorWanted() ? 'Only you see it mirrored' : 'Like a selfie; viewers always see it right'),
             tile('fa-sliders', 'All settings', after(() => leave('#bc-live-section .bc-settings-group'))),
             tile('fa-up-right-and-down-left-from-center', 'Full page', after(() => leave())));
 
@@ -1086,6 +1104,7 @@
 
     function healthCard() { return $('bc-stats-overlay'); }
     function closeHealth() {
+        clearTimeout(st.healthFold); st.healthFold = 0;
         const c = healthCard();
         if (c && c.style.display !== 'none') c.style.display = 'none';
         const p = $('bcs-health');
@@ -1106,6 +1125,8 @@
         const p = $('bcs-health');
         if (p) p.setAttribute('aria-expanded', 'true');
         if (st.root) document.addEventListener('pointerdown', onHealthOutside, true);
+        // 12-20 (the owner: status messages "conflict"): a card opened over the picture folds away by itself
+        clearTimeout(st.healthFold); st.healthFold = setTimeout(closeHealth, 8000);
     }
 
     function openConfirm() {
