@@ -102,6 +102,13 @@ assert.equal(tsToFlv.path, 'transcode', 'the TS to FLV remux does not hold');
 const flvPart = { kind: 'rtmp', container: 'flv', tracks: [{ type: 'video', codec: 'h264' }, { type: 'audio', codec: 'aac' }] };
 const [flvToFmp4] = plan(flvPart, [{ tech: 'hls', container: 'fmp4', codecs: ['h264', 'aac'] }], { transcode: { allowed: true } });
 assert.equal(flvToFmp4.path, 'remux', 'the FLV to fMP4 copy holds');
+// A TS with H.264/AAC can still be carried in an FLV: the pair is a remux when the codecs fit the target.
+const h264Ts = { kind: 'rtmp', container: 'mpegts', tracks: [{ type: 'video', codec: 'h264' }, { type: 'audio', codec: 'aac' }] };
+const [h264TsToFlv] = plan(h264Ts, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true } });
+assert.equal(h264TsToFlv.path, 'remux', 'the TS to FLV repack holds when the codecs fit');
+// A codec the target cannot carry is not a repack either.
+const [vp9ToFlv] = plan({ kind: 'rtmp', container: 'mpegts', tracks: [{ type: 'video', codec: 'vp9' }] }, [{ tech: 'rtmp', container: 'flv', codecs: ['vp9'] }], { transcode: { allowed: true } });
+assert.equal(vp9ToFlv.path, 'transcode', 'a codec the target cannot carry is not a repack');
 
 // The codec allowlist says nothing about containers: a container is checked on its own.
 const [containerNarrow] = plan(filePart, [{ tech: 'rtmp', container: 'flv', codecs: ['h264', 'aac'] }], { transcode: { allowed: true, targets: ['h264'] } });

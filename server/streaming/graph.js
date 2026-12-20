@@ -24,14 +24,23 @@ const AUDIO = new Set(['opus', 'aac', 'mp2', 'mp3', 'pcmu', 'pcma', 'pcm']);
 const FAMILY = { h265: 'hevc', pcmu: 'pcm', pcma: 'pcm' };
 
 // The containers that can be repacked without touching the codecs. RTP is in its own line: the SFU repackets it.
-// The two directions are not symmetric: MPEG-2/MP2 in a TS cannot be carried in an FLV, while an FLV with
-// H.264/AAC can be carried in an fMP4 or a TS.
 const REPACK = {
     rtp: ['rtp'],
-    mpegts: ['mpegts', 'fmp4', 'mp4'],
+    mpegts: ['mpegts', 'fmp4', 'mp4', 'flv'],
     fmp4: ['fmp4', 'mp4', 'mpegts'],
     mp4: ['mp4', 'fmp4', 'mpegts'],
     flv: ['flv', 'fmp4', 'mp4', 'mpegts'],
+};
+
+// What each container carries, so a repack that would have to change the codec is not a repack: an FLV carries
+// H.264 and AAC, and MPEG-2/MP2 in a TS cannot be carried in one, while an FLV with H.264/AAC can be carried in
+// an fMP4 or a TS.
+const CARRIES = {
+    rtp: null,
+    flv: new Set(['h264', 'aac']),
+    mpegts: new Set(['h264', 'hevc', 'mpeg1', 'mpeg2', 'aac', 'mp2', 'mp3']),
+    fmp4: new Set(['h264', 'hevc', 'av1', 'vp9', 'aac', 'opus', 'mp3']),
+    mp4: new Set(['h264', 'hevc', 'av1', 'vp9', 'aac', 'opus', 'mp3']),
 };
 
 // The containers the planner knows: an output that names another one is refused, never passed through.
@@ -73,6 +82,13 @@ function missing(part, output) {
         out.push(c);
     }
     return { wanted, missing: out };
+}
+
+/** Whether the target container can carry every codec the output wants. */
+function canCarry(to, codecs) {
+    const carried = CARRIES[to];
+    if (!carried) return false;
+    return codecs.every((c) => carried.has(c));
 }
 
 /** A transcode needs the server to allow it and to be allowed to make these codecs. */
@@ -126,7 +142,7 @@ function pathFor(part, output, { transcode } = {}) {
         return { ...base, path: 'transcode', reason: 'the codec does not fit: ' + gone.join(', ') };
     }
     if (!to || !from || to === from) return { ...base, path: 'passthrough', reason: 'the codec fits' };
-    if ((REPACK[from] || []).includes(to)) return { ...base, path: 'remux', reason: 'only the container differs' };
+    if ((REPACK[from] || []).includes(to) && canCarry(to, wanted)) return { ...base, path: 'remux', reason: 'only the container differs' };
     if (!mayMakeContainer(transcode, to)) return { ...base, path: null, reason: 'the container cannot be repacked and this server may not make it' };
     return { ...base, path: 'transcode', reason: 'the container cannot be repacked' };
 }
