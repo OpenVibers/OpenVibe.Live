@@ -27,11 +27,20 @@ const PARAKEET_MODEL = process.env.PARAKEET_MODEL || path.join(HOME, 'whisper.cp
 const WHISPER_BIN = process.env.WHISPER_BIN || path.join(HOME, 'whisper.cpp/build/bin/whisper-cli');
 const WHISPER_MODEL = process.env.WHISPER_MODEL || path.join(HOME, 'whisper.cpp/models/ggml-base.en.bin');
 
-/** Lowercase, punctuation stripped, whitespace collapsed — the text WER is computed over. */
+/**
+ * Lowercase, punctuation stripped, whitespace collapsed — the text WER is computed over.
+ * Unicode-normalized first (NFKD): canonically equivalent spellings (precomposed café vs
+ * e + combining acute) score identically. Only Latin/Greek/Cyrillic-style combining marks
+ * (U+0300–U+036F) are stripped as accents; other marks (e.g. Devanagari vowel signs, category
+ * Mn) are KEPT and stay inside their word — stripping them would merge distinct Hindi words
+ * into a false 0% error. Reviewer cases: café/cafe must score 0, distinct Hindi words must not.
+ */
 function normalizeWords(text) {
     return String(text || '')
+        .normalize('NFKD')
         .toLowerCase()
-        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
         .split(/\s+/)
         .filter(Boolean);
 }
@@ -93,7 +102,7 @@ function engineFor(id) {
             : !exists(PARAKEET_MODEL) ? { ok: false, reason: `parakeet model not found at ${PARAKEET_MODEL}` } : { ok: true, reason: null },
         args: (audio) => ['-t', '4', '-ps', '-np', '-m', PARAKEET_MODEL, '-f', audio],
         bin: PARAKEET_BIN,
-        kind: 'stdout',
+        kind: 'parakeet-tokens',
     };
     if (id === 'whisper') return {
         id,
@@ -106,20 +115,44 @@ function engineFor(id) {
     return customEngine(id);
 }
 
+const TOKEN_LINE = /t0=\s*(-?\d+)\s+t1=\s*(-?\d+)\s+word_start=(true|false)\s+"(.*)"\s*$/;
+const FILLER_RE = /(^|[\s,])(?:uh+|um+|uhm|erm|mm+)(?=[\s,.!?]|$)[,]?/gi;
+
+/** Parakeet's transcript: `parakeet-cli -ps` prints every token on stderr (the same lines
+ *  server/ai/transcribe.js parseParakeet reads), nothing usable on stdout. Join the pieces
+ *  the way production does — word-start pieces carry the marks, control tokens drop out. */
+function parseParakeetTokens(stderr) {
+    let text = '';
+    for (const line of String(stderr || '').split('\n')) {
+        const m = TOKEN_LINE.exec(line);
+        if (!m) continue;
+        const raw = m[4];
+        if (/^<.*>$/.test(raw)) continue;
+        const piece = raw.replace(/\u2581/g, ' ');
+        text += m[3] === 'true' && !piece.startsWith(' ') ? ` ${piece}` : piece;
+    }
+    return text.replace(FILLER_RE, '$1').replace(/\s+([,.!?])/g, '$1').replace(/\s+/g, ' ').replace(/^[,\s]+/, '').trim();
+}
+
 function runProcess(bin, args, { timeoutMs = 600000 } = {}) {
     return new Promise((resolve) => {
         const started = Date.now();
         const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         let stdout = '';
         let stderr = '';
-        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* */ } }, timeoutMs);
+        let settled = false;
+        const settle = (result) => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
+        // Bound the cleanup: kill and settle at the timeout. Waiting for 'close' is unbounded —
+        // a grandchild holding the pipes delays it well past the limit (400 ms became 1.50 s).
+        const timer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* */ }
+            try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* */ }
+            settle({ ok: false, timedOut: true, error: `timeout after ${timeoutMs}ms`, stdout, stderr, latencyMs: Date.now() - started });
+        }, timeoutMs);
         child.stdout.on('data', (d) => { stdout += d; });
         child.stderr.on('data', (d) => { stderr += d; });
-        child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, error: String(e.message || e), stdout, stderr, latencyMs: Date.now() - started }); });
-        child.on('close', (code) => {
-            clearTimeout(timer);
-            resolve({ ok: code === 0, error: code === 0 ? null : `exit ${code}: ${stderr.trim().slice(0, 300)}`, stdout, stderr, latencyMs: Date.now() - started });
-        });
+        child.on('error', (e) => settle({ ok: false, error: String(e.message || e), stdout, stderr, latencyMs: Date.now() - started }));
+        child.on('close', (code) => settle({ ok: code === 0, error: code === 0 ? null : `exit ${code}: ${stderr.trim().slice(0, 300)}`, stdout, stderr, latencyMs: Date.now() - started }));
     });
 }
 
@@ -134,18 +167,45 @@ async function runClip(engineId, clip, opts = {}) {
     const args = engine.args(clip.audio, clip.lang, outBase);
     const run = opts.spawnImpl ? await opts.spawnImpl(engine.bin, args, opts) : await runProcess(engine.bin, args, opts);
     let transcript = run.stdout || '';
-    if (engine.kind === 'whisper-json') {
-        try {
-            const data = JSON.parse(fs.readFileSync(`${outBase}.json`, 'utf8'));
-            transcript = (data.transcription || []).map((s) => s.text || '').join(' ').trim();
-            fs.rmSync(`${outBase}.json`, { force: true });
-        } catch { /* a failed run leaves no json; transcript stays empty */ }
+    let ok = !!run.ok;
+    let error = run.error || null;
+    try {
+        if (engine.kind === 'parakeet-tokens') {
+            transcript = parseParakeetTokens(run.stderr || '');
+        } else if (engine.kind === 'whisper-json') {
+            // Missing or invalid JSON is a failed run, never successful empty speech — and the
+            // output file never survives the clip, valid or not.
+            let data = null;
+            try { data = JSON.parse(fs.readFileSync(`${outBase}.json`, 'utf8')); } catch { data = null; }
+            if (data && Array.isArray(data.transcription)) {
+                transcript = data.transcription.map((seg) => (seg && seg.text) || '').join(' ').trim();
+            } else {
+                ok = false;
+                if (!error) error = 'whisper produced no valid JSON transcript';
+            }
+        }
+    } finally {
+        if (engine.kind === 'whisper-json') { try { fs.rmSync(`${outBase}.json`, { force: true }); } catch { /* */ } }
     }
     const score = wer(clip.ref, transcript);
     return {
-        ...base, ok: !!run.ok, error: run.error || null, transcript: transcript.trim(),
-        latencyMs: run.latencyMs, audioSec: clip.audioSec || null, ...score,
+        ...base, ok, error, timedOut: !!run.timedOut, transcript: transcript.trim(),
+        latencyMs: run.latencyMs, audioSec: clip.audioSec || null,
+        caseKind: score.refWords === 0 ? 'silence' : 'speech', ...score,
     };
+}
+
+/** What makes a corpus row unusable: the bench rejects the manifest rather than scoring
+ *  guesses. `ref: ''` is a valid silence case; a missing ref is not. audioSec is required so
+ *  latency and duration are always measured over the same cases. */
+function clipProblems(clip) {
+    const problems = [];
+    if (!clip || typeof clip !== 'object') return ['row is not an object'];
+    if (typeof clip.audio !== 'string' || !clip.audio.trim()) problems.push('audio is required');
+    if (typeof clip.ref !== 'string') problems.push('ref is required (use "" for a silence case)');
+    if (!Number.isFinite(Number(clip.audioSec)) || Number(clip.audioSec) <= 0) problems.push('audioSec must be a positive number');
+    if (clip.lang != null && typeof clip.lang !== 'string') problems.push('lang must be a string');
+    return problems;
 }
 
 /** Run every engine over every clip serially (benchmarks measure one stream at a time). */
@@ -161,10 +221,16 @@ async function bench({ clips = [], engines = [], ...opts } = {}) {
 function summarize(records = []) {
     const byEngine = new Map();
     for (const r of records) {
-        if (!byEngine.has(r.engine)) byEngine.set(r.engine, { engine: r.engine, clips: 0, skipped: 0, failed: 0, errors: 0, refWords: 0, latencyMs: 0, audioSec: 0, reasons: [] });
+        if (!byEngine.has(r.engine)) byEngine.set(r.engine, { engine: r.engine, clips: 0, skipped: 0, failed: 0, errors: 0, refWords: 0, latencyMs: 0, audioSec: 0, silenceCases: 0, silenceCorrect: 0, reasons: [] });
         const g = byEngine.get(r.engine);
         if (r.skipped) { g.skipped++; if (r.reason) g.reasons.push(r.reason); continue; }
-        if (!r.ok) { g.failed++; continue; }
+        if (!r.ok) { g.failed++; if (r.error) g.reasons.push(r.error); continue; }
+        if (r.caseKind === 'silence' || (r.refWords || 0) === 0) {
+            // Valid silence is reported separately, never folded into WER as insertions.
+            g.silenceCases++;
+            if (!String(r.transcript || '').trim()) g.silenceCorrect++;
+            continue;
+        }
         g.clips++;
         g.errors += (r.subs || 0) + (r.dels || 0) + (r.ins || 0);
         g.refWords += r.refWords || 0;
@@ -174,11 +240,12 @@ function summarize(records = []) {
     return [...byEngine.values()].map((g) => ({
         engine: g.engine,
         clips: g.clips, skipped: g.skipped, failed: g.failed,
+        silence: { cases: g.silenceCases, correctSilent: g.silenceCorrect, falseSpeech: g.silenceCases - g.silenceCorrect },
         wer: g.refWords ? g.errors / g.refWords : null,
         meanLatencyMs: g.clips ? Math.round(g.latencyMs / g.clips) : null,
         secondsPerAudioSecond: g.audioSec ? Number((g.latencyMs / 1000 / g.audioSec).toFixed(3)) : null,
-        reasons: g.reasons,
+        reasons: [...new Set(g.reasons)],
     }));
 }
 
-module.exports = { normalizeWords, wer, engineFor, runClip, bench, summarize };
+module.exports = { normalizeWords, wer, engineFor, runClip, bench, summarize, parseParakeetTokens, clipProblems };

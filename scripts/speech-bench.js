@@ -5,8 +5,9 @@
  *
  *   node scripts/speech-bench.js --manifest clips.jsonl --engines parakeet,whisper --out report.json
  *
- * clips.jsonl: one JSON object per line: {"audio": "a.wav", "ref": "reference transcript",
- * "lang": "en", "audioSec": 12.5}. Engines: `parakeet` / `whisper` use Live's installed
+ * clips.jsonl: one JSON object per line: {"audio": "a.wav", "ref": "reference transcript"
+ * ("" is a silence case), "lang": "en", "audioSec": 12.5} — incomplete rows are rejected
+ * before anything runs. `--timeout-ms` bounds each engine run. Engines: `parakeet` / `whisper` use Live's installed
  * binaries and models (same env names as server/ai/transcribe.js); any other id needs
  * SPEECH_BENCH_ENGINE_<ID>="bin --flag {audio} {lang}" (transcript on stdout) — that is how
  * the GPU-node candidates (Nemotron, Parakeet Unified, Voxtral, Canary-Qwen, Granite,
@@ -15,7 +16,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { bench, summarize } = require('../server/ai/speech-bench');
+const { bench, summarize, clipProblems } = require('../server/ai/speech-bench');
 
 function arg(name, fallback) {
     const i = process.argv.indexOf(name);
@@ -26,12 +27,23 @@ function arg(name, fallback) {
     const manifestPath = arg('--manifest');
     if (!manifestPath) { console.error('usage: node scripts/speech-bench.js --manifest clips.jsonl --engines parakeet,whisper [--out report.json]'); process.exit(1); }
     const dir = path.dirname(path.resolve(manifestPath));
-    const clips = fs.readFileSync(manifestPath, 'utf8').split(/\n/).filter((l) => l.trim()).map((l) => {
-        const c = JSON.parse(l);
-        return { ...c, audio: path.resolve(dir, c.audio) };
+    const lines = fs.readFileSync(manifestPath, 'utf8').split(/\n/).filter((l) => l.trim());
+    const clips = [];
+    const problems = [];
+    lines.forEach((line, i) => {
+        let c = null;
+        try { c = JSON.parse(line); } catch { problems.push(`line ${i + 1}: not valid JSON`); return; }
+        const bad = clipProblems(c);
+        if (bad.length) { problems.push(`line ${i + 1}: ${bad.join('; ')}`); return; }
+        clips.push({ ...c, audio: path.resolve(dir, c.audio) });
     });
+    if (problems.length) {
+        console.error(`speech-bench: ${problems.length} incomplete corpus row(s) — nothing ran:\n${problems.join('\n')}`);
+        process.exit(1);
+    }
     const engines = String(arg('--engines', 'parakeet,whisper')).split(',').map((s) => s.trim()).filter(Boolean);
-    const records = await bench({ clips, engines });
+    const timeoutMs = Number(arg('--timeout-ms')) || undefined;
+    const records = await bench({ clips, engines, ...(timeoutMs ? { timeoutMs } : {}) });
     const summary = summarize(records);
     const report = { ran_at: new Date().toISOString(), clips: clips.length, engines: summary, records };
     const out = arg('--out');
