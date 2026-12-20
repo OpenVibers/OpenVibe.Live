@@ -12,7 +12,7 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id   (rows carry archive_public: 1 — every Live stream is a public broadcast, so its channel chat is archived by OpenVibe.Chat)
  *   GET  /managed-streams?after_id&limit, /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
@@ -54,7 +54,8 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     FROM users u
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
-const STREAM_SQL = 'SELECT id, user_id, channel_id, managed_stream_id, title, is_live, started_at, ended_at, created_at FROM streams';
+// Every Live stream is a public broadcast, so the projection tells Chat that its channel chat belongs in the public archive (plan-public-chat-1218).
+const STREAM_SQL = 'SELECT id, user_id, channel_id, managed_stream_id, title, is_live, started_at, ended_at, created_at, 1 AS archive_public FROM streams';
 const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 

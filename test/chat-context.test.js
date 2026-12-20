@@ -383,6 +383,7 @@ const waitFor = async (pred, what, ms = 3000) => {
 
         // 4. Streams, channel policy (language; settings and moderator ids are Chat's now), follows, bans with version.
         const s = (await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body;
+        assert.strictEqual(s.stream.archive_public, 1, 'stream projection confirms public chat for the archive');
         assert.strictEqual(s.stream.user_id, streamer);
         assert.strictEqual(s.owner.username, 'streamer');
         assert.strictEqual(s.channel.id, channel.id);
