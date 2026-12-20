@@ -1768,6 +1768,14 @@ async function loadHomePulse() {
     try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
 }
 function _renderHomePulse(p) {
+    /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent. */
+    function _faceTint(p) {
+        if (p && /^#[0-9a-f]{6}$/i.test(String(p.profile_color || ''))) return p.profile_color;
+        const name = String((p && (p.username || p.display_name || p.name)) || '');
+        let h = 0;
+        for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360;
+        return `hsl(${h} 62% 52%)`;
+    }
     if (!p) return;
 
     // The hero one-liner ("shipped 5m ago: …") is the network's shared view (openvibe-shared
@@ -1808,10 +1816,12 @@ function _renderHomePulse(p) {
             img.src = person.avatar_url;
             img.alt = '';
             img.loading = 'lazy';
-            img.onerror = () => { img.remove(); face.textContent = initial; };
+            // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
+            // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
+            img.onerror = () => { img.remove(); face.classList.remove('has-pic'); face.textContent = initial; face.style.setProperty('--face-tint', _faceTint(person)); };
             face.append(img);
             face.classList.add('has-pic');
-        } else face.textContent = initial;
+        } else { face.textContent = initial; face.style.setProperty('--face-tint', _faceTint(person)); }
         const label = document.createElement('span');
         label.textContent = name;
         if (person.username && person.display_name && person.display_name.toLowerCase() !== person.username.toLowerCase()) label.title = '@' + person.username;

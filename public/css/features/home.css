@@ -233,7 +233,7 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .pulse-fact-card { display: flex; flex-direction: column; gap: 8px; }
 .pulse-fact-identity { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 750; }
 .pulse-fact-identity > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pulse-fact-face { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 50%; overflow: hidden; background: var(--accent); color: var(--bg-primary); font-weight: 800; }
+.pulse-fact-face { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 50%; overflow: hidden; background: linear-gradient(145deg, color-mix(in srgb, var(--face-tint, var(--accent)) 100%, #fff 12%), color-mix(in srgb, var(--face-tint, var(--accent)) 78%, #000 22%)); color: #fff; font-weight: 800; text-shadow: 0 1px 2px rgb(0 0 0 / .25); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .12); }
 .pulse-fact-face img { width: 100%; height: 100%; object-fit: cover; }
 /* The face is the picture, whole (12-15): no letter under or over it; the letter only stands in for a missing picture. */
 .pulse-fact-face.has-pic { background: var(--bg-secondary); }
