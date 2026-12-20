@@ -19,6 +19,7 @@ const router = express.Router();
 const db = require('../db/database');
 const insights = require('../chat/insight-client');
 const { optionalAuth } = require('../auth/auth');
+const liveCaptions = require('./live-captions');
 
 router.get('/user/:id', async (req, res) => {
     try {
@@ -189,16 +190,21 @@ router.get('/timeline/:username', async (req, res) => {
 /**
  * Live captions feed for a channel: the newest speech rows of the current live stream, with
  * the English rendering for non-English streamers. Poll with ?after=<last id>.
- *   { language:{code,name,flag}, available, live, stream_id, lines:[{id,t,text,text_en,lang}] }
- * `available` is false when the AI timeline is off, whisper is missing, or a non-English
- * channel has no multilingual model — the client hides the panel rather than showing an
+ *   { language:{code,name,flag}, languages:[{code,name,flag}], target?:{code,name,flag},
+ *     available, live, stream_id, lines:[{id,t,text,text_en,lang,text_to?}] }
+ * `?to=<lang>` (any language in `languages`) adds each line's `text_to` in the viewer's chosen language —
+ * same-language lines and stored English reuse the row, other lines go through Live's cached i18n batch
+ * (never invented text). `available` is false when the AI timeline is off, whisper is missing, or a
+ * non-English channel has no multilingual model — the client hides the panel rather than showing an
  * empty one.
  */
 router.get('/live-captions/:username', async (req, res) => {
     try {
+        const i18n = require('../i18n/translate');
+        const wanted = liveCaptions.normalizeTarget(req.query.to, i18n);
+        if (wanted.error) return res.status(400).json({ error: wanted.error });
         const user = await db.get('SELECT * FROM users WHERE lower(username) = lower(?)', [String(req.params.username || '').trim()]);
         if (!user) return res.status(404).json({ error: 'Channel not found' });
-        const i18n = require('../i18n/translate');
         const transcribe = require('./transcribe');
         const code = await i18n.channelLanguage(user.id);
         let timelineOn = false;
@@ -208,12 +214,15 @@ router.get('/live-captions/:username', async (req, res) => {
         const available = timelineOn && whisperOk && (code === 'en' || multi);
         const live = (await db.getLiveStreamsByUserId(user.id) || [])[0] || null;
         const after = Math.max(0, parseInt(req.query.after, 10) || 0);
-        const lines = (live && available) ? (await db.getTimelineSpeechSince(live.id, after, 40)).map(l => ({
+        const rows = (live && available) ? (await db.getTimelineSpeechSince(live.id, after, 40)).map(l => ({
             id: l.id, t: l.start_sec, text: l.text, text_en: l.text_en || null, lang: l.lang || 'en', at: l.created_at,
         })) : [];
+        const lines = wanted.target ? await liveCaptions.localizeLines(rows, wanted.target, { i18n }) : rows;
         res.set('Cache-Control', 'no-store');
         res.json({
             language: { code, name: i18n.langName(code), flag: i18n.langFlag(code) },
+            languages: liveCaptions.supportedLanguages(i18n),
+            ...(wanted.target ? { target: { code: wanted.target, name: i18n.langName(wanted.target), flag: i18n.langFlag(wanted.target) } } : {}),
             available, live: !!live, stream_id: live ? live.id : null, lines,
         });
     } catch (err) {
