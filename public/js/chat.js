@@ -2664,7 +2664,7 @@ function _chatEnsureOVTerms() {
     if (_chatTermState.script) return _chatTermState.script;
     _chatTermState.script = new Promise((resolve) => {
         const s = document.createElement('script');
-        s.src = '/shared/ov-terms.js';
+        s.src = (window.ov && ov.url) ? ov.url('/shared/ov-terms.js') : '/shared/ov-terms.js';
         s.async = true;
         s.onload = () => { _chatTermState.script = null; resolve(window.OVTerms || null); };
         s.onerror = () => { _chatTermState.script = null; resolve(null); };
