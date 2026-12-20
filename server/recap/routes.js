@@ -59,20 +59,24 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         const id = parseInt(req.params.streamId, 10);
         const stream = await db.getStreamById(id);
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
-        if (stream.is_live) return res.status(409).json({ error: 'Still live — the report comes after the stream ends', live: true });
+        // One report per broadcast: an earlier resumed part answers the terminal part's report and its audience.
+        const reportId = await recap.terminalStreamId(id);
+        const reportStream = reportId === id ? stream : await db.getStreamById(reportId);
+        if (!reportStream) return res.status(404).json({ error: 'Stream not found' });
+        if (reportStream.is_live) return res.status(409).json({ error: 'Still live — the report comes after the stream ends', live: true });
         const reader = await readerOf(req);
-        const gate = await mayRead(id, stream.user_id, reader);
+        const gate = await mayRead(reportId, reportStream.user_id, reader);
         if (!gate.ok) return res.status(404).json({ error: 'No report for this stream' });
-        let r = await recap.getRecap(id);
+        let r = await recap.getRecap(reportId);
         if (!r) {
-            const dur = Number(stream.duration_seconds) || 0;
+            const dur = await recap.broadcastDuration(reportId);
             if (dur && dur < recap.MIN_DURATION_SEC) return res.status(404).json({ error: 'Too short for a report', min_seconds: recap.MIN_DURATION_SEC });
-            r = await recap.buildRecap(id);
+            r = await recap.buildRecap(reportId);
         }
         if (!r) return res.status(404).json({ error: 'No report for this stream' });
         res.set('Cache-Control', gate.eff.audience === 'public' ? 'public, max-age=120' : 'private, no-store');
         const more = [];
-        for (const x of (await recap.listRecaps(r.streamer.id, 6)).filter((y) => y.stream_id !== id)) {
+        for (const x of (await recap.listRecaps(r.streamer.id, 6)).filter((y) => y.stream_id !== reportId)) {
             if ((await visibility.effective(x.stream_id)).audience === 'public') more.push(x);
         }
         res.json({ recap: r, more });
@@ -88,7 +92,7 @@ router.post('/:streamId/regenerate', requireAuth, async (req, res) => {
         const stream = await db.getStreamById(id);
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
         if (stream.user_id !== req.user.id && !can(req.user, 'staff.streams.manage')) return res.status(403).json({ error: 'Not your stream' });
-        const r = await recap.buildRecap(id);
+        const r = await recap.buildRecap(await recap.terminalStreamId(id));
         if (!r) return res.status(409).json({ error: 'Stream is live or has no data yet' });
         res.json({ recap: r });
     } catch (err) { res.status(500).json({ error: err.message }); }

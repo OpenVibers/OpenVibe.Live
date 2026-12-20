@@ -10,7 +10,7 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
     const mk = async (username) => Number((await db.run('INSERT INTO users (username, email, password_hash, display_name, stream_key) VALUES (?, NULL, ?, ?, ?) RETURNING id',
         [username, 'x', username[0].toUpperCase() + username.slice(1), username.padEnd(32, '0')])).lastInsertRowid);
     const host = await mk('hostess'), fan = await mk('fan1'), fan2 = await mk('fan2');
-    const sid = (await db.run("INSERT INTO streams (user_id, title, category, protocol, is_live, started_at, ended_at, duration_seconds, peak_viewers) VALUES (?,?,?,?,0,?,?,?,?) RETURNING id", [host, 'Late night tinkering', 'irl', 'webrtc', ts(70), ts(10), 3600, 9])).lastInsertRowid;
+    const sid = (await db.run("INSERT INTO streams (user_id, title, category, protocol, is_live, started_at, ended_at, duration_seconds, peak_viewers, end_reason, deliberate_end) VALUES (?,?,?,?,0,?,?,?,?,'streamer',1) RETURNING id", [host, 'Late night tinkering', 'irl', 'webrtc', ts(70), ts(10), 3600, 9])).lastInsertRowid;
     for (let i = 0; i < 12; i++) await db.run('INSERT INTO viewer_snapshots (stream_id, viewer_count, chat_messages_5m, recorded_at) VALUES (?,?,?,?)', [sid, 2 + Math.round(7 * Math.sin(i / 11 * Math.PI)), i === 6 ? 14 : 3, ts(70 - i * 5)]);
     // Chat owns chat history now. Stub its stats and top chatter answers.
     const chatReads = require('../server/chat/chat-reads');

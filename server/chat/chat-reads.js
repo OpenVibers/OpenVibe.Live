@@ -213,10 +213,10 @@ function homeSeriesPeek(metric, days) {
 }
 
 /** The busiest chatters of a room (or the site, when neither stream nor channel is given), newest window first. */
-function topChatters({ since, streamId, channelUserId, limit = 10 } = {}) {
-    const key = `top:${since || 0}:${streamId || 0}:${channelUserId || 0}:${limit}`;
+function topChatters({ since, until, streamId, channelUserId, limit = 10 } = {}) {
+    const key = `top:${since || 0}:${streamId || 0}:${channelUserId || 0}:${limit}${until != null ? `:${until}` : ''}`;
     return load(key, async () => {
-        const out = await client.readStats({ kind: 'channel-top', since, stream_id: streamId, channel_user_id: channelUserId, limit });
+        const out = await client.readStats({ kind: 'channel-top', since, ...(until != null ? { until } : {}), stream_id: streamId, channel_user_id: channelUserId, limit });
         if (!out || !Array.isArray(out.top_chatters)) throw unavailable('top chatters');
         return out.top_chatters;
     }, () => []);
