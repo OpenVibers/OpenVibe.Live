@@ -101,6 +101,9 @@ async function apply(event) {
             VALUES (?, ?, ?, 'live', ?, ?, ov_now(), ov_now())
             ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, started_at = excluded.started_at, confirmed_at = ov_now(), updated_at = ov_now()`,
         [sessionId, slot.id, streamId, revision, sourceTime(p.started_at)]);
+        // An attached Go Live reservation starts its public lifecycle only with this committed binding.
+        // A new mirror row already queued its start, inside this same transaction.
+        if (waiting) await db.confirmOpenrePublication(streamId);
         const ended = await db.endOtherLiveStreamsForSlot(slot.id, streamId);
         return {
             outcome: created ? 'created' : 'attached',

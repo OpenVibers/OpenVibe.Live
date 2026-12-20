@@ -50,8 +50,13 @@ async function note(streamId) {
         for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
             if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt - 1]).unref());
             let written;
-            try { written = await db.noteStreamMedia(id); }
-            catch (err) { console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message); }
+            try {
+                written = await db.noteStreamMedia(id, { afterPublication: (streamId) => {
+                    // Native ingest may reuse a row reserved for OpenRestream after rollback. Only
+                    // the committed first payload releases an announcement; regular streams keep theirs.
+                    void require('./live-events').announceGoLive({ id: streamId }, null, { onlyCurrent: true });
+                } });
+            } catch (err) { console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message); }
             if (written === true || written === 'already') {
                 noted.add(id);
                 if (noted.size > MAX_NOTED) noted.delete(noted.values().next().value);

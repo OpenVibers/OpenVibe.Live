@@ -270,7 +270,13 @@ class RTMPServer extends EventEmitter {
             // Discord webhook notification (fire-and-forget)
             const stream = db.getStreamById ? await db.getStreamById(streamId) : { id: streamId, title: `${resolvedUser.display_name}'s Stream` };
             // Followers hear it from Network (live.stream.started via Events); the page banner comes from live-events.
-            try { require('./live-events').announceGoLive(stream || { id: streamId }, resolvedUser); } catch { /* */ }
+            try {
+                // First media announces a pre-existing OpenRestream reservation after native rollback.
+                // On reconnect after actual media, keep the usual repeat SSE so existing players recover.
+                if (!rtmpStream || rtmpStream.media_seen_at || !await db.isOpenreReservation(streamId)) {
+                    require('./live-events').announceGoLive(stream || { id: streamId }, resolvedUser);
+                }
+            } catch { /* optional notification */ }
         });
 
         this.nms.on('donePublish', async (id, streamPath, args) => {

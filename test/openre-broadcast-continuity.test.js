@@ -229,7 +229,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
 
     // A mirrored start can be delivered before the old end; Live then creates the successor
     // before putting a local end on the old part. A reserved RTMP row is even older than that.
-    async function occurrenceFixture(tag, { attached, proofBefore, deliberate, elapsed, nativeSuccessor, rollback, sourceClock, reservationBeforeEnd, between, later }) {
+    async function occurrenceFixture(tag, { attached, proofBefore, deliberate, elapsed, nativeSuccessor, rollback, sourceClock, reservationBeforeEnd, between, later, legacyReservation }) {
         const { lastInsertRowid: freshSlot } = await db.createManagedStream({
             user_id: 801, channel_id: channel.id, title: 'Clock ' + tag, protocol: 'rtmp', stream_key: 'fixture-clock-' + tag,
         });
@@ -267,10 +267,15 @@ const OWNER = 'usr_01J0000000000000000000000B';
         async function reserve(at, publication) {
             const id = Number((await db.createStream({
                 user_id: 801, channel_id: channel.id, managed_stream_id: freshSlot,
-                protocol: 'rtmp', title: 'RTMP reservation', awaitOpenrePublication: true,
+                protocol: 'rtmp', title: 'RTMP reservation', awaitOpenrePublication: !legacyReservation,
             })).lastInsertRowid);
             await db.run('UPDATE streams SET created_at = ?, started_at = ?, last_heartbeat = ? WHERE id = ?', [at, at, at, id]);
-            if (publication === 'native') await db.noteStreamMedia(id);
+            if (publication === 'native') {
+                // The fixture models an already-observed publisher at its fixed clock, not a
+                // packet arriving at today's clock (the native WHIP test exercises that entry point).
+                await db.run('UPDATE streams SET media_seen_at = ? WHERE id = ?', [at, id]);
+                await db.run('UPDATE stream_openre_reservations SET published_at = ? WHERE stream_id = ?', [at, id]);
+            }
             if (publication === 'mirrored') {
                 await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, confirmed_at)
                     VALUES (?, ?, ?, 'live', 1, ?, ov_now())`, ['ses_01J00000000000000000000' + tag + '2', freshSlot, id, at]);
@@ -393,6 +398,8 @@ const OWNER = 'usr_01J0000000000000000000000B';
     await occurrenceFixture('QR', { ...rollbackExpired, nativeSuccessor: 'webrtc', elapsed: 360000, sourceClock: '2026-12-19T00:01:00.900Z' });
     await occurrenceFixture('QS', { ...rollbackExpired, nativeSuccessor: 'rtmp', elapsed: 360000, deliberate: true });
     await occurrenceFixture('QT', { ...rollbackExpired, nativeSuccessor: 'webrtc', elapsed: 1800000 });
+    await occurrenceFixture('QW', { ...rollbackExpired, nativeSuccessor: 'rtmp', elapsed: 360000, legacyReservation: true });
+    await occurrenceFixture('QX', { ...rollbackExpired, nativeSuccessor: 'webrtc', elapsed: 360000, legacyReservation: true });
 
     // Sort proven ends chronologically even when the older mirror uses ISO
     // text and the more recent independent native publication uses ov_now text.
