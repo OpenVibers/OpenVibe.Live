@@ -154,8 +154,9 @@
         // the picture, keep the LIVE badge, title and viewer count around it.
         const liveImg = body.querySelector('.ch-social-livethumb img');
         if (liveImg) {
-            if (liveImg.complete && liveImg.naturalWidth === 0) liveImg.remove();
-            else liveImg.addEventListener('error', () => liveImg.remove(), { once: true });
+            const dropImg = () => { const tile = liveImg.closest('.ch-social-livethumb'); liveImg.remove(); if (tile) tile.classList.remove('ch-social-livethumb'); };
+            if (liveImg.complete && liveImg.naturalWidth === 0) dropImg();
+            else liveImg.addEventListener('error', dropImg, { once: true });
         }
         const btn = body.querySelector('.ch-social-embed-btn');
         if (btn) btn.addEventListener('click', () => {

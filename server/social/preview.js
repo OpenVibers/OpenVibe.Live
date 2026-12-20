@@ -271,4 +271,4 @@ function kickFallbackThumbnail({ url, streams, outputs } = {}) {
     return null;
 }
 
-module.exports = { preview, openGraph, ADAPTERS, _cache: cache, forPage, kickFallbackThumbnail };
+module.exports = { preview, openGraph, ADAPTERS, _cache: cache, forPage, kickFallbackThumbnail, kickUrlKey };
