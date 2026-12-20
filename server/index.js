@@ -945,6 +945,7 @@ app.use('/api/admin/openre', require('./openre/routes'));
 app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
+app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
 app.use('/api/robotstreamer', robotStreamerRoutes);
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so

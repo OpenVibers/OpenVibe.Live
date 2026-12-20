@@ -20,6 +20,7 @@
  *   readRelayUsers(q) GET  /internal/chat/moderation/relay-users chat.moderation.queue.read  hidden relay users
  *   readRelayUser(id) GET  /internal/chat/moderation/relay-users/:id chat.moderation.queue.read one hidden relay user
  *   readTtsOverride(q) GET /internal/chat/moderation/tts-override chat.moderation.queue.read a voice override
+ *   readArchiveRemovalRequests(q) GET /internal/chat/moderation/archive-removal-requests chat.moderation.queue.read the public archive removal review queue
  *   readSounds(q)     GET  /internal/chat/sounds                 chat.sounds.read            a channel's sound count, or its pending assets
  *   readSoundByCommand(q) GET /internal/chat/sounds/by-command   chat.sounds.read            the approved sound a !command plays
  *   readDmBlockState(q) GET /internal/chat/dm/block-state        chat.messages.read          has either user blocked the other (either direction)
@@ -192,6 +193,7 @@ const readPendingIp = async (params) => await read('pending-ip', `/internal/chat
 const readRelayUsers = async (params) => await read('relay-users', `/internal/chat/moderation/relay-users${qs(params)}`);
 const readRelayUser = async (id) => await read('relay-user', `/internal/chat/moderation/relay-users/${Number(id)}`);
 const readTtsOverride = async (params) => await read('tts-override', `/internal/chat/moderation/tts-override${qs(params)}`);
+const readArchiveRemovalRequests = async (params) => await read('archive-removal-requests', `/internal/chat/moderation/archive-removal-requests${qs(params)}`);
 // The admin voice editor (12-02): the person's voice now, every catalog voice and the bounds; and a preview clip.
 const readTtsVoice = async (params) => await read('tts-voice', `/internal/chat/moderation/tts-voice${qs(params)}`);
 async function previewTtsVoice(body) {
@@ -252,6 +254,11 @@ async function agentRoom(body) {
     return await send('agent-room', body, '/internal/chat/agent-room');
 }
 
+/** POST /internal/chat/moderation with the final status kept, so a console can tell a refusal (4xx) from an outage. */
+async function moderationOutcome(body) {
+    return await send('moderation', body, '/internal/chat/moderation', true);
+}
+
 module.exports = {
     CHAT_URL,
     available,
@@ -264,9 +271,10 @@ module.exports = {
     /** One bounded attempt (no retry/backoff loop) for a durable queue that owns its own scheduling. */
     eventOutcomeOnce: async (body) => await send('events', body, '/internal/chat/events', true, 1),
     moderation: async (body) => await send('moderation', body),
+    moderationOutcome,
     invalidate: async (body) => await send('invalidate', body),
     presence,
-    readStats, readMessages, readTimeline, readFirstChat, readFirstChats, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
+    readStats, readMessages, readTimeline, readFirstChat, readFirstChats, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readArchiveRemovalRequests, readTtsVoice, previewTtsVoice,
     readSounds, readSoundByCommand, readDmBlockState, soundAsset, agentRoom, partyCount,
     _setRetryMs(ms) { retryMs = ms || RETRY_MS; },
 };
