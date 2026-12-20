@@ -33,7 +33,7 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual' 
     if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
     const existing = _inflight.get(stream.id);
     if (existing) return existing;
-    const p = _analyzeOne(stream, { allowFfmpeg, reason }).then(() => true).catch(() => false).finally(() => _inflight.delete(stream.id));
+    const p = _analyzeOne(stream, { allowFfmpeg, reason }).then(Boolean).catch(() => false).finally(() => _inflight.delete(stream.id));
     _inflight.set(stream.id, p);
     _last.set(stream.id, Date.now());
     return p;
@@ -78,9 +78,15 @@ function _stableThumb(url) {
 }
 
 async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } = {}) {
+    // A queued task is not proof the broadcast is still active when capture starts.
+    const current = await db.getCurrentSceneStream(stream.id);
+    if (!current || String(current.user_id) !== String(stream.user_id)
+        || (stream.broadcast_id != null && String(current.broadcast_id) !== String(stream.broadcast_id))) return false;
     let image = null;
     if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ } }
     const frameObservedAt = image ? Date.now() : null;
+    const origin = frameObservedAt != null ? await db.getCurrentSceneStream(stream.id) : current;
+    if (!origin || String(origin.broadcast_id) !== String(current.broadcast_id)) return false;
     if (!image) {
         // Fall back to the freshest thumbnail file on disk. These bytes have no verified
         // observation clock and must never trigger an auto-title decision.
@@ -90,13 +96,14 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
             if (st && st.filePath) image = st.filePath;
         } catch { /* */ }
     }
-    if (!image) return;
+    if (!image) return false;
 
-    const r = await ai.analyzeStreamFrame(image);
-    if (!r || !r.description) return;
+    const r = await ai.analyzeStreamFrame(image, { includeSceneTags: true });
+    if (!r || !r.description) return false;
 
-    const startedMs = stream.started_at ? new Date(String(stream.started_at).replace(' ', 'T') + 'Z').getTime() : Date.now();
-    const offset = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
+    const startedMs = require('./viewers/scene-moments').parseCreatedAt(current.started_at);
+    const at = frameObservedAt ?? Date.now();
+    const offset = startedMs == null ? 0 : Math.max(0, Math.round((at - startedMs) / 1000));
     const CHUNK_SEC = 12;
 
     // Free local audio transcription (whisper.cpp) folded into the memory, so the
@@ -149,6 +156,10 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     if (!hasSpeech) heardSegments = null;             // don't keep inaudible-only segments either
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
+    // Inference/audio work may finish after a stop. The insert also fences the broadcast
+    // and capture time, including a change between this check and the write.
+    const final = await db.getCurrentSceneStream(stream.id);
+    if (!final || String(final.broadcast_id) !== String(current.broadcast_id)) return false;
     try {
         // Only an actually captured live frame has a verified observation clock (frameObservedAt); the cached
         // thumbnail fallback has none and is stored as non-live 'cached' provenance so viewers ignore it.
@@ -159,6 +170,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
             transcript_json: heardSegments,
             source: liveObserved ? 'live' : 'cached',
             captured_at: liveObserved ? new Date(frameObservedAt).toISOString() : null,
+            broadcastId: liveObserved ? current.broadcast_id : null,
+            sceneTags: liveObserved && Number(current.ai_derivation_enabled) === 1
+                && Number(origin.ai_derivation_enabled) === 1 && Number(final.ai_derivation_enabled) === 1 ? r.sceneTags : null,
         });
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
@@ -197,6 +211,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream
     // and deduped through the shared moment registry so the paste job / clip job never re-use it.
     try { await _maybeLivePaste(stream, image, r, offset); } catch (e) { console.warn('[AI] live paste:', e.message); }
+    return true;
 }
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;

@@ -591,6 +591,14 @@ async function getCurrentBroadcastAnnounceStream(streamId) {
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         WHERE s.id = ? AND ${CURRENT_ANNOUNCE}`, [streamId]);
 }
+// Scene provenance and consent are authoritative at the current stream part, not a cached worker snapshot.
+async function getCurrentSceneStream(streamId) {
+    return await get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.started_at,
+            COALESCE(s.broadcast_id, s.id) AS broadcast_id,
+            COALESCE(c.ai_derivation_enabled, 1) AS ai_derivation_enabled
+        FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id
+        WHERE s.id = ? AND ${CURRENT_ANNOUNCE}`, [streamId]);
+}
 async function claimBroadcastAnnounce(streamId, { onlyCurrent = false } = {}) {
     return await get(`UPDATE streams AS s SET broadcast_announced_at = ov_now(),
         broadcast_resume_pending = CASE WHEN s.broadcast_id IS NOT NULL AND s.broadcast_id <> s.id THEN 1 ELSE s.broadcast_resume_pending END
@@ -788,7 +796,7 @@ function _memoryCapturedAt(value) {
     if (typeof value === 'string' && value.trim()) return value.trim();
     return null;
 }
-async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null, source = null, live = undefined, captured_at, capturedAt }) {
+async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null, source = null, live = undefined, captured_at, capturedAt, sceneTags = null, broadcastId = null }) {
     // OR IGNORE against idx_stream_memories_moment_unique: re-analysing a stream must not
     // store a second description of a moment already captured.
     let memorySource = source;
@@ -806,6 +814,25 @@ async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, 
         (transcript_json && typeof transcript_json !== 'string') ? JSON.stringify(transcript_json) : (transcript_json || null),
         memorySource,
     ];
+    if (memorySource === 'live') {
+        const observed = _memoryCapturedAt(rawCaptured);
+        const verifiedTags = Array.isArray(sceneTags) && sceneTags.every(tag => typeof tag === 'string' && tag.trim())
+            ? JSON.stringify(sceneTags) : null;
+        // Enforce the active part and actual observation clock in the insert. A stopped, superseded or
+        // unverified capture may remain a legacy memory; it cannot become evidence of a fresh scene.
+        return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url,
+                    transcript_json, source, captured_at, scene_tags, scene_broadcast_id)
+            SELECT ?, ?, ?, ?, ?, ?, ?, CASE WHEN s.id IS NULL THEN 'unverified' ELSE 'live' END, ?,
+                    CASE WHEN s.id IS NOT NULL AND COALESCE(c.ai_derivation_enabled, 1) = 1 THEN ? ELSE NULL END,
+                    COALESCE(s.broadcast_id, s.id)
+                FROM (SELECT 1) AS input
+                LEFT JOIN streams s ON s.id = ? AND ${CURRENT_ANNOUNCE}
+                    AND ov_ts(s.started_at) <= ov_ts(?::text)
+                    AND (?::bigint IS NULL OR COALESCE(s.broadcast_id, s.id) = ?::bigint)
+                LEFT JOIN channels c ON c.user_id = s.user_id
+                ON CONFLICT DO NOTHING RETURNING id`,
+        [...params.slice(0, -1), observed, verifiedTags, stream_id, observed, broadcastId, broadcastId]);
+    }
     if (hasCaptured) params.push(_memoryCapturedAt(rawCaptured));
     return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url, transcript_json, source, captured_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${capturedExpr}) ON CONFLICT DO NOTHING RETURNING id`, params);
@@ -817,10 +844,8 @@ async function getLatestStreamMemory(streamId) {
     return await get('SELECT * FROM stream_memories WHERE stream_id = ? ORDER BY offset_seconds DESC LIMIT 1', [streamId]);
 }
 /**
- * Latest explicit LIVE stream memory, fresh relative to nowMs (default Date.now()): only rows whose `source` is
- * exactly 'live' and whose `captured_at` parses and falls inside [now - maxAgeMs, now + maxFutureMs]. Recording/VOD
- * backfill, cached-thumbnail rows and legacy unmarked rows never match. The general getLatestStreamMemory above keeps
- * its existing latest-by-offset behavior for other callers.
+ * Latest verified scene in the current live part. Match the observation's broadcast and capture
+ * time rather than its commit/offset. The general latest-by-offset reader above is unchanged.
  */
 async function getLatestLiveStreamMemory(streamId, { maxAgeMs = STREAM_MEMORY_LIVE_MAX_AGE_MS, nowMs = Date.now(), maxFutureMs = STREAM_MEMORY_LIVE_FUTURE_SKEW_MS } = {}) {
     let now = Number(nowMs);
@@ -831,12 +856,15 @@ async function getLatestLiveStreamMemory(streamId, { maxAgeMs = STREAM_MEMORY_LI
     if (!Number.isFinite(future) || future < 0) future = STREAM_MEMORY_LIVE_FUTURE_SKEW_MS;
     const from = new Date(now - age).toISOString();
     const to = new Date(now + future).toISOString();
-    return await get(`SELECT * FROM stream_memories
-        WHERE stream_id = ? AND source = 'live' AND captured_at IS NOT NULL
-          AND ov_ts(captured_at) IS NOT NULL
-          AND ov_ts(captured_at) >= ov_ts(?::text)
-          AND ov_ts(captured_at) <= ov_ts(?::text)
-        ORDER BY ov_ts(captured_at) DESC, offset_seconds DESC, id DESC LIMIT 1`, [streamId, from, to]);
+    return await get(`SELECT m.* FROM stream_memories m JOIN streams s ON s.id = m.stream_id
+        LEFT JOIN channels c ON c.user_id = s.user_id
+        WHERE m.stream_id = ? AND m.source = 'live' AND m.scene_tags IS NOT NULL
+          AND ${CURRENT_ANNOUNCE} AND COALESCE(c.ai_derivation_enabled, 1) = 1
+          AND m.scene_broadcast_id = COALESCE(s.broadcast_id, s.id)
+          AND ov_ts(m.captured_at) >= ov_ts(s.started_at)
+          AND ov_ts(m.captured_at) >= ov_ts(?::text)
+          AND ov_ts(m.captured_at) <= ov_ts(?::text)
+        ORDER BY ov_ts(m.captured_at) DESC, m.id DESC LIMIT 1`, [streamId, from, to]);
 }
 // AI text shown publicly is one paragraph of prose: a model that answered with a
 // list, headings or bold labels ("- Streamer handle: x (@x).") has its headings
@@ -4574,7 +4602,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentSceneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, getLatestLiveStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

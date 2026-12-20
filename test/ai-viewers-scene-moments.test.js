@@ -6,8 +6,7 @@
 // tag membership add/remove or suffix change emits once. Malformed rows/tags/descriptions are rejected without
 // changing state; only explicit fresh live provenance counts (recording/backfill/cached/stale rows are ignored).
 // Polls are per-stream sequenced: older late results are discarded, forget/clear/opt-out invalidate pending polls and
-// clear state, and re-enabling starts from a fresh baseline. Description/tags stay bounded, created_at is UTC/ISO with
-// a nowMs fallback, offline/failing/malformed inputs knock nothing over, and state stays bounded/LRU.
+// clear state, and re-enabling starts from a fresh baseline. Description/tags stay bounded, capture time drives event timing, offline/failing/malformed inputs knock nothing over, and state stays bounded/LRU.
 //   node test/ai-viewers-scene-moments.test.js
 const assert = require('assert');
 const S = require('../server/ai/viewers/scene-moments');
@@ -81,7 +80,7 @@ test('description change emits one event with canonical tags, visualChange and a
         text: 'A boss enters the arena, health bar full',
         tags: ['boss fight', 'phase 2'],
         visualChange: true,
-        at: Date.UTC(2026, 11, 19, 21, 15, 30),
+        at: NOW,
         streamId: 4,
     });
     assert.strictEqual(await source.poll({ id: 4, is_live: 1 }), null, 'the same new row does not repeat');
@@ -115,7 +114,7 @@ test('a tags-only membership change emits once; tag reordering and duplicate tag
     assert.strictEqual(await source.poll({ id: 3, is_live: 1 }), null, 'same tags stay quiet');
     row = live({ id: 11, description: 'Player stands near a door', tags: '["door","door"," door "]' }, at);
     assert.strictEqual(await source.poll({ id: 3, is_live: 1 }), null, 'duplicate tags are not a scene change');
-    row = live({ id: 10, description: 'Player stands near a door', tags: '["locked","door"]' }, at);
+    row = live({ id: 12, description: 'Player stands near a door', tags: '["locked","door"]' }, at);
     const event = await source.poll({ id: 3, is_live: 1 });
     assert.deepStrictEqual(event, {
         source: 'vision',
@@ -524,35 +523,23 @@ test('replayed duplicate live frames stay quiet; a fresh live frame after ignore
     assert.strictEqual(event.text, 'Fresh next scene');
 });
 
-test('created_at accepts UTC SQL and ISO stamps; unparseable or missing falls back to nowMs; captured_at is provenance', async () => {
+test('capture time supplies at for SQL and offset/UTC ISO regardless of created_at', async () => {
     const cases = [
-        [{ id: 2, description: 'a', created_at: '2026-12-19 21:15:30' }, Date.UTC(2026, 11, 19, 21, 15, 30)],
-        [{ id: 3, description: 'a', created_at: '2026-12-19T21:15:30.250Z' }, Date.UTC(2026, 11, 19, 21, 15, 30, 250)],
-        [{ id: 4, description: 'a', created_at: '2026-12-19T22:15:30+01:00' }, Date.UTC(2026, 11, 19, 21, 15, 30)],
-        [{ id: 5, description: 'a', created_at: 'not a date' }, 5555],
-        [{ id: 6, description: 'a' }, 5555],
+        ['2026-12-20 11:59:50', '2026-12-20 12:00:30', NOW - 10000],
+        ['2026-12-20T11:59:50.250Z', '2099-12-20T12:00:00Z', NOW - 9750],
+        ['2026-12-20T12:59:50+01:00', 'not a date', NOW - 10000],
+        [NOW - 10000, null, NOW - 10000],
     ];
-    const reads = new Map();
-    const source = S.createSceneMomentSource({
-        readLatest: async (streamId) => {
-            const n = reads.get(streamId) || 0;
-            reads.set(streamId, n + 1);
-            return n === 0
-                ? live({ id: 1, description: 'baseline', tags: null }, NOW)
-                : live(cases[streamId - 1][0], 5555);
-        },
-        now: () => NOW,
-    });
-    for (let i = 0; i < cases.length; i++) {
-        const streamId = i + 1;
-        assert.strictEqual(await source.poll({ id: streamId, is_live: 1 }), null, `baseline ${i}`);
-        const event = await source.poll({ id: streamId, is_live: 1 }, { nowMs: 5555 });
-        assert.strictEqual(event.at, cases[i][1], `case ${i}`);
+    for (const [captured_at, created_at, expected] of cases) {
+        let row = live({id: 1, description:'Old scene'}, NOW - 20000);
+        const s = S.createSceneMomentSource({ readLatest: async () => row, now: () => NOW });
+        assert.strictEqual(await s.poll({id: 1, is_live:1}), null);
+        row = live({id:2, description:'New scene', captured_at, created_at});
+        assert.strictEqual((await s.poll({id: 1, is_live:1})).at, expected);
     }
     assert.strictEqual(S.parseCreatedAt('garbage'), null);
     assert.strictEqual(S.parseCreatedAt(''), null);
     assert.strictEqual(S.parseCreatedAt(null), null);
-    assert.strictEqual(S.parseCreatedAt('2026-12-19 21:15:30'), Date.UTC(2026, 11, 19, 21, 15, 30));
 });
 
 test('null/missing-id streams and offline streams are quiet and never read', async () => {
@@ -888,6 +875,87 @@ test('state is bounded to maxStreams, forgetting the least recently seen stream;
     assert.strictEqual(defaults.snapshot(1), null);
     assert.ok(defaults.snapshot(2));
     assert.ok(defaults.snapshot(201));
+});
+
+test('full tag suffix changes survive the display limit and invalid observations preserve the scene', async () => {
+    const lead = 'x'.repeat(S.SCENE_TAG_MAX);
+    const stream = { id: 94, is_live: 1 };
+    let row = live({ id: 1, description: 'Control panel', scene_tags: [lead + ' version A'], tags: ['legacy'] });
+    const s = S.createSceneMomentSource({ readLatest: async () => row, now: () => NOW });
+    assert.strictEqual(await s.poll(stream), null);
+    row = live({ id: 2, description: 'Control panel', scene_tags: [lead + ' version B'], tags: ['legacy'] });
+    assert.deepStrictEqual((await s.poll(stream)).tags, [lead]);
+    assert.strictEqual(await s.poll(stream), null);
+    row = live({ id: 3, description: 'Control panel', scene_tags: '[null]', tags: [] });
+    assert.strictEqual(await s.poll(stream), null);
+    assert.strictEqual(s.snapshot(94).id, '2');
+    row = live({ id: 4, description: 'Control panel', scene_tags: [], tags: ['different legacy'] });
+    assert.deepStrictEqual((await s.poll(stream)).tags, [], 'verified empty is a change, unknown never is');
+    assert.strictEqual(await s.poll(stream), null);
+    row = live({ id: 5, description: 'Control panel', scene_tags: [lead+' one',lead+' two','other'] });
+    assert.deepStrictEqual((await s.poll(stream)).tags, ['other',lead], 'clip only the presentation and dedupe there');
+});
+
+test('a deleted or delayed scene never rewinds the observation fence, including same-time older ids', async () => {
+    let row = live({ id: 1, description: 'Original', stream_id: 95, broadcast_id: 12 }, NOW - 2000);
+    const s = S.createSceneMomentSource({ readLatest: async () => row, now: () => NOW });
+    const stream = { id: 95, is_live: true, broadcast_id: 12, started_at: iso(NOW - 5000) };
+    assert.strictEqual(await s.poll(stream), null);
+    row = live({ id: 11, description: 'Current', stream_id: 95, broadcast_id: 12, created_at: iso(NOW + 55000) }, NOW - 1000);
+    assert.strictEqual((await s.poll(stream)).at, NOW - 1000);
+    for (const older of [
+        live({ id: 3, description: 'Previous same tick', stream_id: 95, broadcast_id: 12 }, NOW - 1000),
+        live({ id: 30, description: 'Older observed frame written later', stream_id: 95, broadcast_id: 12 }, NOW - 1800),
+        null,
+        live({ id: 31, description: 'Wrong stream', stream_id: 96, broadcast_id: 12 }),
+        live({ id: 32, description: 'Wrong broadcast', stream_id: 95, broadcast_id: 11 }),
+        live({ id: 33, description: 'Before part started', stream_id: 95, broadcast_id: 12 }, NOW - 5100),
+    ]) {
+        row = older;
+        assert.strictEqual(await s.poll(stream), null);
+        assert.strictEqual(s.snapshot(95).description, 'Current');
+    }
+    row = live({ id: 34, description: 'New after deletion', stream_id: 95, broadcast_id: 12 });
+    assert.strictEqual((await s.poll(stream)).text, 'New after deletion');
+    const nextBroadcast = { ...stream, broadcast_id: 99 };
+    row = live({ id: 35, description: 'First frame of next broadcast', stream_id: 95, broadcast_id: 99 });
+    assert.strictEqual(await s.poll(nextBroadcast), null, 'new broadcast baselines without announcing its first frame');
+    assert.strictEqual(s.snapshot(95).description, 'First frame of next broadcast');
+});
+
+test('a superseded consent denial or error cannot erase a newer baseline, before or after the DB read', async () => {
+    for (const phase of ['before','after']) for (const ending of ['denial','error'])
+    for (const reset of ['forget','clear','optOut']) {
+        const stream = { id: 96, is_live: true };
+        const denied = deferred(), reached = deferred();
+        let checks = 0, reads = 0, useDelayed = false;
+        const hook = async () => {
+            if (useDelayed && ++checks === (phase === 'before' ? 1 : 2)) {
+                reached.resolve();
+                return await denied.promise;
+            }
+            return false;
+        };
+        let row = live({ id: 1, description: 'Original' }, NOW - 2000);
+        const s = S.createSceneMomentSource({ readLatest: async () => { reads++; return row; }, isOptedOut: hook, now: () => NOW });
+        assert.strictEqual(await s.poll(stream), null);
+        useDelayed = true;
+        const stale = s.poll(stream);
+        await reached.promise;
+        assert.strictEqual(reads, phase === 'before' ? 1 : 2, phase);
+        s[reset](96);
+        if (reset === 'optOut') s.optIn(96);
+        row = live({ id: 2, description: 'New generation baseline' }, NOW - 1000);
+        useDelayed = false;
+        assert.strictEqual(await s.poll(stream), null);
+        if (ending === 'denial') denied.resolve(true);
+        else denied.reject(new Error('fixture consent lookup failure'));
+        assert.strictEqual(await stale, null, phase + ending + reset);
+        assert.strictEqual(s.snapshot(96).description, 'New generation baseline', phase + ending + reset);
+        row = live({ id: 3, description: 'New generation cue' });
+        assert.strictEqual((await s.poll(stream)).text, 'New generation cue');
+        assert.strictEqual(await s.poll(stream), null);
+    }
 });
 
 (async () => {

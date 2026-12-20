@@ -63,13 +63,22 @@ async function analyzeTextPaste(content, title) {
 }
 
 /** Analyze a live-stream frame → { description, tags }. */
-async function analyzeStreamFrame(image) {
+async function analyzeStreamFrame(image, { includeSceneTags = false } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
     if (!await bulkKeyReady()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
     const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' } }) : null;
-    return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
+    if (!o || !o.description) return null;
+    const result = { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' };
+    if (includeSceneTags) {
+        // The legacy workflow tags are clipped and sometimes inferred from malformed model output.
+        // They must not double as scene membership; missing/invalid scene_tags are not an empty set.
+        const raw = o.scene_tags;
+        result.sceneTags = Array.isArray(raw) && raw.every(tag => typeof tag === 'string')
+            ? require('./viewers/scene-moments').normalizeTags(raw) : null;
+    }
+    return result;
 }
 
 /** Fixed category taxonomy the AI picks from (matches the go-live selector). */

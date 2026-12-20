@@ -24,8 +24,7 @@
  *
  * The first readable poll for a stream is only a baseline, so a late worker never replays an old scene. A later poll
  * emits one `{ source: 'vision', kind: 'scene_change', text, tags, visualChange: true, at, streamId }` when the
- * visual content changes and there is text or tags. `at` comes from parseable `created_at` (SQL/ISO UTC or offset)
- * with the poll `nowMs`/clock fallback. Polls are per-stream sequenced: starting a newer poll, `forget()`, `clear()`
+ * visual content changes and there is text or tags. `at` is the actual observation time, never the commit time. Polls are per-stream sequenced: starting a newer poll, `forget()`, `clear()`
  * or `optOut()` invalidates older in-flight polls, whose late results are discarded silently (never rewinding or
  * repopulating state or emitting a stale cue). Opt-out/erasure can be signalled by stream fields
  * (`ai_derivation_enabled: 0/false`, etc.), an injectable sync/async `isOptedOut(streamId, stream)` hook (errors fail
@@ -71,8 +70,6 @@ function cleanTag(value) {
     const tag = raw
         .replace(/[\u0000-\u001f\u007f]/g, ' ')
         .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, SCENE_TAG_MAX)
         .trim();
     return tag || null;
 }
@@ -100,14 +97,20 @@ function normalizeTags(value) {
         const tag = cleanTag(list[i]);
         if (tag === null) return null;
         unique.add(tag);
+        // Refuse an out-of-contract set rather than silently treating missing members as visual truth.
+        if (unique.size > SCENE_MAX_KEY_TAGS) return null;
     }
-    return Array.from(unique).sort().slice(0, SCENE_MAX_KEY_TAGS);
+    return Array.from(unique).sort();
+}
+
+function displayTags(tags) {
+    return [...new Set(tags.map(tag => tag.slice(0, SCENE_TAG_MAX).trim()))].slice(0, SCENE_MAX_TAGS);
 }
 
 /** Display tags (canonical sorted unique, max 6 clipped to 60 chars); null when the input is malformed. */
 function cleanTags(value) {
     const all = normalizeTags(value);
-    return all === null ? null : all.slice(0, SCENE_MAX_TAGS);
+    return all === null ? null : displayTags(all);
 }
 
 function parseCreatedAt(value) {
@@ -138,10 +141,11 @@ function normalizeMemory(row) {
     if (!id) return null;
     const fullDescription = normalizeDescription(row.description);
     if (fullDescription === null) return null;
-    const allTags = normalizeTags(row.tags);
+    if (hasOwn(row, 'scene_tags') && row.scene_tags == null) return null;
+    const allTags = normalizeTags(hasOwn(row, 'scene_tags') ? row.scene_tags : row.tags);
     if (allTags === null) return null;
     const description = fullDescription.slice(0, SCENE_TEXT_MAX).trim();
-    const tags = allTags.slice(0, SCENE_MAX_TAGS);
+    const tags = displayTags(allTags);
     return { id, description, tags, key: visualKey(fullDescription, allTags) };
 }
 
@@ -208,6 +212,22 @@ function resolveNowMs(options, clock) {
     return Date.now();
 }
 
+function streamIsLive(stream) {
+    return !!stream && (stream.is_live === true || stream.is_live === 1 || stream.is_live === '1') && !stream.ended_at;
+}
+
+function broadcastOf(row) {
+    if (!row) return null;
+    const value = row.scene_broadcast_id ?? row.broadcast_id;
+    return value == null ? null : String(value);
+}
+
+function isOlder(memory, previous) {
+    if (memory.observedAt !== previous.observedAt) return memory.observedAt < previous.observedAt;
+    if (/^\d+$/.test(memory.id) && /^\d+$/.test(previous.id)) return BigInt(memory.id) < BigInt(previous.id);
+    return false;
+}
+
 function streamOptedOut(stream) {
     if (!stream || typeof stream !== 'object') return false;
     if (hasOwn(stream, 'ai_derivation_enabled')) {
@@ -230,9 +250,9 @@ function streamOptedOut(stream) {
  * opt-out/erasure hooks for callers without stream fields.
  */
 function createSceneMomentSource({ readLatest, now, maxStreams, maxAgeMs, maxStaleMs, maxFutureMs, isOptedOut } = {}) {
-    const reader = typeof readLatest === 'function'
-        ? readLatest
-        : (streamId, readOptions) => require('../../db/database').getLatestLiveStreamMemory(streamId, readOptions);
+    const useStore = typeof readLatest !== 'function';
+    const store = () => require('../../db/database');
+    const reader = useStore ? (streamId, readOptions) => store().getLatestLiveStreamMemory(streamId, readOptions) : readLatest;
     const clock = typeof now === 'function' ? now : Date.now;
     const wanted = Number(maxStreams);
     const limit = Number.isFinite(wanted) && wanted > 0 ? Math.max(1, Math.floor(wanted)) : SCENE_MAX_STREAMS;
@@ -262,73 +282,75 @@ function createSceneMomentSource({ readLatest, now, maxStreams, maxAgeMs, maxSta
         while (streams.size > limit) streams.delete(streams.keys().next().value);
     }
 
-    async function optedOutNow(streamId, key, stream) {
-        if (optedOut.has(key) || streamOptedOut(stream)) return true;
-        if (!optOutHook) return false;
+    async function currentConsent(streamId, key, stream) {
+        if (optedOut.has(key) || streamOptedOut(stream) || !streamIsLive(stream)) return null;
         try {
-            return Boolean(await optOutHook(streamId, stream));
+            const current = useStore ? await store().getCurrentSceneStream(streamId) : stream;
+            if (!streamIsLive(current) || streamOptedOut(current)) return null;
+            if (optOutHook && await optOutHook(streamId, stream)) return null;
+            return current;
         } catch {
-            return true;   // fail closed: an unreadable opt-out/erasure status clears state and emits nothing
+            return null;   // a missing session, consent, or erasure lookup fails closed
         }
     }
 
     async function poll(stream, options = {}) {
-        try {
-            if (!stream || typeof stream !== 'object' || stream.id == null) return null;
-            const streamId = stream.id;
-            const streamKey = String(streamId).trim();
-            if (!streamKey) return null;
-            if (optedOut.has(streamKey) || streamOptedOut(stream)) {
-                invalidate(streamKey);
-                return null;
-            }
+        if (!stream || typeof stream !== 'object' || stream.id == null) return null;
+        const streamId = stream.id;
+        const streamKey = String(streamId).trim();
+        if (!streamKey) return null;
+        if (optedOut.has(streamKey) || streamOptedOut(stream)) {
+            invalidate(streamKey);
+            return null;
+        }
+        if (!streamIsLive(stream)) return null;
 
-            const token = ++nextToken;
-            pendingTokens.set(streamKey, token);
+        const token = ++nextToken;
+        pendingTokens.set(streamKey, token);
+        try {
             const nowMs = resolveNowMs(options, clock);
             const readOptions = { maxAgeMs: liveMaxAgeMs, nowMs, maxFutureMs: liveMaxFutureMs };
+            const before = await currentConsent(streamId, streamKey, stream);
+            if (pendingTokens.get(streamKey) !== token) return null;
+            if (!before) { invalidate(streamKey); return null; }
 
-            if (await optedOutNow(streamId, streamKey, stream)) {
+            const row = await reader(streamId, readOptions);
+            if (pendingTokens.get(streamKey) !== token) return null;
+            const current = await currentConsent(streamId, streamKey, stream);
+            if (pendingTokens.get(streamKey) !== token) return null;
+            if (!current || broadcastOf(before) !== broadcastOf(current)) {
                 invalidate(streamKey);
                 return null;
             }
-            if (pendingTokens.get(streamKey) !== token) return null;
-            if (stream.is_live === false || stream.is_live === 0) {
-                finish(streamKey, token);
-                return null;
-            }
-
-            let row;
-            try { row = await reader(streamId, readOptions); } catch { finish(streamKey, token); return null; }
-            if (pendingTokens.get(streamKey) !== token) return null;
+            if (row?.stream_id != null && String(row.stream_id) !== streamKey) return null;
+            if (!validateProvenance(row, { ...readOptions, nowMs: resolveNowMs(options, clock) })) return null;
+            const observedAt = capturedAtMs(row);
             const memory = normalizeMemory(row);
-            if (!memory) { finish(streamKey, token); return null; }
-            if (!validateProvenance(row, readOptions)) { finish(streamKey, token); return null; }
-            if (await optedOutNow(streamId, streamKey, stream)) {
-                invalidate(streamKey);
-                return null;
-            }
-            if (pendingTokens.get(streamKey) !== token) return null;
+            if (!memory) return null;
+
+            const broadcast = broadcastOf(current);
+            const observedBroadcast = broadcastOf(row);
+            const startedAt = parseCreatedAt(current.started_at);
+            if ((broadcast != null && observedBroadcast != null && observedBroadcast !== broadcast)
+                || (startedAt != null && observedAt < startedAt)) return null;
 
             const prev = streams.get(streamKey) || null;
-            remember(streamKey, memory);
-            finish(streamKey, token);
-            if (!prev) return null;   // baseline: a late worker records the latest scene, never replays it
-            if (prev.key === memory.key) return null;
+            const observation = { ...memory, observedAt, broadcast };
+            if (prev && prev.broadcast === broadcast && isOlder(observation, prev)) return null;
+            remember(streamKey, observation);
+            if (!prev || prev.broadcast !== broadcast || prev.key === memory.key) return null;
             if (!memory.description && !memory.tags.length) return null;
-
-            let at = parseCreatedAt(row.created_at);
-            if (at == null) at = nowMs;
             return {
                 source: 'vision',
                 kind: 'scene_change',
                 text: memory.description,
                 tags: memory.tags.slice(),
                 visualChange: true,
-                at,
+                at: observedAt,
                 streamId,
             };
         } catch { return null; }
+        finally { finish(streamKey, token); }
     }
 
     return {
