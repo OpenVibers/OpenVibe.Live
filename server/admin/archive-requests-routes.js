@@ -30,7 +30,14 @@ function parseListQuery(query = {}) {
         limit = Number(query.limit);
         if (!Number.isInteger(limit) || limit < 1 || limit > 100) return { ok: false, error: 'limit must be 1 to 100' };
     }
-    return { ok: true, status: rawStatus, limit };
+    let cursor = null;
+    if (query.cursor != null && query.cursor !== '') {
+        if (Array.isArray(query.cursor) || !/^\d{1,16}$/.test(String(query.cursor)) || !Number.isSafeInteger(Number(query.cursor)) || Number(query.cursor) < 1) {
+            return { ok: false, error: 'cursor must be a request id' };
+        }
+        cursor = String(query.cursor);
+    }
+    return { ok: true, status: rawStatus, limit, cursor };
 }
 
 /** Validate a decision: { ok: true, id, decision, note } (note null when omitted) or { ok: false, error }. */
@@ -56,9 +63,9 @@ function createArchiveRequestsRouter() {
     router.get('/archive-removal-requests', permissions.requireGlobalMod, async (req, res) => {
         const q = parseListQuery(req.query || {});
         if (!q.ok) return res.status(400).json({ error: q.error });
-        const out = await chatClient.readArchiveRemovalRequests({ status: q.status, limit: q.limit });
+        const out = await chatClient.readArchiveRemovalRequests({ status: q.status, limit: q.limit, cursor: q.cursor });
         if (!out || !Array.isArray(out.requests)) return res.status(503).json({ error: 'Chat unavailable' });
-        res.set('Cache-Control', 'private, no-store').json({ status: q.status, requests: out.requests });
+        res.set('Cache-Control', 'private, no-store').json({ status: q.status, requests: out.requests, ...(typeof out.next_cursor === 'string' && out.next_cursor ? { next_cursor: out.next_cursor } : {}), ...(out.next_cursor === null ? { next_cursor: null } : {}) });
     });
 
     router.post('/archive-removal-requests/:id', permissions.requireGlobalMod, async (req, res) => {

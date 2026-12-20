@@ -99,8 +99,12 @@ const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.addr
         r = await call('GET', '/api/mod/archive-removal-requests?status=removed&limit=10', 71);
         assert.strictEqual(r.status, 200);
         assert.strictEqual(calls.at(-1).url, '/internal/chat/moderation/archive-removal-requests?status=removed&limit=10');
+        r = await call('GET', '/api/mod/archive-removal-requests?status=removed&limit=10&cursor=12', 71);
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(calls.at(-1).url, '/internal/chat/moderation/archive-removal-requests?status=removed&limit=10&cursor=12');
         assert.strictEqual((await call('GET', '/api/mod/archive-removal-requests?status=nope', 71)).status, 400);
         assert.strictEqual((await call('GET', '/api/mod/archive-removal-requests?limit=500', 71)).status, 400);
+        assert.strictEqual((await call('GET', '/api/mod/archive-removal-requests?cursor=bad', 71)).status, 400);
 
         assert.strictEqual((await call('POST', '/api/mod/archive-removal-requests/12', 72, { decision: 'remove' })).status, 403, 'only staff decide');
         assert.strictEqual((await call('POST', '/api/mod/archive-removal-requests/12', 71, { decision: 'nope' })).status, 400);
