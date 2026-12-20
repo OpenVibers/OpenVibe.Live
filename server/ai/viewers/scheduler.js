@@ -10,7 +10,11 @@ function rint(a, b) { return a + Math.floor(Math.random() * (b - a + 1)); }
 class Scheduler {
     constructor(worker, deps) {
         this.worker = worker;           // { streamId, settings, ... }
-        this.deps = deps;               // { post(line), now() }
+        this.deps = deps;               // { post(line), now(), dropped?(line, reason), novelty? }
+        // Novelty (plan-ai-viewers-1219 point 2): repeated phrases, another bot's opener/emoji,
+        // agree replies and fatigued topics never enter the queue. Accepted lines are noted here so
+        // a burst spams neither itself nor the last 40 posted lines.
+        this.novelty = deps.novelty || require('./novelty').createNovelty();
         this.queue = [];                // [{ bot, text, target, replyTo, threadId, postAt, prio, reason }]
         this.recent = [];               // [{ at, target, bot }] last 40 posted
         this.lastPostAt = 0;
@@ -25,6 +29,13 @@ class Scheduler {
     enqueue(lines, { basePrio = 1 } = {}) {
         const now = Date.now();
         for (const l of lines) {
+            // A direct answer to the streamer always goes out (novelty still notes it, so no bot
+            // echoes the answer back); every other planned line must pass the novelty check.
+            if (l.target !== 'streamer') {
+                const verdict = this.novelty.check(l.text, { bot: l.bot, target: l.target });
+                if (!verdict.ok) { this.deps.dropped && this.deps.dropped(l, verdict.reason); continue; }
+            }
+            this.novelty.note(l.text, l.bot);
             const jitter = rint(0, 2500);
             const prio = l.target === 'streamer' ? 3 : basePrio;
             this.queue.push({ ...l, prio, postAt: now + (prio === 3 ? Math.min(l.delay_ms || 0, 4000) : (l.delay_ms || 0)) + jitter });
