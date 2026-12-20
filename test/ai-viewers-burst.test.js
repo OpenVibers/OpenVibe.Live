@@ -168,5 +168,25 @@ const L = (bot, text, extra = {}) => ({ bot, text, target: 'room', ...extra });
         scheduler.stop();
     }
 
+    // (4) A huge generated burst must not be copied/sorted whole before the cap: each
+    // line's text is read once and only the shortest BURST_MAX_LINES survive.
+    {
+        let reads = 0;
+        const N = 5000;
+        const lines = Array.from({ length: N }, (_, i) => {
+            const line = { bot: 'b' + (i % 4) };
+            const text = 'x '.repeat((i % 17) + 5).trim();
+            Object.defineProperty(line, 'text', { get() { reads++; return text; } });
+            return line;
+        });
+        const planned = planBurstOffsets(lines, mulberry(7));
+        assert.strictEqual(planned.length, BURST_MAX_LINES, 'huge burst still capped at ' + BURST_MAX_LINES);
+        assert.ok(reads <= N, 'planning read each line once, not per sort comparison: reads ' + reads + ' for ' + N + ' lines');
+        for (const p of planned) {
+            const wc = String(p.line.text).trim().split(/\s+/).filter(Boolean).length;
+            assert.ok(wc <= 5, 'only shortest lines survive a huge burst, got ' + wc);
+        }
+    }
+
     console.log('ai-viewers burst: plan offsets, short-first burst inside the window, cooldown, ambient pacing unchanged');
 })().catch((err) => { console.error(err); process.exit(1); });

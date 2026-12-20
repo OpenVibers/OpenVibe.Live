@@ -27,8 +27,18 @@ const AMBIENT_EXPIRE_MS = 120000;
 
 /** Order one moment's lines short-first and spread them over ~10 s (gaps >= 800 ms). */
 function planBurstOffsets(lines, rand = Math.random) {
-    // Sort before capping: the cap keeps the shortest lines, never merely the first arrivals.
-    const sorted = (lines || []).slice().sort((a, b) => wordCount(a.text) - wordCount(b.text)).slice(0, BURST_MAX_LINES);
+    // Keep only the shortest BURST_MAX_LINES during the scan (wordCount read once per
+    // line): a huge generated burst is never copied or sorted whole before the cap.
+    // Insertion after equals keeps the order stable, matching the old sort-then-cap.
+    const sorted = [];
+    for (const line of lines || []) {
+        const wc = wordCount(line.text);
+        let at = sorted.length;
+        while (at > 0 && sorted[at - 1].wc > wc) at--;
+        if (at >= BURST_MAX_LINES) continue;
+        sorted.splice(at, 0, { ...line, wc });
+        if (sorted.length > BURST_MAX_LINES) sorted.pop();
+    }
     // No bot twice in a row where the moment's lines allow it: repeatedly take the shortest
     // remaining line from a different bot than the previous pick (adjacency only when every
     // remaining line is the previous bot's).
@@ -38,7 +48,8 @@ function planBurstOffsets(lines, rand = Math.random) {
     while (pool.length) {
         let idx = pool.findIndex(l => l.bot !== prevBot);
         if (idx < 0) idx = 0;
-        const [line] = pool.splice(idx, 1);
+        const [picked] = pool.splice(idx, 1);
+        const { wc, ...line } = picked;
         arranged.push(line);
         prevBot = line.bot;
     }
