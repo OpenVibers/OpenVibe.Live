@@ -20,7 +20,8 @@ const identity = require('../server/auth/identity-sync');
     const pulse = home.slice(home.indexOf('function _renderHomePulse('), home.indexOf('/* ── "While you were away" digest'));
     assert.ok(/const name = String\(person\.display_name \|\| person\.username \|\| person\.name \|\| 'OpenVibe'\);/.test(pulse), 'the display name');
     assert.ok(!/'@' \+ person\.username\)?\s*:/.test(pulse) && !/String\(person\.username \? '@'/.test(pulse), 'never "@alex" as the name');
-    assert.ok(/img\.onerror = \(\) => \{ img\.remove\(\); face\.textContent = initial; \};/.test(pulse) && /\} else face\.textContent = initial;/.test(pulse), 'the initial only without a picture');
+    // The initial only without a picture (or when it fails to load), readable on the person's colour: measured in Chrome,
+    // valid, failed and missing pictures, by test/home-pulse-face-fallback-chrome.test.js (12-20 review: no source shapes).
     assert.ok(/if \(person\.subject\) label\.dataset\.ovSubject = person\.subject;/.test(pulse) && /homeDecorateNames\(grid\);/.test(pulse));
 
     // Recently Online: the same, the name on its own line so a hat sits beside it.
