@@ -55,6 +55,14 @@ assert.strictEqual(custom[custom.indexOf('-preset') + 1], presets.medium.preset)
 const withPreset = manager._getEncodingArgs(presets.medium, { customOverrides: { encoderPreset: 'faster' } });
 assert.strictEqual(withPreset[withPreset.indexOf('-preset') + 1], 'faster', 'encoder preset override reaches ffmpeg');
 assert.deepStrictEqual(manager._getCustomOverrides({ custom_encoder_preset: 'fast', custom_fps: 60 }), { fps: 60, encoderPreset: 'fast' });
+// 12-19 (the owner: YouTube's audio chopped while Twitch and Kick were fine): the arrival-time stamps of a WebRTC input
+// reach the AAC encoder through aresample=async, so the audio sent out stays continuous.
+const withAudio = manager._getEncodingArgs(presets.medium, { hasAudio: true });
+const af = withAudio.indexOf('-af');
+assert.ok(af > withAudio.indexOf('-map') && af < withAudio.indexOf('-c:a'), 'the audio filter sits between the audio map and its encoder');
+assert.match(withAudio[af + 1], /^aresample=async=\d+:min_hard_comp=0\.1\d*:first_pts=0$/, 'continuous audio from jittered stamps');
+assert.strictEqual(withAudio[withAudio.indexOf('-ar') + 1], '48000', 'still 48 kHz (Kick)');
+assert.ok(!manager._getEncodingArgs(presets.medium, { hasAudio: false }).includes('-af'), 'no audio, no audio filter');
 assert.deepStrictEqual(manager._getCustomOverrides({ custom_encoder_preset: 'placebo' }), {}, 'unknown preset ignored');
 
 // ── Friendly errors ──────────────────────────────────────────────────────────────
