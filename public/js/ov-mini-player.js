@@ -271,7 +271,7 @@
         if (window.OpenVibeChatEmbed) return Promise.resolve(window.OpenVibeChatEmbed);
         if (!chatEmbedLoading) chatEmbedLoading = new Promise((ok) => {
             const sc = document.createElement('script');
-            sc.src = '/shared/ov-chat-embed.js';
+            sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-chat-embed.js') : '/shared/ov-chat-embed.js';
             sc.onload = () => ok(window.OpenVibeChatEmbed || null);
             sc.onerror = () => ok(null);
             document.head.appendChild(sc);
