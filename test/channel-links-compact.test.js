@@ -16,6 +16,10 @@ const js = fs.readFileSync(path.join(root, 'public/js/channel-socials.js'), 'utf
 const css = fs.readFileSync(path.join(root, 'public/css/features/channel.css'), 'utf8');
 const server = fs.readFileSync(path.join(root, 'server/social/preview.js'), 'utf8');
 
+// The panel tools say their whole label at desktop widths (12-20 channel review): the widest
+// ("View all clips taken", 21ch) must fit the .ch-ib-t cap or it ellipsizes mid-word ("...clips tak…").
+const ibCap = Number((css.match(/\.ch-ib \.ch-ib-t, #page-channel \.ch-ib \.sel-all-label \{[^}]*max-width: (\d+)ch/) || [])[1]);
+assert.ok(ibCap >= 21, `the view-all label cap (${ibCap}ch) fits "View all clips taken"`);
 // Cards as tall as what they have; more to a row; past four the rest wait behind "Show all".
 assert.match(css, /\.ch-socials-grid \{ grid-template-columns: repeat\(auto-fill, minmax\(min\(100%, 230px\), 1fr\)\); gap: 10px; align-items: start; \}/);
 assert.match(css, /\.ch-socials-grid\.is-folded > \.ch-social-card:nth-child\(n\+5\) \{ display: none; \}/);

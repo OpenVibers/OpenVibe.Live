@@ -2498,7 +2498,7 @@ html[data-ov-motion="off"] #page-channel .ch-rec-dot { animation: none; }
 #page-channel .ch-ib .ch-ib-caret { display: none; font-size: .75rem; opacity: .7; }
 @media (min-width: 760px) {
     #page-channel .ch-ib:has(.ch-ib-t, .sel-all-label) { display: inline-flex; width: auto; padding: 0 12px 0 10px; font-size: .82rem; font-weight: 650; }
-    #page-channel .ch-ib .ch-ib-t, #page-channel .ch-ib .sel-all-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; max-width: 16ch; text-overflow: ellipsis; white-space: nowrap; }
+    #page-channel .ch-ib .ch-ib-t, #page-channel .ch-ib .sel-all-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; max-width: 24ch; text-overflow: ellipsis; white-space: nowrap; }
     #page-channel .ch-ib .ch-ib-t { overflow: hidden; }
     #page-channel .ch-ib-pick .ch-ib-caret { display: inline-block; margin-left: -1px; }
     #page-channel .ch-ib-pick.is-on::after { top: 5px; right: 5px; }
