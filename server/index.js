@@ -229,6 +229,7 @@ const stopper = gracefulStop({
     },
     close: [
         async () => { try { await analyticsStore.close(); } catch (err) { console.error('[Analytics] Shutdown:', err); } },
+        async () => { try { if (p1Analytics) await p1Analytics.stop(); } catch (err) { console.error('[Analytics] P1 collector shutdown:', err); } },
         async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },   // request telemetry flushes while the database is open
         async () => {
             await db.close();
@@ -553,6 +554,9 @@ const analyticsStore = require('./analytics/store').createAnalyticsStore({ drill
 const analytics = analyticsStore.tracker;
 app.locals.analytics = analytics;
 if (!drill.enabled) app.use(analytics.middleware());
+// P1 shared counting (plan-analytics-1219): env-gated, alongside Live's own analytics above; null until turned on.
+const p1Analytics = require('./analytics-collect').createAnalyticsCollector({ config });
+if (p1Analytics) app.use(p1Analytics);
 
 app.use('/api/', apiLimiter);
 // Per-actor limits on writes, by the person behind the token (server/net/actor-limits.js; roadmap WS-R task 4).

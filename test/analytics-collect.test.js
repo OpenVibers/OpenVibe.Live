@@ -1,0 +1,120 @@
+'use strict';
+/**
+ * Server request analytics wiring (plan-analytics-1219 P1): Live's requests counted by
+ * openvibe-sdk/analytics collect() and delivered to Network's P1 ingest, like every other
+ * service's collector. With ANALYTICS_INGEST_URL unset the builder returns null and
+ * nothing is mounted; configured, requests are counted with a service token scoped
+ * network.analytics.ingest, visitors are salted daily hashes (never a raw address) and
+ * no account is named; a half-configured env (ingest without a visitor key) stays off
+ * instead of throwing at boot, and a failing token endpoint never breaks a request.
+ *
+ *   node test/analytics-collect.test.js
+ */
+const assert = require('assert');
+const http = require('http');
+const express = require('express');
+const { createAnalyticsCollector } = require('../server/analytics-collect');
+
+const VISITOR_KEY = Buffer.alloc(32, 23).toString('base64url');
+const CONFIG = { baseUrl: 'https://openvibe.live' };
+const silent = { warn() {}, log() {}, error() {} };
+const LIVE_ENV = {
+    OV_NETWORK_INTERNAL_URL: 'http://network.test',
+    OV_OAUTH_CLIENT_ID: 'live',
+    OV_OAUTH_CLIENT_SECRET: 'shh',
+};
+
+function fakeFetch(calls, { tokenStatus = 200 } = {}) {
+    return async (url, init = {}) => {
+        const u = String(url);
+        if (u.includes('/oauth/token')) {
+            calls.tokens.push({ url: u, body: String(init.body || '') });
+            if (tokenStatus !== 200) return new Response('no', { status: tokenStatus });
+            return new Response(JSON.stringify({ access_token: 'svc-token-1', expires_in: 300 }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        calls.ingest.push({
+            url: u,
+            auth: init.headers && typeof init.headers.get === 'function' ? init.headers.get('authorization') : (init.headers || {}).authorization,
+            body: JSON.parse(String(init.body || '{}')),
+        });
+        return new Response(null, { status: 202 });
+    };
+}
+
+function builder(over = {}) {
+    return createAnalyticsCollector({ config: CONFIG, log: silent, env: { ...LIVE_ENV }, ...over });
+}
+
+async function get(port, path) {
+    return new Promise((resolve, reject) => {
+        http.get({ host: '127.0.0.1', port, path }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+        }).on('error', reject);
+    });
+}
+
+(async () => {
+    // Unset: off, nothing mounted.
+    assert.strictEqual(builder({ env: { ...LIVE_ENV } }), null, 'no ingest URL: collector off');
+
+    // Half-configured: ingest without a visitor key (or without a service secret) stays off, never throws at boot.
+    assert.strictEqual(builder({ env: { ...LIVE_ENV, ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest' } }), null,
+        'ingest without visitor key: collector off');
+    assert.strictEqual(builder({
+        env: { ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest', ANALYTICS_VISITOR_KEY: VISITOR_KEY },
+    }), null, 'ingest + key but no service secret: collector off');
+
+    // Configured: a request is counted, token scoped to the ingest capability, visitor hashed, no account named.
+    const calls = { tokens: [], ingest: [] };
+    const collector = builder({
+        fetchImpl: fakeFetch(calls),
+        env: { ...LIVE_ENV, ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest', ANALYTICS_VISITOR_KEY: VISITOR_KEY },
+    });
+    assert.ok(collector, 'configured collector exists');
+    const app = express();
+    app.use(collector);
+    app.get('/api/ping', (req, res) => res.json({ ok: true }));
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((r) => server.on('listening', r));
+    try {
+        assert.strictEqual(await get(server.address().port, '/api/ping'), 200);
+        await collector.flush().catch(() => {});
+        // The collector batches on a timer; give the ingest one tick, then stop it flush-first.
+        await new Promise((r) => setTimeout(r, 50));
+        await collector.stop();
+    } finally {
+        server.close();
+    }
+    assert.ok(calls.tokens.length >= 1, 'a service token was minted');
+    assert.match(calls.tokens[0].body, /scope=network\.analytics\.ingest|network\.analytics\.ingest/, 'token scoped to analytics ingest');
+    assert.ok(calls.ingest.length >= 1, 'events were ingested');
+    assert.strictEqual(calls.ingest[0].auth, 'Bearer svc-token-1');
+    const body = JSON.stringify(calls.ingest[0].body);
+    assert.ok(body.includes('openvibe.live'), 'event names the Live site');
+    assert.ok(!body.includes('127.0.0.1'), 'no raw client address in the payload');
+    const accounts = [];
+    (function walk(v) { if (Array.isArray(v)) return v.forEach(walk); if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) { if (k === 'account') accounts.push(x); else walk(x); } })(calls.ingest[0].body);
+    assert.ok(accounts.length >= 1 && accounts.every((a) => a === null), 'no account is named (account stays null without identify())');
+
+    // Refused token endpoint: the request still succeeds (counting never breaks serving).
+    const calls2 = { tokens: [], ingest: [] };
+    const collector2 = builder({
+        fetchImpl: fakeFetch(calls2, { tokenStatus: 500 }),
+        env: { ...LIVE_ENV, ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest', ANALYTICS_VISITOR_KEY: VISITOR_KEY },
+    });
+    assert.ok(collector2, 'collector builds even though its token endpoint will fail');
+    const app2 = express();
+    app2.use(collector2);
+    app2.get('/api/ping', (req, res) => res.json({ ok: true }));
+    const server2 = app2.listen(0, '127.0.0.1');
+    await new Promise((r) => server2.on('listening', r));
+    try {
+        assert.strictEqual(await get(server2.address().port, '/api/ping'), 200, 'request unaffected by token failure');
+        await collector2.stop();
+    } finally {
+        server2.close();
+    }
+
+    console.log('analytics-collect: all checks passed');
+})().catch((e) => { console.error(e); process.exit(1); });
