@@ -518,8 +518,6 @@ function _renderHeroStats(stats) {
     // Seven live numbers, three to a row. These are the ones that move — every other number on
     // the board is an all-time total that changes once an hour at best, so it lives under the
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
-    // 12-19 (the owner: "redesign and reorganize cards, make easier to see"): three groups of three
-    const HERO_STAT_GROUPS = [['Right now', ['liveNow', 'viewersNow', 'weeklyActive']], ['People', ['anons', 'users', 'streamers']], ['All time', ['liveSessions', 'chatMessages', 'hoursWatched']]];
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
         { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
@@ -531,12 +529,22 @@ function _renderHeroStats(stats) {
         { key: 'users', metric: 'users', icon: 'fa-user-group', num: stats.users, label: 'Accounts', title: 'People with an account on OpenVibe.Live', recent: R.users },
         { key: 'hoursWatched', metric: 'hoursWatched', icon: 'fa-couch', num: stats.hoursWatched, label: 'Watch hrs', title: 'Hours people have spent watching streams here', recent: R.hoursWatched, unit: 'h' },
     ];
+    // 12-20 (the owner: "now super ugly and too long and not showing all the cool stats it used to show … improve, add
+    // more stats, organize and think about layout better and improve both desktop and mobile"): one compact dashboard.
+    // "Right now" (live, watching, chatted this week and the 24-hour viewers line) sits beside a dense grid of twelve
+    // totals, each with its week, instead of nine tall tiles in three labelled rows; the full board stays one tap away.
+    const byKey = (k) => HEADLINE.find((x) => x.key === k);
+    const byLabel = (label) => groups.flatMap((g) => g.rows).find((r) => r && r.label === label);
+    const spark = now.find((r) => r.spark);
+    const GRID = [byKey('anons'), byKey('users'), byKey('streamers'), byLabel('Follows'), byKey('chatMessages'), byKey('hoursWatched'),
+        byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
+        moneyFresh ? (byLabel('Coins earned') || byLabel('Points earned')) : byLabel('Vibes tipped')].filter(Boolean);
     // Always starts collapsed. Persisting "expanded" meant every reload rendered and counted up
     // two dozen extra chips before the page had finished loading, for a view the reader asked for
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip">${HERO_STAT_GROUPS.map(([title, keys]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${keys.map((k) => HEADLINE.find((x) => x.key === k)).filter(Boolean).map(chip).join('')}</div></section>`).join('')}</div>
+        <div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join('')}</div>${spark ? spark.html : ''}</section><section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>

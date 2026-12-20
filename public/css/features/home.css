@@ -2206,3 +2206,140 @@ html[data-ov-contrast=more] #page-home {
 #page-home :is(.hero-stats .hero-stat-label, .home-feed-glimpse .home-fg-text, .home-featured .hf-lc-head) {
     color: var(--live-home-glass-ink);
 }
+
+/* 12-20 (the owner's phone notes on the home hero: "remake BG and center", "redesign, reduce BG, improve, add more margin
+   top", "improve font size, uses full width"): the moment frame becomes a calm, centred backdrop (less of it, a slow zoom
+   in place, no sideways drift, a vignette that settles into the page), and the network chips an even grid across the
+   hero's full width with bigger type, 44 px targets and more air above. */
+.hero .hero-bg-layer.active { opacity: .42; animation-name: heroBgCalm; }
+html[data-theme-mode="light"] .hero .hero-bg-layer.active { opacity: .3; }
+@keyframes heroBgCalm { from { transform: scale(1.04); } to { transform: scale(1.1); } }
+html[data-ov-motion=off] .hero .hero-bg-layer.active { animation: none; transform: scale(1.06); }
+.hero .hero-bg::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(125% 75% at 50% 32%, transparent 0%, color-mix(in srgb, var(--bg-primary) 50%, transparent) 62%, var(--bg-primary) 100%);
+}
+.hero .hero-net {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;
+    width: 100%; max-width: 720px; margin: 26px auto 14px; padding: 0;
+}
+.hero .hero-net a, .hero .hero-net .hn-here, .hero .hero-net .hn-more {
+    justify-content: center; min-width: 0; min-height: 44px; margin: 0; padding: 8px 10px;
+    font-size: 1rem; font-weight: 760; line-height: 1.2; border-radius: 14px; white-space: nowrap;
+}
+.hero .hero-net .hn-more { grid-column: 1 / -1; justify-self: center; padding: 8px 22px; }
+@media (max-width: 760px) {
+    .hero .hero-net { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: none; margin-top: 24px; }
+    .hero .hero-net a, .hero .hero-net .hn-here, .hero .hero-net .hn-more { font-size: 1.02rem; min-height: 46px; padding: 8px 6px; }
+    .hero .hero-net .hn-more { padding: 8px 22px; }
+}
+@media (max-width: 360px) {
+    .hero .hero-net a, .hero .hero-net .hn-here, .hero .hero-net .hn-more { font-size: .94rem; }
+}
+/* the floating moment cards stay at the edges: faded, and masked out of the centre so none sits behind the headline,
+   the AI line or the chips (the owner: "reduce BG") */
+.hero .hero-collage {
+    opacity: .6;
+    -webkit-mask-image: radial-gradient(58% 62% at 50% 46%, transparent 55%, #000 82%);
+    mask-image: radial-gradient(58% 62% at 50% 46%, transparent 55%, #000 82%);
+}
+
+/* 12-20 (the owner: the stat cards were "super ugly and too long and not showing all the cool stats … think about layout
+   better … both desktop and mobile"): one compact dashboard. "Right now" (three live numbers over the 24-hour viewers
+   line) beside a dense grid of twelve totals; each cell is icon, number, label and its week on one small line. */
+#hero-stats .hsd {
+    display: grid; grid-template-columns: minmax(280px, 0.9fr) 2fr; gap: 12px; align-items: stretch;
+    width: 100%; max-width: 1120px; margin: 0 auto; padding: 0; background: none; border: 0; box-shadow: none;
+}
+#hero-stats .hsd-now, #hero-stats .hsd-grid {
+    border: 1px solid color-mix(in srgb, var(--text-primary, #fff) 9%, transparent); border-radius: 18px;
+    background: color-mix(in srgb, var(--bg-secondary) 84%, transparent);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+#hero-stats .hsd-now { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 10px; min-width: 0; }
+#hero-stats .hsd-now h3 {
+    display: flex; align-items: center; gap: 8px; margin: 0; font-size: .72rem; font-weight: 800; letter-spacing: .14em;
+    text-transform: uppercase; color: var(--text-muted);
+}
+#hero-stats .hsd-pulse { width: 8px; height: 8px; border-radius: 50%; background: #ff4d6d; animation: hsdPulse 2.2s var(--ov-ease-out, ease) infinite; }
+@keyframes hsdPulse { 0% { box-shadow: 0 0 0 0 rgba(255, 77, 109, .55); } 70%, 100% { box-shadow: 0 0 0 calc(8px * var(--ov-move, 1)) rgba(255, 77, 109, 0); } }
+html[data-ov-motion=off] #hero-stats .hsd-pulse { animation: none; }
+#hero-stats .hsd-now-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+#hero-stats .hsd-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 6px; min-width: 0; align-content: center; }
+#hero-stats .hsd .hero-stat {
+    display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "i n" "i l" "i d";
+    column-gap: 9px; row-gap: 1px; align-items: center; align-content: center;
+    min-width: 0; min-height: 0; margin: 0; padding: 8px 10px; border: 0; border-radius: 12px; background: none; box-shadow: none;
+}
+#hero-stats .hsd .hero-stat:hover { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+#hero-stats .hsd .hero-stat > i { grid-area: i; font-size: 1.05rem; width: 22px; text-align: center; }
+#hero-stats .hsd .hero-stat-meta { display: contents; }
+#hero-stats .hsd .hero-stat-num { grid-area: n; font-size: 1.16rem; line-height: 1.15; }
+#hero-stats .hsd .hero-stat-label { grid-area: l; font-size: .72rem; letter-spacing: .03em; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#hero-stats .hsd .hero-stat-label .hero-stat-chart-hint { display: none; }
+#hero-stats .hsd .hero-stat > :not(i):not(.hero-stat-meta) {
+    grid-area: d; display: flex; flex-wrap: nowrap; gap: 4px; margin: 1px 0 0; min-width: 0; overflow: hidden;
+}
+#hero-stats .hsd .hero-stat > :not(i):not(.hero-stat-meta) * { font-size: .66rem; padding-block: 0; min-height: 0; line-height: 1.5; }
+#hero-stats .hsd-now .hero-stat { grid-template-columns: minmax(0, 1fr); grid-template-areas: "n" "l" "d"; padding: 6px 4px; }
+#hero-stats .hsd-now .hero-stat > i { display: none; }
+#hero-stats .hsd-now .hero-stat-num { font-size: 1.7rem; }
+#hero-stats .hsd-now .hero-stat--spark { display: block; padding: 0; }
+#hero-stats .hsd-now .hero-stat--spark svg { width: 100%; height: 44px; display: block; }
+#hero-stats .hsd-now .hero-stat--spark .hero-stat-label { display: block; margin-top: 2px; }
+@media (max-width: 900px) {
+    #hero-stats .hsd { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    #hero-stats .hsd-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 420px) {
+    #hero-stats .hsd .hero-stat { padding: 7px 6px; column-gap: 7px; }
+    #hero-stats .hsd .hero-stat > i { width: 18px; font-size: .95rem; }
+    #hero-stats .hsd .hero-stat-num { font-size: 1.02rem; }
+    #hero-stats .hsd-now .hero-stat-num { font-size: 1.45rem; }
+}
+/* the older `.hero .hero-stat-strip` forces one column with !important: the dashboard's two panels side by side on desktop */
+#hero-stats .hero-stat-strip.hsd { grid-template-columns: minmax(280px, 0.9fr) 2fr !important; gap: 12px !important; }
+@media (max-width: 900px) { #hero-stats .hero-stat-strip.hsd { grid-template-columns: minmax(0, 1fr) !important; gap: 10px !important; } }
+#hero-stats .hsd-now .hero-stat--spark .hero-stat-label { padding-left: 4px; }
+@media (max-width: 520px) {
+    #hero-stats .hsd .hero-stat-label { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+}
+
+/* 12-20 (the owner's notes on "Since you were here"): a total badge beside the title; bigger, ringed new faces; the topic
+   as one slim coloured line (not a tall wrapped pill); the headline uses the card's height (three lines, the time pinned
+   to the bottom, no empty space under an ellipsis); "+2 more" as plain glowing accent text, no background, the hidden
+   word hidden; a replay card for someone who streamed without takes. */
+#page-home .digest-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#page-home .digest-total {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 22px; padding: 0 8px;
+    border-radius: 999px; font-size: .78rem; font-weight: 850; font-variant-numeric: tabular-nums; color: #fff;
+    background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #ff4d6d));
+    box-shadow: 0 4px 14px -6px var(--accent);
+}
+#page-home .digest-new-faces { padding-left: 8px; }
+#page-home .digest-new-faces a, #page-home .digest-new-more { margin-left: -8px; transition: transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease); }
+#page-home .digest-new-faces .digest-avatar, #page-home .digest-new-more {
+    width: 30px; height: 30px; box-shadow: 0 0 0 2px var(--bg-secondary), 0 0 0 3.5px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+#page-home .digest-new-faces .digest-avatar { line-height: 30px; font-size: .82rem; font-weight: 800; }
+#page-home .digest-new-faces a:hover { transform: translateY(calc(-2px * var(--ov-move, 1))) scale(1.06); }
+#page-home .digest-take-card { gap: 6px; }
+#page-home .digest-take-card strong { -webkit-line-clamp: 3; flex: 1 1 auto; }
+#page-home .digest-take-card small { margin-top: auto; }
+#page-home .digest-topic-chip {
+    display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 0; border-radius: 0; background: none !important;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .72rem; font-weight: 800; letter-spacing: .02em; line-height: 1.3;
+}
+#page-home .digest-topic-chip::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+#page-home .digest-topic-chip--replay { color: #ff6b8a; }
+#page-home .digest-replay strong { -webkit-line-clamp: 3; }
+#page-home .digest-take-more {
+    padding: 4px 2px; border: 0; border-radius: 0; background: none !important; box-shadow: none !important;
+    font-weight: 800; font-size: .84rem; color: var(--accent); text-decoration: none;
+    text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent), 0 1px 2px rgba(0, 0, 0, .35);
+}
+#page-home .digest-take-more:hover { color: color-mix(in srgb, var(--accent) 70%, #fff); }
+#page-home .digest-take-more .sr-only, #page-home .digest .sr-only {
+    position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+#page-home .digest-take-card { min-height: 118px; }
