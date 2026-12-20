@@ -401,6 +401,39 @@ function channelMessages(channelUserId, limit = 40) {
         return out.messages.slice().reverse();   // Chat answers newest-first; the caller wants oldest-first
     }, () => []);
 }
+/**
+ * Visible messages of ONE stream inside [fromMs, toMs) (epoch ms, UTC), oldest first, at most `limit`
+ * kept from the window's start. Stream-scoped (never the channel's newest page, which mixes other
+ * streams and misses older clips): pages backwards from the newest until the window is covered,
+ * Chat excludes deleted rows server-side, and rows are bucketed by their UTC timestamp text.
+ */
+async function streamMessagesInWindow(streamId, fromMs, toMs, limit = 8) {
+    const id = Number(streamId) || 0;
+    if (!id || !(Number(toMs) > Number(fromMs))) return [];
+    const found = [];
+    let beforeId = null;
+    try {
+        for (let page = 0; page < 4; page++) {
+            const out = await client.readMessages({ stream_id: id, limit: 500, types: ['chat', 'donation'], ...(beforeId ? { before_id: beforeId } : {}) });
+            if (!out || !Array.isArray(out.messages)) return [];
+            if (!out.messages.length) break;
+            // Chat answers newest first; walk the page, remembering the oldest row for the next page.
+            let oldestTs = Infinity, oldestId = null;
+            for (const r of out.messages) {
+                const ts = Date.parse(String(r.timestamp || '').replace(' ', 'T') + 'Z');
+                if (Number.isFinite(ts) && ts < oldestTs) { oldestTs = ts; oldestId = r.id; }
+                if (Number.isFinite(ts) && ts >= fromMs && ts < toMs) found.push({ ts, r });
+            }
+            if (!Number.isFinite(oldestTs) || oldestTs <= fromMs || oldestId == null) break;
+            beforeId = oldestId;
+        }
+    } catch { return []; }
+    found.sort((x, y) => x.ts - y.ts || x.r.id - y.r.id);
+    return found.slice(0, Math.max(1, Number(limit) || 8)).map((x) => x.r);
+}
+
+/** The sync peek twin is not offered for windowed reads (paging is inherently async). */
+
 function channelMessagesPeek(channelUserId, limit = 40) {
     const id = Number(channelUserId) || 0;
     if (!id) return [];
@@ -770,7 +803,7 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 module.exports = {
     siteStats, siteStatsPeek, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
-    messageById, channelMessages, channelMessagesPeek, userHistory, relayHistory, channelSamples, searchMessages,
+    messageById, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,

@@ -577,12 +577,24 @@ router.post('/:id/title-assist', requireAuth, async (req, res) => {
     let clip;
     try { clip = await media.getClip(id); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
     let stream = clip && clip.stream_id ? await db.getStreamById(clip.stream_id).catch(() => null) : null;
-    // Channel-owner fallback: a clip with no stream id still names its channel through its VOD's stream,
-    // so the channel owner keeps their assist rights (and the context keeps the stream) like on preview.
-    if (!stream && clip && clip.vod_id) {
-        try { const v = await media.getVod(clip.vod_id); if (v && v.stream_id) stream = await db.getStreamById(v.stream_id).catch(() => null); } catch { /* maker rights still apply */ }
+    // The owners Save (trim) accepts, resolved like it does: the channel owner through lineage (stream
+    // lookup, else the VOD parent's stream), the managed slot's owner, and the recorded VOD's owner.
+    // A clip with no stream id still names its stream through its VOD (context + slot owner).
+    const lineageOwnerId = clip ? await clipChannelOwnerId(clip).catch(() => null) : null;
+    let vodOwnerId = null;
+    if (clip && clip.vod_id) {
+        try {
+            const v = await media.getVod(clip.vod_id);
+            vodOwnerId = v && v.user_id != null ? v.user_id : null;
+            if (!stream && v && v.stream_id) stream = await db.getStreamById(v.stream_id).catch(() => null);
+        } catch { /* maker rights still apply */ }
     }
-    if (!clipTitle.canAssist(req.user.id, clip, stream)) return await refuse(req, res, clip, 'Only the clip maker or the channel owner can improve this title');
+    let slotOwnerId = null;
+    if (stream && stream.managed_stream_id) {
+        try { const ms = await db.get('SELECT user_id FROM managed_streams WHERE id = ?', [stream.managed_stream_id]); slotOwnerId = ms ? ms.user_id : null; } catch { /* channel rights still apply */ }
+    }
+    const owners = { lineageOwnerId, vodOwnerId, slotOwnerId };
+    if (!clipTitle.canAssist(req.user.id, clip, stream, owners)) return await refuse(req, res, clip, 'Only the clip maker or the channel owner can improve this title');
     const body = req.body || {};
     const draft = body.title == null ? '' : String(body.title);
     if (draft.length > 200) return res.status(422).json({ error: 'That title is too long to improve.' });
@@ -592,7 +604,7 @@ router.post('/:id/title-assist', requireAuth, async (req, res) => {
     let b = clampT(body.end, dur);
     if (b < a) [a, b] = [b, a];
     try {
-        const out = await clipTitle.assistTitle({ clip, stream, userId: req.user.id, draft, a, b });
+        const out = await clipTitle.assistTitle({ clip, stream, userId: req.user.id, draft, a, b, owners });
         if (!out) return res.status(503).json({ error: 'The AI is resting right now — try again in a moment.', code: 'ai.resting' });
         return res.json(out);
     } catch (err) {

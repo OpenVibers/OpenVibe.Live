@@ -27,12 +27,20 @@ console.warn = () => {};
     const calls = [];
     let answer = { title: '"Cat Knocks Mug Over, Chat Loses It"' };
     aiService.structured = async (workflow, input, opts) => { calls.push({ workflow, input, opts }); return answer; };
-    // Chat inside the clip window (stream started 00:00:00Z; window below is source 52-62s) and after it.
-    chatReads.channelMessagesPeek = () => [
-        { text: 'NO WAY', created_at: '2026-01-01T00:00:52Z' },
-        { text: 'clip it', created_at: '2026-01-01T00:00:58Z' },
-        { text: 'much later hype', created_at: '2026-01-01T02:00:00Z' },
-    ];
+    // Chat read (stream-scoped, newest-first pages): in-window lines at source 52s/58s and a later one.
+    const chatClient = require('../server/chat/chat-client');
+    const chatCalls = [];
+    let chatPage2 = null;
+    chatClient.readMessages = async (q) => {
+        chatCalls.push({ ...q });
+        assert.strictEqual(q.stream_id, 9, 'chat is read stream-scoped, never the channel newest page');
+        if (q.before_id != null && chatPage2) return { messages: chatPage2 };
+        return { messages: [
+            { id: 3, message: 'much later hype', timestamp: '2026-01-01 02:00:00' },
+            { id: 2, message: 'clip it', timestamp: '2026-01-01 00:00:58' },
+            { id: 1, message: 'NO WAY', timestamp: '2026-01-01 00:00:52' },
+        ] };
+    };
     // Frames: one inside the window, one far away that must never be substituted for it.
     db.getStreamMemoriesInRange = async () => [{ offset_seconds: 55, description: 'the cat walks across the desk' }];
     db.getStreamMemories = async () => [{ offset_seconds: 5000, description: 'unrelated far frame' }];
@@ -53,6 +61,10 @@ console.warn = () => {};
     assert.strictEqual(titles.canAssist(99, clip, stream), false, 'a stranger may not');
     assert.strictEqual(titles.canAssist(8, clip, null), false, 'owner rights need the stream row');
     assert.strictEqual(titles.canAssist(null, clip, stream), false, 'signed-out may not');
+    assert.strictEqual(titles.canAssist(55, clip, stream, { vodOwnerId: 55 }), true, 'the recorded VOD owner may (Save accepts them)');
+    assert.strictEqual(titles.canAssist(56, clip, stream, { slotOwnerId: 56 }), true, 'the managed slot owner may');
+    assert.strictEqual(titles.canAssist(57, clip, stream, { lineageOwnerId: 57 }), true, 'the lineage (VOD-parent) channel owner may');
+    assert.strictEqual(titles.canAssist(58, clip, stream, { vodOwnerId: 55 }), false, 'a stranger with unrelated owners may not');
 
     titles.resetTitleAssist();
     await assert.rejects(() => titles.assistTitle({ clip, stream, userId: 99, draft: 'x', a: 10, b: 20 }),
@@ -75,6 +87,14 @@ console.warn = () => {};
     assert.doesNotMatch(calls[0].input.context, /unrelated far frame/, 'a far-away frame is never substituted');
     assert.strictEqual(calls[0].opts.meter.kind, 'clip_title_assist');
     assert.strictEqual(calls[0].opts.meter.ownerUserId, 7, 'metered to the asking person');
+
+    // ── Older window: paging reaches back past the newest page to the clip's own seconds ──
+    chatPage2 = [{ id: 0, message: 'early words', timestamp: '2026-01-01 00:00:44' }];
+    const older = await titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 0, b: 5 });
+    assert.ok(older.title, 'older window still assists');
+    assert.match(calls[calls.length - 1].input.context, /early words/, 'paged-back in-window chat reaches an older clip');
+    assert.doesNotMatch(calls[calls.length - 1].input.context, /much later hype/, 'newer chat stays out of an older window');
+    chatPage2 = null;
 
     // ── Empty draft: a proposal from context alone still works ──
     answer = { title: 'Desk Cat Chaos' };
@@ -122,6 +142,18 @@ console.warn = () => {};
         const outJ = await titles.assistTitle({ clip: joined, stream, userId: 7, draft: '', a: 0, b: 10 });
         assert.strictEqual(outJ.title, 'Joined Clip Title');
         assert.match(calls[before].input.context, /joined part two words/, 'stream-timeline speech joins a recording clip (stream 130s = recording 70s, inside 65-75)');
+        // A window spanning the join fetches EACH part, both ends mapped (no outside-trim speech).
+        await db.run('INSERT INTO vod_ai_state (vod_id, ai_transcript_json) VALUES (?, ?) ON CONFLICT (vod_id) DO UPDATE SET ai_transcript_json = excluded.ai_transcript_json',
+            [56, JSON.stringify([{ start: 57, end: 59, text: 'first part tail' }])]);
+        await db.run('INSERT INTO vod_ai_state (vod_id, ai_transcript_json) VALUES (?, ?) ON CONFLICT (vod_id) DO UPDATE SET ai_transcript_json = excluded.ai_transcript_json',
+            [57, JSON.stringify([{ start: 2, end: 4, text: 'second part head' }, { start: 30, end: 32, text: 'second part far' }])]);
+        const spanning = { id: 79, user_id: 7, stream_id: 9, vod_id: 56, start_time: 55, end_time: 65, duration: 10, time_base: 'recording' };
+        const beforeSpan = calls.length;
+        await titles.assistTitle({ clip: spanning, stream, userId: 7, draft: '', a: 0, b: 10 });
+        assert.match(calls[beforeSpan].input.context, /first part tail/, 'the first part contributes its in-window tail');
+        assert.match(calls[beforeSpan].input.context, /second part head/, 'the second part contributes its in-window head');
+        assert.doesNotMatch(calls[beforeSpan].input.context, /second part far/, 'speech past the trim end stays out');
+        assert.doesNotMatch(calls[beforeSpan].input.context, /joined part two words/, 'stream speech at recording 70s is outside the 55-65 trim');
         media.getVod = realGetVod; recordings.presentParts = realPresentParts; db.getTimeline = realGetTimeline;
     }
 

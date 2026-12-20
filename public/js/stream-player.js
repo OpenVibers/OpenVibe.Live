@@ -4970,11 +4970,13 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     });
     video.play().catch(() => {});
 
-    const close = () => { try { video.pause(); } catch {} overlay.remove(); };
+    const close = () => { try { video.pause(); } catch {} overlay.remove(); document.removeEventListener('keydown', onDocKey); };
 
+    let aiSaveStarted = false;
     const doSave = async () => {
         // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again.
         if (saveBtn.disabled) return;
+        aiSaveStarted = true;
         const title = titleInput.value.trim();
         saveBtn.disabled = true;
         saveBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Saving...';
@@ -5016,6 +5018,9 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
         const snap = { title: draftBefore, start: startT, end: endT };
         const gen = ++aiGen;
         const alive = () => gen === aiGen && modal.isConnected;
+        // Every outcome of this ask (applied title AND error/unchanged toasts) is current only while
+        // the draft and trim it was asked for are untouched and no save has begun.
+        const current = () => alive() && titleInput.value === snap.title && startT === snap.start && endT === snap.end && !aiSaveStarted;
         aiBusy = true; aiBtn.disabled = true;
         const oldIcon = aiBtn.innerHTML;
         aiBtn.innerHTML = '<span class="ov-mark" data-state="busy"></span>';
@@ -5023,11 +5028,11 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
             const token = localStorage.getItem('token');
             const r = await fetch(`/api/clips/${Number(clipId)}/title-assist`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ title: draftBefore, start: startT, end: endT }) });
             const data = await r.json().catch(() => ({}));
-            if (!alive()) return;
+            if (!current()) return;
             if (!r.ok || !data.title) toast(data.error || 'The AI could not improve the title just now.');
             else if (data.unchanged) toast('Kept your wording.');
-            else if (titleInput.value === snap.title && startT === snap.start && endT === snap.end && !saveBtn.disabled) { aiSnapshot = snap.title; titleInput.value = data.title; titleInput.focus(); }
-        } catch { if (alive()) toast('The AI could not improve the title just now.'); }
+            else { aiSnapshot = snap.title; titleInput.value = data.title; titleInput.focus(); }
+        } catch { if (current()) toast('The AI could not improve the title just now.'); }
         finally { aiBusy = false; aiBtn.disabled = false; aiBtn.innerHTML = oldIcon; }
     };
     const onEscape = (e) => {
@@ -5037,6 +5042,10 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     };
     titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); else onEscape(e); };
     aiBtn.onkeydown = onEscape;
+    // While the assist runs its button is disabled and focus falls to the page, so Escape is also
+    // caught at the document (busy only): restore-or-close, exactly like the field.
+    const onDocKey = (e) => { if (e.key === 'Escape' && aiBusy) onEscape(e); };
+    document.addEventListener('keydown', onDocKey);
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }
 

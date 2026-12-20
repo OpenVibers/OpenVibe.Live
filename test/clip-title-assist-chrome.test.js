@@ -49,8 +49,10 @@ const STUB = `(() => {
     window.fetch = (url, opts = {}) => {
         if (!String(url).includes('/title-assist')) return Promise.resolve(resp(false, 404, {}));
         window.__assist.calls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null, headers: opts.headers || {} });
-        if (window.__assist.mode === 'hold') return new Promise((resolve) => {
-            window.__assist.release = () => resolve(resp(true, 200, { title: 'Desk Cat Chaos' }));
+        if (window.__assist.mode === 'hold' || window.__assist.mode === 'hold-err') return new Promise((resolve) => {
+            window.__assist.release = () => resolve(window.__assist.mode === 'hold-err'
+                ? resp(false, 503, { error: 'The AI is resting.' })
+                : resp(true, 200, { title: 'Desk Cat Chaos' }));
         });
         if (window.__assist.mode === 'err') return Promise.resolve(resp(false, 503, { error: 'The AI is resting.' }));
         return Promise.resolve(resp(true, 200, { title: 'Desk Cat Chaos' }));
@@ -122,6 +124,38 @@ const until = async (p, expr, what) => {
             await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
             await until(p, `window.__toasts.includes('The AI is resting.')`, `${width}: refusal toasts the server reason`);
             assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'keep mine', `${width}: refused assist keeps the draft`);
+
+            // Escape while the assist is busy still closes (the disabled button gets no keydown).
+            await p.evaluate(`document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: dialog closed before the busy pass`);
+            await p.evaluate(`window.__assist.mode = 'hold'`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'busy draft'`);
+            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
+            await until(p, `document.getElementById('clip-trim-ai').disabled === true`, `${width}: assist busy`);
+            await p.evaluate(`document.getElementById('clip-trim-ai').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: Escape while busy closes`);
+
+            // An error reply for a draft the person has since edited never toasts.
+            await p.evaluate(`window.__toasts.length = 0; window.__assist.mode = 'hold-err'`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'draft one'`);
+            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'edited since'`);
+            await p.evaluate(`window.__assist.release()`);
+            await until(p, `document.getElementById('clip-trim-ai').disabled === false`, `${width}: refused assist settles`);
+            assert.ok(!(await p.evaluate(`window.__toasts.join(' | ')`)).includes('resting'), `${width}: obsolete error toast suppressed after editing`);
+            assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'edited since');
+
+            // A save attempted while the assist runs kills its reply: a failed save never revives it.
+            await p.evaluate(`window.__assist.mode = 'hold'`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'draft two'`);
+            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
+            await p.evaluate(`document.getElementById('clip-trim-save').click()`);
+            await until(p, `document.getElementById('clip-trim-save').disabled === false`, `${width}: failed save settles`);
+            await p.evaluate(`window.__assist.release()`);
+            await until(p, `document.getElementById('clip-trim-ai').disabled === false`, `${width}: assist settles after save`);
+            assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'draft two', `${width}: a save attempt kills the late suggestion`);
             await p.close();
         }
         console.log('clip-title-assist-chrome: 44px inside-field button, busy-improved, Escape restores then closes, 503 keeps draft (1280 + 390)');
