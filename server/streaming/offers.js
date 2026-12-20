@@ -38,12 +38,39 @@ function offerRegistry(contracts) {
     } catch { return null; }
 }
 
+function producerReady(p) {
+    return !!p && (p.kind === 'video' || p.kind === 'audio') && !p.paused &&
+        p.dtlsState === 'connected' && (p.iceState === 'connected' || p.iceState === 'completed');
+}
+
 function readyOnLive(sfu, id) {
     if (!sfu || sfu.ready !== true) return false;
-    try {
-        return sfu.getProducers(`stream-${id}`).some(p => (p.kind === 'video' || p.kind === 'audio') && !p.paused &&
-            p.dtlsState === 'connected' && (p.iceState === 'connected' || p.iceState === 'completed'));
-    } catch { return false; }
+    try { return sfu.getProducers(`stream-${id}`).some(producerReady); }
+    catch { return false; }
+}
+
+// The media codecs a stream's ready producers actually carry, in the contract's known names
+// (streaming.offer@1 `codecs`), so a player can pick an offer by device support. Retransmission
+// and FEC auxiliaries (rtx/red/ulpfec) are not media codecs and are ignored; any other codec we
+// cannot name omits the field entirely rather than claiming a partial set. [] means "omit".
+const MEDIA_CODECS = new Set(['h264', 'h265', 'vp8', 'vp9', 'av1', 'mpeg1', 'opus', 'aac', 'mp2', 'mp3', 'pcm']);
+const AUX_CODECS = new Set(['rtx', 'red', 'ulpfec', 'flexfec-03']);
+function producerCodecs(sfu, id) {
+    let producers;
+    try { producers = sfu.getProducers(`stream-${id}`); }
+    catch { return []; }
+    const out = [];
+    for (const p of producers || []) {
+        if (!producerReady(p)) continue;
+        for (const c of p.rtpParameters?.codecs || []) {
+            const sub = String(c?.mimeType || '').split('/')[1]?.toLowerCase();
+            if (!sub || AUX_CODECS.has(sub)) continue;
+            if (!MEDIA_CODECS.has(sub)) return [];
+            if (!out.includes(sub)) out.push(sub);
+            if (out.length >= 8) return out;
+        }
+    }
+    return out;
 }
 
 /** One bounded authority read per response. With the old Contracts pin (or missing evidence), omit the field. */
@@ -69,12 +96,14 @@ function createPlaybackProjection({ db, sfu, contracts }) {
         for (const id of allowed) {
             const stream = candidates.get(Number(id));
             if (!stream || !readyOnLive(sfu, Number(id))) continue; // the producer can disappear during the DB read
+            const codecs = producerCodecs(sfu, Number(id));
             const offer = {
                 stream_id: String(id),
                 live: true,
                 audience: 'public',
                 offers: [{
                     tech: 'webrtc', url, latency_class: 'realtime', path: 'passthrough', container: 'rtp',
+                    ...(codecs.length ? { codecs } : {}),
                     dvr: false, audience: 'public', authorization: 'anonymous', delivery: 'direct',
                 }],
             };
