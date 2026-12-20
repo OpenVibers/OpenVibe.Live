@@ -7,6 +7,10 @@
  * HMAC-SHA1 of the username, base64). Without it the static TURN_USERNAME/TURN_CREDENTIAL pair is
  * used, and nothing is emitted for a turn: URL that has no credentials at all (the browser refuses
  * such an entry outright).
+ *
+ * TURN_TLS_URL names the same relay over TLS (a turns: URL). Networks that block the plain TURN
+ * port often still allow TLS, so that entry keeps a relay-only call possible there. It joins the
+ * list next to the plain TURN one, with the same credential, and never replaces it.
  */
 const crypto = require('crypto');
 const config = require('../config');
@@ -27,13 +31,25 @@ function turnCredentials(tag = 'anon') {
     return null;
 }
 
-/** [{ urls, username, credential }] for a TURN URL (udp + tcp), or [] when it cannot be authenticated. */
-function turnEntries(url, tag) {
+/** turns:host[:port][?query] — the TURN-over-TLS sibling; '' when it is not a usable turns: URL. */
+function normalizeTurnsUrl(raw) {
+    const v = String(raw || '').trim();
+    const m = /^(turns):(?:\/\/)?([^/?#@\s]+)([?][^#\s]*)?$/i.exec(v);
+    if (!m) return '';
+    return m[1].toLowerCase() + ':' + m[2] + (m[3] || '');
+}
+
+/** [{ urls, username, credential }] for a TURN URL (udp + tcp) and its TLS sibling, or [] when it cannot be authenticated. */
+function turnEntries(url, tag, tlsUrl = process.env.TURN_TLS_URL) {
     if (!url) return [];
     const creds = turnCredentials(tag);
     if (!creds) return [];
     const tcp = url.includes('?') ? `${url}&transport=tcp` : `${url}?transport=tcp`;
-    return [{ urls: url, username: creds.username, credential: creds.credential }, { urls: tcp, username: creds.username, credential: creds.credential }];
+    const entries = [{ urls: url, username: creds.username, credential: creds.credential }, { urls: tcp, username: creds.username, credential: creds.credential }];
+    // The same relay over TLS, when one is configured: a turns: URL, never a turn: one.
+    const tls = normalizeTurnsUrl(tlsUrl);
+    if (tls && !/^turns:/i.test(url)) entries.push({ urls: tls, username: creds.username, credential: creds.credential });
+    return entries;
 }
 
-module.exports = { turnCredentials, turnEntries, TTL_SECONDS };
+module.exports = { turnCredentials, turnEntries, normalizeTurnsUrl, TTL_SECONDS };
