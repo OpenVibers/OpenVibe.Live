@@ -231,6 +231,11 @@ POST /api/streams/agent/<ags_id>/plays/worker   the worker checks in (service to
 GET  /api/streams/agent/<ags_id>/plays/worker   is there a worker, and is it healthy? (the owner)
 ```
 
+`assets` binds the exact bytes when the worker reports digests; the shipped Codes worker reports none and
+checks in with `assets` null (malformed digests refuse). The isolation report may carry nested detail
+(egress, limits) beside the five facts — the gate compares it deeply. The last asset change stays on the
+owner page until the next change, even across quiet heartbeats.
+
 Every check-in appends a verifiable authorization record (item 32): the attesting principal, the person
 it works for, the isolation it reported, and the exact asset digests — name to sha256 of the bytes — so
 the approval names the bytes, never a bare name or link. A check-in without usable digests is refused
@@ -265,7 +270,7 @@ that capability by design, and the two known gaps are listed after it.
 | Curtain | Stream page, Dock, desk | The control raises it; the desk may set it (`POST /:id/curtain`) and reads `curtain.up`; viewers see the private screen |
 | Mute | Stream page, Dock | The control mutes the voice; the desk stops speaking within a second of the polled `muted` |
 | End | Stream page, Dock | The control ends the stream and the co-pilot reading; the task may run on off camera |
-| Wipe (S6) | Stream page only (gap below) | `POST .../control {control:'wipe'}` stops the run and resets the sandbox; the desk reads `plays.wiped_at` in `GET /:id/state` |
+| Wipe (S6) | Stream page, Dock | `POST .../control {control:'wipe'}` (live chatplays only, else 409) stamps `plays.wipe_requested_at`; the desk resets and echoes it as `wipe_confirmed_at` in its queue report, and only then does `plays.wiped_at` stamp the completed reset |
 | Ticket revoke (kill switch) | Publisher API only | `DELETE /:id/ticket` (the owner's session counts as publisher): revokes every publish ticket and ends the WHIP session at once; no button on any surface |
 | Declare digest-ready | Codes / Actor task service | `POST /:id/copilot {ready:true}` with the publish token; Live refuses copilot mode until then (422) |
 | Read the room digest | Codes / Actor task service | Chat `chat.agent-digest@1`: newest 10 items / 1,500 chars, inside the fixed untrusted frame. The desk does not read it (`lines` in its state poll are the voice lines) |
@@ -274,11 +279,12 @@ that capability by design, and the two known gaps are listed after it.
 
 Known gaps, recorded so they are not rediscovered as surprises:
 
-- **Wipe cannot be pressed from the Dock.** The Dock's four controls are the
-  S5 set; Codes' `agent-view` relay has no wipe route either, so a chatplays
-  run can only be wiped from the Live stream page. Both halves are follow-up
-  work (Codes relay route, then the Dock button, gated on `mode: chatplays`
-  which the agent-view document already carries).
+- **Wipe is pressed from the Dock, confirmed by the desk.** The Dock shows Wipe
+  only for a live chatplays stream, bound to the stream on screen; Codes refuses
+  a changed, ended or non-chatplays target, and Live stamps `wiped_at` only when
+  the desk echoes the request back. The pinned state contract (Contracts
+  `agent-stream-state.v3`) carries `plays` and the pause fields so a validating
+  desk no longer rejects the state whole.
 - **Ticket revoke has no button anywhere.** `DELETE /:id/ticket` is the
   publisher API (the owner's session counts as publisher): it revokes every
   publish ticket and ends the WHIP session at once. The owner-facing kill on

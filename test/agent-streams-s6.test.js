@@ -173,22 +173,25 @@ async function check(name, fn) {
         assert.strictEqual(mode.data.voice.mode, 'chatplays');
     });
 
-    await check('a check-in without asset digests is not registered, and the last good record still stands', async () => {
+    await check('a check-in without asset digests registers (the shipped worker reports none); malformed digests refuse', async () => {
         const r = await checkIn({ body: { isolation: ISOLATION } });
-        assert.strictEqual(r.status, 422, JSON.stringify(r.data));
-        assert.strictEqual(r.data.code, 'sandbox_worker_assets_missing');
+        assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+        assert.strictEqual(r.data.worker.ready, true, 'the shipped digest-less worker registers and gates ready');
+        assert.strictEqual(r.data.worker.assets, null, 'and honestly reports no digests');
         const bad = await checkIn({ body: { isolation: ISOLATION, assets: { 'worker-image': 'not-a-sha256' } } });
         assert.strictEqual(bad.status, 422, JSON.stringify(bad.data));
         assert.strictEqual(bad.data.code, 'sandbox_worker_assets_invalid');
         const state = await call('GET', `/api/streams/agent/${stream.public_id}/plays/worker`, { as: 1 });
-        assert.strictEqual(state.data.worker.ready, true, 'the earlier recorded check-in still stands');
-        assert.deepStrictEqual(state.data.worker.assets, ASSETS);
+        assert.strictEqual(state.data.worker.ready, true, 'the last good (digest-less) check-in still stands');
+        assert.strictEqual(state.data.worker.assets, null);
     });
 
     await check('the authorization record binds the principal, the isolation and the exact asset bytes', async () => {
+        const again = await checkIn();
+        assert.strictEqual(again.status, 200, JSON.stringify(again.data));
         const state = await call('GET', `/api/streams/agent/${stream.public_id}/plays/worker`, { as: 1 });
         assert.strictEqual(state.data.worker.principal, 'svc:sandbox', 'the attesting principal is named');
-        assert.strictEqual(state.data.worker.assets_changed, false);
+        assert.deepStrictEqual(state.data.worker.assets, ASSETS, 'the digests are the exact bytes');
         const record = await sandbox.latestCheckIn(SID.ann);
         assert.ok(record, 'a record exists');
         assert.strictEqual(record.principal, 'svc:sandbox');
@@ -289,19 +292,45 @@ async function check(name, fn) {
         assert.strictEqual(chatCalls.length, before, 'Live asks nobody to run anything');
     });
 
-    await check('wipe: the owner presses it, it is logged, and the desk reads the stamp in its state poll', async () => {
+    await check('wipe: request first, stamp only when the desk confirms the reset; refused unless live chatplays', async () => {
+        await db.getDb().prepare("UPDATE agent_streams SET state = 'live', mode = 'chatplays' WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)").run(stream.public_id);
         const stranger = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 0, body: { control: 'wipe' } });
         assert.strictEqual(stranger.status, 403, JSON.stringify(stranger.data));
         const before = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
         assert.strictEqual(before.status, 200, JSON.stringify(before.data));
-        assert.strictEqual(before.data.plays.wiped_at, null, 'no wipe has happened yet');
+        assert.strictEqual(before.data.plays.wiped_at, null, 'no confirmed wipe yet');
+        assert.strictEqual(before.data.plays.wipe_requested_at, null, 'and no wipe requested');
+        assert.strictEqual(before.data.paused, false, 'the pinned state carries pause for the desk');
+
         const r = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
         assert.strictEqual(r.status, 200, JSON.stringify(r.data));
         assert.strictEqual(r.data.control.control, 'wipe');
-        const after = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.ok(after.data.plays.wiped_at, 'the desk poll now carries the wipe stamp');
+        const requested = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.ok(requested.data.plays.wipe_requested_at, 'the desk poll carries the wipe REQUEST');
+        assert.strictEqual(requested.data.plays.wiped_at, null, 'a request is not reported as a completed reset');
+
+        // A stale echo confirms nothing.
+        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_confirmed_at: '2020-01-01T00:00:00.000Z' } });
+        const stale = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.strictEqual(stale.data.plays.wiped_at, null, 'a foreign echo confirms nothing');
+
+        // The desk echoes the exact request it acted on: only then does the stamp move.
+        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_confirmed_at: requested.data.plays.wipe_requested_at } });
+        const confirmed = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.ok(confirmed.data.plays.wiped_at, 'the desk confirmation stamps the completed reset');
         const log = await call('GET', `/api/streams/agent/${stream.public_id}/controls`, { as: 1 });
         assert.ok(log.data.controls.some((c) => c.control === 'wipe'), 'the wipe is in the controls log beside the rest');
+
+        // A stream that is not live chatplays refuses the wipe without dispatch.
+        const watch = await db.getDb().prepare('SELECT * FROM agent_streams WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').get(stream.public_id);
+        await db.getDb().prepare("UPDATE agent_streams SET mode = 'watch' WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)").run(stream.public_id);
+        const refused = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
+        assert.strictEqual(refused.status, 409, JSON.stringify(refused.data));
+        await db.getDb().prepare("UPDATE agent_streams SET mode = 'chatplays' WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)").run(stream.public_id);
+        await db.getDb().prepare('UPDATE agent_streams SET state = ? WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').run('ended', stream.public_id);
+        const endedRefused = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
+        assert.strictEqual(endedRefused.status, 409, 'an ended stream refuses too');
+        await db.getDb().prepare('UPDATE agent_streams SET state = ? WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').run(watch.state, stream.public_id);
     });
 
     server.close();

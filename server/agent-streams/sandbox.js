@@ -76,6 +76,17 @@ function assetsEqual(a, b) {
     return kx.every((k) => x[k] === y[k]);
 }
 
+/** Deep equality for reported JSON shapes (nested isolation objects/arrays): two JSON parses of the
+ *  same report must compare equal even though every nested value is a fresh object. */
+function deepEqual(a, b) {
+    if (a === b) return true;
+    if (a == null || b == null || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]));
+}
+
 function parseJson(value) {
     if (value == null) return null;
     if (typeof value !== 'string') return value;
@@ -126,13 +137,16 @@ async function workerFor(subject, { now = Date.now() } = {}) {
         return { ok: false, code: 'sandbox_worker_not_isolated', reason: REASON, worker: row };
     }
     // The gate consumes the authorization record: the latest check-in must be the very check-in that last
-    // touched the registry (same instant), still match its isolation, and carry usable asset digests. A
-    // registry row with no matching record — written before records existed, or edited by hand — is not
-    // a worker Live will run a stranger's request in.
+    // touched the registry (same instant) and still match its isolation — compared deeply, because the
+    // shipped worker's isolation carries nested egress/limits objects that are never identical by
+    // reference across two JSON parses. Asset digests bind when the worker reports them; a record with
+    // digests that no longer parse is not a worker Live will run a stranger's request in, and neither
+    // is a registry row with no matching record at all.
     const record = await latestCheckIn(subject);
+    const recordedAssets = record ? parseJson(record.assets) : null;
     if (!record || Number(record.checked_at) !== seen
-        || !assetsEqual(parseJson(record.isolation), isolation)
-        || !cleanAssets(parseJson(record.assets))) {
+        || !deepEqual(parseJson(record.isolation) || {}, isolation)
+        || (recordedAssets != null && !cleanAssets(recordedAssets))) {
         return { ok: false, code: 'sandbox_worker_unrecorded', reason: REASON, worker: row };
     }
     return { ok: true, worker: row, record };
@@ -149,37 +163,60 @@ async function checkIn({ subject, service = 'unknown', principal = null, isolati
         // A worker that cannot say it is isolated is not one: it is not registered at all.
         return { ok: false, code: 'sandbox_worker_not_isolated' };
     }
-    const clean = cleanAssets(assets);
-    if (!clean) {
-        // No verifiable asset binding, no registration: the gate must be able to name the exact bytes.
-        return { ok: false, code: assets ? 'sandbox_worker_assets_invalid' : 'sandbox_worker_assets_missing' };
+    // Asset digests bind the exact bytes when the worker reports them. The shipped worker reports
+    // none: refusing it outright would refuse the only real worker, so a digest-less check-in
+    // registers with assets null (the owner page says so) — but a report that carries digests
+    // malformed is refused, never silently dropped.
+    const clean = assets == null ? null : cleanAssets(assets);
+    if (assets != null && !clean) {
+        return { ok: false, code: 'sandbox_worker_assets_invalid' };
     }
     const at = Number(now);
-    const existing = await db.getDb().prepare('SELECT id FROM agent_sandbox_workers WHERE subject = ? LIMIT 1').get(String(subject));
-    const id = (existing && existing.id) || ('sbw_' + ulid(at));
-    await db.getDb().prepare(
-        `INSERT INTO agent_sandbox_workers (id, subject, service, isolation, status, last_seen_at, created_at)
-         VALUES (?, ?, ?, ?, 'ready', ?, ?)
-         ON CONFLICT (subject) DO UPDATE SET status = 'ready', service = excluded.service,
-             isolation = excluded.isolation, last_seen_at = excluded.last_seen_at`)
-        .run(id, String(subject), String(service || 'unknown'), JSON.stringify(isolation), at, at);
-    const previous = await latestCheckIn(subject);
-    const previousAssets = previous ? cleanAssets(parseJson(previous.assets)) : null;
-    const changed = previousAssets ? !assetsEqual(previousAssets, clean) : false;
-    const recordId = 'sbwc_' + ulid(at);
-    await db.getDb().prepare(
-        `INSERT INTO agent_sandbox_worker_checkins
-             (id, worker_id, subject, service, principal, isolation, assets, assets_changed, previous_assets, checked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(recordId, id, String(subject), String(service || 'unknown'), String(principal || service || 'unknown'),
-            JSON.stringify(isolation), JSON.stringify(clean), changed, changed ? JSON.stringify(previousAssets) : null, at);
-    return { ok: true, id, subject: String(subject), last_seen_at: at, record_id: recordId, assets_changed: changed };
+    // The registry update and its authorization record commit atomically: two concurrent first
+    // heartbeats serialize here instead of racing into an orphan record (written against a worker
+    // id the registry never kept) and a missed asset change (both read "no previous record").
+    return await db.tx(async () => {
+        const freshId = 'sbw_' + ulid(at);
+        const upserted = await db.getDb().prepare(
+            `INSERT INTO agent_sandbox_workers (id, subject, service, isolation, status, last_seen_at, created_at)
+             VALUES (?, ?, ?, ?, 'ready', ?, ?)
+             ON CONFLICT (subject) DO UPDATE SET status = 'ready', service = excluded.service,
+                 isolation = excluded.isolation, last_seen_at = excluded.last_seen_at
+             RETURNING id`)
+            .get(freshId, String(subject), String(service || 'unknown'), JSON.stringify(isolation), at, at);
+        const id = (upserted && upserted.id) || freshId;
+        const previous = await latestCheckIn(subject);
+        const previousAssets = previous ? cleanAssets(parseJson(previous.assets)) : null;
+        const changed = (previousAssets != null || clean != null)
+            ? !assetsEqual(previousAssets || {}, clean || {}) : false;
+        const recordId = 'sbwc_' + ulid(at);
+        await db.getDb().prepare(
+            `INSERT INTO agent_sandbox_worker_checkins
+                 (id, worker_id, subject, service, principal, isolation, assets, assets_changed, previous_assets, checked_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(recordId, id, String(subject), String(service || 'unknown'), String(principal || service || 'unknown'),
+                JSON.stringify(isolation), JSON.stringify(clean), changed, changed ? JSON.stringify(previousAssets) : null, at);
+        return { ok: true, id, subject: String(subject), last_seen_at: at, record_id: recordId, assets_changed: changed };
+    });
+}
+
+/** The latest check-in that reported an asset change, or null. */
+async function latestChange(subject) {
+    try {
+        return await db.getDb().prepare(
+            'SELECT * FROM agent_sandbox_worker_checkins WHERE subject = ? AND assets_changed ORDER BY checked_at DESC, id DESC LIMIT 1').get(String(subject)) || null;
+    } catch {
+        return null;
+    }
 }
 
 /** What the owner page shows: is there a worker, and is it healthy — and exactly which bytes it runs. */
 async function state(subject, { now = Date.now() } = {}) {
     const found = await workerFor(subject, { now });
     const record = found.record || await latestCheckIn(subject);
+    // The last asset change stays visible to the owner even after later unchanged heartbeats: it is
+    // read from the latest CHANGED record, not hidden by the newest quiet check-in.
+    const change = await latestChange(subject);
     return {
         ready: found.ok === true,
         code: found.ok ? null : found.code,
@@ -189,9 +226,9 @@ async function state(subject, { now = Date.now() } = {}) {
         service: record ? String(record.service) : null,
         principal: record ? String(record.principal) : null,
         assets: record ? cleanAssets(parseJson(record.assets)) : null,
-        assets_changed: record ? !!Number(record.assets_changed) : false,
-        assets_changed_at: record && Number(record.assets_changed) ? Number(record.checked_at) : null,
-        previous_assets: record && Number(record.assets_changed) ? cleanAssets(parseJson(record.previous_assets)) : null,
+        assets_changed: !!change,
+        assets_changed_at: change ? Number(change.checked_at) : null,
+        previous_assets: change ? cleanAssets(parseJson(change.previous_assets)) : null,
     };
 }
 

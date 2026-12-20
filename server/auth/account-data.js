@@ -166,6 +166,25 @@ async function eraseSharing(d, subjects) {
     return n;
 }
 
+/**
+ * The person's sandbox worker registry and its check-in history (agent_sandbox_workers /
+ * agent_sandbox_worker_checkins) name people by canonical subject, which the user_id scan cannot
+ * see, so they are erased here by subject in the same deletion. The check-ins are the audit trail of
+ * who attested what bytes — kept while the person is here, erased with them.
+ */
+async function eraseSandboxWorkers(d, subjects) {
+    if (!(await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'agent_sandbox_workers'").get())) return 0;
+    let n = 0;
+    for (const subject of subjects) {
+        if (!SUBJECT_RE.test(String(subject || ''))) continue;
+        if (await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'agent_sandbox_worker_checkins'").get()) {
+            n += (await d.prepare('DELETE FROM agent_sandbox_worker_checkins WHERE subject = ?').run(subject)).changes;
+        }
+        n += (await d.prepare('DELETE FROM agent_sandbox_workers WHERE subject = ?').run(subject)).changes;
+    }
+    return n;
+}
+
 async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
     const erased = {};
     const retained = {};
@@ -248,6 +267,8 @@ async function apply(ev, { send = networkCall } = {}) {
             const counts = await eraseUsers(d, ids);
             const sharing = await eraseSharing(d, subjects);
             if (sharing) counts.erased.shares = (counts.erased.shares || 0) + sharing;
+            const sandbox = await eraseSandboxWorkers(d, subjects);
+            if (sandbox) counts.erased.agent_sandbox_workers = (counts.erased.agent_sandbox_workers || 0) + sandbox;
             if (await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'subject_projection'").get()) {
                 await d.prepare(`DELETE FROM subject_projection WHERE subject_id IN (${subjects.map(() => '?').join(',')})`).run(...subjects);
             }
@@ -269,4 +290,4 @@ async function apply(ev, { send = networkCall } = {}) {
 
 async function hasColumn(d, table, col) { return (await columnNames(d, table)).includes(col); }
 
-module.exports = { apply, exportPart, eraseUsers, eraseSharing, personColumns, FROZEN, RETAIN };
+module.exports = { apply, exportPart, eraseUsers, eraseSharing, eraseSandboxWorkers, personColumns, FROZEN, RETAIN };

@@ -78,8 +78,8 @@ const ulid = () => ids.ulid();
             exempt.share_access_requests = 'sharing: access requests by subject, erased by subject (eraseSharing)';
             exempt.share_transfers = 'sharing: offers by subject, erased by subject (eraseSharing)';
             exempt.agent_view_tickets = 'agent streams: view tickets carry the viewer\'s subject; the rows go with the stream (managed_streams cascade)';
-            exempt.agent_sandbox_workers = 'agent streams: the sandbox worker registry names the person it works for; the row goes when the worker stops (it is not an account row)';
-            exempt.agent_sandbox_worker_checkins = 'agent streams: the sandbox worker authorization records name the person the worker works for; they are the audit trail of who attested what bytes (item 32), kept with the registry row, not an account row';
+            exempt.agent_sandbox_workers = 'agent streams: the sandbox worker registry names the person it works for by canonical subject; erased by subject in the same deletion (eraseSandboxWorkers)';
+            exempt.agent_sandbox_worker_checkins = 'agent streams: the sandbox worker authorization records name the person the worker works for by canonical subject; erased by subject with the registry row in the same deletion (eraseSandboxWorkers)';
             // Every other table with a person column is handled by the schema-driven export and erase below.
             const handled = [...cols.keys()].filter((t) => !chatTables.includes(t));
             const missing = await uncovered(d, { taskKeyed: handled, exempt });
@@ -116,6 +116,9 @@ const ulid = () => ids.ulid();
         assert.deepStrictEqual(sent[1].body.files, [], 'no Live account: an empty part, so the export does not wait');
 
         // ── Deletion ──
+        // The sandbox registry and its check-in history name people by subject: seed Dana's and Xena's, prove only Dana's go.
+        await d.prepare("INSERT INTO agent_sandbox_workers (id, subject, service, isolation, status, last_seen_at) VALUES ('sbw_dana', ?, 'svc:sandbox', '{}'::jsonb, 'ready', 1), ('sbw_xena', ?, 'svc:sandbox', '{}'::jsonb, 'ready', 1)").run(DANA, XENA);
+        await d.prepare("INSERT INTO agent_sandbox_worker_checkins (id, worker_id, subject, service, principal, isolation, assets, checked_at) VALUES ('sbwc_dana', 'sbw_dana', ?, 'svc:sandbox', 'svc:sandbox', '{}'::jsonb, 'null'::jsonb, 2), ('sbwc_xena', 'sbw_xena', ?, 'svc:sandbox', 'svc:sandbox', '{}'::jsonb, 'null'::jsonb, 2)").run(DANA, XENA);
         const del = envelope('network.account.deleted', { deletion_id: `del_${ulid()}`, subject: DANA, requested_at: new Date(Date.now() - 30 * 86400000).toISOString(), deleted_at: new Date().toISOString() });
         failNext = true;
         await assert.rejects(accountData.apply(del, { send }), /confirmation refused: 503/, 'a failed confirmation is redelivered');
@@ -125,6 +128,8 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM streams WHERE user_id = 20'), 0);
         assert.strictEqual((await n('SELECT COUNT(*) AS n FROM managed_streams WHERE user_id = 20')) + (await n('SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = 20')) + (await n("SELECT COUNT(*) AS n FROM linked_accounts WHERE user_id = 20")), 0);
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM coin_transactions WHERE user_id = 20'), 2, 'points history kept');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_sandbox_workers WHERE subject = ?', DANA) + await n('SELECT COUNT(*) AS n FROM agent_sandbox_worker_checkins WHERE subject = ?', DANA), 0, 'the sandbox registry and its check-in history go with the person');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_sandbox_worker_checkins WHERE subject = ?', XENA), 1, "another person's check-in history stays");
         const tomb = await d.prepare('SELECT username, email, bio, deleted_at FROM users WHERE id = 20').get();
         assert.deepStrictEqual([tomb.username, tomb.email, tomb.bio, !!tomb.deleted_at], ['deleted-20', null, null, true]);
         await d.prepare("INSERT INTO users (username, password_hash) VALUES ('dana', '$sso$')").run();

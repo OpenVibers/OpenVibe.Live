@@ -42,6 +42,7 @@ function playsState(row) {
         armed: !!r.plays_armed_at,
         armed_at: r.plays_armed_at ? new Date(r.plays_armed_at).toISOString() : null,
         wiped_at: r.plays_wiped_at ? new Date(r.plays_wiped_at).toISOString() : null,
+        wipe_requested_at: r.plays_wipe_requested_at ? new Date(r.plays_wipe_requested_at).toISOString() : null,
         queue: { requests, current: queue.current || null, reported_at: queue.reported_at || null },
     };
 }

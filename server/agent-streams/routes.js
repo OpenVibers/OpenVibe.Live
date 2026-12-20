@@ -479,9 +479,13 @@ router.get('/:id/state', deskOrOwner, async (req, res) => {
                 ...(Number(row.curtain_up) && row.curtain_reason ? { reason: row.curtain_reason } : {}),
             },
             ends_at: service.iso(await tickets.currentExpiry(row.managed_stream_id)),
-            // S6: the wipe stamp. Wipe now stops the run and resets the sandbox, and the desk learns of it
-            // here, in the state it polls — without this field a wipe could never reach the desk.
-            plays: { wiped_at: row.plays_wiped_at ? service.iso(row.plays_wiped_at) : null },
+            // S6: the wipe request and the confirmed stamp. The desk learns of a wipe here, in the
+            // state it polls; it echoes wipe_requested_at back when its reset is done, and only then
+            // does wiped_at move — a request is never reported as a completed reset.
+            plays: {
+                wiped_at: row.plays_wiped_at ? service.iso(row.plays_wiped_at) : null,
+                wipe_requested_at: row.plays_wipe_requested_at ? service.iso(row.plays_wipe_requested_at) : null,
+            },
             // S4: the lines the desk has not read yet (it polls with the last id it spoke), and the voice it speaks
             // them in. The state contract's v2 shape carries both; Live never mixes the audio, the desk does.
             lines: await voice.linesAfter(row.managed_stream_id, req.query.after, 20),
@@ -600,7 +604,14 @@ router.post('/:id/plays/queue', deskOrOwner, async (req, res) => {
     try {
         const row = await load(req, res);
         if (!row) return;
-        const next = await service.update(row, { set: { plays_queue: plays.cleanQueue(req.body || {}) } });
+        let next = await service.update(row, { set: { plays_queue: plays.cleanQueue(req.body || {}) } });
+        // The desk confirms a wipe by echoing the exact wipe_requested_at it acted on; only then is
+        // the reset stamped complete. A stale or foreign echo confirms nothing.
+        const confirmed = req.body && req.body.wipe_confirmed_at ? Date.parse(String(req.body.wipe_confirmed_at)) : NaN;
+        const requested = next.plays_wipe_requested_at ? Date.parse(new Date(next.plays_wipe_requested_at).toISOString()) : NaN;
+        if (Number.isFinite(confirmed) && Number.isFinite(requested) && confirmed === requested) {
+            next = await service.update(next, { set: { plays_wiped_at: new Date() } });
+        }
         res.set('Cache-Control', 'no-store');
         res.json({ plays: plays.playsState(next), top: plays.queueTop(next, 3) });
     } catch (err) {
@@ -710,8 +721,13 @@ router.post('/:id/control', auth.viewer, async (req, res) => {
         } else if (control === 'end') {
             next = await service.end(row, { reason: `ended_by_${role}` });
         } else if (control === 'wipe') {
-            // S6: Wipe now stops the run and resets the sandbox. The desk reads it in the state it polls.
-            next = await service.update(row, { set: { plays_wiped_at: new Date() } });
+            // S6: Wipe stops the run and resets the sandbox — but only a live chatplays run can be
+            // wiped, and the stamp records the REQUEST. wiped_at moves only when the desk confirms
+            // the reset is done (its queue report echoes this instant back).
+            if (row.state !== 'live' || row.mode !== 'chatplays') {
+                return fail(res, 409, 'wipe_not_chatplays', 'Wipe needs a live chatplays stream');
+            }
+            next = await service.update(row, { set: { plays_wipe_requested_at: new Date() } });
         }
         await require('../db/database').run(
             `INSERT INTO agent_stream_controls (managed_stream_id, control, by_handle, by_role, paused, paused_by)
