@@ -1768,13 +1768,35 @@ async function loadHomePulse() {
     try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
 }
 function _renderHomePulse(p) {
-    /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent. */
-    function _faceTint(p) {
-        if (p && /^#[0-9a-f]{6}$/i.test(String(p.profile_color || ''))) return p.profile_color;
-        const name = String((p && (p.username || p.display_name || p.name)) || '');
-        let h = 0;
-        for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360;
-        return `hsl(${h} 62% 52%)`;
+    /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
+     *  and the ink that reads on it: white or near-black, whichever keeps 4.5:1 on both ends of the face's gradient (the
+     *  colour, and the colour 22 % darker); a colour where neither does is darkened until white does (12-20 review: white
+     *  on a white profile colour was 1:1, on a drawn amber 1.8:1). */
+    function _faceTint(face, p) {
+        const hex = String((p && p.profile_color) || '');
+        let rgb;
+        if (/^#[0-9a-f]{6}$/i.test(hex)) rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+        else {
+            const name = String((p && (p.username || p.display_name || p.name)) || '');
+            let h = 0;
+            for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360;
+            const sat = 0.62, li = 0.5, amp = sat * Math.min(li, 1 - li), k = (n) => (n + h / 30) % 12;
+            rgb = [0, 8, 4].map((n) => Math.round(255 * (li - amp * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1)))));
+        }
+        const lum = (c) => c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
+            .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const ratio = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const INK = 0.0056;   // #111
+        let white = 0, dark = 0;
+        for (let step = 0; step < 16; step++) {
+            const ends = [lum(rgb), lum(rgb.map((v) => v * 0.78))];
+            white = Math.min(...ends.map((L) => ratio(1, L)));
+            dark = Math.min(...ends.map((L) => ratio(L, INK)));
+            if (white >= 4.6 || dark >= 4.6) break;
+            rgb = rgb.map((v) => Math.round(v * 0.9));
+        }
+        face.style.setProperty('--face-tint', `rgb(${rgb.join(' ')})`);
+        face.classList.toggle('is-light', dark > white);
     }
     if (!p) return;
 
@@ -1818,10 +1840,10 @@ function _renderHomePulse(p) {
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
             // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
-            img.onerror = () => { img.remove(); face.classList.remove('has-pic'); face.textContent = initial; face.style.setProperty('--face-tint', _faceTint(person)); };
+            img.onerror = () => { img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
             face.append(img);
             face.classList.add('has-pic');
-        } else { face.textContent = initial; face.style.setProperty('--face-tint', _faceTint(person)); }
+        } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;
         if (person.username && person.display_name && person.display_name.toLowerCase() !== person.username.toLowerCase()) label.title = '@' + person.username;

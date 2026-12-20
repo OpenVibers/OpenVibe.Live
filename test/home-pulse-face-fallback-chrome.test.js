@@ -1,7 +1,9 @@
 'use strict';
 // The owner, 12-20 (phone screenshot of Happening Now, "broken default avatar"): a streamer whose picture fails to load
 // showed a dark initial on the dark picture background, because the face kept its has-pic class after the image
-// failed. A failed picture and no picture at all both show the initial on the person's own colour, in white.
+// failed. A failed picture and no picture at all both show the initial on the person's own colour, and the review
+// (12-20) measured white on a white profile colour at 1:1 and on a drawn amber at 1.8:1: the initial must keep 4.5:1
+// against every stop of its face's gradient, for explicit and drawn colours, while a picture that loads shows whole.
 //   node test/home-pulse-face-fallback-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -20,6 +22,8 @@ const start = source.indexOf('function _renderHomePulse(');
 const end = source.indexOf('/* ── "While you were away"', start);
 assert.ok(start >= 0 && end > start, '_renderHomePulse is in app-home.js');
 const slice = source.slice(start, end);
+// a 2x2 opaque PNG
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==', 'base64');
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/home.css">
 <style>
@@ -28,16 +32,13 @@ body{margin:0;background:var(--bg-primary);color:var(--text-primary);font-family
 </style></head><body><section id="home-pulse-section"><div id="pulse-grid" class="pulse-grid"></div></section>
 <script>${slice}\nwindow._renderHomePulse=_renderHomePulse;</script>
 <script>
-_renderHomePulse({
-  liveNow:{username:'thatguymarcus21',display_name:'thatguymarcus21',avatar_url:'/missing-avatar.png',viewer_count:10,total_viewer_count:10},
-  watchingNow:{count:7,busiest:{username:'savita',display_name:'savita'}},
-});
 </script></body></html>`;
 const server = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/home.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/home.css'))); }
     if (p === '/missing-avatar.png') { res.writeHead(404); return res.end(); }
+    if (p === '/ok-avatar.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG); }
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
 });
 
@@ -48,22 +49,49 @@ const server = http.createServer((req, res) => {
     try {
         const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
         await p.goto(base, { maxMs: 5000 });
-        await h.eventually(async () => assert.ok(await p.evaluate("!document.querySelector('.pulse-fact-face img')")), { timeout: 4000 });
-        const faces = await p.evaluate(`[...document.querySelectorAll('.pulse-fact-card')].map((c) => {
-            const f = c.querySelector('.pulse-fact-face'); if (!f) return null;
-            const cs = getComputedStyle(f);
-            return { kicker: c.querySelector('.pulse-kicker').textContent, text: f.textContent.trim(), hasPic: f.classList.contains('has-pic'),
-                bgImage: cs.backgroundImage, color: cs.color };
-        }).filter(Boolean)`);
-        const live = faces.find((f) => f.kicker === 'LIVE NOW');
-        assert.ok(live, 'the LIVE NOW card has a face: ' + JSON.stringify(faces));
-        assert.strictEqual(live.text, 'T', 'the failed picture falls back to the initial');
-        assert.strictEqual(live.hasPic, false, 'a failed picture no longer counts as a picture (the dark-on-dark initial)');
-        for (const f of faces) {
-            assert.match(f.bgImage, /gradient/, `${f.kicker}: the initial sits on the person's colour, not a flat background`);
-            assert.strictEqual(f.color, 'rgb(255, 255, 255)', `${f.kicker}: the initial is white on its colour`);
+        // Render one LIVE NOW card for a person and measure its face: the text colour against every colour stop of the
+        // computed background (var() and color-mix resolved by the browser).
+        const measure = `(async (person) => {
+            _renderHomePulse({ liveNow: Object.assign({ viewer_count: 5 }, person) });
+            const face = () => document.querySelector('#pulse-grid .pulse-fact-face');
+            for (let i = 0; i < 60 && face() && face().querySelector('img') && !face().querySelector('img').complete; i++) await new Promise((r) => setTimeout(r, 25));
+            await new Promise((r) => setTimeout(r, 60));
+            const f = face(); const cs = getComputedStyle(f); const img = f.querySelector('img');
+            const toRgb = (t) => { let m = t.match(/^rgba?\\(([\\d.]+)[ ,]+([\\d.]+)[ ,]+([\\d.]+)/); if (m) return [+m[1], +m[2], +m[3]];
+                m = t.match(/^color\\(srgb ([\\d.e-]+) ([\\d.e-]+) ([\\d.e-]+)/); if (m) return [m[1] * 255, m[2] * 255, m[3] * 255]; return null; };
+            const stops = (cs.backgroundImage.match(/(rgba?\\([^)]*\\)|color\\(srgb [^)]*\\))/g) || []).map(toRgb).filter(Boolean);
+            const lum = (c) => c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+            const ink = lum(toRgb(cs.color));
+            const ratios = stops.map((c) => { const L = lum(c); return (Math.max(L, ink) + 0.05) / (Math.min(L, ink) + 0.05); });
+            return { text: f.textContent.trim(), hasPic: f.classList.contains('has-pic'), imgShown: !!(img && img.naturalWidth > 0 && img.getBoundingClientRect().width >= 30),
+                bg: cs.backgroundImage.slice(0, 160), stops: stops.length, min: ratios.length ? Math.min(...ratios) : 0 };
+        })`;
+        const run = async (person) => p.evaluate(`${measure}(${JSON.stringify(person)})`);
+
+        // A picture that loads: the picture, whole, no letter over it.
+        const ok = await run({ username: 'okpic', display_name: 'Okpic', avatar_url: '/ok-avatar.png', profile_color: '#ffffff' });
+        assert.ok(ok.hasPic && ok.imgShown && ok.text === '', 'a picture that loads shows whole, no initial: ' + JSON.stringify(ok));
+
+        // A picture that fails, and no picture: the initial reads on its colour (4.5:1 on every stop).
+        const colours = ['#ffffff', '#ffd400', '#f5a623', '#ffff00', '#00ff00', '#2dd4bf', '#808080', '#9a9a9a', '#777777', '#6b7280',
+            '#ff0000', '#0000ff', '#000000', '#e5e7eb', '#14b8a6'];
+        const names = 'abcdefghijklmnopqrstuvwxyz'.split('').map((c) => c + 'viber' + c.charCodeAt(0)).concat(['thatguymarcus21', 'savita', 'alex', 'goosely']);
+        const cases = [
+            ...colours.map((c) => ({ username: 'broken' + c.slice(1), display_name: 'Broken', avatar_url: '/missing-avatar.png', profile_color: c })),
+            ...colours.map((c) => ({ username: 'none' + c.slice(1), display_name: 'None', profile_color: c })),
+            ...names.map((n) => ({ username: n, display_name: n })),
+            ...names.slice(0, 8).map((n) => ({ username: n, display_name: n, avatar_url: '/missing-avatar.png' })),
+        ];
+        let worst = { min: 99 };
+        for (const person of cases) {
+            const m = await run(person);
+            assert.ok(!m.hasPic && m.text.length === 1, `${person.username}: the initial stands in for a missing or failed picture: ${JSON.stringify(m)}`);
+            assert.ok(m.stops >= 2 && /gradient/.test(m.bg), `${person.username}: the initial sits on the person's colour: ${m.bg}`);
+            assert.ok(m.min >= 4.5, `${person.username} (${person.profile_color || 'drawn colour'}${person.avatar_url ? ', failed picture' : ''}): the initial keeps 4.5:1, measured ${m.min.toFixed(2)}:1`);
+            if (m.min < worst.min) worst = { min: m.min, who: person.username };
         }
-        console.log('home-pulse-face-fallback-chrome: passed (' + faces.length + ' faces)');
+        console.log(`worst contrast ${worst.min.toFixed(2)}:1 (${worst.who}) over ${cases.length} faces`);
+        console.log('home-pulse-face-fallback-chrome: passed');
     } finally {
         await browser.close();
         server.close();
