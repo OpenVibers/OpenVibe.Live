@@ -87,51 +87,107 @@ function clipStartTime(current, stored) {
     }
     return 0;
 }
-function streamStartSec(cur, stored, recording) {
+async function recordingPartsFor(recording, streamId, vodMap) {
+    if (!recording || typeof recording !== 'object' || !Array.isArray(recording.parts) || !recording.parts.length) return null;
+    if (recording.key != null && recording.key !== `stream:${streamId}`) return null;
+    const rows = recording.parts;
+    const seen = new Set();
+    let prevStart = -Infinity;
+    for (const p of rows) {
+        const vid = Number(p && p.vod_id);
+        const startMs = Number(p && p.start_ms);
+        const durMs = Number(p && p.duration_ms);
+        if (!Number.isSafeInteger(vid) || vid <= 0 || seen.has(vid) || !Number.isFinite(startMs) || !Number.isFinite(durMs)
+            || startMs < 0 || durMs <= 0 || startMs < prevStart) return null;
+        seen.add(vid);
+        prevStart = startMs;
+        const row = vodMap.get(vid);
+        if (!publicVod(row) || !linkedToStream(row, streamId)) return null;
+    }
+    let presented;
+    try { presented = await require('../streaming/recordings').presentParts(recording); } catch { presented = null; }
+    if (!Array.isArray(presented) || presented.length !== rows.length) return null;
+    const parts = [];
+    for (let i = 0; i < rows.length; i++) {
+        const pt = presented[i];
+        const start = Number(pt && pt.start_sec), dur = Number(pt && pt.duration_sec);
+        const off = pt && pt.stream_offset_sec != null ? Number(pt.stream_offset_sec) : null;
+        if (!Number.isFinite(start) || start < 0 || !Number.isFinite(dur) || dur <= 0 || off == null || !Number.isFinite(off) || off < 0) return null;
+        parts.push({ vod_id: Number(rows[i].vod_id), start_sec: start, duration_sec: dur, stream_offset_sec: off });
+    }
+    return { id: recording.id != null ? String(recording.id) : null, parts };
+}
+function streamStartSec(cur, stored, timing) {
     const sec = clipStartTime(cur, stored);
-    if (!recording || !Array.isArray(recording.parts)) return sec;
-    const parts = recording.parts;
-    const tMs = sec * 1000;
-    const own = parts.find((p) => p && Number(p.vod_id) === Number(cur && cur.vod_id));
-    if (cur && (cur.recording_id || cur.time_base === 'recording')) {
-        const at = parts.find((p) => p && tMs >= Number(p.start_ms || 0) && tMs < Number(p.start_ms || 0) + Number(p.duration_ms || 0));
-        const part = at || own;
-        if (part && part.stream_offset_ms != null) return (Number(part.stream_offset_ms) + (tMs - Number(part.start_ms || 0))) / 1000;
-    } else if (own && own.stream_offset_ms != null) return (Number(own.stream_offset_ms) + tMs) / 1000;
+    if (!Number.isFinite(sec) || sec < 0) return null;
+    const joined = Boolean(cur && (cur.recording_id || cur.time_base === 'recording'));
+    if (joined) {
+        if (!timing || !Array.isArray(timing.parts) || !timing.parts.length) return null;
+        if (timing.id != null && cur.recording_id != null && String(cur.recording_id) !== timing.id) return null;
+        const part = timing.parts.find((p) => sec >= p.start_sec && sec < p.start_sec + p.duration_sec);
+        if (!part || !Number.isFinite(part.stream_offset_sec)) return null;
+        return part.stream_offset_sec + (sec - part.start_sec);
+    }
+    if (timing && timing.required) {
+        if (!Array.isArray(timing.parts) || !timing.parts.length) return null;
+        const own = timing.parts.find((p) => p.vod_id === Number(cur && cur.vod_id));
+        if (!own || !Number.isFinite(own.stream_offset_sec)) return null;
+        return own.stream_offset_sec + sec;
+    }
     return sec;
 }
 
 const DEADLINE_MS = 5000;
 const MEDIA_CONCURRENCY = 12;
+const MAX_MEDIA_READS = 60;
 function mediaReader(media) {
-    const clipCache = new Map(), vodCache = new Map(), recCache = new Map();
     const deadlineAt = Date.now() + DEADLINE_MS;
-    const queue = []; let active = 0;
+    const controller = new AbortController();
+    const deadlineTimer = setTimeout(() => controller.abort(), DEADLINE_MS);
+    const cache = new Map();
+    const queue = [];
+    let active = 0, reads = 0;
     const next = () => { while (active < MEDIA_CONCURRENCY && queue.length) { active++; const job = queue.shift(); job(); } };
-    const slot = (fn) => new Promise((resolve) => {
-        const run = async () => {
-            const left = deadlineAt - Date.now();
-            if (left <= 0) { active--; resolve(null); next(); return; }
-            let timer;
-            try {
-                const out = await Promise.race([
-                    Promise.resolve().then(fn).catch(() => null),
-                    new Promise((ok) => { timer = setTimeout(() => ok(null), left); }),
-                ]);
-                resolve(out);
-            } finally { clearTimeout(timer); active--; next(); }
-        };
-        if (active < MEDIA_CONCURRENCY) { active++; run(); } else queue.push(run);
-    });
-    const cached = (map, fn) => (id) => {
-        const key = String(id);
-        if (!map.has(key)) map.set(key, slot(() => fn(id)));
-        return map.get(key);
+    const slot = (key, fn) => {
+        if (cache.has(key)) return cache.get(key);
+        const promise = new Promise((resolve) => {
+            const run = async () => {
+                if (controller.signal.aborted || Date.now() >= deadlineAt || reads >= MAX_MEDIA_READS) { active--; resolve(null); next(); return; }
+                reads++;
+                const left = Math.max(1, deadlineAt - Date.now());
+                let stopTimer;
+                let onAbort;
+                try {
+                    const stopped = new Promise((ok) => {
+                        onAbort = () => ok(null);
+                        controller.signal.addEventListener('abort', onAbort, { once: true });
+                        stopTimer = setTimeout(() => { controller.abort(); ok(null); }, left);
+                    });
+                    const opts = { headers: { 'x-ov-fresh-read': '1' }, signal: controller.signal, timeoutMs: left };
+                    const out = await Promise.race([Promise.resolve().then(() => fn(opts)).catch(() => null), stopped]);
+                    resolve(out == null ? null : out);
+                } finally {
+                    clearTimeout(stopTimer);
+                    if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+                    active--;
+                    next();
+                }
+            };
+            if (active < MEDIA_CONCURRENCY) { active++; run(); } else queue.push(run);
+        });
+        cache.set(key, promise);
+        return promise;
     };
+    const rowsOf = (value, key) => (Array.isArray(value) ? value : (value && Array.isArray(value[key]) ? value[key] : []));
     return {
-        clip: cached(clipCache, (id) => media.getClip(id, freshRead)),
-        vod: cached(vodCache, (id) => media.getVod(id, freshRead)),
-        recording: cached(recCache, (streamId) => (typeof media.getRecording === 'function' ? media.getRecording(`stream:${streamId}`, freshRead) : null)),
+        clips: (streamId) => slot(`clips:${streamId}`, (opts) => (typeof media.listClips === 'function'
+            ? media.listClips({ stream_id: streamId, limit: 500, order: 'oldest', status: 'ready' }, opts) : null)),
+        vods: (streamId) => slot(`vods:${streamId}`, (opts) => (typeof media.listVods === 'function'
+            ? media.listVods({ stream_id: streamId, include_parts: 1, limit: 500, order: 'oldest' }, opts) : null)),
+        recording: (streamId) => slot(`recording:${streamId}`, (opts) => (typeof media.getRecording === 'function'
+            ? media.getRecording(`stream:${streamId}`, opts) : null)),
+        rowsOf,
+        close: () => clearTimeout(deadlineTimer),
     };
 }
 
@@ -154,7 +210,6 @@ async function dailyRecapReel(req, res) {
             [user.id, sqlTs(bounds.startMs), sqlTs(bounds.endMs)]);
         const media = require('../media-client');
         const readerMedia = mediaReader(media);
-        const currentClip = readerMedia.clip, currentVod = readerMedia.vod, currentRecording = readerMedia.recording;
         const owner = reader.userId != null && reader.userId === Number(user.id);
         const recaps = [];
         const rowJobs = (rows || []).map(async (row) => {
@@ -164,6 +219,13 @@ async function dailyRecapReel(req, res) {
             if (!Number.isSafeInteger(streamId) || streamId <= 0) return null;
             const eff = await visibility.effective(streamId);
             if (!eff || eff.vod !== 'public' || !(eff.audience === 'public' || owner)) return null;
+            const [rawClips, rawVods] = await Promise.all([readerMedia.clips(streamId), readerMedia.vods(streamId)]);
+            const clipRows = readerMedia.rowsOf(rawClips, 'clips');
+            const vodRows = readerMedia.rowsOf(rawVods, 'vods');
+            const clipMap = new Map();
+            for (const c of clipRows) if (c && c.id != null) clipMap.set(Number(c.id), c);
+            const vodMap = new Map();
+            for (const v of vodRows) if (v && v.id != null) vodMap.set(Number(v.id), v);
             const reportVod = parsed.vod;
             const reportVodIds = [];
             if (reportVod != null) {
@@ -174,19 +236,28 @@ async function dailyRecapReel(req, res) {
                 const vodId = await visibility.vodIdFor(streamId);
                 if (vodId) reportVodIds.push(vodId);
             }
-            const checkedVods = await Promise.all(reportVodIds.map(currentVod));
-            if (checkedVods.some((vod) => !publicVod(vod) || !linkedToStream(vod, streamId))) return null;
+            for (const id of reportVodIds) {
+                const vod = vodMap.get(Number(id));
+                if (!publicVod(vod) || !linkedToStream(vod, streamId)) return null;
+            }
             const storedClips = (Array.isArray(parsed.clips) ? parsed.clips : []).filter((c) => c && c.id != null && !(c.is_public === false || c.is_public === 0 || c.visibility === 'private'));
-            const curClips = await Promise.all(storedClips.map((c) => currentClip(c.id)));
-            const curVods = await Promise.all(curClips.map((cur) => (cur && cur.vod_id != null ? currentVod(cur.vod_id) : Promise.resolve(null))));
-            const needsRecording = curClips.some((cur) => cur && (cur.recording_id || cur.time_base === 'recording'));
-            const recording = needsRecording ? await currentRecording(streamId) : null;
+            const curClips = storedClips.map((c) => clipMap.get(Number(c.id)) || null);
+            const needsRecording = curClips.some((cur) => cur && (cur.recording_id || cur.time_base === 'recording'))
+                || vodRows.some((v) => v && v.recording && Number(v.recording.parts) > 1);
+            let timing = { required: needsRecording, parts: null, id: null };
+            if (needsRecording) {
+                const recording = await readerMedia.recording(streamId);
+                const rec = await recordingPartsFor(recording, streamId, vodMap);
+                if (rec) timing = { required: true, parts: rec.parts, id: rec.id };
+            }
             const out = [];
             for (let i = 0; i < storedClips.length; i++) {
                 const stored = storedClips[i], cur = curClips[i];
                 if (!cur || !publicClip(cur) || !linkedToStream(cur, streamId)) continue;
-                const vod = curVods[i];
-                if (cur.vod_id != null && (!publicVod(vod) || !linkedToStream(vod, streamId))) continue;
+                const vod = vodMap.get(Number(cur.vod_id));
+                if (!publicVod(vod) || !linkedToStream(vod, streamId)) continue;
+                const startSec = streamStartSec(cur, stored, timing);
+                if (startSec == null || !Number.isFinite(startSec) || startSec < 0) continue;
                 const rawDuration = cur.duration_seconds != null ? cur.duration_seconds
                     : cur.duration != null ? cur.duration : stored.duration_seconds;
                 const thumb = hasOwn(cur, 'thumbnail_url')
@@ -200,12 +271,12 @@ async function dailyRecapReel(req, res) {
                     thumbnail_url: thumb,
                     duration_seconds: rawDuration,
                     view_count: clipViewCount(cur, stored),
-                    start_time: streamStartSec(cur, stored, recording),
+                    start_time: startSec,
                     visibility: 'public', is_public: 1, status: 'ready',
                 });
             }
             if (!out.length) return null;
-        const stream = {
+            const stream = {
                 ...(parsed.stream || {}),
                 id: streamId,
                 title: row.stream_title || (parsed.stream && parsed.stream.title) || 'Untitled stream',
@@ -213,7 +284,9 @@ async function dailyRecapReel(req, res) {
             };
             return { ...parsed, stream, clips: out };
         });
-        for (const r of await Promise.all(rowJobs)) if (r) recaps.push(r);
+        try {
+            for (const r of await Promise.all(rowJobs)) if (r) recaps.push(r);
+        } finally { readerMedia.close(); }
         const reel = dailyReel.buildDailyReel(recaps, bounds.day);
         res.set('Cache-Control', 'private, no-store');
         return res.json({ day: bounds.day, username: user.username, ...(verified ? { subject_id: verified } : {}), reel });

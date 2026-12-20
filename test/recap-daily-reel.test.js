@@ -49,6 +49,15 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
     assert.strictEqual(ur.clip_count, 11, '180 seconds is enforced without millisecond rounding');
     assert.strictEqual(ur.total_duration_seconds, 165.0044);
 
+    const subMicron = buildDailyReel([{ stream: stream(56, '2026-12-18T06:20:00Z'), clips: Array.from({ length: 12 }, (_, i) => ({ id: 260 + i, title: 's' + i, duration_seconds: 15.0000004, view_count: 100 - i })) }], '2026-12-18');
+    assert.strictEqual(subMicron.clip_count, 11, 'the raw 180s cap catches durations under one microsecond over');
+
+    const overlap = buildDailyReel([
+        { stream: stream(8, '2026-12-18T10:00:00Z'), clips: [{ id: 801, title: 'late', duration_seconds: 10, view_count: 5, start_time: 3600 }] },
+        { stream: stream(9, '2026-12-18T10:50:00Z'), clips: [{ id: 901, title: 'early', duration_seconds: 10, view_count: 4, start_time: 20 }] },
+    ], '2026-12-18');
+    assert.deepStrictEqual(overlap.clips.map((c) => c.clip_id), [901, 801], 'overlapping streams sort by actual UTC moment');
+
     const bareUtc = buildDailyReel([{ stream: stream(6, '2026-12-18 23:45:00'), clips: [{ id: 61, title: 'Late UTC', duration_seconds: 10, view_count: 1 }] }], '2026-12-18');
     assert.deepStrictEqual(bareUtc.clips.map((c) => c.clip_id), [61], 'bare database timestamps are UTC, not local time');
 
@@ -84,8 +93,21 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
         clips.set(id * 10 + 2, { id: id * 10 + 2, stream_id: id, vod_id: id + 9000, title: title + ' private', duration_seconds: 30, view_count: 99, thumbnail_url: null, start_time: 20, status: 'ready', visibility: vis === 'private' ? 'private' : 'public', is_public: vis === 'private' ? 0 : 1 });
         return id;
     };
-    media.getClip = async (cid) => clips.get(Number(cid)) || null;
-    media.getVod = async (vid) => vods.get(Number(vid)) || null;
+    const calls = [];
+    media.getClip = () => { throw new Error('detail clip read must not be called'); };
+    media.getVod = () => { throw new Error('detail vod read must not be called'); };
+    media.listClips = async (q = {}, opts = {}) => {
+        calls.push({ name: 'listClips', q, opts });
+        const list = [...clips.values()].filter((c) => (q.stream_id == null || Number(c.stream_id) === Number(q.stream_id))
+            && c.is_public !== 0 && c.visibility !== 'private');
+        return { clips: list };
+    };
+    media.listVods = async (q = {}, opts = {}) => {
+        calls.push({ name: 'listVods', q, opts });
+        const list = [...vods.values()].filter((v) => (q.stream_id == null || Number(v.stream_id) === Number(q.stream_id))
+            && v.is_public !== 0 && v.visibility !== 'private');
+        return { vods: list };
+    };
     const pub = await mk('Public day', '2026-12-18T10:00:00Z', 'public');
     const priv = await mk('Private day', '2026-12-18T11:00:00Z', 'private');
     await visibility.noteVodVisibility(pub, 'public');
@@ -103,6 +125,8 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
         assert.strictEqual(body.day, '2026-12-18');
         assert.deepStrictEqual(body.reel.clips.map((c) => c.clip_id), [pub * 10 + 1]);
         assert.strictEqual(body.reel.total_duration_seconds, 30);
+        assert.ok(calls.length >= 2 && calls.every((c) => c.opts && c.opts.headers && c.opts.headers['x-ov-fresh-read'] === '1' && c.opts.signal), 'reads are fresh read-only list reads with a shared abort signal');
+        assert.ok(calls.every((c) => c.name === 'listClips' || c.name === 'listVods'), 'no detail reads are made');
         const strict = await fetch(`${base}/api/recap/channel/by-subject/${subject}/daily/2026-12-18`);
         assert.strictEqual(strict.status, 200);
         assert.match(strict.headers.get('cache-control') || '', /no-store/);

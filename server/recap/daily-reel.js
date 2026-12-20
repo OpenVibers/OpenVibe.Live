@@ -54,6 +54,7 @@ function buildDailyReel(recaps, day) {
             if (!Number.isFinite(rawDuration) || rawDuration <= 0) continue;
             const durationUs = Math.round(rawDuration * 1000000);
             if (durationUs <= 0 || durationUs > MAX_SECONDS * 1000000) continue;
+            const source = sourceTimeOf(c);
             candidates.push({
                 clip_id: c.id,
                 stream_id: streamId,
@@ -64,31 +65,35 @@ function buildDailyReel(recaps, day) {
                 view_count: Math.max(0, Math.round(Number(c.view_count) || 0)),
                 started_at: stream.started_at || null,
                 _when: when,
-                _source: sourceTimeOf(c),
+                _source: source,
+                _at: when + source * 1000,
                 _ms: durationUs,
+                _raw: rawDuration,
             });
         }
     }
-    // Best clips first for selection; ties stay stable by stream time, source time then clip id.
-    candidates.sort((a, b) => b.view_count - a.view_count || a._when - b._when || a._source - b._source || String(a.clip_id).localeCompare(String(b.clip_id)));
+    // Best clips first for selection; ties stay stable by actual UTC moment then clip id.
+    candidates.sort((a, b) => b.view_count - a.view_count || a._at - b._at || String(a.clip_id).localeCompare(String(b.clip_id)));
     const picked = [], seen = new Set();
-    let totalUs = 0;
+    let totalUs = 0, totalRaw = 0;
     for (const c of candidates) {
         if (picked.length >= MAX_CLIPS) break;
         const key = String(c.clip_id);
         if (seen.has(key)) continue;
         if (totalUs + c._ms > MAX_SECONDS * 1000000) continue;
+        if (totalRaw + c._raw > MAX_SECONDS + 1e-9) continue;
         seen.add(key);
         totalUs += c._ms;
+        totalRaw += c._raw;
         picked.push(c);
     }
-    // The reel plays in stream-time and source-time order so a daily recap reads chronologically.
-    picked.sort((a, b) => a._when - b._when || a._source - b._source || String(a.clip_id).localeCompare(String(b.clip_id)));
+    // The reel plays in actual UTC moment order so overlapping streams and joined clips read chronologically.
+    picked.sort((a, b) => a._at - b._at || String(a.clip_id).localeCompare(String(b.clip_id)));
     return {
         day: bounds.day,
         clip_count: picked.length,
         total_duration_seconds: totalUs / 1000000,
-        clips: picked.map(({ _when, _source, _ms, ...c }) => c),
+        clips: picked.map(({ _when, _source, _at, _ms, _raw, ...c }) => c),
     };
 }
 
