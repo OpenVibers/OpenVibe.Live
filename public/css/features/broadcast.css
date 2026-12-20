@@ -2633,6 +2633,9 @@ body.bc-studio-on .bc-notes {
     left: max(12px, env(safe-area-inset-left, 0px)); right: max(12px, env(safe-area-inset-right, 0px));
     width: auto; max-width: 520px; margin: 0 auto; transform: none; text-align: left;
 }
+/* 12-20: the light chip sits at the left under the bar, clear of the Chat and Viewers tabs and the side controls; a wide
+   card (the offer to save the stream) still takes the middle */
+body.bc-studio-on .bc-notes:has(> .bc-light-note:only-child) { right: auto; margin: 0; max-width: min(72vw, 380px); align-items: flex-start; }
 body.bc-studio-on .bc-notes > .bc-light-note { animation-name: bcLightInTop; }
 @keyframes bcLightInTop { from { opacity: 0; transform: translateY(calc(-6px * var(--ov-move, 1))); } }
 body.bc-studio-on.bc-studio-chat-off #bc-chat-sidebar { display: none !important; }

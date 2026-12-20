@@ -2591,6 +2591,8 @@ function _watchBroadcastLight(ss) {
             // A frame from the camera said fine a moment ago: the watch is not asked again for a minute (12-15: stream 3364
             // checked and dropped the same "dark" every 5-10 s for an hour).
             if ((state === 'black' || state === 'dark') && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
+            // 12-20: a dark note that went away is not said again for 10 minutes (a night walk flipped it every 20-100 s)
+            if (state === 'dark' && Date.now() < (ss._lightQuietUntil || 0)) state = 'ok';
             // Black or dark is checked against a frame taken from the camera itself before anyone is told (12-14: five of
             // the owner's streams said "only black" a few minutes in while his studio showed the picture). The watch reads
             // its own unseen video element, and an element that has no frame to give reads as black.
@@ -2598,7 +2600,8 @@ function _watchBroadcastLight(ss) {
                 const seen = await _bcCameraLuma(track);
                 if (ss._lightTrack !== track) return;   // the camera changed meanwhile: the new watch speaks
                 // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
-                if (seen == null && typeof ImageCapture !== 'undefined') return;
+                // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give)
+                if (seen == null) return;
                 if (seen != null && _bcLightOf(seen) === 'ok') {
                     _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
                     ss._lightOkUntil = Date.now() + 60000;
@@ -2616,6 +2619,7 @@ function _watchBroadcastLight(ss) {
             const screen = _bcLightIsScreen(track);
             const changed = state !== ss._lightState;
             if (changed) {
+                if (ss._lightState === 'dark' && state === 'ok') ss._lightQuietUntil = now + 600000;
                 ss._lightState = state;
                 if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
             } else if (now - (ss._lightSentAt || 0) < 15000) return;
@@ -2651,21 +2655,21 @@ async function _bcCameraLuma(track) {
         const grab = new ImageCapture(track).grabFrame();
         const bmp = await Promise.race([grab, new Promise((r) => setTimeout(() => r(null), 1500))]);
         if (!bmp || !bmp.width) return null;
-        const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+        const c = document.createElement('canvas'); c.width = 64; c.height = 36;
         const g = c.getContext('2d', { willReadFrequently: true });
-        g.drawImage(bmp, 0, 0, 32, 18);
+        g.drawImage(bmp, 0, 0, 64, 36);
         try { bmp.close(); } catch { /* */ }
-        return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
+        return _bcLumaStats(g.getImageData(0, 0, 64, 36).data);
     } catch { return null; }
 }
 /** Read pixels from the same already-decoded frame used for the readiness check. */
 function _bcVideoLuma(video) {
     if (!_bcProbeHasFrame(video)) return null;
     try {
-        const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+        const c = document.createElement('canvas'); c.width = 64; c.height = 36;
         const g = c.getContext('2d', { willReadFrequently: true });
-        g.drawImage(video, 0, 0, 32, 18);
-        return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
+        g.drawImage(video, 0, 0, 64, 36);
+        return _bcLumaStats(g.getImageData(0, 0, 64, 36).data);
     } catch { return null; }
 }
 
@@ -2677,7 +2681,7 @@ function _bcLumaStats(px) {
     const mean = v.reduce((a, b) => a + b, 0) / v.length;
     v.sort((a, b) => a - b);
     const at = (q) => v[Math.min(v.length - 1, Math.floor(q * v.length))];
-    return { mean, p90: at(0.9), p95: at(0.95) };
+    return { mean, p90: at(0.9), p95: at(0.95), p99: at(0.99) };
 }
 /**
  * Black, very dark or fine (the same rule as OVCapture.light, openvibe-shared 4.441.0). 12-15, the owner on Go Live: "dark
@@ -2687,11 +2691,18 @@ function _bcLumaStats(px) {
  * whose brightest twentieth is still under 12 (a covered lens); very dark is an average under 20 whose brightest
  * twentieth is under 36 too: nothing in it, not even a face, is lit enough to see. A plain number is an average only.
  */
+// 12-20 (the owner, on "Your camera shows only black" over his dim but visible face, and "very dark" over a lit street at
+// night: "the black detection is bad and in the way … same with dark detection in general"). His studio's own readings
+// that evening (cam ev=light, production): "black" at an average of 7 with the brightest tenth at 10 while his face showed;
+// "dark" at averages 9-18 (brightest tenth 14-30), flipping dark/ok every 20-100 s through a whole night walk. So: black
+// is a covered lens or a dead camera (average under 4 and even the brightest hundredth under 8: a light anywhere in the
+// picture is not black), and very dark is a picture with almost nothing in it (average under 6, the brightest twentieth
+// under 12). A dim room, a face lit by a phone, a street at night: fine.
 function _bcLightOf(v) {
-    const s = typeof v === 'number' ? { mean: v, p90: null, p95: null } : (v || {});
+    const s = typeof v === 'number' ? { mean: v, p95: null, p99: null } : (v || {});
     if (!Number.isFinite(s.mean)) return 'ok';
-    if (s.p95 != null ? s.p95 < 12 : s.mean < 6) return 'black';
-    if (s.mean < 20 && (s.p95 == null || s.p95 < 36)) return 'dark';
+    if (s.mean < 4 && (s.p99 == null || s.p99 < 8)) return 'black';
+    if (s.mean < 6 && (s.p95 == null || s.p95 < 12)) return 'dark';
     return 'ok';
 }
 
@@ -2750,9 +2761,18 @@ function _bcNotes(make) {
 }
 function _bcNotesTidy() { const box = _bcNotes(false); if (box && !box.children.length) box.remove(); }
 
+// 12-20 (the owner: "in the way … the interfaces need to be better thought out and not conflict with each other"): the
+// note was a wide banner across the top of the picture, under the Chat and Viewers tabs. Now it is a small chip at the
+// left under the studio's bar: it opens with its one-line tip when it first appears, folds to the chip after 6 s, opens
+// again on a tap, and × puts it away (dark: for the rest of this stream; black: for 2 minutes).
+const _bcLightPutAway = new Map();   // `${streamId}:${state}` -> until (ms)
 function _showBroadcastLightNote(state, screen) {
     let note = document.getElementById('bc-light-note');
-    if (state !== 'black' && state !== 'dark') { if (note) { note.remove(); _bcNotesTidy(); } return; }
+    const away = `${broadcastState.activeStreamId}:${state}`;
+    if ((state !== 'black' && state !== 'dark') || (_bcLightPutAway.get(away) || 0) > Date.now()) {
+        if (note) { clearTimeout(note._fold); note.remove(); _bcNotesTidy(); }
+        return;
+    }
     if (!note) {
         const box = _bcNotes(true);
         if (!box) return;
@@ -2760,20 +2780,43 @@ function _showBroadcastLightNote(state, screen) {
         note.id = 'bc-light-note';
         note.className = 'bc-light-note';
         note.setAttribute('role', 'status');
-        const icon = document.createElement('i'); icon.setAttribute('aria-hidden', 'true');
-        const words = document.createElement('span');
-        note.append(icon, words);
         box.prepend(note);
+        const chip = document.createElement('button');
+        chip.type = 'button'; chip.className = 'bc-light-chip';
+        const icon = document.createElement('i'); icon.setAttribute('aria-hidden', 'true');
+        const short = document.createElement('b'); short.className = 'bc-light-short';
+        chip.append(icon, short);
+        const more = document.createElement('span'); more.className = 'bc-light-more'; more.id = 'bc-light-more';
+        chip.setAttribute('aria-controls', 'bc-light-more');
+        const close = document.createElement('button');
+        close.type = 'button'; close.className = 'bc-light-x'; close.setAttribute('aria-label', 'Put this note away');
+        close.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+        chip.addEventListener('click', () => _bcLightOpen(note, !note.classList.contains('is-open')));
+        close.addEventListener('click', () => {
+            const st = note.dataset.state;
+            _bcLightPutAway.set(`${broadcastState.activeStreamId}:${st}`, Date.now() + (st === 'black' ? 120000 : 6 * 3600000));
+            clearTimeout(note._fold); note.remove(); _bcNotesTidy();
+        });
+        note.append(chip, close, more);
     }
+    const was = note.dataset.state;
     note.dataset.state = state;
-    note.querySelector('i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
-    note.querySelector('span').textContent = state === 'black'
-        ? (screen
-            ? 'Your screen share shows only black: viewers see nothing. Is the window you share dark, minimized or on another screen?'
-            : 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.')
-        : (screen
-            ? 'Your screen share is very dark: viewers can hardly see it. Brighten the window you share.'
-            : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.');
+    note.querySelector('.bc-light-chip i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
+    note.querySelector('.bc-light-short').textContent = state === 'black'
+        ? (screen ? 'Screen share looks black' : 'Camera looks black')
+        : 'Very dark picture';
+    note.querySelector('.bc-light-more').textContent = state === 'black'
+        ? (screen ? 'Viewers see nothing. Is the window you share dark, minimized or on another screen?'
+            : 'Viewers see nothing. Is the lens covered or the light off? Try another camera.')
+        : (screen ? 'Viewers can hardly see it. Brighten the window you share.' : 'Viewers can hardly see you. A light or a window helps.');
+    if (was !== state) _bcLightOpen(note, true, 6000);
+}
+function _bcLightOpen(note, open, foldAfter = 8000) {
+    clearTimeout(note._fold);
+    note.classList.toggle('is-open', open);
+    const chip = note.querySelector('.bc-light-chip');
+    if (chip) chip.setAttribute('aria-expanded', String(open));
+    if (open) note._fold = setTimeout(() => _bcLightOpen(note, false), foldAfter);
 }
 
 /*

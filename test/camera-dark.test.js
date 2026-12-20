@@ -117,7 +117,20 @@ const fakePage = (containerId) => {
             appendChild(kid) { kid.parent = el; el.children.push(kid); return kid; },
             prepend(kid) { kid.parent = el; el.children.unshift(kid); },
             remove() { if (el.parent) { const i = el.parent.children.indexOf(el); if (i >= 0) el.parent.children.splice(i, 1); el.parent = null; } if (id) byId.delete(id); },
-            querySelector(sel) { return el.children.find((k) => k.tag === sel) || null; },
+            // 12-20: the studio's chip looks its parts up by class (".bc-light-chip i"): a class, then a tag inside it
+            querySelector(sel) {
+                const all = (n) => n.children.flatMap((k) => [k, ...all(k)]);
+                const [first, inner] = sel.split(' ');
+                const hit = all(el).find((k) => (first.startsWith('.') ? k.className.split(' ').includes(first.slice(1)) : k.tag === first)) || null;
+                return inner && hit ? (all(hit).find((k) => k.tag === inner) || null) : hit;
+            },
+            classList: {
+                contains: (c) => el.className.split(' ').includes(c),
+                toggle: (c, on) => { const has = el.className.split(' ').includes(c); const want = on === undefined ? !has : !!on; if (want && !has) el.className = (el.className + ' ' + c).trim(); if (!want && has) el.className = el.className.split(' ').filter((x) => x !== c).join(' '); return want; },
+            },
+            listeners: {},
+            addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
+            title: '', innerHTML: '', type: '',
         };
         return el;
     };
@@ -132,6 +145,8 @@ const fakePage = (containerId) => {
     const page = fakePage('video-container');
     const ctx = { document: page.document, console };
     vm.createContext(ctx);
+    // 12-20 (the owner: "the black detection is bad and in the way"): a short pill; the whole sentence is its label
+    const full = () => { const n = page.byId.get('camera-dark-note'); return n ? n.attrs['aria-label'] : null; };
     vm.runInContext(`${fnOf(player, '_showCameraDarkNote')}\n${fnOf(player, '_hideCameraDarkNote')}\nthis.show = _showCameraDarkNote; this.hide = _hideCameraDarkNote;`, ctx);
     const words = () => { const n = page.byId.get('camera-dark-note'); return n ? n.querySelector('span').textContent : null; };
     ctx.show(false);
@@ -139,33 +154,50 @@ const fakePage = (containerId) => {
     assert.ok(note, 'the viewer gets a note');
     assert.strictEqual(note.attrs.role, 'status');
     assert.ok(note.className.includes('camera-dark-note'));
-    assert.strictEqual(words(), 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.');
+    assert.strictEqual(words(), 'Camera is black · sound on');
+    assert.strictEqual(full(), 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.');
     ctx.show(true);
     assert.strictEqual(page.container.children.length, 1, 'still one note');
-    assert.strictEqual(words(), 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.', 'a screen share is named as one');
+    assert.strictEqual(words(), 'Screen share is black · sound on', 'a screen share is named as one');
+    assert.strictEqual(full(), 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.');
     ctx.hide();
     assert.strictEqual(words(), null, 'and it goes when the picture is back');
     ctx.show();
-    assert.ok(/camera shows only black/.test(words()), 'a server that sends no field: the camera words, as before');
+    assert.ok(/camera shows only black/.test(full()) && /^Camera/.test(words()), 'a server that sends no field: the camera words, as before');
 }
 
 {
     // The studio's own note over its preview.
     const page = fakePage('bc-notes-holder');
     page.document.querySelector = (sel) => (sel === '.bc-video-container' ? page.container : null);
-    const ctx = { document: page.document, console };
+    const timers = [];
+    const ctx = { document: page.document, console, broadcastState: { activeStreamId: 7 }, Map, Date,
+        setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {} };
     vm.createContext(ctx);
-    vm.runInContext(`${fnOf(studio, '_bcNotes')}\n${fnOf(studio, '_bcNotesTidy')}\n${fnOf(studio, '_showBroadcastLightNote')}\nthis.note = _showBroadcastLightNote;`, ctx);
-    const words = () => { const n = page.byId.get('bc-light-note'); return n ? n.querySelector('span').textContent : null; };
+    vm.runInContext(`${fnOf(studio, '_bcNotes')}\n${fnOf(studio, '_bcNotesTidy')}\nconst _bcLightPutAway = new Map();\n${fnOf(studio, '_showBroadcastLightNote')}\n${fnOf(studio, '_bcLightOpen')}\nthis.note = _showBroadcastLightNote;`, ctx);
+    // 12-20: a compact chip (short words, the tip under them while open, x to put it away)
+    const part = (cls) => { const n = page.byId.get('bc-light-note'); const p = n && n.querySelector(cls); return p ? p.textContent : null; };
+    const words = () => (page.byId.get('bc-light-note') ? `${part('.bc-light-short')} ${part('.bc-light-more')}` : null);
     ctx.note('black', false);
-    assert.ok(/^Your camera shows only black: viewers see nothing\./.test(words()), 'the camera words, as before');
+    assert.ok(/^Camera looks black Viewers see nothing\./.test(words()), 'the camera words, short');
+    const shown = page.byId.get('bc-light-note');
+    assert.ok(shown.classList.contains('is-open'), 'it opens with its tip when it first appears');
+    assert.ok(timers.some((t) => t.ms === 6000), 'and folds to the chip after 6 s');
     ctx.note('black', true);
-    assert.ok(/^Your screen share shows only black: viewers see nothing\./.test(words()), 'a screen share is named as one');
+    assert.ok(/^Screen share looks black Viewers see nothing\./.test(words()), 'a screen share is named as one');
     assert.strictEqual(page.byId.get('bc-light-note').dataset.state, 'black');
     ctx.note('dark', true);
-    assert.ok(/^Your screen share is very dark/.test(words()));
+    assert.ok(/^Very dark picture .*window you share/.test(words()));
     ctx.note('dark', false);
-    assert.ok(/^Your picture is very dark/.test(words()));
+    assert.ok(/^Very dark picture Viewers can hardly see you\./.test(words()));
+    // x puts a dark note away for the rest of the stream: a later dark reading says nothing
+    const x = page.byId.get('bc-light-note').querySelector('.bc-light-x');
+    x.listeners.click[0]();
+    assert.strictEqual(page.byId.get('bc-light-note') || null, null, 'x puts it away');
+    ctx.note('dark', false);
+    assert.strictEqual(page.byId.get('bc-light-note') || null, null, 'and a dark picture is not said again this stream');
+    ctx.note('black', false);
+    assert.ok(/^Camera looks black/.test(words()), 'black still is (a different thing)');
     ctx.note('ok', true);
     assert.strictEqual(words(), null, 'ok takes it away');
     assert.strictEqual(page.byId.get('bc-notes'), undefined, 'and the empty stack goes');

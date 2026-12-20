@@ -76,7 +76,8 @@ const tick = async (camAdvance, encoded) => { now += 1000; if (camAdvance) track
 
     // ── "Black" only from the live camera, checked against a real frame ──
     assert.ok(bjs.includes("if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) {"), 'a watch that outlived a switch says nothing');
-    assert.ok(bjs.includes("if (seen == null && typeof ImageCapture !== 'undefined') return;"), 'an unknown is never black where a frame can be taken');
+    // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give)
+    assert.ok(bjs.includes("if (seen == null) return;"), 'an unknown is never black or dark');
     assert.ok(/const seen = await _bcCameraLuma\(track\);/.test(bjs) && /_bcLightOf\(seen\) === 'ok'/.test(bjs), 'black is checked against a frame from the camera');
     assert.ok(/_stopBroadcastLight\(ss\);[^\n]*\n\s*videoTrack\.stop\(\);/.test(bjs), 'a switch stops the light watch before it stops the camera');
     assert.ok(/const seen = await _bcCameraLuma\(track\);/.test(ws), 'the Go live preview checks its black the same way');

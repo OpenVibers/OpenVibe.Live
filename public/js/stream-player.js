@@ -811,17 +811,21 @@ function _showCameraPausedNote() {
  * their player. `screen` is what the server says the picture is; a note that is already up takes the new words.
  */
 function _showCameraDarkNote(screen) {
-    const text = screen
+    // 12-20 (the owner: "the black detection is bad and in the way"): a short pill at the foot of the picture; the whole
+    // sentence is its title and what a screen reader hears
+    const text = screen ? 'Screen share is black · sound on' : 'Camera is black · sound on';
+    const full = screen
         ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
         : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
     const shown = document.getElementById('camera-dark-note');
-    if (shown) { shown.querySelector('span').textContent = text; return; }
+    if (shown) { shown.querySelector('span').textContent = text; shown.title = full; shown.setAttribute('aria-label', full); return; }
     const container = document.getElementById('video-container');
     if (!container) return;
     const el = document.createElement('div');
     el.id = 'camera-dark-note';
     el.className = 'camera-paused-note camera-dark-note';
     el.setAttribute('role', 'status');
+    el.title = full; el.setAttribute('aria-label', full);
     const icon = document.createElement('i');
     icon.className = 'fa-solid fa-eye-slash';
     icon.setAttribute('aria-hidden', 'true');

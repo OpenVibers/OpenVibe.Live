@@ -10068,3 +10068,10 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
     transform: none !important;
   }
 }
+
+/* 12-20 (the owner: "the black detection is bad and in the way"): the viewers' black note is a small pill at the foot of
+   the picture, above the controls, not a card over the middle of it */
+.camera-paused-note.camera-dark-note { top: auto; bottom: 62px; left: 12px; transform: none; max-width: calc(100% - 24px);
+    padding: 6px 12px; gap: 7px; border-radius: 999px; font-size: 0.78rem; white-space: nowrap; animation-name: camDarkIn; }
+.camera-paused-note ~ .camera-dark-note { top: auto; }
+@keyframes camDarkIn { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } }
