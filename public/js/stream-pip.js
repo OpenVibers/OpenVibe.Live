@@ -200,7 +200,7 @@
                     ? `<a href="${escapeHtml(href)}" onclick="return handleLinkClick(event, '${escapeHtml(href)}')">${escapeHtml(label)}</a>` : escapeHtml(label)}</span>
                 <span class="ov-pip-actions">
                     <button type="button" class="is-extra" data-act="listen" aria-pressed="false" title="Listen to ${escapeHtml(label)} instead of the stream" aria-label="Listen to ${escapeHtml(label)} instead of the stream"><i class="fa-solid fa-headphones"></i></button>
-                    ${typeof document !== 'undefined' && document.pictureInPictureEnabled ? `<button type="button" class="is-extra" data-act="popout" title="Out of the browser: ${escapeHtml(label)} in its own window on top of everything" aria-label="Pop ${escapeHtml(label)} out of the browser"><i class="fa-solid fa-up-right-from-square"></i></button>` : ''}
+                    ${(() => { const native = typeof document !== 'undefined' && document.pictureInPictureEnabled; return `<button type="button" class="is-extra" data-act="popout" title="${native ? `Out of the browser: ${escapeHtml(label)} in its own window on top of everything` : `Open ${escapeHtml(label)} in its own small window`}" aria-label="${native ? `Pop ${escapeHtml(label)} out of the browser` : `Open ${escapeHtml(label)} in a small player window`}"><i class="fa-solid fa-up-right-from-square"></i></button>`; })()}
                     <button type="button" data-act="mute"></button>
                     <button type="button" data-act="reset" title="Back to where the streamer put it" aria-label="Back to where the streamer put it"><i class="fa-solid fa-rotate-left"></i></button>
                     <button type="button" data-act="tuck" title="Tuck ${escapeHtml(label)} to the side" aria-label="Tuck ${escapeHtml(label)} to the side"><i class="fa-solid fa-angles-right"></i></button>
@@ -285,7 +285,7 @@
             const k = e.key;
             if (k === 'm' || k === 'M') { e.preventDefault(); act(o, 'mute'); }
             else if (k === 'l' || k === 'L') { e.preventDefault(); act(o, 'listen'); }
-            else if ((k === 'p' || k === 'P') && document.pictureInPictureEnabled) { e.preventDefault(); act(o, 'popout'); }
+            else if (k === 'p' || k === 'P') { e.preventDefault(); act(o, 'popout'); }
         });
     }
 
@@ -304,9 +304,12 @@
         }
         if (what === 'popout') {
             // The browser's own picture-in-picture: a window on top of everything, even outside the browser.
+            // Where the browser has none (Firefox), our own small player window does the same job (M7-PIP part 3).
             const v = o.el.querySelector('.ov-pip-video');
-            if (document.pictureInPictureElement === v) document.exitPictureInPicture().catch(() => {});
-            else if (v && document.pictureInPictureEnabled) v.requestPictureInPicture().catch((e) => console.warn('[PiP] pop out refused:', e.message));
+            if (document.pictureInPictureEnabled) {
+                if (document.pictureInPictureElement === v) document.exitPictureInPicture().catch(() => {});
+                else if (v) v.requestPictureInPicture().catch((e) => console.warn('[PiP] pop out refused:', e.message));
+            } else popWindow(o);
             return;
         }
         if (!o.float) return;
@@ -323,6 +326,44 @@
             o.float.set({ muted }, { save: true });
             o.geom = o.float.geom();
         }
+    }
+
+    /** True while this PIP's fallback pop-out window (below) is open: its session is stepped aside. */
+    const popOpen = (o) => !!(o.popWin && !o.popWin.closed);
+
+    /**
+     * Pop out where the browser has no picture-in-picture (M7-PIP part 3, the Firefox owner's ask): the
+     * stream's own small player window (/embed/<username>, about 480x270, opened from the click). While it
+     * is open the in-page box steps aside exactly as under the browser's own pop-out (wirePopout's is-popped)
+     * and its session is torn down, so the stream is never received twice; closing the window brings the box
+     * back where it was and reconnects it. A second pop-out asks the open window to come forward.
+     */
+    function popWindow(o) {
+        if (popOpen(o)) { try { o.popWin.focus(); } catch { /* */ } return; }
+        const user = o.pip.username;
+        if (!user || !o.el) return;
+        const win = window.open(`/embed/${encodeURIComponent(user)}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
+        if (!win) { console.warn('[PiP] pop-out window was blocked'); return; }
+        o.popWin = win;
+        teardown(o);
+        o.el.classList.add('is-popped');
+        const btn = o.el.querySelector('[data-act="popout"]');
+        if (btn) btn.setAttribute('aria-pressed', 'true');
+        clearInterval(o.popTimer);
+        o.popTimer = setInterval(() => {
+            if (o.popWin && !o.popWin.closed) return;
+            clearInterval(o.popTimer); o.popTimer = null; o.popWin = null;
+            if (o.closed || !alive(o) || !o.el) return;
+            o.el.classList.remove('is-popped');
+            if (btn) btn.setAttribute('aria-pressed', 'false');
+            if (!reduced()) {
+                o.el.classList.remove('is-entering');
+                void o.el.offsetWidth;
+                o.el.classList.add('is-entering');
+                setTimeout(() => o.el && o.el.classList.remove('is-entering'), 420);
+            }
+            connect(o);
+        }, 500);
     }
 
     /** The stream's own video under the PIPs (the player's, not a PIP's). */
@@ -448,6 +489,7 @@
     function dropped(o) {
         if (o.closed) return;
         setState(o, 'offline');
+        if (popOpen(o)) return;   // stepped aside into its pop-out window; closing it reconnects (popWindow)
         if (o.retryTimer) return;
         const delay = BACKOFF[Math.min(o.tries || 0, BACKOFF.length - 1)];
         o.tries = (o.tries || 0) + 1;
@@ -466,6 +508,7 @@
         o.watch = setInterval(() => {
             if (o.closed) { clearInterval(o.watch); return; }
             if (document.hidden) return;
+            if (popOpen(o)) return;   // in its pop-out window: no stall/retry reconnect behind its back
             if (o.retryLater) { o.retryLater = false; connect(o); return; }
             const idle = performance.now() - Math.max(o.lastFrame || 0, o.started || 0);
             if (o.state === 'live' && idle > STALL_MS) setState(o, 'waiting');
@@ -478,6 +521,8 @@
         try { if (document.pictureInPictureElement && o.el && o.el.contains(document.pictureInPictureElement)) document.exitPictureInPicture().catch(() => {}); } catch { /* */ }
         o.closed = true;
         if (o.float) { try { o.float.destroy(); } catch { /* */ } o.float = null; }
+        clearInterval(o.popTimer); o.popTimer = null;
+        try { o.popWin?.close(); } catch { /* */ } o.popWin = null;
         clearInterval(o.watch);
         clearTimeout(o.retryTimer);
         clearTimeout(o.landTimer);
