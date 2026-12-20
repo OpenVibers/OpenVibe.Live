@@ -77,10 +77,12 @@
         const start = all.length ? Math.min(all[0].at, recordingStart) : recordingStart;
         // The bar ends at the live edge, and never before the newest playable moment.
         const live = Math.max(dvrEnd, num(o.liveEdge) || 0);
-        const total = Math.max(1e-6, live - start);
+        // Paint: display total; decisions: raw.
+        const de = num(o.displayEdge);
+        const total = Math.max(1e-6, (de == null ? live : Math.max(dvrEnd, de)) - start);
 
         const fraction = (streamSec) => clamp(((num(streamSec) || 0) - start) / total, 0, 1);
-        const streamSec = (f) => start + clamp(num(f) || 0, 0, 1) * total;
+        const streamSec = (f) => start + clamp(num(f) || 0, 0, 1) * Math.max(1e-6, live - start);
         const at = (part, local) => {
             const p = part && typeof part === 'object' ? all.find((x) => samePart(x.ref, part)) : (part >= 0 ? parts[part] : null);
             return (p ? p.at : recordingStart) + (num(local) || 0);
@@ -180,35 +182,24 @@
         } catch { return null; }
     }
 
-    /**
-     * A live edge that does not jump (12-20, the owner's phone note: the rewound seek thumb jumped by itself
-     * with no touch): polls re-anchor the edge every 20 s, and each correction used to move the bar's total
-     * under the thumb. The tracked edge advances with the wall clock between reads, never goes backward, and
-     * slews a forward correction in by at most 1 s per read beyond that growth — so a thumb paused mid-stream
-     * is still, except for the bar's real growth, and never jumps. One adoption is instant: the first
-     * server-clock candidate after elapsed-clock reads (the history's first answer, before anyone is rewound
-     * against the estimate). `key` scopes the tracker to one stream session; a new key re-anchors.
-     */
+    // Display edge (#1623): slews ≤1s per new poll sample only, never on a bare read; raw decides.
     function edgeTracker() {
-        let smooth = null; let atMs = null; let key = null; let server = false;
-        return function edge(candidate, nowMs, opts) {
-            const o = opts || {};
-            const cand = num(candidate); const now = num(nowMs);
-            if (cand == null || now == null) return smooth != null ? smooth : (cand || 0);
-            const k = o.key != null ? String(o.key) : '';
-            if (smooth == null || k !== key) { smooth = cand; atMs = now; key = k; server = !!o.server; return smooth; }
-            const dt = Math.max(0, (now - atMs) / 1000);
-            atMs = now;
-            if (o.server && !server) { smooth = cand; server = true; return smooth; }
-            const expect = smooth + dt;
-            const diff = cand - expect;
-            // A correction beyond a minute is a session/clock reset, not poll jitter: adopt it at once.
-            // Smaller corrections slew in at most 1 s per read beyond the wall-clock growth, either way,
-            // so the bar's total never jumps under the thumb.
-            if (Math.abs(diff) > 60) { smooth = cand; return smooth; }
-            const slew = Math.max(1, dt);
-            smooth = expect + Math.max(-slew, Math.min(diff, slew));
-            return smooth;
+        let s = null; let raw = 0; let key = null; let srv = false; let samp = '';
+        return (candidate, o) => {
+            const oo = o || {};
+            const c = num(candidate);
+            if (c == null) return { raw, smooth: s != null ? s : raw };
+            const k = oo.key != null ? String(oo.key) : '';
+            const smp = oo.sample || '';
+            if (s == null || k !== key) { s = c; raw = c; key = k; srv = !!oo.server; samp = smp; }
+            else {
+                raw = c;
+                if (oo.server && !srv) { s = c; srv = true; }
+                else if (!oo.server) s = c;
+                else if (smp !== samp) { const d = c - s; s = Math.abs(d) > 60 ? c : (d > 0 ? s + Math.min(d, 1) : s); }
+                samp = smp;
+            }
+            return { raw, smooth: s };
         };
     }
 

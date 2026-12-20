@@ -224,43 +224,48 @@ assert.strictEqual(T.playlist(text + '#EXT-X-ENDLIST\n').ended, true);
 assert.deepStrictEqual(T.playlist(''), { total: 0, segments: 0, ended: false });
 assert.deepStrictEqual(T.playlist('#EXTINF:abc,\nx.m4s\n#EXTINF:,\ny.m4s\n#EXTINF:-2,\nz.m4s\n'), { total: 0, segments: 0, ended: false });
 
-// ── The live edge does not jump (12-20, the owner's phone note): polls re-anchor, the tracker slews ──
+// ── The display edge does not jump (12-20, the owner's phone note; review #1623): polls re-anchor,
+// the smoothed edge slews only on a new sample, reads never advance it, and the raw edge — the one every
+// decision reads — is never smoothed at all.
 {
     const edge = T.edgeTracker();
     const key = '3:3413';
-    assert.strictEqual(edge(600, 0, { key, server: true }), 600);
-    let prev = 600;
-    let anchor = 600; let anchorAt = 0;
-    for (let t = 1; t <= 60; t++) {
-        if (t === 20) { anchor = 612; anchorAt = t * 1000; }              // poll re-anchors 8 s backward
-        if (t === 40) { anchor = 665; anchorAt = t * 1000; }              // poll re-anchors 25 s forward
-        const cand = anchor + (t * 1000 - anchorAt) / 1000;
-        const e = edge(cand, t * 1000, { key, server: true });
-        assert.ok(e >= prev, `edge never goes backward (t=${t}: ${prev} -> ${e})`);
-        assert.ok(e - prev <= 2.001, `no read jumps the edge by more than growth + slew (t=${t}: +${e - prev})`);
-        prev = e;
+    assert.deepStrictEqual(edge(600, { key, server: true, sample: '0' }), { raw: 600, smooth: 600 });
+    // Repeated reads on the same sample: raw follows the candidate, smooth does not move.
+    for (let t = 1; t <= 19; t++) {
+        const r = edge(600 + t, { key, server: true, sample: '0' });
+        assert.strictEqual(r.raw, 600 + t);
+        assert.strictEqual(r.smooth, 600, `same-sample read ${t} must not advance the display edge`);
     }
-    assert.ok(prev >= 660 - 25, 'edge keeps real time after the forward correction slew');
-    // A paused thumb over the same minute: its fraction moves only by the bar's real growth, in 1 s steps.
-    const edge2 = T.edgeTracker();
-    let a2 = 600; let a2At = 0; let fPrev = null; let fMaxStep = 0;
-    edge2(600, 0, { key, server: true });
-    for (let t = 1; t <= 60; t++) {
-        if (t === 20) { a2 = 612; a2At = t * 1000; }
-        if (t === 40) { a2 = 665; a2At = t * 1000; }
-        const e = edge2(a2 + (t * 1000 - a2At) / 1000, t * 1000, { key, server: true });
-        const f = T.model({ parts: [], recordingStart: 0, recorded: 600, liveEdge: e }).fraction(300);
-        if (fPrev != null) fMaxStep = Math.max(fMaxStep, Math.abs(f - fPrev));
-        fPrev = f;
-    }
-    assert.ok(fMaxStep <= 2.01 / 600, `paused thumb never jumps (max 1 s step ${fMaxStep})`);
-    // One-time upgrade to the server clock; after that, never backward. A new session re-anchors.
+    // Poll at t=20 re-anchors: raw candidate drops below its growth (612 < 620), smooth slews at most
+    // 1 s toward it and never runs backward past the candidate.
+    let r = edge(612, { key, server: true, sample: '20000' });
+    assert.strictEqual(r.raw, 612);
+    assert.strictEqual(r.smooth, 601, 'one new sample slews at most 1 s');
+    // Poll at t=40 re-anchors forward: again at most 1 s, and a same-sample re-read does not slew further.
+    r = edge(640, { key, server: true, sample: '40000' });
+    assert.strictEqual(r.raw, 640);
+    assert.strictEqual(r.smooth, 602);
+    r = edge(655, { key, server: true, sample: '40000' });
+    assert.strictEqual(r.smooth, 602, 'same sample again: no further slew');
+    // A >60 s correction is a reset: adopted at once. Then a new session re-anchors.
+    r = edge(900, { key, server: true, sample: '50000' });
+    assert.strictEqual(r.smooth, 900);
+    assert.strictEqual(edge(5, { key: 'other', server: true, sample: 'x' }).smooth, 5, 'a new session re-anchors');
+    // Paused thumb: fraction (display total) is still between samples; streamSec (seek) stays raw.
+    const m = T.model({ parts: [], recordingStart: 0, recorded: 600, liveEdge: 605, displayEdge: 601 });
+    assert.strictEqual(m.live, 605, 'model live edge is the raw one');
+    assert.strictEqual(m.streamSec(1), 605, 'seek mapping uses the raw total, not the display total');
+    assert.strictEqual(m.fraction(300), 300 / 601, 'bar paint rides the display total');
+    assert.strictEqual(m.resolve(605).toLive, true, 'go-live classification reads the raw edge (gap 5s <= slack)');
+    assert.strictEqual(m.gap, 5);
+    // One-time upgrade to the server clock; after that, never backward. Elapsed reads track raw.
     const edge3 = T.edgeTracker();
-    assert.strictEqual(edge3(100, 0, { key: 'k' }), 100);
-    assert.strictEqual(edge3(101, 1000, { key: 'k' }), 101);
-    assert.strictEqual(edge3(90, 2000, { key: 'k', server: true }), 90, 'first server candidate adopted once');
-    assert.strictEqual(edge3(85, 3000, { key: 'k', server: true }), 90, 'after that, never backward: the edge holds');
-    assert.strictEqual(edge3(5, 4000, { key: 'other', server: true }), 5, 'a new session re-anchors');
+    assert.strictEqual(edge3(100, { key: 'k' }).smooth, 100);
+    assert.strictEqual(edge3(101, { key: 'k' }).smooth, 101, 'elapsed-clock reads track raw');
+    assert.strictEqual(edge3(90, { key: 'k', server: true, sample: 'a' }).smooth, 90, 'first server candidate adopted once');
+    assert.strictEqual(edge3(85, { key: 'k', server: true, sample: 'b' }).smooth, 90, 'after that, never backward: the display edge holds');
+    assert.strictEqual(edge3(85, { key: 'k', server: true, sample: 'b' }).raw, 85, 'but the raw edge is the truth for decisions');
 }
 
 console.log('dvr time: the bar shows what can be watched, a part with nothing to play stays on it, the part not in the recording is not landable, a seek lands where it was aimed — all checks passed');
