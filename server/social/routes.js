@@ -31,7 +31,15 @@ router.get('/preview/:username/:index', async (req, res) => {
         const link = Number.isInteger(i) && i >= 0 ? links[i] : null;
         if (!link) return res.status(404).json({ error: 'No such link' });
         if (link.preview === false) return res.json({ kind: link.kind, url: link.url, items: [], disabled: true });
-        const p = await preview(link);
+        let p = await preview(link);
+        // 12-20 (the owner, on the Kick card that said LIVE but showed only its bio: "improve w/ thumb from kick"):
+        // Kick (and at times Twitch) answers live with no thumbnail for a restream it has not snapshotted yet. When the
+        // same person is live here, the picture is ours: the channel's live thumbnail, the same stream (through forPage
+        // like every other picture).
+        if (p && p.live && p.live.live && !p.live.thumbnail && ['kick', 'twitch', 'youtube'].includes(link.kind)) {
+            const own = (await db.getLiveStreams().catch(() => [])).find((st) => st && Number(st.user_id) === Number(channel.user_id) && st.thumbnail_url);
+            if (own) p = { ...p, live: { ...p.live, thumbnail: new URL(own.thumbnail_url, `https://${req.get('host') || 'openvibe.live'}`).href, via: 'openvibe' } };
+        }
         res.set('Cache-Control', 'public, max-age=300');
         res.json(forPage(p));
     } catch (err) {
