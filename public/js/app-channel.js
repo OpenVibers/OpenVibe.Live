@@ -3798,19 +3798,39 @@ function _vodPartInfo(it) {
     return { base: m ? title.slice(0, m.index).trim() : title, part: m ? Number(m[1]) : 1 };
 }
 function _groupAboutVods(vods) {
+    // Verified identity only (review FIX Live#1625): a joined recording groups by its recording id
+    // (server-attached recording_parts carry every part row), raw parts by the stream the recorder
+    // rolled them under. A display title is never identity — unidentified rows stay separate
+    // singles. Inside a group, chronology decides order and cover: restarted part numbering must
+    // not resurrect an older part first or onto the cover.
     const groups = []; const byKey = new Map();
-    for (const it of vods || []) {
-        const info = _vodPartInfo(it);
-        const key = it.stream_id != null ? `s:${it.stream_id}` : `t:${info.base.toLowerCase()}`;
+    const groupFor = (key) => {
         let g = byKey.get(key);
-        if (!g) { g = { key, base: info.base, parts: [] }; byKey.set(key, g); groups.push(g); }
-        g.parts.push({ it, part: info.part });
+        if (!g) { g = { key, base: '', parts: [], partCount: 1, summaryDuration: null }; byKey.set(key, g); groups.push(g); }
+        return g;
+    };
+    const seqOf = (it) => (it.recording && it.recording.seq != null) ? Number(it.recording.seq) : _vodPartInfo(it).part;
+    for (const it of vods || []) {
+        if (!it) continue;
+        const rec = it.recording || null;
+        const rid = rec && rec.recording_id != null ? rec.recording_id : (rec && rec.id != null ? rec.id : null);
+        const g = groupFor(rid != null ? `r:${rid}` : it.stream_id != null ? `s:${it.stream_id}` : `u:${it.id}`);
+        if (rec && Number(rec.parts) > 1) {
+            g.partCount = Number(rec.parts);
+            if (Number(rec.duration_ms) > 0) g.summaryDuration = Math.round(Number(rec.duration_ms) / 1000);
+        }
+        const rows = Array.isArray(it.recording_parts) && it.recording_parts.length ? it.recording_parts : [it];
+        for (const row of rows) {
+            if (row && !g.parts.some((pp) => String(pp.it.id) === String(row.id))) g.parts.push({ it: row, part: seqOf(row) });
+        }
     }
     for (const g of groups) {
-        g.parts.sort((a, b) => a.part - b.part || String(a.it.id).localeCompare(String(b.it.id)));
+        g.parts.sort((a, b) => String(a.it.created_at || '').localeCompare(String(b.it.created_at || '')) || a.part - b.part || String(a.it.id).localeCompare(String(b.it.id)));
         g.latest = g.parts[g.parts.length - 1].it;
-        g.totalDuration = g.parts.reduce((n, p) => n + (Number(p.it.duration_seconds) || 0), 0);
-        g.views = g.parts.reduce((n, p) => n + (Number(cardViews(p.it)) || 0), 0);
+        g.base = _vodPartInfo(g.parts[0].it).base;
+        g.totalDuration = g.summaryDuration != null ? g.summaryDuration
+            : g.parts.reduce((n, pp) => n + (Number(pp.it.part_duration_seconds != null ? pp.it.part_duration_seconds : pp.it.duration_seconds) || 0), 0);
+        g.views = g.parts.reduce((n, pp) => n + (Number(cardViews(pp.it)) || 0), 0);
     }
     groups.sort((a, b) => String(b.latest.created_at || '').localeCompare(String(a.latest.created_at || '')));
     return groups;
@@ -3821,8 +3841,9 @@ function _aboutGroupCard(g) {
     const gen = `/api/thumbnails/generate/vod/${it.id}`;
     const parts = g.parts.map((p) => {
         const phref = videoHref('vod', p.it.id);
+        const pd = p.it.part_duration_seconds != null ? p.it.part_duration_seconds : p.it.duration_seconds;
         return `<a class="ch-about-part" href="${phref}" onclick="return handleLinkClick(event, '${phref}')">
-            <span class="ch-about-part-n">Part ${p.part}</span><span>${timeAgo(p.it.created_at)}</span>${p.it.duration_seconds ? `<span class="ch-about-part-d">${formatDuration(p.it.duration_seconds)}</span>` : ''}
+            <span class="ch-about-part-n">Part ${p.part}</span><span>${timeAgo(p.it.created_at)}</span>${pd ? `<span class="ch-about-part-d">${formatDuration(pd)}</span>` : ''}
         </a>`;
     }).join('');
     return `<div class="ch-about-card ch-about-group">
@@ -3830,7 +3851,7 @@ function _aboutGroupCard(g) {
             <span class="ch-about-card-thumb">${thumbImg(it.thumbnail_url, 'fa-video', it.title, gen)}${g.totalDuration ? `<span class="ch-about-card-dur">${formatDuration(g.totalDuration)}</span>` : ''}</span>
         </a>
         <span class="ch-about-card-title">${esc(g.base || 'Stream')}</span>
-        <span class="ch-about-card-meta">${g.parts.length} parts · ${ovNumber(g.views)} view${g.views === 1 ? '' : 's'}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', it, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''} · ${timeAgo(it.created_at)}</span>
+        <span class="ch-about-card-meta">${g.partCount > g.parts.length ? g.partCount : g.parts.length} parts · ${ovNumber(g.views)} view${g.views === 1 ? '' : 's'}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', it, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''} · ${timeAgo(it.created_at)}</span>
         <div class="ch-about-parts">${parts}</div>
     </div>`;
 }
@@ -3856,7 +3877,7 @@ function _renderAboutRecent() {
     if (!r || r.username !== currentChannelUsername) { host.innerHTML = ''; return; }
     const row = (title, icon, tab, kind, items) => items.length ? `<section class="ch-about-sec">
         <h3 class="ch-about-h ch-sub-h"><i class="fa-solid ${icon} ch-sec-ic" aria-hidden="true"></i>${title}<button type="button" class="ch-about-more" onclick="switchChannelTab('${tab}', document.querySelector('.ch-tab[data-tab=${tab}]'), true)">See all <i class="fa-solid fa-arrow-right"></i></button></h3>
-        <div class="ch-about-row">${(kind === 'vod' ? items.map((g) => (g.parts.length === 1 ? _aboutRowCard('vod', g.parts[0].it) : _aboutGroupCard(g))) : items.map((it) => _aboutRowCard(kind, it))).join('')}</div>
+        <div class="ch-about-row">${(kind === 'vod' ? items.map((g) => ((g.parts.length === 1 && !(g.partCount > 1)) ? _aboutRowCard('vod', g.parts[0].it) : _aboutGroupCard(g))) : items.map((it) => _aboutRowCard(kind, it))).join('')}</div>
     </section>` : '';
     host.innerHTML = row('Latest videos', 'fa-video', 'videos', 'vod', r.vods) + row('Popular clips', 'fa-scissors', 'clips', 'clip', r.clips);
     if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(host);

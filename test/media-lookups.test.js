@@ -433,6 +433,29 @@ async function check(name, fn) {
         assert.strictEqual(poll.json.pasteTotal, 0, 'the status poll asks nobody');
     });
 
+    await check('channel vods: multi-part recordings carry every part row at whole length (review Live#1625)', async () => {
+        // The stand-in does not collapse parts in a plain list the way Media does; the endpoint's
+        // enrichment must still attach every part row to the recording's first part.
+        VODS.push(
+            { id: 901, stream_id: 4242, user_id: 3, visibility: 'public', title: 'Long Show', duration_seconds: 600, created_at: day(1), recording: { recording_id: 55, seq: 1, parts: 3, duration_ms: 2100000, first_vod_id: 901 } },
+            { id: 902, stream_id: 4242, user_id: 3, visibility: 'public', title: 'Long Show (Part 2)', duration_seconds: 700, created_at: day(1), recording: { recording_id: 55, seq: 2, parts: 3, duration_ms: 2100000, first_vod_id: 901 } },
+            { id: 903, stream_id: 4242, user_id: 3, visibility: 'public', title: 'Long Show (Part 3)', duration_seconds: 800, created_at: day(1), recording: { recording_id: 55, seq: 3, parts: 3, duration_ms: 2100000, first_vod_id: 901 } },
+        );
+        asked.length = 0;
+        try {
+            const r = await call('GET', '/api/streams/channel/alice?vodLimit=48');
+            assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+            const first = r.json.vods.find((v) => v.id === 901);
+            assert.ok(first, 'the recording first part is listed');
+            assert.strictEqual(first.duration_seconds, 2100, 'reads at whole-recording length from the start');
+            assert.strictEqual(first.part_duration_seconds, 600, 'its own part length kept');
+            assert.deepStrictEqual((first.recording_parts || []).map((pp) => pp.id), [901, 902, 903], 'every part row attached');
+            assert.ok(asked.some((q) => q.include_parts === 1 && Number(q.stream_id) === 4242), 'parts asked of Media with include_parts');
+        } finally {
+            for (let i = VODS.length - 1; i >= 0; i--) if (VODS[i].id >= 901 && VODS[i].id <= 903) VODS.splice(i, 1);
+        }
+    });
+
     await check('setup hub: the paste task counts the person\'s own pastes', async () => {
         const r = await call('GET', '/api/streams/setup-progress', 3);
         assert.strictEqual(r.status, 200);

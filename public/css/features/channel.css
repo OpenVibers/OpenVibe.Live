@@ -1615,7 +1615,7 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 .ch-about-card-meta { font-size: 0.75rem; color: var(--text-muted); }
 .ch-about-card-thumbwrap { display: block; text-decoration: none; color: inherit; }
 .ch-about-parts { display: flex; flex-direction: column; border-top: 1px solid var(--border); margin-top: 2px; }
-.ch-about-part { display: flex; align-items: baseline; gap: 8px; padding: 5px 2px; font-size: 0.78rem; color: var(--text-secondary);
+.ch-about-part { display: flex; align-items: center; gap: 8px; padding: 5px 2px; min-height: 44px; box-sizing: border-box; font-size: 0.78rem; color: var(--text-secondary);
     text-decoration: none; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
 .ch-about-part:last-child { border-bottom: 0; }
 .ch-about-part:hover { color: var(--text-primary); }

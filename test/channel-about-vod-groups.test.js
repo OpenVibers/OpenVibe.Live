@@ -46,34 +46,50 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(['_vodPartInfo', '_groupAboutVods', '_aboutRowCard', '_aboutGroupCard', '_renderAboutRecent'].map(extract).join('\n'), ctx);
 
-const part = (n) => ({
-    id: 500 + n, stream_id: 77, title: n === 1 ? 'Not Supreme' : `Not Supreme (Part ${n})`,
-    duration_seconds: 600, views: 10, thumbnail_url: `https://img.test/${n}.jpg`, created_at: `2026-12-0${n}T20:00:00Z`,
-});
+const joinedParts = [1, 2, 3, 4, 5].map((n) => ({
+    id: 500 + n, stream_id: 77, recording: { recording_id: 900, seq: n, parts: 5, duration_ms: 8400000, first_vod_id: 501 },
+    title: n === 1 ? 'Not Supreme' : `Not Supreme (Part ${n})`,
+    duration_seconds: [1800, 1800, 1800, 1800, 1200][n - 1], views: 10, thumbnail_url: `https://img.test/${n}.jpg`,
+    created_at: `2026-12-0${n}T20:00:00Z`,
+}));
+// The server attaches the authorized recording metadata: the listed first row reads whole
+// (duration_seconds = the recording's, part_duration_seconds its own) and carries every part row.
+const firstRow = { ...joinedParts[0], duration_seconds: 8400, part_duration_seconds: 1800, recording_parts: joinedParts };
 const vods = [
-    part(3), part(5), part(1),
+    firstRow,
+    { id: 663, stream_id: 66, title: 'Restart (Part 2)', duration_seconds: 300, views: 1, created_at: '2026-12-11T20:00:00Z' },
     { id: 601, stream_id: 88, title: 'Solo Stream', duration_seconds: 120, views: 3, created_at: '2026-12-06T20:00:00Z' },
-    part(2), part(4),
+    { id: 661, stream_id: 66, title: 'Restart (Part 1)', duration_seconds: 300, views: 1, created_at: '2026-12-01T20:00:00Z' },
+    { id: 662, stream_id: 66, title: 'Restart (Part 1)', duration_seconds: 300, views: 1, created_at: '2026-12-10T20:00:00Z' },
+    { id: 671, stream_id: 67, title: 'Old Name (Part 1)', duration_seconds: 100, views: 1, created_at: '2026-12-02T20:00:00Z' },
+    { id: 672, stream_id: 67, title: 'New Name (Part 2)', duration_seconds: 100, views: 1, created_at: '2026-12-03T20:00:00Z' },
     { id: 702, title: 'Cooking (Part 2)', duration_seconds: 300, views: 1, created_at: '2026-12-04T20:00:00Z' },
-    { id: 701, title: 'Cooking', duration_seconds: 300, views: 2, created_at: '2026-12-03T20:00:00Z' },
-    { id: 801, stream_id: 99, title: 'News Vod', duration_seconds: 60, views: 0, created_at: '2026-12-02T20:00:00Z' },
+    { id: 701, title: 'Cooking', duration_seconds: 300, views: 2, created_at: '2026-12-03T12:00:00Z' },
+    // Summary-only fallback: recording metadata says 14 parts / 2h20m, enrichment unavailable.
+    { id: 801, stream_id: 99, recording: { recording_id: 901, seq: 1, parts: 14, duration_ms: 8400000, first_vod_id: 801 }, title: 'Long Show', duration_seconds: 8400, part_duration_seconds: 600, views: 0, created_at: '2026-12-02T20:00:00Z' },
+    // Same title as the joined recording but a different stream: never merged by title.
+    { id: 802, stream_id: 78, title: 'Not Supreme', duration_seconds: 60, views: 0, created_at: '2026-12-01T12:00:00Z' },
 ];
 vm.runInContext('var __group = _groupAboutVods', ctx);
 const groups = JSON.parse(vm.runInContext(`JSON.stringify(__group(${JSON.stringify(vods)}))`, ctx));
-assert.deepStrictEqual(groups.map((g) => g.parts.map((p) => p.it.id)), [[601], [501, 502, 503, 504, 505], [701, 702], [801]],
-    'groups newest-first, parts in part order, title-fallback pair grouped');
-assert.deepStrictEqual([groups[1].base, groups[1].totalDuration, groups[1].views], ['Not Supreme', 3000, 50]);
+assert.deepStrictEqual(groups.map((g) => g.parts.map((p) => p.it.id)), [[661, 662, 663], [601], [501, 502, 503, 504, 505], [702], [671, 672], [701], [801], [802]],
+    'verified identity groups newest-first; chronology inside (restarted numbering safe); unidentified rows separate');
+const joined = groups.find((g) => g.parts.some((p) => p.it.id === 501));
+assert.deepStrictEqual([joined.base, joined.totalDuration, joined.views], ['Not Supreme', 8400, 50], 'joined recording: whole duration from metadata, base from first part');
+const summaryOnly = groups.find((g) => g.partCount === 14);
+assert.ok(summaryOnly && summaryOnly.parts.length === 1 && summaryOnly.totalDuration === 8400, 'summary-only recording keeps its true total and count');
+const renamed = groups.find((g) => g.parts.some((p) => p.it.id === 671));
+assert.ok(renamed && renamed.parts.length === 2, 'renamed parts of one stream still group by identity, not title');
 
 vm.runInContext(`var _aboutRecent = { username: 'ana', vods: __group(${JSON.stringify(vods)}).slice(0, 8), clips: [] };`, ctx);
 vm.runInContext('_renderAboutRecent()', ctx);
 const html = host.innerHTML;
 assert.ok(html.includes('Latest videos'), 'the row still renders');
-assert.strictEqual((html.match(/ch-about-parts/g) || []).length, 2, 'two multi-part groups get a parts list');
-for (const id of [501, 502, 503, 504, 505]) assert.ok(html.includes(`/watch/vod/${id}`), `part ${id} linked inside its group (none hidden)`);
-for (const id of [701, 702]) assert.ok(html.includes(`/watch/vod/${id}`), `fallback part ${id} linked inside its group`);
-assert.ok(html.includes('5 parts'), 'group meta counts the parts');
-assert.ok(html.includes('50:00'), 'group cover carries the total duration');
+assert.strictEqual((html.match(/ch-about-parts/g) || []).length, 4, 'multi-part groups (joined, restarted, renamed, summary-only) get a parts list');
+for (const id of [501, 502, 503, 504, 505, 661, 662, 663, 671, 672]) assert.ok(html.includes(`/watch/vod/${id}`), `part ${id} linked inside its group (none hidden)`);
+assert.ok(html.includes('5 parts') && html.includes('14 parts') && html.includes('3 parts'), 'group meta counts verified parts (summary count when unenriched)');
+assert.ok(html.includes('140:00'), 'group cover carries the whole recording duration');
 assert.ok(!html.includes('(Part 5)'), 'no part is shown as a separate card title');
 assert.ok(html.includes('Solo Stream') && html.includes('/watch/vod/601'), 'a single VOD still renders as its own card');
-assert.ok(html.includes('News Vod'), 'unrelated singles still render');
-console.log('channel-about-vod-groups: one stream, one item, every part inside — ok');
+assert.ok(html.includes('Cooking (Part 2)') && html.includes('Cooking'), 'unidentified rows render separately, never title-merged');
+console.log('channel-about-vod-groups: verified recording identity, chronology, every part inside — ok');
