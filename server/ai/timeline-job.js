@@ -159,65 +159,67 @@ async function _processSegment(stream, seg) {
 }
 
 async function tick() {
-    if (_busy) return;                       // never overlap; whisper is CPU-bound
-    // Parked no-sound settles drain every tick, even idle (05:27): the last
-    // stream ending must not strand a failed resolve with no trigger left.
-    try { require('../streaming/audio-health').drainPendingSettles(); } catch { /* next tick */ }
-    if (!await timelineEnabled()) return;
-    if (!ai.transcriptionEnabled || !await ai.transcriptionEnabled()) return;
-
+    if (_busy) return;                       // never overlap, including readiness checks; whisper is CPU-bound
     _busy = true;
     try {
-        let live = [];
-        try { live = await db.getLiveStreams() || []; } catch { return; }
-        const liveIds = new Set(live.map(s => s.id));
+        // Parked no-sound settles drain every tick, even idle (05:27): the last
+        // stream ending must not strand a failed resolve with no trigger left.
+        try { require('../streaming/audio-health').drainPendingSettles(); } catch { /* next tick */ }
+        if (!await timelineEnabled()) return;
+        if (!ai.transcriptionEnabled || !await ai.transcriptionEnabled()) return;
 
-        // Start capture for newly live streams.
-        for (const stream of live) {
-            if (audio.isCapturing(stream.id)) continue;
-            try { await audio.startContinuousCapture(stream); } catch { /* retry next tick */ }
-            _known.add(stream.id);
-        }
+        try {
+            let live = [];
+            try { live = await db.getLiveStreams() || []; } catch { return; }
+            const liveIds = new Set(live.map(s => s.id));
 
-        // Stop + tidy streams that ended. Scan the SPOOL DIRECTORY rather than the in-memory
-        // _known set: _known is empty after a restart, so any stream that ended while the
-        // service was down would leave its directory behind forever. Six such orphans were
-        // found on disk from earlier restarts.
-        //
-        // includeLast matters here too. While capture is running the newest file is still
-        // being written, so it is skipped — but once ffmpeg is gone that file is complete,
-        // and skipping it would silently drop the last seconds of every stream.
-        for (const id of audio.spooledStreamIds()) {
-            if (liveIds.has(id)) continue;
-            audio.stopContinuousCapture(id);
-            const leftovers = audio.pendingSegments(id, { includeLast: true });
-            if (!leftovers.length) {
-                _known.delete(id);
-                // The stream is over: settle its keyed no-sound alert (M28) and forget
-                // its health state. Settle BEFORE retiring the spool (06:26): the
-                // settlement intent is persisted synchronously inside streamEnded, so
-                // no restart window can lose it between purge and settle.
-                try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
-                audio.purgeSpool(id);
-                continue;
+            // Start capture for newly live streams.
+            for (const stream of live) {
+                if (audio.isCapturing(stream.id)) continue;
+                try { await audio.startContinuousCapture(stream); } catch { /* retry next tick */ }
+                _known.add(stream.id);
             }
-            // Drain the tail a few segments per tick, same as for a live stream.
-            const stream = { id, user_id: null };
-            for (const seg of leftovers.slice(0, MAX_SEGMENTS_PER_TICK)) {
-                await _processSegment(stream, seg).catch(() => {});
-            }
-        }
 
-        // Drain segments, oldest first.
-        for (const stream of live) {
-            const pending = audio.pendingSegments(stream.id);
-            if (!pending.length) continue;
-            for (const seg of pending.slice(0, MAX_SEGMENTS_PER_TICK)) {
-                await _processSegment(stream, seg).catch(() => {});
+            // Stop + tidy streams that ended. Scan the SPOOL DIRECTORY rather than the in-memory
+            // _known set: _known is empty after a restart, so any stream that ended while the
+            // service was down would leave its directory behind forever. Six such orphans were
+            // found on disk from earlier restarts.
+            //
+            // includeLast matters here too. While capture is running the newest file is still
+            // being written, so it is skipped — but once ffmpeg is gone that file is complete,
+            // and skipping it would silently drop the last seconds of every stream.
+            for (const id of audio.spooledStreamIds()) {
+                if (liveIds.has(id)) continue;
+                audio.stopContinuousCapture(id);
+                const leftovers = audio.pendingSegments(id, { includeLast: true });
+                if (!leftovers.length) {
+                    _known.delete(id);
+                    // The stream is over: settle its keyed no-sound alert (M28) and forget
+                    // its health state. Settle BEFORE retiring the spool (06:26): the
+                    // settlement intent is persisted synchronously inside streamEnded, so
+                    // no restart window can lose it between purge and settle.
+                    try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
+                    audio.purgeSpool(id);
+                    continue;
+                }
+                // Drain the tail a few segments per tick, same as for a live stream.
+                const stream = { id, user_id: null };
+                for (const seg of leftovers.slice(0, MAX_SEGMENTS_PER_TICK)) {
+                    await _processSegment(stream, seg).catch(() => {});
+                }
             }
+
+            // Drain segments, oldest first.
+            for (const stream of live) {
+                const pending = audio.pendingSegments(stream.id);
+                if (!pending.length) continue;
+                for (const seg of pending.slice(0, MAX_SEGMENTS_PER_TICK)) {
+                    await _processSegment(stream, seg).catch(() => {});
+                }
+            }
+        } catch (e) {
+            console.warn('[AI-Timeline] tick error:', e.message);
         }
-    } catch (e) {
-        console.warn('[AI-Timeline] tick error:', e.message);
     } finally {
         _busy = false;
     }

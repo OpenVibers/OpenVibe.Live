@@ -1331,15 +1331,16 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
 
 /**
  * Eligible live-viewer timeline rows after a stable row-id cursor, oldest id first.
- * Only speech and sound rows are returned; SQL failures THROW so a caller never mistakes
- * an outage for an empty slice (which would skip rows or replay old speech on recovery).
+ * Only speech and sound rows are returned; text_en/lang ride along so translated speech reaches English
+ * scoring. SQL failures THROW so a caller never mistakes an outage for an empty slice (which would skip
+ * rows or replay old speech on recovery).
  */
 async function getTimelineSince(streamId, afterId = 0, limit = 80) {
     const after = Number(afterId);
     const cursor = Number.isFinite(after) ? Math.max(0, Math.floor(after)) : 0;
     const rawLimit = Number(limit);
     const cap = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
-    return await all(`SELECT id, kind, start_sec, end_sec, text, label, confidence
+    return await all(`SELECT id, kind, start_sec, end_sec, text, text_en, lang, label, confidence
                 FROM stream_timeline_events
                 WHERE stream_id = ? AND id > ? AND kind IN ('speech', 'sound')
                 ORDER BY id ASC LIMIT ?`, [streamId, cursor, cap]);
