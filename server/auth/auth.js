@@ -214,8 +214,22 @@ const TOKEN_WRITE_SCOPES = [
     ['/api/streams', ['stream']], ['/api/restream', ['stream']], ['/api/robotstreamer', ['stream']], ['/api/thumbnails', ['stream']],
     ['/api/vods', ['stream']], ['/api/clips', ['stream']], ['/api/media', ['stream', 'chat']],
 ];
+/** Every path spelling the router accepts gates alike: case folds (Express routes are case-insensitive by default),
+ * percent-encoding decodes once, doubled slashes collapse and dot segments resolve, so an API token cannot spell
+ * its way past the staff/credential prefixes below. */
+function tokenGatePath(raw) {
+    let p = String(raw || '').split('?')[0].replace(/\\/g, '/');
+    try { p = decodeURIComponent(p); } catch { /* undecodable spelling: the raw path still faces the same checks */ }
+    const parts = [];
+    for (const seg of p.toLowerCase().split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') { parts.pop(); continue; }
+        parts.push(seg);
+    }
+    return '/' + parts.join('/');
+}
 function apiTokenAllows(req, scopes) {
-    const path = String(req.originalUrl || req.url || '').split('?')[0];
+    const path = tokenGatePath(req.originalUrl || req.url || '');
     const under = (prefix) => path === prefix || path.startsWith(prefix + '/');
     if (TOKEN_DENIED_PREFIXES.some(under)) return false;
     const list = Array.isArray(scopes) ? scopes : [];

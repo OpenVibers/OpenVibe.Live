@@ -113,5 +113,9 @@ const pub = index.indexOf('mountPublicCapabilities(app');
 const adm = index.indexOf('mountAdminCapabilities(app');
 assert.ok(pub > 0 && adm > pub, 'admin mount follows the public mount in index.js');
 assert.match(index.slice(adm, adm + 700), /requireAdmin: permissions\.requireAdmin/, 'admin guard wired from permissions');
+const limiterAt = index.indexOf("app.use('/api/', apiLimiter)");
+const banAt = index.indexOf('const ipBan = await db.getIpBan');
+assert.ok(limiterAt > 0 && banAt > 0, 'rate limiter and network ban found in index.js');
+assert.ok(adm > limiterAt && adm > banAt, 'admin mount sits with the other admin routes, behind the CORS allowlist, rate limits and the network ban');
 
 console.log('streaming-capabilities-admin: all checks passed');

@@ -184,6 +184,13 @@ async function check(name, fn) {
         assert.strictEqual(t('DELETE', '/api/vods/3', ['stream']), true);
         assert.strictEqual(t('POST', '/api/chat/send', ['chat']), true);
         assert.strictEqual(t('GET', '/api/auth/stream-key', ['read']), false);
+        // Every path spelling the router accepts must hit the same staff/credential refusal:
+        // case, percent-encoding, doubled slashes and dot segments cannot smuggle a token past.
+        for (const spelling of ['/API/ADMIN/users', '/api/Admin/users', '/%61pi/admin/users', '/api//admin/users', '//api/admin/users', '/api/./admin/users', '/api/x/../admin/users']) {
+            assert.strictEqual(t('GET', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+        assert.strictEqual(t('POST', '/API/FUNDS/cashout', ['stream', 'chat']), false);
+        assert.strictEqual(t('POST', '/api/%63hat/send', ['chat']), true, 'a benign encoded spelling still routes by its scope');
     });
 
     server.close();

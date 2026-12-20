@@ -470,20 +470,6 @@ require('./streaming/capabilities').mountPublicCapabilities(app, {
         rtmp: rtmpServer.hasIngestListener(),
     }),
 });
-// Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
-require('./streaming/capabilities').mountAdminCapabilities(app, {
-    config,
-    contracts: require('openvibe-contracts'),
-    requireAuth,
-    requireAdmin: permissions.requireAdmin,
-    readRuntime: () => ({
-        drill: drill.enabled,
-        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
-        broadcast: !!broadcastServer.wss,
-        whip: whipHandler.available === true,
-        rtmp: rtmpServer.hasIngestListener(),
-    }),
-});
 // WHIP ingest is keyed by the stream key, not by a cookie, so it is open to every origin —
 // that is what lets a static, backend-less site publish from the browser (docs/whip.md).
 // It must therefore bypass the credentialed allowlist below, which would 403 the preflight.
@@ -954,6 +940,20 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
 app.use('/api/comments', commentRoutes);
+// Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
+require('./streaming/capabilities').mountAdminCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    requireAuth,
+    requireAdmin: permissions.requireAdmin,
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 app.use('/api/admin/openre', require('./openre/routes'));
 // The Rundown's episode pictures: owner-only settings before the general admin router (which also serves /api/admin).
 app.use('/api/admin/rundown', require('./rundown/admin').router);
