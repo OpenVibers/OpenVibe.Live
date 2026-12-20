@@ -43,6 +43,7 @@ async function check(name, fn) {
         `INSERT INTO users (id, username, display_name, email, password_hash, role, is_owner) OVERRIDING SYSTEM VALUE
          VALUES (1, 'ann', 'ann', 'ann@x', 'x', 'streamer', 0) ON CONFLICT (id) DO NOTHING`).run();
     await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (1, 'network', '101', ?) ON CONFLICT DO NOTHING").run(SID.ann);
+    await raw.prepare("INSERT INTO subject_projection (subject_id, revision, username, role) VALUES (?, 1, 'ann', 'streamer') ON CONFLICT DO NOTHING").run(SID.ann);
 
     // The capability is the one the pinned Contracts release names, and the old hyphen spelling is not a grant.
     const contracts = require('openvibe-contracts');
@@ -240,6 +241,64 @@ async function check(name, fn) {
         assert.strictEqual(in1.data.worker.ready, true);
     });
 
+    await check('the registry binds the exact check-in, not a timestamp tie; readiness tells verified from legacy', async () => {
+        const T = Date.now();
+        const first = await sandbox.checkIn({ subject: SID.ann, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS, now: T });
+        assert.strictEqual(first.ok, true, JSON.stringify(first));
+        const second = await sandbox.checkIn({ subject: SID.ann, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS2, now: T });
+        assert.strictEqual(second.ok, true, JSON.stringify(second));
+        assert.notStrictEqual(second.record_id, first.record_id);
+        const bound = await sandbox.workerFor(SID.ann, { now: T + 1000 });
+        assert.strictEqual(bound.ok, true, JSON.stringify(bound));
+        assert.strictEqual(bound.record.id, second.record_id, 'same-millisecond check-ins bind the last touch by id, not by clock');
+        assert.strictEqual(bound.assets_verified, true);
+        assert.strictEqual(bound.readiness, 'verified');
+        const legacy = await sandbox.checkIn({ subject: SID.ann, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: null, now: T + 2000 });
+        assert.strictEqual(legacy.ok, true, JSON.stringify(legacy));
+        const asLegacy = await sandbox.workerFor(SID.ann, { now: T + 3000 });
+        assert.strictEqual(asLegacy.ok, true, 'a digest-less bound record still gates ready (the shipped worker)');
+        assert.strictEqual(asLegacy.assets_verified, false);
+        assert.strictEqual(asLegacy.readiness, 'legacy');
+        const back = await checkIn();
+        assert.strictEqual(back.status, 200, JSON.stringify(back.data));
+        const state = await call('GET', `/api/streams/agent/${stream.public_id}/plays/worker`, { as: 1 });
+        assert.strictEqual(state.data.worker.readiness, 'verified', 'the owner page is told the digests were verified');
+        assert.strictEqual(state.data.worker.assets_verified, true);
+    });
+
+    await check('check-in history is pruned past thirty days, never the bound record', async () => {
+        const now = Date.now();
+        const registry = await raw.prepare('SELECT * FROM agent_sandbox_workers WHERE subject = ?').get(SID.ann);
+        const old = 'sbwc_oldretention1';
+        const kept = 'sbwc_keptretention1';
+        for (const [id, at] of [[old, now - 31 * 24 * 3600 * 1000], [kept, now - 29 * 24 * 3600 * 1000]]) {
+            await raw.prepare(`INSERT INTO agent_sandbox_worker_checkins
+                (id, worker_id, subject, service, principal, isolation, assets, assets_changed, previous_assets, checked_at)
+                VALUES (?, ?, ?, 'svc', 'svc:sandbox', ?, ?, false, NULL, ?)`)
+                .run(id, registry.id, SID.ann, JSON.stringify(ISOLATION), JSON.stringify(ASSETS), at);
+        }
+        const r = await sandbox.checkIn({ subject: SID.ann, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS, now });
+        assert.strictEqual(r.ok, true, JSON.stringify(r));
+        assert.strictEqual(await raw.prepare('SELECT id FROM agent_sandbox_worker_checkins WHERE id = ?').get(old), undefined, 'a 31-day-old record is pruned');
+        assert.ok(await raw.prepare('SELECT id FROM agent_sandbox_worker_checkins WHERE id = ?').get(kept), 'a 29-day-old record stays');
+        assert.ok(await raw.prepare('SELECT id FROM agent_sandbox_worker_checkins WHERE id = ?').get(r.record_id), 'the bound record is never pruned');
+    });
+
+    await check('a subject erased mid-flight recreates nothing', async () => {
+        const gone = 'usr_01GONE000000000000000000';
+        await raw.prepare("INSERT INTO subject_projection (subject_id, revision, username, role) VALUES (?, 1, 'gone', 'streamer') ON CONFLICT DO NOTHING").run(gone);
+        const live = await sandbox.checkIn({ subject: gone, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS, now: Date.now() });
+        assert.strictEqual(live.ok, true, JSON.stringify(live));
+        await raw.prepare('DELETE FROM subject_projection WHERE subject_id = ?').run(gone);
+        const back = await sandbox.checkIn({ subject: gone, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS, now: Date.now() + 1000 });
+        assert.strictEqual(back.ok, false, JSON.stringify(back));
+        assert.strictEqual(back.code, 'sandbox_worker_subject_gone');
+        const count = await raw.prepare('SELECT COUNT(*) AS n FROM agent_sandbox_worker_checkins WHERE subject = ?').get(gone);
+        assert.strictEqual(Number(count.n), 1, 'the erased subject wrote no new authorization record');
+        await raw.prepare('DELETE FROM agent_sandbox_workers WHERE subject = ?').run(gone);
+        await raw.prepare('DELETE FROM agent_sandbox_worker_checkins WHERE subject = ?').run(gone);
+    });
+
     await check('the controls are the owner\'s own: the time box, the cap and Go', async () => {
         const plays = require('../server/agent-streams/plays');
         assert.strictEqual(plays.cleanTimeBox(1), 5);
@@ -292,7 +351,7 @@ async function check(name, fn) {
         assert.strictEqual(chatCalls.length, before, 'Live asks nobody to run anything');
     });
 
-    await check('wipe: request first, stamp only when the desk confirms the reset; refused unless live chatplays', async () => {
+    await check('wipe: request first, stamp only when the desk confirms with the one-use receipt; refused unless live chatplays', async () => {
         await db.getDb().prepare("UPDATE agent_streams SET state = 'live', mode = 'chatplays' WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)").run(stream.public_id);
         const stranger = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 0, body: { control: 'wipe' } });
         assert.strictEqual(stranger.status, 403, JSON.stringify(stranger.data));
@@ -300,6 +359,8 @@ async function check(name, fn) {
         assert.strictEqual(before.status, 200, JSON.stringify(before.data));
         assert.strictEqual(before.data.plays.wiped_at, null, 'no confirmed wipe yet');
         assert.strictEqual(before.data.plays.wipe_requested_at, null, 'and no wipe requested');
+        assert.strictEqual(before.data.plays.wipe_request_id, null, 'and no wipe correlation id');
+        assert.strictEqual(before.data.plays.wipe_receipt, null, 'and no confirmation receipt outstanding');
         assert.strictEqual(before.data.paused, false, 'the pinned state carries pause for the desk');
 
         const r = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
@@ -307,17 +368,44 @@ async function check(name, fn) {
         assert.strictEqual(r.data.control.control, 'wipe');
         const requested = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
         assert.ok(requested.data.plays.wipe_requested_at, 'the desk poll carries the wipe REQUEST');
+        assert.match(requested.data.plays.wipe_request_id, /^wrq_[0-9a-f]{12}$/, 'with its public correlation id');
+        assert.match(requested.data.plays.wipe_receipt, /^wrp_[0-9a-f]{18}$/, 'and the one-use receipt that confirms it');
         assert.strictEqual(requested.data.plays.wiped_at, null, 'a request is not reported as a completed reset');
 
-        // A stale echo confirms nothing.
-        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_confirmed_at: '2020-01-01T00:00:00.000Z' } });
+        // List rows correlate the request by id and never carry the receipt itself.
+        const rowNow = await db.getDb().prepare('SELECT * FROM agent_streams WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').get(stream.public_id);
+        const view = service.publicView(rowNow);
+        assert.strictEqual(view.plays_wipe_request_id, requested.data.plays.wipe_request_id, 'list rows carry the correlation id');
+        assert.ok(!('plays_wipe_receipt' in view), 'the confirmation receipt never rides a list row');
+
+        // A stale echo confirms nothing — neither a foreign receipt nor the old timestamp echo.
+        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: 'wrp_000000000000000000' } });
+        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_confirmed_at: requested.data.plays.wipe_requested_at } });
         const stale = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
         assert.strictEqual(stale.data.plays.wiped_at, null, 'a foreign echo confirms nothing');
 
-        // The desk echoes the exact request it acted on: only then does the stamp move.
-        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_confirmed_at: requested.data.plays.wipe_requested_at } });
+        // A newer press supersedes the first receipt: its echo confirms nothing, the live one's does.
+        const again = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
+        assert.strictEqual(again.status, 200, JSON.stringify(again.data));
+        const superseding = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.notStrictEqual(superseding.data.plays.wipe_receipt, requested.data.plays.wipe_receipt, 'the newer press mints a new receipt');
+        assert.notStrictEqual(superseding.data.plays.wipe_request_id, requested.data.plays.wipe_request_id, 'and a new correlation id');
+        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: requested.data.plays.wipe_receipt } });
+        const superseded = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.strictEqual(superseded.data.plays.wiped_at, null, 'a superseded receipt confirms nothing');
+
+        // The desk echoes the exact live receipt: only then does the stamp move, and the request clears.
+        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: superseding.data.plays.wipe_receipt } });
         const confirmed = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
         assert.ok(confirmed.data.plays.wiped_at, 'the desk confirmation stamps the completed reset');
+        assert.strictEqual(confirmed.data.plays.wipe_receipt, null, 'the consumed receipt is gone');
+        assert.strictEqual(confirmed.data.plays.wipe_request_id, null, 'the confirmed correlation id clears');
+        assert.strictEqual(confirmed.data.plays.wipe_requested_at, null, 'no wipe is pending any more');
+
+        // A duplicate echo of the consumed receipt is a no-op: the stamp does not move.
+        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: superseding.data.plays.wipe_receipt } });
+        const dup = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.strictEqual(dup.data.plays.wiped_at, confirmed.data.plays.wiped_at, 'a duplicate echo stamps nothing twice');
         const log = await call('GET', `/api/streams/agent/${stream.public_id}/controls`, { as: 1 });
         assert.ok(log.data.controls.some((c) => c.control === 'wipe'), 'the wipe is in the controls log beside the rest');
 

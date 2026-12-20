@@ -20,6 +20,7 @@
  * person's own browser uses their session instead. Nothing here ever answers a stream key: an agent row has none.
  */
 const express = require('express');
+const crypto = require('crypto');
 const auth = require('./auth');
 const service = require('./service');
 const plays = require('./plays');
@@ -480,11 +481,15 @@ router.get('/:id/state', deskOrOwner, async (req, res) => {
             },
             ends_at: service.iso(await tickets.currentExpiry(row.managed_stream_id)),
             // S6: the wipe request and the confirmed stamp. The desk learns of a wipe here, in the
-            // state it polls; it echoes wipe_requested_at back when its reset is done, and only then
-            // does wiped_at move — a request is never reported as a completed reset.
+            // state it polls; it echoes the one-use receipt back when its reset is done, and only
+            // then does wiped_at move — a request is never reported as a completed reset. The
+            // request id is the public correlation key (accepted/superseded/confirmed); the receipt
+            // that confirms it stays on this desk-only poll and never rides list rows.
             plays: {
                 wiped_at: row.plays_wiped_at ? service.iso(row.plays_wiped_at) : null,
                 wipe_requested_at: row.plays_wipe_requested_at ? service.iso(row.plays_wipe_requested_at) : null,
+                wipe_request_id: row.plays_wipe_request_id || null,
+                wipe_receipt: row.plays_wipe_receipt || null,
             },
             // S4: the lines the desk has not read yet (it polls with the last id it spoke), and the voice it speaks
             // them in. The state contract's v2 shape carries both; Live never mixes the audio, the desk does.
@@ -605,12 +610,19 @@ router.post('/:id/plays/queue', deskOrOwner, async (req, res) => {
         const row = await load(req, res);
         if (!row) return;
         let next = await service.update(row, { set: { plays_queue: plays.cleanQueue(req.body || {}) } });
-        // The desk confirms a wipe by echoing the exact wipe_requested_at it acted on; only then is
-        // the reset stamped complete. A stale or foreign echo confirms nothing.
-        const confirmed = req.body && req.body.wipe_confirmed_at ? Date.parse(String(req.body.wipe_confirmed_at)) : NaN;
-        const requested = next.plays_wipe_requested_at ? Date.parse(new Date(next.plays_wipe_requested_at).toISOString()) : NaN;
-        if (Number.isFinite(confirmed) && Number.isFinite(requested) && confirmed === requested) {
-            next = await service.update(next, { set: { plays_wiped_at: new Date() } });
+        // The desk confirms a wipe by echoing the exact one-use receipt it was handed in state.
+        // Only that receipt, while the run is still live chatplays, stamps the completed reset —
+        // and consuming it (receipt cleared) makes a duplicate echo a no-op. A newer wipe press
+        // supersedes the receipt, so an overlapping desk's stale echo confirms nothing either.
+        const receipt = req.body && typeof req.body.wipe_receipt === 'string' ? req.body.wipe_receipt : '';
+        if (receipt && next.plays_wipe_receipt && receipt === next.plays_wipe_receipt
+            && next.state === 'live' && next.mode === 'chatplays') {
+            next = await service.update(next, {
+                set: {
+                    plays_wiped_at: new Date(), plays_wipe_receipt: null,
+                    plays_wipe_request_id: null, plays_wipe_requested_at: null,
+                },
+            });
         }
         res.set('Cache-Control', 'no-store');
         res.json({ plays: plays.playsState(next), top: plays.queueTop(next, 3) });
@@ -727,7 +739,13 @@ router.post('/:id/control', auth.viewer, async (req, res) => {
             if (row.state !== 'live' || row.mode !== 'chatplays') {
                 return fail(res, 409, 'wipe_not_chatplays', 'Wipe needs a live chatplays stream');
             }
-            next = await service.update(row, { set: { plays_wipe_requested_at: new Date() } });
+            next = await service.update(row, {
+                set: {
+                    plays_wipe_requested_at: new Date(),
+                    plays_wipe_request_id: `wrq_${crypto.randomBytes(6).toString('hex')}`,
+                    plays_wipe_receipt: `wrp_${crypto.randomBytes(9).toString('hex')}`,
+                },
+            });
         }
         await require('../db/database').run(
             `INSERT INTO agent_stream_controls (managed_stream_id, control, by_handle, by_role, paused, paused_by)
