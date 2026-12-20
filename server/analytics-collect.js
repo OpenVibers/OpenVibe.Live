@@ -16,8 +16,40 @@
  */
 const { collect } = require('openvibe-sdk/analytics');
 const { serviceAuth } = require('openvibe-contracts');
+const drill = require('./drill');
+
+/** Live's trusted client address behind nginx/Cloudflare (the chain view-beacon and friends use). */
+function trustedClientIp(req) {
+    const h = (req && req.headers) || {};
+    const first = (v) => (Array.isArray(v) ? v[0] : v);
+    const xff = first(h['x-forwarded-for']);
+    return first(h['cf-connecting-ip'])
+        || (typeof xff === 'string' ? xff.split(',')[0].trim() : '')
+        || first(h['x-real-ip'])
+        || (req && req.ip) || '';
+}
+
+/**
+ * Distinct route templates for Live's detail pages. Both watch families mount behind one
+ * `/:id` pattern, so req.route.path alone merges clips and VODs into a single `/:id`
+ * bucket; the concrete first segments keep them apart while still naming no resolved
+ * identifier (the template carries :id/:handle/:slug, never the value).
+ */
+function liveRouteTemplate(req) {
+    const raw = String((req && (req.originalUrl || req.url)) || '').split('?', 1)[0];
+    const seg = raw.split('/').filter(Boolean);
+    if (!seg.length) return '/';
+    if (seg[0] === 'v') return '/v/:id';
+    if (seg[0] === 'c') return '/c/:id';
+    if (seg[0] === 'p') return '/p/:slug';
+    if (seg[0].startsWith('@')) return '/@:handle';
+    return undefined;
+}
 
 function createAnalyticsCollector({ config, fetchImpl, log = console, env = process.env } = {}) {
+    // A restore drill does no background work at all (server/drill.js): not even a timer,
+    // however the copied production env is set.
+    if (drill.parse(env.LIVE_DRILL)) return null;
     const ingestUrl = env.ANALYTICS_INGEST_URL || '';
     if (!ingestUrl) return null;
     try {
@@ -33,6 +65,8 @@ function createAnalyticsCollector({ config, fetchImpl, log = console, env = proc
         return collect({
             ingestUrl, site, fetch: fetchImpl,
             visitorKey: env.ANALYTICS_VISITOR_KEY,
+            clientIp: trustedClientIp,
+            describeRequest: (req) => { const route = liveRouteTemplate(req); return route === undefined ? {} : { route }; },
             getServiceToken: async () => {
                 const headers = await tokens.authHeaders();
                 const m = /^Bearer (.+)$/.exec(headers.Authorization || '');

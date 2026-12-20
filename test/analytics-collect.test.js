@@ -45,9 +45,9 @@ function builder(over = {}) {
     return createAnalyticsCollector({ config: CONFIG, log: silent, env: { ...LIVE_ENV }, ...over });
 }
 
-async function get(port, path) {
+async function get(port, path, headers = {}) {
     return new Promise((resolve, reject) => {
-        http.get({ host: '127.0.0.1', port, path }, (res) => {
+        http.get({ host: '127.0.0.1', port, path, headers }, (res) => {
             res.resume();
             res.on('end', () => resolve(res.statusCode));
         }).on('error', reject);
@@ -57,6 +57,9 @@ async function get(port, path) {
 (async () => {
     // Unset: off, nothing mounted.
     assert.strictEqual(builder({ env: { ...LIVE_ENV } }), null, 'no ingest URL: collector off');
+    assert.strictEqual(builder({
+        env: { ...LIVE_ENV, LIVE_DRILL: '1', ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest', ANALYTICS_VISITOR_KEY: VISITOR_KEY },
+    }), null, 'restore drill: collector off even when fully configured (no background work)');
 
     // Half-configured: ingest without a visitor key (or without a service secret) stays off, never throws at boot.
     assert.strictEqual(builder({ env: { ...LIVE_ENV, ANALYTICS_INGEST_URL: 'https://network.test/api/v1/analytics/ingest' } }), null,
@@ -75,10 +78,16 @@ async function get(port, path) {
     const app = express();
     app.use(collector);
     app.get('/api/ping', (req, res) => res.json({ ok: true }));
+    app.get(['/v/:id', '/c/:id', '/@:handle'], (req, res) => res.json({ ok: true }));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => server.on('listening', r));
     try {
         assert.strictEqual(await get(server.address().port, '/api/ping'), 200);
+        const UA = { 'user-agent': 'parity-agent' };
+        assert.strictEqual(await get(server.address().port, '/v/12345', { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 200);
+        assert.strictEqual(await get(server.address().port, '/v/12345', { ...UA, 'cf-connecting-ip': '203.0.113.9' }), 200);
+        assert.strictEqual(await get(server.address().port, '/c/67890', { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 200);
+        assert.strictEqual(await get(server.address().port, '/@someone', { ...UA, 'cf-connecting-ip': '203.0.113.7' }), 200);
         await collector.flush().catch(() => {});
         // The collector batches on a timer; give the ingest one tick, then stop it flush-first.
         await new Promise((r) => setTimeout(r, 50));
@@ -96,6 +105,13 @@ async function get(port, path) {
     const accounts = [];
     (function walk(v) { if (Array.isArray(v)) return v.forEach(walk); if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) { if (k === 'account') accounts.push(x); else walk(x); } })(calls.ingest[0].body);
     assert.ok(accounts.length >= 1 && accounts.every((a) => a === null), 'no account is named (account stays null without identify())');
+    const events = calls.ingest.flatMap((c) => c.body.events || []);
+    const byRoute = (r) => events.filter((e) => e.route === r);
+    assert.ok(byRoute('/v/:id').length >= 2 && byRoute('/c/:id').length >= 1 && byRoute('/@:handle').length >= 1,
+        `distinct templates kept: ${[...new Set(events.map((e) => e.route))].join(', ')}`);
+    assert.ok(!events.some((e) => /12345|67890|someone/.test(String(e.route))), 'no resolved identifier in any route template');
+    const vVisitors = new Set(byRoute('/v/:id').map((e) => e.visitor));
+    assert.ok(vVisitors.size >= 2, 'same user agent behind the proxy still splits into distinct visitors by trusted address');
 
     // Refused token endpoint: the request still succeeds (counting never breaks serving).
     const calls2 = { tokens: [], ingest: [] };
