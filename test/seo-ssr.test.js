@@ -268,7 +268,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('/chat and /search have their own title and canonical; search results are noindex (browser check, WS-Q task 3)', async () => {
         const chat = (await get('/chat')).body;
         assert.deepStrictEqual(canonicalsOf(chat), ['https://openvibe.live/chat']);
-        assert.strictEqual(titleOf(chat), 'Chat | OpenVibe.Live');
+        assert.strictEqual(titleOf(chat), 'Free live chat rooms online | OpenVibe.Live');
         const search = (await get('/search?q=minecraft')).body;
         assert.deepStrictEqual(canonicalsOf(search), ['https://openvibe.live/search'], 'every query is the one search page');
         assert.ok(/<meta name="robots" content="noindex,follow">/.test(head(search)));
