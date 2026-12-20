@@ -14,6 +14,9 @@
 
 const PATHS = ['passthrough', 'remux', 'transcode'];
 const MAX_OUTPUTS = 64;
+// The refusals for the outputs beyond the cap are bounded too: a list of a million outputs must not become a
+// million objects. The first few are named, and the rest are counted in one summary.
+const MAX_REFUSALS = 8;
 
 // The codecs that are a picture and the codecs that are a sound, so a flat list of codecs can be checked against
 // the right track of the part.
@@ -158,11 +161,22 @@ function plan(part, outputs, { transcode } = {}) {
     const list = Array.isArray(outputs) ? outputs : [];
     const out = list.slice(0, MAX_OUTPUTS).map((output) => pathFor(part, output, { transcode }));
     // An output beyond the cap is refused, never dropped: the caller has to know which viewer gets no picture.
-    for (const output of list.slice(MAX_OUTPUTS)) {
+    // The refusals are bounded as well, and the ones that are not named are counted, so the plan does not grow with
+    // the list it was given.
+    const beyond = Math.max(0, list.length - MAX_OUTPUTS);
+    const named = Math.min(beyond, MAX_REFUSALS);
+    for (let i = 0; i < named; i++) {
+        const output = list[MAX_OUTPUTS + i];
         out.push({
             tech: String(output?.tech || '').trim() || null,
             from: null, to: null, missing: [], wanted: [],
             path: null, reason: 'the graph plans at most ' + MAX_OUTPUTS + ' outputs',
+        });
+    }
+    if (beyond > named) {
+        out.push({
+            tech: null, from: null, to: null, missing: [], wanted: [],
+            path: null, reason: 'the graph plans at most ' + MAX_OUTPUTS + ' outputs; ' + (beyond - named) + ' more were not planned',
         });
     }
     return out;

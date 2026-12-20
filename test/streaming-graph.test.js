@@ -133,4 +133,11 @@ assert.equal(capped.length, 65, 'every output is answered for');
 assert.equal(capped[64].path, null, 'the 65th output is refused');
 assert.match(capped[64].reason, /at most 64 outputs/, 'the reason says why');
 
+// A huge list is bounded too: the plan does not grow with the list it was given.
+const huge = Array.from({ length: 5000 }, () => ({ tech: 'webrtc', container: 'rtp', codecs: ['h264', 'opus'] }));
+const bounded = plan(webrtcPart, huge, { transcode: { allowed: true } });
+assert.ok(bounded.length <= 64 + 9, 'the plan does not grow with the list');
+assert.equal(bounded.filter((o) => /at most 64 outputs$/.test(o.reason)).length, 8, 'only a few refusals are named');
+assert.match(bounded[bounded.length - 1].reason, /4928 more were not planned/, 'and the rest are counted');
+
 console.log('streaming graph: all checks passed');
