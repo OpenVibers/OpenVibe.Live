@@ -248,6 +248,70 @@ async function check(name, fn) {
         }
     });
 
+    await check('the full S7 flow: Today window, reminder, desk claim, robot scene and party, ending stops the robot', async () => {
+        // One scenario through every hop, with only the far seams faked: Chat's party count and Bot's HTTP door.
+        process.env.LIVE_BOT_EMBED = '1';
+        process.env.BOT_KILL_SECRET = 'scenario-secret';
+        const botHits = [];
+        const botServer = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', (d) => { body += d; });
+            req.on('end', () => {
+                botHits.push({ url: req.url, secret: req.headers['x-ov-bot-kill'], body: JSON.parse(body || '{}') });
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end('{"ok":true}');
+            });
+        });
+        await new Promise((ok) => botServer.listen(0, '127.0.0.1', ok));
+        process.env.BOT_KILL_URL = `http://127.0.0.1:${botServer.address().port}`;
+        const chat = require('../server/chat/chat-client');
+        const originalParty = chat.partyCount;
+        chat.partyCount = async () => ({ ok: true, count: 2 });
+        try {
+            await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run('rob_scenario1', channel.id);
+            // The owner schedules inside the 24-hour window; Today (here: a signed-in follower) sees it there.
+            const sc = await makeSchedule({ title: 'Robot party night', at: Date.now() + 23 * 60 * 60 * 1000 });
+            const windowList = await call('GET', '/api/streams/agent/schedules?channel=ann', { as: 2 });
+            assert.ok(windowList.data.schedules.some((s) => s.id === sc.id), 'the schedule is in the Today window');
+            // A follower opts into a reminder: the answer is a count, never a name.
+            const remind = await call('POST', `/api/streams/agent/schedules/${sc.id}/remind`, { as: 2 });
+            assert.strictEqual(remind.status, 200, JSON.stringify(remind.data));
+            assert.strictEqual(remind.data.reminders, 1);
+            // The desk is online; at the time it claims the schedule and gets the one publish ticket.
+            await schedules.heartbeat(ann, 'node/0.41.0');
+            await due(sc.id);
+            const claimed = await call('POST', `/api/streams/agent/schedules/${sc.id}/claim`, { as: 1 });
+            assert.strictEqual(claimed.status, 201, JSON.stringify(claimed.data));
+            assert.match(claimed.data.publish.ticket, /^wpt_/);
+            assert.strictEqual(claimed.data.schedule.state, 'live');
+            const streamId = claimed.data.stream.id;
+            await service.markPublishing(await service.getByPublicId(streamId));
+            // A watcher sees the live public stream: the robot camera beside the desk, the party as a count.
+            const view = await call('GET', `/api/streams/agent/${streamId}`, { as: 2 });
+            assert.strictEqual(view.status, 200, JSON.stringify(view.data));
+            assert.strictEqual(view.data.stream.robot_scene.robot_id, 'rob_scenario1');
+            assert.match(view.data.stream.robot_scene.embed_url, /\/panel\/rob_scenario1\/embed$/);
+            assert.deepStrictEqual(view.data.parties, { count: 2 });
+            assert.ok(!/host|people|names|members/i.test(JSON.stringify(view.data)), 'no party member list');
+            // Ending the stream ends the schedule and stops the bound robot through Bot.
+            const ended = await call('POST', `/api/streams/agent/${streamId}/end`, { as: 1 });
+            assert.strictEqual(ended.status, 200, JSON.stringify(ended.data));
+            const after = await call('GET', `/api/streams/agent/schedules/${sc.id}`, { as: 1 });
+            assert.strictEqual(after.data.schedule.state, 'ended');
+            assert.strictEqual(botHits.length, 1, 'Bot was told to stop the robot exactly once');
+            assert.strictEqual(botHits[0].url, '/internal/robots/rob_scenario1/stop');
+            assert.strictEqual(botHits[0].secret, 'scenario-secret');
+            assert.strictEqual(botHits[0].body.reason, 'agent_stream_ended');
+        } finally {
+            chat.partyCount = originalParty;
+            await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);
+            delete process.env.LIVE_BOT_EMBED;
+            delete process.env.BOT_KILL_URL;
+            delete process.env.BOT_KILL_SECRET;
+            await new Promise((ok) => botServer.close(ok));
+        }
+    });
+
     await check('the channel Agents tab draws the schedules above the cards', async () => {
         const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/channel.html'), 'utf8');
         assert.match(fragment, /id="ch-agents-schedules"/);
