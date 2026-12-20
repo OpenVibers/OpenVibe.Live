@@ -248,7 +248,7 @@ async function check(name, fn) {
         }
     });
 
-    await check('the full S7 flow: Today window, reminder, desk claim, robot scene and party, ending stops the robot', async () => {
+    await check('the full S7 flow: Today feed, reminder, heartbeat, desk claim, robot scene and party, ending stops the robot', async () => {
         // One scenario through every hop, with only the far seams faked: Chat's party count and Bot's HTTP door.
         process.env.LIVE_BOT_EMBED = '1';
         process.env.BOT_KILL_SECRET = 'scenario-secret';
@@ -257,7 +257,7 @@ async function check(name, fn) {
             let body = '';
             req.on('data', (d) => { body += d; });
             req.on('end', () => {
-                botHits.push({ url: req.url, secret: req.headers['x-ov-bot-kill'], body: JSON.parse(body || '{}') });
+                botHits.push({ method: req.method, url: req.url, secret: req.headers['x-ov-bot-kill'], body: JSON.parse(body || '{}') });
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end('{"ok":true}');
             });
@@ -266,42 +266,74 @@ async function check(name, fn) {
         process.env.BOT_KILL_URL = `http://127.0.0.1:${botServer.address().port}`;
         const chat = require('../server/chat/chat-client');
         const originalParty = chat.partyCount;
-        chat.partyCount = async () => ({ ok: true, count: 2 });
+        const partyCalls = [];
+        chat.partyCount = async (publicId) => { partyCalls.push(publicId); return { ok: true, count: 2 }; };
         try {
             await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run('rob_scenario1', channel.id);
-            // The owner schedules inside the 24-hour window; Today (here: a signed-in follower) sees it there.
+            // The owner schedules inside the 24-hour window; Today's public feed (no channel named) shows it there,
+            // and a schedule a day further out is not in the feed yet.
             const sc = await makeSchedule({ title: 'Robot party night', at: Date.now() + 23 * 60 * 60 * 1000 });
-            const windowList = await call('GET', '/api/streams/agent/schedules?channel=ann', { as: 2 });
-            assert.ok(windowList.data.schedules.some((s) => s.id === sc.id), 'the schedule is in the Today window');
+            const far = await makeSchedule({ title: 'Far future', at: Date.now() + 25 * 60 * 60 * 1000 });
+            const feed = await call('GET', '/api/streams/agent/schedules?public=1', { as: 2 });
+            assert.strictEqual(feed.status, 200, JSON.stringify(feed.data));
+            const feedIds = feed.data.schedules.map((s) => s.id);
+            assert.ok(feedIds.includes(sc.id), 'the schedule is in the Today feed');
+            assert.ok(!feedIds.includes(far.id), 'the 25-hour schedule is not in the feed yet');
             // A follower opts into a reminder: the answer is a count, never a name.
             const remind = await call('POST', `/api/streams/agent/schedules/${sc.id}/remind`, { as: 2 });
             assert.strictEqual(remind.status, 200, JSON.stringify(remind.data));
             assert.strictEqual(remind.data.reminders, 1);
-            // The desk is online; at the time it claims the schedule and gets the one publish ticket.
-            await schedules.heartbeat(ann, 'node/0.41.0');
+            // The desk heartbeats over its route; the sweep reads that heartbeat: a due probe schedule the online
+            // desk never claimed is missed as task_not_ready (seen), not desk_offline.
+            const hb = await call('POST', '/api/streams/agent/desk/heartbeat', { as: 1, body: { version: 'node/0.41.0' } });
+            assert.strictEqual(hb.status, 200, JSON.stringify(hb.data));
+            const probe = await makeSchedule({ title: 'Heartbeat probe' });
+            await due(probe.id);
+            await schedules.startDue();
+            const probeAfter = await call('GET', `/api/streams/agent/schedules/${probe.id}`, { as: 1 });
+            assert.strictEqual(probeAfter.data.schedule.state, 'missed');
+            assert.strictEqual(probeAfter.data.schedule.missed_reason, 'task_not_ready', 'the sweep saw the heartbeat');
+            assert.strictEqual(probeAfter.data.schedule.agent_stream_id, null);
+            // At its time the desk claims the scenario schedule and gets the one publish ticket — which validates
+            // for exactly this stream through the same lookup the WHIP gate uses.
             await due(sc.id);
             const claimed = await call('POST', `/api/streams/agent/schedules/${sc.id}/claim`, { as: 1 });
             assert.strictEqual(claimed.status, 201, JSON.stringify(claimed.data));
             assert.match(claimed.data.publish.ticket, /^wpt_/);
             assert.strictEqual(claimed.data.schedule.state, 'live');
             const streamId = claimed.data.stream.id;
-            await service.markPublishing(await service.getByPublicId(streamId));
-            // A watcher sees the live public stream: the robot camera beside the desk, the party as a count.
+            assert.strictEqual(claimed.data.schedule.agent_stream_id, streamId);
+            const streamRow = await service.getByPublicId(streamId);
+            const ticketRow = await require('../server/agent-streams/tickets').findPublish(claimed.data.publish.ticket);
+            assert.ok(ticketRow, 'the issued publish ticket validates');
+            assert.strictEqual(ticketRow.managed_stream_id, streamRow.managed_stream_id);
+            await service.markPublishing(streamRow);
+            // A watcher sees the stream actually live: state live, the robot camera beside the desk, and the party
+            // count Chat was asked about for this stream (and no other).
             const view = await call('GET', `/api/streams/agent/${streamId}`, { as: 2 });
             assert.strictEqual(view.status, 200, JSON.stringify(view.data));
+            assert.strictEqual(view.data.stream.state, 'live', 'the stream went live');
             assert.strictEqual(view.data.stream.robot_scene.robot_id, 'rob_scenario1');
             assert.match(view.data.stream.robot_scene.embed_url, /\/panel\/rob_scenario1\/embed$/);
             assert.deepStrictEqual(view.data.parties, { count: 2 });
+            assert.ok(partyCalls.includes(streamId), 'the party count was matched to this stream');
             assert.ok(!/host|people|names|members/i.test(JSON.stringify(view.data)), 'no party member list');
-            // Ending the stream ends the schedule and stops the bound robot through Bot.
+            // Ending the stream ends the schedule and stops the bound robot through Bot. The stop is awaited by
+            // service.end, and the receipt is still waited on with a deadline: a slow Bot door must not flake this.
             const ended = await call('POST', `/api/streams/agent/${streamId}/end`, { as: 1 });
             assert.strictEqual(ended.status, 200, JSON.stringify(ended.data));
-            const after = await call('GET', `/api/streams/agent/schedules/${sc.id}`, { as: 1 });
-            assert.strictEqual(after.data.schedule.state, 'ended');
+            const botDeadline = Date.now() + 10000;
+            while (!botHits.length && Date.now() < botDeadline) await new Promise((r) => setTimeout(r, 25));
             assert.strictEqual(botHits.length, 1, 'Bot was told to stop the robot exactly once');
+            assert.strictEqual(botHits[0].method, 'POST');
             assert.strictEqual(botHits[0].url, '/internal/robots/rob_scenario1/stop');
             assert.strictEqual(botHits[0].secret, 'scenario-secret');
             assert.strictEqual(botHits[0].body.reason, 'agent_stream_ended');
+            assert.strictEqual(botHits[0].body.stream_id, streamId, 'the stop names this stream');
+            const after = await call('GET', `/api/streams/agent/schedules/${sc.id}`, { as: 1 });
+            assert.strictEqual(after.data.schedule.state, 'ended');
+            const endedView = await call('GET', `/api/streams/agent/${streamId}`, { as: 2 });
+            assert.strictEqual(endedView.data.stream.state, 'ended');
         } finally {
             chat.partyCount = originalParty;
             await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);

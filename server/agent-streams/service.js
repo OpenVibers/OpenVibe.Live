@@ -341,7 +341,7 @@ async function end(row, { reason = 'ended' } = {}) {
     await require('./tickets').revokeAll(row.managed_stream_id);
     // S7: the schedule that started this stream ends with it, and a robot the channel is bound to is stopped.
     try { await require('./schedules').markEnded(row.managed_stream_id); } catch (err) { console.warn('[AgentStream] schedule end: ' + err.message); }
-    try { require('../bot/kill').stop(row); } catch (err) { console.warn('[AgentStream] bot stop: ' + err.message); }
+    try { await require('../bot/kill').stop(row); } catch (err) { console.warn('[AgentStream] bot stop: ' + err.message); }
     if (session) {
         try {
             const whip = require('../streaming/whip-handler');
