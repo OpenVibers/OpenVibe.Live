@@ -15,6 +15,13 @@
  * Health comes only from the worker's own check-ins: a check-in within the last WORKER_STALE_MS (a minute)
  * that reports the isolation Live requires. The owner can read that state and cannot change it.
  *
+ * Every check-in also appends an authorization record (agent_sandbox_worker_checkins, item 32): who
+ * attested (the token's principal), for whom, with what isolation, and the exact asset digests it
+ * reported (name -> sha256 of the bytes). The gate consumes that record: the registry row alone is not
+ * enough — the latest record must be the very check-in that last touched the registry and still match
+ * its isolation. When the reported assets change, the change is recorded (with the digests it replaced)
+ * and shown to the owner in the state read; it is never a silent overwrite.
+ *
  * Live never stores an endpoint and never calls the worker: the worker reports, it is not called.
  */
 const crypto = require('crypto');
@@ -41,6 +48,48 @@ function ulid(now = Date.now()) {
     let rand = '';
     for (let i = 0; i < 16; i++) rand += ALPHABET[bytes[i] % 32];
     return time + rand;
+}
+
+const ASSET_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * The asset digests a check-in reports: name -> sha256 hex of the exact bytes, 1 to 16 entries.
+ * Returns the cleaned map, or null when the report carries no usable digests.
+ */
+function cleanAssets(report) {
+    if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+    const entries = Object.entries(report);
+    if (!entries.length || entries.length > 16) return null;
+    const out = {};
+    for (const [name, digest] of entries) {
+        if (!ASSET_NAME_RE.test(name) || !SHA256_RE.test(String(digest))) return null;
+        out[name] = String(digest);
+    }
+    return out;
+}
+
+function assetsEqual(a, b) {
+    const x = a || {}, y = b || {};
+    const kx = Object.keys(x), ky = Object.keys(y);
+    if (kx.length !== ky.length) return false;
+    return kx.every((k) => x[k] === y[k]);
+}
+
+function parseJson(value) {
+    if (value == null) return null;
+    if (typeof value !== 'string') return value;
+    try { return JSON.parse(value); } catch { return null; }
+}
+
+/** The latest authorization record for a subject, or null (no table yet, or none recorded). */
+async function latestCheckIn(subject) {
+    try {
+        return await db.getDb().prepare(
+            'SELECT * FROM agent_sandbox_worker_checkins WHERE subject = ? ORDER BY checked_at DESC, id DESC LIMIT 1').get(String(subject)) || null;
+    } catch {
+        return null;
+    }
 }
 
 /** Does the report say the worker is isolated the way Live requires? */
@@ -72,20 +121,38 @@ async function workerFor(subject, { now = Date.now() } = {}) {
         return { ok: false, code: 'sandbox_worker_stale', reason: REASON, worker: row };
     }
     // The worker must still report the isolation Live requires.
-    let isolation = null;
-    try { isolation = typeof row.isolation === 'string' ? JSON.parse(row.isolation) : row.isolation; } catch { isolation = null; }
+    const isolation = parseJson(row.isolation);
     if (!isolationOk(isolation)) {
         return { ok: false, code: 'sandbox_worker_not_isolated', reason: REASON, worker: row };
     }
-    return { ok: true, worker: row };
+    // The gate consumes the authorization record: the latest check-in must be the very check-in that last
+    // touched the registry (same instant), still match its isolation, and carry usable asset digests. A
+    // registry row with no matching record — written before records existed, or edited by hand — is not
+    // a worker Live will run a stranger's request in.
+    const record = await latestCheckIn(subject);
+    if (!record || Number(record.checked_at) !== seen
+        || !assetsEqual(parseJson(record.isolation), isolation)
+        || !cleanAssets(parseJson(record.assets))) {
+        return { ok: false, code: 'sandbox_worker_unrecorded', reason: REASON, worker: row };
+    }
+    return { ok: true, worker: row, record };
 }
 
-/** The worker checks in: it is there, now, and it says how it is isolated. */
-async function checkIn({ subject, service = 'unknown', isolation = null, now = Date.now() }) {
+/**
+ * The worker checks in: it is there, now, says how it is isolated, and binds the exact asset bytes it
+ * reports (name -> sha256). The registry row is updated and one authorization record is appended; when
+ * the digests differ from the previous check-in the record says so and keeps what it replaced.
+ */
+async function checkIn({ subject, service = 'unknown', principal = null, isolation = null, assets = null, now = Date.now() }) {
     if (!subject) return { ok: false, code: 'sandbox_worker_no_subject' };
     if (!isolationOk(isolation)) {
         // A worker that cannot say it is isolated is not one: it is not registered at all.
         return { ok: false, code: 'sandbox_worker_not_isolated' };
+    }
+    const clean = cleanAssets(assets);
+    if (!clean) {
+        // No verifiable asset binding, no registration: the gate must be able to name the exact bytes.
+        return { ok: false, code: assets ? 'sandbox_worker_assets_invalid' : 'sandbox_worker_assets_missing' };
     }
     const at = Number(now);
     const existing = await db.getDb().prepare('SELECT id FROM agent_sandbox_workers WHERE subject = ? LIMIT 1').get(String(subject));
@@ -96,19 +163,36 @@ async function checkIn({ subject, service = 'unknown', isolation = null, now = D
          ON CONFLICT (subject) DO UPDATE SET status = 'ready', service = excluded.service,
              isolation = excluded.isolation, last_seen_at = excluded.last_seen_at`)
         .run(id, String(subject), String(service || 'unknown'), JSON.stringify(isolation), at, at);
-    return { ok: true, id, subject: String(subject), last_seen_at: at };
+    const previous = await latestCheckIn(subject);
+    const previousAssets = previous ? cleanAssets(parseJson(previous.assets)) : null;
+    const changed = previousAssets ? !assetsEqual(previousAssets, clean) : false;
+    const recordId = 'sbwc_' + ulid(at);
+    await db.getDb().prepare(
+        `INSERT INTO agent_sandbox_worker_checkins
+             (id, worker_id, subject, service, principal, isolation, assets, assets_changed, previous_assets, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(recordId, id, String(subject), String(service || 'unknown'), String(principal || service || 'unknown'),
+            JSON.stringify(isolation), JSON.stringify(clean), changed, changed ? JSON.stringify(previousAssets) : null, at);
+    return { ok: true, id, subject: String(subject), last_seen_at: at, record_id: recordId, assets_changed: changed };
 }
 
-/** What the owner page shows: is there a worker, and is it healthy? */
+/** What the owner page shows: is there a worker, and is it healthy — and exactly which bytes it runs. */
 async function state(subject, { now = Date.now() } = {}) {
     const found = await workerFor(subject, { now });
+    const record = found.record || await latestCheckIn(subject);
     return {
         ready: found.ok === true,
         code: found.ok ? null : found.code,
         reason: found.ok ? null : REASON,
         last_seen_at: found.ok ? Number(found.worker.last_seen_at) : (found.worker ? Number(found.worker.last_seen_at) : null),
         stale_after_ms: WORKER_STALE_MS,
+        service: record ? String(record.service) : null,
+        principal: record ? String(record.principal) : null,
+        assets: record ? cleanAssets(parseJson(record.assets)) : null,
+        assets_changed: record ? !!Number(record.assets_changed) : false,
+        assets_changed_at: record && Number(record.assets_changed) ? Number(record.checked_at) : null,
+        previous_assets: record && Number(record.assets_changed) ? cleanAssets(parseJson(record.previous_assets)) : null,
     };
 }
 
-module.exports = { WORKER_STALE_MS, REASON, REQUIRED_ISOLATION, isolationOk, workerFor, checkIn, state, ulid };
+module.exports = { WORKER_STALE_MS, REASON, REQUIRED_ISOLATION, isolationOk, cleanAssets, workerFor, checkIn, state, latestCheckIn, ulid };

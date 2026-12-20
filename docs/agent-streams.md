@@ -226,9 +226,20 @@ holds the capability `live.agent_sandbox.register`, and it names the person it w
 ```
 POST /api/streams/agent/<ags_id>/plays/worker   the worker checks in (service token, X-OV-Subject)
     body: { "isolation": { "host_network": false, "credentials": false, "profile": false,
-                            "egress_proxy": true, "workspace": "ephemeral" } }
+                            "egress_proxy": true, "workspace": "ephemeral" },
+            "assets": { "worker-image": "<sha256 of the exact bytes>", "guard-proxy": "<sha256>" } }
 GET  /api/streams/agent/<ags_id>/plays/worker   is there a worker, and is it healthy? (the owner)
 ```
+
+Every check-in appends a verifiable authorization record (item 32): the attesting principal, the person
+it works for, the isolation it reported, and the exact asset digests — name to sha256 of the bytes — so
+the approval names the bytes, never a bare name or link. A check-in without usable digests is refused
+(422 `sandbox_worker_assets_missing` / `sandbox_worker_assets_invalid`) and registers nothing. The gate
+(a worker is healthy) consumes the record: the latest record must be the very check-in that last touched
+the registry and still match its isolation; a registry row with no matching record is refused
+(`sandbox_worker_unrecorded`). When the reported assets change, the new record keeps what it replaced
+(`assets_changed`, `previous_assets`) and the owner state read shows both, with when it changed —
+a change is recorded and re-attested isolation carries the gate, never a silent overwrite.
 
 The owner's own session is refused (403 `sandbox_worker.not_the_worker`), a desk ticket is refused, and a token
 without the capability is refused (403 `capability.denied`). An owner who could register a worker would

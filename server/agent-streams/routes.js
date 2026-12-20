@@ -627,7 +627,9 @@ router.post('/:id/plays/worker', auth.sandboxRegistrar, async (req, res) => {
         const out = await sandbox.checkIn({
             subject: row.owner_subject,
             service: req.sandboxWorker.service,
+            principal: req.sandboxWorker.service,
             isolation: body.isolation || null,
+            assets: body.assets || null,
         });
         if (!out.ok) {
             return fail(res, 422, out.code, 'A worker that cannot say it is isolated is not registered');

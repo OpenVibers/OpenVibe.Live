@@ -27,6 +27,8 @@ console.error = (...a) => process.stderr.write(a.join(' ') + '\n');
 
 const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1' };
 const ISOLATION = { host_network: false, credentials: false, profile: false, egress_proxy: true, workspace: 'ephemeral' };
+const ASSETS = { 'worker-image': 'a'.repeat(64), 'guard-proxy': 'b'.repeat(64) };
+const ASSETS2 = { 'worker-image': 'c'.repeat(64), 'guard-proxy': 'b'.repeat(64) };
 let failures = 0;
 async function check(name, fn) {
     try { await fn(); quiet('  ✓', name); }
@@ -72,6 +74,11 @@ async function check(name, fn) {
     const moderation = require('../server/chat/moderation-client');
     moderation.getChannelModeration = async () => ({ settings: {}, moderator_ids: [] });
 
+    // The DB is shared across local runs: clear any worker a previous run left behind (fresh within the
+    // minute, it would otherwise make the "refused without a worker" checks below pass vacuously).
+    await raw.prepare('DELETE FROM agent_sandbox_worker_checkins WHERE subject = ?').run(SID.ann);
+    await raw.prepare('DELETE FROM agent_sandbox_workers WHERE subject = ?').run(SID.ann);
+
     const ann = await db.getUserById(1);
     const stream = await service.create({
         user: ann,
@@ -98,7 +105,7 @@ async function check(name, fn) {
     // The owner's own session asks: the mode is the owner's to choose.
     const voice = (body) => call('PUT', `/api/streams/agent/${stream.public_id}/voice`, { as: 1, body });
     const checkIn = (opts = {}) => call('POST', `/api/streams/agent/${stream.public_id}/plays/worker`, {
-        token: 'tok-worker', subject: SID.ann, body: { isolation: ISOLATION }, ...opts,
+        token: 'tok-worker', subject: SID.ann, body: { isolation: ISOLATION, assets: ASSETS }, ...opts,
     });
 
     quiet('agent streams S6: the chat plays mode');
@@ -164,6 +171,59 @@ async function check(name, fn) {
         const mode = await voice({ mode: 'chatplays' });
         assert.strictEqual(mode.status, 200, JSON.stringify(mode.data));
         assert.strictEqual(mode.data.voice.mode, 'chatplays');
+    });
+
+    await check('a check-in without asset digests is not registered, and the last good record still stands', async () => {
+        const r = await checkIn({ body: { isolation: ISOLATION } });
+        assert.strictEqual(r.status, 422, JSON.stringify(r.data));
+        assert.strictEqual(r.data.code, 'sandbox_worker_assets_missing');
+        const bad = await checkIn({ body: { isolation: ISOLATION, assets: { 'worker-image': 'not-a-sha256' } } });
+        assert.strictEqual(bad.status, 422, JSON.stringify(bad.data));
+        assert.strictEqual(bad.data.code, 'sandbox_worker_assets_invalid');
+        const state = await call('GET', `/api/streams/agent/${stream.public_id}/plays/worker`, { as: 1 });
+        assert.strictEqual(state.data.worker.ready, true, 'the earlier recorded check-in still stands');
+        assert.deepStrictEqual(state.data.worker.assets, ASSETS);
+    });
+
+    await check('the authorization record binds the principal, the isolation and the exact asset bytes', async () => {
+        const state = await call('GET', `/api/streams/agent/${stream.public_id}/plays/worker`, { as: 1 });
+        assert.strictEqual(state.data.worker.principal, 'svc:sandbox', 'the attesting principal is named');
+        assert.strictEqual(state.data.worker.assets_changed, false);
+        const record = await sandbox.latestCheckIn(SID.ann);
+        assert.ok(record, 'a record exists');
+        assert.strictEqual(record.principal, 'svc:sandbox');
+        assert.deepStrictEqual(typeof record.assets === 'string' ? JSON.parse(record.assets) : record.assets, ASSETS);
+        assert.deepStrictEqual(typeof record.isolation === 'string' ? JSON.parse(record.isolation) : record.isolation, ISOLATION);
+        const registry = await raw.prepare('SELECT * FROM agent_sandbox_workers WHERE subject = ?').get(SID.ann);
+        assert.strictEqual(record.worker_id, registry.id, 'the record binds the registry worker');
+        assert.strictEqual(Number(record.checked_at), Number(registry.last_seen_at), 'the record is the latest registry touch');
+    });
+
+    await check('changed assets are recorded with what they replaced, shown to the owner, and the gate re-attests', async () => {
+        const r = await checkIn({ body: { isolation: ISOLATION, assets: ASSETS2 } });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+        const state = await call('GET', `/api/streams/agent/${stream.public_id}/plays/worker`, { as: 1 });
+        assert.strictEqual(state.data.worker.ready, true, 'isolation was re-attested with the new bytes');
+        assert.strictEqual(state.data.worker.assets_changed, true);
+        assert.ok(state.data.worker.assets_changed_at, 'when it changed is shown');
+        assert.deepStrictEqual(state.data.worker.assets, ASSETS2);
+        assert.deepStrictEqual(state.data.worker.previous_assets, ASSETS, 'what it replaced is kept');
+        const record = await sandbox.latestCheckIn(SID.ann);
+        assert.strictEqual(Number(record.assets_changed), 1);
+        assert.deepStrictEqual(typeof record.previous_assets === 'string' ? JSON.parse(record.previous_assets) : record.previous_assets, ASSETS);
+    });
+
+    await check('a registry row with no matching authorization record is not a worker the gate accepts', async () => {
+        await raw.prepare('DELETE FROM agent_sandbox_worker_checkins WHERE subject = ?').run(SID.ann);
+        const state = await call('GET', `/api/streams/agent/${stream.public_id}/plays/worker`, { as: 1 });
+        assert.strictEqual(state.data.worker.ready, false);
+        assert.strictEqual(state.data.worker.code, 'sandbox_worker_unrecorded');
+        const mode = await voice({ mode: 'chatplays' });
+        assert.strictEqual(mode.status, 409, JSON.stringify(mode.data));
+        assert.strictEqual(mode.data.code, 'chatplays_needs_sandbox_worker');
+        const back = await checkIn();
+        assert.strictEqual(back.status, 200, JSON.stringify(back.data));
+        assert.strictEqual(back.data.worker.ready, true, 'a fresh recorded check-in restores the worker');
     });
 
     await check('a worker that fell silent is not there', async () => {
