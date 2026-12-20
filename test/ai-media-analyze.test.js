@@ -569,25 +569,26 @@ const server = http.createServer((req, res) => {
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
-            // Rounding revalidation (04:46): a short cue at a part join must not round
-            // into a zero-length cue on the boundary; a cue surviving rounding keeps
-            // its place.
+            // Revalidate at millisecond precision: keep a playable 3 ms cue, but
+            // never publish one that still collapses to zero length after rounding.
             recordings.presentParts = async () => ([
                 { vod_id: 923, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
                 { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
             ]);
             db.getTimeline = async () => ([
                 { start_sec: 99.996, end_sec: 99.999, label: 'Edge', confidence: 0.99 },
+                { start_sec: 99.9991, end_sec: 99.9993, label: 'SubMs', confidence: 0.99 },
                 { start_sec: 98.2, end_sec: 99.4, label: 'NearEdge', confidence: 0.9 },
             ]);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (923)');
             const before923 = calls.length;
-            await remote.analyze('vod', { id: 923, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000016',
-                recording: { vod_id: 923, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 923 }, { vod_id: 921 }] } });
+            await remote.analyze('vod', { id: 923, status: 'ready', user_id: 7, duration_seconds: 100, stream_id: 55, object_id: 'med_desc000000000000000016',
+                recording: { vod_id: 923, hls_url: 'https://example.test/hls.m3u8', duration_ms: 200000, parts: [{ vod_id: 923 }, { vod_id: 921 }] } });
             const desc923 = calls.slice(before923).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc923.length, 1, 'the join-rounding fixture publishes');
-            assert.deepStrictEqual(desc923[0].events.map((e) => [e.start_sec, e.end_sec, e.label]), [[98.2, 99.4, 'NearEdge']],
-                'the edge cue rounds to zero-length on the boundary and drops; the near-edge cue keeps its place');
+            assert.strictEqual(desc923[0].duration, 200, 'published descriptions use the joined length, not the first part');
+            assert.deepStrictEqual(desc923[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[98.2, 99.4, 'NearEdge'], [99.996, 99.999, 'Edge']], 'only the sub-ms cue collapses and is dropped');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 

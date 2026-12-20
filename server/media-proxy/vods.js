@@ -476,7 +476,7 @@ router.get('/:id/memories', optionalAuth, async (req, res) => {
             description: db.publicMemoryText(m.description),
             tags: m.tags ? (() => { try { return JSON.parse(m.tags); } catch { return []; } })() : [],
         }));
-        res.json({ memories: await inVodTime(vod, memories, 'offset_seconds') });
+        res.json({ memories: await inVodTime(vod, memories, 'offset_seconds', { round: false }) });
     } catch {
         res.status(500).json({ error: 'Failed to load AI timeline' });
     }

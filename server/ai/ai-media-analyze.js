@@ -6,7 +6,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
-const { inVodTime, clockMapping } = require('../media-proxy/vod-time');
+const { inVodTime, clockMapping, playbackDuration } = require('../media-proxy/vod-time');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision, mediaPlanOf, verifiedSourceRevision } = require('../media-proxy/source-revision');
 
 const inFlight = new Set();
@@ -344,7 +344,7 @@ async function publishDescriptions(kind, item, lang, isCurrent = null) {
     if (!evts.length) return 'skip';
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return 'retry';
-    const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
+    const duration = playbackDuration(item) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
     if (isCurrent && !await isCurrent()) return 'stale';
     // These cues come from Live's sound timeline, not from AI's verified file input.
     const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts }).catch(() => ({ status: 0 }));

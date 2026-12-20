@@ -78,7 +78,8 @@ function cues(events, { spanSec = 0 } = {}) {
         out.push(cue);
         last.set(c.text, cue);
     }
-    return out.map((c) => ({ start: Math.round(c.start * 100) / 100, end: Math.round(c.end * 100) / 100, text: c.text }));
+    // Preserve source time until Live assigns each cue to its recorded part.
+    return out;
 }
 
 /**

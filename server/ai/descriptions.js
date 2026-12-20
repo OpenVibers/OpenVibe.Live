@@ -173,9 +173,9 @@ async function vodVtt(vod) {
     const rows = spoken(linked) >= spoken(streamRows) && linked.length ? linked : streamRows;
     let memories = [];
     try { memories = await db.getStreamMemories(streamId) || []; } catch { memories = []; }
-    const duration = Number(vod.duration_seconds || vod.duration) || (rows.concat(memories.map((m) => ({ start_sec: m.offset_seconds }))).reduce((max, r) => Math.max(max, Number(r.start_sec || r.offset_seconds) || 0), 0) + 10);
+    const { inVodTime, playbackDuration } = require('../media-proxy/vod-time');
+    const duration = playbackDuration(vod) || (rows.concat(memories.map((m) => ({ start_sec: m.offset_seconds }))).reduce((max, r) => Math.max(max, Number(r.start_sec || r.offset_seconds) || 0), 0) + 10);
     if (!memories.length || !(duration > 0)) return '';
-    const { inVodTime } = require('../media-proxy/vod-time');
     let shiftedRows = rows;
     let shiftedNotes = memories;
     try {

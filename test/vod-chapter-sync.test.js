@@ -60,5 +60,23 @@ const recordings = require('../server/streaming/recordings');
     }
     assert.strictEqual(recordings.toRecordingTime(parts, 630), null, 'a gap moment is in no clock');
     assert.strictEqual(recordings.toRecordingTime(parts, 600), 600, 'part 1 keeps its last instant (closed end there)');
+    // No gap: exact stream boundary belongs to the new part, even with
+    // fractional Media offsets. Raw timestamps are used before rounding.
+    const fractional = [
+        { start_sec: 0, duration_sec: 8.303, stream_offset_sec: 0.1 },
+        { start_sec: 8.303, duration_sec: 7.5, stream_offset_sec: 8.403 },
+    ];
+    const mapped = await inVodTime(joinedVod, [
+        { t: 8.402, end: 8.405, name: 'straddles join' },
+        { t: 8.403, end: 8.803, name: 'opens new part' },
+        { t: 15.902, end: 16, name: 'clamped final cue' },
+        { t: 15.903, name: 'exact final end' },
+    ], 't', { round: false, mapping: { parts: fractional } });
+    assert.deepStrictEqual(mapped.map((r) => [r.t, r.end, r.name]), [
+        [8.302, 8.303, 'straddles join'],
+        [8.303, 8.703, 'opens new part'],
+        [15.802, 15.803, 'clamped final cue'],
+    ]);
+
     console.log('vod chapter sync: joined and per-part clocks agree across the join');
 })().catch((e) => { console.error(e); process.exit(1); });
