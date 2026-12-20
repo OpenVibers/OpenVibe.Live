@@ -1,6 +1,6 @@
 'use strict';
 // Automatic UTC-day recap reels (plan-media-brain item 160): pure selection rules and the channel/day route,
-// preserving report visibility and excluding private/non-public clips.
+// preserving report visibility, checking current clip/recording access, and excluding private/non-public media.
 const assert = require('assert');
 const http = require('http');
 const express = require('express');
@@ -8,6 +8,7 @@ const db = require('../server/db/database');
 const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
 
 (async () => {
+    process.env.TZ = 'America/Los_Angeles';
     assert.strictEqual(utcDayBounds('2026-12-18').startMs, Date.parse('2026-12-18T00:00:00Z'));
     assert.strictEqual(utcDayBounds('2026-02-30'), null);
     assert.strictEqual(utcDayBounds('bad'), null);
@@ -29,35 +30,59 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
     assert.deepStrictEqual(reel.clips.map((c) => c.clip_id), [11, 13, 14]);
     assert.strictEqual(reel.total_duration_seconds, 120);
     assert.strictEqual(reel.clip_count, 3);
-    assert.ok(reel.clips.every((c) => c.day === undefined && c._when === undefined));
+    assert.ok(reel.clips.every((c) => c.day === undefined && c._when === undefined && c._source === undefined));
     assert.ok(!reel.clips.some((c) => c.clip_id === 12), 'private clip excluded');
     assert.throws(() => buildDailyReel(recaps, 'nope'), /Invalid UTC day/);
+
     const many = [{ stream: stream(4, '2026-12-18T05:00:00Z'), clips: Array.from({ length: 20 }, (_, i) => ({ id: 100 + i, title: 'c' + i, duration_seconds: 10, view_count: 20 - i })) }];
     const capped = buildDailyReel(many, '2026-12-18');
     assert.strictEqual(capped.clip_count, 12);
     assert.strictEqual(capped.total_duration_seconds, 120);
 
-    // Route: public reports only for readers; owner sees own; by-subject strict; invalid day 400; unknown 404.
+    const fractional = [{ stream: stream(5, '2026-12-18T06:00:00Z'), clips: Array.from({ length: 12 }, (_, i) => ({ id: 200 + i, title: 'f' + i, duration_seconds: 15.49, view_count: 100 - i, start_time: i })) }];
+    const fr = buildDailyReel(fractional, '2026-12-18');
+    assert.strictEqual(fr.clip_count, 11, '180 seconds is enforced on actual 15.49s durations');
+    assert.strictEqual(fr.total_duration_seconds, 170.39);
+
+    const bareUtc = buildDailyReel([{ stream: stream(6, '2026-12-18 23:45:00'), clips: [{ id: 61, title: 'Late UTC', duration_seconds: 10, view_count: 1 }] }], '2026-12-18');
+    assert.deepStrictEqual(bareUtc.clips.map((c) => c.clip_id), [61], 'bare database timestamps are UTC, not local time');
+
+    const bySource = buildDailyReel([{ stream: stream(7, '2026-12-18T07:00:00Z'), clips: [
+        { id: 900, title: 'Earlier source', duration_seconds: 10, view_count: 10, start_time: 20 },
+        { id: 100, title: 'Later source', duration_seconds: 10, view_count: 10, start_time: 120 },
+    ] }], '2026-12-18');
+    assert.deepStrictEqual(bySource.clips.map((c) => c.clip_id), [900, 100], 'clips within one stream sort by source time, not id');
+
+    // Route: current Media access + metadata override stored reports; public cache is never used for a revocable reel.
     await db.initDb();
     const visibility = require('../server/rundown/visibility');
+    const media = require('../server/media-client');
     await db.createUser({ username: 'dailyrecap', email: 'dailyrecap@x', password_hash: 'x', display_name: 'dailyrecap', stream_key: 'dailyrecap'.padEnd(32, '0') });
     const owner = Number((await db.get('SELECT id FROM users WHERE username = ?', ['dailyrecap'])).id);
     const subject = 'usr_01J0000000000000000000000C';
     await db.run("INSERT INTO linked_accounts (user_id,service,service_user_id,service_username,subject_id) VALUES (?,'network','12','dailyrecap',?)", [owner, subject]);
-    const mk = async (title, started) => {
+    const clips = new Map(), vods = new Map();
+    const mk = async (title, started, vis = 'public') => {
         const id = Number((await db.createStream({ user_id: owner, title, category: 'Just Chatting', protocol: 'rtmp' })).lastInsertRowid);
         await db.run("UPDATE streams SET is_live = 0, duration_seconds = 7200, started_at = ? WHERE id = ?", [started, id]);
         await db.run('INSERT INTO rundown_episodes (stream_id, user_id, title, vod_id) VALUES (?, ?, ?, ?)', [id, owner, title, id + 9000]).catch(() => {});
         await db.run('INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, ?, ?, 0, ov_now())', [id, owner, JSON.stringify({
-            stream: { id, title, started_at: started }, clips: [
+            stream: { id, title, started_at: started },
+            vod: { id: id + 9000, title: title + ' VOD' },
+            clips: [
                 { id: id * 10 + 1, title: title + ' clip', duration_seconds: 30, view_count: 10, thumbnail_url: null },
                 { id: id * 10 + 2, title: title + ' private', duration_seconds: 30, view_count: 99, is_public: 0 },
             ],
         })]);
+        vods.set(id + 9000, { id: id + 9000, stream_id: id, status: 'ready', visibility: vis });
+        clips.set(id * 10 + 1, { id: id * 10 + 1, stream_id: id, vod_id: id + 9000, title: title + ' clip', duration_seconds: 30, view_count: 10, thumbnail_url: null, start_time: 10, status: 'ready', visibility: 'public', is_public: 1 });
+        clips.set(id * 10 + 2, { id: id * 10 + 2, stream_id: id, vod_id: id + 9000, title: title + ' private', duration_seconds: 30, view_count: 99, thumbnail_url: null, start_time: 20, status: 'ready', visibility: vis === 'private' ? 'private' : 'public', is_public: vis === 'private' ? 0 : 1 });
         return id;
     };
-    const pub = await mk('Public day', '2026-12-18T10:00:00Z');
-    const priv = await mk('Private day', '2026-12-18T11:00:00Z');
+    media.getClip = async (cid) => clips.get(Number(cid)) || null;
+    media.getVod = async (vid) => vods.get(Number(vid)) || null;
+    const pub = await mk('Public day', '2026-12-18T10:00:00Z', 'public');
+    const priv = await mk('Private day', '2026-12-18T11:00:00Z', 'private');
     await visibility.noteVodVisibility(pub, 'public');
     await visibility.noteVodVisibility(priv, 'private');
     const app = express();
@@ -67,7 +92,8 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
     try {
         const r = await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`);
         assert.strictEqual(r.status, 200);
-        assert.match(r.headers.get('cache-control') || '', /public/);
+        assert.doesNotMatch(r.headers.get('cache-control') || '', /public/);
+        assert.match(r.headers.get('cache-control') || '', /no-store/);
         const body = await r.json();
         assert.strictEqual(body.day, '2026-12-18');
         assert.deepStrictEqual(body.reel.clips.map((c) => c.clip_id), [pub * 10 + 1]);
@@ -78,7 +104,25 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
         assert.strictEqual((await strict.json()).subject_id, subject);
         assert.strictEqual((await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-02-30`)).status, 400);
         assert.strictEqual((await fetch(`${base}/api/recap/channel/nobody/daily/2026-12-18`)).status, 404);
-        console.log('recap daily reel: UTC-day selection/caps/privacy and channel/day routes pass');
+
+        const publicClip = clips.get(pub * 10 + 1), publicVod = vods.get(pub + 9000);
+        publicClip.title = 'Renamed current clip';
+        const renamed = await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json();
+        assert.strictEqual(renamed.reel.clips[0].title, 'Renamed current clip', 'current metadata is returned');
+        publicClip.visibility = 'private';
+        assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'a later private clip leaves the reel');
+        publicClip.visibility = 'public';
+        publicVod.visibility = 'private';
+        assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'a private recording never enters the reel');
+        publicVod.visibility = 'public';
+        publicVod.stream_id = null;
+        assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'an unlinked recording leaves the reel');
+        publicVod.stream_id = pub;
+        clips.delete(pub * 10 + 1);
+        assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'a withdrawn clip leaves the reel');
+        notes('recap daily reel: UTC-day selection/caps/privacy/source order and current Media access pass');
     } finally { server.close(); }
     process.exit(0);
 })().catch((e) => { console.error(e.stack || e); process.exit(1); });
+
+function notes(message) { console.log(message); }

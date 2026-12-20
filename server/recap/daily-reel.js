@@ -9,6 +9,24 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_CLIPS = 12;
 const MAX_SECONDS = 180;
 
+function parseTime(value) {
+    const raw = value == null ? '' : String(value).trim();
+    if (!raw) return NaN;
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(raw)) {
+        return Date.parse(raw.replace(' ', 'T') + 'Z');
+    }
+    return Date.parse(raw);
+}
+
+function sourceTimeOf(c) {
+    for (const key of ['start_time', 'start_s', 'start_seconds', 'start_sec']) {
+        if (c[key] == null) continue;
+        const n = Number(c[key]);
+        if (Number.isFinite(n)) return n;
+    }
+    return 0;
+}
+
 function utcDayBounds(day) {
     const s = String(day == null ? '' : day);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
@@ -25,48 +43,52 @@ function buildDailyReel(recaps, day) {
     for (const r of (Array.isArray(recaps) ? recaps : [])) {
         const stream = r && r.stream;
         if (!stream) continue;
-        const when = Date.parse(stream.started_at || stream.ended_at || '');
+        const when = parseTime(stream.started_at || stream.ended_at || '');
         if (!Number.isFinite(when) || when < bounds.startMs || when >= bounds.endMs) continue;
         const streamId = Number(stream.id != null ? stream.id : r.stream_id);
         if (!Number.isSafeInteger(streamId) || streamId <= 0) continue;
         for (const c of (Array.isArray(r.clips) ? r.clips : [])) {
             if (!c || c.id == null) continue;
             if (c.is_public === false || c.is_public === 0 || c.visibility === 'private') continue;
-            const duration = Math.round(Number(c.duration_seconds != null ? c.duration_seconds : c.duration) || 0);
-            if (duration <= 0 || duration > MAX_SECONDS) continue;
+            const rawDuration = Number(c.duration_seconds != null ? c.duration_seconds : c.duration);
+            if (!Number.isFinite(rawDuration) || rawDuration <= 0) continue;
+            const durationMs = Math.round(rawDuration * 1000);
+            if (durationMs <= 0 || durationMs > MAX_SECONDS * 1000) continue;
             candidates.push({
                 clip_id: c.id,
                 stream_id: streamId,
                 stream_title: String(stream.title || 'Untitled stream').slice(0, 200),
                 title: String(c.title || 'Clip').slice(0, 200),
                 thumbnail_url: c.thumbnail_url || null,
-                duration_seconds: duration,
+                duration_seconds: durationMs / 1000,
                 view_count: Math.max(0, Math.round(Number(c.view_count) || 0)),
                 started_at: stream.started_at || null,
                 _when: when,
+                _source: sourceTimeOf(c),
+                _ms: durationMs,
             });
         }
     }
-    // Best clips first for selection; ties stay stable by stream time then clip id.
-    candidates.sort((a, b) => b.view_count - a.view_count || a._when - b._when || String(a.clip_id).localeCompare(String(b.clip_id)));
+    // Best clips first for selection; ties stay stable by stream time, source time then clip id.
+    candidates.sort((a, b) => b.view_count - a.view_count || a._when - b._when || a._source - b._source || String(a.clip_id).localeCompare(String(b.clip_id)));
     const picked = [], seen = new Set();
-    let total = 0;
+    let totalMs = 0;
     for (const c of candidates) {
         if (picked.length >= MAX_CLIPS) break;
         const key = String(c.clip_id);
         if (seen.has(key)) continue;
-        if (total + c.duration_seconds > MAX_SECONDS) continue;
+        if (totalMs + c._ms > MAX_SECONDS * 1000) continue;
         seen.add(key);
-        total += c.duration_seconds;
+        totalMs += c._ms;
         picked.push(c);
     }
-    // The reel plays in stream-time order so a daily recap reads chronologically.
-    picked.sort((a, b) => a._when - b._when || String(a.clip_id).localeCompare(String(b.clip_id)));
+    // The reel plays in stream-time and source-time order so a daily recap reads chronologically.
+    picked.sort((a, b) => a._when - b._when || a._source - b._source || String(a.clip_id).localeCompare(String(b.clip_id)));
     return {
         day: bounds.day,
         clip_count: picked.length,
-        total_duration_seconds: total,
-        clips: picked.map(({ _when, ...c }) => c),
+        total_duration_seconds: totalMs / 1000,
+        clips: picked.map(({ _when, _source, _ms, ...c }) => c),
     };
 }
 

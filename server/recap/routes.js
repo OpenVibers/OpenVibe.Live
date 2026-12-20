@@ -38,6 +38,53 @@ async function channelUserFor(req) {
     return { user, subject };
 }
 
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const freshRead = { headers: { 'x-ov-fresh-read': '1' } };
+function withdrawn(item) {
+    return !item || typeof item !== 'object'
+        || item.deleted_at != null || item.removed_at != null || item.withdrawn_at != null
+        || item.is_deleted === true || item.is_deleted === 1 || item.deleted === true;
+}
+function publicMedia(item) {
+    if (withdrawn(item)) return false;
+    if (item.audience != null) return item.audience === 'public';
+    if (item.visibility != null) return item.visibility === 'public';
+    if (item.is_public != null) return item.is_public === true || Number(item.is_public) === 1;
+    return false;
+}
+function publicClip(item) {
+    if (!publicMedia(item)) return false;
+    return item.status == null || item.status === 'ready';
+}
+function publicVod(item) {
+    if (!publicMedia(item)) return false;
+    return !item.is_recording && (item.status == null || item.status === 'ready');
+}
+function linkedToStream(item, streamId) {
+    if (!item || typeof item !== 'object') return false;
+    if (hasOwn(item, 'stream_id') && Number(item.stream_id) !== Number(streamId)) return false;
+    return true;
+}
+function clipViewCount(current, stored) {
+    if (current && current.view_count != null && Number.isFinite(Number(current.view_count))) return Math.max(0, Number(current.view_count));
+    if (current && current.counts && typeof current.counts === 'object') {
+        const n = Number(current.counts.views != null ? current.counts.views : current.counts.view_count);
+        if (Number.isFinite(n)) return Math.max(0, n);
+    }
+    return Math.max(0, Number(stored && stored.view_count) || 0);
+}
+function clipStartTime(current, stored) {
+    for (const obj of [current, stored]) {
+        if (!obj) continue;
+        for (const key of ['start_time', 'start_s', 'start_seconds', 'start_sec']) {
+            if (obj[key] == null) continue;
+            const n = Number(obj[key]);
+            if (Number.isFinite(n)) return n;
+        }
+    }
+    return 0;
+}
+
 router.get('/channel/by-subject/:subject_id/daily/:day', optionalAuth, dailyRecapReel);
 router.get('/channel/:username/daily/:day', optionalAuth, dailyRecapReel);
 async function dailyRecapReel(req, res) {
@@ -51,20 +98,92 @@ async function dailyRecapReel(req, res) {
         const verified = await require('../auth/identity-sync').subjectOf(user.id);
         if (subject && verified !== subject) return res.status(404).json({ error: 'Channel not found' });
         const sqlTs = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
-        const rows = await db.all(`SELECT r.stream_id, r.json FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+        const rows = await db.all(`SELECT r.stream_id, r.json, s.title AS stream_title, s.started_at AS stream_started_at
+            FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
             WHERE r.user_id = ? AND s.started_at >= ? AND s.started_at < ? ORDER BY s.started_at ASC, r.stream_id ASC LIMIT 200`,
             [user.id, sqlTs(bounds.startMs), sqlTs(bounds.endMs)]);
+        const media = require('../media-client');
+        const clipCache = new Map();
+        const vodCache = new Map();
+        const currentClip = (id) => {
+            const key = String(id);
+            if (!clipCache.has(key)) clipCache.set(key, (async () => {
+                try { return await media.getClip(id, freshRead); } catch { return null; }
+            })());
+            return clipCache.get(key);
+        };
+        const currentVod = (id) => {
+            const key = String(id);
+            if (!vodCache.has(key)) vodCache.set(key, (async () => {
+                try { return await media.getVod(id, freshRead); } catch { return null; }
+            })());
+            return vodCache.get(key);
+        };
+        const owner = reader.userId != null && reader.userId === Number(user.id);
         const recaps = [];
         for (const row of rows || []) {
             let parsed = null; try { parsed = JSON.parse(row.json); } catch { parsed = null; }
             if (!parsed) continue;
-            const eff = await visibility.effective(row.stream_id);
-            const owner = reader.userId != null && reader.userId === Number(user.id);
-            if (!(eff.audience === 'public' || owner)) continue;
-            recaps.push(parsed);
+            const streamId = Number(row.stream_id);
+            if (!Number.isSafeInteger(streamId) || streamId <= 0) continue;
+            const eff = await visibility.effective(streamId);
+            if (!eff || eff.vod !== 'public' || !(eff.audience === 'public' || owner)) continue;
+            const reportVod = parsed.vod;
+            const reportVodIds = [];
+            if (reportVod != null) {
+                const id = Number(reportVod.id);
+                if (!Number.isSafeInteger(id) || id <= 0) continue;
+                reportVodIds.push(id);
+            } else {
+                const vodId = await visibility.vodIdFor(streamId);
+                if (vodId) reportVodIds.push(vodId);
+            }
+            let recordingOk = true;
+            for (const id of reportVodIds) {
+                const vod = await currentVod(id);
+                if (!publicVod(vod) || !linkedToStream(vod, streamId)) { recordingOk = false; break; }
+            }
+            if (!recordingOk) continue;
+            const clips = [];
+            for (const stored of (Array.isArray(parsed.clips) ? parsed.clips : [])) {
+                if (!stored || stored.id == null) continue;
+                if (stored.is_public === false || stored.is_public === 0 || stored.visibility === 'private') continue;
+                const cur = await currentClip(stored.id);
+                if (!cur || !publicClip(cur) || !linkedToStream(cur, streamId)) continue;
+                if (cur.vod_id != null) {
+                    const vod = await currentVod(cur.vod_id);
+                    if (!publicVod(vod) || !linkedToStream(vod, streamId)) continue;
+                }
+                const rawDuration = cur.duration_seconds != null ? cur.duration_seconds
+                    : cur.duration != null ? cur.duration : stored.duration_seconds;
+                const thumb = cur.thumbnail_url != null
+                    ? (typeof media.publicUrl === 'function' ? media.publicUrl(cur.thumbnail_url) : cur.thumbnail_url)
+                    : (stored.thumbnail_url || null);
+                clips.push({
+                    ...stored,
+                    id: cur.id != null ? cur.id : stored.id,
+                    stream_id: streamId,
+                    title: cur.title || stored.title || 'Clip',
+                    thumbnail_url: thumb,
+                    duration_seconds: rawDuration,
+                    view_count: clipViewCount(cur, stored),
+                    start_time: clipStartTime(cur, stored),
+                    visibility: 'public',
+                    is_public: 1,
+                    status: 'ready',
+                });
+            }
+            if (!clips.length) continue;
+            const stream = {
+                ...(parsed.stream || {}),
+                id: streamId,
+                title: row.stream_title || (parsed.stream && parsed.stream.title) || 'Untitled stream',
+                started_at: row.stream_started_at || (parsed.stream && parsed.stream.started_at),
+            };
+            recaps.push({ ...parsed, stream, clips });
         }
         const reel = dailyReel.buildDailyReel(recaps, bounds.day);
-        res.set('Cache-Control', strict || reader.userId ? 'private, no-store' : 'public, max-age=60');
+        res.set('Cache-Control', 'private, no-store');
         return res.json({ day: bounds.day, username: user.username, ...(verified ? { subject_id: verified } : {}), reel });
     } catch (err) {
         console.error('[Recap daily] ', err.message);
