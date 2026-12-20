@@ -31,7 +31,7 @@ window.addEventListener('message', (e) => { parent.postMessage({ type: 'echo', g
 parent.postMessage({ type: 'ov-chat-hello', path: '/embed/app' }, '${host}');
 </script>`);
     }
-    return res.end(`<!doctype html><body style="background:transparent"><script>parent.postMessage({ type: 'ov-chat-hello', path: location.pathname }, '${host}');</script>`);
+    return res.end(`<!doctype html><body style="background:transparent"><button id="room-signin" type="button">Sign in</button><script>parent.postMessage({ type: 'ov-chat-hello', path: location.pathname }, '${host}');document.getElementById('room-signin').addEventListener('click', () => parent.postMessage({ type: 'ov-chat-signin' }, '${host}'));setTimeout(() => document.getElementById('room-signin').click(), 800);</script>`);
 });
 const host = http.createServer((req, res) => {
     const u = req.url.split('?')[0];
@@ -44,7 +44,8 @@ const host = http.createServer((req, res) => {
     res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>:root{color-scheme:dark}body{margin:0;background:#0b1220;color:#e6edf7;font-family:sans-serif}#video-container{width:640px;height:360px;background:#111}</style><body>
 <div id="video-container"><video id="video-element" muted playsinline></video></div><span id="ch-display-name">bob</span>
-<script>window.__echo = []; window.OpenVibeChatBase = 'http://127.0.0.1:${chatPort}';
+<a id="openvibe-login-btn" href="https://openvibe.network/login">Sign in</a>
+<script>window.__echo = []; window.__loginClicks = 0; document.getElementById('openvibe-login-btn').addEventListener('click', (e) => { e.preventDefault(); window.__loginClicks++; }); window.OpenVibeChatBase = 'http://127.0.0.1:${chatPort}';
 function getStoredAuthToken() { return 'tok.test'; }
 window.addEventListener('message', (e) => { if (e.data && e.data.type === 'echo') window.__echo.push(e.data); });</script>
 <script src="/ov-mini-player.js"></script>
@@ -88,6 +89,7 @@ const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
         assert.ok(!r.frames.some((src) => src.includes('/popout/')), 'Live\u2019s popout page is never framed');
         assert.deepStrictEqual(r.token, { type: 'ov-chat-token', token: 'tok.test' }, 'signed in silently with the site\u2019s token');
         assert.ok(r.videoMoved, 'the same <video> rides in the mini player while chat is open');
+        assert.ok(await until(`window.__loginClicks === 1`), 'the frame’s Sign in clicks the host login button');
         await p.evaluate(`document.querySelector('.ov-mp-chat-h button').click()`);
         await pause(500);
         assert.strictEqual(await p.evaluate(`document.querySelectorAll('.ov-mp-chat .ov-chat-embed').length`), 0, 'closing the chat destroys the embed');

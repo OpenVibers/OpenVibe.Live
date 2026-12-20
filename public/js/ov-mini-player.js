@@ -300,6 +300,9 @@
                 shell: 'channel',
                 title: `${st.title} chat`,
                 token: chatToken,
+                // Chat's "Sign in" pressed inside the frame: the host signs the person in (the navbar's
+                // login button runs this site's own onLogin — the same wiring ov-home.js uses).
+                onSignin: () => { const b = document.getElementById('openvibe-login-btn'); if (b && typeof b.click === 'function') b.click(); },
                 onFallback: () => { if (st.chatEmbed) { try { st.chatEmbed.destroy(); } catch { /* */ } st.chatEmbed = null; } if (st.chat && st.chat.querySelector('.ov-mp-chat-embed') === holder) chatFallback(holder); },
             });
         } catch { chatFallback(holder); }
