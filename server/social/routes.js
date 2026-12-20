@@ -33,22 +33,53 @@ router.get('/preview/:username/:index', async (req, res) => {
         if (link.preview === false) return res.json({ kind: link.kind, url: link.url, items: [], disabled: true });
         const p = await preview(link);
         const page = forPage(p);
-        // Kick restream fallback (M3-1220-A, rule 4): after forPage on purpose - our own live thumbnail is
-        // a same-origin short-lived capture URL and must never go through the 24h image proxy.
+        // Kick restream fallback (M3-1220-A): after forPage on purpose - our own live thumbnail is a
+        // same-origin short-lived capture URL and must never go through the 24h image proxy. The cover
+        // binds to VERIFIED Kick output for that stream (review, 12-20): a live-acked local restream
+        // session (its at-start destination snapshot is the output actually running) or an OpenRestream
+        // active destination sampled inside this broadcast. Merely having an enabled destination row -
+        // different slot, unstarted, failed, stopped, or since edited - proves no output.
+        let fallbackApplied = false;
         if (link.kind === 'kick' && page.live && page.live.live && !page.live.thumbnail) {
             try {
-                const [destinations, streams] = await Promise.all([
-                    db.all("SELECT * FROM restream_destinations WHERE user_id = ? AND platform = 'kick' AND COALESCE(enabled, 1) = 1", [channel.user_id]),
-                    db.all(`SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.is_nsfw, s.content_labels, s.thumbnail_url,
-                                   m.is_nsfw AS managed_nsfw, m.content_labels AS managed_labels
-                            FROM streams s LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
-                            WHERE s.user_id = ? AND s.is_live = 1 ORDER BY s.started_at DESC`, [channel.user_id]),
-                ]);
-                const thumb = kickFallbackThumbnail({ url: link.url, destinations, streams });
-                if (thumb) page.live.thumbnail = thumb;
+                const streams = await db.all(`SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.is_nsfw, s.content_labels, s.thumbnail_url, s.started_at,
+                               m.is_nsfw AS managed_nsfw, m.content_labels AS managed_labels,
+                               u.is_banned AS owner_banned, c.force_nsfw AS channel_force_nsfw,
+                               a.visibility AS agent_visibility, a.curtain_up AS agent_curtain_up
+                        FROM streams s
+                        JOIN users u ON u.id = s.user_id
+                        LEFT JOIN channels c ON c.id = s.channel_id
+                        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+                        LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
+                        WHERE s.user_id = ? AND s.is_live = 1 ORDER BY s.started_at DESC`, [channel.user_id]);
+                const outputs = [];
+                try {
+                    const manager = require('../streaming/restream-manager');
+                    for (const sess of manager.sessions.values()) {
+                        if (sess && sess.status === 'live' && sess.destination && String(sess.destination.platform || '').toLowerCase() === 'kick') {
+                            outputs.push({ streamId: sess.streamId, url: sess.destination.channel_url, userId: sess.destination.user_id });
+                        }
+                    }
+                } catch { /* no local manager readable: OpenRestream proof below still stands */ }
+                try {
+                    const dv = require('../openre/destination-viewers');
+                    for (const st of streams) {
+                        if (!st.managed_stream_id) continue;
+                        const { destinations } = await dv.destinationsForSlot(st.managed_stream_id, { streamId: st.id, startedAt: st.started_at });
+                        for (const d of destinations || []) {
+                            if (d && String(d.platform || '').toLowerCase() === 'kick' && d.channel_ref) {
+                                outputs.push({ streamId: st.id, url: `https://kick.com/${encodeURIComponent(String(d.channel_ref))}`, userId: st.user_id });
+                            }
+                        }
+                    }
+                } catch { /* OpenRestream unreadable: the local session proof above still stands */ }
+                const thumb = kickFallbackThumbnail({ url: link.url, streams, outputs });
+                if (thumb) { page.live.thumbnail = thumb; fallbackApplied = true; }
             } catch { /* the card still renders live without a picture */ }
         }
-        res.set('Cache-Control', 'public, max-age=300');
+        // An ended or rotated cover must not linger: fallback answers are private and short-lived, never
+        // the five-minute public preview cache (the client also drops a cover image that fails to load).
+        res.set('Cache-Control', fallbackApplied ? 'private, max-age=30' : 'public, max-age=300');
         res.json(page);
     } catch (err) {
         console.error('[Social] preview error:', err.message);

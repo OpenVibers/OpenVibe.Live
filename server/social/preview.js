@@ -221,15 +221,20 @@ function remember(key, value, ttl) {
 /**
  * The Kick card's picture when Kick itself has none (M3-1220-A): Kick answers a restream it has not
  * snapshotted with `livestream.thumbnail: null`, so a card can say LIVE with only the bio. The fallback is
- * the picture of the OpenVibe stream actually restreamed to THIS Kick channel - never just any live stream
- * of theirs - under the reviewer's rules:
- *   1. an enabled Kick restream destination of this channel owner whose channel_url is this link's URL
- *      (a destination bound to one managed slot matches only that slot's streams; an unbound one matches any);
- *   2. the sensitive gate the live cards use: no picture from an nsfw stream or slot, or one carrying a
- *      chosen mature/sensitive content label (merely suggested labels do not gate);
+ * the picture of the OpenVibe stream VERIFIED to be outputting to this Kick channel right now - never just
+ * any live stream of theirs. `outputs` is that proof, built by the preview route: a local restream session
+ * the manager has live-acked (its snapshot destination is the output actually running, so an edited or
+ * re-keyed destination binds by the snapshot, and unstarted/failed/stopped ones never appear), or an
+ * OpenRestream active destination sampled inside this broadcast. A stream qualifies only when an output
+ * names THIS stream and THIS channel URL (the reviewer's rules, 12-20):
+ *   1. verified Kick output for this stream to this channel (different slot, another stream of the same
+ *      owner, or a destination that merely exists do not count);
+ *   2. the sensitive/visibility gate the live cards use: owner not banned, channel not force-nsfw, stream
+ *      and slot not nsfw, no chosen 18+/nudity label (suggestions never gate), and an agent stream only
+ *      when its visibility is public and it is not curtained;
  *   3. anything missing or malformed gives null, and the card still renders live without a picture.
  * The returned URL is our own live capture (/api/thumbnails/stream-<id>-<ts>.jpg); the preview route sets
- * it after forPage, so it is never routed through the 24h image proxy (rule 4 lives in routes.js).
+ * it after forPage with a short private cache, so it never enters the 24h image proxy (rule 4, routes.js).
  */
 function kickUrlKey(u) {
     try {
@@ -239,27 +244,29 @@ function kickUrlKey(u) {
 }
 function sensitiveChosen(raw) {
     try {
-        const j = typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {});
-        const labels = Array.isArray(j) ? j : (Array.isArray(j.labels) ? j.labels : []);
-        return labels.some((v) => /mature|sensitive|nsfw|adult/i.test(String(v)));
+        const { labelsOf } = require('../labels');
+        const chosen = labelsOf({ content_labels: raw }).labels;
+        return chosen.includes('18+') || chosen.includes('nudity');
     } catch { return false; }
 }
-function kickFallbackThumbnail({ url, destinations, streams } = {}) {
+function kickFallbackThumbnail({ url, streams, outputs } = {}) {
     const want = kickUrlKey(url);
     if (!want) return null;
-    for (const d of destinations || []) {
-        if (!d || String(d.platform || '').toLowerCase() !== 'kick' || !Number(d.enabled)) continue;
-        if (kickUrlKey(d.channel_url) !== want) continue;
-        for (const s of streams || []) {
-            if (!s || !Number(s.is_live) || Number(s.user_id) !== Number(d.user_id)) continue;
-            if (d.managed_stream_id != null && Number(s.managed_stream_id) !== Number(d.managed_stream_id)) continue;
-            if (Number(s.is_nsfw) || Number(s.managed_nsfw)) continue;
-            if (sensitiveChosen(s.content_labels) || sensitiveChosen(s.managed_labels)) continue;
-            const thumb = String(s.thumbnail_url || '');
-            const tm = /^\/api\/thumbnails\/stream-(\d+)-\d+\.jpg$/.exec(thumb);
-            if (!tm || Number(tm[1]) !== Number(s.id)) continue;
-            return thumb;
-        }
+    for (const s of streams || []) {
+        if (!s || !Number(s.is_live)) continue;
+        // Rule 2: bans, channel force-nsfw, nsfw stream/slot, chosen 18+/nudity, agent visibility.
+        if (Number(s.owner_banned) || Number(s.channel_force_nsfw)) continue;
+        if (Number(s.is_nsfw) || Number(s.managed_nsfw)) continue;
+        if (s.agent_visibility != null && (s.agent_visibility !== 'public' || Number(s.agent_curtain_up))) continue;
+        if (sensitiveChosen(s.content_labels) || sensitiveChosen(s.managed_labels)) continue;
+        const thumb = String(s.thumbnail_url || '');
+        const tm = /^\/api\/thumbnails\/stream-(\d+)-\d+\.jpg$/.exec(thumb);
+        if (!tm || Number(tm[1]) !== Number(s.id)) continue;
+        // Rule 1: a verified output naming this very stream and this very channel.
+        const verified = (outputs || []).some((o) => o && Number(o.streamId) === Number(s.id)
+            && Number(o.userId) === Number(s.user_id) && kickUrlKey(o.url) === want);
+        if (!verified) continue;
+        return thumb;
     }
     return null;
 }

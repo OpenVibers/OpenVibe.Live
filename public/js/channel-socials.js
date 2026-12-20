@@ -150,6 +150,13 @@
         }
         if (p.embed) bits.push(`<button type="button" class="btn btn-sm btn-outline ch-social-embed-btn"><i class="fa-brands fa-x-twitter"></i> Show recent posts</button>`);
         body.innerHTML = bits.join('');
+        // An ended or rotated live cover must not sit on screen as a broken image (review, 12-20): drop
+        // the picture, keep the LIVE badge, title and viewer count around it.
+        const liveImg = body.querySelector('.ch-social-livethumb img');
+        if (liveImg) {
+            if (liveImg.complete && liveImg.naturalWidth === 0) liveImg.remove();
+            else liveImg.addEventListener('error', () => liveImg.remove(), { once: true });
+        }
         const btn = body.querySelector('.ch-social-embed-btn');
         if (btn) btn.addEventListener('click', () => {
             const f = document.createElement('iframe');
