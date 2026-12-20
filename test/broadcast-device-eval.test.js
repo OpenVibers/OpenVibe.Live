@@ -31,11 +31,11 @@ const devices = [
 
 const r = analyzeDeviceRows({ streams, devices });
 assert.strictEqual(r.ok, true, `clean window (${JSON.stringify(r.anomalies)})`);
-assert.deepStrictEqual(r.totals, { shows: 4, multiPart: 3, switches: 1, partsWithDevice: 5, parts: 7 });
+assert.deepStrictEqual(r.totals, { shows: 4, multiPart: 3, switches: 1, partsWithDevice: 5, parts: 7, ancestors: 0 });
 
 const showA = r.shows.find((s) => Number(s.rootId) === 101);
 assert.deepStrictEqual(showA.parts.map((p) => [p.id, p.device]), [[101, 'phone'], [102, 'desktop']]);
-assert.deepStrictEqual(showA.switches, [{ fromId: 101, toId: 102, fromDevice: 'phone', toDevice: 'desktop', detectMs: 60000 }], 'phone -> desktop across the resume is the one proven switch');
+assert.deepStrictEqual(showA.switches, [{ fromId: 101, toId: 102, fromDevice: 'phone', toDevice: 'desktop', lastSeenLagMs: 60000 }], 'phone -> desktop across the resume is the one final-class change');
 assert.deepStrictEqual(showA.devicesSeen, ['phone', 'desktop']);
 
 const showC = r.shows.find((s) => Number(s.rootId) === 301);
@@ -44,7 +44,7 @@ const showD = r.shows.find((s) => Number(s.rootId) === 401);
 assert.deepStrictEqual(showD.parts.map((p) => p.device), [null, null], 'unreported parts stay silent');
 assert.deepStrictEqual(showD.switches, [], 'silence is not a switch');
 
-// Timing: samples are the known-after-start gaps [120000, 60000, 0, 60000, 180000].
+// Timing: samples are the last-observation lags [120000, 60000, 0, 60000, 180000].
 assert.deepStrictEqual(r.timing, { samples: 5, medianMs: 60000, maxMs: 180000 });
 
 // Anomalies gate the verdict.
@@ -59,8 +59,7 @@ const bad = analyzeDeviceRows({
 });
 assert.strictEqual(bad.ok, false, 'anomalies fail the evaluation');
 const types = bad.anomalies.map((a) => a.type).sort();
-assert.deepStrictEqual(types, ['bad-device-key', 'bad-device-value', 'orphan-part'], `orphan, malformed key and invalid value flagged (${types.join(',')})`);
-assert.ok(bad.notes.some((n) => n.type === 'device-row-outside-window'), 'a device row outside the closed set is noted, not fatal');
+assert.deepStrictEqual(types, ['bad-device-key', 'bad-device-value', 'device-row-unknown-part', 'orphan-part'], `orphan, malformed key, invalid value and a device row for a missing part flagged (${types.join(',')})`);
 
 const early = analyzeDeviceRows({
     streams: [{ id: 601, broadcast_id: null, started_at: at(100) }],
@@ -69,4 +68,61 @@ const early = analyzeDeviceRows({
 assert.strictEqual(early.ok, false, 'device recorded before its part started fails');
 assert.strictEqual(early.anomalies[0].type, 'device-before-part-start');
 
-console.log('broadcast-device-eval: cross-part switch proven from rows, timing median/max pinned, anomalies gate the verdict: passed');
+// Review round on #1645: rows hold the LAST observation (studios re-report), even-sample median,
+// repeat/mid-part semantics, and window-flagged ancestors excluded from stats and switch pairs.
+const even = analyzeDeviceRows({
+    streams: [
+        { id: 1, broadcast_id: null, started_at: 0 },
+        { id: 2, broadcast_id: 1, started_at: 1000 },
+    ],
+    devices: [
+        { broadcast_key: 's:1', device: 'phone', updated_at: 10 },
+        { broadcast_key: 's:2', device: 'phone', updated_at: 1100 },
+    ],
+});
+assert.deepStrictEqual(even.timing, { samples: 2, medianMs: 55, maxMs: 100 }, 'even-count median averages the two middle samples (10 and 100 -> 55)');
+
+const repeat = analyzeDeviceRows({
+    streams: [
+        { id: 1, broadcast_id: null, started_at: at(0) },
+        { id: 2, broadcast_id: 1, started_at: at(60) },
+    ],
+    devices: [
+        // Same class re-reported until long after the next part started: the row is a last
+        // observation, so the lag is an upper bound — and no switch is fabricated from repeats.
+        { broadcast_key: 's:1', device: 'phone', updated_at: at(300) },
+        { broadcast_key: 's:2', device: 'phone', updated_at: at(61) },
+    ],
+});
+assert.deepStrictEqual(repeat.shows[0].switches, [], 'repeat observations of one class never fabricate a switch');
+assert.strictEqual(repeat.shows[0].parts[0].lastSeenLagMs, 300 * 60000, 'lag is last-observation minus start (upper bound, honestly named)');
+
+const midPart = analyzeDeviceRows({
+    streams: [
+        { id: 1, broadcast_id: null, started_at: at(0) },
+        { id: 2, broadcast_id: 1, started_at: at(60) },
+    ],
+    devices: [
+        { broadcast_key: 's:1', device: 'desktop', updated_at: at(61) },
+        { broadcast_key: 's:2', device: 'desktop', updated_at: at(62) },
+    ],
+});
+assert.deepStrictEqual(midPart.shows[0].switches, [], 'equal final classes report no cross-part change (a mid-part switch is invisible in last-observation rows)');
+
+const win = analyzeDeviceRows({
+    streams: [
+        { id: 1, broadcast_id: null, started_at: at(0), in_window: false },
+        { id: 2, broadcast_id: 1, started_at: at(50), in_window: true },
+        { id: 3, broadcast_id: 2, started_at: at(90), in_window: true },
+    ],
+    devices: [
+        { broadcast_key: 's:1', device: 'tablet', updated_at: at(1) },
+        { broadcast_key: 's:2', device: 'phone', updated_at: at(51) },
+        { broadcast_key: 's:3', device: 'desktop', updated_at: at(91) },
+    ],
+});
+assert.deepStrictEqual(win.totals, { shows: 1, multiPart: 1, switches: 1, partsWithDevice: 2, parts: 2, ancestors: 1 }, 'ancestors fetched for closure stay out of window stats');
+assert.deepStrictEqual(win.shows[0].switches.map((w) => [w.fromId, w.toId]), [[2, 3]], 'only the consecutive in-window pair can switch (tablet->phone across the boundary is not compared)');
+assert.deepStrictEqual(win.timing, { samples: 2, medianMs: 60000, maxMs: 60000 }, 'ancestor lags are not timing samples');
+
+console.log('broadcast-device-eval: final-class changes, last-observation lag timing (even median), window-flagged stats, malformed/missing evidence gated: passed');
