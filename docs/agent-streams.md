@@ -240,3 +240,37 @@ isolation Live requires. A worker that cannot say it is isolated is not register
 silent makes the mode unavailable again.
 
 Live stores no endpoint and never calls the worker: the worker reports, it is not called.
+
+## Parity across surfaces (S5/S6)
+
+Every client surface reaches the same Live routes; what differs is which
+capabilities each surface can press or read. The matrix below is the record
+(item 31): a cell names the mechanism, `—` means the surface does not carry
+that capability by design, and the two known gaps are listed after it.
+
+| Capability | Live stream page (owner/mod) | Shared Dock (owner) | Embedded viewer + chat | Desk (state poll) | Task service (Codes / Actor) |
+|---|---|---|---|---|---|
+| Pause / resume | `POST .../control` buttons | Pause/Resume button via Codes `agent-view` | sees "Paused by @…" overlay state | reads `paused`, `paused_by` in `GET /:id/state` | stops at next safe point on the polled pause |
+| Curtain | Curtain control + button | Curtain now button (via Codes) | sees the private screen | reads `curtain.up`; may set it (`POST /:id/curtain`) | — |
+| Mute | Mute control | Mute/Unmute (via Codes) | hears nothing | stops speaking within a second of the polled `muted` | — |
+| End | End control | End button (via Codes) | stream ends | session ends | co-pilot reading stops; task may run off camera |
+| Wipe (S6) | Wipe now in the plays panel | **missing** (see gaps) | — | reads `plays.wiped_at` in `GET /:id/state`; stops the run, resets the sandbox | — |
+| Ticket revoke (kill switch) | publisher API only (`DELETE /:id/ticket`, owner session or service token) | — | — | holds the publish ticket; a revoke ends its WHIP session at once | — |
+| Declare digest-ready | — | — | — | — | `POST /:id/copilot {ready:true}` with the publish token |
+| Read the room digest | — | — | — | — (`lines` in the state poll are the voice lines, not the digest) | Chat `chat.agent-digest@1`: newest 10 items / 1,500 chars, inside the fixed untrusted frame |
+| Post answer / poll / credit | — | — | polls and answers arrive as chat lines in the room | — | Chat `chat.agent-poll@1` (2–4 options, 30–120 s) and digest posts, as the room's agent identity |
+| Copilot mode on/off | voice mode control (`PUT .../voice`) | — | — | reads `voice.mode` in the state poll | declared ready first; Live refuses the mode until then (422) |
+
+Known gaps, recorded so they are not rediscovered as surprises:
+
+- **Wipe cannot be pressed from the Dock.** The Dock's four controls are the
+  S5 set; Codes' `agent-view` relay has no wipe route either, so a chatplays
+  run can only be wiped from the Live stream page. Both halves are follow-up
+  work (Codes relay route, then the Dock button, gated on `mode: chatplays`
+  which the agent-view document already carries).
+- **Ticket revoke has no button anywhere.** `DELETE /:id/ticket` is the
+  publisher API (the owner's session counts as publisher): it revokes every
+  publish ticket and ends the WHIP session at once. The owner-facing kill on
+  every UI surface is the End control, which ends the stream and (the desk
+  being ended) its session; revoke additionally answers the case where the
+  desk itself must be cut off mid-session by the owner or the service.

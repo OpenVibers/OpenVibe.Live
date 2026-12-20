@@ -479,6 +479,9 @@ router.get('/:id/state', deskOrOwner, async (req, res) => {
                 ...(Number(row.curtain_up) && row.curtain_reason ? { reason: row.curtain_reason } : {}),
             },
             ends_at: service.iso(await tickets.currentExpiry(row.managed_stream_id)),
+            // S6: the wipe stamp. Wipe now stops the run and resets the sandbox, and the desk learns of it
+            // here, in the state it polls — without this field a wipe could never reach the desk.
+            plays: { wiped_at: row.plays_wiped_at ? service.iso(row.plays_wiped_at) : null },
             // S4: the lines the desk has not read yet (it polls with the last id it spoke), and the voice it speaks
             // them in. The state contract's v2 shape carries both; Live never mixes the audio, the desk does.
             lines: await voice.linesAfter(row.managed_stream_id, req.query.after, 20),

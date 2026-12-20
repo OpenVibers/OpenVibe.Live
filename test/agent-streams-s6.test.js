@@ -229,6 +229,21 @@ async function check(name, fn) {
         assert.strictEqual(chatCalls.length, before, 'Live asks nobody to run anything');
     });
 
+    await check('wipe: the owner presses it, it is logged, and the desk reads the stamp in its state poll', async () => {
+        const stranger = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 0, body: { control: 'wipe' } });
+        assert.strictEqual(stranger.status, 403, JSON.stringify(stranger.data));
+        const before = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.strictEqual(before.status, 200, JSON.stringify(before.data));
+        assert.strictEqual(before.data.plays.wiped_at, null, 'no wipe has happened yet');
+        const r = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+        assert.strictEqual(r.data.control.control, 'wipe');
+        const after = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
+        assert.ok(after.data.plays.wiped_at, 'the desk poll now carries the wipe stamp');
+        const log = await call('GET', `/api/streams/agent/${stream.public_id}/controls`, { as: 1 });
+        assert.ok(log.data.controls.some((c) => c.control === 'wipe'), 'the wipe is in the controls log beside the rest');
+    });
+
     server.close();
     quiet(failures ? `agent streams S6: ${failures} failed` : 'agent streams S6: the chat plays mode waits for the sandbox worker');
     process.exit(failures ? 1 : 0);
