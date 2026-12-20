@@ -17,14 +17,21 @@ const MAX_OUTPUTS = 64;
 // The refusals for the outputs beyond the cap are bounded too: a list of a million outputs must not become a
 // million objects. The first few are named, and the rest are counted in one summary.
 const MAX_REFUSALS = 8;
+// The lists inside one output and inside one part are bounded too: an output that names a million codecs, or a part
+// that names a million tracks, must not cost a million steps for every output of the plan.
+const MAX_CODECS = 16;
+const MAX_TRACKS = 64;
 
 // The codecs that are a picture and the codecs that are a sound, so a flat list of codecs can be checked against
 // the right track of the part.
 const VIDEO = new Set(['h264', 'vp8', 'vp9', 'av1', 'mpeg1', 'mpeg2', 'hevc']);
 const AUDIO = new Set(['opus', 'aac', 'mp2', 'mp3', 'pcmu', 'pcma', 'pcm']);
 
-// H.265 is H.265 under two spellings, and PCM is the family of the two laws of it.
-const FAMILY = { h265: 'hevc', pcmu: 'pcm', pcma: 'pcm' };
+// H.265 is H.265 under two spellings. PCM is not one codec but a family with two laws, and the law is what
+// travels on the wire: u-law is not A-law, so the two are never the same codec.
+const FAMILY = { h265: 'hevc' };
+const PCM = new Set(['pcm', 'pcmu', 'pcma']);
+const LAW = { pcmu: 'pcmu', pcma: 'pcma' };
 
 // The containers that can be repacked without touching the codecs. RTP is in its own line: the SFU repackets it.
 const REPACK = {
@@ -41,22 +48,44 @@ const REPACK = {
 const CARRIES = {
     rtp: null,
     flv: new Set(['h264', 'aac']),
-    mpegts: new Set(['h264', 'hevc', 'mpeg1', 'mpeg2', 'aac', 'mp2', 'mp3']),
-    fmp4: new Set(['h264', 'hevc', 'av1', 'vp9', 'aac', 'opus', 'mp3']),
-    mp4: new Set(['h264', 'hevc', 'av1', 'vp9', 'aac', 'opus', 'mp3']),
+    mpegts: new Set(['h264', 'hevc', 'mpeg1', 'mpeg2', 'aac', 'mp2', 'mp3', 'pcm']),
+    fmp4: new Set(['h264', 'hevc', 'av1', 'vp9', 'aac', 'opus', 'mp3', 'pcm']),
+    mp4: new Set(['h264', 'hevc', 'av1', 'vp9', 'aac', 'opus', 'mp3', 'pcm']),
 };
 
 // The containers the planner knows: an output that names another one is refused, never passed through.
 const CONTAINERS = new Set(Object.keys(REPACK));
 
-/** A codec as the family it belongs to: h265 is hevc, pcmu and pcma are pcm. */
+/** A codec as it is named: h265 is hevc under its other spelling, and the laws of PCM stay apart. */
 const codec = (v) => {
     const c = String(v || '').trim().toLowerCase();
     return FAMILY[c] || c;
 };
 
+/** The family a codec belongs to: h265 is hevc, and the three spellings of PCM are one family. */
+const family = (c) => {
+    const s = String(c || '').trim().toLowerCase();
+    return PCM.has(s) ? 'pcm' : FAMILY[s] || s;
+};
+
+/** The law of a PCM codec: the wire format it travels in, or null when it is not PCM at all. */
+const law = (c) => LAW[String(c || '').trim().toLowerCase()] || null;
+
+/**
+ * Whether two codecs are the same on the wire. The plain 'pcm' of an output names no law, so it takes the law the
+ * part has; a part that names the plain 'pcm' does not, because its law is not known and a named law has to be
+ * made. u-law and A-law are two wire formats and never the same.
+ */
+function sameWire(carried, wanted) {
+    const x = family(carried), y = family(wanted);
+    if (x !== y) return false;
+    if (x !== 'pcm') return true;
+    if (!law(wanted)) return true;
+    return law(carried) === law(wanted);
+}
+
 /** The kind a codec belongs to: a picture, a sound, or neither. */
-const kindOf = (c) => (VIDEO.has(c) ? 'video' : AUDIO.has(c) ? 'audio' : null);
+const kindOf = (c) => (VIDEO.has(family(c)) ? 'video' : AUDIO.has(family(c)) ? 'audio' : null);
 
 /** The codecs the part carries, by kind. */
 function carried(part) {
@@ -74,24 +103,32 @@ function carried(part) {
     return { video, audio };
 }
 
-/** The codecs an output wants that the part does not carry. */
-function missing(part, output) {
-    const have = carried(part);
+/** The codecs an output wants that the part does not carry, and the list of what it wants. */
+function missing(have, output) {
     const wanted = Array.isArray(output?.codecs) ? output.codecs.map(codec).filter(Boolean) : [];
     const out = [];
     for (const c of wanted) {
-        if (VIDEO.has(c) && have.video.has(c)) continue;
-        if (AUDIO.has(c) && have.audio.has(c)) continue;
-        out.push(c);
+        const kind = kindOf(c);
+        // A codec nobody knows is missing: the server cannot make it either.
+        if (!kind) { out.push(c); continue; }
+        const set = kind === 'video' ? have.video : have.audio;
+        let fits = false;
+        for (const h of set) if (sameWire(h, c)) { fits = true; break; }
+        if (!fits) out.push(c);
     }
     return { wanted, missing: out };
 }
 
-/** Whether the target container can carry every codec the output wants. */
-function canCarry(to, codecs) {
+/**
+ * The codecs the target container cannot carry. RTP carries whatever it is given - the SFU repackets it - and a
+ * container nobody names carries nothing to check. The PCM family is one entry: a container that carries PCM
+ * carries it in whichever law the part has.
+ */
+function cannotCarry(to, codecs) {
+    if (!to || to === 'rtp') return [];
     const carried = CARRIES[to];
-    if (!carried) return false;
-    return codecs.every((c) => carried.has(c));
+    if (!carried) return codecs.slice();
+    return codecs.filter((c) => !carried.has(family(c)));
 }
 
 /** A transcode needs the server to allow it and to be allowed to make these codecs. */
@@ -120,37 +157,60 @@ function mayMakeContainer(transcode, to) {
  */
 function pathFor(part, output, { transcode } = {}) {
     const tech = String(output?.tech || '').trim();
-    const { wanted, missing: gone } = missing(part, output);
     const from = codec(part?.container);
     const to = codec(output?.container);
-    const base = { tech, from: from || null, to: to || null, missing: gone, wanted };
-    if (!tech) return { ...base, path: null, reason: 'the output names no tech' };
-    if (!wanted.length) return { ...base, path: null, reason: 'the output asks for no codec' };
+    const base = { tech, from: from || null, to: to || null, missing: [], wanted: [] };
+    const refuse = (reason) => ({ ...base, path: null, reason });
+    // The lists are bounded before they are walked: an output that names a million codecs, or a part that names a
+    // million tracks, must not cost a million steps for every output of the plan.
+    const tracks = Array.isArray(part?.tracks) ? part.tracks : [];
+    if (tracks.length > MAX_TRACKS) return refuse('the part names more than ' + MAX_TRACKS + ' tracks');
+    const codes = Array.isArray(output?.codecs) ? output.codecs : [];
+    if (codes.length > MAX_CODECS) return refuse('the output names more than ' + MAX_CODECS + ' codecs');
+    if (!tech) return refuse('the output names no tech');
+
     const have = carried(part);
-    if (!have.video.size && !have.audio.size) {
-        return { ...base, path: null, reason: 'the part carries no codec' };
-    }
+    const { wanted, missing: gone } = missing(have, output);
+    const entry = { ...base, wanted, missing: gone };
+    if (!wanted.length) return { ...entry, path: null, reason: 'the output asks for no codec' };
+    if (!have.video.size && !have.audio.size) return { ...entry, path: null, reason: 'the part carries no codec' };
     // The container the output names has to be one the planner knows: an unknown container is not a passthrough.
-    if (to && !CONTAINERS.has(to)) return { ...base, path: null, reason: 'the output names an unknown container: ' + to };
+    if (to && !CONTAINERS.has(to)) return { ...entry, path: null, reason: 'the output names an unknown container: ' + to };
+
     if (gone.length) {
         // A codec can only be made from a track of its kind: a part with no picture cannot give a picture.
         for (const c of gone) {
             const kind = kindOf(c);
-            if (!kind) return { ...base, path: null, reason: 'this server cannot make ' + c };
+            if (!kind) return { ...entry, path: null, reason: 'this server cannot make ' + c };
             if (kind === 'video' ? !have.video.size : !have.audio.size) {
-                return { ...base, path: null, reason: 'the part carries no ' + kind + ' track, so ' + c + ' cannot be made' };
+                return { ...entry, path: null, reason: 'the part carries no ' + kind + ' track, so ' + c + ' cannot be made' };
             }
         }
-        if (!mayTranscode(transcode, gone)) return { ...base, path: null, reason: 'this server may not transcode to ' + gone.join(', ') };
+        if (!mayTranscode(transcode, gone)) return { ...entry, path: null, reason: 'this server may not transcode to ' + gone.join(', ') };
         // The container the output names has to be one this server may make, the same as on the container-only path:
         // a codec that may be made is not a promise to make it in a container this server may not make.
-        if (to && !mayMakeContainer(transcode, to)) return { ...base, path: null, reason: 'this server may not make the ' + to + ' container' };
-        return { ...base, path: 'transcode', reason: 'the codec does not fit: ' + gone.join(', ') };
+        if (to && !mayMakeContainer(transcode, to)) return { ...entry, path: null, reason: 'this server may not make the ' + to + ' container' };
+        // The codecs that travel are the ones the output asked for, so the container has to hold them.
+        const unfit = cannotCarry(to, wanted);
+        if (unfit.length) return { ...entry, path: null, reason: 'the ' + to + ' container cannot carry ' + unfit.join(', ') };
+        return { ...entry, path: 'transcode', reason: 'the codec does not fit: ' + gone.join(', ') };
     }
-    if (!to || !from || to === from) return { ...base, path: 'passthrough', reason: 'the codec fits' };
-    if ((REPACK[from] || []).includes(to) && canCarry(to, wanted)) return { ...base, path: 'remux', reason: 'only the container differs' };
-    if (!mayMakeContainer(transcode, to)) return { ...base, path: null, reason: 'the container cannot be repacked and this server may not make it' };
-    return { ...base, path: 'transcode', reason: 'the container cannot be repacked' };
+
+    // Nothing is missing: the codecs travel as they are, so the container has to hold them.
+    if (!to || !from || to === from) {
+        const unfit = cannotCarry(to, wanted);
+        if (unfit.length) return { ...entry, path: null, reason: 'the ' + to + ' container cannot carry ' + unfit.join(', ') };
+        return { ...entry, path: 'passthrough', reason: 'the codec fits' };
+    }
+    if ((REPACK[from] || []).includes(to) && !cannotCarry(to, wanted).length) {
+        return { ...entry, path: 'remux', reason: 'only the container differs' };
+    }
+    // The container cannot be repacked, so the server encodes into it. The codecs that travel are still the ones
+    // the output asked for: a container that cannot hold them is no path either.
+    const unfit = cannotCarry(to, wanted);
+    if (unfit.length) return { ...entry, path: null, reason: 'the ' + to + ' container cannot carry ' + unfit.join(', ') };
+    if (!mayMakeContainer(transcode, to)) return { ...entry, path: null, reason: 'the container cannot be repacked and this server may not make it' };
+    return { ...entry, path: 'transcode', reason: 'the container cannot be repacked' };
 }
 
 /**
