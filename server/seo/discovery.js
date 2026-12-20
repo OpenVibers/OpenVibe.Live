@@ -39,7 +39,7 @@ async function buildSitemap(liveStreams = []) {
     // 12-15 (the owner: "anything not offered to search engines is offered"): the Rundown's topic list, Go live and the
     // site's own policy and update pages were indexable but in no sitemap.
     const statics = [['/', 'daily', 1.0], ['/content', 'hourly', 0.9], ['/moments', 'hourly', 0.7], ['/vods', 'hourly', 0.8], ['/clips', 'hourly', 0.8], ['/pastes', 'hourly', 0.7], ['/chat', 'daily', 0.5], ['/rundown', 'hourly', 0.7],
-        ['/rundown/topics', 'daily', 0.6], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/tos', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
+        ['/rundown/topics', 'daily', 0.6], ['/glossary', 'weekly', 0.5], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/tos', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
     // Rendered docs (server/docs/routes.js): /docs is the index (README.md), the rest by file name.
     try {
         for (const f of fs.readdirSync(DOCS_DIR)) {
@@ -218,6 +218,7 @@ async function llmsTxt() {
             })) }] : []),
             { title: 'API and docs', links: [
                 { title: 'API docs', url: `${b}/documentation`, note: 'every feature has an open API (chat, streams, clips, overlays, robots, sound commands)' },
+                { title: 'Glossary', url: `${b}/glossary`, note: 'the OpenVibe terms linked across Live: sites, tools and streaming pages, with DefinedTerm structured data' },
                 { title: 'Docs index', url: `${b}/docs` },
                 ..._docsPresent().map(([name, what]) => ({ title: name, url: `${b}/docs/${name}`, note: what })),
                 { title: 'Source code', url: 'https://github.com/OpenVibers/OpenVibe.Live' },
