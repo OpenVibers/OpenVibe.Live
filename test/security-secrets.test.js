@@ -182,6 +182,11 @@ function hits(text, needles) {
     const writeMissed = [];
     const writeHeld = [];
     let writeMatrix = 0;
+    // The write half asks 12 broken bodies at a time: the number is named here and the requests in
+    // flight are counted below, so the claim cannot drift from the code.
+    const WRITE_CONCURRENCY = 12;
+    let writeInFlight = 0;
+    let writeMostInFlight = 0;
     try {
         result = await crawl.crawlAll(srv, paths, people, (who) => (who === 'site owner' ? envNeedles : allNeedles));
         // The matrix is counted, not assumed: every path was asked as every person, and every request
@@ -202,14 +207,17 @@ function hits(text, needles) {
             }
         }
         writeMatrix = writeJobs.length;
-        await Promise.all(Array.from({ length: 12 }, async () => {
+        await Promise.all(Array.from({ length: WRITE_CONCURRENCY }, async () => {
             while (writeJobs.length) {
                 const { who, headers, method, p } = writeJobs.shift();
                 writeAsked++;
+                writeInFlight++;
+                if (writeInFlight > writeMostInFlight) writeMostInFlight = writeInFlight;
                 let res;
                 try {
                     res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
                 } catch (e) { res = { status: 0, text: '', headers: {} }; writeMissed.push((who ? 'admin' : 'anonymous') + ' ' + method + ' ' + p); }
+                writeInFlight--;
                 if (res.status) writeAnswered++; else writeHeld.push(method + ' ' + p);
                 for (const l of crawl.leaks(res, allNeedles)) writes.push(`${who}: ${method} ${p} → ${res.status} carries ${l.label} in its ${l.where}`);
             }
@@ -229,6 +237,7 @@ function hits(text, needles) {
         assert.strictEqual(writeAnswered + writeHeld.length, writeAsked, `every write request got a response or is one of the routes that hold the connection open (${writeAnswered} answered, ${writeHeld.length} held open, of ${writeAsked}): ${[...new Set(writeHeld)].join(", ")}`);
         assert.deepStrictEqual(writeMissed, [], `every write request reached the app and its answer could be read: ${writeMissed.join(", ")}`);
         process.stdout.write(`  ${writeAsked} write requests: every write route and path, as anonymous and as the admin\n`);
+        assert.strictEqual(writeMostInFlight, WRITE_CONCURRENCY, 'the write half asks ' + WRITE_CONCURRENCY + ' broken bodies at a time (' + writeMostInFlight + ' in flight)');
         assert.deepStrictEqual(writes, []);
     });
     await check('no log line written while serving those requests contains a secret', () => {

@@ -211,11 +211,21 @@ function getPaths(srv, values, { query = '', extra = [] } = {}) {
 }
 
 /**
+ * The number of requests this repo's crawl asks at a time. The crawl asks GET_CONCURRENCY
+ * requests at a time. This number is this repo's own measurement - the PR body of the change that
+ * added this file carries the measurement behind them - and test/security-crawl-concurrency.test.js
+ * measures the requests really in flight against it, so the claim cannot drift from the code again.
+ * The write half of this suite is not asked here: it is a pool in test/security-secrets.test.js, and
+ * that file names its number and counts its own requests in flight.
+ */
+const GET_CONCURRENCY = 12;
+
+/**
  * GET every path as every person, a few requests at a time. `needlesFor(who)` names the values that
  * person must never see. Resolves { found: ['who: GET path → status carries label in its where'],
  * answered, timedOut: [paths], statuses: { '2xx': n, ... } }.
  */
-async function crawlAll(srv, paths, people, needlesFor, { concurrency = 12, timeoutMs = 3000 } = {}) {
+async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONCURRENCY, timeoutMs = 3000 } = {}) {
     const found = [];
     const timedOut = new Set();
     const statuses = {};
@@ -248,4 +258,4 @@ async function crawlAll(srv, paths, people, needlesFor, { concurrency = 12, time
     return { found, answered, asked, heldOpen, missed, timedOut: [...timedOut], statuses };
 }
 
-module.exports = { REPO, ISSUER, tempEnv, seed, networkKeys, boot, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };
+module.exports = { GET_CONCURRENCY, REPO, ISSUER, tempEnv, seed, networkKeys, boot, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };
