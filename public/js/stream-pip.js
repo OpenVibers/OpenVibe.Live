@@ -212,7 +212,7 @@
         o.container = container;
         el.tabIndex = 0;
         el.setAttribute('role', 'group');
-        el.setAttribute('aria-label', `${label}, picture-in-picture. Drag it anywhere; arrow keys move it, plus and minus size it, M mutes it, L listens to it instead of the stream, T tucks it aside, F floats it over the page, P pops it out of the browser.`);
+        el.setAttribute('aria-label', `${label}, picture-in-picture. Drag it anywhere; arrow keys move it, plus and minus size it, M mutes it, L listens to it instead of the stream, T tucks it aside, F floats it over the page${document.pictureInPictureEnabled || o.pip.username ? ', P pops it out of the browser' : ''}.`);
         muteButton(el.querySelector('[data-act="mute"]'), o.geom && typeof o.geom.muted === 'boolean' ? o.geom.muted : defaultsOf(o.pip).muted, label);
         watchShape(o, el.querySelector('.ov-pip-video'));
         setState(o, 'connecting');
@@ -267,6 +267,9 @@
         const set = (out) => {
             o.el.classList.toggle('is-popped', out);
             if (btn) btn.setAttribute('aria-pressed', String(out));
+            // The PiP window took the focus with it; handing it back when nothing holds it (focus fell to the
+            // body) makes the next P work at once — without stealing it from wherever the viewer clicked since.
+            if (!out && document.activeElement === document.body) { try { o.el.focus({ preventScroll: true }); } catch { /* */ } }
             if (!out && !reduced()) {
                 o.el.classList.remove('is-entering');
                 void o.el.offsetWidth;
@@ -285,7 +288,9 @@
             const k = e.key;
             if (k === 'm' || k === 'M') { e.preventDefault(); act(o, 'mute'); }
             else if (k === 'l' || k === 'L') { e.preventDefault(); act(o, 'listen'); }
-            else if (k === 'p' || k === 'P') { e.preventDefault(); act(o, 'popout'); }
+            // P only where a pop-out exists for this card (native API, or a named person's embed window):
+            // a legacy card neither advertises nor swallows the key (Live#1630 round 2).
+            else if ((k === 'p' || k === 'P') && (document.pictureInPictureEnabled || o.pip.username)) { e.preventDefault(); act(o, 'popout'); }
         });
     }
 
@@ -344,11 +349,13 @@
         const prev = o.state;
         o.state = null;   // force the repaint below even when the state word does not change
         setState(o, 'waiting');
+        o.el.classList.add('is-note');   // the text shows even where the compact box hides its wait line (round 2)
         const t = o.el.querySelector('.ov-pip-state-t');
         if (t) t.textContent = text;
         clearTimeout(o.noteTimer);
         o.noteTimer = setTimeout(() => {
             if (o.closed || !o.el) return;
+            o.el.classList.remove('is-note');
             o.state = null;
             setState(o, prev === 'waiting' ? 'connecting' : prev);
         }, 3500);
@@ -360,7 +367,7 @@
         if (!user || !o.el) return;
         // Ask the embed for THIS camera (its stream id, its slot as fallback): a bare /embed/<user> plays
         // the person's first live slot, which may not be the one this PiP shows (review FIX on #1630).
-        const qs = `?stream=${encodeURIComponent(o.pip.stream_id)}${o.pip.slug ? `&slot=${encodeURIComponent(o.pip.slug)}` : ''}`;
+        const qs = `?stream=${encodeURIComponent(o.pip.stream_id)}${o.pip.slug ? `&slot=${encodeURIComponent(o.pip.slug)}` : ''}${o.listening ? '&sound=1' : ''}`;
         const win = window.open(`/embed/${encodeURIComponent(user)}${qs}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
         if (!win) {
             console.warn('[PiP] pop-out window was blocked');
@@ -368,7 +375,10 @@
             return;
         }
         o.popWin = win;
-        o.popFocus = document.activeElement === o.el;   // handed back on return, so P works at once (FIX #1630)
+        // Focus anywhere inside the box (the box itself for P, its pop-out button for a click) is handed back
+        // to the box on return, so the next P works at once (round 2: a button launch must not lose it).
+        o.popHadFocus = !!(document.activeElement && o.el.contains(document.activeElement));
+        o.popBusy = true;   // from here until the close check claims the one restore, nothing may start a player
         teardown(o);
         o.el.classList.add('is-popped');
         const btn = o.el.querySelector('[data-act="popout"]');
@@ -377,6 +387,7 @@
         o.popTimer = setInterval(() => {
             if (o.popWin && !o.popWin.closed) return;
             clearInterval(o.popTimer); o.popTimer = null; o.popWin = null;
+            o.popBusy = false;   // this tick claims the restore: any poll landing from here works on the restored session, never a second one
             if (o.closed || !alive(o) || !o.el) return;
             o.el.classList.remove('is-popped');
             if (btn) btn.setAttribute('aria-pressed', 'false');
@@ -388,8 +399,8 @@
             }
             connect(o);   // the one resumed session (connect() tears any stale one down first)
             if (o.listening) { const m = mainVideo(o); if (m) m.muted = true; }   // Listen's main-mute, restored
-            if (o.popFocus) { try { o.el.focus({ preventScroll: true }); } catch { /* */ } }
-            o.popFocus = false;
+            if (o.popHadFocus || document.activeElement === document.body) { try { o.el.focus({ preventScroll: true }); } catch { /* */ } }
+            o.popHadFocus = false;
         }, 500);
     }
 
@@ -493,10 +504,10 @@
 
     async function connect(o) {
         // Stepped aside into its pop-out window: no reconnect from any queued retry, source change or
-        // visibility wake may run behind the window's back (review FIX on #1630). Closing the window clears
-        // popWin first, then its connect below is the one session that resumes — teardown(o) there keeps
-        // exactly one player.
-        if (popOpen(o)) return;
+        // visibility wake may run behind the window's back (review FIX on #1630). popBusy extends the hold
+        // across the close check itself (round 2): a poll landing between the window closing and that check
+        // must not start a player the restore then replaces — the check claims the one resumed session.
+        if (popOpen(o) || o.popBusy) return;
         const videoEl = o.el.querySelector('.ov-pip-video');
         teardown(o);
         const session = o.session;
@@ -522,7 +533,7 @@
     function dropped(o) {
         if (o.closed) return;
         setState(o, 'offline');
-        if (popOpen(o)) return;   // stepped aside into its pop-out window; closing it reconnects (popWindow)
+        if (popOpen(o) || o.popBusy) return;   // stepped aside into its pop-out window; closing it reconnects (popWindow)
         if (o.retryTimer) return;
         const delay = BACKOFF[Math.min(o.tries || 0, BACKOFF.length - 1)];
         o.tries = (o.tries || 0) + 1;
@@ -541,7 +552,7 @@
         o.watch = setInterval(() => {
             if (o.closed) { clearInterval(o.watch); return; }
             if (document.hidden) return;
-            if (popOpen(o)) return;   // in its pop-out window: no stall/retry reconnect behind its back
+            if (popOpen(o) || o.popBusy) return;   // in its pop-out window: no stall/retry reconnect behind its back
             if (o.retryLater) { o.retryLater = false; connect(o); return; }
             const idle = performance.now() - Math.max(o.lastFrame || 0, o.started || 0);
             if (o.state === 'live' && idle > STALL_MS) setState(o, 'waiting');
@@ -555,6 +566,7 @@
         o.closed = true;
         if (o.float) { try { o.float.destroy(); } catch { /* */ } o.float = null; }
         clearInterval(o.popTimer); o.popTimer = null;
+        o.popBusy = false; o.popHadFocus = false;
         try { o.popWin?.close(); } catch { /* */ } o.popWin = null;
         clearTimeout(o.noteTimer);
         clearInterval(o.watch);

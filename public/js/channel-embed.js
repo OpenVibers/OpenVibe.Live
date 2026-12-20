@@ -16,7 +16,7 @@
     let state = { live: false, muted: true, playing: false, title: '', username: user, viewers: 0, aiViewers: 0 };
     let currentStreamId = null;
     let playerRejected = false;
-    let requestedSound = false;
+    let requestedSound = embedParam('sound') === '1';   // a PiP pop-out opened under Listen asks for its sound (Live#1630 round 2)
     let pausedByParent = false;
     const approved18 = new Set();
     const send = () => { if (parent !== window) parent.postMessage({ type: 'ov-embed', event: 'state', ...state }, '*'); };
@@ -88,9 +88,12 @@
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
             const all = data.liveStreams || data.streams || [];
-            const stream = (wantStream ? all.find((s) => Number(s.id) === wantStream && s.is_live) : null)
-                || (wantSlot ? all.find((s) => s.is_live && (s.managed_stream_slug === wantSlot || s.slug === wantSlot)) : null)
-                || all.find((s) => s.is_live) || data.liveStream;
+            // An explicitly asked-for camera plays exactly that one (round 2): if it is offline, excluded or
+            // missing from the list, show unavailable below — never fall back to an unrelated live feed. The
+            // 15 s re-read keeps the exact ask, so the same stream going live again (its restart) still starts.
+            const stream = wantStream ? all.find((s) => Number(s.id) === wantStream && s.is_live)
+                : wantSlot ? all.find((s) => s.is_live && (s.managed_stream_slug === wantSlot || s.slug === wantSlot))
+                : (all.find((s) => s.is_live) || data.liveStream);
             const channel = data.channel || data;
             state.username = channel.username || user; state.title = stream?.title || '';
             state.viewers = Number(stream?.total_viewer_count ?? stream?.viewer_count ?? 0);
