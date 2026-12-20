@@ -64,7 +64,7 @@ const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.addr
     const { createArchiveRequestsRouter, parseListQuery, parseDecision } = require('../server/admin/archive-requests-routes');
     const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
     assert.ok(index.includes("app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter())"), 'the queue router is mounted under /api/mod');
-    assert.deepStrictEqual(parseListQuery({}), { ok: true, status: 'open', limit: 50 });
+    assert.deepStrictEqual(parseListQuery({}), { ok: true, status: 'open', limit: 50, cursor: null });
     assert.strictEqual(parseListQuery({ status: 'nope' }).ok, false);
     assert.strictEqual(parseListQuery({ limit: '0' }).ok, false);
     assert.strictEqual(parseDecision('12', { decision: 'remove' }).ok, true);
