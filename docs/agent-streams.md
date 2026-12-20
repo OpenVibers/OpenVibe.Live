@@ -259,18 +259,18 @@ capabilities each surface can press or read. The matrix below is the record
 (item 31): a cell names the mechanism, `—` means the surface does not carry
 that capability by design, and the two known gaps are listed after it.
 
-| Capability | Live stream page (owner/mod) | Shared Dock (owner) | Embedded viewer + chat | Desk (state poll) | Task service (Codes / Actor) |
-|---|---|---|---|---|---|
-| Pause / resume | `POST .../control` buttons | Pause/Resume button via Codes `agent-view` | sees "Paused by @…" overlay state | reads `paused`, `paused_by` in `GET /:id/state` | stops at next safe point on the polled pause |
-| Curtain | Curtain control + button | Curtain now button (via Codes) | sees the private screen | reads `curtain.up`; may set it (`POST /:id/curtain`) | — |
-| Mute | Mute control | Mute/Unmute (via Codes) | hears nothing | stops speaking within a second of the polled `muted` | — |
-| End | End control | End button (via Codes) | stream ends | session ends | co-pilot reading stops; task may run off camera |
-| Wipe (S6) | Wipe now in the plays panel | **missing** (see gaps) | — | reads `plays.wiped_at` in `GET /:id/state`; stops the run, resets the sandbox | — |
-| Ticket revoke (kill switch) | publisher API only (`DELETE /:id/ticket`, owner session or service token) | — | — | holds the publish ticket; a revoke ends its WHIP session at once | — |
-| Declare digest-ready | — | — | — | — | `POST /:id/copilot {ready:true}` with the publish token |
-| Read the room digest | — | — | — | — (`lines` in the state poll are the voice lines, not the digest) | Chat `chat.agent-digest@1`: newest 10 items / 1,500 chars, inside the fixed untrusted frame |
-| Post answer / poll / credit | — | — | polls and answers arrive as chat lines in the room | — | Chat `chat.agent-poll@1` (2–4 options, 30–120 s) and digest posts, as the room's agent identity |
-| Copilot mode on/off | voice mode control (`PUT .../voice`) | — | — | reads `voice.mode` in the state poll | declared ready first; Live refuses the mode until then (422) |
+| Capability | Where it works | How |
+|---|---|---|
+| Pause / resume | Stream page, Dock | `POST .../control {control:'pause'}` (Dock via Codes `agent-view`); the desk and the task service read `paused`/`paused_by` in the state poll and stop at the next safe point |
+| Curtain | Stream page, Dock, desk | The control raises it; the desk may set it (`POST /:id/curtain`) and reads `curtain.up`; viewers see the private screen |
+| Mute | Stream page, Dock | The control mutes the voice; the desk stops speaking within a second of the polled `muted` |
+| End | Stream page, Dock | The control ends the stream and the co-pilot reading; the task may run on off camera |
+| Wipe (S6) | Stream page only (gap below) | `POST .../control {control:'wipe'}` stops the run and resets the sandbox; the desk reads `plays.wiped_at` in `GET /:id/state` |
+| Ticket revoke (kill switch) | Publisher API only | `DELETE /:id/ticket` (the owner's session counts as publisher): revokes every publish ticket and ends the WHIP session at once; no button on any surface |
+| Declare digest-ready | Codes / Actor task service | `POST /:id/copilot {ready:true}` with the publish token; Live refuses copilot mode until then (422) |
+| Read the room digest | Codes / Actor task service | Chat `chat.agent-digest@1`: newest 10 items / 1,500 chars, inside the fixed untrusted frame. The desk does not read it (`lines` in its state poll are the voice lines) |
+| Post answer / poll / credit | Codes / Actor task service | Chat `chat.agent-poll@1` (2–4 options, 30–120 s) and digest posts, as the room's agent identity; polls and answers arrive as chat lines for viewers |
+| Viewer surface | Embedded viewer + chat | Sees the curtain/pause overlays and the agent's lines; carries no controls by design |
 
 Known gaps, recorded so they are not rediscovered as surprises:
 
