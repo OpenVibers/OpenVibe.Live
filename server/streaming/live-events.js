@@ -194,7 +194,7 @@ async function postLiveLink(stream, streamer, broadcastId) {
         }), () => {});
     } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
     // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).
-    try { require('./live-global').schedule(stream.id); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
+    try { require('./live-global').schedule(stream.id, broadcastId); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
 }
 
 function stampMs(v) {

@@ -90,6 +90,20 @@ const CARD_RE = /^\s*\u{1F534}\s*(.+?) is live\. Share the stream:\s*(https?:\/\
         assert.deepStrictEqual(await g.post(151), { posted: true }, 'the next hour has room');
     });
 
+    await check('a resumed part in the same broadcast finds the live part and keeps the broadcast global key', async () => {
+        await d.prepare('INSERT INTO users (id, username, display_name, password_hash, is_banned) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 0)').run(35, 'resumer', 'Resumer', '$sso$');
+        await stream(161, 35, { live: false, ended: new Date().toISOString() });
+        await stream(162, 35);
+        await d.prepare('UPDATE streams SET broadcast_id = 161 WHERE id IN (161, 162)').run();
+        const got = [];
+        const g3 = createLiveGlobal({ db, deliver: async (b) => { got.push(b); return 1; }, base: 'https://openvibe.live/', now: () => t + 7_200_000, log: { warn() {} } });
+        assert.deepStrictEqual(await g3.post(161, 161), { posted: true });
+        assert.strictEqual(got.length, 1);
+        assert.strictEqual(got[0].key, 'live:link:161:global');
+        assert.strictEqual(got[0].metadata.username, 'resumer');
+        assert.strictEqual(got[0].metadata.title, 'Stream 162');
+    });
+
     await check('schedule waits the minute on a timer that lets the process exit, then posts', async () => {
         const timers = [];
         const sent2 = [];

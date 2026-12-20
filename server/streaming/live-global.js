@@ -24,23 +24,31 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
     const lastByChannel = new Map();   // channel user id → when it last went to global chat
     let times = [];                    // when each go-live of the last hour went to global chat
 
-    /** The stream as it is now: live, 18+, banned, an agent slot. */
-    async function current(streamId) {
-        return await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, COALESCE(ms.kind, 'normal') AS slot_kind,
-                u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw,
-                (SELECT min(la.subject_id) FROM linked_accounts la WHERE la.service = 'network' AND la.user_id = u.id HAVING count(*) = 1) AS subject_id
-            FROM streams s
-            JOIN users u ON u.id = s.user_id
-            LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
-            LEFT JOIN channels c ON c.user_id = s.user_id
-            WHERE s.id = ?`, [streamId]);
+    const SELECT = `SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, s.broadcast_id, COALESCE(ms.kind, 'normal') AS slot_kind,
+            u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw,
+            (SELECT min(la.subject_id) FROM linked_accounts la WHERE la.service = 'network' AND la.user_id = u.id HAVING count(*) = 1) AS subject_id
+        FROM streams s
+        JOIN users u ON u.id = s.user_id
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        LEFT JOIN channels c ON c.user_id = s.user_id`;
+
+    /** The stream as it is now: the live part of this broadcast (a resumed part inside grace), live, 18+, banned, agent slot. */
+    async function current(streamId, broadcastId = null) {
+        const own = await db.get(`${SELECT} WHERE s.id = ?`, [streamId]);
+        const chain = Number(broadcastId || (own && own.broadcast_id)) || null;
+        if (chain && chain !== Number(streamId) || (own && !Number(own.is_live) && chain)) {
+            const live = await db.get(`${SELECT} WHERE (s.broadcast_id = ? OR s.id = ?) AND s.is_live = 1 AND s.ended_at IS NULL ORDER BY s.id DESC LIMIT 1`, [chain, chain]);
+            if (live) return live;
+        }
+        return own;
     }
 
     /** → { posted: boolean, why? } */
-    async function post(streamId) {
+    async function post(streamId, broadcastId = null) {
         const id = Number(streamId);
         if (!Number.isSafeInteger(id) || id <= 0) return { posted: false, why: 'no id' };
-        const s = await current(id);
+        const s = await current(id, broadcastId);
+        const keyBroadcast = Number(broadcastId || (s && s.broadcast_id)) || id;
         if (!s) return { posted: false, why: 'no stream' };
         if (!Number(s.is_live) || s.ended_at) return { posted: false, why: 'not live any more' };
         if (Number(s.is_nsfw) || Number(s.force_nsfw)) return { posted: false, why: '18+' };
@@ -63,7 +71,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
                 user_id: null, username: 'OpenVibe.Live', message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480),
                 // 12-16 (the owner: "it just says 'openvibe.live is live' incorrectly"): the line is posted by OpenVibe.Live, so
                 // the card reads the streamer's name and the stream's title from here.
-                message_type: 'system', metadata: { kind: 'live_link', url, thumb, name, username: s.username, streamer_subject: /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(s.subject_id || '')) ? s.subject_id : null, ...(s.title ? { title: String(s.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, is_global: true, key: `live:link:${id}:global`,
+                message_type: 'system', metadata: { kind: 'live_link', url, thumb, name, username: s.username, streamer_subject: /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(s.subject_id || '')) ? s.subject_id : null, ...(s.title ? { title: String(s.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, is_global: true, key: `live:link:${keyBroadcast}:global`,
             });
             return { posted: true };
         } catch (e) {
@@ -73,8 +81,8 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
     }
 
     /** Look at the stream again in a minute, and say it in global chat if it is still live. */
-    function schedule(streamId) {
-        const timer = setTimer(() => { post(streamId).catch((e) => { if (log && log.warn) log.warn(`[LiveGlobal] ${e.message}`); }); }, delayMs);
+    function schedule(streamId, broadcastId = null) {
+        const timer = setTimer(() => { post(streamId, broadcastId).catch((e) => { if (log && log.warn) log.warn(`[LiveGlobal] ${e.message}`); }); }, delayMs);
         if (timer && typeof timer.unref === 'function') timer.unref();
         return timer;
     }
@@ -84,13 +92,13 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
 
 let _default = null;
 /** The service's own instance: the database, Chat's delivery and the public address. */
-function schedule(streamId) {
+function schedule(streamId, broadcastId = null) {
     if (!_default) {
         let base = 'https://openvibe.live';
         try { base = String(require('../config').baseUrl || base); } catch { /* the public address */ }
         _default = createLiveGlobal({ db: require('../db/database'), deliver: (b) => require('../chat/chat-delivery').message(b), base });
     }
-    return _default.schedule(streamId);
+    return _default.schedule(streamId, broadcastId);
 }
 
 module.exports = { createLiveGlobal, schedule, DELAY_MS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR };
