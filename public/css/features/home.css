@@ -2374,3 +2374,10 @@ html[data-theme-mode="light"] #page-home .digest-topic-chip--replay { color: #be
     #hero-stats .hero-stat-legend::-webkit-scrollbar { display: none; }
     #hero-stats .hero-stat-legend > * { flex: none; }
 }
+
+/* 12-20 review, round 2. The count badge: #page-home .digest-title span (muted text) is more specific than the badge's own
+   rule, so its white ink was lost; this one wins. "Show all": the compact panel and its key give way to the full board
+   (older !important display rules kept them). The "Watching · N AI" label wraps instead of being cut on desktop. */
+#page-home .digest-title .digest-total { color: #fff; font-size: .78rem; font-weight: 850; white-space: nowrap; }
+#hero-stats .hero-stat-strip.hsd[hidden], #hero-stats .hero-stat-strip.hsd[hidden] + .hero-stat-legend { display: none !important; }
+#hero-stats .hsd-now .hero-stat-label { white-space: normal; overflow: visible; text-overflow: clip; }

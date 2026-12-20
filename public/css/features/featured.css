@@ -207,8 +207,9 @@ html[data-ov-motion="off"] .hf-next::after { transition: none; }
    the bottom; older lines slide up out of it through a tall fade instead of being cut off at three. The box's bound keeps
    the panel from outgrowing the picture beside it (the 12-18 reason for three). */
 .hf-livechat-list .hf-chat-line:nth-last-child(n+4) { display: grid; }
-.hf-livechat-list {
-    max-height: 232px;
+.hf-livechat-list { max-height: 232px; }
+/* the tall fade only while older lines are cut off (home-featured.js sets is-overflowing); otherwise the short 12 px edge */
+.hf-livechat-list.is-overflowing {
     -webkit-mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .35) 22%, #000 48%, #000 100%);
     mask-image: linear-gradient(to bottom, transparent 0, rgba(0, 0, 0, .35) 22%, #000 48%, #000 100%);
 }

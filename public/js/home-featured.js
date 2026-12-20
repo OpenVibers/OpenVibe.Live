@@ -99,6 +99,25 @@
     // preview_url the hover previews play): play that, muted like the rest. A playlist that never answers (a private or
     // WebM recording: Media says 404) throws here, and startPlayer shows the frames instead.
     const HLS_SRC = '/js/vendor/hls-1.7.4.min.js';
+    // 12-20 review: a card whose content labels this viewer blurs or hides (openvibe-shared ov-labels.js) plays no live
+    // media, only its frames, until they open it; opening it starts the player.
+    const gated = () => {
+        const card = st.el && st.el.querySelector('.hf');
+        if (!card || !card.hasAttribute('data-ov-labels')) return false;
+        return card.getAttribute('data-ov-labels-state') !== 'shown' && !card.hasAttribute('data-ov-gate-opened');
+    };
+    function watchGate() {
+        st.gateObs?.disconnect();
+        const card = st.el && st.el.querySelector('.hf');
+        if (!card || !card.hasAttribute('data-ov-labels') || typeof MutationObserver === 'undefined') return;
+        let was = gated();
+        st.gateObs = new MutationObserver(() => {
+            const now = gated();
+            if (was && !now && st.current) startPlayer(st.current);
+            was = now;
+        });
+        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels-state', 'data-ov-gate-opened'] });
+    }
     const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
     async function playHls(url, media) {
         if (typeof Hls === 'undefined') await loadScript(HLS_SRC).catch(() => { /* the phone's own HLS below */ });
@@ -121,6 +140,13 @@
                 });
                 hls.off(Hls.Events.ERROR, early);   // only ours: hls.js's own controllers listen there too
                 hls.on(Hls.Events.ERROR, (_e, data) => { if (data && data.fatal) fail(); });
+                // 12-20 review: a playlist that parses but never gives a first frame (a silent start) is not a picture
+                if (video.readyState < 2) {
+                    await new Promise((resolve, reject) => {
+                        const t = setTimeout(() => reject(new Error('hls: no first frame')), 10000);
+                        video.addEventListener('loadeddata', () => { clearTimeout(t); resolve(); }, { once: true });
+                    });
+                }
             } else {
                 // The phone's own HLS (iPhone): an EVENT playlist may open at its start, so go to the live edge.
                 video.src = url;
@@ -140,6 +166,7 @@
         video.addEventListener('error', fail);
         video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
         return {
+            kind: 'hls',
             video,
             pause() { try { video.pause(); } catch { /* */ } },
             resume() { video.play().catch(() => { }); },
@@ -479,6 +506,8 @@
         // 12-20: six lines in a bounded box: keep the newest at its bottom edge (an overflowing scroll box spills
         // downward whatever the alignment), so the older lines are the ones that leave, through the fade at the top.
         list.scrollTop = list.scrollHeight;
+        // 12-20 review: the tall fade only when older lines are cut off (a lone line is never dimmed)
+        list.classList.toggle('is-overflowing', list.scrollHeight > list.clientHeight + 1);
     }
     // The server chooses only the initial card. The local timer counts time spent watching this card.
     const ROTATE_MS = 14000;
@@ -736,12 +765,14 @@
         });
         armRotate(d);
         updateNowLine(d);
+        watchGate();
         startPlayer(s);
         startChat(s);
     }
 
     async function startPlayer(s) {
         destroyPlayer();
+        if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }   // 12-20 review: Next cancels a pending retry
         const media = $('.hf-media');
         if (!media) return;
         const gen = ++st.gen;
@@ -750,9 +781,11 @@
             if (constrained()) p = playFrames(s, media);
             else if (s.protocol === 'rtmp' && s.endpoint && s.endpoint.flvUrl) p = await playFlv(s.endpoint.flvUrl, media);
             else if (s.protocol === 'jsmpeg' && s.endpoint) p = await playJsmpeg(s.endpoint, media);
+            else if (gated()) p = playFrames(s, media);   // 12-20 review: a gated stream shows frames until it is opened
             else if (playableHls(s)) p = await playHls(s.preview_url, media);
             else p = playFrames(s, media);
         } catch {
+            if (gen !== st.gen) return;   // gone stale meanwhile (Hide, Next, another page): nothing falls back on the old card
             p = playFrames(s, media);
         }
         if (gen !== st.gen) { try { p.destroy(); } catch { /* */ } return; }
@@ -788,6 +821,12 @@
     function update(d) {
         const s = d.stream;
         st.lastData = { ...(st.lastData || {}), ...d };
+        // 12-20 review: the same stream with a new playlist (a new recording part): the player follows it
+        if (st.current && s && String(s.id) === String(st.current.id) && s.preview_url !== st.current.preview_url) {
+            const wasHls = st.player && st.player.kind === 'hls';
+            st.current.preview_url = s.preview_url;
+            if (wasHls || (!st.player?.video && playableHls(s))) startPlayer(st.current);
+        }
         syncRotateControls(d);
         const v = $('.hf-viewers');
         if (v) {
@@ -838,7 +877,8 @@
             const focused = document.activeElement;
             const actions = ['.hf-next', '.hf-auto', '.hf-watch', '.hf-sound', '.hf-hide', '.hf-media-link', '.hf-livechat', '.hf-head .hf-who'];
             const restore = st.el.contains(focused) && actions.find(sel => focused.matches(sel));
-            if (id != null && reason === 'refresh') st.unmuted = false; // the selected stream ended; never restart audio on its replacement
+            // the selected stream ended, or the reader moved on (Next, rotation): never start audio on another stream (12-20 review)
+            if (id != null) st.unmuted = false;
             st.current = d.stream;
             st.retries = 0;
             render(d);
@@ -932,6 +972,7 @@
         st.touchUntil = 0;
         st.keyboardPaused = false;
         if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }
+        st.gateObs?.disconnect(); st.gateObs = null;
         stopChat();
         destroyPlayer();
         st.current = null;
