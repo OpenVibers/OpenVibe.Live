@@ -45,6 +45,7 @@ const pxOf = (rule) => { const m = rule.match(/font-size:\s*([\d.]+)rem/); retur
 {
     const search = read('public/css/features/search.css');
     assert.match(cssRule(search, '.ls-type'), /min-height:\s*44px/, 'search: type pills are 44px targets');
+    assert.match(cssRule(search, '.ls-type'), /min-width:\s*44px/, 'search: type pills are 44px wide (the short All label measured 41.7px)');
 }
 
 {
@@ -58,6 +59,11 @@ const pxOf = (rule) => { const m = rule.match(/font-size:\s*([\d.]+)rem/); retur
     assert.match(cssRule(style, '.btn-small'), /min-height:\s*44px/, 'global: small buttons are 44px targets');
     assert.match(cssRule(style, '.btn-openvibe-bucks-mini'), /min-height:\s*44px/, 'global: bucks mini button is a 44px target');
     assert.match(cssRule(style, '.chat-tts-toggle'), /min-width:\s*44px/, 'global: TTS toggle is 44px wide');
+    const toolsRow = cssRule(style, '.pc-tools-row > button');
+    assert.match(toolsRow, /min-width:\s*44px/, 'global: chat tools-row buttons are 44px wide (the row rule out-specified the per-class minimums at 34px)');
+    assert.match(toolsRow, /height:\s*44px/, 'global: chat tools-row buttons are 44px tall');
+    assert.ok(!/\.video-controls > \.dvr-time-display,\s*\.video-controls > \.viewer-badge/.test(style), 'global: viewer badge is out of the shrink-to-zero readout group');
+    assert.match(cssRule(style, '.video-controls > .viewer-badge'), /min-width:\s*44px/, 'global: viewer badge keeps a 44px floor in the player bar');
     assert.match(cssRule(style, '.chat-tts-toggle'), /min-height:\s*44px/, 'global: TTS toggle is 44px tall');
     assert.match(cssRule(style, '.btn-openvibe-coins-mini'), /min-height:\s*44px/, 'global: coins mini button is a 44px target');
     const avatar = cssRule(style, '.openvibe-navbar.navbar .openvibe-navbar-avatar');

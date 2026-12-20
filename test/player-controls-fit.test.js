@@ -16,8 +16,10 @@ const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'style.c
 const frag = fs.readFileSync(path.join(__dirname, '..', 'public', 'fragments', 'channel.html'), 'utf8');
 
 assert.ok(css.includes('.video-controls > * { flex-shrink: 0; }'), 'no button shrinks or is pushed out');
-const giving = css.match(/\.video-controls > \.dvr-time-display,\s*\.video-controls > \.viewer-badge,\s*\.video-controls > \.uptime-badge \{([^}]*)\}/);
-assert.ok(giving && /flex-shrink: 1/.test(giving[1]) && /min-width: 0/.test(giving[1]) && /text-overflow: ellipsis/.test(giving[1]), 'the readouts give way');
+const giving = css.match(/\.video-controls > \.dvr-time-display,\s*\.video-controls > \.uptime-badge \{([^}]*)\}/);
+assert.ok(giving && /flex-shrink: 1/.test(giving[1]) && /min-width: 0/.test(giving[1]) && /text-overflow: ellipsis/.test(giving[1]), 'the time/uptime readouts give way');
+const badge = css.match(/\.video-controls > \.viewer-badge \{([^}]*)\}/);
+assert.ok(badge && /flex-shrink: 0/.test(badge[1]) && /min-width: 44px/.test(badge[1]), 'the viewer-count button keeps a 44px floor instead of shrinking under the DVR/bot controls (Live#1638 review)');
 assert.match(css, /@media \(max-width: 420px\) \{\s*\.video-controls > #btn-stats \{ display: none; \}\s*\}/, 'the gauge steps aside on a narrow phone');
 
 // Fullscreen stays the bar's last button, right after the clip button.

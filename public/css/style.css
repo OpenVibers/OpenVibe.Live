@@ -2085,8 +2085,10 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
    keep their size; the readouts in the middle give way first, and on a narrow phone the stats gauge steps aside. */
 .video-controls > * { flex-shrink: 0; }
 .video-controls > .dvr-time-display,
-.video-controls > .viewer-badge,
 .video-controls > .uptime-badge { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The viewer count is a button (a tap lists where the stream is watched): it keeps a 44px floor
+   instead of shrinking under the DVR/bot controls; the time and uptime readouts give way first. */
+.video-controls > .viewer-badge { flex-shrink: 0; min-width: 44px; }
 @media (max-width: 420px) {
     .video-controls > #btn-stats { display: none; }
 }
@@ -3155,7 +3157,7 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
 /* 11-28: the chat's composer and its tools arrive after the first paint (the input row 48 → 56 px, the tools row 4 → 38),
    and the bottom-anchored messages above moved up by 42 px: /chat's desktop CLS p75 was 0.29. Their room is kept. */
 .chat-input-area .chat-input-row { min-height: 56px; }
-.chat-input-area .chat-tools-row { min-height: 38px; box-sizing: border-box; }
+.chat-input-area .chat-tools-row { min-height: 44px; box-sizing: border-box; }
 .gif-btn-text {
     font-size: .75rem;
     font-weight: 800;
@@ -8997,8 +8999,8 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
 
 .chat-tools-row > button,
 .pc-tools-row > button {
-    height: 34px;
-    min-width: 34px;
+    height: 44px;
+    min-width: 44px;
     padding: 0 9px;
     margin: 0;
     display: inline-flex;
