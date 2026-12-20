@@ -1,6 +1,11 @@
 'use strict';
 (() => {
     const user = decodeURIComponent(location.pathname.split('/').pop()).replace(/^@/, '');
+    // A PiP pop-out asks for its exact stream (?stream=<id>, falling back to ?slot=<slug>): play that camera,
+    // not merely the person's first live slot (review FIX on Live#1630, 12-20).
+    const embedParam = (k) => { const m = new RegExp('[?&]' + k + '=([^&]*)').exec(location.search || ''); try { return m ? decodeURIComponent(m[1]) : ''; } catch { return m ? m[1] : ''; } };
+    const wantStream = Number(embedParam('stream')) || 0;
+    const wantSlot = embedParam('slot');
     const video = document.getElementById('video-element');
     const box = document.getElementById('video-container');
     let origins;
@@ -82,7 +87,10 @@
             const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
-            const stream = (data.liveStreams || data.streams || []).find((s) => s.is_live) || data.liveStream;
+            const all = data.liveStreams || data.streams || [];
+            const stream = (wantStream ? all.find((s) => Number(s.id) === wantStream && s.is_live) : null)
+                || (wantSlot ? all.find((s) => s.is_live && (s.managed_stream_slug === wantSlot || s.slug === wantSlot)) : null)
+                || all.find((s) => s.is_live) || data.liveStream;
             const channel = data.channel || data;
             state.username = channel.username || user; state.title = stream?.title || '';
             state.viewers = Number(stream?.total_viewer_count ?? stream?.viewer_count ?? 0);

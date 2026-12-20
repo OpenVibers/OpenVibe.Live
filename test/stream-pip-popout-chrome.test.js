@@ -50,8 +50,9 @@ window.__flv = { created: [], destroyed: 0 };
 window.flvjs = { isSupported: () => true, Events: { ERROR: 'error' },
     createPlayer(cfg) { window.__flv.created.push(cfg.url); const self = this; return { on() {}, attachMediaElement() {}, load() {},
         destroy() { window.__flv.destroyed++; } }; } };
-window.__opens = [];
+window.__opens = []; window.__blockOpen = false;
 window.open = (url, name, features) => {
+    if (window.__blockOpen) return null;
     const win = { closed: false, focused: 0, close() { this.closed = true; }, focus() { this.focused++; } };
     window.__opens.push({ url, name, features, win });
     return win;
@@ -92,11 +93,22 @@ const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-T
         const createdBefore = await pg.evaluate(() => window.__flv.created.length);
         assert.ok(createdBefore >= 1, 'the in-page session connected');
 
-        await pg.click('.ov-pip [data-act="popout"]');
+        // Listen first (FIX #1630): it must survive the pop-out round trip — sound here, main muted.
+        await pg.click('.ov-pip [data-act="listen"]');
+        assert.strictEqual(await pg.evaluate(() => document.querySelector('.ov-pip-video').muted), false, 'listening: this PiP has sound');
+        assert.strictEqual(await pg.evaluate(() => document.querySelector('#main').muted), true, 'listening: the main stream is muted');
+        assert.strictEqual(await pg.evaluate(() => document.querySelector('[data-act="listen"]').getAttribute('aria-pressed')), 'true', 'listen pressed');
+
+        // Pop out with the box focused (the P path, as a keyboard viewer does) so focus restore is testable.
+        await pg.evaluate(() => {
+            const el = document.querySelector('.ov-pip');
+            el.focus();
+            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true }));
+        });
         await pg.waitForFunction(() => document.querySelector('.ov-pip')?.classList.contains('is-popped'), null, { timeout: 8000 });
         const opens = await pg.evaluate(() => window.__opens.map((o) => ({ url: o.url, name: o.name, features: o.features })));
         assert.strictEqual(opens.length, 1, 'exactly one window opened');
-        assert.strictEqual(opens[0].url, '/embed/alex', 'the small player window is the embed page');
+        assert.strictEqual(opens[0].url, '/embed/alex?stream=900', 'the embed is asked for THIS stream (its chosen camera), not the first live slot');
         assert.match(opens[0].features, /width=480/, 'about 480 wide');
         assert.match(opens[0].features, /height=270/, 'about 270 high');
         assert.ok(await pg.evaluate(() => window.__flv.destroyed) >= 1, 'the in-page session stepped aside (torn down, not doubled)');
@@ -111,10 +123,35 @@ const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-T
         await pg.waitForFunction(() => window.__opens[0].win.focused >= 1, null, { timeout: 8000 });
         assert.strictEqual(await pg.evaluate(() => window.__opens.length), 1, 'still one window');
 
-        // Closing the small window brings the box and its session back.
+        // While popped, nothing reconnects behind the window's back (watchdog silence) — then closing it
+        // brings back exactly one session, with Listen and keyboard focus restored (FIX #1630).
+        const createdWhilePopped = await pg.evaluate(() => window.__flv.created.length);
+        await pg.waitForTimeout(2200);
+        assert.strictEqual(await pg.evaluate(() => window.__flv.created.length), createdWhilePopped, 'no reconnect while popped out');
+
         await pg.evaluate(() => { window.__opens[0].win.closed = true; });
         await pg.waitForFunction(() => !document.querySelector('.ov-pip')?.classList.contains('is-popped'), null, { timeout: 8000 });
-        assert.ok(await pg.evaluate(() => window.__flv.created.length) > createdBefore, 'the in-page session reconnected on return');
+        assert.strictEqual(await pg.evaluate(() => window.__flv.created.length), createdWhilePopped + 1, 'exactly one session resumed on return');
+        assert.strictEqual(await pg.evaluate(() => document.querySelector('.ov-pip-video').muted), false, 'Listen preserved: this PiP has its sound back');
+        assert.strictEqual(await pg.evaluate(() => document.querySelector('#main').muted), true, 'Listen preserved: the main stream is muted again');
+        assert.strictEqual(await pg.evaluate(() => document.querySelector('[data-act="listen"]').getAttribute('aria-pressed')), 'true', 'Listen still pressed after return');
+        assert.strictEqual(await pg.evaluate(() => document.activeElement === document.querySelector('.ov-pip')), true, 'keyboard focus restored to the box (P works at once)');
+
+        // Blocked popup: visible feedback on the state pill, box stays put (FIX #1630).
+        await pg.evaluate(() => { window.__blockOpen = true; });
+        await pg.click('.ov-pip [data-act="popout"]');
+        await pg.waitForFunction(() => (document.querySelector('.ov-pip-state-t')?.textContent || '').includes('Pop-up blocked'), null, { timeout: 8000 });
+        assert.strictEqual(await pg.evaluate(() => document.querySelector('.ov-pip').classList.contains('is-popped')), false, 'a blocked pop-out steps nothing aside');
+        await pg.evaluate(() => { window.__blockOpen = false; });
+
+        // Legacy card (no username) without the native API: no pop-out button to offer (FIX #1630).
+        await pg.evaluate(async () => {
+            window.streamPip.detach();
+            await window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [{ source_msid: 222, stream_id: 900, live: true, protocol: 'rtmp', title: 'OldCam', muted: true }] });
+        });
+        await pg.waitForFunction(() => !!document.querySelector('.ov-pip'), null, { timeout: 8000 });
+        assert.strictEqual(await pg.evaluate(() => !!document.querySelector('[data-act="popout"]')), false, 'no pop-out button where the fallback window cannot target a person');
+        assert.ok(await pg.evaluate(() => !!document.querySelector('[data-act="mute"]')), 'the other actions remain');
         assert.deepStrictEqual(errors, [], 'no page errors: ' + errors.join('; '));
         console.log('stream-pip-popout-chrome: native wording kept; without the API the embed window opens 480x270, box steps aside, second ask focuses, close returns it: passed');
     } finally {

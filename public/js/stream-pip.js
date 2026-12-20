@@ -200,7 +200,7 @@
                     ? `<a href="${escapeHtml(href)}" onclick="return handleLinkClick(event, '${escapeHtml(href)}')">${escapeHtml(label)}</a>` : escapeHtml(label)}</span>
                 <span class="ov-pip-actions">
                     <button type="button" class="is-extra" data-act="listen" aria-pressed="false" title="Listen to ${escapeHtml(label)} instead of the stream" aria-label="Listen to ${escapeHtml(label)} instead of the stream"><i class="fa-solid fa-headphones"></i></button>
-                    ${(() => { const native = typeof document !== 'undefined' && document.pictureInPictureEnabled; return `<button type="button" class="is-extra" data-act="popout" title="${native ? `Out of the browser: ${escapeHtml(label)} in its own window on top of everything` : `Open ${escapeHtml(label)} in its own small window`}" aria-label="${native ? `Pop ${escapeHtml(label)} out of the browser` : `Open ${escapeHtml(label)} in a small player window`}"><i class="fa-solid fa-up-right-from-square"></i></button>`; })()}
+                    ${(() => { const native = typeof document !== 'undefined' && document.pictureInPictureEnabled; if (!native && !o.pip.username) return ''; return `<button type="button" class="is-extra" data-act="popout" title="${native ? `Out of the browser: ${escapeHtml(label)} in its own window on top of everything` : `Open ${escapeHtml(label)} in its own small window`}" aria-label="${native ? `Pop ${escapeHtml(label)} out of the browser` : `Open ${escapeHtml(label)} in a small player window`}"><i class="fa-solid fa-up-right-from-square"></i></button>`; })()}
                     <button type="button" data-act="mute"></button>
                     <button type="button" data-act="reset" title="Back to where the streamer put it" aria-label="Back to where the streamer put it"><i class="fa-solid fa-rotate-left"></i></button>
                     <button type="button" data-act="tuck" title="Tuck ${escapeHtml(label)} to the side" aria-label="Tuck ${escapeHtml(label)} to the side"><i class="fa-solid fa-angles-right"></i></button>
@@ -338,13 +338,37 @@
      * and its session is torn down, so the stream is never received twice; closing the window brings the box
      * back where it was and reconnects it. A second pop-out asks the open window to come forward.
      */
+    /** Show one line on the state pill for a few seconds, then hand the pill back to the session state. */
+    function note(o, text) {
+        if (!o.el) return;
+        const prev = o.state;
+        o.state = null;   // force the repaint below even when the state word does not change
+        setState(o, 'waiting');
+        const t = o.el.querySelector('.ov-pip-state-t');
+        if (t) t.textContent = text;
+        clearTimeout(o.noteTimer);
+        o.noteTimer = setTimeout(() => {
+            if (o.closed || !o.el) return;
+            o.state = null;
+            setState(o, prev === 'waiting' ? 'connecting' : prev);
+        }, 3500);
+    }
+
     function popWindow(o) {
         if (popOpen(o)) { try { o.popWin.focus(); } catch { /* */ } return; }
         const user = o.pip.username;
         if (!user || !o.el) return;
-        const win = window.open(`/embed/${encodeURIComponent(user)}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
-        if (!win) { console.warn('[PiP] pop-out window was blocked'); return; }
+        // Ask the embed for THIS camera (its stream id, its slot as fallback): a bare /embed/<user> plays
+        // the person's first live slot, which may not be the one this PiP shows (review FIX on #1630).
+        const qs = `?stream=${encodeURIComponent(o.pip.stream_id)}${o.pip.slug ? `&slot=${encodeURIComponent(o.pip.slug)}` : ''}`;
+        const win = window.open(`/embed/${encodeURIComponent(user)}${qs}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
+        if (!win) {
+            console.warn('[PiP] pop-out window was blocked');
+            note(o, 'Pop-up blocked — allow pop-ups on this site, then try again');
+            return;
+        }
         o.popWin = win;
+        o.popFocus = document.activeElement === o.el;   // handed back on return, so P works at once (FIX #1630)
         teardown(o);
         o.el.classList.add('is-popped');
         const btn = o.el.querySelector('[data-act="popout"]');
@@ -362,7 +386,10 @@
                 o.el.classList.add('is-entering');
                 setTimeout(() => o.el && o.el.classList.remove('is-entering'), 420);
             }
-            connect(o);
+            connect(o);   // the one resumed session (connect() tears any stale one down first)
+            if (o.listening) { const m = mainVideo(o); if (m) m.muted = true; }   // Listen's main-mute, restored
+            if (o.popFocus) { try { o.el.focus({ preventScroll: true }); } catch { /* */ } }
+            o.popFocus = false;
         }, 500);
     }
 
@@ -465,6 +492,11 @@
     }
 
     async function connect(o) {
+        // Stepped aside into its pop-out window: no reconnect from any queued retry, source change or
+        // visibility wake may run behind the window's back (review FIX on #1630). Closing the window clears
+        // popWin first, then its connect below is the one session that resumes — teardown(o) there keeps
+        // exactly one player.
+        if (popOpen(o)) return;
         const videoEl = o.el.querySelector('.ov-pip-video');
         teardown(o);
         const session = o.session;
@@ -475,6 +507,7 @@
             else await connectWebrtc(o, videoEl, session);
             if (!alive(o, session)) return;
             videoEl.muted = o.geom.muted;
+            if (o.listening) videoEl.muted = false;   // Listen survives reconnects, pop-out return included (FIX #1630)
             videoEl.play().catch(() => {});
             o.tries = 0;
             // Live once a frame arrives (watchFrames); until then it says it is waiting for the picture.
@@ -523,6 +556,7 @@
         if (o.float) { try { o.float.destroy(); } catch { /* */ } o.float = null; }
         clearInterval(o.popTimer); o.popTimer = null;
         try { o.popWin?.close(); } catch { /* */ } o.popWin = null;
+        clearTimeout(o.noteTimer);
         clearInterval(o.watch);
         clearTimeout(o.retryTimer);
         clearTimeout(o.landTimer);
