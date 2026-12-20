@@ -117,7 +117,7 @@
     const ROUTE_SHAPE = {
         'page-home': 'cards', 'page-content': 'cards', 'page-moments': 'cards', 'page-search': 'rows',
         'page-channel': 'player', 'page-stream': 'player', 'page-agent-stream': 'player', 'page-dashboard': 'dash', 'page-broadcast': 'panel',
-        'page-chat': 'chat', 'page-updates': 'rows', 'page-recap': 'lines', 'page-rundown': 'rows',
+        'page-chat': 'chat', 'page-updates': 'rows', 'page-glossary': 'rows', 'page-recap': 'lines', 'page-rundown': 'rows',
         'page-documentation': 'lines', 'page-paste-viewer': 'lines', 'page-profile': 'rows',
     };
     const ROUTE_CSS = `
