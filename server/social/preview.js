@@ -217,4 +217,51 @@ function remember(key, value, ttl) {
     cache.set(key, { at: Date.now(), ttl, value });
 }
 
-module.exports = { preview, openGraph, ADAPTERS, _cache: cache, forPage };
+
+/**
+ * The Kick card's picture when Kick itself has none (M3-1220-A): Kick answers a restream it has not
+ * snapshotted with `livestream.thumbnail: null`, so a card can say LIVE with only the bio. The fallback is
+ * the picture of the OpenVibe stream actually restreamed to THIS Kick channel - never just any live stream
+ * of theirs - under the reviewer's rules:
+ *   1. an enabled Kick restream destination of this channel owner whose channel_url is this link's URL
+ *      (a destination bound to one managed slot matches only that slot's streams; an unbound one matches any);
+ *   2. the sensitive gate the live cards use: no picture from an nsfw stream or slot, or one carrying a
+ *      chosen mature/sensitive content label (merely suggested labels do not gate);
+ *   3. anything missing or malformed gives null, and the card still renders live without a picture.
+ * The returned URL is our own live capture (/api/thumbnails/stream-<id>-<ts>.jpg); the preview route sets
+ * it after forPage, so it is never routed through the 24h image proxy (rule 4 lives in routes.js).
+ */
+function kickUrlKey(u) {
+    try {
+        const x = new URL(String(u || ''));
+        return `${x.protocol.toLowerCase()}//${x.host.toLowerCase()}${x.pathname.replace(/\/+$/, '')}`;
+    } catch { return ''; }
+}
+function sensitiveChosen(raw) {
+    try {
+        const j = typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {});
+        const labels = Array.isArray(j) ? j : (Array.isArray(j.labels) ? j.labels : []);
+        return labels.some((v) => /mature|sensitive|nsfw|adult/i.test(String(v)));
+    } catch { return false; }
+}
+function kickFallbackThumbnail({ url, destinations, streams } = {}) {
+    const want = kickUrlKey(url);
+    if (!want) return null;
+    for (const d of destinations || []) {
+        if (!d || String(d.platform || '').toLowerCase() !== 'kick' || !Number(d.enabled)) continue;
+        if (kickUrlKey(d.channel_url) !== want) continue;
+        for (const s of streams || []) {
+            if (!s || !Number(s.is_live) || Number(s.user_id) !== Number(d.user_id)) continue;
+            if (d.managed_stream_id != null && Number(s.managed_stream_id) !== Number(d.managed_stream_id)) continue;
+            if (Number(s.is_nsfw) || Number(s.managed_nsfw)) continue;
+            if (sensitiveChosen(s.content_labels) || sensitiveChosen(s.managed_labels)) continue;
+            const thumb = String(s.thumbnail_url || '');
+            const tm = /^\/api\/thumbnails\/stream-(\d+)-\d+\.jpg$/.exec(thumb);
+            if (!tm || Number(tm[1]) !== Number(s.id)) continue;
+            return thumb;
+        }
+    }
+    return null;
+}
+
+module.exports = { preview, openGraph, ADAPTERS, _cache: cache, forPage, kickFallbackThumbnail };

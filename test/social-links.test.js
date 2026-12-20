@@ -135,7 +135,48 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
         // OpenVibe's own avatar (a generated SVG, which the proxy refuses with 415) stays direct: its host is in img-src.
         assert.strictEqual(forPage({ title: 'iZoR_One', image: 'https://openvibe.network/avatar/iZoR_One?s=160' }).image, 'https://openvibe.network/avatar/iZoR_One?s=160');
         assert.strictEqual(forPage({ title: 'x', image: 'https://openvibe.network.evil.example/a.png' }).image.slice(0, 15), '/api/img-proxy?', 'only the exact hosts');
-        assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'social', 'routes.js'), 'utf8'), /res\.json\(forPage\(p\)\)/);
+        assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'social', 'routes.js'), 'utf8'), /forPage\(p\)/);
+    });
+    await check('kick live with no Kick thumbnail: fallback is only the stream restreamed to that Kick channel, never gated, own short URL', async () => {
+        const { kickFallbackThumbnail, forPage: fp } = require('../server/social/preview');
+        // Rule 3 at the adapter: Kick says live with a null thumbnail (a restream it has not snapshotted) - the card is still live.
+        const realFetchText = egress.fetchText;
+        egress.fetchText = async (url) => String(url).includes('kick.com/api/v2/channels/alex')
+            ? { status: 200, url, headers: {}, text: JSON.stringify({ user: { username: 'alex', profile_pic: 'https://kick.example/a.jpg' }, followers_count: 10, livestream: { is_live: true, session_title: 'Hi there', viewer_count: 5, thumbnail: null } }) }
+            : { status: 503, url, headers: {}, text: '' };
+        try {
+            const k = await preview(cleanLink({ kind: 'kick', handle: 'alex' }));
+            assert.deepStrictEqual([k.live.live, k.live.title, k.live.viewers, k.live.thumbnail], [true, 'Hi there', 5, null], 'live without a picture until the fallback fills it');
+        } finally { egress.fetchText = realFetchText; }
+        const dest = (o = {}) => ({ platform: 'kick', enabled: 1, channel_url: 'https://kick.com/alex', user_id: 9, managed_stream_id: null, ...o });
+        const stream = (o = {}) => ({ id: 7, user_id: 9, managed_stream_id: null, is_live: 1, is_nsfw: 0, managed_nsfw: 0, content_labels: null, managed_labels: null, thumbnail_url: '/api/thumbnails/stream-7-123.jpg', ...o });
+        const url = 'https://kick.com/alex';
+        // Rule 1: the OpenVibe stream actually restreamed to THIS Kick channel.
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream()] }), '/api/thumbnails/stream-7-123.jpg');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest({ channel_url: 'https://kick.com/alex/' })], streams: [stream()] }), '/api/thumbnails/stream-7-123.jpg', 'a trailing slash is the same channel');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest({ channel_url: 'https://kick.com/other' })], streams: [stream()] }), null, 'a restream to another Kick channel is not this picture');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest({ enabled: 0 })], streams: [stream()] }), null, 'a disabled destination restreams nothing');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest({ platform: 'twitch' })], streams: [stream()] }), null);
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ user_id: 3 })] }), null, 'someone else\'s live stream');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ is_live: 0 })] }), null, 'offline');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest({ managed_stream_id: 4 })], streams: [stream({ managed_stream_id: 5 })] }), null, 'a different slot');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest({ managed_stream_id: 4 })], streams: [stream({ managed_stream_id: 4 })] }), '/api/thumbnails/stream-7-123.jpg', 'the destination slot itself');
+        // Rule 2: the live-card sensitive gate (is_nsfw on stream or slot, mature/sensitive chosen labels).
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ is_nsfw: 1 })] }), null, 'nsfw stream');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ managed_nsfw: 1 })] }), null, 'nsfw slot');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ content_labels: '{"labels":["mature"]}' })] }), null, 'mature label');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ managed_labels: { labels: ['Sensitive'] } })] }), null, 'sensitive label on the slot');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ content_labels: '{"labels":[],"suggested":["mature"]}' })] }), '/api/thumbnails/stream-7-123.jpg', 'a merely suggested label does not gate (the live cards gate on chosen labels/is_nsfw)');
+        // Rule 3: missing or malformed fallback -> no picture (the route then leaves the live card untouched).
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ thumbnail_url: null })] }), null);
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ thumbnail_url: 'https://evil.example/x.jpg' })] }), null, 'never an arbitrary URL');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [dest()], streams: [stream({ thumbnail_url: '/api/thumbnails/stream-8-123.jpg' })] }), null, 'not this stream\'s capture');
+        assert.strictEqual(kickFallbackThumbnail({ url, destinations: [], streams: [stream()] }), null);
+        assert.strictEqual(kickFallbackThumbnail({ url: '', destinations: [dest()], streams: [stream()] }), null);
+        // Rule 4: forPage would drop/proxy our own path, so the route applies the fallback after forPage, as a direct own URL.
+        assert.strictEqual(fp({ live: { live: true, thumbnail: '/api/thumbnails/stream-7-123.jpg' } }).live.thumbnail, null, 'forPage must not see our own thumbnail');
+        const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'social', 'routes.js'), 'utf8');
+        assert.ok(src.indexOf('const page = forPage(p)') > -1 && src.indexOf('const page = forPage(p)') < src.indexOf('kickFallbackThumbnail({ url'), 'fallback applied after forPage in the preview route');
     });
     console.log(`social-links: ${passed} checks passed`);
 })().catch((err) => { console.error(err); process.exit(1); });

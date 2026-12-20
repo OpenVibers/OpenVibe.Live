@@ -12,7 +12,7 @@
 const express = require('express');
 const db = require('../db/database');
 const { channelSocialLinks, catalog } = require('./links');
-const { preview, forPage } = require('./preview');
+const { preview, forPage, kickFallbackThumbnail } = require('./preview');
 const cache = require('openvibe-shared/cache-policy');
 
 const router = express.Router();
@@ -32,8 +32,24 @@ router.get('/preview/:username/:index', async (req, res) => {
         if (!link) return res.status(404).json({ error: 'No such link' });
         if (link.preview === false) return res.json({ kind: link.kind, url: link.url, items: [], disabled: true });
         const p = await preview(link);
+        const page = forPage(p);
+        // Kick restream fallback (M3-1220-A, rule 4): after forPage on purpose - our own live thumbnail is
+        // a same-origin short-lived capture URL and must never go through the 24h image proxy.
+        if (link.kind === 'kick' && page.live && page.live.live && !page.live.thumbnail) {
+            try {
+                const [destinations, streams] = await Promise.all([
+                    db.all("SELECT * FROM restream_destinations WHERE user_id = ? AND platform = 'kick' AND COALESCE(enabled, 1) = 1", [channel.user_id]),
+                    db.all(`SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.is_nsfw, s.content_labels, s.thumbnail_url,
+                                   m.is_nsfw AS managed_nsfw, m.content_labels AS managed_labels
+                            FROM streams s LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+                            WHERE s.user_id = ? AND s.is_live = 1 ORDER BY s.started_at DESC`, [channel.user_id]),
+                ]);
+                const thumb = kickFallbackThumbnail({ url: link.url, destinations, streams });
+                if (thumb) page.live.thumbnail = thumb;
+            } catch { /* the card still renders live without a picture */ }
+        }
         res.set('Cache-Control', 'public, max-age=300');
-        res.json(forPage(p));
+        res.json(page);
     } catch (err) {
         console.error('[Social] preview error:', err.message);
         res.status(500).json({ error: 'Preview failed' });
