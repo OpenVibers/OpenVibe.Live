@@ -1,0 +1,245 @@
+/**
+ * AI viewers — live highlight bridge (plan-ai-viewers-1219 §1, follow-up to Live#1653).
+ *
+ * The auto-clip detector's kept clip-score (server/ai/clip-score.js) is a real, deterministic
+ * signal that something highlight-worthy happened on a live stream. This bridge is the gated path
+ * from that detector result into the running AI viewers worker (server/ai/viewers/engine.js):
+ *   - live-source eligibility: valid stream/user ids, the stream is live and not ended, public
+ *     visibility, channel AI viewers enabled, AI derivation enabled, global kill switch off;
+ *   - timestamp gate: the detector's moment time must be an explicit strict finite number (ms) > 0,
+ *     within maxAgeMs of now and not beyond maxFutureMs (150s detector window; 10m stale bound,
+ *     60s future skew). Missing/malformed times stay quiet — the poll clock is never a fallback;
+ *   - privacy gate: only the fixed highlight event { source, kind, salience, streamId, at } crosses
+ *     the bridge; no chat, transcript, title, description, scene or handle text is read out;
+ *   - budget gate: budget.status(userId) must be active in normal or economy mode. replies_only,
+ *     streamer_only, silent, inactive, disabled/no-provider, over daily/global cap, missing or
+ *     errored status fail closed (an ambient highlight wake is neither a reply nor streamer-only);
+ *   - worker gate: a running worker for the stream must exist; the engine rechecks current,
+ *     pause and kill state when onHighlightMoment() is called.
+ *
+ * The bridge makes no provider/AI call and no DB write, logs no raw content, and never throws:
+ * every dependency read error or malformed input suppresses the emission so auto-clip is intact.
+ * All dependencies are injectable for deterministic tests; defaults are lazy DB/budget/engine reads.
+ */
+'use strict';
+
+const db = require('../../db/database');
+const { createHighlightMomentSource } = require('./highlights');
+
+const HIGHLIGHT_MAX_AGE_MS = 10 * 60 * 1000;   // 10 minutes: well beyond the 150s detector window
+const HIGHLIGHT_MAX_FUTURE_MS = 60 * 1000;     // tolerate a minute of clock skew, no more
+
+const isOn = (v) => v === true || v === 1 || v === '1' || v === 'true';
+const isOff = (v) => v === false || v === 0 || v === '0' || v === 'false';
+
+function isPositiveId(v) {
+    if (typeof v === 'number') return Number.isInteger(v) && v > 0;
+    if (typeof v === 'string') return /^\d+$/.test(v) && Number(v) > 0;
+    if (typeof v === 'bigint') return v > 0n;
+    return false;
+}
+
+function explicitPublic(v) {
+    return typeof v === 'string' && v.trim().toLowerCase() === 'public';
+}
+
+function isPublicStream(stream) {
+    const isPrivate = stream.is_private;
+    if (isPrivate != null && !isOff(isPrivate)) return false;
+    const isPublic = stream.is_public;
+    if (isPublic != null && !isOn(isPublic)) return false;
+    for (const key of ['visibility', 'privacy', 'stream_visibility', 'live_visibility', 'agent_visibility', 'agent_stream_visibility']) {
+        const v = stream[key];
+        if (v != null && !explicitPublic(v)) return false;
+    }
+    for (const key of ['is_unlisted', 'unlisted', 'is_hidden', 'hidden']) {
+        const v = stream[key];
+        if (v != null && !isOff(v)) return false;
+    }
+    let kind = stream.managed_stream_kind;
+    if (kind == null) kind = stream.managed_kind;
+    if (kind == null) kind = stream.slot_kind;
+    if (kind == null) kind = stream.kind;
+    if (typeof kind === 'string' && kind.toLowerCase() === 'agent') {
+        // agent_streams.visibility defaults to private; only an explicit public value is eligible.
+        const av = stream.agent_visibility != null ? stream.agent_visibility
+            : stream.agent_stream_visibility != null ? stream.agent_stream_visibility
+                : stream.visibility != null ? stream.visibility
+                    : stream.privacy;
+        if (!explicitPublic(av)) return false;
+    }
+    return true;
+}
+
+/** Live-source eligibility gate: fail closed on missing, ended, offline or non-public streams. */
+function isEligibleLiveStream(stream) {
+    try {
+        if (!stream || typeof stream !== 'object' || Array.isArray(stream)) return false;
+        const streamId = stream.id;
+        const userId = stream.user_id != null ? stream.user_id : stream.userId;
+        if (!isPositiveId(streamId) || !isPositiveId(userId)) return false;
+        const live = stream.is_live;
+        if (!(live === true || Number(live) === 1)) return false;
+        const endedAt = stream.ended_at;
+        if (endedAt != null && endedAt !== '') return false;
+        for (const key of ['ended', 'is_ended', 'has_ended', 'offline', 'is_offline']) {
+            const v = stream[key];
+            if (v != null && !isOff(v)) return false;
+        }
+        if (typeof stream.state === 'string' && ['ended', 'offline', 'not_live', 'stopped'].includes(stream.state.toLowerCase())) return false;
+        if (!isPublicStream(stream)) return false;
+        return true;
+    } catch { return false; }
+}
+
+function strictMomentAt(at) {
+    return typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : null;
+}
+
+function configEnabled(cfg) {
+    if (!cfg || typeof cfg !== 'object') return false;
+    return isOn(cfg.enabled);
+}
+
+function slotEnabled(cfg, stream) {
+    let managed = stream.managed_stream_id;
+    if (managed == null) managed = stream.managedStreamId;
+    if (managed == null || managed === '') return true;
+    let settings = cfg.settings_json;
+    if (settings == null || settings === '') return true;
+    if (typeof settings === 'string') {
+        try { settings = JSON.parse(settings || '{}'); } catch { return false; }
+    }
+    if (settings == null || typeof settings !== 'object' || Array.isArray(settings)) return false;
+    const slots = settings.slots;
+    if (!slots || typeof slots !== 'object' || Array.isArray(slots)) return true;
+    return slots[String(managed)] !== false;
+}
+
+/** Only an active normal/economy budget allows the ambient highlight wake; everything else is fail-closed. */
+function budgetAllows(st) {
+    if (!st || typeof st !== 'object') return false;
+    if (st.active !== true) return false;
+    if (st.mode !== 'normal' && st.mode !== 'economy') return false;
+    if (st.kill_switch === true || st.killed === true) return false;
+    if (['over_daily_cap', 'global_viewers_cap', 'kill_switch', 'shared_ai_disabled', 'no_byo_key'].includes(st.reason)) return false;
+    return true;
+}
+
+async function defaultIsKilled() {
+    try {
+        const v = await db.getSetting('ai_viewers_enabled');
+        return v === false || v === 'false' || v === 0 || v === '0';
+    } catch { return true; }
+}
+
+function defaultHasWorker(streamId) {
+    try {
+        const engine = require('./engine');
+        if (!engine || typeof engine.hasWorker !== 'function' || !engine.hasWorker(streamId)) return false;
+        const workers = engine.workers;
+        const w = workers && typeof workers.get === 'function'
+            ? (workers.get(streamId) || workers.get(Number(streamId)))
+            : null;
+        if (w && w.stopped) return false;
+        return true;
+    } catch { return false; }
+}
+
+function finiteBound(v, def) {
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : def;
+}
+
+function createLiveHighlightWire(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const source = opts.source && typeof opts.source.fromRated === 'function'
+        ? opts.source
+        : createHighlightMomentSource();
+    const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+    const getConfig = typeof opts.getConfig === 'function' ? opts.getConfig : async (userId) => await db.getChannelAiConfig(userId);
+    const isDerivationEnabled = typeof opts.isDerivationEnabled === 'function'
+        ? opts.isDerivationEnabled
+        : async (userId) => {
+            try { return await db.isAiDerivationEnabled(userId) === true; } catch { return false; }
+        };
+    const isKilled = typeof opts.isKilled === 'function' ? opts.isKilled : defaultIsKilled;
+    const budgetStatus = typeof opts.budgetStatus === 'function'
+        ? opts.budgetStatus
+        : async (userId) => await require('./budget').status(userId);
+    const hasWorker = typeof opts.hasWorker === 'function' ? opts.hasWorker : defaultHasWorker;
+    const deliver = typeof opts.deliver === 'function'
+        ? opts.deliver
+        : async (streamId, moment) => await require('./index').onHighlightMoment(streamId, moment);
+    const maxAgeMs = finiteBound(opts.maxAgeMs, HIGHLIGHT_MAX_AGE_MS);
+    const maxFutureMs = finiteBound(opts.maxFutureMs, HIGHLIGHT_MAX_FUTURE_MS);
+
+    /**
+     * Gate a kept auto-clip result into the running viewers engine. Returns the emitted moment, or
+     * null when any gate rejects, the source dedups, or a dependency/deliver fails (never throws).
+     */
+    async function notify(stream, rated, atMs) {
+        try {
+            if (!isEligibleLiveStream(stream)) return null;
+            const at = strictMomentAt(atMs);
+            if (at == null) return null;
+            let nowMs;
+            try { nowMs = nowFn(); } catch { return null; }
+            if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return null;
+            if (at < nowMs - maxAgeMs || at > nowMs + maxFutureMs) return null;
+            const streamId = stream.id;
+            const userId = stream.user_id != null ? stream.user_id : stream.userId;
+
+            let cfg;
+            try { cfg = await getConfig(userId); } catch { return null; }
+            if (!configEnabled(cfg)) return null;
+            if (!slotEnabled(cfg, stream)) return null;
+
+            let derivation;
+            try { derivation = await isDerivationEnabled(userId); } catch { return null; }
+            if (!isOn(derivation)) return null;
+
+            let killed;
+            try { killed = await isKilled(); } catch { return null; }
+            if (killed) return null;
+
+            let budgetState;
+            try { budgetState = await budgetStatus(userId); } catch { return null; }
+            if (!budgetAllows(budgetState)) return null;
+
+            let running;
+            try { running = await hasWorker(streamId); } catch { return null; }
+            if (!running) return null;
+
+            let accepted;
+            try { accepted = source.fromRated(stream, rated, { at }); } catch { return null; }
+            if (!accepted || typeof accepted !== 'object') return null;
+            if (accepted.source !== 'highlight' || accepted.kind !== 'salient' || accepted.streamId == null) return null;
+            if (typeof accepted.salience !== 'number' || !Number.isFinite(accepted.salience) || accepted.salience < 0 || accepted.salience > 1) return null;
+            if (typeof accepted.at !== 'number' || !Number.isFinite(accepted.at) || accepted.at !== at) return null;
+
+            // Only the fixed highlight event crosses the bridge; never extra detector or stream fields.
+            const moment = {
+                source: 'highlight',
+                kind: 'salient',
+                salience: accepted.salience,
+                streamId: accepted.streamId,
+                at: accepted.at,
+            };
+            try { await deliver(streamId, moment); } catch { return null; }
+            return moment;
+        } catch { return null; }
+    }
+
+    return { notify, source };
+}
+
+const defaultWire = createLiveHighlightWire();
+
+module.exports = {
+    createLiveHighlightWire,
+    notifyLiveHighlight: (stream, rated, atMs) => defaultWire.notify(stream, rated, atMs),
+    isEligibleLiveStream,
+    strictMomentAt,
+    HIGHLIGHT_MAX_AGE_MS,
+    HIGHLIGHT_MAX_FUTURE_MS,
+};

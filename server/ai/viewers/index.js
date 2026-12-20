@@ -17,6 +17,7 @@ module.exports = {
     reloadForUser: (userId) => engine.applyConfigForUser(userId),
     onRealChatMessage: (streamId, ev) => engine.onChatEvent(streamId, ev),
     onChatEvent: (streamId, ev) => engine.onChatEvent(streamId, ev),
+    onHighlightMoment: (streamId, moment) => engine.onHighlightMoment(streamId, moment),
     onModCommand: (channelUserId, streamId, args, opts) => engine.onModCommand(channelUserId, streamId, args, opts),
     beginSettingsWrite: (userId) => engine.beginSettingsWrite(userId),
     endSettingsWrite: (userId) => engine.endSettingsWrite(userId),

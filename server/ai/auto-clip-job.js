@@ -26,6 +26,7 @@ const clipPolicy = require('./clip-policy');
 const dedupe = require('./clip-dedupe');
 const clipScore = require('./clip-score');
 const clipTrim = require('./clip-trim');
+const highlightLive = require('./viewers/highlights-live');
 
 // ── Tunables ────────────────────────────────────────────────
 const CHECK_INTERVAL_MS = 90 * 1000;
@@ -107,6 +108,14 @@ async function _confirmLiveMoment(stream) {
     } catch { return { clip: false, transcript, sounds, notable }; }
 }
 
+/** Detector spike bucket time (seconds) → strict moment ms; never falls back to the poll clock. */
+function _highlightMomentAt(peak) {
+    const sec = peak && peak.tsEpoch;
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) return null;
+    const ms = sec * 1000;
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
 /** What was said around a stream second: the registry uses it so a static camera alone is not a repeat. */
 function _speechNear(transcript, sec, windowSec = 45) {
     try {
@@ -168,6 +177,12 @@ async function _checkLiveStream(stream) {
         const chatters = await chatReads.recentChatters(streamId, BUCKET_SEC * 2).catch(() => null);
         const rated = clipScore.score({ spike: { peak: peak.count, avg }, chatters, sounds: verdict.notable || verdict.sounds, speechWords: near ? near.split(/\s+/).length : 0, ai: { clip: verdict.clip } });
         if (rated.verdict === 'skip') { console.log(`[AutoClip] stream ${streamId}: skipped a weak moment (score ${rated.score}${rated.reasons.length ? `: ${rated.reasons.join('; ')}` : ''})`); return; }
+        // A kept score is also a highlight moment for the running AI viewers, behind the live-source,
+        // timestamp, privacy and budget gates (server/ai/viewers/highlights-live.js). Uses the detector's
+        // spike bucket time; missing/malformed timestamps pass null and stay quiet. Never breaks a clip.
+        try {
+            await highlightLive.notifyLiveHighlight(stream, rated, _highlightMomentAt(peak));
+        } catch { /* highlight moments never break auto-clip */ }
         const why = await registry.usedReason({ vod_id: rec.vodId, stream_id: streamId, offset: momentOffset, desc: verdict.desc, title, speech });
         if (why) { console.log(`[AutoClip] stream ${streamId}: ${why}`); return; }
         // Start and end on sentences (server/ai/clip-trim.js): rows are in stream time, the cut in recording time.
@@ -531,7 +546,7 @@ function stop() {
     require('./clip-evaluation').stop();
 }
 
-module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, VOD_POLICY } };
+module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, highlightMomentAt: _highlightMomentAt, VOD_POLICY } };
 
 // CLI: force a historical backfill batch, e.g. `node server/ai/auto-clip-job.js --backfill --limit=4`
 if (require.main === module) {

@@ -548,6 +548,44 @@ class AiViewersEngineV3 {
         if (w.intents.length > 6) w.intents = w.intents.slice(0, 6);
     }
 
+    /**
+     * A highlight moment from the live auto-clip bridge (server/ai/viewers/highlights-live.js) wakes the
+     * stream's running worker with a hard intent and an early director pass (~1s). Only the salience number
+     * is used — the intent text is generic and carries no chat/transcript/title/user content. Missing or
+     * stopped workers, a paused worker/channel, the kill switch and stale/duplicate timestamps stay quiet.
+     */
+    async onHighlightMoment(streamId, moment) {
+        try {
+            const w = this.workers.get(streamId) || this.workers.get(Number(streamId)) || null;
+            if (!this._isCurrent(w)) return false;
+            if (!moment || typeof moment !== 'object') return false;
+            if (moment.source !== 'highlight' || moment.kind !== 'salient') return false;
+            if (moment.streamId == null || String(moment.streamId) !== String(w.streamId)) return false;
+            const salience = moment.salience;
+            const at = moment.at;
+            if (typeof salience !== 'number' || !Number.isFinite(salience) || salience < 0 || salience > 1) return false;
+            if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return false;
+            if (w.lastHighlightAt != null && at <= w.lastHighlightAt) return false;
+            if (w.paused) return false;
+            if (await this._pausedFor(w)) return false;
+            if (!this._isCurrent(w)) return false;
+            if (w.paused) return false;
+            if (await this._killActive()) return false;
+            if (!this._isCurrent(w)) return false;
+            const ctrl = this.channelControl.get(Number(w.userId));
+            if (ctrl && ctrl.paused === true) return false;
+            w.lastHighlightAt = at;
+            this._pushIntent(w, {
+                kind: 'highlight',
+                text: `A highlight-worthy moment was detected (salience ${salience.toFixed(3)}). React to the moment.`,
+                bots: [],
+                at: Date.now(),
+            });
+            this._scheduleTick(w, 1000);
+            return true;
+        } catch { return false; }
+    }
+
     // ── Mod commands: /ai … or !ai … ─────────────────────────
     async onModCommand(channelUserId, streamId, args = [], { by = null } = {}) {
         const [cmd, ...rest] = (args || []).map(a => String(a || '').trim()).filter(Boolean);
