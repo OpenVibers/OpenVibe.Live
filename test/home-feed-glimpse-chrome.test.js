@@ -100,7 +100,8 @@ const server = http.createServer((req, res) => {
     res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://openvibe.media data:; frame-src 'none'");
     if (p === '/' || p === '/held') { res.setHeader('content-type', 'text/html'); return res.end(markup); }
     if (p === '/fixture.js') { res.setHeader('content-type', 'text/javascript'); return res.end(fixtureScript); }
-    const s = p.startsWith('/shared/') && p.split('/').length === 3 ? path.basename(p) : null;
+    const raw = p.startsWith('/shared/') && p.split('/').length === 3 ? path.basename(p) : null;
+    const s = raw ? (shared.isBrowserFile(raw) ? raw : raw.replace(/\.[0-9a-f]{12}(?=\.[^.]+$)/, '')) : null;
     if (localAssets.has(p) || (s && shared.isBrowserFile(s))) {
         res.setHeader('content-type', p.endsWith('.css') ? 'text/css' : p.endsWith('.js') ? 'text/javascript' : 'application/octet-stream');
         return res.end(s ? fs.readFileSync(shared.path(s)) : read(p.slice(1)));
@@ -194,7 +195,8 @@ async function checkCard(page, width) {
             const n = width === 390 ? 3 : 6;
             await wait(page, count(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
             await checkCard(page, width);
-            assert.deepEqual(page.state.urls.filter(url => url.startsWith(base + feedScript)), [base + feedScript + '?v=' + feedHash], 'one hashed Shared script load');
+            const expectedFeed = base + feedScript.replace(/\.js$/, '.' + feedHash + '.js');
+            assert.deepEqual(page.state.urls.filter(url => url === expectedFeed), [expectedFeed], 'one hashed Shared script load');
             console.log('home-feed-glimpse-chrome: ' + width + 'px canonical cards and layout');
             assert.deepEqual(await page.evaluate('window.__feedRequests'), width === 390 ? [''] : ['', 'p2']);
             await page.evaluate("document.querySelector('.ovfd-glimpse-more').click()");

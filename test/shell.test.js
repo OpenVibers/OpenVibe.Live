@@ -34,7 +34,7 @@ function fakeRes() {
     assert.strictEqual(res.hints, null, 'no 103');
     const link = res.headers.Link || '';
     assert.ok(link.indexOf('rel=preload') >= 0, 'the links are preloads');
-    assert.ok(/as=style/.test(link) && /style\.core\.css/.test(link), 'the first paint stylesheet is named');
+    assert.ok(/as=style/.test(link) && /style\.core\.[0-9a-f]{12}\.css/.test(link), 'the first paint stylesheet is named');
     assert.ok(!/as=script/.test(link), 'no script: a deferred script preloaded takes the line from the first paint CSS (11-19)');
     assert.ok(res.headers.Link && res.headers.Link.indexOf('rel=preload') >= 0, 'the page carries the hint too');
 }
@@ -56,9 +56,9 @@ function fakeRes() {
     assert.ok(Array.isArray(man.shell) && man.shell.length >= 3, 'the shell is listed');
     for (const u of man.shell) {
         assert.ok(u.startsWith('/shared/'), u + ' is a shared file');
-        assert.ok(/\?v=[0-9a-f]{8,}$/.test(u), u + ' carries its content hash');
+        assert.ok(/\.[0-9a-f]{12}\.js$/.test(u), u + ' carries its content hash in the filename');
     }
-    assert.ok(man.shell.some((u) => u.indexOf('/shared/navbar.js') === 0), 'the navbar is in the shell');
+    assert.ok(man.shell.some((u) => /^\/shared\/navbar\.[0-9a-f]{12}\.js$/.test(u)), 'the navbar is in the shell');
 }
 
 console.log('shell: ok');

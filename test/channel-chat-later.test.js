@@ -41,7 +41,7 @@ for (const j of chatUI.js) {
 }
 const m = assets.manifest();
 for (const j of chatUI.js.filter((x) => x.startsWith('/shared/'))) {
-    assert.ok(m[j] && assets.versioned(j) === `${j}?v=${m[j]}`, `the runtime loads ${j} by the hash it was prefetched with (it was fetched bare, twice)`);
+    assert.ok(m[j] && assets.versioned(j) === assets.hashedPath(j, m[j]), `the runtime loads ${j} by the hash it was prefetched with (it was fetched bare, twice)`);
 }
 
 console.log('channel-chat-later: the channel draws first, chat prefetched by hash and run by its first initChat');

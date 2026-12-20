@@ -8,14 +8,26 @@
 const social = require('openvibe-shared/social');
 const cache = require('openvibe-shared/cache-policy');
 
+const assets = require('./assets');
+
 function register(app) {
     app.get('/shared/social/:file', (req, res, next) => {
-        const name = `social/${req.params.file}`;
+        const requestPath = `/shared/social/${req.params.file}`;
+        const parsed = assets.parseHashedPath(requestPath);
+        const logical = parsed ? parsed.logical : requestPath;
+        const name = logical.slice('/shared/'.length);
         if (!social.isCard(name)) return next();
-        const hashed = Boolean(req.query.v) && social.url(req.params.file.replace(/\.jpg$/, '')) === `/shared/${name}?v=${req.query.v}`;
+        const id = name.slice('social/'.length, -'.jpg'.length);
+        const currentUrl = String(social.url(id) || '');
+        const current = (currentUrl.match(/\?v=([0-9a-f]{12})$/) || [])[1]
+            || (assets.parseHashedPath(currentUrl) || {}).hash;
+        const v = typeof req.query.v === 'string' ? req.query.v : '';
+        const hashed = parsed
+            ? parsed.hash === current && (!v || v === current)
+            : Boolean(v) && v === current;
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-        res.setHeader('Cache-Control', cache.assetHeaders(req.originalUrl, { hashed }));
+        res.setHeader('Cache-Control', cache.assetHeaders(logical, { hashed }));
         if (hashed) res.setHeader('CDN-Cache-Control', cache.IMMUTABLE);
         res.type('jpg').sendFile(social.path(name));
     });

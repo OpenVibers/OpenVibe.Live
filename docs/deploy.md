@@ -80,9 +80,15 @@ The release directories are root-owned, so the manifest takes the release id fro
 ## Assets and caching
 
 - HTML documents are rewritten at serve time: every `/js`, `/css`, `/shared` and `/fragments`
-  reference gets `?v=<sha256 prefix of the file>`. Nobody edits version numbers.
-- A request whose `?v=` matches the current bytes is `public, max-age=31536000, immutable` (browser and
-  Cloudflare). A previous release's hash is served from that release. Anything else is `no-cache`.
+  reference gets a hashed filename — `/js/app.<sha256 prefix>.js`, `/shared/navbar.<hash>.js` — with the
+  manifest block mapping logical paths to hashes. Nobody edits version numbers.
+- A request whose filename hash (or the one-release `?v=<hash>` alias) matches the current bytes is
+  `public, max-age=31536000, immutable` (browser and Cloudflare). A previous release's hash is served
+  from that release. A wrong/unknown hash, a bare name or a legacy query is `no-cache`, never immutable,
+  so an old query URL cannot pin the wrong bytes.
+- The Cloudflare zone steps (Cache Level: Ignore Query String + immutable Cache Rules, rolled per zone
+  with a byte-compare checker only after the hashed-filename rollout; never purge wildcard `?v=` URLs) are
+  in OpenVibe.Shared `docs/caching.md`.
 - HTML is `no-cache`. Public API responses set their own short caches; authenticated responses are not cacheable.
 - nginx (`deploy/nginx/openvibe.live.conf`) caches static responses only when Node marked them
   cacheable, gzips text for the hop to Cloudflare, and logs requests without query strings (WebSocket

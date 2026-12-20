@@ -43,7 +43,7 @@ const section = assets.fragment('chat');
     });
     const live = http.createServer((req, res) => {
         const url = new URL(req.url, liveUrl);
-        const file = staticFiles.get(url.pathname);
+        const file = staticFiles.get(url.pathname) || staticFiles.get((assets.parseHashedPath(url.pathname) || {}).logical || url.pathname);
         if (file) return send(res, file.endsWith('.css') ? 'text/css' : 'application/javascript', fs.readFileSync(file));
         if (url.pathname === '/@fixture/room') return send(res, 'text/html', '<!doctype html><h1>Fixture channel</h1>');
         if (url.pathname !== '/chat') { res.writeHead(404); return res.end(); }

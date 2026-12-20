@@ -263,7 +263,7 @@ function renderPage({ name, title, html, headings }) {
     <meta property="og:title" content="${escapeHtml(title || 'OpenVibe.Live Docs')}">
     <meta property="og:description" content="${escapeHtml(description)}">
     <meta property="og:url" content="${escapeHtml(canonical)}">
-    <meta property="og:image" content="${escapeHtml(new URL(social.url('live') || '/og-image.png', canonical).href)}">
+    <meta property="og:image" content="${escapeHtml(new URL(require('../web/assets').hashedSharedUrl(social.url('live') || '/og-image.png'), canonical).href)}">
     <meta name="twitter:card" content="summary_large_image">` : ''}
     <style>
         /* The reader's theme (theme-loader.js, 2026-11-01): the docs were dark whatever the reader chose. */

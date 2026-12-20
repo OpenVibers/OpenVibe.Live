@@ -86,18 +86,24 @@ async function check(name, fn) {
             assert.ok(!/<html/i.test(r.text));
         });
 
-        await check('a /shared/ file is immutable under its current ?v=, short-cached under any other', async () => {
+        await check('a /shared/ file is immutable under its current hashed filename (and one-release ?v= alias), short-cached otherwise', async () => {
             const assets = require('../server/web/assets');
             const v = assets.hashOf('/shared/shipped.js');
             assert.ok(v, 'shipped.js has a content hash');
+            const hashed = await get(`/shared/shipped.${v}.js`);
+            assert.strictEqual(hashed.status, 200);
+            assert.strictEqual(hashed.headers['cache-control'], 'public, max-age=31536000, immutable');
+            assert.strictEqual(hashed.headers['cdn-cache-control'], 'public, max-age=31536000, immutable');
             const current = await get(`/shared/shipped.js?v=${v}`);
             assert.strictEqual(current.status, 200);
             assert.strictEqual(current.headers['cache-control'], 'public, max-age=31536000, immutable');
             assert.strictEqual(current.headers['cdn-cache-control'], 'public, max-age=31536000, immutable');
-            const wrong = await get(`/shared/shipped.js?v=${v === '0123456789ab' ? 'ba9876543210' : '0123456789ab'}`);
-            assert.strictEqual(wrong.status, 200);
-            assert.strictEqual(wrong.headers['cache-control'], 'public, max-age=300, stale-while-revalidate=300');
-            assert.strictEqual(wrong.headers['cdn-cache-control'], undefined);
+            for (const p of [`/shared/shipped.js?v=${v === '0123456789ab' ? 'ba9876543210' : '0123456789ab'}`, `/shared/shipped.${'0'.repeat(12)}.js`]) {
+                const wrong = await get(p);
+                assert.strictEqual(wrong.status, 200);
+                assert.strictEqual(wrong.headers['cache-control'], 'public, max-age=300, stale-while-revalidate=300');
+                assert.strictEqual(wrong.headers['cdn-cache-control'], undefined);
+            }
         });
         code = failures ? 1 : 0;
     } catch (e) {

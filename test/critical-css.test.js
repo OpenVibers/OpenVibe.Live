@@ -75,17 +75,17 @@ const blockingLinks = (html) => [...html.matchAll(/<link rel="stylesheet" href="
 for (const url of ['/', '/content', '/vods', '/clips', '/chat', '/search?q=x', '/@someone', '/vod/12', '/clip/7', '/rundown']) {
     const html = assets.renderRoute(doc, url);
     const head = html.slice(0, html.indexOf('</head>'));
-    assert.ok(head.includes(`<link rel="stylesheet" href="/css/style.core.css?v=${core.hash}" data-ov-first-paint>`), `${url}: the subset blocks the first paint`);
-    const full = /<link rel="stylesheet" href="(\/css\/style\.css\?v=[^"]+)" media="print" onload="this\.media='all';this\.onload=null">/.exec(head);
+    assert.ok(head.includes(`<link rel="stylesheet" href="/css/style.core.${core.hash}.css" data-ov-first-paint>`), `${url}: the subset blocks the first paint`);
+    const full = /<link rel="stylesheet" href="(\/css\/style\.[0-9a-f]{12}\.css)" media="print" onload="this\.media='all';this\.onload=null">/.exec(head);
     assert.ok(full, `${url}: the full style.css follows without blocking`);
-    assert.ok(head.indexOf('style.core.css') < head.indexOf(full[1]) && head.indexOf(full[1]) < head.indexOf('<meta name="ov-css-anchor">'), `${url}: in style.css's place in the cascade, before the feature stylesheets`);
+    assert.ok(head.indexOf('style.core.') < head.indexOf(full[1]) && head.indexOf(full[1]) < head.indexOf('<meta name="ov-css-anchor">'), `${url}: in style.css's place in the cascade, before the feature stylesheets`);
     assert.ok(head.includes(`<noscript><link rel="stylesheet" href="${full[1]}"></noscript>`), `${url}: a no-JS copy`);
-    assert.ok(!blockingLinks(head.replace(/<noscript>[\s\S]*?<\/noscript>/g, '')).some((h) => h.startsWith('/css/style.css')), `${url}: style.css itself no longer blocks`);
+    assert.ok(!blockingLinks(head.replace(/<noscript>[\s\S]*?<\/noscript>/g, '')).some((h) => /^\/css\/style\.[0-9a-f]{12}\.css$/.test(h)), `${url}: style.css itself no longer blocks`);
 }
 for (const url of ['/dashboard', '/broadcast', '/settings', '/admin', '/documentation', '/vod/12/edit', '/@someone/videos']) {
     const html = assets.renderRoute(doc, url);
     assert.ok(!html.includes('style.core.css'), `${url}: no subset`);
-    assert.match(html, /<link rel="stylesheet" href="\/css\/style\.css\?v=[^"]+">/, `${url}: style.css blocks as before`);
+    assert.match(html, /<link rel="stylesheet" href="\/css\/style\.[0-9a-f]{12}\.css">/, `${url}: style.css blocks as before`);
 }
 ok('public routes block on the subset and load style.css after it in the same place; every other route is unchanged');
 
@@ -96,9 +96,9 @@ ok('public routes block on the subset and load style.css after it in the same pl
     const head = home.slice(0, home.indexOf('</head>'));
     const blocking = blockingLinks(head.replace(/<noscript>[\s\S]*?<\/noscript>/g, ''));
     assert.ok(!blocking.some((h) => h.startsWith('/css/home-tour.css')), 'the home tour does not block the first paint');
-    assert.match(head, /<link rel="stylesheet" href="\/css\/home-tour\.css\?v=[^"]+" media="print" onload="this\.media='all';this\.onload=null" data-ov-feature-asset>/, 'it loads without blocking');
-    assert.ok(blocking.some((h) => h.startsWith('/css/features/home.core.css')) && blocking.some((h) => h.startsWith('/css/home-fx.core.css')), 'the home layout\'s first screen and the hero styles still block, through their subsets');
-    assert.ok(head.indexOf('/css/home-fx.css') < head.indexOf('/css/home-tour.css') && head.indexOf('/css/home-tour.css') < head.indexOf('<meta name="ov-css-anchor">'), 'in its place in the cascade');
+    assert.match(head, /<link rel="stylesheet" href="\/css\/home-tour\.[0-9a-f]{12}\.css" media="print" onload="this\.media='all';this\.onload=null" data-ov-feature-asset>/, 'it loads without blocking');
+    assert.ok(blocking.some((h) => h.startsWith('/css/features/home.core.')) && blocking.some((h) => h.startsWith('/css/home-fx.core.')), 'the home layout\'s first screen and the hero styles still block, through their subsets');
+    assert.ok(head.indexOf('/css/home-fx.') < head.indexOf('/css/home-tour.') && head.indexOf('/css/home-tour.') < head.indexOf('<meta name="ov-css-anchor">'), 'in its place in the cascade');
 }
 ok('a feature\'s deferCss arrives without blocking, in its cascade place');
 
@@ -118,12 +118,12 @@ ok('a feature\'s deferCss arrives without blocking, in its cascade place');
     assert.ok(stale.length <= listed.length * 0.15, `critical-home.json is stale (${stale.length} of ${listed.length} no longer in home.css): run node scripts/perf/critical-home-css.js`);
     const page = assets.renderRoute(doc, '/');
     const head = page.slice(0, page.indexOf('</head>'));
-    assert.ok(head.includes(`<link rel="stylesheet" href="/css/features/home.core.css?v=${home.hash}" data-ov-first-paint>`), 'the subset blocks on the home');
-    const full = /<link rel="stylesheet" href="(\/css\/features\/home\.css\?v=[^"]+)" media="print" onload="this\.media='all';this\.onload=null" data-ov-feature-asset>/.exec(head);
+    assert.ok(head.includes(`<link rel="stylesheet" href="/css/features/home.core.${home.hash}.css" data-ov-first-paint>`), 'the subset blocks on the home');
+    const full = /<link rel="stylesheet" href="(\/css\/features\/home\.[0-9a-f]{12}\.css)" media="print" onload="this\.media='all';this\.onload=null" data-ov-feature-asset>/.exec(head);
     assert.ok(full, 'the full home.css follows without blocking, still the feature\'s own asset');
-    assert.ok(head.indexOf('home.core.css') < head.indexOf(full[1]) && head.indexOf(full[1]) < head.indexOf('/css/home-fx.css'), 'in home.css\'s place in the cascade');
+    assert.ok(head.indexOf('home.core.') < head.indexOf(full[1]) && head.indexOf(full[1]) < head.indexOf('/css/home-fx.'), 'in home.css\'s place in the cascade');
     assert.ok(head.includes(`<noscript><link rel="stylesheet" href="${full[1]}"></noscript>`), 'a no-JS copy');
-    assert.ok(!blockingLinks(head.replace(/<noscript>[\s\S]*?<\/noscript>/g, '')).some((h) => h.startsWith('/css/features/home.css')), 'home.css itself no longer blocks the home');
+    assert.ok(!blockingLinks(head.replace(/<noscript>[\s\S]*?<\/noscript>/g, '')).some((h) => /^\/css\/features\/home\.[0-9a-f]{12}\.css$/.test(h)), 'home.css itself no longer blocks the home');
     assert.strictEqual(assets.hashOf('/css/features/home.core.css'), home.hash, 'versioned by its content');
     assert.strictEqual(critical.subsetFor('/css/features/home.css', '/content'), null, 'measured on "/" only: no other route uses it');
     assert.strictEqual(critical.subsetFor('/css/features/home.css', '/?ref=x'), '/css/features/home.core.css');
@@ -149,13 +149,13 @@ ok('the home blocks on its own small subset of home.css, and the full file follo
     const page = assets.renderRoute(doc, '/');
     const head = page.slice(0, page.indexOf('</head>'));
     const blocking = blockingLinks(head.replace(/<noscript>[\s\S]*?<\/noscript>/g, ''));
-    assert.ok(!blocking.some((h) => h.startsWith('/css/home-fx.css')), 'home-fx.css itself no longer blocks the home');
-    assert.ok(!blocking.some((h) => h.startsWith('/css/i18n-star.css')), 'i18n-star.css does not block the home');
-    assert.match(head, /<link rel="stylesheet" href="\/css\/i18n-star\.css\?v=[^"]+" media="print" onload="this\.media='all';this\.onload=null" data-ov-feature-asset>/, 'it still arrives, without blocking');
-    assert.deepStrictEqual(blocking.map((h) => h.split('?')[0]), ['/css/style.core.css', '/css/features/home.core.css', '/css/home-fx.core.css'], 'the home blocks on three small subsets, nothing else');
+    assert.ok(!blocking.some((h) => /^\/css\/home-fx\.[0-9a-f]{12}\.css$/.test(h)), 'home-fx.css itself no longer blocks the home');
+    assert.ok(!blocking.some((h) => /^\/css\/i18n-star\.[0-9a-f]{12}\.css$/.test(h)), 'i18n-star.css does not block the home');
+    assert.match(head, /<link rel="stylesheet" href="\/css\/i18n-star\.[0-9a-f]{12}\.css" media="print" onload="this\.media='all';this\.onload=null" data-ov-feature-asset>/, 'it still arrives, without blocking');
+    assert.deepStrictEqual(blocking.map((h) => h.replace(/\.[0-9a-f]{12}\.css$/, '.css')), ['/css/style.core.css', '/css/features/home.core.css', '/css/home-fx.core.css'], 'the home blocks on three small subsets, nothing else');
     for (const url of ['/@someone', '/chat', '/broadcast']) {
         const h = assets.renderRoute(doc, url);
-        assert.ok(blockingLinks(h.slice(0, h.indexOf('</head>')).replace(/<noscript>[\s\S]*?<\/noscript>/g, '')).some((x) => x.startsWith('/css/i18n-star.css')), `${url}: the chat's translation styles come with the chat`);
+        assert.ok(blockingLinks(h.slice(0, h.indexOf('</head>')).replace(/<noscript>[\s\S]*?<\/noscript>/g, '')).some((x) => /^\/css\/i18n-star\.[0-9a-f]{12}\.css$/.test(x)), `${url}: the chat's translation styles come with the chat`);
     }
     assert.strictEqual(critical.subsetFor('/css/home-fx.css', '/content'), null, 'measured on "/" only');
 }

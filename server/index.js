@@ -662,7 +662,9 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
     // The tab icons Shared serves by itself (server/web/shared-favicon.js), before the file list below.
     require('./web/shared-favicon').register(app);
     app.use('/shared', (req, res, next) => {
-        const fileName = path.basename(req.path);
+        const parsed = assets.parseHashedPath('/shared' + req.path);
+        const logical = parsed ? parsed.logical : '/shared' + req.path;
+        const fileName = path.basename(logical);
         const type = sharedFiles.typeOf(fileName);
         if (!type) {
             return res.status(404).type('text/plain').send('Not found');
@@ -670,9 +672,14 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
         const filePath = path.join(sharedServePath, fileName);
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-        // Same deal as /js and /css: only a ?v= that matches the file's content hash is immutable.
-        const hashed = Boolean(req.query.v) && req.query.v === assets.hashOf('/shared/' + fileName);
-        res.setHeader('Cache-Control', cache.assetHeaders(req.originalUrl, { hashed }));
+        // Same deal as /js and /css: only a filename hash (or the one-release ?v= alias) matching the file's content
+        // hash is immutable; a wrong or bare hash is short-lived and never pins wrong bytes.
+        const v = typeof req.query.v === 'string' ? req.query.v : '';
+        const current = assets.hashOf('/shared/' + fileName);
+        const hashed = parsed
+            ? parsed.hash === current && (!v || v === current)
+            : Boolean(v) && v === current;
+        res.setHeader('Cache-Control', cache.assetHeaders(logical, { hashed }));
         if (hashed) res.setHeader('CDN-Cache-Control', cache.IMMUTABLE);
         res.setHeader('Content-Type', type);
         res.sendFile(filePath, (err) => {
@@ -714,6 +721,7 @@ app.use('/js/vendor', express.static(path.join(assets.PUBLIC_DIR, 'js', 'vendor'
 app.use('/js', assets.versionedStatic('/js'), express.static(path.join(assets.PUBLIC_DIR, 'js'), assetOpts));
 // The first-paint subset of style.css is generated (server/web/critical-css.js), so it is served before the static mount.
 for (const url of Object.keys(require('./web/critical-css').SUBSETS)) app.get(url, assets.serveCoreCss);
+app.get(/^\/css\/.*\.core\.[0-9a-f]{12}\.css$/, assets.serveCoreCss);
 app.use('/css', assets.versionedStatic('/css'), express.static(path.join(assets.PUBLIC_DIR, 'css'), assetOpts));
 // Page markup that is fetched when a route is first opened instead of shipping inside index.html.
 app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.join(assets.PUBLIC_DIR, 'fragments'), { ...assetOpts, fallthrough: false }));

@@ -3,15 +3,17 @@
  * Content-addressed asset URLs, computed at runtime — no build step, no hand-maintained ?v=N.
  *
  * Every HTML document the server sends has its /js, /css, /shared and /fragments references
- * rewritten to `?v=<first 12 hex of sha256(file)>`. A changed file gets a new URL; an unchanged
- * file keeps its URL (and its warm browser/CDN cache) across deploys.
+ * rewritten to a hashed FILENAME: `/js/app.<first 12 hex of sha256(file)>.js`. The manifest block
+ * maps logical paths to those hashes; a changed file gets a new URL, an unchanged file keeps its URL
+ * (and its warm browser/CDN cache) across deploys, and a cache level that ignores query strings can
+ * still tell every release apart.
  *
  * Why a hash and not the old counters: the counters were edited by hand in six HTML files and
  * drifted. popout-chat.html still asked for app.js?v=132 when index.html was on 184, and because a
- * ?v= URL is cached for a year as immutable, a popout could run months-old code.
+ * hashed URL is cached for a year as immutable, a popout could run months-old code.
  *
- * A request is only cached as immutable when its ?v= matches the bytes being served. A mismatch
- * is one of two things:
+ * A request is only cached as immutable when its filename (or the one-release ?v= alias) matches the
+ * bytes being served. A mismatch is one of two things:
  *   - a page rendered before a deploy asking for the previous version. When releases live side by
  *     side (/opt/openvibe.live/releases/<id>/public), the old bytes are still on disk and are served
  *     from there, so old HTML never runs new JS. That is what makes a deploy atomic for a browser.
@@ -76,10 +78,51 @@ function setSharedDir(dir) { sharedDir = dir || null; }
 
 function sha(buf) { return crypto.createHash('sha256').update(buf).digest('hex').slice(0, HASH_LEN); }
 
+/** Insert a 12-hex content hash before a path's filename extension: /js/app.js → /js/app.<hash>.js. */
+function hashedPath(urlPath, hash) {
+    const s = String(urlPath == null ? '' : urlPath);
+    const h = String(hash == null ? '' : hash);
+    if (!/^[0-9a-f]{12}$/.test(h)) throw new Error(`assets: hash must be 12 lowercase hex (got ${h || 'empty'})`);
+    const slash = s.lastIndexOf('/');
+    const base = s.slice(slash + 1);
+    const dot = base.lastIndexOf('.');
+    const hashed = dot > 0 ? `${base.slice(0, dot)}.${h}${base.slice(dot)}` : `${base}.${h}`;
+    return `${s.slice(0, slash + 1)}${hashed}`;
+}
+
+/** Parse `/js/app.<12hex>.js` → { logical: '/js/app.js', hash }, or null when there is no hash segment. */
+function parseHashedPath(urlPath) {
+    const s = String(urlPath == null ? '' : urlPath);
+    const q = s.search(/[?#]/);
+    const pathPart = q < 0 ? s : s.slice(0, q);
+    const tail = q < 0 ? '' : s.slice(q);
+    const slash = pathPart.lastIndexOf('/');
+    const base = pathPart.slice(slash + 1);
+    const m = base.match(/^(.*)\.([0-9a-f]{12})(\.[A-Za-z0-9]+)?$/);
+    if (!m || !m[1]) return null;
+    return { logical: `${pathPart.slice(0, slash + 1)}${m[1]}${m[3] || ''}`, hash: m[2], tail };
+}
+
+function logicalPath(urlPath) {
+    const parsed = parseHashedPath(urlPath);
+    return parsed ? parsed.logical : urlPath;
+}
+
+/** Convert a shared helper's `/shared/...?v=<12hex>` URL (from a pinned older Shared release) into a hashed filename. */
+function hashedSharedUrl(value) {
+    const s = String(value == null ? '' : value);
+    const m = s.match(/^(\/[^?#]*?)(?:\?v=([0-9a-f]{12}))([?#].*)?$/);
+    if (!m) return s;
+    return `${hashedPath(m[1], m[2])}${m[3] || ''}`;
+}
+
 /** Absolute path for a URL path under `root`, or null if it escapes the root. */
 function resolveIn(root, urlPath) {
     if (urlPath.startsWith('/shared/')) {
-        return root === PUBLIC_DIR && sharedDir ? path.join(sharedDir, path.basename(urlPath)) : null;
+        if (root !== PUBLIC_DIR || !sharedDir) return null;
+        const rel = urlPath.slice('/shared/'.length);
+        if (!/^[A-Za-z0-9._/-]+$/.test(rel) || rel.split('/').some((part) => !part || part === '.' || part === '..')) return null;
+        return path.join(sharedDir, ...rel.split('/'));
     }
     const file = path.resolve(root, '.' + urlPath);
     return file.startsWith(root + path.sep) ? file : null;
@@ -92,6 +135,7 @@ function resolveIn(root, urlPath) {
  * bytes belong to the old hash — and Cloudflare would cache that for a year.
  */
 function hashOf(urlPath, { fresh = false } = {}) {
+    urlPath = logicalPath(urlPath);
     if (critical.SUBSETS[urlPath]) { const c = critical.subset(urlPath); return c ? c.hash : null; }
     const now = Date.now();
     const entry = files.get(urlPath);
@@ -115,8 +159,9 @@ function hashOf(urlPath, { fresh = false } = {}) {
 }
 
 function versioned(urlPath) {
-    const h = hashOf(urlPath);
-    return h ? `${urlPath}?v=${h}` : urlPath;
+    const logical = logicalPath(urlPath);
+    const h = hashOf(logical);
+    return h ? hashedPath(logical, h) : logical;
 }
 
 /**
@@ -298,8 +343,9 @@ function soonScripts(urlPath, have = []) {
 /** Rewrite asset references in an HTML string and fill the manifest placeholder, if present. */
 function rewriteHtml(html) {
     let out = html.replace(REF_RE, (m, q, urlPath) => {
-        const h = hashOf(urlPath);
-        return h ? `${q}${urlPath}?v=${h}${q}` : m;
+        const logical = logicalPath(urlPath);
+        const h = hashOf(logical);
+        return h ? `${q}${hashedPath(logical, h)}${q}` : m;
     });
     // The network's icons, drawn here rather than swapped in the browser (plan L49; server/web/glyphs-html.js).
     out = glyphHtml.render(out);
@@ -335,7 +381,7 @@ function renderRoute(html, urlPath) {
         if (deferred.has(c)) return later(c);
         const sub = critical.subsetFor(c, urlPath);
         const h = sub && hashOf(sub);
-        if (h) return `<link rel="stylesheet" href="${sub}?v=${h}" data-ov-first-paint>\n    ${later(c)}\n    <noscript><link rel="stylesheet" href="${versioned(c)}"></noscript>`;
+        if (h) return `<link rel="stylesheet" href="${hashedPath(sub, h)}" data-ov-first-paint>\n    ${later(c)}\n    <noscript><link rel="stylesheet" href="${versioned(c)}"></noscript>`;
         return `<link rel="stylesheet" href="${versioned(c)}" data-ov-feature-asset>`;
     };
     // Split-out rules keep their cascade position (right after style.css); stylesheets that were always
@@ -393,7 +439,7 @@ function activePage(html, names, reg) {
  * route (the dashboard, settings, the broadcast desk, admin…) keeps style.css blocking, exactly as before.
  */
 const FIRST_PAINT_ROUTES = /^\/(?:$|content|vods|clips|moments|rundown|chat|pastes|search)(?:[/?#]|$)|^\/@[A-Za-z0-9_]+\/?$|^\/(?:vod|clip)\/\d+\/?$/;
-const STYLE_LINK = /<link rel="stylesheet" href="(\/css\/style\.css\?v=[A-Za-z0-9_.-]+)">/;
+const STYLE_LINK = /<link rel="stylesheet" href="(\/css\/style\.[0-9a-f]{12}\.css)">/;
 function firstPaintCss(html, urlPath) {
     const p = String(urlPath || '/').split(/[?#]/)[0] || '/';
     if (!FIRST_PAINT_ROUTES.test(p)) return html;
@@ -401,18 +447,21 @@ function firstPaintCss(html, urlPath) {
     const core = m && hashOf(CORE_CSS);
     if (!core) return html;
     const full = m[1];
-    return html.replace(m[0], `<link rel="stylesheet" href="${CORE_CSS}?v=${core}" data-ov-first-paint>
+    return html.replace(m[0], `<link rel="stylesheet" href="${hashedPath(CORE_CSS, core)}" data-ov-first-paint>
     <link rel="stylesheet" href="${full}" media="print" onload="this.media='all';this.onload=null">
     <noscript><link rel="stylesheet" href="${full}"></noscript>`);
 }
 
-/** GET /css/style.core.css (and every other subset in critical-css.js): the generated subset, immutable under its
- * current ?v=, short-cached otherwise. */
+/** GET /css/style.<hash>.css (and every other subset in critical-css.js): the generated subset, immutable under its
+ * current filename hash (or the one-release ?v= alias), short-cached otherwise. */
 function serveCoreCss(req, res, next) {
-    const c = critical.subset(req.path);
+    const parsed = parseHashedPath(req.path);
+    const logical = parsed ? parsed.logical : req.path;
+    const c = critical.subset(logical);
     if (!c) return next();
     const v = typeof req.query.v === 'string' ? req.query.v : '';
-    if (v && v === c.hash) setImmutable(res); else setNoCache(res);
+    const hashed = parsed ? parsed.hash === c.hash && (!v || v === c.hash) : Boolean(v) && v === c.hash;
+    if (hashed) setImmutable(res); else setNoCache(res);
     res.type('text/css').send(c.css);
 }
 
@@ -506,33 +555,45 @@ function setNoCache(res) { res.setHeader('Cache-Control', 'no-cache'); res.setHe
 function versionedStatic(mount) {
     return (req, res, next) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-        const v = typeof req.query.v === 'string' ? req.query.v : '';
-        const urlPath = mount + decodeURIComponent(req.path);
+        const rawPath = mount + decodeURIComponent(req.path);
+        const parsed = parseHashedPath(rawPath);
+        const urlPath = parsed ? parsed.logical : rawPath;
+        const pathHash = parsed ? parsed.hash : null;
+        const queryV = typeof req.query.v === 'string' ? req.query.v : '';
+        const wanted = pathHash || queryV;
         res.locals.ovVersioned = false;
-        if (!v && !MINIFIED.has(urlPath)) return next();
+        if (!wanted && !MINIFIED.has(urlPath)) return next();
         const current = hashOf(urlPath, { fresh: true });
-        if (current && v === current) {
-            res.locals.ovVersioned = true;
-            if (!MINIFIED.has(urlPath)) return next();
-            try {
-                setImmutable(res);
-                res.type(urlPath.endsWith('.css') ? 'css' : 'js');
-                return res.send(bytesFor(resolveIn(PUBLIC_DIR, urlPath), urlPath));
-            } catch { return next(); }
-        }
-        const previous = v && current !== v ? findPrevious(urlPath, v) : null;
-        if (previous) {
-            setImmutable(res);
+        const conflict = Boolean(pathHash && queryV && pathHash !== queryV);
+        const sendCurrent = (immutable) => {
+            if (immutable) setImmutable(res); else setNoCache(res);
             if (MINIFIED.has(urlPath)) {
-                try { res.type(urlPath.endsWith('.css') ? 'css' : 'js'); res.set('X-OV-Asset', 'previous-release'); return res.send(bytesFor(previous, urlPath)); }
+                try { res.type(urlPath.endsWith('.css') ? 'css' : 'js'); return res.send(bytesFor(resolveIn(PUBLIC_DIR, urlPath), urlPath)); }
                 catch { return next(); }
             }
-            return res.sendFile(previous, { headers: { 'X-OV-Asset': 'previous-release' } }, (err) => { if (err && !res.headersSent) next(); });
+            const file = resolveIn(PUBLIC_DIR, urlPath);
+            if (!file) return next();
+            return res.sendFile(file, (err) => { if (err && !res.headersSent) next(); });
+        };
+        if (current && !conflict && wanted === current) {
+            res.locals.ovVersioned = true;
+            return sendCurrent(true);
         }
-        if (MINIFIED.has(urlPath) && current) {
-            try { setNoCache(res); res.type(urlPath.endsWith('.css') ? 'css' : 'js'); return res.send(bytesFor(resolveIn(PUBLIC_DIR, urlPath), urlPath)); }
-            catch { return next(); }
+        const previous = !conflict && wanted && current !== wanted ? findPrevious(urlPath, wanted) : null;
+        if (previous) {
+            setImmutable(res);
+            res.set('X-OV-Asset', 'previous-release');
+            if (MINIFIED.has(urlPath)) {
+                try { res.type(urlPath.endsWith('.css') ? 'css' : 'js'); return res.send(bytesFor(previous, urlPath)); }
+                catch { return next(); }
+            }
+            return res.sendFile(previous, (err) => { if (err && !res.headersSent) next(); });
         }
+        // A hashed filename that is neither this release nor a previous one is served current bytes with no-cache,
+        // never immutable (a hand-typed URL can never pin wrong bytes). A bare logical path still falls through to
+        // express.static with its short cache policy; minified files are served here because their bytes differ.
+        if ((pathHash || conflict) && current) return sendCurrent(false);
+        if (MINIFIED.has(urlPath) && current) return sendCurrent(false);
         return next();
     };
 }
@@ -546,7 +607,7 @@ function staticHeaders(res) {
 module.exports = {
     soonScripts,
     PUBLIC_DIR, MANIFEST_MARK, SHARED_LOADED,
-    setSharedDir, hashOf, versioned, manifest, clientRelease, rewriteHtml, document, features, featuresFor, routeAssets, renderRoute, fragment, cspReportOnly,
+    setSharedDir, hashOf, versioned, hashedPath, parseHashedPath, logicalPath, hashedSharedUrl, manifest, clientRelease, rewriteHtml, document, features, featuresFor, routeAssets, renderRoute, fragment, cspReportOnly,
     versionedStatic, staticHeaders, setNoCache, setImmutable, serveCoreCss, firstPaintCss, CORE_CSS, FIRST_PAINT_ROUTES,
     _findPrevious: findPrevious,
 };
