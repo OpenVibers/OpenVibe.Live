@@ -1329,6 +1329,30 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
                 ORDER BY id DESC LIMIT ?`, [streamId, afterId || 0, Math.min(200, Math.max(1, limit))])).reverse();
 }
 
+/**
+ * Eligible live-viewer timeline rows after a stable row-id cursor, oldest id first.
+ * Only speech and sound rows are returned; SQL failures THROW so a caller never mistakes
+ * an outage for an empty slice (which would skip rows or replay old speech on recovery).
+ */
+async function getTimelineSince(streamId, afterId = 0, limit = 80) {
+    const after = Number(afterId);
+    const cursor = Number.isFinite(after) ? Math.max(0, Math.floor(after)) : 0;
+    const rawLimit = Number(limit);
+    const cap = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
+    return await all(`SELECT id, kind, start_sec, end_sec, text, label, confidence
+                FROM stream_timeline_events
+                WHERE stream_id = ? AND id > ? AND kind IN ('speech', 'sound')
+                ORDER BY id ASC LIMIT ?`, [streamId, cursor, cap]);
+}
+
+/** Highest eligible timeline row id for a stream (0 when none); SQL failures THROW. */
+async function getTimelineMaxId(streamId) {
+    const row = await get(`SELECT COALESCE(MAX(id), 0) AS max_id
+                FROM stream_timeline_events
+                WHERE stream_id = ? AND kind IN ('speech', 'sound')`, [streamId]);
+    return Number(row && row.max_id) || 0;
+}
+
 /** Read a stream's timeline, optionally filtered by kind and time window. */
 async function getTimeline(streamId, { kind = null, from = null, to = null, limit = 5000, strict = false } = {}) {
     let sql = 'SELECT kind, start_sec, end_sec, text, label, confidence FROM stream_timeline_events WHERE stream_id = ?';
@@ -4539,7 +4563,7 @@ module.exports = {
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
     cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
-    addTimelineEvents, getTimeline, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
+    addTimelineEvents, getTimeline, getTimelineSince, getTimelineMaxId, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
     upsertStreamerOverview, markStreamerOverviewRefused, getStreamerOverview, shapeStoredStreamerOverviewShorts, getAllStreamerOverviews, getStreamersNeedingOverview,
     readStreamerAiTimelineCache, buildStreamerAiTimeline, assembleStreamerAiTimeline, setStreamAiTitle, getUntitledAiSessions, clearAiTimelineCache,
     // Homepage helpers
