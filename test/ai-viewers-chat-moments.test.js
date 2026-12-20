@@ -5,7 +5,7 @@
 // without `after_id`, rows carry UTC `timestamp`). The first successful read uses Chat's true tail max id as the
 // baseline (including relay rows Chat masks after SQL LIMIT); cold failures stay unprimed, empty success primes 0;
 // later forward paging emits unseen human rows once, oldest to newest, even over multiple pages and from cursor 0
-// (before_id 2 for id 1 + after_id 1 boundary). Masked/omitted rows advance the cursor without leaking content, and
+// (positive-id before_id range, then after_id). Masked/omitted rows never authorize jumping to the stream tail, and
 // failure/recovery never replays or strands chat. Raids/follows are transient `chat.event.publish` alerts and
 // explicitly out of scope here: row kind/type/event_type never fabricates a raid/follow event.
 const assert = require('assert');
@@ -35,7 +35,7 @@ function chatRow(id, extra = {}) {
     return row;
 }
 
-function createChatFake() {
+function createChatFake(visibleTail = false) {
     const rowsByStream = new Map();
     const hiddenByStream = new Map();
     const calls = [];
@@ -65,7 +65,9 @@ function createChatFake() {
             if (q.limit === undefined && q.tail !== true) { errors.push({ kind: 'limit', q }); return null; }
             if (!Array.isArray(q.types) || q.types.length !== 2 || q.types[0] !== 'chat' || q.types[1] !== 'donation') { errors.push({ kind: 'types', q }); return null; }
             const all = (rowsByStream.get(q.stream_id) || []).filter((r) => r && typeof r === 'object' && q.types.includes(r.message_type));
-            const maxId = all.length ? Math.max(...all.map((r) => Number(r.id))) : null;
+            const hidden = hiddenByStream.get(q.stream_id) || new Set();
+            const tailRows = visibleTail ? all.filter((r) => !hidden.has(Number(r.id))) : all;
+            const maxId = tailRows.length ? Math.max(...tailRows.map((r) => Number(r.id))) : null;
             if (q.tail === true) return { ok: true, messages: [], max_id: maxId };
             let ordered;
             if (q.after_id !== undefined) {
@@ -75,8 +77,7 @@ function createChatFake() {
                 ordered = all.filter((r) => q.before_id === undefined || Number(r.id) < q.before_id)
                     .sort((a, b) => Number(b.id) - Number(a.id));
             }
-            const hidden = hiddenByStream.get(q.stream_id) || new Set();
-            // Chat masks/hides relay rows after SQL LIMIT: max_id stays the unfiltered true tail, messages drop them.
+            // Both Chat versions mask after SQL LIMIT. The older max_id is raw; the new one is the visible tail.
             const messages = ordered.slice(0, q.limit).filter((r) => !hidden.has(Number(r.id)));
             return { ok: true, messages, max_id: maxId };
         },
@@ -211,8 +212,8 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     }
 
     // Successful empty baseline is not unavailable: tail max_id null primes cursor 0. Later forward polling never
-    // sends after_id=0 (Chat refuses it): it checks the positive-id boundary (before_id=2 for id 1) then pages
-    // forward from after_id=1, so a single row and a >page burst both deliver oldest first, exactly once.
+    // sends after_id=0 (Chat refuses it): the complete first positive-id range includes id 1 and is sorted
+    // before emission; later ranges/forward pages preserve oldest-first delivery.
     const emptyFake = createChatFake();
     emptyFake.set(11, []);
     const emptySource = C.createChatMomentSource({ readMessages: emptyFake.read, now: () => startedAt + 700000 });
@@ -224,9 +225,8 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     emptyFake.calls.length = 0;
     const firstAfterEmpty = await emptySource.poll(stream11, { nowMs: startedAt + 800000 });
     assert.deepStrictEqual(firstAfterEmpty, [{ source: 'chat', text: 'first after empty', at: sqlDate('2026-12-20 12:10:00'), streamId: 11 }]);
-    assert.deepStrictEqual(emptyFake.calls[0], { stream_id: 11, before_id: 2, limit: 1, types: ['chat', 'donation'] });
-    assert.deepStrictEqual(emptyFake.calls[1], { stream_id: 11, after_id: 1, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
-    assert.deepStrictEqual(emptyFake.calls[2], { stream_id: 11, after_id: 20, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(emptyFake.calls[0], { stream_id: 11, before_id: 101, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(emptyFake.calls[1], { stream_id: 11, after_id: 20, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
     assert.ok(emptyFake.calls.every((q) => q.after_id !== 0), 'never sends invalid after_id=0');
     assert.deepStrictEqual(emptySource.snapshot(11), { cursor: 20, primed: true });
     assertClean(emptyFake, 'empty baseline');
@@ -234,7 +234,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     // Empty baseline then oldest row id 1: the before_id boundary reaches id 1 before forward paging.
     const firstIdFake = createChatFake();
     firstIdFake.set(12, []);
-    const firstIdSource = C.createChatMomentSource({ readMessages: firstIdFake.read, limit: 2, now: () => startedAt + 710000 });
+    const firstIdSource = C.createChatMomentSource({ readMessages: firstIdFake.read, limit: 2, maxPages: 1, now: () => startedAt + 710000 });
     const stream12 = { id: 12, is_live: true };
     assert.deepStrictEqual(await firstIdSource.poll(stream12, { nowMs: startedAt + 710000 }), []);
     assert.deepStrictEqual(firstIdSource.snapshot(12), { cursor: 0, primed: true });
@@ -242,7 +242,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     firstIdFake.calls.length = 0;
     const firstIdEvents = await firstIdSource.poll(stream12, { nowMs: startedAt + 800000 });
     assert.deepStrictEqual(firstIdEvents, [{ source: 'chat', text: 'oldest possible', at: sqlDate('2026-12-20 12:11:00'), streamId: 12 }]);
-    assert.deepStrictEqual(firstIdFake.calls[0], { stream_id: 12, before_id: 2, limit: 1, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(firstIdFake.calls[0], { stream_id: 12, before_id: 3, limit: 2, types: ['chat', 'donation'] });
     assert.deepStrictEqual(firstIdSource.snapshot(12), { cursor: 1, primed: true });
     assertClean(firstIdFake, 'empty baseline id 1');
 
@@ -261,7 +261,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     assert.strictEqual(emptyBurst.length, 135);
     assert.deepStrictEqual(emptyBurst.map((e) => e.text), emptyBurstRows.map((r) => r.message));
     assert.deepStrictEqual(emptyBurstSource.snapshot(13), { cursor: 135, primed: true });
-    assert.deepStrictEqual(emptyBurstFake.calls.map((q) => q.before_id !== undefined ? 'before' : q.after_id), ['before', 1, 101, 135]);
+    assert.deepStrictEqual(emptyBurstFake.calls.map((q) => q.before_id !== undefined ? 'before' : q.after_id), ['before', 100, 135]);
     assert.ok(emptyBurstFake.calls.every((q) => q.limit <= C.CHAT_PAGE_LIMIT));
     assert.ok(emptyBurstFake.calls.every((q) => q.after_id !== 0));
     emptyBurstFake.calls.length = 0;
@@ -280,12 +280,12 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     for (let id = 1; id <= 6; id++) emptyBoundFake.add(14, chatRow(id, { stream_id: 14, message: `empty bound ${id}` }));
     emptyBoundFake.calls.length = 0;
     const emptyBoundFirst = await emptyBoundSource.poll(stream14, { nowMs: startedAt + 800000 });
-    assert.deepStrictEqual(emptyBoundFirst.map((e) => e.text), ['empty bound 1', 'empty bound 2', 'empty bound 3']);
+    assert.deepStrictEqual(emptyBoundFirst.map((e) => e.text), ['empty bound 1', 'empty bound 2', 'empty bound 3', 'empty bound 4']);
     assert.ok(emptyBoundFake.calls.length <= 2, 'cursor-0 poll stays within maxPages reads');
-    assert.deepStrictEqual(emptyBoundSource.snapshot(14), { cursor: 3, primed: true });
+    assert.deepStrictEqual(emptyBoundSource.snapshot(14), { cursor: 4, primed: true });
     emptyBoundFake.calls.length = 0;
     const emptyBoundSecond = await emptyBoundSource.poll(stream14, { nowMs: startedAt + 900000 });
-    assert.deepStrictEqual(emptyBoundSecond.map((e) => e.text), ['empty bound 4', 'empty bound 5', 'empty bound 6']);
+    assert.deepStrictEqual(emptyBoundSecond.map((e) => e.text), ['empty bound 5', 'empty bound 6']);
     assert.ok(emptyBoundFake.calls.length <= 2, 'remaining cursor-0 rows stay bounded');
     assert.deepStrictEqual(emptyBoundSource.snapshot(14), { cursor: 6, primed: true });
     emptyBoundFake.calls.length = 0;
@@ -688,6 +688,84 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     assert.ok(!JSON.stringify(afterFullMasked).includes('masked-relay-handle'));
     assertClean(mixedFake, 'mixed and fully masked pages');
 
+    // A one-page budget still reaches id 1; a later first id outside the first complete range is picked
+    // up by the next forward page, and neither choice drops overflow rows.
+    for (const start of [1, 2, 37]) {
+        for (const count of [1, 7]) {
+            const service = createChatFake();
+            const item = { id: 79, is_live: true };
+            const reader = C.createChatMomentSource({ readMessages: service.read, limit: 2, maxPages: 1 });
+            assert.deepStrictEqual(await reader.poll(item), []);
+            const rows = Array.from({ length: count }, (_, i) => chatRow(start + i, { stream_id: item.id }));
+            service.add(item.id, ...rows);
+            const caught = [];
+            for (let run = 0; run < 6; run++) {
+                service.calls.length = 0;
+                caught.push(...(await reader.poll(item)).map((event) => event.text));
+                assert.equal(service.calls.length, 1, 'the warm read honors a one-page budget');
+            }
+            assert.deepStrictEqual(caught, rows.map((row) => row.message), `one page: first=${start}, count=${count}`);
+            assertClean(service, 'one-page first-id and overflow');
+        }
+    }
+
+    // Either max_id flavor is still a stream tail. A completely masked first/middle/final SQL page is
+    // not permission to jump there. Test one-page continuation, mixed rows and a sparse global-id gap.
+    for (const visibleTail of [false, true]) {
+        for (const pageCap of [1, 4]) {
+            const service = createChatFake(visibleTail);
+            const item = { id: 90, channel_user_id: 77, is_live: true };
+            const adjacent = { id: 91, channel_user_id: 77, is_live: true };
+            const make = (id, masked = false, streamId = item.id) => chatRow(id, { stream_id: streamId, channel_user_id: 77,
+                ...(masked ? { username: 'hidden-relay', source_platform: 'relay', message: 'MASKED-LINE' } : {}) });
+            service.set(item.id, [make(100)]);
+            service.set(adjacent.id, [make(101, false, adjacent.id)]);
+            const reader = C.createChatMomentSource({ readMessages: service.read, limit: 2, maxPages: pageCap });
+            assert.deepStrictEqual(await reader.poll(item), []);
+            assert.deepStrictEqual(await reader.poll(adjacent), []);
+            const hidden = [102, 104, 109, 110, 119, 120];
+            const publicIds = [107, 114, 115];
+            const ids = [...hidden, ...publicIds].sort((a, b) => a - b);
+            service.add(item.id, ...ids.map((id) => make(id, hidden.includes(id))));
+            service.hide(item.id, ...hidden);
+            service.add(adjacent.id, make(116, false, adjacent.id));
+            const caught = [];
+            for (let run = 0; run < 28; run++) {
+                service.calls.length = 0;
+                caught.push(...await reader.poll(item));
+                assert.ok(service.calls.length <= pageCap);
+                assert.ok(service.calls.every((q) => q.stream_id === item.id));
+            }
+            assert.deepStrictEqual(caught.map((e) => e.text), publicIds.map((id) => `message ${id}`));
+            assert.ok(caught.every((e) => e.streamId === item.id));
+            assert.equal(reader.snapshot(adjacent.id).cursor, 101);
+            assert.deepStrictEqual((await reader.poll(adjacent)).map((e) => e.text), ['message 116']);
+            service.add(item.id, make(122));
+            const after = [];
+            for (let run = 0; run < 10; run++) after.push(...await reader.poll(item));
+            assert.deepStrictEqual(after.map((e) => e.text), ['message 122']);
+            assert.ok(!JSON.stringify([caught, after, reader.snapshot(item.id)]).includes('MASKED-LINE'));
+            assertClean(service, 'fully masked pages');
+        }
+    }
+
+    // A failure on the bounded recovery window rolls back earlier visible lines and cursor advancement together.
+    const interrupted = createChatFake();
+    const interruptedStream = { id: 92, is_live: true };
+    interrupted.set(92, [chatRow(100, { stream_id: 92 })]);
+    let failRange = true;
+    const interruptedSource = C.createChatMomentSource({ limit: 2, readMessages: (q) =>
+        failRange && q.before_id === 104 ? null : interrupted.read(q) });
+    assert.deepStrictEqual(await interruptedSource.poll(interruptedStream), []);
+    interrupted.add(92, ...[101, 102, 103, 104, 105].map((id) => chatRow(id, { stream_id: 92 })));
+    interrupted.hide(92, 102, 103);
+    assert.deepStrictEqual(await interruptedSource.poll(interruptedStream), []);
+    assert.deepStrictEqual(interruptedSource.snapshot(92), { cursor: 100, primed: true });
+    failRange = false;
+    assert.deepStrictEqual((await interruptedSource.poll(interruptedStream)).map((e) => e.text), ['message 101', 'message 104', 'message 105']);
+    assert.deepStrictEqual(await interruptedSource.poll(interruptedStream), []);
+    assertClean(interrupted, 'masked-window failure and retry');
+
     // Cold failure/recovery with masked newest rows: each failure mode stays unprimed; recovery uses the true tail
     // baseline, never replays old visible chat, and then emits only new rows without masked content.
     const maskedColdModes = [
@@ -893,8 +971,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     chatClient.readMessages = async (q) => {
         clientCalls.push(q);
         if (q.tail === true) return { ok: true, messages: [], max_id: null };
-        if (q.before_id === 2) return { ok: true, messages: [], max_id: 61 };
-        if (q.after_id === 1) return { ok: true, messages: [chatRow(61, { stream_id: 60, username: 'client', message: 'from chat client', timestamp: '2026-12-20 12:30:00' })], max_id: 61 };
+        if (q.before_id === 101) return { ok: true, messages: [chatRow(61, { stream_id: 60, username: 'client', message: 'from chat client', timestamp: '2026-12-20 12:30:00' })], max_id: 61 };
         return { ok: true, messages: [], max_id: 61 };
     };
     try {
@@ -905,9 +982,8 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
         assert.deepStrictEqual(clientCalls[0], { stream_id: 60, tail: true, types: ['chat', 'donation'] });
         const clientEvents = await clientSource.poll(stream60, { nowMs: startedAt + 234000 });
         assert.deepStrictEqual(clientEvents, [{ source: 'chat', text: 'from chat client', at: sqlDate('2026-12-20 12:30:00'), streamId: 60 }]);
-        assert.deepStrictEqual(clientCalls[1], { stream_id: 60, before_id: 2, limit: 1, types: ['chat', 'donation'] });
-        assert.deepStrictEqual(clientCalls[2], { stream_id: 60, after_id: 1, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
-        assert.deepStrictEqual(clientCalls[3], { stream_id: 60, after_id: 61, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+        assert.deepStrictEqual(clientCalls[1], { stream_id: 60, before_id: 101, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+        assert.deepStrictEqual(clientCalls[2], { stream_id: 60, after_id: 61, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
     } finally {
         chatClient.readMessages = prevRead;
     }
