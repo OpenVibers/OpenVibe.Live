@@ -2600,15 +2600,22 @@ function _watchBroadcastLight(ss) {
                 const seen = await _bcCameraLuma(track);
                 if (ss._lightTrack !== track) return;   // the camera changed meanwhile: the new watch speaks
                 // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
-                // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give)
-                if (seen == null) return;
-                if (seen != null && _bcLightOf(seen) === 'ok') {
+                // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give); and a
+                // standing black or dark is cleared by an unknown, never kept (review of #1626)
+                const standing = ss._lightState === 'black' || ss._lightState === 'dark';
+                if (seen == null) {
+                    if (!standing) return;
+                    state = 'ok';
+                } else if (_bcLightOf(seen) === 'ok') {
                     _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
                     ss._lightOkUntil = Date.now() + 60000;
-                    _stopBroadcastLight(ss);   // a fresh watch on the next tick, with a new element
-                    return;
+                    if (!standing) { _stopBroadcastLight(ss); return; }   // a fresh watch on the next tick, with a new element
+                    state = 'ok';   // a visible picture clears a standing note
+                } else {
+                    // the frame's own word: a dark frame is said as dark, never as black (review of #1626)
+                    state = _bcLightOf(seen);
+                    _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
                 }
-                _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: seen == null ? null : Math.round(seen.mean), frame_p90: seen == null ? null : Math.round(seen.p90) });
             } else if (state === 'ok' && ss._lightState && ss._lightState !== 'ok') {
                 _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
@@ -2618,6 +2625,10 @@ function _watchBroadcastLight(ss) {
             // screen-share switch happens to say.
             const screen = _bcLightIsScreen(track);
             const changed = state !== ss._lightState;
+            // 12-20 (review of #1626): a note put away for a while comes back once its time is up if the picture is still black
+            if (!changed && (state === 'black' || state === 'dark') && ss === getActiveStreamState() && !document.getElementById('bc-light-note')) {
+                _showBroadcastLightNote(state, screen);
+            }
             if (changed) {
                 if (ss._lightState === 'dark' && state === 'ok') ss._lightQuietUntil = now + 600000;
                 ss._lightState = state;

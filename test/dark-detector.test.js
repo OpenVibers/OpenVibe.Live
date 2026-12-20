@@ -52,5 +52,19 @@ assert.strictEqual(ctx.lightOf(null), 'ok', 'nothing known is never dark');
 // Firefox and Safari (no ImageCapture) read the frame from the page's own video of the camera, not the average alone;
 // a frame that said fine is believed for a minute.
 assert.ok(/if \(typeof ImageCapture === 'undefined'\) \{[\s\S]{0,400}getVideoTracks\(\)\.includes\(track\)[\s\S]{0,700}_bcLumaStats/.test(src), 'no ImageCapture: the page\'s own video of the camera');
+// 12-20 review of #1626: the frame's own word decides (a dark frame is never said as black), an unknown frame clears a
+// standing note instead of keeping it, a note put away comes back once its time is up, and the pre-live check says
+// nothing without a frame.
+assert.ok(/state = _bcLightOf\(seen\);/.test(src), 'the frame decides black or dark');
+assert.ok(/if \(seen == null\) \{\s*if \(!standing\) return;\s*state = 'ok';/.test(src), 'an unknown clears a standing note');
+assert.ok(/!changed && \(state === 'black' \|\| state === 'dark'\)[^\n]*!document\.getElementById\('bc-light-note'\)\) \{\s*_showBroadcastLightNote\(state, screen\);/.test(src), 'a put-away note comes back while it is still true');
+const ws = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
+assert.ok(/if \(seen == null\) return;\s*if \(_bcLightOf\(seen\) === 'ok'\) \{ _glPvLight\(stream\); return; \}\s*d = \{ \.\.\.d, state: _bcLightOf\(seen\) \};/.test(ws), 'pre-live: no frame, no warning; the frame decides');
+const bcss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'broadcast.css'), 'utf8');
+assert.ok(/#bc-light-note \{ flex-wrap/.test(bcss) && !/\n\.bc-light-note \{ flex-wrap/.test(bcss), 'the chip rules touch only the light note (the recording offer shares the class)');
+const scss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'style.css'), 'utf8');
+assert.ok(/\.camera-paused-note\.camera-dark-note \{[^}]*pointer-events: none/.test(scss), "the viewers' pill never takes the DVR bar's input");
+const fcss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'broadcast.css'), 'utf8');
+assert.ok(/bcs-chat-peek \.chat-messages > \* \{ animation-play-state: paused; opacity: 1 !important; \}/.test(fcss), 'a peek pauses the age, never restarts it');
 assert.ok(/ss\._lightOkUntil = Date\.now\(\) \+ 60000;/.test(src) && /Date\.now\(\) < \(ss\._lightOkUntil \|\| 0\)\) state = 'ok';/.test(src), 'believed for a minute');
 console.log('dark detector: a dim room with something lit is fine; very dark only when nothing is lit');

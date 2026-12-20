@@ -2152,7 +2152,10 @@ function _glPvLight(stream) {
             if (el.hidden && typeof _bcCameraLuma === 'function') {
                 const seen = await _bcCameraLuma(track);
                 if (_glPv.stream !== stream) return;
-                if (seen != null && _bcLightOf(seen) === 'ok') { _glPvLight(stream); return; }
+                // 12-20 (review of #1626): no frame, no warning; and the frame's own word (dark is never said as black)
+                if (seen == null) return;
+                if (_bcLightOf(seen) === 'ok') { _glPvLight(stream); return; }
+                d = { ...d, state: _bcLightOf(seen) };
             }
             el.dataset.state = d.state;
             el.textContent = d.state === 'black'

@@ -4136,6 +4136,7 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
 @media (max-width: 420px) { body.bcs-clean .bcs-focus .bcs-focus-t { display: inline; } }
 /* old chat on a phone: each line fades 20 s after it arrives, until a tap on the chat (bcs-chat-peek) shows them again */
 body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > * { animation: bcsChatAge 0.8s ease 20s forwards; }
-body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar.bcs-chat-peek .chat-messages > * { animation: none; opacity: 1; }
+/* a peek pauses each line's age (it does not start it again: review of #1626) and shows it */
+body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar.bcs-chat-peek .chat-messages > * { animation-play-state: paused; opacity: 1 !important; }
 @keyframes bcsChatAge { to { opacity: 0; } }
 html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > * { animation-duration: 0.01s; }

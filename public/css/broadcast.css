@@ -1912,9 +1912,9 @@ body:not(.ws-has-powerchat) .bc-ws-pc-only { display: none !important; }
 .bc-light-note[data-state="black"] { border-color: rgba(248, 113, 113, 0.55); }
 .bc-light-note[data-state="black"] i { color: #f87171; }
 @keyframes bcLightIn { from { opacity: 0; transform: translate(-50%, 6px); } }
-/* 12-20: a compact chip (broadcast.js _showBroadcastLightNote): the short words and × on one line, the tip under them
+/* 12-20: a compact chip (broadcast.js _showBroadcastLightNote; scoped to #bc-light-note: the recording offer shares the class): the short words and × on one line, the tip under them
    only while it is open. */
-.bc-light-note { flex-wrap: wrap; gap: 0; padding: 0; border-radius: 19px; font-size: 0.82rem; background: rgba(8, 10, 16, 0.74);
+#bc-light-note { flex-wrap: wrap; gap: 0; padding: 0; border-radius: 19px; font-size: 0.82rem; background: rgba(8, 10, 16, 0.74);
     -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border-color: rgba(251, 191, 36, 0.38); max-width: min(92%, 380px); }
 .bc-light-chip, .bc-light-x { appearance: none; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .bc-light-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 6px 0 13px; }
@@ -1922,8 +1922,8 @@ body:not(.ws-has-powerchat) .bc-ws-pc-only { display: none !important; }
 .bc-light-x { display: grid; place-items: center; width: 36px; min-height: 38px; color: rgba(241, 245, 249, 0.66); }
 .bc-light-x:hover, .bc-light-x:focus-visible { color: #fff; }
 .bc-light-more { display: none; flex-basis: 100%; padding: 0 14px 11px 37px; color: rgba(241, 245, 249, 0.86); font-size: 0.8rem; line-height: 1.35; }
-.bc-light-note.is-open { border-radius: 14px; }
-.bc-light-note.is-open .bc-light-more { display: block; }
+#bc-light-note.is-open { border-radius: 14px; }
+#bc-light-note.is-open .bc-light-more { display: block; }
 html[data-ov-motion="off"] .bc-light-note { animation: none; }
 /* The notes over the picture, one stack (12-14): what the camera sees and the offer to save the stream on this device
    (broadcast.js _bcNotes, _bcRecOffer), one above the other, never over each other. */
