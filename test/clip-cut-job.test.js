@@ -153,8 +153,11 @@ console.error = () => {};
 
     // The editor's Save ignores a second press (Enter in the title field) while the first save runs.
     const player = fs.readFileSync(path.join(__dirname, '../public/js/stream-player.js'), 'utf8');
-    assert.ok(/const doSave = async \(\) => \{\s*(\/\/[^\n]*\n\s*)*if \(saveBtn\.disabled\) return;/.test(player), 'doSave returns while a save is running');
-    assert.ok(/OVClipJobs\.resume\(_clipCutHandlers, \{ trim: _clipTrimHandlers \}\)/.test(player) && /follow\(clipId, data\.job_id, _clipTrimHandlers, 'trim'\)/.test(player),
+    const editor = fs.readFileSync(path.join(__dirname, '../public/js/clip-trim.js'), 'utf8');
+    assert.ok(/const doSave = async \(\) => \{\s*(\/\/[^\n]*\n\s*)*if \(saveBtn\.disabled\) return;/.test(editor), 'doSave returns while a save is running');
+    assert.ok(/OVClipJobs\.resume\(_clipCutHandlers, \{ trim: _clipTrimHandlers \}\)/.test(player)
+        && /buildClipTrimModal\(clipId, dur, defaultTitle, toast, _clipTrimHandlers\)/.test(player)
+        && /follow\(clipId, data\.job_id, clipTrimHandlers, 'trim'\)/.test(editor),
         'the editor follows its trim as a trim, and a reload resumes it so');
 
     // A job the server no longer knows (or no longer shows this person) is dropped silently.

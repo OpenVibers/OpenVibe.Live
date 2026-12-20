@@ -87,18 +87,34 @@ async function clipWindow(clip, stream, win, mayReadVod) {
     if (stream?.id && vod?.stream_id && Number(stream.id) !== Number(vod.stream_id)) return { stream: null, slices, middle, unavailable: true };
 
     const num = (n) => n != null && String(n).trim() !== '' && Number.isFinite(Number(n)) ? Number(n) : null;
-    const add = (vodId, start, duration, offset = null) => {
+    const add = (vodId, start, duration, offset = null, firstCue = offset) => {
         if (!(duration > 0) || start == null || start < 0) return;
         const from = Math.max(0, a - start);
         const to = Math.min(duration, b - start);
-        if (to > from) slices.push({ vodId, start, duration, from, to, offset: offset != null && offset >= 0 ? offset : null });
+        if (to > from) slices.push({ vodId, start, duration, from, to, offset: offset != null && offset >= 0 ? offset : null, firstCue });
     };
     const joined = clip.time_base === 'recording';
     const rec = vod?.recording;
     const sibling = Array.isArray(rec?.parts) ? rec.parts.find((p) => Number(p.vod_id) === Number(clip.vod_id)) : null;
     if (joined && rec && Number(rec.vod_id) === Number(clip.vod_id) && rec.parts?.length) {
         const parts = await require('../streaming/recordings').presentParts(rec).catch(() => []);
-        for (const p of parts) add(p.vod_id, num(p.start_sec), num(p.duration_sec), num(p.stream_offset_sec));
+        // Inspect even the parts before the trim. A cue may carry into the trim only through
+        // parts continuous on both clocks, never across an omitted part or a real stream gap.
+        const ms = (seconds) => Math.round(seconds * 1000);
+        let previous = null;
+        for (const p of [...parts].sort((x, y) => x.start_sec - y.start_sec)) {
+            const start = num(p.start_sec), duration = num(p.duration_sec), offset = num(p.stream_offset_sec);
+            if (start == null || start < 0 || !(duration > 0) || offset == null || offset < 0) {
+                add(p.vod_id, start, duration, offset);
+                previous = null;
+                continue;
+            }
+            const contiguous = previous && !(Number(p.gap_before_sec) > 0) &&
+                ms(start) === previous.end && ms(offset) === previous.streamEnd;
+            const firstCue = contiguous ? previous.firstCue : offset;
+            add(p.vod_id, start, duration, offset, firstCue);
+            previous = { end: ms(start + duration), streamEnd: ms(offset + duration), firstCue };
+        }
     } else if (clip.vod_id && (!joined || sibling)) {
         const part = await require('../streaming/stream-history').partForVod(clip.vod_id).catch(() => null);
         const sameStream = part && stream?.id && Number(part.stream_id) === Number(stream.id);
@@ -120,46 +136,50 @@ async function clipWindow(clip, stream, win, mayReadVod) {
 
 async function windowSummary(clip, stream, win = null, view = null) {
     const { stream: source, slices } = view || await clipWindow(clip, stream, win);
-    const cleaned = (rows) => rows.map((r) => String(r.text || '').trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').slice(0, 400);
-    const overlaps = (start, end, from, to) => start < to && end > from && end > start;
-    const localLines = [];
+    const cues = [];
+    const addCues = (rows, part, offset, earliest) => {
+        if (!Array.isArray(rows)) return 0;
+        const before = cues.length;
+        for (const row of rows) {
+            if (!row || row.start == null) continue;
+            const start = Number(row.start) - offset;
+            const end = row.end == null ? start + 5 : Number(row.end) - offset;
+            const text = String(row.text || '').replace(/\s+/g, ' ').trim();
+            if (!text || !Number.isFinite(start) || !Number.isFinite(end) ||
+                start < earliest || start >= part.to || Math.min(end, part.duration) <= Math.max(start, part.from)) continue;
+            cues.push({ start: part.start + start, end: part.start + end, text });
+        }
+        return cues.length - before;
+    };
     for (const p of slices) {
-        if (!p.vodId || cleaned(localLines).length >= 400) break;
-        let lines;
-        try {
-            const st = await db.getVodAiState(p.vodId);
-            lines = st && st.ai_transcript_json ? JSON.parse(st.ai_transcript_json) : [];
-        } catch { lines = []; }
-        if ((!Array.isArray(lines) || !lines.length) && p.offset != null) {
+        if (p.vodId) {
             try {
-                lines = (await db.getTimelineByVod(p.vodId)).filter((r) => r.kind === 'speech' && r.start_sec != null)
-                    .map((r) => ({ start: Number(r.start_sec) - p.offset, end: r.end_sec == null ? null : Number(r.end_sec) - p.offset, text: r.text }));
-            } catch { lines = []; }
+                const state = await db.getVodAiState(p.vodId);
+                const rows = state?.ai_transcript_json ? JSON.parse(state.ai_transcript_json) : [];
+                // Prefer this part's own transcript, but only if it actually covers this trim.
+                if (addCues(rows, p, 0, 0)) continue;
+            } catch { /* use Live's speech for this part */ }
         }
-        if (Array.isArray(lines)) {
-            localLines.push(...lines.filter((l) => l && l.start != null && Number(l.start) >= 0 &&
-                overlaps(Number(l.start), l.end == null ? Number(l.start) + 5 : Number(l.end), p.from, p.to)));
-        }
-    }
-    // Both endpoints use the same part's clock, capped at its playable end; a
-    // cue starting in a stream gap never becomes speech from the next part.
-    const spoken = [];
-    if (source?.id && slices.some((p) => p.offset != null)) {
+        if (p.offset == null || (!source?.id && !p.vodId)) continue;
         try {
-            const rows = await db.getTimeline(Number(source.id), { kind: 'speech', limit: 20000 });
-            for (const p of slices) {
-                if (p.offset == null) continue;
-                for (const r of rows || []) {
-                    if (r?.kind !== 'speech' || r.start_sec == null) continue;
-                    const at = Number(r.start_sec) - p.offset;
-                    const end = r.end_sec == null ? at + 5 : Number(r.end_sec) - p.offset;
-                    if (at >= 0 && at < p.duration && overlaps(at, Math.min(end, p.duration), p.from, p.to)) spoken.push(r);
-                }
-            }
+            // Stamped VOD rows and late, unstamped live rows are in the same stream timeline.
+            // Read only overlapping cues whose start belongs to this continuous recorded span.
+            const rows = await db.getTimelineSpeechInWindow({
+                streamId: source?.id, vodId: p.vodId, from: p.offset + p.from, to: p.offset + p.to, firstCue: p.firstCue,
+            });
+            addCues(rows?.map((r) => ({ start: r.start_sec, end: r.end_sec, text: r.text })), p, p.offset, p.firstCue - p.offset);
         } catch { /* speech is optional */ }
     }
-    const localText = cleaned(localLines), streamText = cleaned(spoken);
-    const said = streamText.length > localText.length ? streamText : localText;
+    const seen = new Map();
+    let said = '';
+    for (const cue of cues.sort((a, b) => a.start - b.start)) {
+        // A single cue spanning a join can be returned for both slices (or be in the VOD transcript).
+        // Preserve repeats at distinct, nonoverlapping times.
+        if (seen.get(cue.text) > cue.start) continue;
+        seen.set(cue.text, cue.end);
+        said = (said ? said + ' ' + cue.text : cue.text).slice(0, 400);
+        if (said.length === 400) break;
+    }
     return [
         said ? 'Said in the clip: "' + said + '"' : 'A short moment with nothing said.',
         source?.title ? 'From the stream "' + String(source.title).replace(/\s+/g, ' ').slice(0, 80) + '"' +

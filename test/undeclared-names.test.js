@@ -15,6 +15,8 @@ const ROOT = path.join(__dirname, '..');
 const VENDOR = ['Hls', 'flvjs', 'JSMpeg', 'html2canvas', 'Chart', 'ImageCapture'];
 const GLOBALS = new Set(require('./fixtures/browser-globals.json').names.concat(VENDOR, ['undefined', 'NaN', 'Infinity', 'globalThis', 'module', 'exports', 'require', 'process', 'define']));
 const jsDir = path.join(ROOT, 'public', 'js');
+// These entry points are loaded via import(), not classic script tags.
+const moduleEntries = new Set([path.join(jsDir, 'clip-trim.js')]);
 const sharedDir = path.join(ROOT, 'node_modules', 'openvibe-shared');
 const files = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js') && !f.endsWith('.min.js')).map((f) => path.join(jsDir, f));
 const shared = fs.existsSync(sharedDir) ? fs.readdirSync(sharedDir).filter((f) => f.endsWith('.js')).map((f) => path.join(sharedDir, f)) : [];
@@ -63,7 +65,8 @@ function check(file, acorn, want) {
     const src = fs.readFileSync(file, 'utf8');
     const guarded = new Set([...src.matchAll(/typeof\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]));
     let ast;
-    try { ast = acorn.parse(src, { ecmaVersion: 'latest', sourceType: 'script', allowHashBang: true, allowReturnOutsideFunction: true }); } catch (e) { return [`${file}: parse error ${e.message}`]; }
+    const sourceType = moduleEntries.has(file) ? 'module' : 'script';
+    try { ast = acorn.parse(src, { ecmaVersion: 'latest', sourceType, allowHashBang: true, allowReturnOutsideFunction: sourceType === 'script' }); } catch (e) { return [`${file}: parse error ${e.message}`]; }
     const hits = [];
     const walk = (n, scopes, parent, key) => {
         if (!n || typeof n.type !== 'string') return;

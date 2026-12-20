@@ -135,6 +135,36 @@ console.warn = () => {};
     assert.strictEqual(await titles.titleClips({ ids: [609] }), 1);
     assert.strictEqual(clips.get(609).title, 'Shotgun Rush Through Hallway');
 
+    // Exercise the real timeline query on both SQL engines. Enough earlier rows to
+    // exhaust the old 20,000-row scan must not hide a late trim's overlapping cues.
+    const lateUser = await db.get("INSERT INTO users (username) VALUES ('title-window-fixture') RETURNING id");
+    const fixtureStream = (title) => db.get('INSERT INTO streams (user_id, title) VALUES (?, ?) RETURNING id, title', [lateUser.id, title]);
+    const lateStream = await fixtureStream('Long fixture stream');
+    const otherStream = await fixtureStream('A separate fixture stream');
+    await db.run(`INSERT INTO stream_timeline_events (stream_id, kind, start_sec, end_sec, text)
+        SELECT ?, 'speech', n, n + 0.2, 'old material' FROM generate_series(0, 20000) AS n`, [lateStream.id]);
+    for (const [id, kind, a, b, text, vod] of [
+        [lateStream.id, 'speech', 21195, null, 'null ends at left edge'],
+        [lateStream.id, 'speech', 21197, null, 'null overlaps left'],
+        [lateStream.id, 'speech', 21198, 21203, 'stamped overlaps left', 9001],
+        [lateStream.id, 'speech', 21199, 21200, 'ends at left edge'],
+        [lateStream.id, 'speech', 21200, 21200, 'zero span'],
+        [lateStream.id, 'sound', 21200, 21205, 'wrong event kind'],
+        [otherStream.id, 'speech', 21201, 21204, 'wrong source', 9002],
+        [lateStream.id, 'speech', 21202, 21205, 'late unstamped words'],
+        [lateStream.id, 'speech', 21206, 21208, 'starts at right edge'],
+    ]) await db.run(`INSERT INTO stream_timeline_events (stream_id, vod_id, kind, start_sec, end_sec, text)
+        VALUES (?, ?, ?, ?, ?, ?)`, [id, vod ?? null, kind, a, b, text]);
+    const late = await titles.windowSummary({ start_time: 21200, end_time: 21206 }, lateStream);
+    assert.match(late, /null overlaps left stamped overlaps left late unstamped words/, 'late window uses interval overlap, not the earliest timeline page');
+    assert.doesNotMatch(late, /old material|left edge|zero span|wrong event kind|wrong source|right edge/);
+    assert.deepStrictEqual(
+        (await db.getTimelineSpeechInWindow({ vodId: 9001, firstCue: 21198, from: 21200, to: 21206 })).map((r) => r.text),
+        ['stamped overlaps left'], 'a VOD-only read stays bound to its VOD');
+    assert.deepStrictEqual(
+        (await db.getTimelineSpeechInWindow({ streamId: lateStream.id, firstCue: 21200, from: 21200, to: 21206 })).map((r) => r.text),
+        ['late unstamped words'], 'a genuine gap fences cue starts before it');
+
     // ── The chat announcement waits for the AI title, briefly ──
     const notify = require('../server/media-proxy/clip-notify');
     const stream = { title: 'Friday ranked' };

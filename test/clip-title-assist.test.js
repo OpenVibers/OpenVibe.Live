@@ -20,12 +20,20 @@ console.warn = () => {};
     let aiReady = true;
     let answer = { title: '"Cat Knocks Mug Over, Chat Loses It"' };
     const stream = { id: 9, user_id: 8, title: 'Cozy desk setup', category: 'Games', started_at: '2026-01-01T00:00:00Z' };
+    const speechReads = [];
     const db = {
         getStreamById: async (id) => Number(id) === 9 ? stream : null,
         getVodAiState: async (id) => ({ ai_transcript_json: JSON.stringify(transcripts.get(Number(id)) || []) }),
         getStreamMemoriesInRange: async () => [{ offset_seconds: 55, description: 'the cat walks across the desk' }],
         getTimeline: async () => [],
         getTimelineByVod: async () => [],
+        getTimelineSpeechInWindow: async (opts) => {
+            const { streamId, vodId, from, to, firstCue } = opts;
+            speechReads.push(opts);
+            const rows = await (streamId ? db.getTimeline(streamId) : db.getTimelineByVod(vodId));
+            return rows.filter((r) => r.kind === 'speech' && r.start_sec >= firstCue && r.start_sec < to &&
+                (r.end_sec ?? (r.start_sec + 5)) > Math.max(r.start_sec, from));
+        },
     };
     const media = { getVod: async (id) => ({ id: Number(id), stream_id: 9, duration_seconds: 120 }) };
     const history = {
@@ -190,6 +198,52 @@ console.warn = () => {};
     assert.match(local, /first transcript tail second transcript head/);
     assert.doesNotMatch(local, /second transcript far/);
 
+
+    // A trim can start in part two even when a valid overlapping cue began in part one.
+    const secondOnly = { ...joined, start_time: 60 };
+    const speech = (start, end, text) => ({ kind: 'speech', start_sec: start, end_sec: end, text });
+    transcripts.clear();
+    second.stream_offset_ms = 60000;
+    db.getTimeline = async () => [
+        speech(58, 60, 'ends at join'), speech(59, 61, 'heard across join'),
+        speech(60, 60.5, 'at join'), speech(61, 63, 'starts at trim end'),
+    ];
+    speechReads.length = 0;
+    const carried = await titles.buildAssistContext(secondOnly, null, 0, 1);
+    assert.match(carried, /heard across join at join/, 'join carries the still-audible cue in order');
+    assert.doesNotMatch(carried, /ends at join|starts at trim end/);
+    assert.deepStrictEqual(speechReads.map(({ streamId, firstCue, from, to }) => [streamId, firstCue, from, to]), [[9, 0, 60, 61]]);
+    const across = await titles.buildAssistContext({ ...joined, start_time: 59 }, null, 0, 2);
+    assert.strictEqual((across.match(/heard across join/g) || []).length, 1, 'a single cue spanning two queried slices is emitted once');
+
+    // A real gap breaks the carry, including a long cue from before that gap.
+    second.stream_offset_ms = 120000;
+    db.getTimeline = async () => [
+        speech(59, 123, 'old part not carried'), speech(90, 124, 'no speech from gap'),
+        speech(120, 121, 'new part heard'),
+    ];
+    speechReads.length = 0;
+    const afterGap = await titles.buildAssistContext(secondOnly, null, 0, 1);
+    assert.match(afterGap, /new part heard/);
+    assert.doesNotMatch(afterGap, /old part not carried|no speech from gap/);
+    assert.deepStrictEqual(speechReads.map(({ firstCue, from, to }) => [firstCue, from, to]), [[120, 120, 121]]);
+
+    // Do not choose between two whole-clip transcripts by length: each play slice
+    // chooses its own source. Nonoverlapping stored rows cannot hide live speech.
+    transcripts.set(56, [{ start: 57, end: 59, text: 'long stored speech from the first playable part only' }]);
+    transcripts.set(57, [{ start: 20, end: 22, text: 'stored outside selected window' }]);
+    db.getTimeline = async () => [speech(57, 59, 'stream duplicate of first'), speech(122, 124, 'live second')];
+    const mixed = await titles.buildAssistContext(joined, null, 0, 10);
+    assert.match(mixed, /long stored speech from the first playable part only live second/);
+    assert.doesNotMatch(mixed, /stream duplicate|stored outside/);
+
+    // A stored first-part cue and its live copy can straddle the same contiguous
+    // boundary. Only the copy in the other slice is eligible; keep a genuine repeat.
+    second.stream_offset_ms = 60000;
+    transcripts.set(56, [{ start: 59, end: 61, text: 'shared words' }]);
+    db.getTimeline = async () => [speech(59, 61, 'shared words'), speech(62, 63, 'shared words')];
+    const repeated = await titles.buildAssistContext({ ...joined, start_time: 59 }, null, 0, 5);
+    assert.strictEqual((repeated.match(/shared words/g) || []).length, 2, 'one shared cue plus the distinct later utterance');
 
     // ── Rate limit: ASSIST_LIMIT per person per hour, others unaffected ──
     titles.resetTitleAssist();

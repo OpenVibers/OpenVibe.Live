@@ -166,7 +166,8 @@ const until = async (p, expr, what) => {
             const before = await p.evaluate('window.__assist.calls.length');
             await p.evaluate("document.getElementById('clip-trim-save').click(); document.getElementById('clip-trim-ai').click()");
             assert.strictEqual(await p.evaluate('window.__assist.calls.length'), before, 'no assist can be sent during save');
-            assert.strictEqual(await p.evaluate('window.__save.calls'), 1);
+            await p.evaluate(`document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+            assert.strictEqual(await p.evaluate('window.__save.calls'), 1, 'Enter cannot submit a second save while the first is pending');
             await p.evaluate('window.__save.release()');
             await until(p, "document.getElementById('clip-trim-save').disabled === false", width + ': failed save settles');
             await p.evaluate("document.getElementById('clip-trim-title').value = 'draft after failed save'; document.getElementById('clip-trim-ai').click()");
