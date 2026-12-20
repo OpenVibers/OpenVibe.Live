@@ -1,0 +1,79 @@
+'use strict';
+/**
+ * Latest videos groups a stream's recording parts into one item (12-20, the owner's phone note L5:
+ * "don't separate VODs visually"): parts share stream_id (recorder rolls by stream), older rows without
+ * one group by base title. The group card keeps every part linked inside it — none hidden — and a
+ * single-part VOD renders exactly as its own card did.
+ *
+ *   node test/channel-about-vod-groups.test.js
+ */
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const root = path.join(__dirname, '..');
+const src = fs.readFileSync(path.join(root, 'public', 'js', 'app-channel.js'), 'utf8');
+function extract(name) {
+    const m = new RegExp('(?:async )?function ' + name + '\\(').exec(src);
+    assert.ok(m, name + '() must exist');
+    let i = m.index + m[0].length;
+    for (let parens = 1; parens; i++) { if (src[i] === '(') parens++; else if (src[i] === ')') parens--; }
+    i = src.indexOf('{', i);
+    for (let depth = 0; i < src.length; i++) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}' && --depth === 0) return src.slice(m.index, i + 1);
+    }
+    throw new Error('unbalanced ' + name);
+}
+
+const host = { innerHTML: '' };
+const ctx = {
+    Math, Number, String, JSON,
+    document: { getElementById: (id) => (id === 'ch-about-recent' ? host : null) },
+    esc: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    timeAgo: () => '2d ago',
+    formatDuration: (s) => `${Math.floor(Number(s) / 60)}:${String(Math.floor(Number(s) % 60)).padStart(2, '0')}`,
+    cardViews: (it) => Number(it.views || 0),
+    thumbImg: (url) => `<img src="${url || ''}">`,
+    ovViewAttr: () => '',
+    ovNumber: (n) => String(n),
+    ownWatchedHTML: () => '',
+    videoHref: (kind, id) => `/watch/${kind}/${id}`,
+    currentChannelUsername: 'ana',
+    _chIsTabbed: () => false,
+};
+vm.createContext(ctx);
+vm.runInContext(['_vodPartInfo', '_groupAboutVods', '_aboutRowCard', '_aboutGroupCard', '_renderAboutRecent'].map(extract).join('\n'), ctx);
+
+const part = (n) => ({
+    id: 500 + n, stream_id: 77, title: n === 1 ? 'Not Supreme' : `Not Supreme (Part ${n})`,
+    duration_seconds: 600, views: 10, thumbnail_url: `https://img.test/${n}.jpg`, created_at: `2026-12-0${n}T20:00:00Z`,
+});
+const vods = [
+    part(3), part(5), part(1),
+    { id: 601, stream_id: 88, title: 'Solo Stream', duration_seconds: 120, views: 3, created_at: '2026-12-06T20:00:00Z' },
+    part(2), part(4),
+    { id: 702, title: 'Cooking (Part 2)', duration_seconds: 300, views: 1, created_at: '2026-12-04T20:00:00Z' },
+    { id: 701, title: 'Cooking', duration_seconds: 300, views: 2, created_at: '2026-12-03T20:00:00Z' },
+    { id: 801, stream_id: 99, title: 'News Vod', duration_seconds: 60, views: 0, created_at: '2026-12-02T20:00:00Z' },
+];
+vm.runInContext('var __group = _groupAboutVods', ctx);
+const groups = JSON.parse(vm.runInContext(`JSON.stringify(__group(${JSON.stringify(vods)}))`, ctx));
+assert.deepStrictEqual(groups.map((g) => g.parts.map((p) => p.it.id)), [[601], [501, 502, 503, 504, 505], [701, 702], [801]],
+    'groups newest-first, parts in part order, title-fallback pair grouped');
+assert.deepStrictEqual([groups[1].base, groups[1].totalDuration, groups[1].views], ['Not Supreme', 3000, 50]);
+
+vm.runInContext(`var _aboutRecent = { username: 'ana', vods: __group(${JSON.stringify(vods)}).slice(0, 8), clips: [] };`, ctx);
+vm.runInContext('_renderAboutRecent()', ctx);
+const html = host.innerHTML;
+assert.ok(html.includes('Latest videos'), 'the row still renders');
+assert.strictEqual((html.match(/ch-about-parts/g) || []).length, 2, 'two multi-part groups get a parts list');
+for (const id of [501, 502, 503, 504, 505]) assert.ok(html.includes(`/watch/vod/${id}`), `part ${id} linked inside its group (none hidden)`);
+for (const id of [701, 702]) assert.ok(html.includes(`/watch/vod/${id}`), `fallback part ${id} linked inside its group`);
+assert.ok(html.includes('5 parts'), 'group meta counts the parts');
+assert.ok(html.includes('50:00'), 'group cover carries the total duration');
+assert.ok(!html.includes('(Part 5)'), 'no part is shown as a separate card title');
+assert.ok(html.includes('Solo Stream') && html.includes('/watch/vod/601'), 'a single VOD still renders as its own card');
+assert.ok(html.includes('News Vod'), 'unrelated singles still render');
+console.log('channel-about-vod-groups: one stream, one item, every part inside — ok');

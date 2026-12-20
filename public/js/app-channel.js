@@ -1133,7 +1133,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const clips = data.clips || [];
         const clipsOfStreams = data.clipsOfStreams || [];
         // About's "Latest videos" / "Popular clips" rows reuse what this load already fetched.
-        _aboutRecent = { username, vods: vods.slice(0, 8), clips: clipsOfStreams.slice().sort((a, b) => (cardViews(b) || 0) - (cardViews(a) || 0)).slice(0, 8) };
+        _aboutRecent = { username, vods: _groupAboutVods(vods).slice(0, 8), clips: clipsOfStreams.slice().sort((a, b) => (cardViews(b) || 0) - (cardViews(a) || 0)).slice(0, 8) };
         _renderAboutRecent();
         const managedStreams = data.managed_streams || [];
         const liveStreams = streams.filter(s => s && s.is_live);
@@ -3789,6 +3789,51 @@ function _aboutAiOverviewHTML() {
 // "Latest videos" and "Popular clips" rows at the end of About: something to watch on every channel, and no screen of
 // empty space under a one-line bio. Filled from the channel load (_aboutRecent), re-rendered with About.
 let _aboutRecent = { username: null, vods: [], clips: [] };
+// One stream recorded as several parts ("Not Supreme (Part 5)") is one item here, its parts inside it
+// (12-20, the owner: "don't separate VODs visually"): parts share the stream id (the recorder rolls by
+// stream, server/streaming/recorder.js); older rows without one group by their base title.
+function _vodPartInfo(it) {
+    const title = String(it && it.title || '');
+    const m = /\s*\(Part (\d+)\)\s*$/i.exec(title);
+    return { base: m ? title.slice(0, m.index).trim() : title, part: m ? Number(m[1]) : 1 };
+}
+function _groupAboutVods(vods) {
+    const groups = []; const byKey = new Map();
+    for (const it of vods || []) {
+        const info = _vodPartInfo(it);
+        const key = it.stream_id != null ? `s:${it.stream_id}` : `t:${info.base.toLowerCase()}`;
+        let g = byKey.get(key);
+        if (!g) { g = { key, base: info.base, parts: [] }; byKey.set(key, g); groups.push(g); }
+        g.parts.push({ it, part: info.part });
+    }
+    for (const g of groups) {
+        g.parts.sort((a, b) => a.part - b.part || String(a.it.id).localeCompare(String(b.it.id)));
+        g.latest = g.parts[g.parts.length - 1].it;
+        g.totalDuration = g.parts.reduce((n, p) => n + (Number(p.it.duration_seconds) || 0), 0);
+        g.views = g.parts.reduce((n, p) => n + (Number(cardViews(p.it)) || 0), 0);
+    }
+    groups.sort((a, b) => String(b.latest.created_at || '').localeCompare(String(a.latest.created_at || '')));
+    return groups;
+}
+function _aboutGroupCard(g) {
+    const it = g.latest;
+    const href = videoHref('vod', it.id);
+    const gen = `/api/thumbnails/generate/vod/${it.id}`;
+    const parts = g.parts.map((p) => {
+        const phref = videoHref('vod', p.it.id);
+        return `<a class="ch-about-part" href="${phref}" onclick="return handleLinkClick(event, '${phref}')">
+            <span class="ch-about-part-n">Part ${p.part}</span><span>${timeAgo(p.it.created_at)}</span>${p.it.duration_seconds ? `<span class="ch-about-part-d">${formatDuration(p.it.duration_seconds)}</span>` : ''}
+        </a>`;
+    }).join('');
+    return `<div class="ch-about-card ch-about-group">
+        <a class="ch-about-card-thumbwrap" href="${href}" onclick="return handleLinkClick(event, '${href}')"${ovViewAttr('vod', it.id)}>
+            <span class="ch-about-card-thumb">${thumbImg(it.thumbnail_url, 'fa-video', it.title, gen)}${g.totalDuration ? `<span class="ch-about-card-dur">${formatDuration(g.totalDuration)}</span>` : ''}</span>
+        </a>
+        <span class="ch-about-card-title">${esc(g.base || 'Stream')}</span>
+        <span class="ch-about-card-meta">${g.parts.length} parts · ${ovNumber(g.views)} view${g.views === 1 ? '' : 's'}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', it, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''} · ${timeAgo(it.created_at)}</span>
+        <div class="ch-about-parts">${parts}</div>
+    </div>`;
+}
 function _aboutRowCard(kind, it) {
     const isVod = kind === 'vod';
     const href = isVod ? `${videoHref('vod', it.id)}` : `${videoHref('clip', it.id)}`;
@@ -3811,7 +3856,7 @@ function _renderAboutRecent() {
     if (!r || r.username !== currentChannelUsername) { host.innerHTML = ''; return; }
     const row = (title, icon, tab, kind, items) => items.length ? `<section class="ch-about-sec">
         <h3 class="ch-about-h ch-sub-h"><i class="fa-solid ${icon} ch-sec-ic" aria-hidden="true"></i>${title}<button type="button" class="ch-about-more" onclick="switchChannelTab('${tab}', document.querySelector('.ch-tab[data-tab=${tab}]'), true)">See all <i class="fa-solid fa-arrow-right"></i></button></h3>
-        <div class="ch-about-row">${items.map((it) => _aboutRowCard(kind, it)).join('')}</div>
+        <div class="ch-about-row">${(kind === 'vod' ? items.map((g) => (g.parts.length === 1 ? _aboutRowCard('vod', g.parts[0].it) : _aboutGroupCard(g))) : items.map((it) => _aboutRowCard(kind, it))).join('')}</div>
     </section>` : '';
     host.innerHTML = row('Latest videos', 'fa-video', 'videos', 'vod', r.vods) + row('Popular clips', 'fa-scissors', 'clips', 'clip', r.clips);
     if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(host);
