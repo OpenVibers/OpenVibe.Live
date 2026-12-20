@@ -538,7 +538,9 @@ function _renderHeroStats(stats) {
     const spark = now.find((r) => r.spark);
     const GRID = [byKey('anons'), byKey('users'), byKey('streamers'), byLabel('Follows'), byKey('chatMessages'), byKey('hoursWatched'),
         byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
-        moneyFresh ? (byLabel('Coins earned') || byLabel('Points earned')) : byLabel('Vibes tipped')].filter(Boolean);
+        // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
+        // that number exists; never a zero for a number nobody answered (12-20 review).
+        moneyFresh ? ((stats.coinsEarned != null && byLabel('Coins earned')) || (stats.pointsEarned != null && byLabel('Points earned')) || null) : byLabel('Vibes tipped')].filter(Boolean);
     // Always starts collapsed. Persisting "expanded" meant every reload rendered and counted up
     // two dozen extra chips before the page had finished loading, for a view the reader asked for
     // once, days ago. The toggle still holds for as long as they're on the page.

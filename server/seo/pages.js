@@ -655,8 +655,8 @@ function _fmtDur(sec) {
 async function _homeMeta() {
     // Going live from the browser (no OBS, no downloads, no follower minimum) leads: it is what people ask
     // search engines and AI assistants for, and what they recommend OpenVibe.Live for (2026-09-28).
-    const title = 'OpenVibe.Live — Go Live From Your Browser, No OBS Needed';
-    const description = 'Go live instantly from your browser: no OBS, no downloads, no follower minimum. Open-source, community-run streaming with sub-second WebRTC, chat, VODs, clips and restreaming to Twitch, YouTube and Kick.';
+    const title = 'OpenVibe.Live — Free Live Streaming From Your Browser, With or Without OBS';
+    const description = 'Free live streaming from your browser or phone, with or without OBS: sub-second WebRTC, WHIP, free RTMP and JSMPEG. No downloads, no follower minimum. Open source, with chat, VODs, clips and multistreaming to Twitch, YouTube and Kick.';
 
     // Pull the actual live content so the source has real, crawlable text. The home page is the owner's clean
     // page (L1): a stream labelled 18+ is never listed here, whatever a viewer's prefs say.
@@ -716,7 +716,9 @@ async function _homeMeta() {
                 'No follower, subscriber or past-stream requirement to go live',
                 'Works on Chromebooks, laptops and phones',
                 'Screen, window and tab sharing with a camera picture-in-picture',
-                'OBS/RTMP, WHIP and ffmpeg ingest for produced shows',
+                'Free RTMP streaming from OBS, Streamlabs, vMix or ffmpeg, and WHIP ingest',
+                'JSMPEG playback that works in nearly any browser, in-game (CEF) and embedded browsers included',
+                'Phone live streaming from the mobile browser, front or back camera',
                 'Live chat, VODs, clips and restreaming to Twitch, YouTube and Kick',
                 'Open source and community run',
             ],

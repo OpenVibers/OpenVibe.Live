@@ -169,7 +169,8 @@ async function checkCard(page, width) {
     }).toString() + ')()');
     assert.deepEqual(info.titles, expectedTitles.slice(0, width === 390 ? 3 : 6));
     assert.ok(info.templated && info.sharedMounted && info.photo, 'the actual Shared card and loaded picture');
-    assert.equal(info.columns, width === 390 ? 1 : 2);
+    // 12-20 (the owner: "make use of the full width available, no empty space"): three columns from 1100 px
+    assert.equal(info.columns, width === 390 ? 1 : 3);
     assert.equal(info.actualMark, 'live', 'actual Shared OpenVibe.Live mark variant');
     if (width === 1280) assert.deepEqual([info.visualBrand, info.longFits], ['OpenVibe.Live', true]);
     assert.deepEqual([info.author, info.level], ['Alex Example', 'Lv 23']);

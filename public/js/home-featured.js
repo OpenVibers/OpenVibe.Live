@@ -10,8 +10,9 @@
  * Playback by protocol, without the channel page's player (which is bound to that page's DOM):
  *   rtmp    → HTTP-FLV through flv.js, the same relay the channel uses as its backup
  *   jsmpeg  → the JSMPEG relay socket into a canvas
- *   webrtc  → live frames (the stream's thumbnail, refreshed) with a "tap to watch" note; a
- *             mediasoup viewer session is the channel page's job
+ *   webrtc  → the recording's live-edge HLS playlist from Media (preview_url, hls.js or the
+ *             phone's own HLS), a few seconds behind; live frames only when there is none
+ *             (a private or WebM recording). A mediasoup viewer session is the channel page's job.
  * Sound is never on by itself; the Unmute button asks the browser for it. Playback pauses when
  * the tab is hidden or the box scrolls away, and stops when the reader leaves the home page.
  *
@@ -90,6 +91,65 @@
             resume() { video.play().catch(() => { }); },
             setMuted(m) { video.muted = m; if (!m) video.play().catch(() => { }); },
             destroy() { try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch { /* */ } video.remove(); },
+        };
+    }
+    // 12-20 (the owner: "how come some of these when it goes next don't let the stream autoplay video, it's showing
+    // thumbnail preview only while others show the actual video feed?"): a browser (WebRTC) stream has no FLV or JSMPEG
+    // relay, so it got frames. Media already serves its recording as an EVENT HLS playlist at the live edge (the same
+    // preview_url the hover previews play): play that, muted like the rest. A playlist that never answers (a private or
+    // WebM recording: Media says 404) throws here, and startPlayer shows the frames instead.
+    const HLS_SRC = '/js/vendor/hls-1.7.4.min.js';
+    const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
+    async function playHls(url, media) {
+        if (typeof Hls === 'undefined') await loadScript(HLS_SRC).catch(() => { /* the phone's own HLS below */ });
+        const video = document.createElement('video');
+        video.muted = !st.unmuted; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
+        let hls = null, early = null;
+        const useJs = typeof Hls !== 'undefined' && Hls.isSupported();
+        if (!useJs && !video.canPlayType('application/vnd.apple.mpegurl')) throw new Error('hls unsupported');
+        media.appendChild(video);
+        const fail = () => { console.warn('[Featured] The live playlist failed'); scheduleRetry(); };
+        try {
+            if (useJs) {
+                hls = new Hls({ maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 2, startLevel: 0, capLevelToPlayerSize: true });
+                await new Promise((resolve, reject) => {
+                    const t = setTimeout(resolve, 8000);
+                    hls.once(Hls.Events.MANIFEST_PARSED, () => { clearTimeout(t); resolve(); });
+                    hls.on(Hls.Events.ERROR, early = (_e, data) => { if (data && data.fatal) { clearTimeout(t); reject(new Error('hls')); } });
+                    hls.loadSource(url);
+                    hls.attachMedia(video);
+                });
+                hls.off(Hls.Events.ERROR, early);   // only ours: hls.js's own controllers listen there too
+                hls.on(Hls.Events.ERROR, (_e, data) => { if (data && data.fatal) fail(); });
+            } else {
+                // The phone's own HLS (iPhone): an EVENT playlist may open at its start, so go to the live edge.
+                video.src = url;
+                await new Promise((resolve, reject) => {
+                    const t = setTimeout(resolve, 8000);
+                    video.addEventListener('loadedmetadata', () => { clearTimeout(t); resolve(); }, { once: true });
+                    video.addEventListener('error', () => { clearTimeout(t); reject(new Error('hls')); }, { once: true });
+                });
+                const r = video.seekable;
+                if (r && r.length && r.end(r.length - 1) - video.currentTime > 12) video.currentTime = Math.max(0, r.end(r.length - 1) - 6);
+            }
+        } catch (err) {
+            if (hls) { try { hls.destroy(); } catch { /* */ } }
+            video.remove();
+            throw err;
+        }
+        video.addEventListener('error', fail);
+        video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
+        return {
+            video,
+            pause() { try { video.pause(); } catch { /* */ } },
+            resume() { video.play().catch(() => { }); },
+            setMuted(m) { video.muted = m; if (!m) video.play().catch(() => { }); },
+            destroy() {
+                video.removeEventListener('error', fail);
+                if (hls) { try { hls.destroy(); } catch { /* */ } }
+                try { video.removeAttribute('src'); video.load(); } catch { /* */ }
+                video.remove();
+            },
         };
     }
     async function playJsmpeg(endpoint, media) {
@@ -593,7 +653,7 @@
         const viewers = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
         const aiViewers = Math.max(0, Number(s.ai_viewer_count) || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
-        const canPlay = !constrained() && (s.protocol === 'rtmp' || s.protocol === 'jsmpeg');
+        const canPlay = !constrained() && (s.protocol === 'rtmp' || s.protocol === 'jsmpeg' || playableHls(s));
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
         const inferred = s.ai_category && s.ai_category === s.category;
@@ -690,6 +750,7 @@
             if (constrained()) p = playFrames(s, media);
             else if (s.protocol === 'rtmp' && s.endpoint && s.endpoint.flvUrl) p = await playFlv(s.endpoint.flvUrl, media);
             else if (s.protocol === 'jsmpeg' && s.endpoint) p = await playJsmpeg(s.endpoint, media);
+            else if (playableHls(s)) p = await playHls(s.preview_url, media);
             else p = playFrames(s, media);
         } catch {
             p = playFrames(s, media);
