@@ -2544,6 +2544,24 @@ async function isAiDerivationEnabled(userId) {
         return !row || row.ai_derivation_enabled == null || Number(row.ai_derivation_enabled) !== 0;
     } catch { return true; }
 }
+/**
+ * Strict fail-closed consent for reads that need explicit permission to derive from a channel's
+ * chat (AI viewer style source): only a positive user id whose channel row explicitly has
+ * ai_derivation_enabled = 1/true is allowed. Missing row, missing/null/wrong-shape column, a
+ * disabled value or any lookup error answers false. `lookup` is injectable for tests; production
+ * calls use the database `get` helper.
+ */
+async function isAiDerivationEnabledStrict(userId, lookup) {
+    const raw = typeof userId === 'number' ? userId : (typeof userId === 'string' && /^\d+$/.test(userId.trim()) ? Number(userId.trim()) : NaN);
+    if (!Number.isSafeInteger(raw) || raw <= 0) return false;
+    try {
+        const query = typeof lookup === 'function' ? lookup : get;
+        const row = await query('SELECT ai_derivation_enabled FROM channels WHERE user_id = ?', [raw]);
+        if (!row || typeof row !== 'object' || !Object.prototype.hasOwnProperty.call(row, 'ai_derivation_enabled')) return false;
+        const value = row.ai_derivation_enabled;
+        return value === true || value === 1 || value === '1';
+    } catch { return false; }
+}
 // Batched lookup → { userId: channelRow }. Avoids the N+1 in the live-streams list
 // (one query for all channels instead of one per stream).
 async function getChannelsByUserIds(userIds) {
@@ -4546,7 +4564,7 @@ module.exports = {
     getRecentlyOnlineStreamers, countRecentlyOnlineStreamers,
     getHomeStats,
     // Channels
-    getChannelByUserId, getChannelsByUserIds, getPublicChannelByUserId, getChannelByUsername, isAiDerivationEnabled, createChannel, updateChannel, ensureChannel, setUserBio,
+    getChannelByUserId, getChannelsByUserIds, getPublicChannelByUserId, getChannelByUsername, isAiDerivationEnabled, isAiDerivationEnabledStrict, createChannel, updateChannel, ensureChannel, setUserBio,
     getChannelPointsConfig, setChannelPointsConfig,
     getChannelVodRecordingPolicyByUserId, resolveStreamRecordingMode, resolveStreamVodVisibility, resolveStreamClipVisibility, isStreamClipRecordingEnabled,
     // RobotStreamer integration

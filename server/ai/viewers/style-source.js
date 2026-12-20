@@ -10,10 +10,52 @@
  * answers plain chat strings (oldest -> newest, no usernames, ids or row objects) for `style.js`'s
  * `channelStyle()`. It makes no outbound request of its own.
  *
+ * ── Review fixes in this revision ───────────────────────────────────────────────────────────────
+ * 1. Real Chat eligibility and the three-viewer threshold. The default reader is
+ *    `chat-client.readMessages({ stream_id, limit, types: ['chat'] })`; its companion OpenVibe.Chat
+ *    change returns `metadata`, `is_deleted`, `is_filtered` and `auto_delete_at` alongside the
+ *    existing fields, and excludes deleted/filtered/expired rows by default. Here every row must
+ *    carry explicit, known eligibility/provenance fields (`is_deleted === 0`, `is_filtered === 0`,
+ *    `auto_delete_at` null or a valid future time, `metadata` null/JSON object or object,
+ *    `source_platform` null or string, `stream_id`/`channel_user_id` matching the verified public
+ *    stream, and `message_type === 'chat'`); a row missing them or with an unknown/malformed value
+ *    fails closed and never counts. Owner, bot/AI/Vibe (source or metadata markers), system,
+ *    donation, deleted, hidden, filtered, expired, opted-out rows and rows without stable viewer
+ *    identity or valid cleaned text are all excluded before counting distinct viewers. At least
+ *    THREE distinct eligible viewers with valid cleaned text are required; an ineligible row never
+ *    counts toward the threshold.
+ * 2. No verbatim cache; completion-time window; threshold-safe trimming. The cache stores ONLY a
+ *    non-verbatim authorized aggregate summary (row/char/question/emote counts of the normalized
+ *    result that passed every check and the viewer threshold) — never chat strings, ids or
+ *    usernames. `rows()` always performs a fresh, authorized Chat read; a cached summary is never
+ *    served as chat text, so deleted/expired/opted-out rows and the 60-second window are honored
+ *    on every call. Window filtering uses the current/completion `now()` after all awaits, so a
+ *    late read cannot return rows that already fell out of the inclusive [now - windowMs, now]
+ *    window. After sorting oldest -> newest, the output is trimmed to at most `maxRows` while
+ *    guaranteeing at least `minViewers` distinct viewers: if the newest `maxRows` rows would
+ *    contain fewer, newer rows from missing viewers are backfilled and the oldest removable rows
+ *    are dropped; if `maxRows < minViewers` or the final set cannot keep `minViewers`, it returns
+ *    `[]`. Cleaning, `maxChars` (<= 500), `maxRows` (<= 2000) and ordering are unchanged.
+ * 3. Fail-closed consent and revalidation after every await. Consent uses the strict database
+ *    helper `db.isAiDerivationEnabledStrict` (absent/throw/unknown shape/missing or non-enabled row
+ *    => false); injected `isAiDerivationEnabled` must return strict `true`. Before and after every
+ *    await (broadcast resolve, read, opt-out checks, revalidation) the read verifies its captured
+ *    channel state/version and global clear epoch are still current, re-checks consent, and
+ *    resolves the channel's CURRENT public live broadcast again to require the same stream id
+ *    still public/live. Switching streams, going private/unlisted/offline/ended or revoking consent
+ *    while pending discards the result, drops that channel's cache/state and returns `[]`.
+ * 4. Per-channel cancellation, bounded tracking. `invalidate(channelUserId)` bumps only that
+ *    channel's version and drops its cache/sequence/stream state, so an unrelated offline/errored
+ *    channel never cancels another channel's valid in-flight read; `clear()` bumps a global epoch
+ *    and clears everything (cancelling all). All cache and tracking maps (`cache`,
+ *    `latestSequence`, channel versions/last stream state) are LRU-bounded to `maxChannels`;
+ *    eviction drops the evicted channel's cache/sequence state too. An older concurrent read of
+ *    the same key still returns `[]` rather than overwriting/returning over a newer read.
+ *
  * ── Current public live broadcast only ──────────────────────────────────────────────────────────
- * Before any Chat read, `resolveBroadcast(channelUserId)` resolves the channel's CURRENT broadcast
- * (lazily `db.getStreamByUserId` by default) and the result is verified here: the row must name a
- * positive stream id, be owned by `channelUserId`, be live (`is_live`/`live` true or live state, no
+ * `resolveBroadcast(channelUserId)` resolves the channel's CURRENT broadcast (lazily
+ * `db.getStreamByUserId` by default) and the result is verified here: the row must name a positive
+ * stream id, be owned by `channelUserId`, be live (`is_live`/`live` true or live state, no
  * `ended_at`/ended flag), be public (`visibility`/`privacy`/`audience` absent or `'public'`, not
  * unlisted/private), and not an agent stream or curtained session. `callOptions.streamId`, when
  * given, must equal the verified broadcast's id. When there is no current public live broadcast
@@ -21,54 +63,28 @@
  * cache is dropped and the answer is `[]`.
  *
  * ── Stream-scoped, 60-second, eligible rows ─────────────────────────────────────────────────────
- * The default reader is `chat-client.readMessages({ stream_id, limit, types: ['chat'] })`, never the
- * channel-wide `channel_user_id` history: Chat answers newest-first (sorted oldest -> newest here),
- * and the injected `readMessages(query, context)` receives the same stream-scoped query plus
- * `{ channelUserId, streamId, limit }`. A read is only useful for the last 60 seconds
- * (`windowMs` default and maximum 60_000): every row needs a real parseable `timestamp` (SQL UTC,
- * ISO or numeric epoch ms) inside the inclusive [now - windowMs, now] window; rows without a
- * timestamp, or in the future, are dropped. The window is relative to the read's fetch-start
- * `now()`, not completion or poll time.
- *
- * A row is eligible only when ALL of these hold:
- *   - `message_type === 'chat'` (donations, system, command, tts, soundboard, clip,... never count);
- *   - when stream/channel context is given, `stream_id` is the current public broadcast's id and a
- *     present `channel_user_id` matches the broadcaster;
- *   - not the owner/broadcaster (`user_id` equals the channel owner, owner/streamer/broadcaster
- *     role or badge/flag);
- *   - not a bot/AI row (existing AI/bot flags and source/origin/kind/frame fields, `botNames`, the
- *     Vibe assistant account/replies and metadata bot/vibe-voice markers);
- *   - not deleted (`deleted`/`is_deleted`/`deleted_at`), not hidden/removed/redacted/moderation-
- *     hidden/filtered (`hidden`, `removed`, `redacted`, `moderation_hidden`, `is_filtered`, marker
- *     times, bad moderation status, frame/metadata equivalents), and not expired (expired flags or
- *     `auto_delete_at`/`expires_at` invalid or <= now);
- *   - not opted out (row/frame/metadata opt-out flags, an optional `optedOut` set, and an
- *     optional sync/async `isOptedOut(viewerKey)` predicate). The channel's real AI derivation
- *     opt-out (`channels.ai_derivation_enabled` via `db.isAiDerivationEnabled`, injectable as
- *     `isAiDerivationEnabled`) is checked on every call: when off nothing is read or served.
+ * Reads are stream-scoped only: default `chat-client.readMessages({ stream_id, limit, types: ['chat'] })`,
+ * never the channel-wide `channel_user_id` history. Chat answers newest-first (sorted oldest ->
+ * newest here), and the injected `readMessages(query, context)` receives the same stream-scoped
+ * query plus `{ channelUserId, streamId, limit }`. `windowMs` defaults to and is capped at 60_000;
+ * every row needs a real parseable `timestamp` (SQL UTC, ISO or numeric epoch ms) inside the
+ * inclusive [now - windowMs, now] window at read completion.
  *
  * Viewer identity is deterministic and never username-only: `user_id` (positive integer) is
  * preferred as `u:<id>`, else a non-empty stable `anon_id` as `a:<anonId>`, else a stable
  * `viewer_id`/`viewerId`/`chatter_id`/`author_id` style field as `v:<value>`, else a relayed
  * external handle only when `source_platform` is present as `r:<platform>:<handle>`. Rows missing
- * an identity, with an invalid id, or with only a bare username are dropped. At least THREE
- * distinct eligible viewers with valid cleaned text are required; fewer than three returns `[]` so
- * no small-room chat leaks into style calibration. Repeated rows from one viewer count once, and
- * excluded owner/bot/donation/hidden/opted-out rows never count. Cleaning, `maxChars` (<= 500),
- * `maxRows` (<= 2000, newest kept) and oldest -> newest ordering are unchanged.
+ * an identity, with an invalid id, or with only a bare username are dropped. Repeated rows from one
+ * viewer count once for the threshold.
  *
- * ── Cache: fresh normalized results only, never stale-while-error ───────────────────────────────
+ * ── Cache: authorized non-verbatim aggregates only ──────────────────────────────────────────────
  * The per-channel cache key includes the verified broadcast id and canonical `botNames`, and stores
- * ONLY the normalized plain-string result that passed every check above (never raw Chat rows).
- * Entries expire `ttlMs` after the FETCH START time, so a slow read cannot become fresh again when
- * it completes. A successful empty read stores/resets `[]`. Any thrown/null/non-array/non-message
- * read, failed opt-out check, or absent broadcast drops the entry and returns `[]` (no stale rows
- * served on an outage). A global generation counter increments on every `invalidate(channelUserId)`
- * and `clear()`; a fetch captures it before awaiting and discards its result (returning `[]`, never
- * storing or deleting a newer entry) if the generation changed. A per-key sequence token makes an
- * older concurrent read return `[]` instead of overwriting or returning over a newer read. LRU
- * eviction caps entries at `maxChannels`. In-flight results are never returned or cached after
- * invalidation/clear.
+ * only `{ count, chars, questions, emotes, longest }` derived from the normalized plain-string
+ * result that passed every check and the viewer threshold (never raw Chat rows and never chat text
+ * itself). Entry time is the read fetch start, so a slow read does not become fresh; only successful
+ * authorized reads store a summary, and failures drop the key. `ttlMs <= 0` disables summaries.
+ * `size()` is the cache entry count; `debugState()` returns bounded metadata (summary numbers and
+ * tracking sizes, no chat text/ids/usernames) for tests.
  */
 
 const MAX_ROWS = 2000;
@@ -117,6 +133,10 @@ const OPT_OUT_FLAG_KEYS = [
 ];
 const OPT_OUT_MARKER_KEYS = ['opted_out_at', 'optedOutAt', 'opt_out_at', 'optOutAt'];
 
+function hasOwn(object, key) {
+    return Object.prototype.hasOwnProperty.call(object, key);
+}
+
 function positiveInt(value, fallback) {
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0) return fallback;
@@ -146,6 +166,10 @@ function windowMsOption(value) {
 function flag(value) {
     if (value === true || value === 1 || value === '1' || value === 'true') return true;
     return typeof value === 'string' && value.trim().toLowerCase() === 'true';
+}
+
+function cleanZeroFlag(value) {
+    return value === false || value === 0 || value === '0';
 }
 
 function lower(value) {
@@ -190,16 +214,22 @@ function parseTimestamp(value) {
     return Number.isFinite(ms) ? ms : null;
 }
 
-function parseMetadata(row) {
-    if (!row || row.metadata == null) return null;
-    if (typeof row.metadata === 'object' && !Array.isArray(row.metadata)) return row.metadata;
-    if (typeof row.metadata === 'string') {
+/** Strict metadata parse: missing/malformed/non-object metadata fails closed. */
+function parseMetadataStrict(row) {
+    if (!hasOwn(row, 'metadata')) return { ok: false, value: null };
+    const raw = row.metadata;
+    if (raw === null) return { ok: true, value: null };
+    if (typeof raw === 'object' && !Array.isArray(raw)) return { ok: true, value: raw };
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return { ok: false, value: null };
         try {
-            const parsed = JSON.parse(row.metadata);
-            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-        } catch { return null; }
+            const parsed = JSON.parse(trimmed);
+            if (parsed === null) return { ok: true, value: null };
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { ok: true, value: parsed };
+        } catch { /* malformed metadata is ineligible */ }
     }
-    return null;
+    return { ok: false, value: null };
 }
 
 function rowObjects(row, meta, frame) {
@@ -470,8 +500,8 @@ function extractMessages(value) {
 async function defaultAiDerivationEnabled(userId) {
     try {
         const db = require('../../db/database');
-        if (typeof db.isAiDerivationEnabled !== 'function') return false;
-        return !!(await db.isAiDerivationEnabled(userId));
+        if (typeof db.isAiDerivationEnabledStrict !== 'function') return false;
+        return (await db.isAiDerivationEnabledStrict(userId)) === true;
     } catch { return false; }
 }
 
@@ -484,13 +514,72 @@ async function defaultResolveBroadcast(userId) {
 }
 
 /**
+ * Keep at most maxRows newest candidates while guaranteeing at least minViewers distinct viewer
+ * identities (and never outputting a sub-threshold set): start with the newest maxRows; if fewer
+ * than minViewers identities remain, backfill the newest row of each missing viewer; then drop the
+ * oldest removable rows (duplicates first) until length <= maxRows. Returns [] when maxRows cannot
+ * hold minViewers or the threshold cannot be kept.
+ */
+function trimCandidates(candidates, maxRows, minViewers) {
+    if (!candidates.length || maxRows < minViewers) return [];
+    const allViewers = new Set();
+    for (const item of candidates) allViewers.add(item.identity);
+    if (allViewers.size < minViewers) return [];
+    if (candidates.length <= maxRows) return candidates;
+
+    const start = candidates.length - maxRows;
+    const selected = [];
+    const counts = new Map();
+    for (let i = start; i < candidates.length; i++) {
+        const item = candidates[i];
+        selected.push({ item, pos: i });
+        counts.set(item.identity, (counts.get(item.identity) || 0) + 1);
+    }
+    while (counts.size < minViewers) {
+        let pick = -1;
+        for (let i = start - 1; i >= 0; i--) {
+            if (!counts.has(candidates[i].identity)) { pick = i; break; }
+        }
+        if (pick < 0) return [];
+        const item = candidates[pick];
+        selected.push({ item, pos: pick });
+        counts.set(item.identity, 1);
+    }
+    selected.sort((a, b) => a.pos - b.pos);
+    while (selected.length > maxRows) {
+        let removed = false;
+        for (let i = 0; i < selected.length; i++) {
+            const identity = selected[i].item.identity;
+            const count = counts.get(identity);
+            if (count > 1 || counts.size > minViewers) {
+                if (count > 1) counts.set(identity, count - 1);
+                else counts.delete(identity);
+                selected.splice(i, 1);
+                removed = true;
+                break;
+            }
+        }
+        if (!removed) return [];
+    }
+    const kept = new Set();
+    for (const entry of selected) kept.add(entry.item.identity);
+    if (kept.size < minViewers) return [];
+    return selected.map((entry) => entry.item);
+}
+
+/**
  * Pure: eligible real human chat in the last `windowMs` (default/max 60_000 ms) as plain strings,
- * oldest -> newest. Rows from other streams/owners, non-chat rows (donations/system/command/...),
- * AI/bot/Vibe rows, deleted/hidden/removed/redacted/filtered/expired/opted-out rows, rows with
- * missing/ambiguous viewer identity or timestamps, and rows outside [now - windowMs, now] are
- * dropped. At least 3 distinct eligible viewers are required; otherwise []. Numeric ids ascending
- * and timestamps ascending determine order (input order breaks ties). Only the newest maxRows are
- * kept; maxRows is capped at 2000, maxChars at 500.
+ * oldest -> newest. Every row must carry explicit Chat eligibility/provenance fields
+ * (`is_deleted === 0`, `is_filtered === 0`, `auto_delete_at` null or valid future,
+ * `metadata` null/JSON object, `source_platform` null/string, matching stream/channel when given,
+ * `message_type === 'chat'`, parseable timestamp); missing/malformed fields fail closed. Rows from
+ * other streams/owners, non-chat rows (donations/system/command/...), AI/bot/Vibe rows,
+ * deleted/hidden/removed/redacted/filtered/expired/opted-out rows, rows with missing/ambiguous
+ * viewer identity or timestamps, and rows outside [now - windowMs, now] are dropped. At least
+ * `minViewers` (minimum 3) distinct eligible viewers are required; otherwise []. Numeric ids
+ * ascending and timestamps ascending determine order (input order breaks ties). Output is trimmed
+ * to at most maxRows while keeping at least minViewers distinct viewers (or [] if impossible);
+ * maxRows is capped at 2000, maxChars at 500.
  */
 function normalizeStyleRows(rows, opts = {}) {
     const options = opts && typeof opts === 'object' ? opts : {};
@@ -508,6 +597,7 @@ function normalizeStyleRows(rows, opts = {}) {
     const isOptedOut = typeof options.isOptedOut === 'function' ? options.isOptedOut : null;
     if (!Array.isArray(rows) || !rows.length) return [];
     const minViewers = Math.max(MIN_VIEWERS, positiveInt(options.minViewers, MIN_VIEWERS));
+    if (maxRows < minViewers) return [];
     const floor = nowMs - windowMs;
     const candidates = [];
 
@@ -515,15 +605,23 @@ function normalizeStyleRows(rows, opts = {}) {
         const row = rows[index];
         if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
         if (row.message_type !== 'chat') continue;
-        if (streamId != null) {
-            if (positiveId(row.stream_id) !== streamId) continue;
+        if (!hasOwn(row, 'is_deleted') || !cleanZeroFlag(row.is_deleted)) continue;
+        if (!hasOwn(row, 'is_filtered') || !cleanZeroFlag(row.is_filtered)) continue;
+        if (!hasOwn(row, 'auto_delete_at') || row.auto_delete_at === undefined) continue;
+        if (row.auto_delete_at !== null) {
+            const autoDeleteAt = parseTimestamp(row.auto_delete_at);
+            if (autoDeleteAt == null || autoDeleteAt <= nowMs) continue;
         }
-        if (channelUserId != null && row.channel_user_id != null && row.channel_user_id !== '') {
-            if (positiveId(row.channel_user_id) !== channelUserId) continue;
-        }
+        if (!hasOwn(row, 'source_platform')) continue;
+        const sourcePlatform = row.source_platform;
+        if (sourcePlatform !== null && typeof sourcePlatform !== 'string') continue;
+        if (streamId != null && (!hasOwn(row, 'stream_id') || positiveId(row.stream_id) !== streamId)) continue;
+        if (channelUserId != null && (!hasOwn(row, 'channel_user_id') || positiveId(row.channel_user_id) !== channelUserId)) continue;
         const ts = parseTimestamp(row.timestamp);
         if (ts == null || ts < floor || ts > nowMs) continue;
-        const meta = parseMetadata(row);
+        const metadata = parseMetadataStrict(row);
+        if (!metadata.ok) continue;
+        const meta = metadata.value;
         const frame = row.frame && typeof row.frame === 'object' && !Array.isArray(row.frame) ? row.frame : null;
         const objects = rowObjects(row, meta, frame);
         if (isAiOrBot(row, bots, objects)) continue;
@@ -554,16 +652,36 @@ function normalizeStyleRows(rows, opts = {}) {
     candidates.sort((a, b) => (a.ts - b.ts)
         || ((a.id != null && b.id != null) ? (a.id - b.id) : 0)
         || (a.index - b.index));
-    const texts = candidates.map((item) => item.text);
-    return texts.length > maxRows ? texts.slice(texts.length - maxRows) : texts;
+    const kept = trimCandidates(candidates, maxRows, minViewers);
+    if (!kept.length) return [];
+    return kept.map((item) => item.text);
+}
+
+function summarizeRows(rows) {
+    let chars = 0;
+    let questions = 0;
+    let emotes = 0;
+    let longest = 0;
+    for (const text of rows) {
+        chars += text.length;
+        if (text.length > longest) longest = text.length;
+        if (text.endsWith('?')) questions += 1;
+        const found = text.match(/:[A-Za-z0-9_+-]+:/g);
+        if (found) emotes += found.length;
+    }
+    return { count: rows.length, chars, questions, emotes, longest };
 }
 
 /**
- * Bounded per-channel cache over a stream-scoped Chat reader. The default broadcast resolver is
- * db.getStreamByUserId (ordinary live stream only) and the default reader is
- * chat-client.readMessages({ stream_id, limit, types: ['chat'] }); both load lazily. Tests/callers
+ * Bounded per-channel source over a stream-scoped Chat reader. The default broadcast resolver is
+ * db.getStreamByUserId (ordinary live stream only), the default consent check is the strict
+ * fail-closed db.isAiDerivationEnabledStrict, and the default reader is
+ * chat-client.readMessages({ stream_id, limit, types: ['chat'] }); all load lazily. Tests/callers
  * may inject `resolveBroadcast(channelUserId)`, `readMessages(query, context)`,
  * `isAiDerivationEnabled(channelUserId)`, `isOptedOut(viewerKey)`, `optedOut`, `windowMs`, `now`.
+ * `rows()` returns only fresh authorized plain strings; the cache holds non-verbatim aggregate
+ * summaries only. `invalidate(channelUserId)` is per-channel; `clear()` cancels all. `debugState()`
+ * exposes bounded summary/tracking metadata (never chat text) for tests.
  */
 function createStyleSource(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -581,9 +699,14 @@ function createStyleSource(options = {}) {
     let reader = typeof opts.readMessages === 'function' ? opts.readMessages : null;
     const cache = new Map();
     const latestSequence = new Map();
-    let generation = 0;
+    const channelStates = new Map();
+    let clearEpoch = 0;
     let sequence = 0;
-    let lastStreamByChannel = new Map();
+
+    function currentTime() {
+        const raw = Number(now());
+        return Number.isFinite(raw) ? raw : null;
+    }
 
     async function read(streamId, limit, channelId) {
         const query = { stream_id: streamId, limit, types: ['chat'] };
@@ -608,28 +731,64 @@ function createStyleSource(options = {}) {
         return botKey ? `${channelId}|${streamId}|${botKey}` : `${channelId}|${streamId}`;
     }
 
-    function store(key, channelId, streamId, rows, fetchMax, at) {
+    function dropCacheForChannel(id) {
+        for (const [key, entry] of cache) {
+            if (entry.channelId === id) cache.delete(key);
+        }
+        const prefix = `${id}|`;
+        for (const key of Array.from(latestSequence.keys())) {
+            if (key.startsWith(prefix)) latestSequence.delete(key);
+        }
+    }
+
+    function stateFor(id) {
+        const existing = channelStates.get(id);
+        if (existing) {
+            channelStates.delete(id);
+            channelStates.set(id, existing);
+            return existing;
+        }
+        const state = { channelId: id, version: 1, lastStreamId: null };
+        channelStates.set(id, state);
+        while (channelStates.size > maxChannels) {
+            const oldestId = channelStates.keys().next().value;
+            channelStates.delete(oldestId);
+            dropCacheForChannel(oldestId);
+        }
+        return state;
+    }
+
+    function setSequence(key, seq) {
+        latestSequence.delete(key);
+        latestSequence.set(key, seq);
+        while (latestSequence.size > maxChannels) {
+            const oldestKey = latestSequence.keys().next().value;
+            latestSequence.delete(oldestKey);
+        }
+    }
+
+    function storeSummary(key, channelId, streamId, rows, fetchMax, at) {
         if (ttlMs <= 0) return;
         if (cache.has(key)) cache.delete(key);
         for (const [otherKey, entry] of cache) {
             if (entry.channelId === channelId && entry.streamId !== streamId) cache.delete(otherKey);
         }
-        cache.set(key, { channelId, streamId, fetchMax, rows: rows.slice(), at });
+        cache.set(key, {
+            key,
+            channelId,
+            streamId,
+            fetchMax,
+            at,
+            summary: summarizeRows(rows),
+        });
         while (cache.size > maxChannels) {
-            const oldest = cache.keys().next().value;
-            cache.delete(oldest);
+            const oldestKey = cache.keys().next().value;
+            cache.delete(oldestKey);
         }
-    }
-
-    function trim(rows, requested) {
-        return rows.length > requested ? rows.slice(rows.length - requested) : rows.slice();
-    }
-
-    function dropChannel(id) {
-        for (const [key, entry] of cache) {
-            if (entry.channelId === id) cache.delete(key);
+        while (latestSequence.size > maxChannels) {
+            const oldestKey = latestSequence.keys().next().value;
+            latestSequence.delete(oldestKey);
         }
-        lastStreamByChannel.delete(id);
     }
 
     async function rows(channelUserId, callOptions = {}) {
@@ -639,6 +798,7 @@ function createStyleSource(options = {}) {
         const requested = callOpts.maxRows == null
             ? baseRows
             : clamp(positiveInt(callOpts.maxRows, baseRows), 1, MAX_ROWS);
+        if (requested < minViewers) return [];
         const bots = botNameSet(callOpts.botNames);
         let expectedStreamId = null;
         if (callOpts.streamId !== undefined && callOpts.streamId !== null && callOpts.streamId !== '') {
@@ -646,60 +806,98 @@ function createStyleSource(options = {}) {
             if (!expectedStreamId) return [];
         }
 
-        const startedRaw = Number(now());
-        const startedAt = Number.isFinite(startedRaw) ? startedRaw : 0;
-        const callGeneration = generation;
+        const startedAt = currentTime();
+        if (startedAt == null) return [];
+        const epoch = clearEpoch;
+        const state = stateFor(id);
+        let version = state.version;
 
-        let derivationOn = false;
-        try { derivationOn = !!(await isAiDerivationEnabled(id)); } catch { derivationOn = false; }
-        if (generation !== callGeneration) return [];
-        if (!derivationOn) {
+        const canceled = () => clearEpoch !== epoch
+            || channelStates.get(id) !== state
+            || state.version !== version;
+
+        // Initial consent: strict true only; false/throw/unknown drops the channel.
+        let consented = false;
+        try { consented = (await isAiDerivationEnabled(id)) === true; } catch { consented = false; }
+        if (canceled()) return [];
+        if (!consented) {
             invalidate(id);
             return [];
         }
 
         const broadcast = await resolve(id);
-        if (generation !== callGeneration) return [];
+        if (canceled()) return [];
         if (!broadcast) {
             invalidate(id);
             return [];
         }
         if (expectedStreamId != null && broadcast.id !== expectedStreamId) return [];
 
-        const previousStream = lastStreamByChannel.get(id);
-        if (previousStream != null && previousStream !== broadcast.id) {
-            generation++;
-            dropChannel(id);
+        // A new broadcast id drops the old stream's summary and cancels reads for the old stream.
+        if (state.lastStreamId != null && state.lastStreamId !== broadcast.id) {
+            dropCacheForChannel(id);
+            state.version += 1;
+            version = state.version;
         }
-        lastStreamByChannel.set(id, broadcast.id);
+        state.lastStreamId = broadcast.id;
+        channelStates.delete(id);
+        channelStates.set(id, state);
 
         const key = keyFor(id, broadcast.id, bots);
-        const entry = cache.get(key);
-        const checkNowRaw = Number(now());
-        const checkNow = Number.isFinite(checkNowRaw) ? checkNowRaw : 0;
-        if (entry && (checkNow - entry.at) < ttlMs && requested <= entry.fetchMax) {
-            cache.delete(key);
-            cache.set(key, entry);
-            return trim(entry.rows, requested);
-        }
-        if (entry) cache.delete(key);
-
-        const capturedGeneration = generation;
         const seq = ++sequence;
-        latestSequence.set(key, seq);
+        setSequence(key, seq);
         const limit = Math.min(CHAT_LIMIT_MAX, Math.max(CHAT_LIMIT_MIN, requested));
+
+        const superseded = () => latestSequence.get(key) !== seq;
+        const abandon = () => {
+            if (latestSequence.get(key) === seq) latestSequence.delete(key);
+        };
+        const authFailure = () => {
+            if (!canceled() && !superseded()) invalidate(id);
+            else abandon();
+            return [];
+        };
+        const finishReauth = (status) => {
+            if (status === 'ok') return null;
+            if (status === 'canceled') {
+                abandon();
+                return [];
+            }
+            return authFailure();
+        };
+        const reauthorize = async (expectedId) => {
+            if (canceled() || superseded()) return 'canceled';
+            let on = false;
+            try { on = (await isAiDerivationEnabled(id)) === true; } catch { on = false; }
+            if (canceled() || superseded()) return 'canceled';
+            if (!on) return 'auth';
+            let currentBroadcast = null;
+            try { currentBroadcast = await resolve(id); } catch { currentBroadcast = null; }
+            if (canceled() || superseded()) return 'canceled';
+            if (!currentBroadcast || currentBroadcast.id !== expectedId) return 'auth';
+            let onAgain = false;
+            try { onAgain = (await isAiDerivationEnabled(id)) === true; } catch { onAgain = false; }
+            if (canceled() || superseded()) return 'canceled';
+            if (!onAgain) return 'auth';
+            return 'ok';
+        };
+
+        const preAuth = await reauthorize(broadcast.id);
+        if (preAuth !== 'ok') return finishReauth(preAuth);
+
         let raw = null;
         try {
             raw = await read(broadcast.id, limit, id);
         } catch {
             raw = null;
         }
-        const stillCurrent = () => generation === capturedGeneration && latestSequence.get(key) === seq;
-        if (!stillCurrent()) return [];
+        const afterRead = await reauthorize(broadcast.id);
+        if (afterRead !== 'ok') return finishReauth(afterRead);
+
         const extracted = extractMessages(raw);
         if (!extracted.ok) {
             cache.delete(key);
-            if (latestSequence.get(key) === seq) latestSequence.delete(key);
+            abandon();
             return [];
         }
 
@@ -708,66 +906,92 @@ function createStyleSource(options = {}) {
             const identities = new Set();
             for (const row of extracted.rows) {
                 if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
-                const identity = viewerIdentity(row);
-                if (identity) identities.add(identity);
+                const rowId = viewerIdentity(row);
+                if (rowId) identities.add(rowId);
             }
             try {
                 for (const identity of identities) {
                     if (await isOptedOut(identity)) optedOut.add(identity);
                 }
             } catch {
-                if (stillCurrent()) {
-                    cache.delete(key);
-                    if (latestSequence.get(key) === seq) latestSequence.delete(key);
-                    invalidate(id);
-                }
+                if (canceled() || superseded()) abandon();
+                else invalidate(id);
                 return [];
             }
-            if (!stillCurrent()) return [];
+            const afterOptOut = await reauthorize(broadcast.id);
+            if (afterOptOut !== 'ok') return finishReauth(afterOptOut);
         }
 
+        const filterNow = currentTime();
+        if (filterNow == null) {
+            abandon();
+            return [];
+        }
         const normalized = normalizeStyleRows(extracted.rows, {
             botNames: bots,
             maxRows: requested,
             maxChars,
             windowMs,
-            now: startedAt,
+            now: filterNow,
             ownerId: id,
             channelUserId: id,
             streamId: broadcast.id,
             minViewers,
             optedOut,
         });
-        if (!stillCurrent()) return [];
-
-        const finishedRaw = Number(now());
-        const finishedAt = Number.isFinite(finishedRaw) ? finishedRaw : startedAt;
-        if (ttlMs > 0 && (finishedAt - startedAt) < ttlMs) {
-            store(key, id, broadcast.id, normalized, requested, startedAt);
+        if (canceled() || superseded()) {
+            abandon();
+            return [];
         }
-        if (latestSequence.get(key) === seq) latestSequence.delete(key);
+
+        const finishedAt = currentTime();
+        if (ttlMs > 0 && finishedAt != null && (finishedAt - startedAt) < ttlMs) {
+            storeSummary(key, id, broadcast.id, normalized, requested, startedAt);
+        }
+        abandon();
         return normalized.slice();
     }
 
     function invalidate(channelUserId) {
         const id = positiveId(channelUserId);
         if (!id) return;
-        generation++;
-        dropChannel(id);
+        dropCacheForChannel(id);
+        channelStates.delete(id);
     }
 
     function clear() {
-        generation++;
+        clearEpoch++;
         cache.clear();
         latestSequence.clear();
-        lastStreamByChannel.clear();
+        channelStates.clear();
     }
 
     function size() {
         return cache.size;
     }
 
-    return { rows, invalidate, clear, size };
+    function debugState() {
+        return {
+            cacheSize: cache.size,
+            cache: Array.from(cache.values()).map((entry) => ({
+                key: entry.key,
+                channelId: entry.channelId,
+                streamId: entry.streamId,
+                fetchMax: entry.fetchMax,
+                at: entry.at,
+                summary: { ...entry.summary },
+            })),
+            tracking: {
+                latestSequence: latestSequence.size,
+                lastStreamByChannel: channelStates.size,
+                channelVersions: channelStates.size,
+                clearEpoch,
+                maxChannels,
+            },
+        };
+    }
+
+    return { rows, invalidate, clear, size, debugState };
 }
 
 module.exports = {

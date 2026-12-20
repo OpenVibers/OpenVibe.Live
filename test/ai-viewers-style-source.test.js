@@ -5,11 +5,18 @@
  * and not less spammy and more reactiony, and also like use all the AI features and analysis and
  * transcriptions and all the other data together."
  *
- * Covers: current public broadcast resolution/scoping, last-60-second window, every ineligible-row
- * exclusion (donation/system/other stream/owner/bot/AI/Vibe/deleted/hidden/redacted/expired/
- * opted-out/missing identity), two-versus-three distinct eligible viewers, plain-string output,
- * bounds/cleaning/order, and cache freshness/expiry/error/empty/in-flight invalidation/late-read
- * ordering, fetch-start TTL, LRU bound and normalized-only storage.
+ * Covers the four review findings on PR #1657:
+ * 1. Real Chat reader eligibility fields + strict fail-closed three-eligible-viewer threshold
+ *    (metadata/flags/source, filtered/expired/deleted/opted-out/bot/moderated rows never count;
+ *    missing/malformed eligibility fields never count; fresh Chat rows refreshed every call).
+ * 2. No verbatim cache (cache holds only authorized aggregate counts), completion-time 60s window
+ *    (late reads return []), deletion/expiry/opt-out honored on cached calls, threshold-safe trimming
+ *    (backfill/remove newest rows while keeping >=3 distinct viewers; maxRows below 3 => []).
+ * 3. Strict fail-closed consent helper + style-source default, revalidation after every await
+ *    (stream switch, private/unlisted/offline/ended, consent revocation during read/revalidation/
+ *    opt-out), concurrent generation safety.
+ * 4. Per-channel cancellation (unrelated invalidate does not cancel valid reads; target invalidate
+ *    cancels; clear cancels all), bounded tracking maps with LRU eviction synced to cache.
  */
 require('./helpers/no-db-guard.js');
 const assert = require('assert');
@@ -45,10 +52,15 @@ function row(over = {}) {
         stream_id: STREAM,
         channel_user_id: CHANNEL,
         user_id: 101,
+        anon_id: null,
         username: 'alice',
         message: 'hello there',
         message_type: 'chat',
         source_platform: null,
+        is_deleted: 0,
+        is_filtered: 0,
+        auto_delete_at: null,
+        metadata: null,
         timestamp: sqlTs(NOW - 5_000),
         ...over,
     };
@@ -66,9 +78,15 @@ function threeRowsFor(channelId, streamId, now = NOW, messages = ['one', 'two', 
         stream_id: streamId,
         channel_user_id: channelId,
         user_id: 101 + i,
+        anon_id: null,
         username: `viewer${i + 1}`,
         message,
         message_type: 'chat',
+        source_platform: null,
+        is_deleted: 0,
+        is_filtered: 0,
+        auto_delete_at: null,
+        metadata: null,
         timestamp: sqlTs(now - (3 - i) * 1_000),
     }));
 }
@@ -163,8 +181,13 @@ async function main() {
         assert.deepStrictEqual(norm([...two, ...badTypes]), [], 'non-chat types and missing type never count toward 3');
         const otherStream = row({ id: 40, user_id: 201, message: 'other stream', stream_id: 999 });
         const otherChannel = row({ id: 41, user_id: 202, message: 'other channel', channel_user_id: 88 });
-        assert.deepStrictEqual(norm([...two, otherStream, otherChannel]), [], 'other broadcasts/channels never count');
-        const mixed = [...threeRows(), ...badTypes.slice(0, 3), otherStream, otherChannel];
+        const noChannel = row({ id: 42, user_id: 203, message: 'missing channel' });
+        delete noChannel.channel_user_id;
+        const noStream = row({ id: 43, user_id: 204, message: 'missing stream' });
+        delete noStream.stream_id;
+        assert.deepStrictEqual(norm([...two, otherStream, otherChannel, noChannel, noStream]), [],
+            'other/missing broadcasts/channels never count');
+        const mixed = [...threeRows(), ...badTypes.slice(0, 3), otherStream, otherChannel, noChannel, noStream];
         assert.deepStrictEqual(norm(mixed), ['first line', 'second line', 'third line']);
     });
 
@@ -405,6 +428,68 @@ async function main() {
         assert.strictEqual(cappedChars.length, 3, 'maxChars capped at the 500 style bound');
     });
 
+    await check('normalize: strict Chat eligibility fields fail closed (missing/malformed never count)', () => {
+        const two = threeRows().slice(0, 2);
+        const missingFields = ['is_deleted', 'is_filtered', 'auto_delete_at', 'metadata', 'source_platform', 'stream_id', 'channel_user_id'];
+        for (const field of missingFields) {
+            const missing = row({ id: 200 + missingFields.indexOf(field), user_id: 1000 + missingFields.indexOf(field), message: `missing ${field}` });
+            delete missing[field];
+            assert.deepStrictEqual(norm([...two, missing]), [], `missing ${field} fails closed`);
+        }
+        const malformed = [
+            row({ id: 210, user_id: 1101, metadata: 'not json', message: 'meta malformed' }),
+            row({ id: 211, user_id: 1102, metadata: '[]', message: 'meta array string' }),
+            row({ id: 212, user_id: 1103, metadata: [], message: 'meta array' }),
+            row({ id: 213, user_id: 1104, metadata: 42, message: 'meta number' }),
+            row({ id: 214, user_id: 1105, metadata: '', message: 'meta blank' }),
+            row({ id: 215, user_id: 1106, is_deleted: 'unknown', message: 'deleted shape' }),
+            row({ id: 216, user_id: 1107, is_filtered: null, message: 'filtered null' }),
+            row({ id: 217, user_id: 1108, auto_delete_at: '', message: 'expiry blank' }),
+            row({ id: 218, user_id: 1109, auto_delete_at: 'not-a-time', message: 'expiry malformed' }),
+            row({ id: 219, user_id: 1110, source_platform: 7, message: 'platform shape' }),
+        ];
+        assert.deepStrictEqual(norm([...two, ...malformed]), [], 'malformed eligibility fields never count toward 3');
+        const chatShaped = [
+            row({ id: 230, user_id: 1201, username: 'Vibe', source_platform: 'ai', metadata: '{"bot":1,"source":"vibe-voice"}', message: 'bot marker' }),
+            row({ id: 231, user_id: 1202, metadata: '{"moderated":true}', message: 'moderated metadata' }),
+            row({ id: 232, user_id: 1203, metadata: '{"filtered":true}', message: 'filtered metadata' }),
+            row({ id: 233, user_id: 1204, metadata: '{"hidden":true}', message: 'hidden metadata' }),
+            row({ id: 234, user_id: 1205, metadata: '{"opted_out":true}', message: 'opted out metadata' }),
+            row({ id: 235, user_id: 1206, metadata: '{"do_not_train":true}', message: 'do not train metadata' }),
+            row({ id: 236, user_id: 1207, metadata: '{"expires_at":"2020-01-01T00:00:00.000Z"}', message: 'expired metadata' }),
+            row({ id: 237, user_id: 1208, is_filtered: 1, message: 'filtered column' }),
+            row({ id: 238, user_id: 1209, is_deleted: 1, message: 'deleted column' }),
+            row({ id: 239, user_id: 1210, source_platform: 'ai', message: 'ai platform' }),
+        ];
+        assert.deepStrictEqual(norm([...two, ...chatShaped]), [], 'real Chat bot/moderation/opt-out/expiry rows never count');
+        const futureExpiry = row({
+            id: 240, user_id: 1211, username: 'viewer201', message: 'future expiry ok',
+            auto_delete_at: isoTs(NOW + 30_000), metadata: '{"vip_badge":null}',
+            timestamp: sqlTs(NOW - 500),
+        });
+        const allowed = norm([...threeRows(), ...chatShaped, futureExpiry]);
+        assert.deepStrictEqual(allowed, ['first line', 'second line', 'third line', 'future expiry ok']);
+        assert.ok(allowed.every((line) => !/marker|metadata|column|platform|opt|moderated|filtered|hidden/.test(line)));
+    });
+
+    await check('normalize: trimming keeps >=3 distinct viewers and maxRows < 3 returns []', () => {
+        const heavy = [
+            row({ id: 1, user_id: 101, message: 'b1', timestamp: sqlTs(NOW - 10_000) }),
+            row({ id: 2, user_id: 102, message: 'c1', timestamp: sqlTs(NOW - 9_000) }),
+        ];
+        for (let i = 0; i < 10; i++) {
+            heavy.push(row({ id: 10 + i, user_id: 103, message: `a${i + 1}`, timestamp: sqlTs(NOW - 8_000 + i * 500) }));
+        }
+        assert.deepStrictEqual(norm(heavy, { maxRows: 4 }), ['b1', 'c1', 'a9', 'a10'],
+            'newest slice of 4 is all viewer 103; backfill keeps 3 viewers within maxRows');
+        assert.deepStrictEqual(norm(heavy, { maxRows: 3 }), ['b1', 'c1', 'a10'], 'maxRows 3 keeps one row per viewer');
+        assert.deepStrictEqual(norm(heavy, { maxRows: 2 }), [], 'maxRows below minViewers returns []');
+        assert.deepStrictEqual(norm(heavy, { maxRows: 1 }), [], 'maxRows 1 returns []');
+        assert.deepStrictEqual(norm(heavy, { maxRows: 5 }), ['b1', 'c1', 'a8', 'a9', 'a10']);
+        const twoViewersHeavy = heavy.filter((r) => r.user_id !== 102);
+        assert.deepStrictEqual(norm(twoViewersHeavy, { maxRows: 4 }), [], 'heavy single viewer + one other still needs 3');
+    });
+
     // ── createStyleSource: current public broadcast + stream-scoped read ──────
     await check('source: no/private/unlisted/ended/not-live/wrong-owner/agent broadcast reads nothing and returns []', async () => {
         const badBroadcasts = [
@@ -446,7 +531,7 @@ async function main() {
         assert.strictEqual(h.source.size(), 1);
         h.setBroadcast({ ...LIVE, visibility: 'private' });
         assert.deepStrictEqual(await h.source.rows(CHANNEL), []);
-        assert.strictEqual(h.source.size(), 0, 'non-public broadcast drops cached rows');
+        assert.strictEqual(h.source.size(), 0, 'non-public broadcast drops cached summary');
         const reads = h.readCalls.length;
         h.setBroadcast({ ...LIVE, is_live: 0 });
         assert.deepStrictEqual(await h.source.rows(CHANNEL), []);
@@ -497,9 +582,8 @@ async function main() {
         const h = harness({ read: async () => noisy });
         assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'two eligible viewers returns []');
         assert.strictEqual(h.readCalls.length, 1);
-        const cachedEmpty = await h.source.rows(CHANNEL);
-        assert.deepStrictEqual(cachedEmpty, []);
-        assert.strictEqual(h.readCalls.length, 1, 'empty authorized result is cached within TTL');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), []);
+        assert.strictEqual(h.readCalls.length, 2, 'rows always reads Chat fresh (no verbatim cache)');
         h.setRead(async () => [
             ...noisy,
             row({ id: 216, user_id: 103, message: 'eligible third', timestamp: sqlTs(NOW - 1_000) }),
@@ -517,7 +601,6 @@ async function main() {
     });
 
     await check('source: window is relative to each read now()', async () => {
-        let clock = NOW;
         const fixed = threeRows(NOW);
         const h = harness({ read: async () => fixed, ttlMs: 100 });
         h.setClock(NOW);
@@ -551,7 +634,7 @@ async function main() {
         assert.deepStrictEqual(await h.source.rows(CHANNEL), ['first line', 'second line', 'third line']);
         h.setDerivation(false);
         assert.deepStrictEqual(await h.source.rows(CHANNEL), []);
-        assert.strictEqual(h.source.size(), 0, 'opt-out drops cached style rows');
+        assert.strictEqual(h.source.size(), 0, 'opt-out drops cached summary');
         const reads = h.readCalls.length;
         assert.deepStrictEqual(await h.source.rows(CHANNEL), []);
         assert.strictEqual(h.readCalls.length, reads, 'opt-out never reads Chat');
@@ -562,8 +645,8 @@ async function main() {
 
     await check('source: broadcast change switches stream scope and never serves old stream cache', async () => {
         let broadcast = { id: 700, user_id: CHANNEL, is_live: 1 };
-        const read = async (query, context, clock) => {
-            const channelId = context.channelUserId;
+        const read = async (query, context2, clock) => {
+            const channelId = context2.channelUserId;
             return threeRowsFor(channelId, query.stream_id, clock, [`stream ${query.stream_id} one`, `stream ${query.stream_id} two`, `stream ${query.stream_id} three`]);
         };
         const h = harness({ broadcast: async () => broadcast, read, ttlMs: 10_000 });
@@ -581,19 +664,19 @@ async function main() {
         const client = require('../server/chat/chat-client');
         const chatReads = require('../server/chat/chat-reads');
         const origGetStream = db.getStreamByUserId;
-        const origDerivation = db.isAiDerivationEnabled;
+        const origStrict = db.isAiDerivationEnabledStrict;
         const origRead = client.readMessages;
         const origChannelMessages = chatReads.channelMessages;
         const defaultCalls = [];
         const resolverCalls = [];
         let derivation = true;
         let stream = { id: 900, user_id: 77, is_live: 1, ended_at: null };
-        const messages = [
+        let messages = [
             ...threeRowsFor(77, 900, NOW, ['newest? one', 'two', 'three']).reverse(),
         ];
         let chatCalled = 0;
         db.getStreamByUserId = async (id) => { resolverCalls.push(id); return stream; };
-        db.isAiDerivationEnabled = async (id) => { resolverCalls.push(`ai:${id}`); return derivation; };
+        db.isAiDerivationEnabledStrict = async (id) => { resolverCalls.push(`ai:${id}`); return derivation; };
         client.readMessages = async (query) => { defaultCalls.push(query); return { messages }; };
         chatReads.channelMessages = async () => { chatCalled++; throw new Error('channel-wide history must not be used'); };
         try {
@@ -617,34 +700,367 @@ async function main() {
             derivation = false;
             assert.deepStrictEqual(await source.rows(77), [], 'default derivation opt-out returns []');
             assert.strictEqual(defaultCalls.length, before, 'derivation opt-out reads nothing');
+            derivation = true;
+            // Real Chat-shaped rows with bot/moderation/opt-out/expiry metadata never count.
+            const noisy = [
+                ...threeRowsFor(77, 900, NOW, ['ok one', 'ok two', 'ok three']),
+                row({ id: 950, stream_id: 900, channel_user_id: 77, user_id: 101, username: 'Vibe', source_platform: 'ai', metadata: '{"bot":1,"source":"vibe-voice"}', message: 'bot secret', timestamp: sqlTs(NOW - 900) }),
+                row({ id: 951, stream_id: 900, channel_user_id: 77, user_id: 102, is_filtered: 1, message: 'filtered secret', timestamp: sqlTs(NOW - 800) }),
+                row({ id: 952, stream_id: 900, channel_user_id: 77, user_id: 103, auto_delete_at: sqlTs(NOW - 100), message: 'expired secret', timestamp: sqlTs(NOW - 700) }),
+                row({ id: 953, stream_id: 900, channel_user_id: 77, user_id: 104, metadata: '{"opted_out":true}', message: 'optout secret', timestamp: sqlTs(NOW - 600) }),
+            ];
+            messages = noisy;
+            source.invalidate(77);
+            assert.deepStrictEqual(await source.rows(77), ['ok one', 'ok two', 'ok three']);
+            // Old Chat response lacking the required eligibility fields fails closed.
+            messages = threeRowsFor(77, 900, NOW, ['legacy one', 'legacy two', 'legacy three']).map((r) => {
+                const { metadata, is_deleted, is_filtered, auto_delete_at, ...legacy } = r;
+                void metadata; void is_deleted; void is_filtered; void auto_delete_at;
+                return legacy;
+            });
+            source.invalidate(77);
+            assert.deepStrictEqual(await source.rows(77), [], 'rows missing eligibility fields never count');
+            assert.strictEqual(source.size(), 1, 'empty summary stored, not text');
         } finally {
             db.getStreamByUserId = origGetStream;
-            db.isAiDerivationEnabled = origDerivation;
+            db.isAiDerivationEnabledStrict = origStrict;
             client.readMessages = origRead;
             chatReads.channelMessages = origChannelMessages;
         }
     });
 
-    // ── createStyleSource: cache safety ──────────────────────────────────────
-    await check('cache: fresh hit within TTL, expiry refresh with changed data, caller cannot mutate cache', async () => {
+    // ── finding 3: fail-closed consent + delayed revalidation ─────────────────
+    await check('consent: strict DB helper fails closed for bad ids/errors/missing/wrong-shape rows', async () => {
+        const db = require('../server/db/database');
+        assert.strictEqual(typeof db.isAiDerivationEnabledStrict, 'function');
+        for (const badId of [undefined, null, '', 0, -1, 1.5, 'abc', true]) {
+            assert.strictEqual(await db.isAiDerivationEnabledStrict(badId), false, `invalid id ${String(badId)} denied`);
+        }
+        const withRow = async (row) => {
+            let calls = 0;
+            const value = await db.isAiDerivationEnabledStrict(42, async (sql, params) => {
+                calls++;
+                assert.ok(/FROM channels WHERE user_id = \?/.test(sql));
+                assert.deepStrictEqual(params, [42]);
+                if (row instanceof Error) throw row;
+                return row;
+            });
+            assert.strictEqual(calls, 1);
+            return value;
+        };
+        assert.strictEqual(await withRow(new Error('db down')), false, 'DB error denies');
+        const denied = [null, undefined, {}, { ai_derivation_enabled: null }, { ai_derivation_enabled: undefined },
+            { ai_derivation_enabled: 0 }, { ai_derivation_enabled: '0' }, { ai_derivation_enabled: false },
+            { ai_derivation_enabled: 'true' }, { ai_derivation_enabled: 2 }, []];
+        for (const rowValue of denied) {
+            assert.strictEqual(await withRow(rowValue), false, `missing/wrong shape denies: ${JSON.stringify(rowValue)}`);
+        }
+        for (const allowed of [1, '1', true]) {
+            assert.strictEqual(await withRow({ ai_derivation_enabled: allowed }), true);
+        }
+        for (const bad of [
+            async () => { throw new Error('lookup failed'); },
+            async () => false, async () => 1, async () => 'true', async () => null,
+        ]) {
+            const h = harness({ opts: { isAiDerivationEnabled: bad } });
+            assert.deepStrictEqual(await h.source.rows(CHANNEL), []);
+            assert.strictEqual(h.readCalls.length, 0, 'non-true/erroring consent never reads Chat');
+        }
+    });
+
+    await check('source: default consent helper fails closed (strict helper error/false/unknown shape)', async () => {
+        const db = require('../server/db/database');
+        const client = require('../server/chat/chat-client');
+        const origGetStream = db.getStreamByUserId;
+        const origStrict = db.isAiDerivationEnabledStrict;
+        const origRead = client.readMessages;
+        let reads = 0;
+        db.getStreamByUserId = async () => LIVE;
+        client.readMessages = async () => { reads++; return { messages: threeRows(NOW) }; };
+        try {
+            for (const impl of [
+                async () => { throw new Error('db down'); },
+                async () => false, async () => 1, async () => 'true', async () => null,
+            ]) {
+                db.isAiDerivationEnabledStrict = impl;
+                const source = createStyleSource({ now: () => NOW, ttlMs: 100 });
+                assert.deepStrictEqual(await source.rows(CHANNEL), []);
+                assert.strictEqual(reads, 0, 'denied consent reads no Chat rows');
+            }
+            db.isAiDerivationEnabledStrict = undefined;
+            const missing = createStyleSource({ now: () => NOW, ttlMs: 100 });
+            assert.deepStrictEqual(await missing.rows(CHANNEL), []);
+            assert.strictEqual(reads, 0, 'missing strict helper fails closed');
+            db.isAiDerivationEnabledStrict = async () => true;
+            const ok = createStyleSource({ now: () => NOW, ttlMs: 100 });
+            assert.deepStrictEqual(await ok.rows(CHANNEL), ['first line', 'second line', 'third line']);
+            assert.strictEqual(reads, 1);
+        } finally {
+            db.getStreamByUserId = origGetStream;
+            db.isAiDerivationEnabledStrict = origStrict;
+            client.readMessages = origRead;
+        }
+    });
+
+    await check('source: delayed in-flight read discarded after stream switch', async () => {
+        const gate = deferred();
+        let broadcast = { ...LIVE };
+        let first = true;
+        const h = harness({
+            broadcast: async () => broadcast,
+            read: async (query, context2, clock) => {
+                if (first) { first = false; return await gate.promise; }
+                return threeRowsFor(context2.channelUserId, query.stream_id, clock, ['new stream one', 'new stream two', 'new stream three']);
+            },
+            ttlMs: 10_000,
+        });
+        const pending = h.source.rows(CHANNEL);
+        await waitFor(() => h.readCalls.length === 1, 'old stream read to start');
+        broadcast = { id: STREAM + 1, user_id: CHANNEL, is_live: 1, visibility: 'public' };
+        gate.resolve({ messages: threeRows(NOW, ['old stream one', 'old stream two', 'old stream three']) });
+        assert.deepStrictEqual(await pending, [], 'late result for old stream is discarded');
+        assert.strictEqual(h.source.size(), 0, 'old stream result is never cached');
+        assert.ok(!JSON.stringify(h.source.debugState()).includes('old stream'), 'no old text in summary state');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), ['new stream one', 'new stream two', 'new stream three']);
+        assert.strictEqual(h.readCalls[1].query.stream_id, STREAM + 1, 'next read follows the new public broadcast');
+        assert.strictEqual(h.source.size(), 1);
+    });
+
+    await check('source: concurrent stream switch keeps the newer read result and old read returns []', async () => {
+        const oldGate = deferred();
+        let broadcast = { ...LIVE };
+        let firstOld = true;
+        const h = harness({
+            broadcast: async () => broadcast,
+            read: async (query, context2, clock) => {
+                if (firstOld && query.stream_id === STREAM) { firstOld = false; return await oldGate.promise; }
+                return threeRowsFor(context2.channelUserId, query.stream_id, clock, ['newer one', 'newer two', 'newer three']);
+            },
+            ttlMs: 10_000,
+        });
+        const oldRead = h.source.rows(CHANNEL);
+        await waitFor(() => h.readCalls.length === 1, 'old stream read pending');
+        broadcast = { id: STREAM + 1, user_id: CHANNEL, is_live: 1, visibility: 'public' };
+        const newRead = h.source.rows(CHANNEL);
+        assert.deepStrictEqual(await newRead, ['newer one', 'newer two', 'newer three']);
+        assert.strictEqual(h.source.size(), 1);
+        const before = h.source.debugState().cache[0].summary.chars;
+        oldGate.resolve({ messages: threeRows(NOW, ['old one', 'old two', 'old three']) });
+        assert.deepStrictEqual(await oldRead, [], 'old-stream read discarded after newer read completed');
+        assert.strictEqual(h.source.size(), 1);
+        assert.strictEqual(h.source.debugState().cache[0].summary.chars, before, 'newer summary survives old read');
+        assert.ok(!JSON.stringify(h.source.debugState()).includes('old one'));
+        assert.strictEqual(h.source.debugState().cache[0].streamId, STREAM + 1);
+    });
+
+    await check('source: delayed in-flight read discarded after going private/unlisted/offline/ended', async () => {
+        const changedBroadcasts = [
+            { ...LIVE, visibility: 'private' },
+            { ...LIVE, visibility: 'unlisted' },
+            { ...LIVE, is_live: 1, ended_at: sqlTs(NOW) },
+            { ...LIVE, is_live: 0 },
+            { ...LIVE, state: 'ended' },
+        ];
+        for (let i = 0; i < changedBroadcasts.length; i++) {
+            const gate = deferred();
+            const h = harness({ read: async () => await gate.promise, ttlMs: 10_000 });
+            const pending = h.source.rows(CHANNEL);
+            await waitFor(() => h.readCalls.length === 1, `read ${i} to start`);
+            h.setBroadcast(changedBroadcasts[i]);
+            gate.resolve({ messages: threeRows(NOW, [`stale ${i} one`, `stale ${i} two`, `stale ${i} three`]) });
+            assert.deepStrictEqual(await pending, [], `privacy change #${i} discards delayed result`);
+            assert.strictEqual(h.source.size(), 0, `privacy change #${i} caches nothing`);
+            assert.ok(!JSON.stringify(h.source.debugState()).includes(`stale ${i}`), `privacy change #${i} leaves no text in state`);
+            const reads = h.readCalls.length;
+            assert.deepStrictEqual(await h.source.rows(CHANNEL), [], `privacy change #${i} next call returns []`);
+            assert.strictEqual(h.readCalls.length, reads, `privacy change #${i} next call reads nothing`);
+        }
+    });
+
+    await check('source: delayed in-flight read discarded after consent revocation', async () => {
+        for (const revoke of [false, 'throw', 'truthy']) {
+            const gate = deferred();
+            let readStarted = false;
+            if (revoke === 'throw') {
+                let throwing = false;
+                const source = createStyleSource({
+                    ttlMs: 10_000,
+                    now: () => NOW,
+                    resolveBroadcast: async () => LIVE,
+                    isAiDerivationEnabled: async () => {
+                        if (throwing) throw new Error('consent lookup down');
+                        return true;
+                    },
+                    readMessages: async () => {
+                        readStarted = true;
+                        return await gate.promise;
+                    },
+                });
+                const pendingThrow = source.rows(CHANNEL);
+                await waitFor(() => readStarted, 'throw revocation read pending');
+                throwing = true;
+                gate.resolve({ messages: threeRows(NOW, ['revoked one', 'revoked two', 'revoked three']) });
+                assert.deepStrictEqual(await pendingThrow, [], 'throwing consent during read discards result');
+                assert.strictEqual(source.size(), 0);
+                assert.ok(!JSON.stringify(source.debugState()).includes('revoked one'));
+                continue;
+            }
+            const h = harness({ read: async () => { readStarted = true; return await gate.promise; }, ttlMs: 10_000 });
+            const pending = h.source.rows(CHANNEL);
+            await waitFor(() => readStarted, `revocation ${revoke} read to start`);
+            await waitFor(() => h.readCalls.length === 1, `revocation ${revoke} read recorded`);
+            if (revoke === 'truthy') h.setDerivation(1);
+            else h.setDerivation(false);
+            gate.resolve({ messages: threeRows(NOW, ['revoked one', 'revoked two', 'revoked three']) });
+            assert.deepStrictEqual(await pending, [], `revoked consent (${String(revoke)}) discards delayed result`);
+            assert.strictEqual(h.source.size(), 0, 'revoked consent caches nothing');
+            assert.ok(!JSON.stringify(h.source.debugState()).includes('revoked one'));
+            const reads = h.readCalls.length;
+            assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'revoked opt-out next call []');
+            assert.strictEqual(h.readCalls.length, reads, 'revoked opt-out reads nothing');
+        }
+    });
+
+    await check('source: consent revoked while revalidation broadcast lookup is pending is caught', async () => {
+        let broadcastCalls = 0;
+        const gateBroadcast = deferred();
+        let derivation = true;
+        let consentCalls = 0;
+        const source = createStyleSource({
+            ttlMs: 1000,
+            now: () => NOW,
+            resolveBroadcast: async () => {
+                broadcastCalls++;
+                if (broadcastCalls === 3) return await gateBroadcast.promise;
+                return LIVE;
+            },
+            isAiDerivationEnabled: async () => { consentCalls++; return derivation; },
+            readMessages: async () => ({ messages: threeRows(NOW, ['race one', 'race two', 'race three']) }),
+        });
+        const pending = source.rows(CHANNEL);
+        await waitFor(() => broadcastCalls === 3, 'revalidation broadcast lookup to start');
+        derivation = false;
+        gateBroadcast.resolve(LIVE);
+        assert.deepStrictEqual(await pending, [], 'consent revoked during broadcast revalidation discards result');
+        assert.strictEqual(source.size(), 0);
+        assert.ok(consentCalls >= 4, 'consent re-checked after broadcast revalidation');
+    });
+
+    await check('source: consent/privacy change while opt-out check is pending discards result', async () => {
+        const optGate = deferred();
+        let optStarted = false;
+        let broadcast = { ...LIVE };
+        const source = createStyleSource({
+            ttlMs: 1000,
+            now: () => NOW,
+            resolveBroadcast: async () => broadcast,
+            isAiDerivationEnabled: async () => true,
+            isOptedOut: async () => { optStarted = true; return await optGate.promise; },
+            readMessages: async () => ({ messages: threeRows(NOW, ['opt one', 'opt two', 'opt three']) }),
+        });
+        const pending = source.rows(CHANNEL);
+        await waitFor(() => optStarted, 'opt-out read pending');
+        broadcast = { ...LIVE, visibility: 'private' };
+        optGate.resolve(false);
+        assert.deepStrictEqual(await pending, [], 'privacy change during opt-out await discards result');
+        assert.strictEqual(source.size(), 0);
+        assert.ok(!JSON.stringify(source.debugState()).includes('opt one'));
+
+        const optGate2 = deferred();
+        let optStarted2 = false;
+        let consent = true;
+        const source2 = createStyleSource({
+            ttlMs: 1000,
+            now: () => NOW,
+            resolveBroadcast: async () => LIVE,
+            isAiDerivationEnabled: async () => consent,
+            isOptedOut: async () => { optStarted2 = true; return await optGate2.promise; },
+            readMessages: async () => ({ messages: threeRows(NOW, ['opt one', 'opt two', 'opt three']) }),
+        });
+        const pending2 = source2.rows(CHANNEL);
+        await waitFor(() => optStarted2, 'opt-out read2 pending');
+        consent = false;
+        optGate2.resolve(false);
+        assert.deepStrictEqual(await pending2, [], 'consent revocation during opt-out await discards result');
+        assert.strictEqual(source2.size(), 0);
+        assert.ok(!JSON.stringify(source2.debugState()).includes('opt one'));
+    });
+
+    // ── createStyleSource: cache safety (aggregates only, fresh reads) ───────
+    await check('cache: rows always read fresh; cache holds only authorized non-verbatim aggregate summary', async () => {
         let payload = ['first line', 'second line', 'third line'];
-        const h = harness({ read: async () => threeRows(NOW, payload), ttlMs: 100 });
+        const h = harness({ read: async () => threeRows(NOW, payload), ttlMs: 1000 });
         const first = await h.source.rows(CHANNEL);
         assert.deepStrictEqual(first, payload);
         assert.strictEqual(h.readCalls.length, 1);
         assert.strictEqual(h.source.size(), 1);
-        h.advance(99);
-        const cached = await h.source.rows(CHANNEL);
-        assert.deepStrictEqual(cached, payload);
-        assert.strictEqual(h.readCalls.length, 1, 'within TTL served from cache');
-        cached.push('mutated');
-        assert.deepStrictEqual(await h.source.rows(CHANNEL), payload, 'cache is not caller-mutable');
-        assert.strictEqual(h.readCalls.length, 1);
+        const state = h.source.debugState();
+        assert.deepStrictEqual(state.cache[0].summary, { count: 3, chars: 31, questions: 0, emotes: 0, longest: 11 });
+        assert.ok(!JSON.stringify(state).includes('first line'), 'summary never contains chat text');
+        assert.ok(!JSON.stringify(state).includes('alice') && !JSON.stringify(state).includes('101'), 'summary never contains usernames/ids');
+        const second = await h.source.rows(CHANNEL);
+        assert.deepStrictEqual(second, payload);
+        assert.strictEqual(h.readCalls.length, 2, 'within TTL still reads Chat fresh (no cached text served)');
+        second.push('mutated');
         payload = ['new one', 'new two', 'new three'];
-        h.advance(1);
-        const fresh = await h.source.rows(CHANNEL);
-        assert.deepStrictEqual(fresh, payload, 'expiry triggers a fresh read');
-        assert.strictEqual(h.readCalls.length, 2);
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), payload, 'fresh read wins over cached summary');
+        assert.strictEqual(h.readCalls.length, 3);
+        assert.strictEqual(h.source.debugState().cache[0].summary.count, 3);
+        assert.strictEqual(h.source.debugState().cache[0].summary.chars, 23);
+    });
+
+    await check('cache: cached call after 60s window, deletion or opt-out never returns removed/expired text', async () => {
+        // 60-second window: same rows, clock past window => [] with no cached text.
+        const fixed = threeRows(NOW, ['window secret one', 'window secret two', 'window secret three']);
+        const h = harness({ read: async () => fixed, ttlMs: 10 * 60_000 });
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), ['window secret one', 'window secret two', 'window secret three']);
+        h.advance(WINDOW + 1);
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'late/cached call after 60s never returns expired text');
+        assert.strictEqual(h.source.debugState().cache[0].summary.count, 0);
+        assert.ok(!JSON.stringify(h.source.debugState()).includes('window secret'));
+
+        // Deletion: next fresh read omits deleted row; old text never served past deletion.
+        let rows = threeRows(NOW, ['keep one', 'deleted secret', 'keep three']);
+        const h2 = harness({ read: async () => rows, ttlMs: 10 * 60_000 });
+        assert.deepStrictEqual(await h2.source.rows(CHANNEL), ['keep one', 'deleted secret', 'keep three']);
+        rows = [
+            row({ id: 1, user_id: 101, username: 'alice', message: 'keep one', timestamp: sqlTs(NOW - 3_000) }),
+            row({ id: 3, user_id: 103, username: 'carol', message: 'keep three', timestamp: sqlTs(NOW - 1_000) }),
+        ];
+        assert.deepStrictEqual(await h2.source.rows(CHANNEL), [], 'deleted row drops below 3 viewers');
+        assert.ok(!JSON.stringify(h2.source.debugState()).includes('deleted secret'));
+
+        // Expiry metadata / auto-delete appears on a row after it was cached: next call drops it.
+        let rows3 = threeRows(NOW, ['fresh one', 'fresh two', 'fresh three']);
+        const h3 = harness({ read: async () => rows3, ttlMs: 10 * 60_000 });
+        assert.deepStrictEqual(await h3.source.rows(CHANNEL), ['fresh one', 'fresh two', 'fresh three']);
+        rows3 = rows3.map((r, i) => (i === 1 ? { ...r, auto_delete_at: sqlTs(NOW - 1) } : r));
+        assert.deepStrictEqual(await h3.source.rows(CHANNEL), [], 'row expired after cache is not returned');
+
+        // Opt-out predicate revokes a viewer after cache was stored: next call excludes their text.
+        let optedOut = new Set();
+        let rows4 = threeRows(NOW, ['optout keep one', 'optout secret two', 'optout keep three']);
+        const h4 = harness({
+            read: async () => rows4,
+            ttlMs: 10 * 60_000,
+            opts: { isOptedOut: async (viewerKey) => optedOut.has(viewerKey) },
+        });
+        assert.deepStrictEqual(await h4.source.rows(CHANNEL), ['optout keep one', 'optout secret two', 'optout keep three']);
+        optedOut = new Set(['u:102']);
+        assert.deepStrictEqual(await h4.source.rows(CHANNEL), [], 'opted-out viewer dropped from threshold');
+        assert.ok(!JSON.stringify(h4.source.debugState()).includes('optout secret'));
+    });
+
+    await check('cache: late read uses completion/current now and never returns expired text', async () => {
+        const gate = deferred();
+        const h = harness({ read: async () => await gate.promise, ttlMs: 120_000 });
+        const pending = h.source.rows(CHANNEL);
+        await waitFor(() => h.readCalls.length === 1, 'slow read to start');
+        h.advance(WINDOW + 10_000);
+        gate.resolve({ messages: threeRows(NOW, ['late one', 'late two', 'late three']) });
+        assert.deepStrictEqual(await pending, [], 'rows outside completion window are not returned');
+        assert.strictEqual(h.source.debugState().cache[0] ? h.source.debugState().cache[0].summary.count : 0, 0);
+        assert.ok(!JSON.stringify(h.source.debugState()).includes('late one'));
     });
 
     await check('cache: cold error/null/non-array/throw return [] and cache nothing', async () => {
@@ -666,58 +1082,53 @@ async function main() {
     });
 
     await check('cache: error after good cache returns [] (never stale-while-error) and drops entry', async () => {
-        const h = harness({ ttlMs: 50 });
+        const h = harness({ ttlMs: 1000 });
         assert.deepStrictEqual(await h.source.rows(CHANNEL), ['first line', 'second line', 'third line']);
         assert.strictEqual(h.source.size(), 1);
         h.setRead(async () => { throw new Error('chat down'); });
-        h.advance(50);
-        assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'expired + throw returns [] not stale rows');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'throw after good cache returns [] not stale rows');
         assert.strictEqual(h.source.size(), 0, 'failed refresh drops the old entry');
         h.setRead(async () => null);
-        h.advance(50);
         assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'null after outage returns []');
         assert.strictEqual(h.source.size(), 0);
         h.setRead(async () => ({ messages: { bad: true } }));
-        h.advance(50);
         assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'non-array after outage returns []');
         assert.strictEqual(h.source.size(), 0);
         h.setRead(async () => threeRows(NOW, ['back one', 'back two', 'back three']));
-        h.advance(50);
         assert.deepStrictEqual(await h.source.rows(CHANNEL), ['back one', 'back two', 'back three']);
         assert.strictEqual(h.source.size(), 1);
     });
 
-    await check('cache: error while a fresh-but-too-small entry must refresh returns [] and drops it', async () => {
+    await check('cache: error on larger request after smaller summary returns [] and drops it', async () => {
         const h = harness({ ttlMs: 1000, read: async () => threeRows(NOW, ['one', 'two', 'three']) });
         assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 10 }), ['one', 'two', 'three']);
         assert.strictEqual(h.readCalls.length, 1);
         h.setRead(async () => { throw new Error('down'); });
-        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 60 }), [], 'failed larger read does not return smaller stale rows');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 60 }), [], 'failed larger read returns []');
         assert.strictEqual(h.source.size(), 0);
         h.setRead(async () => threeRows(NOW, ['fresh one', 'fresh two', 'fresh three']));
         assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 60 }), ['fresh one', 'fresh two', 'fresh three']);
         assert.strictEqual(h.readCalls.length, 3);
     });
 
-    await check('cache: empty successful read resets/stores [] and is cached until TTL', async () => {
+    await check('cache: empty successful read stores aggregate summary only and next call reads fresh', async () => {
         let result = threeRows(NOW, ['old one', 'old two', 'old three']);
         const h = harness({ read: async () => result, ttlMs: 100 });
         assert.deepStrictEqual(await h.source.rows(CHANNEL), ['old one', 'old two', 'old three']);
         result = [];
-        h.advance(100);
-        assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'empty success resets cache');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), [], 'empty fresh read returns []');
         assert.strictEqual(h.source.size(), 1);
+        assert.strictEqual(h.source.debugState().cache[0].summary.count, 0);
         assert.deepStrictEqual(await h.source.rows(CHANNEL), []);
-        assert.strictEqual(h.readCalls.length, 2, 'empty result is cached within TTL');
+        assert.strictEqual(h.readCalls.length, 3, 'empty summary is not served as a cached read');
         result = threeRows(NOW, ['fresh one', 'fresh two', 'fresh three']);
-        h.advance(100);
         assert.deepStrictEqual(await h.source.rows(CHANNEL), ['fresh one', 'fresh two', 'fresh three']);
-        assert.strictEqual(h.readCalls.length, 3);
+        assert.strictEqual(h.readCalls.length, 4);
         const coldEmpty = harness({ read: async () => [] });
         assert.deepStrictEqual(await coldEmpty.source.rows(CHANNEL), []);
         assert.strictEqual(coldEmpty.source.size(), 1);
         assert.deepStrictEqual(await coldEmpty.source.rows(CHANNEL), []);
-        assert.strictEqual(coldEmpty.readCalls.length, 1, 'cold empty success is cached');
+        assert.strictEqual(coldEmpty.readCalls.length, 2, 'cold empty still asks Chat fresh');
     });
 
     await check('cache: in-flight invalidate discards late result, stores nothing, next call re-reads', async () => {
@@ -758,10 +1169,10 @@ async function main() {
             now: () => NOW,
             resolveBroadcast: async (id) => broadcasts[id],
             isAiDerivationEnabled: async () => true,
-            readMessages: async (query, context) => {
-                if (!gated) return { messages: threeRowsFor(context.channelUserId, query.stream_id, NOW, ['a', 'b', 'c']) };
+            readMessages: async (query, context2) => {
+                if (!gated) return { messages: threeRowsFor(context2.channelUserId, query.stream_id, NOW, ['a', 'b', 'c']) };
                 const gate = deferred();
-                gates.set(context.channelUserId, gate);
+                gates.set(context2.channelUserId, gate);
                 return await gate.promise;
             },
         });
@@ -797,11 +1208,15 @@ async function main() {
         gates[1].resolve({ messages: threeRows(NOW, ['new one', 'new two', 'new three']) });
         assert.deepStrictEqual(await newer, ['new one', 'new two', 'new three']);
         assert.strictEqual(h.source.size(), 1);
-        gates[0].resolve({ messages: threeRows(NOW, ['old one', 'old two', 'old three']) });
+        const newerChars = h.source.debugState().cache[0].summary.chars;
+        gates[0].resolve({ messages: threeRows(NOW, ['old long one', 'old long two', 'old long three']) });
         assert.deepStrictEqual(await older, [], 'late older read returns []');
         assert.strictEqual(h.source.size(), 1);
-        assert.deepStrictEqual(await h.source.rows(CHANNEL), ['new one', 'new two', 'new three'], 'cache still holds newer result');
-        assert.strictEqual(h.readCalls.length, 2);
+        assert.strictEqual(h.source.debugState().cache[0].summary.chars, newerChars, 'newer summary preserved');
+        assert.ok(!JSON.stringify(h.source.debugState()).includes('old long'));
+        h.setRead(async () => threeRows(NOW, ['fresh now one', 'fresh now two', 'fresh now three']));
+        assert.deepStrictEqual(await h.source.rows(CHANNEL), ['fresh now one', 'fresh now two', 'fresh now three']);
+        assert.strictEqual(h.readCalls.length, 3);
     });
 
     await check('cache: older read finishing first while newer is pending is discarded and does not store', async () => {
@@ -823,10 +1238,10 @@ async function main() {
         assert.strictEqual(h.source.size(), 0, 'older response does not populate cache while newer is pending');
         gates[1].resolve({ messages: threeRows(NOW, ['new one', 'new two', 'new three']) });
         assert.deepStrictEqual(await newer, ['new one', 'new two', 'new three']);
-        assert.deepStrictEqual(await h.source.rows(CHANNEL), ['new one', 'new two', 'new three']);
+        assert.strictEqual(h.source.debugState().cache[0].summary.chars, 23);
     });
 
-    await check('cache: timestamp is fetch start so a slow read expires on schedule, not at completion', async () => {
+    await check('cache: timestamp is fetch start so a slow read summary expires on schedule', async () => {
         const gate = deferred();
         const h = harness({
             read: async () => await gate.promise,
@@ -837,16 +1252,14 @@ async function main() {
         h.advance(60);
         gate.resolve({ messages: threeRows(NOW, ['slow one', 'slow two', 'slow three']) });
         assert.deepStrictEqual(await pending, ['slow one', 'slow two', 'slow three']);
-        h.setClock(NOW + 99);
-        assert.deepStrictEqual(await h.source.rows(CHANNEL), ['slow one', 'slow two', 'slow three']);
-        assert.strictEqual(h.readCalls.length, 1, 'still fresh 99ms after fetch start');
+        assert.strictEqual(h.source.size(), 1, 'summary stored before fetch-start TTL');
         h.setRead(async () => threeRows(NOW, ['newer one', 'newer two', 'newer three']));
-        h.setClock(NOW + 100);
+        h.advance(40);
         assert.deepStrictEqual(await h.source.rows(CHANNEL), ['newer one', 'newer two', 'newer three']);
-        assert.strictEqual(h.readCalls.length, 2, 'expired 100ms after fetch start, not 40ms after completion');
+        assert.strictEqual(h.readCalls.length, 2, 'expired summary is replaced by a fresh read');
     });
 
-    await check('cache: read completing at/after TTL is not stored as fresh and next call re-reads', async () => {
+    await check('cache: read completing at/after TTL is not stored and next call re-reads', async () => {
         const gate = deferred();
         const h = harness({ read: async () => await gate.promise, ttlMs: 100 });
         const pending = h.source.rows(CHANNEL);
@@ -854,54 +1267,66 @@ async function main() {
         h.advance(100);
         gate.resolve({ messages: threeRows(NOW, ['late one', 'late two', 'late three']) });
         assert.deepStrictEqual(await pending, ['late one', 'late two', 'late three']);
-        assert.strictEqual(h.source.size(), 0, 'already-expired result not cached');
+        assert.strictEqual(h.source.size(), 0, 'already-expired summary not cached');
         h.setRead(async () => threeRows(NOW, ['fresh one', 'fresh two', 'fresh three']));
         assert.deepStrictEqual(await h.source.rows(CHANNEL), ['fresh one', 'fresh two', 'fresh three']);
         assert.strictEqual(h.readCalls.length, 2);
     });
 
-    await check('cache: maxChannels LRU stays bounded and drops the least recently used', async () => {
+    await check('source: maxRows override is bounded, threshold-safe and queries Chat limits 40..500', async () => {
+        const h = harness({ ttlMs: 10_000 });
+        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 10 }), ['first line', 'second line', 'third line']);
+        assert.strictEqual(h.readCalls[0].query.limit, 40, 'Chat limit floor is 40');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 2 }), [], 'maxRows below 3 viewers returns []');
+        assert.strictEqual(h.readCalls.length, 1, 'maxRows below threshold does not read Chat');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 1 }), [], 'maxRows 1 returns []');
+        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 60 }), ['first line', 'second line', 'third line']);
+        assert.strictEqual(h.readCalls[1].query.limit, 60, 'maxRows override reads with its limit');
+        await h.source.rows(CHANNEL, { maxRows: 1000 });
+        assert.strictEqual(h.readCalls[2].query.limit, 500, 'Chat limit ceiling is 500');
+        const heavy = [
+            row({ id: 1, user_id: 101, message: 'b1', timestamp: sqlTs(NOW - 10_000) }),
+            row({ id: 2, user_id: 102, message: 'c1', timestamp: sqlTs(NOW - 9_000) }),
+            ...Array.from({ length: 10 }, (_, i) => row({ id: 10 + i, user_id: 103, message: `a${i + 1}`, timestamp: sqlTs(NOW - 8_000 + i * 500) })),
+        ];
+        const h2 = harness({ read: async () => heavy, ttlMs: 1000 });
+        assert.deepStrictEqual(await h2.source.rows(CHANNEL, { maxRows: 4 }), ['b1', 'c1', 'a9', 'a10']);
+    });
+
+    await check('cache: per-channel LRU eviction bounds cache/tracking; evicted channel re-reads cleanly', async () => {
         const broadcasts = (id) => ({ id: 700 + id, user_id: id, is_live: 1 });
         const calls = [];
         const source = createStyleSource({
-            maxChannels: 2,
+            maxChannels: 3,
             ttlMs: 10_000,
             now: () => NOW,
             resolveBroadcast: async (id) => broadcasts(id),
             isAiDerivationEnabled: async () => true,
-            readMessages: async (query, context) => {
-                calls.push(context.channelUserId);
-                return { messages: threeRowsFor(context.channelUserId, query.stream_id, NOW, [`c${context.channelUserId} a`, `c${context.channelUserId} b`, `c${context.channelUserId} c`]) };
+            readMessages: async (query, context2) => {
+                calls.push(context2.channelUserId);
+                return { messages: threeRowsFor(context2.channelUserId, query.stream_id, NOW, [`c${context2.channelUserId} a`, `c${context2.channelUserId} b`, `c${context2.channelUserId} c`]) };
             },
         });
-        assert.deepStrictEqual(await source.rows(1), ['c1 a', 'c1 b', 'c1 c']);
-        assert.deepStrictEqual(await source.rows(2), ['c2 a', 'c2 b', 'c2 c']);
-        assert.strictEqual(source.size(), 2);
-        assert.deepStrictEqual(await source.rows(1), ['c1 a', 'c1 b', 'c1 c']);
-        assert.deepStrictEqual(await source.rows(3), ['c3 a', 'c3 b', 'c3 c']);
-        assert.strictEqual(source.size(), 2, 'cache stays bounded');
-        assert.deepStrictEqual(calls, [1, 2, 3]);
-        assert.deepStrictEqual(await source.rows(1), ['c1 a', 'c1 b', 'c1 c'], 'recently used channel 1 survived');
-        assert.deepStrictEqual(calls, [1, 2, 3], 'channel 1 was a cache hit');
-        assert.deepStrictEqual(await source.rows(2), ['c2 a', 'c2 b', 'c2 c'], 'evicted channel 2 re-reads');
-        assert.deepStrictEqual(calls, [1, 2, 3, 2]);
-        assert.strictEqual(source.size(), 2);
+        for (let id = 1; id <= 12; id++) {
+            assert.deepStrictEqual(await source.rows(id), [`c${id} a`, `c${id} b`, `c${id} c`]);
+            assert.ok(source.size() <= 3, 'cache stays <= maxChannels');
+            const state = source.debugState();
+            assert.ok(state.tracking.latestSequence <= 3, 'latestSequence bound');
+            assert.ok(state.tracking.lastStreamByChannel <= 3, 'lastStream bound');
+            assert.ok(state.tracking.channelVersions <= 3, 'channel versions bound');
+        }
+        assert.deepStrictEqual(calls, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'every read is fresh');
+        assert.strictEqual(source.debugState().tracking.latestSequence, 0, 'completed reads clean sequence tokens');
+        const cacheIds = source.debugState().cache.map((entry) => entry.channelId);
+        assert.deepStrictEqual(cacheIds, [10, 11, 12], 'LRU keeps the most recent channels');
+        assert.deepStrictEqual(await source.rows(1), ['c1 a', 'c1 b', 'c1 c'], 'evicted channel re-reads cleanly');
+        assert.strictEqual(calls[calls.length - 1], 1);
+        const after = source.debugState();
+        assert.ok(after.cache.length <= 3 && after.tracking.lastStreamByChannel <= 3 && after.tracking.latestSequence <= 3);
+        assert.deepStrictEqual(after.cache.map((entry) => entry.channelId), [11, 12, 1]);
     });
 
-    await check('cache: maxRows override trims cache, larger request re-reads, limits bound 40..500', async () => {
-        const h = harness({ ttlMs: 10_000 });
-        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 10 }), ['first line', 'second line', 'third line']);
-        assert.strictEqual(h.readCalls[0].query.limit, 40, 'Chat limit floor is 40');
-        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 1 }), ['third line'], 'smaller override slices cache');
-        assert.strictEqual(h.readCalls.length, 1);
-        assert.deepStrictEqual(await h.source.rows(CHANNEL, { maxRows: 60 }), ['first line', 'second line', 'third line']);
-        assert.strictEqual(h.readCalls[1].query.limit, 60, 'larger override re-reads with its limit');
-        h.source.invalidate(CHANNEL);
-        await h.source.rows(CHANNEL, { maxRows: 1000 });
-        assert.strictEqual(h.readCalls[2].query.limit, 500, 'Chat limit ceiling is 500');
-    });
-
-    await check('cache: invalidate/clear/size and botNames variant isolation still work', async () => {
+    await check('cache: invalidate/clear/size/botNames variant isolation still work', async () => {
         const botRows = [
             ...threeRows(),
             row({ id: 300, user_id: 104, username: 'BotOne', message: 'bot one says', timestamp: sqlTs(NOW - 900) }),
@@ -914,26 +1339,20 @@ async function main() {
             'first line', 'second line', 'third line', 'bot one says', 'bot two says',
         ], 'base cache not filtered by earlier botNames call');
         assert.strictEqual(h.readCalls.length, 2);
-        assert.deepStrictEqual(await h.source.rows(CHANNEL), [
-            'first line', 'second line', 'third line', 'bot one says', 'bot two says',
-        ]);
-        assert.strictEqual(h.readCalls.length, 2, 'base cache reused');
         assert.deepStrictEqual(await h.source.rows(CHANNEL, { botNames: ['botone'] }),
             ['first line', 'second line', 'third line', 'bot two says']);
-        assert.strictEqual(h.readCalls.length, 2, 'botNames cache key is canonical (case/order insensitive)');
+        assert.strictEqual(h.source.debugState().cache.length, 2, 'botNames variants keyed canonical (case insensitive)');
         assert.deepStrictEqual(await h.source.rows(CHANNEL, { botNames: ['BOTTWO', 'BotOne'] }),
             ['first line', 'second line', 'third line']);
-        assert.strictEqual(h.readCalls.length, 3);
         assert.deepStrictEqual(await h.source.rows(CHANNEL, { botNames: [] }), [
             'first line', 'second line', 'third line', 'bot one says', 'bot two says',
         ]);
-        assert.strictEqual(h.readCalls.length, 3, 'empty botNames uses base cache');
         h.source.invalidate(CHANNEL);
         assert.strictEqual(h.source.size(), 0, 'invalidate clears every botNames variant for the channel');
 
         const multi = harness({
             broadcast: async (id) => ({ id: 700 + id, user_id: id, is_live: 1 }),
-            read: async (query, context) => ({ messages: threeRowsFor(context.channelUserId, query.stream_id, NOW, [`u${context.channelUserId} 1`, `u${context.channelUserId} 2`, `u${context.channelUserId} 3`]) }),
+            read: async (query, context2) => ({ messages: threeRowsFor(context2.channelUserId, query.stream_id, NOW, [`u${context2.channelUserId} 1`, `u${context2.channelUserId} 2`, `u${context2.channelUserId} 3`]) }),
         });
         await multi.source.rows(42);
         await multi.source.rows(43);
@@ -954,6 +1373,62 @@ async function main() {
         assert.strictEqual(multi.readCalls.length, afterClear + 1, 'cleared channel is read again');
     });
 
+    // ── finding 4: per-channel cancellation context ───────────────────────────
+    await check('source: unrelated channel invalidate does not cancel active channel valid read; target does', async () => {
+        const gates = new Map();
+        const broadcasts = { 42: { id: 700, user_id: 42, is_live: 1 }, 43: { id: 701, user_id: 43, is_live: 1 } };
+        const source = createStyleSource({
+            ttlMs: 1000,
+            now: () => NOW,
+            resolveBroadcast: async (id) => broadcasts[id],
+            isAiDerivationEnabled: async () => true,
+            readMessages: async (query, context2) => {
+                const gate = deferred();
+                gates.set(context2.channelUserId, gate);
+                return await gate.promise;
+            },
+        });
+        const p42 = source.rows(42);
+        await waitFor(() => gates.has(42), 'channel 42 read pending');
+        source.invalidate(43); // unrelated offline/errored channel
+        gates.get(42).resolve({ messages: threeRowsFor(42, 700, NOW, ['ok42 one', 'ok42 two', 'ok42 three']) });
+        assert.deepStrictEqual(await p42, ['ok42 one', 'ok42 two', 'ok42 three'],
+            'unrelated channel invalidate does not cancel valid in-flight read');
+        assert.strictEqual(source.size(), 1, 'valid read summary stored');
+
+        gates.clear();
+        const p43 = source.rows(43);
+        await waitFor(() => gates.has(43), 'channel 43 read pending');
+        source.invalidate(43);
+        gates.get(43).resolve({ messages: threeRowsFor(43, 701, NOW, ['target one', 'target two', 'target three']) });
+        assert.deepStrictEqual(await p43, [], 'target channel invalidate cancels its in-flight read');
+        assert.strictEqual(source.debugState().tracking.latestSequence, 0);
+        assert.ok(!JSON.stringify(source.debugState()).includes('target one'));
+    });
+
+    await check('cache: disallowed raw row text never appears in cached state (aggregate-only cache)', async () => {
+        const raw = [
+            ...threeRows(NOW, ['keep one', 'keep two', 'keep three']),
+            row({ id: 400, user_id: 101, message: 'keep one again', timestamp: sqlTs(NOW - 500) }),
+            row({ id: 401, user_id: CHANNEL, message: 'OWNER SECRET', timestamp: sqlTs(NOW - 400) }),
+            row({ id: 402, user_id: 301, source_platform: 'ai', message: 'AI SECRET', timestamp: sqlTs(NOW - 300) }),
+            row({ id: 403, user_id: 302, message: 'DONATION SECRET', message_type: 'donation', timestamp: sqlTs(NOW - 200) }),
+            row({ id: 404, user_id: 303, is_filtered: 1, message: 'FILTERED SECRET', timestamp: sqlTs(NOW - 100) }),
+            row({ id: 405, user_id: 304, metadata: '{"opted_out":true}', message: 'OPTOUT SECRET', timestamp: sqlTs(NOW - 50) }),
+        ];
+        const h = harness({ read: async () => raw, ttlMs: 1000 });
+        const first = await h.source.rows(CHANNEL);
+        assert.deepStrictEqual(first, ['keep one', 'keep two', 'keep three', 'keep one again']);
+        const state = JSON.stringify(h.source.debugState());
+        for (const secret of ['keep one', 'OWNER SECRET', 'AI SECRET', 'DONATION SECRET', 'FILTERED SECRET', 'OPTOUT SECRET']) {
+            assert.ok(!state.includes(secret), `cache state has no verbatim/disallowed text: ${secret}`);
+        }
+        const second = await h.source.rows(CHANNEL);
+        assert.deepStrictEqual(second, first);
+        assert.strictEqual(h.readCalls.length, 2, 'fresh Chat read each call');
+        assert.ok(second.every((line) => typeof line === 'string' && !/SECRET|OWNER|AI |DONATION|FILTERED|OPTOUT/.test(line)));
+    });
+
     await check('source: invalid channel ids return [] without touching broadcast or Chat', async () => {
         const h = harness();
         for (const id of [undefined, null, 0, -5, '', 'abc', 1.5, true]) {
@@ -962,25 +1437,6 @@ async function main() {
         assert.strictEqual(h.broadcastCalls.length, 0);
         assert.strictEqual(h.readCalls.length, 0);
         assert.strictEqual(h.source.size(), 0);
-    });
-
-    await check('cache: disallowed raw row text never appears in cached output after a hit', async () => {
-        const raw = [
-            ...threeRows(NOW, ['keep one', 'keep two', 'keep three']),
-            row({ id: 400, user_id: 101, message: 'keep one again', timestamp: sqlTs(NOW - 500) }),
-            row({ id: 401, user_id: CHANNEL, message: 'OWNER SECRET', timestamp: sqlTs(NOW - 400) }),
-            row({ id: 402, user_id: 301, source_platform: 'ai', message: 'AI SECRET', timestamp: sqlTs(NOW - 300) }),
-            row({ id: 403, user_id: 302, message: 'DONATION SECRET', message_type: 'donation', timestamp: sqlTs(NOW - 200) }),
-            row({ id: 404, user_id: 303, hidden: true, message: 'HIDDEN SECRET', timestamp: sqlTs(NOW - 100) }),
-            row({ id: 405, user_id: 304, opted_out: true, message: 'OPTOUT SECRET', timestamp: sqlTs(NOW - 50) }),
-        ];
-        const h = harness({ read: async () => raw, ttlMs: 1000 });
-        const first = await h.source.rows(CHANNEL);
-        assert.deepStrictEqual(first, ['keep one', 'keep two', 'keep three', 'keep one again']);
-        const second = await h.source.rows(CHANNEL);
-        assert.deepStrictEqual(second, first);
-        assert.strictEqual(h.readCalls.length, 1, 'second read came from normalized cache');
-        assert.ok(second.every((line) => typeof line === 'string' && !/SECRET|OWNER|AI |DONATION|HIDDEN|OPTOUT/.test(line)));
     });
 
     if (failures.length) {
