@@ -802,24 +802,28 @@ class AiViewersEngineV3 {
                 if (botTargets >= Math.max(0, maxBot) && (s.bot_to_bot_ratio || 0) < 0.79) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: 'bot-to-bot ratio' }); continue; }
                 botTargets++;
             }
-            // Threads
-            let threadId = null;
+            // Threads and the recent-lines memory are side effects of admission, not of
+            // planning: they happen below, only for lines the scheduler actually accepted —
+            // a novelty-rejected line must neither open a thread nor suppress later lines.
+            lastBot = bot.username;
+            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId: null, threadSpec: raw.thread || null, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
+        }
+        const accepted = out.length ? w.scheduler.enqueue(out) : [];
+        for (const item of accepted) {
+            const n = norm(item.text);
+            w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
             try {
-                if (raw.thread === 'new') {
-                    const kind = target === 'bot' ? 'bot_bot' : target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
+                if (item.threadSpec === 'new') {
+                    const kind = item.target === 'bot' ? 'bot_bot' : item.target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
                     const open = await db.getOpenAiViewerThreads(w.userId, 10);
                     if (open.length < (s.max_open_threads || 3)) {
-                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [bot.username, raw.reply_to].filter(Boolean), topic: raw.topic ? clip(raw.topic, 80) : null, awaiting: target === 'bot' ? raw.reply_to : null });
-                        threadId = t && t.id;
+                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [item.bot, item.replyTo].filter(Boolean), topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.target === 'bot' ? item.replyTo : null });
+                        item.threadId = t && t.id;
                     }
-                } else if (raw.thread && /^\d+$/.test(String(raw.thread))) threadId = parseInt(raw.thread, 10);
-            } catch { threadId = null; }
-            lastBot = bot.username;
-            w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
-            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
+                } else if (item.threadSpec && /^\d+$/.test(String(item.threadSpec))) item.threadId = parseInt(item.threadSpec, 10);
+            } catch { item.threadId = null; }
         }
-        if (out.length) w.scheduler.enqueue(out);
-        return out.length;
+        return accepted.length;
     }
 
     async _post(w, line) {

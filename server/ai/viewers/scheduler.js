@@ -25,28 +25,45 @@ class Scheduler {
 
     settings() { return this.worker.settings || {}; }
 
-    /** Queue planned lines (from a director pass). */
+    /** Queue planned lines (from a director pass). Returns the queued items accepted. */
     enqueue(lines, { basePrio = 1 } = {}) {
         const now = Date.now();
+        let accepted = [];
         for (const l of lines) {
-            // A direct answer to the streamer always goes out (novelty still notes it, so no bot
-            // echoes the answer back); every other planned line must pass the novelty check.
-            if (l.target !== 'streamer') {
+            // Only a verified direct answer to the streamer (replyToId grounded in a real
+            // streamer message) is exempt from the novelty check; the target label alone
+            // proves nothing, so ungrounded streamer-labelled lines check like any other.
+            // Exempt lines are still noted pending, so no bot echoes the answer back.
+            const verifiedStreamer = l.target === 'streamer' && l.replyToId != null && l.replyToId !== '';
+            if (!verifiedStreamer) {
                 const verdict = this.novelty.check(l.text, { bot: l.bot, target: l.target });
                 if (!verdict.ok) { this.deps.dropped && this.deps.dropped(l, verdict.reason); continue; }
             }
-            this.novelty.note(l.text, l.bot);
+            const noveltyId = this.novelty.notePending(l.text, l.bot);
             const jitter = rint(0, 2500);
-            const prio = l.target === 'streamer' ? 3 : basePrio;
-            this.queue.push({ ...l, prio, postAt: now + (prio === 3 ? Math.min(l.delay_ms || 0, 4000) : (l.delay_ms || 0)) + jitter });
+            const prio = verifiedStreamer ? 3 : basePrio;
+            const item = { ...l, prio, noveltyId, postAt: now + (prio === 3 ? Math.min(l.delay_ms || 0, 4000) : (l.delay_ms || 0)) + jitter };
+            this.queue.push(item);
+            accepted.push(item);
         }
         // Keep the queue bounded: newest plans win over stale unposted ambient chatter.
-        if (this.queue.length > 12) this.queue = this.queue.sort((a, b) => b.prio - a.prio || a.postAt - b.postAt).slice(0, 12);
+        // Evicted lines abandon their pending novelty record — never posted, never suppressing.
+        if (this.queue.length > 12) {
+            const kept = this.queue.sort((a, b) => b.prio - a.prio || a.postAt - b.postAt).slice(0, 12);
+            for (const q of this.queue) if (!kept.includes(q)) this.novelty.abandonPending(q.noveltyId);
+            this.queue = kept;
+            accepted = accepted.filter((q) => kept.includes(q));
+        }
         this._arm();
+        return accepted;
     }
 
     /** Drop everything not yet posted (config change / pause / stop). */
-    clear() { this.queue = []; if (this.timer) { clearTimeout(this.timer); this.timer = null; } }
+    clear() {
+        for (const q of this.queue) this.novelty.abandonPending(q.noveltyId);
+        this.queue = [];
+        if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    }
 
     stop() { this.stopped = true; this.clear(); }
 
@@ -92,11 +109,14 @@ class Scheduler {
         if (!pick) {
             // Everything due is blocked by the ratio/alternation rules — drop stale bot↔bot chatter.
             const stale = due.find(q => q.target === 'bot' && q.prio < 3);
-            if (stale) { this.queue = this.queue.filter(q => q !== stale); this.deps.dropped && this.deps.dropped(stale, 'bot-to-bot share cap'); }
+            if (stale) { this.queue = this.queue.filter(q => q !== stale); this.novelty.abandonPending(stale.noveltyId); this.deps.dropped && this.deps.dropped(stale, 'bot-to-bot share cap'); }
             return this._arm(3000);
         }
         this.queue = this.queue.filter(q => q !== pick);
-        try { this.deps.post(pick); } catch (e) { console.warn('[AI-Viewers] post failed:', e.message); }
+        // Novelty side effects land only now, on actual admission: a successful post confirms
+        // the pending record into posted history; a failed post abandons it.
+        try { this.deps.post(pick); this.novelty.confirmPosted(pick.noveltyId); }
+        catch (e) { console.warn('[AI-Viewers] post failed:', e.message); this.novelty.abandonPending(pick.noveltyId); }
         this.lastPostAt = Date.now();
         this.lastBot = pick.bot;
         this.recent.push({ at: this.lastPostAt, target: pick.target, bot: pick.bot });

@@ -76,16 +76,60 @@ const nov = () => createNovelty({ now: () => now });
         { bot: 'bot-b', text: 'that final boss was brutal honestly', target: 'ambient' },
         { bot: 'bot-c', text: 'exactly', target: 'bot' },
         { bot: 'bot-b', text: 'rip the pacifist run', target: 'ambient' },
+        // A streamer-labelled repeat with no grounded replyToId is ungrounded: it checks like any other line.
         { bot: 'bot-a', text: 'that final boss was brutal', target: 'streamer' },
+        // A verified direct answer (replyToId from a real streamer message) is exempt.
+        { bot: 'bot-a', text: 'that final boss was brutal', target: 'streamer', replyToId: 4242 },
     ]);
     for (const q of s.queue) q.postAt = 0;
     s.lastPostAt = 0;
     s._drain();
     assert.equal(posted.length, 1, 'one line posts per drain');
-    assert.equal(posted[0].target, 'streamer', 'the streamer answer posts first (priority) and is never novelty-dropped');
+    assert.equal(posted[0].target, 'streamer', 'the verified streamer answer posts first (priority) and is never novelty-dropped');
     assert.ok(dropped.some(([t, why]) => why === 'repeat-phrase' && t.includes('honestly')), 'repeat reported as dropped');
     assert.ok(dropped.some(([t, why]) => why === 'agree-reply' && t === 'exactly'), 'agreement reported as dropped');
-    assert.ok(!dropped.some(([, , target]) => target === 'streamer'), 'no streamer answer is dropped');
+    assert.ok(dropped.some(([t, why, target]) => target === 'streamer' && why === 'repeat-phrase'), 'ungrounded streamer-labelled repeat is checked and dropped');
+    s.stop();
+}
+// Non-Latin lines are not empty: Japanese, Hebrew and Arabic pass the filter, as does an emoji-only line.
+{
+    const n = nov();
+    assert.equal(n.check('これは新しいボスの攻略情報です', { bot: 'bot-a' }).ok, true, 'Japanese line passes');
+    assert.equal(n.check('זהו קו בעברית עם תוכן אמיתי', { bot: 'bot-a' }).ok, true, 'Hebrew line passes');
+    assert.equal(n.check('هذا سطر عربي حقيقي بمحتوى', { bot: 'bot-a' }).ok, true, 'Arabic line passes');
+    assert.equal(n.check('🔥🔥', { bot: 'bot-a' }).ok, true, 'emoji-only line passes');
+    assert.equal(n.check('   ', { bot: 'bot-a' }).reason, 'empty', 'a truly empty line still rejects');
+    n.note('これは新しいボスの攻略情報です', 'bot-a');
+    assert.equal(n.check('これは新しいボスの攻略情報です', { bot: 'bot-b' }).reason, 'repeat-phrase', 'identical Japanese line is a repeat');
+}
+// Pending vs posted: pending lines count for checks but record no side effects until admitted.
+{
+    const n = nov();
+    const id = n.notePending('the harbor dungeon gate is open', 'bot-a');
+    assert.equal(n.check('the harbor dungeon gate is open', { bot: 'bot-b' }).reason, 'repeat-phrase', 'pending line counts against its own batch');
+    assert.equal(n.check('another dungeon question here', { bot: 'bot-b' }).ok, true, 'pending line fatigues no topic yet');
+    assert.equal(n.abandonPending(id), true);
+    assert.equal(n.check('the harbor dungeon gate is open', { bot: 'bot-b' }).ok, true, 'abandoned pending line suppresses nobody');
+    const id2 = n.notePending('the harbor dungeon gate is open', 'bot-a');
+    const id3 = n.notePending('that dungeon skip was clean', 'bot-b');
+    assert.equal(n.check('another dungeon question here', { bot: 'bot-c' }).ok, true, 'two pending topic uses still do not ban');
+    assert.equal(n.confirmPosted(id2), true);
+    assert.equal(n.confirmPosted(id3), true);
+    assert.equal(n.check('another dungeon question here', { bot: 'bot-c' }).reason, 'topic-fatigue', 'admitted lines fatigue topics');
+}
+// Scheduler drop paths abandon pending records: cleared/evicted lines suppress nobody later.
+{
+    const posted = [];
+    const s = new Scheduler({ streamId: 1, settings: {} }, { post: (l) => posted.push(l), dropped: () => {} });
+    s.enqueue([{ bot: 'bot-a', text: 'the cryptic harbor chant echoes', target: 'ambient' }]);
+    s.clear();
+    assert.equal(s.novelty.check('the cryptic harbor chant echoes', { bot: 'bot-b' }).ok, true, 'cleared line is not remembered');
+    s.enqueue([{ bot: 'bot-a', text: 'the cryptic harbor chant echoes', target: 'ambient' }]);
+    for (const q of s.queue) q.postAt = 0;
+    s.lastPostAt = 0;
+    s._drain();
+    assert.equal(posted.length, 1, 'the re-planned line posts normally');
+    assert.equal(s.novelty.check('the cryptic harbor chant echoes', { bot: 'bot-b' }).reason, 'repeat-phrase', 'posted line is remembered');
     s.stop();
 }
 
