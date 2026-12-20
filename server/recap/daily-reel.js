@@ -52,34 +52,34 @@ function buildDailyReel(recaps, day) {
             if (c.is_public === false || c.is_public === 0 || c.visibility === 'private') continue;
             const rawDuration = Number(c.duration_seconds != null ? c.duration_seconds : c.duration);
             if (!Number.isFinite(rawDuration) || rawDuration <= 0) continue;
-            const durationMs = Math.round(rawDuration * 1000);
-            if (durationMs <= 0 || durationMs > MAX_SECONDS * 1000) continue;
+            const durationUs = Math.round(rawDuration * 1000000);
+            if (durationUs <= 0 || durationUs > MAX_SECONDS * 1000000) continue;
             candidates.push({
                 clip_id: c.id,
                 stream_id: streamId,
                 stream_title: String(stream.title || 'Untitled stream').slice(0, 200),
                 title: String(c.title || 'Clip').slice(0, 200),
                 thumbnail_url: c.thumbnail_url || null,
-                duration_seconds: durationMs / 1000,
+                duration_seconds: durationUs / 1000000,
                 view_count: Math.max(0, Math.round(Number(c.view_count) || 0)),
                 started_at: stream.started_at || null,
                 _when: when,
                 _source: sourceTimeOf(c),
-                _ms: durationMs,
+                _ms: durationUs,
             });
         }
     }
     // Best clips first for selection; ties stay stable by stream time, source time then clip id.
     candidates.sort((a, b) => b.view_count - a.view_count || a._when - b._when || a._source - b._source || String(a.clip_id).localeCompare(String(b.clip_id)));
     const picked = [], seen = new Set();
-    let totalMs = 0;
+    let totalUs = 0;
     for (const c of candidates) {
         if (picked.length >= MAX_CLIPS) break;
         const key = String(c.clip_id);
         if (seen.has(key)) continue;
-        if (totalMs + c._ms > MAX_SECONDS * 1000) continue;
+        if (totalUs + c._ms > MAX_SECONDS * 1000000) continue;
         seen.add(key);
-        totalMs += c._ms;
+        totalUs += c._ms;
         picked.push(c);
     }
     // The reel plays in stream-time and source-time order so a daily recap reads chronologically.
@@ -87,7 +87,7 @@ function buildDailyReel(recaps, day) {
     return {
         day: bounds.day,
         clip_count: picked.length,
-        total_duration_seconds: totalMs / 1000,
+        total_duration_seconds: totalUs / 1000000,
         clips: picked.map(({ _when, _source, _ms, ...c }) => c),
     };
 }

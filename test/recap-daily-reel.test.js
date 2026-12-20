@@ -44,6 +44,11 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
     assert.strictEqual(fr.clip_count, 11, '180 seconds is enforced on actual 15.49s durations');
     assert.strictEqual(fr.total_duration_seconds, 170.39);
 
+    const unrounded = [{ stream: stream(55, '2026-12-18T06:10:00Z'), clips: Array.from({ length: 12 }, (_, i) => ({ id: 250 + i, title: 'u' + i, duration_seconds: 15.0004, view_count: 100 - i })) }];
+    const ur = buildDailyReel(unrounded, '2026-12-18');
+    assert.strictEqual(ur.clip_count, 11, '180 seconds is enforced without millisecond rounding');
+    assert.strictEqual(ur.total_duration_seconds, 165.0044);
+
     const bareUtc = buildDailyReel([{ stream: stream(6, '2026-12-18 23:45:00'), clips: [{ id: 61, title: 'Late UTC', duration_seconds: 10, view_count: 1 }] }], '2026-12-18');
     assert.deepStrictEqual(bareUtc.clips.map((c) => c.clip_id), [61], 'bare database timestamps are UTC, not local time');
 
@@ -112,11 +117,17 @@ const { buildDailyReel, utcDayBounds } = require('../server/recap/daily-reel');
         publicClip.visibility = 'private';
         assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'a later private clip leaves the reel');
         publicClip.visibility = 'public';
+        publicClip.audience = 'private';
+        assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'conflicting clip visibility fails closed');
+        delete publicClip.audience;
         publicVod.visibility = 'private';
         assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'a private recording never enters the reel');
         publicVod.visibility = 'public';
         publicVod.stream_id = null;
         assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'an unlinked recording leaves the reel');
+        publicVod.stream_id = pub;
+        delete publicVod.stream_id;
+        assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'a recording with a missing stream link fails closed');
         publicVod.stream_id = pub;
         clips.delete(pub * 10 + 1);
         assert.strictEqual((await (await fetch(`${base}/api/recap/channel/dailyrecap/daily/2026-12-18`)).json()).reel.clip_count, 0, 'a withdrawn clip leaves the reel');
