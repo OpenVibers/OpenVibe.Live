@@ -29,12 +29,13 @@ function fakeClock() {
         },
     };
 }
-function rig(settings = {}) {
+function rig(settings = {}, extraDeps = {}) {
     const clock = fakeClock();
     const posted = [];
     const scheduler = new Scheduler({ streamId: 7, settings }, {
         post: (line) => posted.push({ ...line, at: clock.now() }),
         now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, rand: mulberry(42),
+        ...extraDeps,
     });
     return { clock, posted, scheduler };
 }
@@ -88,6 +89,82 @@ const L = (bot, text, extra = {}) => ({ bot, text, target: 'room', ...extra });
         clock.advance(60000);
         assert.strictEqual(posted.length, 2);
         assert.ok(posted[1].at - posted[0].at >= 4000, 'ambient lines keep the 4 s minimum gap');
+        scheduler.stop();
+    }
+
+    // (4) Cap after sorting: the shortest line is kept even when it arrives ninth.
+    {
+        const lines = [...Array.from({ length: 8 }, (_, i) => L(`b${i}`, 'word '.repeat(5).trim() + i)), L('short', 'tiny')];
+        const planned = planBurstOffsets(lines, mulberry(3));
+        assert.strictEqual(planned.length, BURST_MAX_LINES);
+        assert.strictEqual(planned[0].line.text, 'tiny', 'shortest line kept (and first) even arriving ninth');
+    }
+
+    // (1) Slow mode and alternation hold inside a burst: no 800 ms firehose in a 9 s slow-mode room,
+    // and sorting short-first never puts the same bot back to back.
+    {
+        const { clock, posted, scheduler } = rig({ burst_cooldown_sec: 20, lines_per_min: 60 }, { slowModeMs: () => 9000 });
+        scheduler.enqueue([L('ana', 'one'), L('ana', 'two two'), L('bo', 'three three three')], { burst: true });
+        clock.advance(60000);
+        assert.deepStrictEqual(posted.map(p => p.bot), ['ana', 'bo', 'ana'], 'burst lines alternate bots: ' + posted.map(p => p.bot).join(','));
+        for (let i = 1; i < posted.length; i++) assert.ok(posted[i].at - posted[i - 1].at >= 9000, 'burst lines respect the 9 s slow mode');
+        scheduler.stop();
+    }
+
+    // (1) Alternation across the ambient -> burst transition: a burst never opens with the ambient poster.
+    {
+        const { clock, posted, scheduler } = rig({ lines_per_min: 60, burst_cooldown_sec: 20 });
+        scheduler.enqueue([L('ana', 'ambient first')]);
+        clock.advance(10000);
+        assert.strictEqual(posted.length, 1);
+        scheduler.enqueue([L('ana', 'burst ana short'), L('bo', 'burst bo longer line')], { burst: true });
+        clock.advance(20000);
+        assert.deepStrictEqual(posted.slice(1).map(p => p.bot), ['bo', 'ana'], 'the burst opens with the other bot');
+        scheduler.stop();
+    }
+
+    // (2) An ambient line never splits a burst.
+    {
+        const { clock, posted, scheduler } = rig({ lines_per_min: 60, burst_cooldown_sec: 5 });
+        scheduler.enqueue([L('ana', 'burst one'), L('bo', 'burst two two'), L('cy', 'burst three three three')], { burst: true });
+        clock.advance(1000);
+        scheduler.enqueue([L('di', 'ambient intruder')]);
+        clock.advance(60000);
+        assert.deepStrictEqual(posted.slice(0, 3).map(p => p.text), ['burst one', 'burst two two', 'burst three three three'], 'burst stays together');
+        assert.strictEqual(posted[3].text, 'ambient intruder', 'ambient follows the burst (and its cooldown)');
+        scheduler.stop();
+    }
+
+    // (2) Dropping the final ratio-blocked burst line still cools the room down after the last posted reaction.
+    {
+        const { clock, posted, scheduler } = rig({ lines_per_min: 60, burst_cooldown_sec: 20, bot_to_bot_ratio: 0 });
+        scheduler.enqueue([L('ana', 'directed at a bot', { target: 'bot' })]);
+        clock.advance(10000);
+        assert.strictEqual(posted.length, 1, 'the priming bot-target line posted');
+        scheduler.enqueue([
+            L('bo', 'room short'),
+            L('cy', 'room reply too'),
+            L('di', 'directed long line at the bot', { target: 'bot' }),
+        ], { burst: true });
+        clock.advance(15000);
+        assert.deepStrictEqual(posted.slice(1).map(p => p.bot), ['bo', 'cy'], 'room lines of the burst posted, ratio-blocked line did not');
+        const lastBurstAt = posted[posted.length - 1].at;
+        scheduler.enqueue([L('ana', 'ambient after')]);
+        clock.advance(30000);
+        const ambient = posted[posted.length - 1];
+        assert.strictEqual(ambient.text, 'ambient after');
+        assert.ok(ambient.at >= lastBurstAt + 20000, 'ambient waited out the cooldown from the last posted reaction: ambient ' + ambient.at + ' vs last burst ' + lastBurstAt);
+        scheduler.stop();
+    }
+
+    // (3) Under a tight per-minute cap, excess burst lines expire instead of trickling out for minutes.
+    {
+        const { clock, posted, scheduler } = rig({ lines_per_min: 3, burst_cooldown_sec: 20 });
+        scheduler.enqueue(Array.from({ length: 8 }, (_, i) => L('b' + i, ('w' + i + ' ' + 'x '.repeat(i)).trim())), { burst: true });
+        clock.advance(180000);
+        assert.strictEqual(posted.length, 3, 'the burst trims to the rate instead of trickling: posted ' + posted.length);
+        assert.ok(posted[2].at < 30000, 'kept lines went out with the burst, not over two minutes');
+        assert.strictEqual(scheduler.pending(), 0, 'excess lines expired rather than staying queued');
         scheduler.stop();
     }
 

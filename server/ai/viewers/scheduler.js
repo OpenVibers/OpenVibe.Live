@@ -4,9 +4,15 @@
  * awareness, no bot twice in a row, and a rolling bot-to-bot share cap.
  *
  * Bursts (plan-ai-viewers-1219 point 4): the lines for one moment go out together —
- * short lines first, spread over about ten seconds with human jitter, never two from
- * the same bot back to back — and the room then cools down before the next ambient
- * line. planBurstOffsets is the pure planner; enqueue(lines, { burst: true }) uses it.
+ * short lines first (cap applied after sorting, so a late short line is never the one
+ * dropped), spread over about ten seconds with human jitter, the room's slow mode and
+ * bot alternation enforced across burst and ambient transitions alike, never an
+ * ambient line splitting a burst — and the room then cools down before the next
+ * ambient line, including when the burst's last line was dropped or expired.
+ * planBurstOffsets is the pure planner; enqueue(lines, { burst: true }) uses it.
+ * Lines that the rate cap pushes past their moment expire (burst lines after twice
+ * the burst window, ambient lines after two minutes queued) instead of trickling out
+ * minutes later. Every drain schedules the earliest eligible line.
  */
 'use strict';
 
@@ -16,16 +22,32 @@ function wordCount(text) { return String(text || '').trim().split(/\s+/).filter(
 const BURST_MS = 10000;
 const BURST_MIN_GAP_MS = 800;
 const BURST_MAX_LINES = 8;
+const BURST_EXPIRE_MS = 2 * BURST_MS;
+const AMBIENT_EXPIRE_MS = 120000;
 
 /** Order one moment's lines short-first and spread them over ~10 s (gaps >= 800 ms). */
 function planBurstOffsets(lines, rand = Math.random) {
-    const ordered = (lines || []).slice(0, BURST_MAX_LINES).sort((a, b) => wordCount(a.text) - wordCount(b.text));
-    const n = ordered.length;
+    // Sort before capping: the cap keeps the shortest lines, never merely the first arrivals.
+    const sorted = (lines || []).slice().sort((a, b) => wordCount(a.text) - wordCount(b.text)).slice(0, BURST_MAX_LINES);
+    // No bot twice in a row where the moment's lines allow it: repeatedly take the shortest
+    // remaining line from a different bot than the previous pick (adjacency only when every
+    // remaining line is the previous bot's).
+    const pool = sorted.slice();
+    const arranged = [];
+    let prevBot = null;
+    while (pool.length) {
+        let idx = pool.findIndex(l => l.bot !== prevBot);
+        if (idx < 0) idx = 0;
+        const [line] = pool.splice(idx, 1);
+        arranged.push(line);
+        prevBot = line.bot;
+    }
+    const n = arranged.length;
     if (!n) return [];
     const room = n > 1 ? Math.max(BURST_MIN_GAP_MS, Math.floor(BURST_MS / (n - 1)) - 400) : BURST_MIN_GAP_MS;
     const offsets = [Math.floor(rand() * BURST_MIN_GAP_MS)];
     for (let i = 1; i < n; i++) offsets.push(offsets[i - 1] + BURST_MIN_GAP_MS + Math.floor(rand() * (room - BURST_MIN_GAP_MS + 1)));
-    return ordered.map((line, i) => ({ line, offset: offsets[i] }));
+    return arranged.map((line, i) => ({ line, offset: offsets[i] }));
 }
 
 class Scheduler {
@@ -63,8 +85,13 @@ class Scheduler {
                 : now + (prio === 3 ? Math.min(l.delay_ms || 0, 4000) : (l.delay_ms || 0)) + rint(0, 2500, this.rand);
             this.queue.push({ ...l, prio, burstId, postAt: at });
         }
+        this._expire(now);
         // Keep the queue bounded: newest plans win over stale unposted ambient chatter.
-        if (this.queue.length > 12) this.queue = this.queue.sort((a, b) => b.prio - a.prio || a.postAt - b.postAt).slice(0, 12);
+        if (this.queue.length > 12) {
+            const burstIds = new Set(this.queue.filter(q => q.burstId).map(q => q.burstId));
+            this.queue = this.queue.sort((a, b) => b.prio - a.prio || a.postAt - b.postAt).slice(0, 12);
+            for (const id of burstIds) this._burstGone(id);
+        }
         // A new line can be due sooner than the pending wake (a burst during a cooldown): re-arm.
         if (this.timer) { this.clearTimeoutFn(this.timer); this.timer = null; }
         this._arm();
@@ -83,10 +110,39 @@ class Scheduler {
         if (!last.length) return 0;
         return last.filter(r => r.target === 'bot').length / last.length;
     }
-    linesLastMinute() { const cut = Date.now() - 60000; return this.recent.filter(r => r.at > cut).length; }
+    linesLastMinute() { const cut = this.nowFn() - 60000; return this.recent.filter(r => r.at > cut).length; }
 
     _slowModeMs() {
+        if (this.deps && typeof this.deps.slowModeMs === 'function') {
+            try { return this.deps.slowModeMs() || 0; } catch { return 0; }
+        }
         try { const cs = require('../../chat/chat-delivery'); return cs.slowModeByStream ? (cs.slowModeByStream.get(this.worker.streamId) || 0) : 0; } catch { return 0; }
+    }
+
+    _gapFor(q, s) {
+        // Burst lines keep their human spacing but never outrun the room's slow mode.
+        return q.burstId ? Math.max(BURST_MIN_GAP_MS, this._slowModeMs()) : Math.max((s.min_gap_sec || 4) * 1000, this._slowModeMs());
+    }
+
+    /** A burst that emptied without posting its last line (dropped or expired) still cools the room down. */
+    _burstGone(burstId) {
+        if (!burstId || this.queue.some(q => q.burstId === burstId)) return;
+        const s = this.settings();
+        const cd = Math.max(0, s.burst_cooldown_sec == null ? 20 : s.burst_cooldown_sec) * 1000;
+        this.cooldownUntil = Math.max(this.cooldownUntil, (this.lastPostAt || this.nowFn()) + cd);
+    }
+
+    /** Lines whose moment has passed expire instead of trickling out minutes later under a rate cap. */
+    _expire(now) {
+        const gone = new Set();
+        this.queue = this.queue.filter(q => {
+            const stale = q.burstId ? now > q.postAt + BURST_EXPIRE_MS : now > q.postAt + AMBIENT_EXPIRE_MS;
+            if (!stale) return true;
+            if (q.burstId) gone.add(q.burstId);
+            this.deps.dropped && this.deps.dropped(q, 'expired');
+            return false;
+        });
+        for (const id of gone) this._burstGone(id);
     }
 
     _arm(delay = null) {
@@ -104,35 +160,56 @@ class Scheduler {
         if (this.stopped || !this.queue.length) return;
         const s = this.settings();
         const now = this.nowFn();
+        this._expire(now);
+        if (!this.queue.length) return;
         const perMin = Math.max(0.5, s.lines_per_min || 3);
-        if (this.linesLastMinute() >= perMin) return this._arm(5000);
+        if (this.linesLastMinute() >= perMin) {
+            const oldest = Math.min(...this.recent.filter(r => r.at > now - 60000).map(r => r.at));
+            return this._arm(Math.max(250, oldest + 60000 - now));
+        }
 
-        // Pick the highest-priority due line that doesn't violate the alternation/ratio/cooldown rules.
-        // Burst lines may follow each other quickly; ambient lines keep the room's minimum gap.
-        const gapFor = (q) => q.burstId ? BURST_MIN_GAP_MS : Math.max((s.min_gap_sec || 4) * 1000, this._slowModeMs());
-        const elapsed = now - this.lastPostAt;
-        const dueAll = this.queue.filter(q => q.postAt <= now && !this._cooling(q, now)).sort((a, b) => b.prio - a.prio || a.postAt - b.postAt);
-        const due = dueAll.filter(q => elapsed >= gapFor(q));
+        const burstActive = this.queue.some(q => q.burstId);
+        const otherBotAt = (bot) => {
+            let t = Infinity;
+            for (const q of this.queue) if (q.bot !== bot) t = Math.min(t, q.postAt);
+            return t;
+        };
+        // When this line could next post: its planned time, the spacing gap, any burst cooldown, and
+        // alternation (a bot never follows itself while another bot's line is queued). Ambient lines
+        // are never eligible while a burst is pending, so no ambient post can split a burst.
+        const eligibleAt = (q) => {
+            if (burstActive && !q.burstId && q.prio < 3) return Infinity;
+            let t = Math.max(q.postAt, this.lastPostAt + this._gapFor(q, s));
+            if (this._cooling(q, now)) t = Math.max(t, this.cooldownUntil);
+            if (q.bot === this.lastBot && this.lastBot != null) {
+                const other = otherBotAt(q.bot);
+                if (other !== Infinity) t = Math.max(t, other);
+            }
+            return t;
+        };
+        const ratioBlocked = (q) => q.target === 'bot' && q.prio < 3 && this.botShare() >= (s.bot_to_bot_ratio || 0) + 0.05;
+
+        // Priority first, then alternation: at the moment a held same-bot line releases, the
+        // other bot's line goes first, not the line that was made to wait.
+        const due = this.queue.filter(q => eligibleAt(q) <= now && !ratioBlocked(q))
+            .sort((a, b) => b.prio - a.prio || ((a.bot === this.lastBot) - (b.bot === this.lastBot)) || a.postAt - b.postAt);
         if (!due.length) {
-            if (dueAll.length) return this._arm(Math.min(...dueAll.map(q => gapFor(q) - elapsed)));
-            // Nothing pickable yet: wake when the first queued line could become pickable
-            // (its postAt, or the cooldown end for a line the cooldown is holding).
+            // Everything eligible is ratio-blocked: drop stale bot↔bot chatter (one per cycle, as
+            // before); if that empties a burst, its cooldown still applies.
+            const stale = this.queue.filter(q => eligibleAt(q) <= now && ratioBlocked(q)).sort((a, b) => a.postAt - b.postAt)[0];
+            if (stale) {
+                this.queue = this.queue.filter(q => q !== stale);
+                this.deps.dropped && this.deps.dropped(stale, 'bot-to-bot share cap');
+                this._burstGone(stale.burstId);
+                if (this.queue.length) return this._arm(3000);
+                return;
+            }
+            // Schedule the earliest eligible line (never a wake computed from a blocked line alone).
             let wake = Infinity;
-            for (const q of this.queue) wake = Math.min(wake, this._cooling(q, now) ? this.cooldownUntil : q.postAt);
+            for (const q of this.queue) wake = Math.min(wake, eligibleAt(q));
             return this._arm(Math.max(250, wake - now));
         }
-        let pick = null;
-        for (const q of due) {
-            if (q.bot === this.lastBot && due.length > 1) continue;
-            if (q.target === 'bot' && this.botShare() >= (s.bot_to_bot_ratio || 0) + 0.05 && q.prio < 3) continue;
-            pick = q; break;
-        }
-        if (!pick) {
-            // Everything due is blocked by the ratio/alternation rules — drop stale bot↔bot chatter.
-            const stale = due.find(q => q.target === 'bot' && q.prio < 3);
-            if (stale) { this.queue = this.queue.filter(q => q !== stale); this.deps.dropped && this.deps.dropped(stale, 'bot-to-bot share cap'); }
-            return this._arm(3000);
-        }
+        const pick = due[0];
         this.queue = this.queue.filter(q => q !== pick);
         try { this.deps.post(pick); } catch (e) { console.warn('[AI-Viewers] post failed:', e.message); }
         this.lastPostAt = this.nowFn();
