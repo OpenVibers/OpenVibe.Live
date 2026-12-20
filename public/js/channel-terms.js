@@ -26,7 +26,7 @@
         if (!win || !doc || typeof doc.createElement !== 'function') return Promise.resolve(null);
         ensureTerms.pending = new Promise((resolve) => {
             const s = doc.createElement('script');
-            s.src = (opts && opts.sharedScript) || '/shared/ov-terms.js';
+            s.src = (opts && opts.sharedScript) || ((win && win.ov && win.ov.url) ? win.ov.url('/shared/ov-terms.js') : '/shared/ov-terms.js');
             s.async = true;
             s.onload = () => resolve(win.OVTerms || null);
             s.onerror = () => resolve(null);
