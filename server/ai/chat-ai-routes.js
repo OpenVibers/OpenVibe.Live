@@ -18,7 +18,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db/database');
 const insights = require('../chat/insight-client');
-const { optionalAuth } = require('../auth/auth');
+const { optionalAuthReadOnly } = require('../auth/auth');
 
 router.get('/user/:id', async (req, res) => {
     try {
@@ -231,7 +231,9 @@ router.get('/live-captions/:username', async (req, res) => {
  * openvibe.media/live/:sel/transcript.json served null for every post-cutover VOD.
  * This is the endpoint Media reads instead of its own dead column.
  */
-router.get('/vod-transcripts', optionalAuth, async (req, res) => {
+// Direct person reads forward the caller's token to Media's ACL check; this middleware only verifies an existing
+// linked identity read-only and never creates, links or updates a local Live account.
+router.get('/vod-transcripts', optionalAuthReadOnly, async (req, res) => {
     try {
         const ids = [...new Set(String(req.query.ids || '')
             .split(',').map(x => parseInt(x, 10)).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 50);

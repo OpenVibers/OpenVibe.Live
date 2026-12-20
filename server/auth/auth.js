@@ -116,6 +116,31 @@ async function _syncSsoUserFields(user, decoded) {
 
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
+/**
+ * Read-only twin of resolveNetworkUser for direct person reads (e.g. Media forwarding a person token to the
+ * transcript source): verify an existing linked account and return it without creating, linking, backfilling or
+ * updating any local user/linked_accounts row. Missing/unlinked/ambiguous accounts answer null; the caller's own
+ * access check remains authoritative.
+ */
+async function resolveNetworkUserReadOnly(decoded) {
+    if (!decoded) return null;
+    const id = String(decoded.sub ?? decoded.id ?? '');
+    const sid = decoded.subject_id;
+    if (!id || (decoded.id != null && String(decoded.id) !== id) || (sid != null && !SUBJECT_RE.test(String(sid)))) return null;
+    let row;
+    try {
+        row = await db.get(`SELECT l.user_id, l.subject_id,
+            EXISTS(SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
+            AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id)) AS ambiguous
+            FROM linked_accounts l WHERE l.service = 'network' AND l.service_user_id = ?`, [id]);
+    } catch { return null; }
+    if (!row || row.ambiguous || (row.subject_id && sid && row.subject_id !== sid)) return null;
+    const user = await db.getUserById(row.user_id);
+    if (!user || user.is_banned) return null;
+    if (sid || row.subject_id) user.subject_id = sid || row.subject_id;
+    return user;
+}
+
 /** Never bind a legacy account, or let someone sign in, by matching a mutable username. */
 async function resolveNetworkUser(decoded) {
     if (!decoded) return null;
@@ -265,6 +290,36 @@ async function requireAuth(req, res, next) {
 
     req.user = user;
     req.authSource = 'network';
+    next();
+}
+
+/**
+ * Express middleware — optional auth without account mutations (read-only linked-account lookup only). Used by
+ * direct person reads such as Media forwarding its caller's token to /api/chat-ai/vod-transcripts: verifying the
+ * token must never create, link or update a local Live account; the forwarded token's own ACL check stays intact.
+ */
+async function optionalAuthReadOnly(req, res, next) {
+    const token = extractToken(req);
+    if (token) {
+        try {
+            const apiUser = await authenticateApiToken(token);
+            if (apiUser && !apiUser.is_banned && apiTokenAllows(req, apiUser.scopes)) {
+                req.user = apiUser;
+                req.authSource = 'api_token';
+                req.tokenScopes = apiUser.scopes || [];
+            } else {
+                const decoded = await verifyToken(token);
+                if (decoded) {
+                    const user = await resolveNetworkUserReadOnly(decoded);
+                    if (user && !user.is_banned) {
+                        req.user = user;
+                        req.authSource = 'network';
+                        req.authReadOnly = true;
+                    }
+                }
+            }
+        } catch { /* optional identity only: access checks decide the read */ }
+    }
     next();
 }
 
@@ -427,6 +482,7 @@ module.exports = {
     startNetworkKeys,
     requireAuth,
     optionalAuth,
+    optionalAuthReadOnly,
     requireAdmin,
     requireStaff,
     requireStreamer,
@@ -436,4 +492,5 @@ module.exports = {
     authenticateApiToken,
     reloadNetworkKey,
     resolveNetworkUser,
+    resolveNetworkUserReadOnly,
 };
