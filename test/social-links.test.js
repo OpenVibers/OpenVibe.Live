@@ -67,6 +67,8 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
             const name = decodeURIComponent(String(url).split('/').pop());
             if (name === 'Goosely') return { ok: true, json: async () => ({ profile: { username: 'Goosely', display_name: 'Goosely', avatar_url: 'https://openvibe.network/avatar/Goosely?s=160', private: false, member_since: '2025-03-14', items: { count: 12, more: false }, showcase: [{ instance_id: 'inv_1', definition_id: 'itd_1', name: 'Void Crown', rarity: 'legendary', kind_name: 'Hat', art: { emoji: '🕳️' }, url: 'https://inventory.openvibe.network/items/itd_1' }], collection: [{ instance_id: 'inv_1', definition_id: 'itd_1', name: 'Void Crown', rarity: 'legendary', kind_name: 'Hat', art: { emoji: '🕳️' }, url: 'https://inventory.openvibe.network/items/itd_1' }, { instance_id: 'inv_2', definition_id: 'itd_2', name: 'Sparkle Dust', rarity: 'common', kind_name: 'Particle', art: { emoji: '✨' }, url: 'https://inventory.openvibe.network/items/itd_2' }] } }) };
             if (name === 'quiet') return { ok: true, json: async () => ({ profile: { username: 'quiet', display_name: 'Quiet', avatar_url: 'https://openvibe.network/avatar/quiet?s=160', private: true } }) };
+            if (name === 'copies') return { ok: true, json: async () => ({ profile: { username: 'copies', display_name: 'Copies', private: false, items: { count: 400, more: true }, showcase: [{ instance_id: 'inv_10', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }], collection: [{ instance_id: 'inv_10', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }, { instance_id: 'inv_11', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }, { instance_id: 'inv_11', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }, { instance_id: 'inv_12', definition_id: 'itd_12', name: 'Scarf', rarity: 'rare', kind_name: 'Neck', art: { emoji: '🧣' }, url: 'https://inventory.openvibe.network/items/itd_12' }] } }) };
+            if (name === 'legacy') return { ok: true, json: async () => ({ profile: { username: 'legacy', display_name: 'Legacy', private: false, items: { count: 2, more: false }, showcase: [{ definition_id: 'itd_20', name: 'Old Hat', rarity: 'common', kind_name: 'Hat', art: { emoji: '🎩' }, url: 'https://inventory.openvibe.network/items/itd_20' }], collection: [{ definition_id: 'itd_20', name: 'Old Hat', rarity: 'common', kind_name: 'Hat', art: { emoji: '🎩' }, url: 'https://inventory.openvibe.network/items/itd_20' }, { definition_id: 'itd_21', name: 'Old Scarf', rarity: 'common', kind_name: 'Neck', art: { emoji: '🧣' }, url: 'https://inventory.openvibe.network/items/itd_21' }] } }) };
             return { ok: false, status: 404, json: async () => ({}) };
         };
         try {
@@ -76,11 +78,24 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
             // What they wear as tiles, not sentences (12-15, the owner: "use inventory style grid and item icons and
             // tooltips"): name, rarity and kind for the frame and the tooltip; the counts as chips; the rest one tile away.
             assert.deepStrictEqual(p.items, [], 'no "Wearing …" sentences');
-            assert.deepStrictEqual(p.tiles, [{ name: 'Void Crown', rarity: 'legendary', kind: 'Hat', image: null, url: 'https://inventory.openvibe.network/items/itd_1' }, { name: 'Sparkle Dust', rarity: 'common', kind: 'Particle', image: null, url: 'https://inventory.openvibe.network/items/itd_2' }], 'worn first, then owned decor (12-20), deduped by instance');
+            assert.deepStrictEqual(p.tiles, [{ name: 'Void Crown', rarity: 'legendary', kind: 'Hat', image: null, emoji: '🕳️', url: 'https://inventory.openvibe.network/items/itd_1' }, { name: 'Sparkle Dust', rarity: 'common', kind: 'Particle', image: null, emoji: '✨', url: 'https://inventory.openvibe.network/items/itd_2' }], 'worn first, then owned decor (12-20), deduped by instance, emoji art preserved');
             assert.deepStrictEqual(p.chips, ['12 items', 'since 2025']);
-            assert.deepStrictEqual(p.more, { count: 10, url: null }, 'ten more, and no inventory address in this profile');
+            assert.deepStrictEqual(p.more, { count: 10, plus: false, url: null }, 'ten more, and no inventory address in this profile');
             const q = await pv(cleanLink({ kind: 'openvibe', handle: 'quiet' }));
             assert.deepStrictEqual([q.title, q.subtitle, q.items], ['Quiet', 'Profile on OpenVibe', []]);
+            // (review #1624 (1)) Distinct copies of one design survive; a repeated instance row
+            // collapses; the capped remainder is a labelled lower bound, not an exact count.
+            const copies = await pv(cleanLink({ kind: 'openvibe', handle: 'copies' }));
+            assert.deepStrictEqual(copies.tiles.map((t) => [t.name, t.emoji]), [['Cap', null], ['Cap', null], ['Scarf', '🧣']], 'distinct copies show, repeated rows collapse, emoji-only art preserved');
+            assert.deepStrictEqual(copies.more, { count: 397, plus: true, url: null }, 'a capped collection reports a lower bound');
+            // Legacy rows without instance_id dedupe by definition.
+            const legacy = await pv(cleanLink({ kind: 'openvibe', handle: 'legacy' }));
+            assert.deepStrictEqual(legacy.tiles.map((t) => t.name), ['Old Hat', 'Old Scarf']);
+            assert.strictEqual(legacy.more, null);
+            // (review #1624 (2)) OpenVibe previews revalidate every time: no server cache.
+            const fetched = seen.length;
+            await pv(cleanLink({ kind: 'openvibe', handle: 'Goosely' }));
+            assert.strictEqual(seen.length, fetched + 1, 'a profile going private stops showing at once');
         } finally { global.fetch = realFetch; }
     });
 

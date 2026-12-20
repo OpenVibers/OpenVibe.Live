@@ -137,10 +137,10 @@
             if (id && (p.chips || []).length && !id.querySelector('.ch-social-chips')) id.insertAdjacentHTML('beforeend', `<span class="ch-social-chips">${p.chips.map((c) => `<span>${escH(c)}</span>`).join('')}</span>`);
             const tiles = (p.tiles || []).map((t) => {
                 const tip = `${t.name}${t.kind ? ` · ${t.rarity.charAt(0).toUpperCase() + t.rarity.slice(1)} ${t.kind.toLowerCase()}` : ''}`;
-                const pic = t.image ? `<img src="${escH(/^https:\/\/openvibe\.media\/o\//.test(t.image) ? `${t.image}?w=96&fmt=webp` : t.image)}" alt="" loading="lazy">` : `<i class="fa-solid fa-gem" aria-hidden="true"></i>`;
+                const pic = t.image ? `<img src="${escH(/^https:\/\/openvibe\.media\/o\//.test(t.image) ? `${t.image}?w=96&fmt=webp` : t.image)}" alt="" loading="lazy">` : (t.emoji ? `<span class="ch-social-tile-emoji" aria-hidden="true">${escH(t.emoji)}</span>` : `<i class="fa-solid fa-gem" aria-hidden="true"></i>`);
                 return `<a class="ch-social-tile" data-rarity="${escH(t.rarity)}" href="${escH(t.url || link.url)}" target="_blank" rel="noopener" title="${escH(tip)}" aria-label="${escH(tip)}" data-ov-tip="${escH(tip)}">${pic}</a>`;
             });
-            if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}</a>`);
+            if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}${p.more.plus ? '+' : ''}</a>`);
             if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="Their inventory">${tiles.join('')}</div>`);
         } else if ((p.title && p.title.trim().toLowerCase() !== String(link.name || '').trim().toLowerCase() && p.title.trim().replace(/^@/, '').toLowerCase() !== String(link.handle || '').replace(/^@/, '').toLowerCase()) || p.subtitle) {
             bits.push(`<div class="ch-social-meta">${p.image && !(p.live && p.live.live) ? `<img class="ch-social-avatar" src="${escH(p.image)}" alt="" loading="lazy">` : ''}<div>${p.title ? `<b>${escH(p.title)}</b>` : ''}${p.subtitle ? `<small>${escH(p.subtitle)}</small>` : ''}</div></div>`);

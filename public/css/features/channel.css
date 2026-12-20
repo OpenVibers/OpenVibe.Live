@@ -1507,6 +1507,7 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     border: 1px solid color-mix(in srgb, var(--r) 55%, transparent); color: var(--text-secondary); font-size: .78rem; font-weight: 800;
     transition: transform var(--ov-dur-2, .15s) var(--ov-ease-out, ease), border-color var(--ov-dur-2, .15s); }
 .ch-social-tile img { width: 72%; height: 72%; object-fit: contain; display: block; }
+.ch-social-tile .ch-social-tile-emoji { font-size: 1.6em; line-height: 1; }
 .ch-social-tile:hover, .ch-social-tile:focus-visible { transform: translateY(calc(-2px * var(--ov-move, 1))); border-color: var(--r); }
 .ch-social-tile[data-rarity="uncommon"] { --r: #22c55e; }
 .ch-social-tile[data-rarity="rare"] { --r: #3b82f6; }

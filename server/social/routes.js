@@ -7,7 +7,9 @@
  *
  * Previews fetch only links a channel shows (addressed by channel and position), never a URL from the query, so
  * this cannot be used to make the server fetch arbitrary addresses. Answers are cached on the server and for
- * five minutes in browsers and at the edge.
+ * five minutes in browsers and at the edge — except OpenVibe profile previews, which are no-store
+ * everywhere (review #1624 (2)): a profile can go private at any moment and its inventory must stop
+ * showing at once (Network's authoritative route is no-store too).
  */
 const express = require('express');
 const db = require('../db/database');
@@ -32,7 +34,7 @@ router.get('/preview/:username/:index', async (req, res) => {
         if (!link) return res.status(404).json({ error: 'No such link' });
         if (link.preview === false) return res.json({ kind: link.kind, url: link.url, items: [], disabled: true });
         const p = await preview(link);
-        res.set('Cache-Control', 'public, max-age=300');
+        res.set('Cache-Control', link.kind === 'openvibe' ? 'no-store' : 'public, max-age=300');
         res.json(forPage(p));
     } catch (err) {
         console.error('[Social] preview error:', err.message);
