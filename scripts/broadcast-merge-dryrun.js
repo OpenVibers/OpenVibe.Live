@@ -5,8 +5,10 @@
  * joins are enabled, prove that a month of real restart parts merges cleanly into one broadcast per
  * chain. Read-only: it walks the explicit broadcast_id links over the window (plus their parents,
  * so chains are closed), and reports per chain the parts, gaps and span, flagging anything that
- * would mis-merge — an orphan part, a cycle, a link across people or slots, overlapping parts, a
- * negative duration, or a chain deeper than the walker's cap. Exit 0 only when the window is clean.
+ * would mis-merge — an orphan part, a cycle, a link across people or slots, a forward link,
+ * overlapping parts, a negative duration, a chain deeper than the walker's cap, or an unlinked
+ * restart the proof walker would join anyway (candidate ancestry, evaluated not assumed away).
+ * Exit 0 only when the window is clean.
  *
  *   node scripts/broadcast-merge-dryrun.js [--days 30] [--json]
  *
@@ -15,12 +17,20 @@
  */
 const MAX_HOPS = 64; // mirrors BROADCAST_MAX_HOPS in server/db/database.js
 
+// Both timestamp shapes in the wild normalize to UTC instants: ISO with an offset is absolute,
+// but a naive 'YYYY-MM-DD HH:MM:SS' is UTC wall time (PostgreSQL text form), NOT the reader's
+// local zone — parsing it as local skewed gaps by the zone offset (479.5 min for a 4-minute
+// span in Pacific) and hid real negative durations (review round on #1643).
 const msOf = (v) => {
     if (v == null) return null;
     if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-    const t = Date.parse(v);
+    if (v instanceof Date) return Number.isFinite(v.getTime()) ? v.getTime() : null;
+    let s = String(v).trim();
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) s = s.replace(' ', 'T') + 'Z';
+    const t = Date.parse(s);
     return Number.isFinite(t) ? t : null;
 };
+const CANDIDATE_GRACE_MS = 30 * 60000; // mirrors the proof walker's predecessor window
 
 /**
  * rows: [{ id, user_id, managed_stream_id, broadcast_id, started_at, ended_at, created_at }]
@@ -40,6 +50,8 @@ function analyzeRows(rows) {
             parent: r.broadcast_id != null && String(r.broadcast_id) !== String(r.id) ? r.broadcast_id : null,
             start: msOf(r.started_at) ?? msOf(r.created_at),
             end: msOf(r.ended_at),
+            endReason: r.end_reason != null ? String(r.end_reason) : null,
+            deliberateEnd: r.deliberate_end != null ? Number(r.deliberate_end) : null,
         };
         byId.set(String(o.id), o);
         return o;
@@ -57,6 +69,11 @@ function analyzeRows(rows) {
         }
         if (p.userId !== o.userId || p.slot !== o.slot) {
             anomalies.push({ type: 'cross-link', streamId: o.id, detail: `part of user ${o.userId ?? '?'} slot ${o.slot ?? '?'} links to user ${p.userId ?? '?'} slot ${p.slot ?? '?'} (${o.parent})` });
+        }
+        // Links descend: a part may only link to an earlier stream (the proof walker strictly
+        // descends IDs). A forward link would mis-root the chain and certify nonsense as clean.
+        if (Number(p.id) > Number(o.id) || (p.start != null && o.start != null && p.start > o.start)) {
+            anomalies.push({ type: 'forward-link', streamId: o.id, detail: `part ${o.id} links forward to later stream ${o.parent}` });
         }
         const list = children.get(String(o.parent)) || [];
         list.push(o);
@@ -79,6 +96,13 @@ function analyzeRows(rows) {
             if (state.get(key) === 'done') return;
             if (depth > MAX_HOPS) {
                 anomalies.push({ type: 'depth-capped', streamId: node.id, detail: `chain deeper than the ${MAX_HOPS}-hop walker cap` });
+                // Mark the whole tail done: it is capped, not cyclic — the leftover sweep below
+                // must never relabel an over-cap acyclic tail a closed loop.
+                const markDone = (n) => {
+                    state.set(String(n.id), 'done');
+                    for (const kid of children.get(String(n.id)) || []) if (state.get(String(kid.id)) !== 'done') markDone(kid);
+                };
+                markDone(node);
                 return;
             }
             state.set(key, 'visiting');
@@ -121,6 +145,24 @@ function analyzeRows(rows) {
             gapsMinutes,
         });
     }
+    // Candidate ancestry: an unlinked root whose immediate predecessor the runtime proof walker
+    // (broadcastPath in database.js) would join — same user/slot, lower id, ended within the
+    // 30-minute grace before this part starts, not a deliberate end — is NOT a clean new chain:
+    // automatic joins would merge it, linked or not. Evaluate it before certifying the window.
+    for (const o of norm) {
+        if (o.parent != null || o.start == null) continue;
+        let best = null;
+        for (const p of norm) {
+            if (p === o || String(p.userId) !== String(o.userId) || p.slot !== o.slot) continue;
+            if (!(Number(p.id) < Number(o.id)) || p.end == null) continue;
+            if (p.end > o.start || p.end <= o.start - CANDIDATE_GRACE_MS) continue;
+            if (p.endReason === 'streamer' || p.endReason === 'staff' || p.deliberateEnd === 1) continue;
+            if (!best || p.end > best.end || (p.end === best.end && Number(p.id) > Number(best.id))) best = p;
+        }
+        if (best) {
+            anomalies.push({ type: 'unlinked-restart', streamId: o.id, detail: `unlinked part ${o.id} follows ${best.id} (ended ${new Date(best.end).toISOString()}) within the join grace — automatic joins would merge them` });
+        }
+    }
     // Anything still unvisited sits on a cycle with no root in the set.
     for (const o of norm) {
         if (state.get(String(o.id)) !== 'done') {
@@ -138,11 +180,20 @@ async function main() {
     const days = daysAt >= 0 ? Math.max(1, Number(args[daysAt + 1]) || 30) : 30;
     const asJson = args.includes('--json');
     const db = require('../server/db/database');
-    await db.initDb();
+    // Script mode (review round on #1643): the serving pool only — no migrations under the owner
+    // role, no boot recovery re-queueing transcript work, no local PGlite creation, and a silent
+    // logger so --json emits clean JSON on stdout and nothing else.
+    if (!process.env.DATABASE_URL) {
+        console.error('broadcast-merge-dryrun: DATABASE_URL is required (script mode never creates a local database)');
+        process.exit(2);
+    }
+    const silent = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+    await db.initDb({ script: true, log: silent });
     const conn = db.getDb();
     const since = new Date(Date.now() - days * 86400000).toISOString();
-    const cols = 'id, user_id, managed_stream_id, broadcast_id, started_at, ended_at, created_at';
-    let rows = await conn.prepare(`SELECT ${cols} FROM streams WHERE created_at >= ? ORDER BY id`).all(since);
+    const cols = 'id, user_id, managed_stream_id, broadcast_id, started_at, ended_at, created_at, end_reason, deliberate_end';
+    // Parts overlapping the cutoff are in scope even when created before it.
+    let rows = await conn.prepare(`SELECT ${cols} FROM streams WHERE created_at >= ? OR started_at >= ? OR ended_at >= ? ORDER BY id`).all(since, since, since);
     // Close the set under parents (bounded by the walker cap), so a chain root just
     // before the window still reads whole instead of orphaning its in-window parts.
     const seen = new Set(rows.map((r) => String(r.id)));

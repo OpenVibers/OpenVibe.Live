@@ -50,6 +50,49 @@ const deep = [];
 for (let i = 1; i <= MAX_HOPS + 3; i++) deep.push(row(i, { broadcast_id: i === 1 ? null : i - 1, started_at: T(i * 100), ended_at: T(i * 100 + 10) }));
 r = analyzeRows(deep);
 assert.ok(types(r).includes('depth-capped'), `past the ${MAX_HOPS}-hop walker cap fails (${JSON.stringify(types(r))})`);
+assert.ok(!r.anomalies.some((a) => a.type === 'cycle'), `an over-cap acyclic tail is capped, never relabelled a closed loop (${JSON.stringify(r.anomalies.filter((a) => a.type === 'cycle'))})`);
+
+// Candidate ancestry (review round on #1643): two unlinked restarts the proof walker would join
+// are not two clean chains.
+r = analyzeRows([
+    row(1, { started_at: T(100), ended_at: T(150) }),
+    row(2, { started_at: T(160), ended_at: T(210) }),
+]);
+assert.deepStrictEqual(types(r), ['unlinked-restart'], `unlinked restart inside the join grace fails (${JSON.stringify(r.anomalies)})`);
+assert.strictEqual(r.ok, false);
+r = analyzeRows([
+    row(1, { started_at: T(100), ended_at: T(150) }),
+    row(2, { started_at: T(300), ended_at: T(350) }),
+]);
+assert.strictEqual(r.ok, true, 'a restart after the grace window is a genuinely new chain');
+r = analyzeRows([
+    row(1, { started_at: T(100), ended_at: T(150), end_reason: 'streamer' }),
+    row(2, { started_at: T(160), ended_at: T(210) }),
+]);
+assert.strictEqual(r.ok, true, 'a deliberate streamer end starts a new chain, candidate or not');
+r = analyzeRows([
+    row(1, { started_at: T(100), ended_at: T(150), deliberate_end: 1 }),
+    row(2, { started_at: T(160), ended_at: T(210) }),
+]);
+assert.strictEqual(r.ok, true, 'a deliberate_end part is not a join candidate');
+
+// Forward links certify nonsense as clean today: a part linking to a later stream fails.
+r = analyzeRows([
+    row(1, { broadcast_id: 2, started_at: T(100), ended_at: T(150) }),
+    row(2, { started_at: T(200), ended_at: T(250) }),
+]);
+assert.ok(types(r).includes('forward-link'), `linking forward to a later stream fails (${JSON.stringify(types(r))})`);
+
+// Timestamp shapes: naive PostgreSQL text is UTC, never the reader's local zone (a 4-minute
+// gap read as 479.5 in Pacific, and a real negative duration was skipped entirely).
+r = analyzeRows([
+    row(1, { started_at: '2026-01-01 01:40:00', ended_at: '2026-01-01 02:24:00', created_at: '2026-01-01 01:40:00' }),
+    row(2, { broadcast_id: 1, started_at: '2026-01-01 02:28:00', ended_at: '2026-01-01 03:00:00', created_at: '2026-01-01 02:28:00' }),
+]);
+assert.strictEqual(r.ok, true, `naive-UTC rows merge cleanly (${JSON.stringify(r.anomalies)})`);
+assert.deepStrictEqual(r.chains[0].gapsMinutes, [4], 'the 4-minute gap reads as 4 minutes, not a zone-skewed hour count');
+r = analyzeRows([row(1, { started_at: '2026-01-01T03:00:00Z', ended_at: '2026-01-01 02:00:00' })]);
+assert.deepStrictEqual(types(r), ['negative-duration'], 'a mixed-format negative duration is flagged, not skipped');
 
 r = analyzeRows([]);
 assert.deepStrictEqual(r, { chains: [], anomalies: [], notes: [], ok: true }, 'an empty window is clean');
