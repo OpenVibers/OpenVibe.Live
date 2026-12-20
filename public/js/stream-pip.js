@@ -317,6 +317,7 @@
         else if (what === 'reset') o.float.reset();
         else if (what === 'float') { o.float.toggleMode(); }
         else if (what === 'mute') {
+            o.mutedTouched = true;   // the viewer's own sound choice: a later Go Live default must not override it
             const geom = o.float.geom();
             const muted = !geom.muted;
             const v = o.el.querySelector('.ov-pip-video');
@@ -497,8 +498,11 @@
     function sync(pips) {
         if (!host) return;
         // Every listed source slot, live or not (M7-PIP): the push handler matches a go-live/ended for a slot
-        // that is listed but offline — it has no box yet, so the overlays map alone would miss it.
-        host.sources = new Set((Array.isArray(pips) ? pips : []).map((p) => p && Number(p.source_msid)).filter((n) => Number.isFinite(n)));
+        // that is listed but offline — it has no box yet, so the overlays map alone would miss it. The set only
+        // ever grows (review FIX, 12-20): a slot removed from the list and later re-added must still match its
+        // go-live push — the re-read's list is the truth, a stray poll for a formerly listed slot is harmless.
+        if (!host.sources) host.sources = new Set();
+        for (const p of (Array.isArray(pips) ? pips : [])) { const n = p && Number(p.source_msid); if (Number.isFinite(n)) host.sources.add(n); }
         const live = (Array.isArray(pips) ? pips : []).filter((p) => p && p.live && p.stream_id && p.source_msid);
         const keep = new Set(live.map((p) => p.source_msid));
         for (const [key, o] of host.overlays) {
@@ -509,9 +513,24 @@
             if (cur) {
                 // The list under this box may have changed (Go Live edit): take its new title and defaults
                 // either way, and reconnect in place only when the source restarted as a new stream (M7-PIP).
+                // A viewer who never placed this box themselves (no saved geom: saveGeom stamps `at`) follows
+                // the streamer's new place and sound default; their own placement and mute choice are theirs.
                 const restarted = cur.pip.stream_id !== pip.stream_id;
                 cur.pip = pip;
                 paintTitle(cur);
+                const nd = defaultsOf(pip);
+                if (cur.float && !(cur.geom && cur.geom.at)) {
+                    cur.float.set({ x: nd.x, y: nd.y, w: nd.w, mode: nd.mode, tuck: nd.tuck });
+                    cur.geom = cur.float.geom();
+                }
+                if (!cur.mutedTouched && cur.geom && cur.geom.muted !== nd.muted) {
+                    cur.geom.muted = nd.muted;
+                    if (cur.float) cur.float.set({ muted: nd.muted });   // the engine's geom stays the mute toggle's truth
+                    const v = cur.el && cur.el.querySelector('.ov-pip-video');
+                    if (v) v.muted = nd.muted;
+                    const mb = cur.el && cur.el.querySelector('[data-act="mute"]');
+                    if (mb) muteButton(mb, nd.muted, pip.title || 'Picture-in-picture');
+                }
                 if (restarted) { cur.tries = 0; connect(cur); }
                 else if (cur.state === 'offline' && !cur.retryTimer) connect(cur);
                 return;
@@ -545,11 +564,14 @@
     async function poll() {
         if (!host || document.hidden) return;
         const myGen = host.gen;
+        // Only the newest poll may apply (review FIX, 12-20): a slow older response landing after a fresher
+        // one must not resurrect a PiP the streamer just removed, or undo a source restart.
+        const seq = (host.pollSeq = (host.pollSeq || 0) + 1);
         try {
             const r = await fetch(`/api/streams/${encodeURIComponent(host.streamId)}/pips`, { credentials: 'same-origin' });
             if (!r.ok) return;
             const d = await r.json();
-            if (host && host.gen === myGen) sync(d.pips);
+            if (host && host.gen === myGen && host.pollSeq === seq) { host.applied = true; sync(d.pips); }
         } catch { /* the next poll tries again */ }
     }
 
@@ -567,14 +589,11 @@
             : (stream.pip_overlay ? [Object.assign({ source_msid: stream.pip_overlay.source_msid || 0 }, stream.pip_overlay)] : []);
         // Always watch, even with no PIPs yet (M7-PIP): a streamer can add the first one on Go Live while this
         // page is open, and a page that never polls never learns. One small request a poll (instant on push).
-        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null };
+        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null, pollSeq: 0, applied: false };
         host = h;
-        if (pips.length) await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
-        if (host !== h) return;
-        sync(pips);
-        h.timer = setInterval(poll, POLL_MS);
-        // The page's live feed (openvibe:stream-live and friends, forwarded by live-notify.js): our slot or any
-        // slot we carry went live or ended, or a carried slot's PiP list changed — re-read at once.
+        // Watch from the first instant (review FIX, 12-20): the push listeners and the poll timer go in BEFORE
+        // the account read below, so an edit landing during page setup triggers a re-read instead of being
+        // missed; the catch-up poll after setup settles whatever arrived meanwhile.
         h.onPush = (e) => {
             if (host !== h) return;
             const mid = Number(e && e.detail && e.detail.managed_id);
@@ -590,6 +609,11 @@
             pollNow();   // polls were skipped while hidden; catch up at once on return
         };
         document.addEventListener('visibilitychange', h.onVis);
+        h.timer = setInterval(poll, POLL_MS);
+        if (pips.length) await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
+        if (host !== h) return;
+        if (!h.applied) sync(pips);   // a poll that already applied fresher data during setup wins over this payload
+        pollNow();
     }
 
     function detach() {

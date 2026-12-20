@@ -509,7 +509,6 @@ async function noteStreamMedia(streamId, { afterPublication } = {}) {
 const END_REASONS = new Set(['streamer', 'staff', 'broadcaster_left', 'ingest_ended', 'heartbeat_lost', 'dead_air']);
 
 async function endStream(streamId, reason = null, { atLastHeartbeat = false } = {}) {
-    let endedLive = null;   // the live -> ended transition, announced after the transaction (M7-PIP)
     const result = await getDb().tx(async () => {
         const stream = await get('SELECT started_at, ended_at, is_live, managed_stream_id FROM streams WHERE id = ? FOR UPDATE', [streamId]);
         if (!stream) return null;
@@ -538,15 +537,18 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
                  WHERE id = ?`,
                 [why, deliberate, streamId]
             );
-        if (stream.is_live && !ended) endedLive = { id: streamId, managed_stream_id: stream.managed_stream_id };
         if (stream.is_live && !await get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NULL', [streamId])) {
             await fireStreamLifecycle('ended', streamId);
+            // Viewers carrying this stream as a picture-in-picture draw its box away now (M7-PIP) — but only
+            // once the OUTERMOST transaction commits: endStream also runs nested inside a caller's transaction
+            // (openre mirror parking), whose rollback must not leave a public "ended" for a stream still live.
+            // afterCommit gives exactly that, and the unpublished-reservation gate above (the same one the
+            // lifecycle uses) keeps never-published streams out of the public feed.
+            const endedRow = { id: streamId, managed_stream_id: stream.managed_stream_id };
+            getDb().afterCommit(() => { try { require('../streaming/live-events').emitStreamEnded(endedRow); } catch { /* the poll still settles it */ } });
         }
         return result;
     });
-    // Viewers carrying this stream as a picture-in-picture draw its box away now (M7-PIP); a repeat end of an
-    // already-ended stream announces nothing (endedLive is only set on the transition above).
-    if (endedLive) { try { require('../streaming/live-events').emitStreamEnded(endedLive); } catch { /* the poll still settles it */ } }
     return result;
 }
 

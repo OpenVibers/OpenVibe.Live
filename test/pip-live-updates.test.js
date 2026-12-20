@@ -135,6 +135,17 @@ try {
     assert.deepStrictEqual(seen, [502], 'ending an already-ended stream again pushes nothing more');
     sse3.close();
     console.log('OK D: exactly one stream-ended per live -> ended transition');
+
+    // ── E: an unpublished OpenRestream reservation announces no public end (review FIX, 12-20) ──
+    await db.run(`INSERT INTO streams (id, user_id, managed_stream_id, is_live, protocol) OVERRIDING SYSTEM VALUE VALUES (503, 1, 11, 1, 'webrtc')`);
+    await db.run(`INSERT INTO stream_openre_reservations (stream_id, published_at) VALUES (503, NULL)`);
+    const sse4 = await sseReader();
+    await db.endStream(503, 'ingest_ended');
+    liveEvents.emitStreamEnded({ id: 500, managed_stream_id: 10 });   // sentinel: anything emitted before it arrived first
+    const sentinel4 = await sse4.next('event: stream-ended');
+    assert.strictEqual(sentinel4.stream_id, 500, 'the unpublished reservation announced no public end (only the sentinel arrived)');
+    sse4.close();
+    console.log('OK E: unpublished reservations stay out of the public end feed');
 } finally {
     liveEvents.closeAll();
     server.close();
