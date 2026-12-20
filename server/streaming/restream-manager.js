@@ -978,6 +978,12 @@ class RestreamManager extends EventEmitter {
             // Kick requires 48000 Hz sample rate; use it for all platforms (universally compatible)
             args.push(
                 '-map', '0:a:0',
+                // 12-19 (the owner, live: "the audio on YouTube specifically, chop, chop, chop"): a WebRTC input is stamped
+                // with arrival time (-use_wallclock_as_timestamps), so network jitter became gaps and overlaps in the audio
+                // timestamps. Twitch and Kick play through them; YouTube's ingest re-times audio strictly and chops it.
+                // aresample=async keeps the audio continuous: it stretches or squeezes by up to 1000 samples a second to
+                // follow the clock, pads or trims a real gap (over 0.1 s) at once, and starts at zero with the video.
+                '-af', 'aresample=async=1000:min_hard_comp=0.100000:first_pts=0',
                 '-c:a', 'aac',
                 '-b:a', audioBitrate,
                 '-ar', '48000',
