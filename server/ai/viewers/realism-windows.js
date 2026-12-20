@@ -11,24 +11,37 @@
  * Input schema (Real Chat rows):
  *   - Eligible human viewer lines: message_type absent/chat, a native sender (user_id/anon_id/username) on a native
  *     or known human relay platform (source_platform null/empty, twitch, kick, youtube/yt, rs/robotstreamer, cam,
- *     openvibe), with no AI/bot/assistant provenance and no hidden/deleted/expired flags.
+ *     openvibe), with no AI/bot/assistant provenance and no hidden/deleted/expired/filtered/moderation flags.
  *   - Verified AI viewer lines: message_type absent/chat, explicit AI/bot provenance (is_ai, is_ai_viewer, isBot,
- *     is_bot, fromAi, frame.is_ai, source_platform/origin/kind 'ai', metadata.bot/bot_id/source ambient|clone, or
- *     a botNames match) and not a Vibe assistant reply.
+ *     is_bot, fromAi, frame.is_ai, source_platform/origin/kind 'ai', metadata.bot/bot_id/source ambient|clone) and
+ *     not a Vibe assistant reply, with no explicit human/native provenance. A configured botNames username match
+ *     alone is NEVER proof of a bot: a native/relay human row keeps 'real' even when its username is in botNames
+ *     (botNames is used only so those names are anonymized out of emitted text when provided).
  *   - Excluded from BOTH sides: Vibe assistant replies (source_platform 'ai' with metadata.source 'vibe-voice',
  *     username 'Vibe', assistant flags/roles), donations/system/moderation/other message types, deleted,
- *     filtered, hidden, expired (auto_delete_at in the past) or ambiguous rows.
+ *     filtered, hidden, expired (auto_delete_at/expires_at in the past or an expired flag), relay-masked or
+ *     ambiguous rows, and mixed human+AI provenance.
  *
- * Pairing: rows are grouped by stream/broadcast identity (stream_id/streamId/broadcast_id/broadcastId, then a
- * channel id fallback; missing ids form one deterministic group and never mix with explicit ids). Only complete
- * full windows inside one group are paired; the newest group with complete pairs (newest timestamp, else newest
- * numeric id, else newest row position) is returned, so bot and real lines from different broadcasts never pair.
- * Output lines are anonymous plain message text (no handles, no (AI)/[AI] labels) and window ids are numeric
- * strings ("1", "2", ...) matching Live#1620's makeBlindPairs() keys and numeric judge answers.
+ * Pairing: rows are grouped by a KNOWN broadcast identity: broadcast_id/broadcastId first, else
+ * stream_id/streamId, normalized so "78" and 78 match (same broadcast). A bare channel id fallback or missing ids
+ * is NOT a known broadcast and can never pair. Only complete full windows inside one known-broadcast group are
+ * eligible. Every window records its member row timestamps (SQL "YYYY-MM-DD HH:MM:SS" UTC, ISO-8601, or numeric
+ * epoch ms); a window with a missing or invalid timestamp cannot pair. A real window and a bot window pair only
+ * when their closed intervals [min(start), max(end)] overlap: real.start <= bot.end && bot.start <= real.end
+ * (touching endpoints count, gaps of any size do not). Windows are matched one-to-one deterministically in
+ * chronological start/end order: each real window takes the earliest unpaired overlapping bot window, unmatched
+ * windows are skipped, then pairs are numbered "1", "2", ... in chronological real-window order. The newest
+ * broadcast/stream group that yields at least one overlapping pair is returned, so bot and real lines from
+ * different broadcasts or from different broadcasts' windows never pair.
+ * Output lines are anonymous plain message text: leading and inline handles (own/other usernames, configured
+ * botNames, @mentions, relay tagged "[platform] user"/"platform:user" prefixes) are replaced with a neutral token
+ * or stripped, and (AI)/[AI]/AI: labels are removed; window ids are numeric strings ("1", "2", ...) matching
+ * Live#1620's makeBlindPairs() keys and numeric judge answers.
  *
  * Read-only: builds windows from chat rows and lazily reads fresh channel messages directly from Chat's typed
- * client (no chat-reads cache, so deletions and outages never serve stale data). No DB writes, no UI, no outbound
- * fetch beyond the injected/default Chat read. Judging and admin wiring wait on Live#1620 and the engine/admin PRs.
+ * client (no chat-reads cache, so deletions, expiry, filtering and outages never serve stale data). No DB writes,
+ * no UI, no outbound fetch beyond the injected/default Chat read. Judging and admin wiring wait on Live#1620 and
+ * the engine/admin PRs.
  */
 
 const CHAT_READ_LIMIT = 500;
@@ -52,11 +65,21 @@ const HUMAN_PLATFORMS = new Set(['twitch', 'kick', 'youtube', 'yt', 'rs', 'robot
 const HUMAN_TOKENS = new Set(['human', 'chat', 'viewer', 'user', 'native', 'openvibe', 'live', 'web', 'site']);
 const AI_TOKENS = new Set(['ai', 'bot', 'ai viewer', 'ai-viewer', 'ai_viewer', 'viewer-bot', 'viewer_bot', 'ai-bot', 'ai_bot']);
 const ASSISTANT_SOURCES = new Set(['vibe-voice', 'vibe', 'vibe-assistant', 'vibe_assistant', 'assistant']);
+const RELAY_PLATFORMS_SOURCE = 'twitch|kick|youtube|yt|robotstreamer|rs|cam|openvibe|live|native|web|site';
+const RELAY_PREFIX_AT_USERNAME = new RegExp(`^(?:\\[\\s*(?:${RELAY_PLATFORMS_SOURCE})\\s*\\]|(?:${RELAY_PLATFORMS_SOURCE})\\s*:)\\s*(.+)$`, 'i');
+const RELAY_LEADING_BRACKET = /^\s*\[\s*[A-Za-z][A-Za-z0-9 _-]{0,24}\s*\]\s*(?:@?[A-Za-z0-9_][A-Za-z0-9_.-]*\s*:\s*)?/i;
+const RELAY_LEADING_COLON = new RegExp(`^\\s*(?:${RELAY_PLATFORMS_SOURCE})\\s*:(?=\\S)\\s*`, 'i');
+const RELAY_INLINE_TAG = new RegExp(`\\s*\\[\\s*(?:${RELAY_PLATFORMS_SOURCE})\\s*\\]\\s*`, 'gi');
+const MENTION_RE = /(?<![A-Za-z0-9_])@[\p{L}\p{N}_](?:[\p{L}\p{N}_.-]*[\p{L}\p{N}_])?/gu;
+const INLINE_COLON_LABEL = /(^|\s)(?:ai\s*viewer|ai\s*bot|ai|bot)\s*:\s*/gi;
+const NEUTRAL_HANDLE_CANDIDATES = ['someone', 'a viewer', 'participant'];
+const MAX_ANONYMIZED_HANDLES = 2000;
 
 const AI_LABEL_ALTERNATION = 'ai\\s*viewer|ai\\s*bot|ai|bot';
 const LEADING_NAMED_LABEL = new RegExp(`^\\s*[^:\\n]{1,64}?\\s*(?:\\((?:${AI_LABEL_ALTERNATION})\\)|\\[(?:${AI_LABEL_ALTERNATION})\\])\\s*:\\s*`, 'i');
 const LEADING_LABEL = new RegExp(`^\\s*(?:\\[(?:${AI_LABEL_ALTERNATION})\\]|\\((?:${AI_LABEL_ALTERNATION})\\)|(?:${AI_LABEL_ALTERNATION})\\s*:)\\s*`, 'i');
 const INLINE_LABEL = new RegExp(`\\s*(?:\\[(?:${AI_LABEL_ALTERNATION})\\]|\\((?:${AI_LABEL_ALTERNATION})\\))\\s*`, 'gi');
+const TRAILING_AI_LABEL = new RegExp(`\\s*(?:\\((?:${AI_LABEL_ALTERNATION})\\)|\\[(?:${AI_LABEL_ALTERNATION})\\])\\s*$`, 'i');
 
 function boundedInt(value, fallback, max) {
     const n = typeof value === 'number' ? value : Number(value);
@@ -118,27 +141,47 @@ function parseMetadata(row) {
 }
 
 function parseTimestamp(value) {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
     if (value == null) return NaN;
     const s = String(value).trim();
     if (!s) return NaN;
+    if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+        const n = Number(s);
+        return Number.isFinite(n) ? n : NaN;
+    }
     const iso = /[TtZz]|[+-]\d\d:?\d\d$/.test(s) ? s : s.replace(' ', 'T') + 'Z';
     const at = Date.parse(iso);
     return Number.isFinite(at) ? at : NaN;
 }
 
-function isHiddenRow(row) {
-    for (const key of ['deleted', 'is_deleted', 'is_filtered', 'filtered', 'removed', 'is_removed', 'hidden', 'is_hidden']) {
+function resolveNow(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim() !== '') {
+        const at = parseTimestamp(value);
+        if (Number.isFinite(at)) return at;
+    }
+    return Date.now();
+}
+
+function isHiddenRow(row, nowMs = Date.now()) {
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    for (const key of [
+        'deleted', 'is_deleted', 'is_filtered', 'filtered', 'removed', 'is_removed', 'hidden', 'is_hidden',
+        'expired', 'is_expired', 'moderated', 'is_moderated', 'moderation_hidden', 'is_moderation_hidden',
+        'relay_hidden', 'is_relay_hidden', 'hidden_relay', 'relay_masked', 'is_relay_masked',
+    ]) {
         const flag = parseFlag(row[key]);
         if (flag === true || flag === null) return true;
     }
-    for (const key of ['deleted_at', 'removed_at', 'hidden_at']) {
+    for (const key of ['deleted_at', 'removed_at', 'hidden_at', 'filtered_at', 'moderated_at']) {
         const value = row[key];
         if (value != null && String(value).trim() !== '') return true;
     }
-    if (row.auto_delete_at != null && String(row.auto_delete_at).trim() !== '') {
-        const at = parseTimestamp(row.auto_delete_at);
-        if (!Number.isFinite(at) || at <= Date.now()) return true;
+    for (const key of ['auto_delete_at', 'expires_at']) {
+        if (row[key] != null && String(row[key]).trim() !== '') {
+            const at = parseTimestamp(row[key]);
+            if (!Number.isFinite(at) || at <= now) return true;
+        }
     }
     return false;
 }
@@ -202,13 +245,24 @@ function hasSenderIdentity(row) {
     return Number.isFinite(uid) && uid > 0;
 }
 
+/** 'neutral' for an absent token, 'ai'/'human' for a known token, null for an unknown provenance token. */
+function provenanceClass(value, humanSet) {
+    const t = token(value);
+    if (t === '') return 'neutral';
+    if (isAiToken(t)) return 'ai';
+    if (humanSet.has(t)) return 'human';
+    return null;
+}
+
 /**
  * Classify a row as 'real', 'bot' or null (excluded). Only eligible human chat lines and verified viewer-bot
  * lines qualify; assistant, donation/system/moderation, hidden and ambiguous rows are excluded from both sides.
+ * 'bot' requires verified AI/bot provenance and no explicit human/native provenance. A configured botNames match
+ * never classifies a row by itself: native and relay human rows stay 'real' even when their username matches.
  */
-function classifyRow(row, botNames) {
+function classifyRow(row, now) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
-    if (isHiddenRow(row)) return null;
+    if (isHiddenRow(row, now)) return null;
 
     const messageType = token(row.message_type);
     if (messageType && messageType !== 'chat') return null;
@@ -223,34 +277,23 @@ function classifyRow(row, botNames) {
     const metaKind = token(meta && meta.kind);
     if (metaKind === 'donation' || metaKind === 'goal-reached' || metaKind === 'system' || metaKind === 'moderation' || metaKind === 'assistant') return null;
 
-    const source = token(row.source_platform);
-    const origin = token(row.origin);
-    const kind = token(row.kind);
-
-    const knownAiSource = isAiToken(source) || isAiToken(origin) || isAiToken(kind);
-    const knownHumanSource = source === '' || HUMAN_PLATFORMS.has(source);
-    const knownHumanOrigin = origin === '' || HUMAN_TOKENS.has(origin);
-    const knownHumanKind = kind === '' || HUMAN_TOKENS.has(kind);
-
+    const sourceClass = provenanceClass(row.source_platform, HUMAN_PLATFORMS);
+    const originClass = provenanceClass(row.origin, HUMAN_TOKENS);
+    const kindClass = provenanceClass(row.kind, HUMAN_TOKENS);
     // Unknown provenance tokens are ambiguous: never silently count them as human or bot.
-    if (!knownAiSource && !knownHumanSource) return null;
-    if (!isAiToken(origin) && !knownHumanOrigin) return null;
-    if (!isAiToken(kind) && !knownHumanKind) return null;
+    if (sourceClass === null || originClass === null || kindClass === null) return null;
 
-    const username = cleanText(row.username).toLowerCase();
-    const botNameMatch = Boolean(username) && botNames.has(username);
-    const botSignal = hasBotSignal(row, meta);
-    const explicitHuman = origin === 'human' || origin === 'viewer' || origin === 'user' || kind === 'human'
-        || (source !== '' && HUMAN_PLATFORMS.has(source));
+    const humanProvenance = sourceClass === 'human' || originClass === 'human' || kindClass === 'human';
+    const aiProvenance = sourceClass === 'ai' || originClass === 'ai' || kindClass === 'ai';
+    const botSignal = aiProvenance || hasBotSignal(row, meta);
 
-    if (botSignal || botNameMatch) {
+    if (botSignal) {
         // A row claiming both human and AI provenance is ambiguous, not a verified viewer bot.
-        if (botSignal && explicitHuman) return null;
-        if (botNameMatch && explicitHuman && !botSignal) return null;
+        if (humanProvenance) return null;
         return 'bot';
     }
 
-    if (!knownHumanSource || !knownHumanOrigin || !knownHumanKind) return null;
+    // No verified bot origin: configured botNames is never proof. Native/relay human rows stay real.
     return 'real';
 }
 
@@ -267,41 +310,8 @@ function escapeRegExp(text) {
 function stripHandlePrefix(text, username) {
     const name = cleanText(username);
     if (!name) return text;
-    const re = new RegExp(`^\\s*${escapeRegExp(name)}\\s*(?:\\((?:${AI_LABEL_ALTERNATION})\\)|\\[(?:${AI_LABEL_ALTERNATION})\\])?\\s*:\\s*`, 'i');
+    const re = new RegExp(`^\\s*${escapeRegExp(name)}\\s*(?:\\((?:${AI_LABEL_ALTERNATION})\\)|\\[(?:${AI_LABEL_ALTERNATION})\\]|(?:${AI_LABEL_ALTERNATION}))?\\s*:\\s*`, 'i');
     return text.replace(re, '');
-}
-
-/** Anonymous plain text only: no username/handle, no (AI)/[AI] labels, whitespace/control collapsed and clipped. */
-function formatLine(row, maxLineChars) {
-    const rawText = row.message ?? row.text ?? row.body;
-    let text = cleanText(rawText);
-    if (!text) return '';
-    text = stripHandlePrefix(text, row.username);
-    text = text.replace(LEADING_NAMED_LABEL, '');
-    let previous;
-    do {
-        previous = text;
-        text = text.replace(LEADING_LABEL, '');
-    } while (text !== previous);
-    text = text.replace(INLINE_LABEL, ' ');
-    text = cleanText(text);
-    if (!text) return '';
-    return text.slice(0, maxLineChars).trim();
-}
-
-/** Consecutive full windows of `windowLines` lines; any older partial group is dropped, newest kept, chronological. */
-function fullWindows(lines, windowLines, maxWindows) {
-    const complete = Math.floor(lines.length / windowLines);
-    if (!complete) return [];
-    const offset = lines.length - complete * windowLines;
-    const count = Math.min(complete, maxWindows);
-    const first = complete - count;
-    const windows = [];
-    for (let i = 0; i < count; i += 1) {
-        const start = offset + (first + i) * windowLines;
-        windows.push(lines.slice(start, start + windowLines));
-    }
-    return windows;
 }
 
 function normalizeBotNames(rawNames) {
@@ -315,6 +325,168 @@ function normalizeBotNames(rawNames) {
     return names;
 }
 
+/**
+ * Add a stored username/display handle and its safe variants (relay prefix stripped, trailing (AI)/[AI]
+ * suffix stripped) to the anonymization set. Leading [AI] labels are not stripped so ordinary words are not
+ * over-masked; internal brackets stay part of the full handle.
+ */
+function addHandleVariants(handles, raw) {
+    const seen = new Set();
+    const visit = (value) => {
+        const text = cleanText(value).replace(/^@+/, '').trim();
+        if (!text) return;
+        const key = text.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        if (/[A-Za-z0-9]/.test(text)) handles.add(key);
+        const relay = RELAY_PREFIX_AT_USERNAME.exec(text);
+        if (relay) {
+            const inner = cleanText(relay[1]).replace(/^@+/, '').trim();
+            if (inner && inner.toLowerCase() !== key) visit(inner);
+        }
+        let base = text;
+        let changed = false;
+        while (TRAILING_AI_LABEL.test(base)) {
+            base = cleanText(base.replace(TRAILING_AI_LABEL, ''));
+            changed = true;
+        }
+        if (changed && base && base.toLowerCase() !== key) visit(base);
+    };
+    visit(raw);
+}
+
+function buildHandleContext(rows, botNames) {
+    const handles = new Set();
+    for (const name of botNames) addHandleVariants(handles, name);
+    for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+        addHandleVariants(handles, row.username);
+        addHandleVariants(handles, row.display_name);
+        addHandleVariants(handles, row.displayName);
+    }
+    const list = Array.from(handles)
+        .filter((name) => /[A-Za-z0-9]/.test(name))
+        .sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
+        .slice(0, MAX_ANONYMIZED_HANDLES);
+    const source = list.map(escapeRegExp).join('|');
+    const knownRegex = source
+        ? new RegExp(`(?<![A-Za-z0-9_-])(?:${source})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_])`, 'gi')
+        : null;
+    const leadingRegex = source ? new RegExp(`^\\s*@?(?:${source})\\s*:\\s*`, 'i') : null;
+    let neutral = '';
+    for (const candidate of NEUTRAL_HANDLE_CANDIDATES) {
+        const lower = candidate.toLowerCase();
+        if (handles.has(lower)) continue;
+        if (knownRegex) {
+            knownRegex.lastIndex = 0;
+            if (knownRegex.test(candidate)) continue;
+        }
+        neutral = candidate;
+        break;
+    }
+    return { handles, source, knownRegex, leadingRegex, neutral };
+}
+
+function maskMentionsAndHandles(text, context) {
+    let out = text;
+    if (context.knownRegex) {
+        if (context.leadingRegex) out = out.replace(context.leadingRegex, '');
+        out = out.replace(context.knownRegex, context.neutral);
+        context.knownRegex.lastIndex = 0;
+    }
+    out = out.replace(MENTION_RE, context.neutral);
+    return out;
+}
+
+/** Anonymous plain text only: no username/handle, no @mentions, no relay tags, no (AI)/[AI] labels. */
+function formatLine(row, maxLineChars, context) {
+    const rawText = row.message ?? row.text ?? row.body;
+    let text = cleanText(rawText);
+    if (!text) return '';
+    const ctx = context || { handles: new Set(), source: '', knownRegex: null, leadingRegex: null, neutral: '' };
+
+    text = stripHandlePrefix(text, row.username);
+    text = text.replace(LEADING_NAMED_LABEL, '');
+    let previous;
+    do {
+        previous = text;
+        text = text.replace(LEADING_LABEL, '');
+    } while (text !== previous);
+    text = text.replace(RELAY_LEADING_BRACKET, '');
+    text = text.replace(RELAY_LEADING_COLON, '');
+    text = text.replace(INLINE_LABEL, ' ');
+    text = text.replace(INLINE_COLON_LABEL, '$1');
+    text = text.replace(RELAY_INLINE_TAG, ' ');
+    text = maskMentionsAndHandles(text, ctx);
+    text = cleanText(text);
+    if (!text) return '';
+    return text.slice(0, maxLineChars).trim();
+}
+
+/** Consecutive full windows of `windowLines` entries; older partial group dropped, newest kept, chronological. */
+function fullWindows(entries, windowLines, maxWindows) {
+    const complete = Math.floor(entries.length / windowLines);
+    if (!complete) return [];
+    const offset = entries.length - complete * windowLines;
+    const count = Math.min(complete, maxWindows);
+    const first = complete - count;
+    const windows = [];
+    for (let i = 0; i < count; i += 1) {
+        const startIndex = offset + (first + i) * windowLines;
+        const slice = entries.slice(startIndex, startIndex + windowLines);
+        const lines = [];
+        let valid = slice.length === windowLines;
+        let start = Infinity;
+        let end = -Infinity;
+        for (const entry of slice) {
+            lines.push(entry.line);
+            if (!Number.isFinite(entry.at)) {
+                valid = false;
+                continue;
+            }
+            if (entry.at < start) start = entry.at;
+            if (entry.at > end) end = entry.at;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end)) valid = false;
+        windows.push({ lines, valid, start: valid ? start : NaN, end: valid ? end : NaN, order: i });
+    }
+    return windows;
+}
+
+/** Closed-interval overlap: [a.start,a.end] intersects [b.start,b.end], equality allowed, any gap excluded. */
+function windowsOverlap(a, b) {
+    return Boolean(a && b && a.valid && b.valid && a.start <= b.end && b.start <= a.end);
+}
+
+/** One-to-one chronological greedy pairing: each real window takes the earliest unpaired overlapping bot window. */
+function pairWindows(realWindows, botWindows) {
+    const compareChronology = (a, b) => {
+        const av = Number.isFinite(a.start) ? 0 : 1;
+        const bv = Number.isFinite(b.start) ? 0 : 1;
+        if (av !== bv) return av - bv;
+        if (a.start !== b.start) return a.start - b.start;
+        if (a.end !== b.end) return a.end - b.end;
+        return a.order - b.order;
+    };
+    const realSorted = realWindows.slice().sort(compareChronology);
+    const botSorted = botWindows.slice().sort(compareChronology);
+    const usedBot = new Set();
+    const pairs = [];
+    for (const real of realSorted) {
+        if (!real.valid) continue;
+        let match = null;
+        for (const bot of botSorted) {
+            if (!bot.valid || usedBot.has(bot) || !windowsOverlap(real, bot)) continue;
+            match = bot;
+            break;
+        }
+        if (!match) continue;
+        usedBot.add(match);
+        pairs.push({ real: real.lines, bot: match.lines });
+    }
+    return pairs;
+}
+
 function normalizeIdentity(value) {
     if (typeof value === 'number' && Number.isFinite(value)) return value > 0 ? String(value) : '';
     if (typeof value === 'string') {
@@ -325,17 +497,20 @@ function normalizeIdentity(value) {
     return '';
 }
 
-/** Broadcast/stream grouping key; missing ids stay in their own deterministic group, never mixing with explicit ids. */
-function groupKeyFor(row) {
-    for (const field of ['stream_id', 'streamId', 'broadcast_id', 'broadcastId']) {
+/**
+ * Known broadcast identity for pairing: broadcast_id/broadcastId first, else stream_id/streamId. Channel
+ * fallback and missing ids are kept as deterministic groups but marked unknown so they never pair.
+ */
+function groupIdentityFor(row) {
+    for (const field of ['broadcast_id', 'broadcastId', 'stream_id', 'streamId']) {
         const id = normalizeIdentity(row[field]);
-        if (id) return `stream:${id}`;
+        if (id) return { key: `broadcast:${id}`, knownBroadcast: true };
     }
     for (const field of ['channel_id', 'channelId', 'channel_user_id']) {
         const id = normalizeIdentity(row[field]);
-        if (id) return `channel:${id}`;
+        if (id) return { key: `channel:${id}`, knownBroadcast: false };
     }
-    return 'none';
+    return { key: 'none', knownBroadcast: false };
 }
 
 function rowTimestamp(row) {
@@ -344,13 +519,14 @@ function rowTimestamp(row) {
 
 /**
  * @param {Array<object>} rows chat rows (oldest→newest or any order with numeric ids)
- * @param {{ botNames?: string[], windowLines?: number, maxWindows?: number, maxRows?: number, maxLineChars?: number }} options
+ * @param {{ botNames?: string[], windowLines?: number, maxWindows?: number, maxRows?: number, maxLineChars?: number, now?: number|string }} options
  * @returns {Array<{ id: string, real: string[], bot: string[] }>}
  */
 function buildRealismWindows(rows, options = {}) {
     try {
         if (!Array.isArray(rows)) return [];
         const bounds = normalizeOptions(options);
+        const now = resolveNow(bounds.opts.now);
         const botNames = normalizeBotNames(bounds.opts.botNames);
 
         // Scan at most a bounded newest slice of the input, then keep only well-formed, still-visible rows.
@@ -359,7 +535,7 @@ function buildRealismWindows(rows, options = {}) {
         for (let i = scanStart; i < rows.length; i += 1) {
             const row = rows[i];
             if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
-            if (isHiddenRow(row)) continue;
+            if (isHiddenRow(row, now)) continue;
             kept.push({ row, index: i });
         }
         if (!kept.length) return [];
@@ -369,15 +545,16 @@ function buildRealismWindows(rows, options = {}) {
             kept.sort((a, b) => Number(a.row.id) - Number(b.row.id) || a.index - b.index);
         }
         const newest = kept.slice(-bounds.maxRows);
+        const handleContext = buildHandleContext(newest.map((entry) => entry.row), botNames);
 
         const groups = new Map();
         for (let pos = 0; pos < newest.length; pos += 1) {
             const entry = newest[pos];
-            const key = groupKeyFor(entry.row);
-            let group = groups.get(key);
+            const identity = groupIdentityFor(entry.row);
+            let group = groups.get(identity.key);
             if (!group) {
-                group = { key, entries: [], latestTime: -Infinity, latestId: -Infinity, latestIndex: -1 };
-                groups.set(key, group);
+                group = { key: identity.key, knownBroadcast: identity.knownBroadcast, entries: [], latestTime: -Infinity, latestId: -Infinity, latestIndex: -1 };
+                groups.set(identity.key, group);
             }
             group.entries.push({ row: entry.row, pos });
             const at = rowTimestamp(entry.row);
@@ -395,33 +572,30 @@ function buildRealismWindows(rows, options = {}) {
             return b.latestIndex - a.latestIndex;
         });
 
-        // Newest broadcast/stream with complete pairs wins; older broadcasts never supply lines to its pairs.
+        // Newest known broadcast/stream with overlapping complete pairs wins; unknown groups never supply pairs.
         for (const group of groupList) {
+            if (!group.knownBroadcast) continue;
             let entries = group.entries;
             if (entries.every((entry) => hasNumericId(entry.row.id))) {
                 entries = entries.slice().sort((a, b) => Number(a.row.id) - Number(b.row.id) || a.pos - b.pos);
             }
-            const realLines = [];
-            const botLines = [];
+            const realEntries = [];
+            const botEntries = [];
             for (const entry of entries) {
-                const side = classifyRow(entry.row, botNames);
+                const side = classifyRow(entry.row, now);
                 if (!side) continue;
-                const line = formatLine(entry.row, bounds.maxLineChars);
+                const line = formatLine(entry.row, bounds.maxLineChars, handleContext);
                 if (!line) continue;
-                if (side === 'bot') botLines.push(line);
-                else realLines.push(line);
+                const item = { line, at: rowTimestamp(entry.row) };
+                if (side === 'bot') botEntries.push(item);
+                else realEntries.push(item);
             }
 
-            const realWindows = fullWindows(realLines, bounds.windowLines, bounds.maxWindows);
-            const botWindows = fullWindows(botLines, bounds.windowLines, bounds.maxWindows);
-            const pairs = Math.min(realWindows.length, botWindows.length);
-            if (!pairs) continue;
-
-            const out = [];
-            for (let i = 0; i < pairs; i += 1) {
-                out.push({ id: String(i + 1), real: realWindows[i], bot: botWindows[i] });
-            }
-            return out;
+            const realWindows = fullWindows(realEntries, bounds.windowLines, bounds.maxWindows);
+            const botWindows = fullWindows(botEntries, bounds.windowLines, bounds.maxWindows);
+            const pairs = pairWindows(realWindows, botWindows);
+            if (!pairs.length) continue;
+            return pairs.map((pair, i) => ({ id: String(i + 1), real: pair.real, bot: pair.bot }));
         }
         return [];
     } catch {

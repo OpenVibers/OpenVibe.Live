@@ -91,10 +91,20 @@ function scoreBlindAnswers(key, answers) {
     };
 }
 
+const DEFAULT_TIME = '2026-12-20 12:00:00';
+
+function withRowDefaults(row) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+    return { stream_id: 1, timestamp: DEFAULT_TIME, ...row };
+}
+
 function botDummies(count, { withIds = false } = {}) {
     const out = [];
     for (let i = 0; i < count; i += 1) {
-        const row = { username: 'joiner', message: `dummy ${i + 1}`, message_type: 'chat', is_ai_viewer: true };
+        const row = {
+            username: 'joiner', message: `dummy ${i + 1}`, message_type: 'chat', is_ai_viewer: true,
+            stream_id: 1, timestamp: DEFAULT_TIME,
+        };
         if (withIds) row.id = 100000 + i;
         out.push(row);
     }
@@ -102,15 +112,21 @@ function botDummies(count, { withIds = false } = {}) {
 }
 
 function humanRow(id, message, extra = {}) {
-    return { id, username: 'human', message, message_type: 'chat', source_platform: null, ...extra };
+    return {
+        id, username: 'human_account', message, message_type: 'chat', source_platform: null,
+        stream_id: 1, timestamp: DEFAULT_TIME, ...extra,
+    };
 }
 
 function botRow(id, message, extra = {}) {
-    return { id, username: 'Sora (AI)', message, message_type: 'chat', source_platform: 'ai', is_ai: true, metadata: { bot: 1, bot_id: id, source: 'ambient' }, ...extra };
+    return {
+        id, username: 'Sora (AI)', message, message_type: 'chat', source_platform: 'ai', is_ai: true,
+        metadata: { bot: 1, bot_id: id, source: 'ambient' }, stream_id: 1, timestamp: DEFAULT_TIME, ...extra,
+    };
 }
 
 function realLines(rows, options = {}) {
-    const windows = buildRealismWindows([...rows, ...botDummies(rows.length)], {
+    const windows = buildRealismWindows([...rows.map(withRowDefaults), ...botDummies(rows.length)], {
         windowLines: 1,
         maxWindows: 100,
         ...options,
@@ -121,7 +137,10 @@ function realLines(rows, options = {}) {
 function sideRows(prefix, count, extra = {}) {
     const out = [];
     for (let i = 0; i < count; i += 1) {
-        out.push({ username: 'u', message: `${prefix}${i + 1}`, message_type: 'chat', ...extra });
+        out.push({
+            username: 'u', message: `${prefix}${i + 1}`, message_type: 'chat',
+            stream_id: 1, timestamp: DEFAULT_TIME, ...extra,
+        });
     }
     return out;
 }
@@ -158,8 +177,11 @@ async function main() {
         { id: 25, username: 'conflict', message: 'conflicting provenance', message_type: 'chat', source_platform: 'twitch', is_ai: true },
         { id: 26, message: 'no sender identity', message_type: 'chat' },
         { id: 27, username: 'role', message: 'system role', message_type: 'chat', role: 'system' },
+        { id: 28, username: '[Twitch] bot_relay', message: 'relayed bot viewer conflict', message_type: 'chat', source_platform: 'twitch', is_ai_viewer: true },
+        { id: 29, username: '[Mystery] relay', message: 'ambiguous relay platform', message_type: 'chat', source_platform: 'mystery' },
+        { id: 30, username: 'conflict2', message: 'human relay plus metadata bot', message_type: 'chat', source_platform: 'kick', metadata: { bot: 1, source: 'ambient' } },
     ];
-    const verifiedSplit = buildRealismWindows([...baseExcluded, ...excludedRows], { windowLines: 2, maxWindows: 10 });
+    const verifiedSplit = buildRealismWindows([...baseExcluded, ...excludedRows.map(withRowDefaults)], { windowLines: 2, maxWindows: 10 });
     assert.deepStrictEqual(verifiedSplit, [{
         id: '1',
         real: ['hello there', 'second line'],
@@ -173,7 +195,7 @@ async function main() {
             humanRow(2, 'h two'),
             botRow(3, 'b one'),
             botRow(4, 'b two'),
-            { ...row, id: 5 },
+            { ...withRowDefaults(row), id: 5 },
         ];
         assert.deepStrictEqual(buildRealismWindows(rows, { windowLines: 2, maxWindows: 10 }), [{
             id: '1', real: ['h one', 'h two'], bot: ['b one', 'b two'],
@@ -183,9 +205,10 @@ async function main() {
 
     // Verified viewer-bot variants all land in the bot window.
     function pairedSide(row, side, message, options = {}) {
+        const rowWithId = { ...withRowDefaults(row), id: side === 'bot' ? 2 : 1 };
         const rows = side === 'bot'
-            ? [humanRow(1, 'human line'), { ...row, id: 2 }]
-            : [{ ...row, id: 1 }, botRow(2, 'bot line')];
+            ? [humanRow(1, 'human line'), rowWithId]
+            : [rowWithId, botRow(2, 'bot line')];
         const out = buildRealismWindows(rows, { windowLines: 1, maxWindows: 10, ...options });
         assert.deepStrictEqual(out, [{
             id: '1',
@@ -210,14 +233,20 @@ async function main() {
         [{ username: 'b14', message: 'bot viewer helper', message_type: 'chat', is_viewer_bot: true }, 'bot viewer helper'],
     ];
     for (const [row, message] of botVariants) pairedSide(row, 'bot', message);
-    pairedSide({ username: 'SoRa', message: 'bot by name', message_type: 'chat' }, 'bot', 'bot by name', { botNames: [' sOrA '] });
-    pairedSide({ username: 'KAI', message: 'bot by name two', message_type: 'chat' }, 'bot', 'bot by name two', { botNames: ['kai'] });
+    pairedSide({ username: '[Twitch] relay_bot', message: 'relayed verified bot', message_type: 'chat', is_ai_viewer: true }, 'bot', 'relayed verified bot');
+    pairedSide({ username: '[Kick] sora3', message: 'relayed ai origin bot', message_type: 'chat', origin: 'ai' }, 'bot', 'relayed ai origin bot');
+    // Finding 1: a configured botNames username match alone NEVER makes a row a bot; native and relay human
+    // rows sharing a bot name stay real, while explicit verified AI origin still makes a bot.
+    pairedSide({ username: 'SoRa', message: 'shares bot name', message_type: 'chat' }, 'real', 'shares bot name', { botNames: [' sOrA '] });
+    pairedSide({ username: 'KAI', message: 'shares bot name two', message_type: 'chat' }, 'real', 'shares bot name two', { botNames: ['kai'] });
+    pairedSide({ username: 'SoRa', message: 'relayhuman shares bot name', message_type: 'chat', source_platform: 'twitch' }, 'real', 'relayhuman shares bot name', { botNames: ['sora'] });
+    pairedSide({ username: 'SoRa', message: 'verified bot by name', message_type: 'chat', is_ai_viewer: true, source_platform: 'ai' }, 'bot', 'verified bot by name', { botNames: ['sora'] });
     pairedSide({ username: 'SoRa', message: 'real name is not proof', message_type: 'chat' }, 'real', 'real name is not proof');
 
     // Verified human viewer chat rows land in the real window.
     const humanVariants = [
         [humanRow(0, 'native human chat', { username: 'ann', user_id: 7 }), 'native human chat'],
-        [{ username: 'minimal', message: 'minimal native chat' }, 'minimal native chat'],
+        [{ username: 'minimal', message: 'simple native chat' }, 'simple native chat'],
         [{ username: '', anon_id: 'anon7', message: 'anonymous chat', message_type: 'chat' }, 'anonymous chat'],
         [{ user_id: 8, message: 'id-only chat', message_type: 'chat' }, 'id-only chat'],
         [{ username: '[Twitch] alice', message: 'relay twitch chat', message_type: 'chat', source_platform: 'twitch' }, 'relay twitch chat'],
@@ -248,10 +277,10 @@ async function main() {
         { username: 'b7', message: 'basic bot seven', message_type: 'chat', origin: 'ai' },
         { username: 'b8', message: 'basic bot eight', message_type: 'chat', kind: 'ai' },
         { username: 'b9', message: 'basic bot nine', message_type: 'chat', frame: { is_ai: true } },
-        { username: 'SoRa', message: 'basic bot ten', message_type: 'chat' },
-        { username: 'KAI', message: 'basic bot eleven', message_type: 'chat' },
+        { username: 'SoRa', message: 'basic bot ten', message_type: 'chat', is_ai_viewer: true, source_platform: 'ai' },
+        { username: 'KAI', message: 'basic bot eleven', message_type: 'chat', is_ai_viewer: true, source_platform: 'ai' },
     ];
-    const basic = buildRealismWindows([...basicRealRows, ...basicBotRows], {
+    const basic = buildRealismWindows([...basicRealRows.map(withRowDefaults), ...basicBotRows.map(withRowDefaults)], {
         windowLines: 1,
         maxWindows: 20,
         botNames: [' sOrA ', 'kAi'],
@@ -324,12 +353,71 @@ async function main() {
         humanRow(3, 'extra human 3', { username: 'AI_Viewer_Human' }),
         botRow(4, '[AI viewer] great moment', { username: 'viewerbot' }),
         botRow(5, 'wow (AI) that was close', { username: 'botfan' }),
-        { id: 6, username: 'KAI', message: 'named bot line', message_type: 'chat' },
+        withRowDefaults({ id: 6, username: 'KAI', message: 'named bot line', message_type: 'chat', is_ai_viewer: true }),
     ], { windowLines: 1, maxWindows: 20, botNames: ['kai'] });
     assert.deepStrictEqual(labelExtra.map((w) => w.real[0]), ['extra human 1', 'extra human 2', 'extra human 3']);
     assert.deepStrictEqual(labelExtra.map((w) => w.bot[0]), ['great moment', 'wow that was close', 'named bot line']);
     assert.ok(!/\(ai\)|\[ai|\bai\s*:/i.test(JSON.stringify(labelExtra)));
     assert.ok(!JSON.stringify(labelExtra).includes('viewerbot') && !JSON.stringify(labelExtra).includes('botfan'));
+
+    // Finding 3: inline handles, mentions, relay tags and AI labels never reach the blind judge.
+    const inlineRows = [
+        humanRow(1, 'hey @alice, nice shot!', { username: 'alice' }),
+        humanRow(2, 'hey @bob_2 check this', { username: 'bob' }),
+        humanRow(3, 'alice: hi there', { username: 'bob_2' }),
+        humanRow(4, 'reply to alice please', { username: 'ann' }),
+        humanRow(5, '[twitch] alice_1: hello relay', { username: '[Twitch] alice_1', source_platform: 'twitch' }),
+        humanRow(6, 'twitch:dave_3: hello platform', { username: 'dave_3', source_platform: 'twitch' }),
+        humanRow(7, 'ping @mix.d_3-x and mix.d_3-x: again', { username: 'mix.d_3-x' }),
+        humanRow(8, 'repeat repeat, (repeat) repeat! keep', { username: 'repeat' }),
+        botRow(9, 'hey Sora (AI) nice shot', { username: 'Sora (AI)' }),
+        botRow(10, 'KAI_Bot: bot says hi', { username: 'KAI_Bot' }),
+        botRow(11, 'wow (AI) that was close', { username: 'helper' }),
+        botRow(12, 'reply to @Sora and @KAI_Bot', { username: 'helper2' }),
+        botRow(13, '[AI] great moment', { username: 'botfan' }),
+        botRow(14, 'alice said hello in chat', { username: 'alfred' }),
+        botRow(15, 'bobfan: short line', { username: 'bobfan' }),
+        botRow(16, 'ambient_name says hi (AI)', { username: 'otherbot' }),
+    ];
+    const inlineWindows = buildRealismWindows(inlineRows, {
+        windowLines: 1, maxWindows: 20, botNames: ['KAI_Bot', 'ambient_name'],
+    });
+    assert.strictEqual(inlineWindows.length, 8, 'all real and bot rows pair in one broadcast');
+    const inlineJson = JSON.stringify(inlineWindows);
+    const inlineJsonLower = inlineJson.toLowerCase();
+    const inlinePrompt = judgePrompt(makeBlindPairs(inlineWindows, { seed: 11 }).pairs);
+    const inlinePromptLower = inlinePrompt.toLowerCase();
+    const inlineReal = inlineWindows.map((w) => w.real[0]);
+    const inlineBot = inlineWindows.map((w) => w.bot[0]);
+    assert.ok(inlineReal.includes('hey someone, nice shot!'), `mention neutralized: ${inlineReal.join(' | ')}`);
+    assert.ok(inlineReal.some((line) => line.includes('check this') && !line.includes('@')));
+    assert.ok(inlineReal.includes('hi there'), 'leading known handle prefix stripped');
+    assert.ok(inlineReal.some((line) => line.includes('reply to someone') && line.includes('please')));
+    assert.ok(inlineReal.includes('hello relay'), 'relay bracket tag + handle stripped');
+    assert.ok(inlineReal.includes('hello platform'), 'platform:user prefix stripped');
+    assert.ok(inlineReal.some((line) => line.includes('ping someone') && line.includes('again')));
+    assert.ok(inlineReal.some((line) => line.includes('keep') && line.includes('someone')));
+    assert.ok(inlineBot.some((line) => line.includes('nice shot') && line.includes('someone')));
+    assert.ok(inlineBot.some((line) => line.includes('bot says hi')));
+    assert.ok(inlineBot.includes('wow that was close'));
+    assert.ok(inlineBot.some((line) => line.includes('reply to someone') && line.includes('and someone')));
+    assert.ok(inlineBot.includes('great moment'));
+    assert.ok(inlineBot.some((line) => line.includes('said hello in chat')));
+    assert.ok(inlineBot.includes('short line'));
+    assert.ok(inlineBot.some((line) => line.includes('says hi')));
+    for (const handle of [
+        'alice', 'bob', 'bob_2', 'ann', 'alice_1', 'dave_3', 'mix.d_3-x', 'repeat',
+        'Sora', 'KAI_Bot', 'helper', 'helper2', 'botfan', 'alfred', 'ambient_name', 'otherbot', 'joiner',
+    ]) {
+        assert.ok(!inlineJsonLower.includes(handle.toLowerCase()), `built windows never contain inline handle ${handle}`);
+        assert.ok(!inlinePromptLower.includes(handle.toLowerCase()), `judge prompt never contains inline handle ${handle}`);
+    }
+    for (const text of [inlineJson, inlinePrompt]) {
+        assert.ok(!text.includes('@'), 'no @mention reaches built windows or the judge prompt');
+        assert.ok(!/\(ai\)|\[ai(?:\s*viewer|\s*bot)?\]|\bai\s*:|\[twitch\]|\bplatform:/i.test(text),
+            'no AI label or relay tag reaches built windows or the judge prompt');
+    }
+    assert.ok(!inlinePromptLower.includes('realside') && !inlinePromptLower.includes('real_side'));
 
     // ── Finding 3: full Live#1620 prompt-to-score round trip with numeric ids ──
     const roundRows = [
@@ -388,9 +476,9 @@ async function main() {
         { username: 'deleted2', message: 'gone', message_type: 'chat', is_deleted: 1 },
         { username: 'deleted3', message: 'gone', message_type: 'chat', deleted_at: '2026-12-19 10:00:00' },
         { username: 'expired', message: 'gone', message_type: 'chat', auto_delete_at: '2000-01-01 00:00:00' },
-        { username: 'future', message: 'kept future', message_type: 'chat', auto_delete_at: '2999-01-01 00:00:00' },
-        { username: 'kept', message: 'first', message_type: 'chat' },
-        { username: 'kept2', text: 'second', message_type: 'chat' },
+        { username: 'future_user', message: 'kept future', message_type: 'chat', auto_delete_at: '2999-01-01 00:00:00' },
+        { username: 'kept_user', message: 'first', message_type: 'chat' },
+        { username: 'kept_user2', text: 'second', message_type: 'chat' },
     ]);
     assert.deepStrictEqual(skipped, ['kept future', 'first', 'second']);
 
@@ -398,7 +486,7 @@ async function main() {
         { id: 10, username: 'u', message: 'ten', message_type: 'chat' },
         { id: 2, username: 'u', message: 'two', message_type: 'chat' },
         { id: 1, username: 'u', message: 'one', message_type: 'chat' },
-    ];
+    ].map(withRowDefaults);
     const ordered = buildRealismWindows([...rowsWithIds, ...botDummies(3, { withIds: true })], {
         windowLines: 1,
         maxWindows: 10,
@@ -409,7 +497,7 @@ async function main() {
         { id: '10', username: 'u', message: 'ten', message_type: 'chat' },
         { id: '2', username: 'u', message: 'two', message_type: 'chat' },
         { id: '1', username: 'u', message: 'one', message_type: 'chat' },
-    ];
+    ].map(withRowDefaults);
     const orderedStrings = buildRealismWindows([...stringIds, ...botDummies(3, { withIds: true })], {
         windowLines: 1,
         maxWindows: 10,
@@ -420,7 +508,7 @@ async function main() {
         { username: 'u', message: 'a', message_type: 'chat' },
         { username: 'u', message: 'b', message_type: 'chat' },
         { username: 'u', message: 'c', message_type: 'chat' },
-    ];
+    ].map(withRowDefaults);
     const preserved = buildRealismWindows([...inputOrder, ...botDummies(3)], { windowLines: 1, maxWindows: 10 });
     assert.deepStrictEqual(preserved.map((w) => w.real[0]), ['a', 'b', 'c']);
 
@@ -446,8 +534,8 @@ async function main() {
 
     const alternating = [];
     for (let id = 1; id <= 8; id += 1) {
-        if (id % 2 === 1) alternating.push({ id, username: 'u', message: `r${id}`, message_type: 'chat' });
-        else alternating.push({ id, username: 'u', message: `b${id}`, message_type: 'chat', is_ai_viewer: true });
+        if (id % 2 === 1) alternating.push(withRowDefaults({ id, username: 'u', message: `r${id}`, message_type: 'chat' }));
+        else alternating.push(withRowDefaults({ id, username: 'u', message: `b${id}`, message_type: 'chat', is_ai_viewer: true }));
     }
     const lastFour = buildRealismWindows(alternating, { windowLines: 2, maxRows: 4 });
     assert.deepStrictEqual(lastFour, [
@@ -459,7 +547,7 @@ async function main() {
         { username: 'joiner', message: 'dummy 1', message_type: 'chat', is_ai_viewer: true },
         { username: 'joiner', message: 'dummy 2', message_type: 'chat', is_ai_viewer: true },
         { username: 'u', message: 'b', message_type: 'chat' },
-    ], { windowLines: 1, maxRows: 2 });
+    ].map(withRowDefaults), { windowLines: 1, maxRows: 2 });
     assert.deepStrictEqual(noIdsSlice, [
         { id: '1', real: ['b'], bot: ['dummy 2'] },
     ]);
@@ -550,26 +638,32 @@ async function main() {
         { id: '1', real: ['i41 human 1', 'i41 human 2'], bot: ['i41 bot 1', 'i41 bot 2'] },
     ]);
 
-    // Null/missing stream ids form one deterministic group and never mix with explicit ids.
+    // Null/channel-only rows have no known broadcast identity: they never pair, even at the same time.
     const missingPair = buildRealismWindows([
-        { id: 1, username: 'h', message: 'missing human 1', message_type: 'chat', stream_id: null },
-        { id: 2, username: 'h', message: 'missing human 2', message_type: 'chat' },
-        { id: 3, username: 'b', message: 'missing bot 1', message_type: 'chat', is_ai_viewer: true, stream_id: '' },
-        { id: 4, username: 'b', message: 'missing bot 2', message_type: 'chat', is_ai_viewer: true, stream_id: null },
+        { id: 1, username: 'h', message: 'missing human 1', message_type: 'chat', stream_id: null, timestamp: DEFAULT_TIME },
+        { id: 2, username: 'h', message: 'missing human 2', message_type: 'chat', timestamp: DEFAULT_TIME },
+        { id: 3, username: 'b', message: 'missing bot 1', message_type: 'chat', is_ai_viewer: true, stream_id: '', timestamp: DEFAULT_TIME },
+        { id: 4, username: 'b', message: 'missing bot 2', message_type: 'chat', is_ai_viewer: true, stream_id: null, timestamp: DEFAULT_TIME },
     ], { windowLines: 2 });
-    assert.deepStrictEqual(missingPair, [{ id: '1', real: ['missing human 1', 'missing human 2'], bot: ['missing bot 1', 'missing bot 2'] }]);
+    assert.deepStrictEqual(missingPair, [], 'rows with missing broadcast/stream ids cannot pair');
     assert.deepStrictEqual(buildRealismWindows([
         streamHuman(1, 50, 'explicit human 1'),
         streamHuman(2, 50, 'explicit human 2'),
-        { id: 3, username: 'b', message: 'no-id bot 1', message_type: 'chat', is_ai_viewer: true },
-        { id: 4, username: 'b', message: 'no-id bot 2', message_type: 'chat', is_ai_viewer: true },
+        { id: 3, username: 'b', message: 'no-id bot 1', message_type: 'chat', is_ai_viewer: true, timestamp: DEFAULT_TIME },
+        { id: 4, username: 'b', message: 'no-id bot 2', message_type: 'chat', is_ai_viewer: true, timestamp: DEFAULT_TIME },
     ], { windowLines: 2 }), [], 'explicit stream ids never silently mix with missing ids');
     assert.deepStrictEqual(buildRealismWindows([
-        { id: 1, username: 'h', message: 'no-id human 1', message_type: 'chat' },
-        { id: 2, username: 'h', message: 'no-id human 2', message_type: 'chat' },
+        { id: 1, username: 'h', message: 'no-id human 1', message_type: 'chat', channel_id: 50, timestamp: DEFAULT_TIME },
+        { id: 2, username: 'h', message: 'no-id human 2', message_type: 'chat', channel_id: 50, timestamp: DEFAULT_TIME },
         streamBot(3, 51, 'explicit bot 1'),
         streamBot(4, 51, 'explicit bot 2'),
-    ], { windowLines: 2 }), [], 'missing ids never silently mix with an explicit stream id');
+    ], { windowLines: 2 }), [], 'channel fallback and known broadcast never mix');
+    assert.deepStrictEqual(buildRealismWindows([
+        { id: 1, username: 'h', message: 'ch-same human 1', message_type: 'chat', channel_id: 50, timestamp: DEFAULT_TIME },
+        { id: 2, username: 'h', message: 'ch-same human 2', message_type: 'chat', channel_id: 50, timestamp: DEFAULT_TIME },
+        { id: 3, username: 'b', message: 'ch-same bot 1', message_type: 'chat', is_ai_viewer: true, channel_id: 50, timestamp: DEFAULT_TIME },
+        { id: 4, username: 'b', message: 'ch-same bot 2', message_type: 'chat', is_ai_viewer: true, channel_id: 50, timestamp: DEFAULT_TIME },
+    ], { windowLines: 2 }), [], 'same channel fallback id is not a known broadcast and cannot pair');
 
     // Distinct explicit stream ids never mix, and null/id aliases stay deterministic.
     assert.deepStrictEqual(buildRealismWindows([
@@ -580,36 +674,43 @@ async function main() {
     ], { windowLines: 2 }), [], 'two different explicit stream ids cannot pair');
 
     const aliasPair = buildRealismWindows([
-        { id: 1, username: 'h', message: 'alias human 1', message_type: 'chat', broadcast_id: 'b77' },
-        { id: 2, username: 'h', message: 'alias human 2', message_type: 'chat', broadcast_id: 'b77' },
-        { id: 3, username: 'b', message: 'alias bot 1', message_type: 'chat', is_ai_viewer: true, broadcast_id: 'b77' },
-        { id: 4, username: 'b', message: 'alias bot 2', message_type: 'chat', is_ai_viewer: true, broadcast_id: 'b77' },
+        { id: 1, username: 'h', message: 'alias human 1', message_type: 'chat', broadcast_id: 'b77', timestamp: DEFAULT_TIME },
+        { id: 2, username: 'h', message: 'alias human 2', message_type: 'chat', broadcast_id: 'b77', timestamp: DEFAULT_TIME },
+        { id: 3, username: 'b', message: 'alias bot 1', message_type: 'chat', is_ai_viewer: true, broadcast_id: 'b77', timestamp: DEFAULT_TIME },
+        { id: 4, username: 'b', message: 'alias bot 2', message_type: 'chat', is_ai_viewer: true, broadcast_id: 'b77', timestamp: DEFAULT_TIME },
     ], { windowLines: 2 });
     assert.deepStrictEqual(aliasPair, [{ id: '1', real: ['alias human 1', 'alias human 2'], bot: ['alias bot 1', 'alias bot 2'] }]);
     const aliasCamel = buildRealismWindows([
-        { id: 1, username: 'h', message: 'camel human 1', message_type: 'chat', streamId: 78 },
-        { id: 2, username: 'h', message: 'camel human 2', message_type: 'chat', streamId: 78 },
-        { id: 3, username: 'b', message: 'camel bot 1', message_type: 'chat', is_ai_viewer: true, broadcastId: '78' },
-        { id: 4, username: 'b', message: 'camel bot 2', message_type: 'chat', is_ai_viewer: true, broadcastId: '78' },
+        { id: 1, username: 'h', message: 'camel human 1', message_type: 'chat', streamId: 78, timestamp: DEFAULT_TIME },
+        { id: 2, username: 'h', message: 'camel human 2', message_type: 'chat', streamId: 78, timestamp: DEFAULT_TIME },
+        { id: 3, username: 'b', message: 'camel bot 1', message_type: 'chat', is_ai_viewer: true, broadcastId: '78', timestamp: DEFAULT_TIME },
+        { id: 4, username: 'b', message: 'camel bot 2', message_type: 'chat', is_ai_viewer: true, broadcastId: '78', timestamp: DEFAULT_TIME },
     ], { windowLines: 2 });
     assert.deepStrictEqual(aliasCamel, [{ id: '1', real: ['camel human 1', 'camel human 2'], bot: ['camel bot 1', 'camel bot 2'] }]);
+    // broadcast_id takes precedence over stream_id, so two rows sharing a broadcast pair across stream slots.
     assert.deepStrictEqual(buildRealismWindows([
-        { id: 1, username: 'h', message: 'ch5 human 1', message_type: 'chat', channel_id: 5 },
-        { id: 2, username: 'h', message: 'ch5 human 2', message_type: 'chat', channel_id: 5 },
-        { id: 3, username: 'b', message: 'ch6 bot 1', message_type: 'chat', is_ai_viewer: true, channel_id: 6 },
-        { id: 4, username: 'b', message: 'ch6 bot 2', message_type: 'chat', is_ai_viewer: true, channel_id: 6 },
+        { id: 1, username: 'h', message: 'pref human 1', message_type: 'chat', broadcast_id: 'b-over', stream_id: 900, timestamp: DEFAULT_TIME },
+        { id: 2, username: 'h', message: 'pref human 2', message_type: 'chat', broadcast_id: 'b-over', stream_id: 900, timestamp: DEFAULT_TIME },
+        { id: 3, username: 'b', message: 'pref bot 1', message_type: 'chat', is_ai_viewer: true, broadcast_id: 'b-over', stream_id: 901, timestamp: DEFAULT_TIME },
+        { id: 4, username: 'b', message: 'pref bot 2', message_type: 'chat', is_ai_viewer: true, broadcast_id: 'b-over', stream_id: 901, timestamp: DEFAULT_TIME },
+    ], { windowLines: 2 }), [{ id: '1', real: ['pref human 1', 'pref human 2'], bot: ['pref bot 1', 'pref bot 2'] }]);
+    assert.deepStrictEqual(buildRealismWindows([
+        { id: 1, username: 'h', message: 'ch5 human 1', message_type: 'chat', channel_id: 5, timestamp: DEFAULT_TIME },
+        { id: 2, username: 'h', message: 'ch5 human 2', message_type: 'chat', channel_id: 5, timestamp: DEFAULT_TIME },
+        { id: 3, username: 'b', message: 'ch6 bot 1', message_type: 'chat', is_ai_viewer: true, channel_id: 6, timestamp: DEFAULT_TIME },
+        { id: 4, username: 'b', message: 'ch6 bot 2', message_type: 'chat', is_ai_viewer: true, channel_id: 6, timestamp: DEFAULT_TIME },
     ], { windowLines: 2 }), [], 'distinct channel fallback ids never mix');
 
-    // Newest broadcast chosen by timestamp when rows have no numeric ids.
+    // Newest broadcast chosen by timestamp when rows have no numeric ids (windows overlap in time per broadcast).
     const timeOrdered = buildRealismWindows([
         { stream_id: 60, username: 'h', message: 'old time human 1', message_type: 'chat', timestamp: '2026-12-19 10:00:00' },
         { stream_id: 60, username: 'h', message: 'old time human 2', message_type: 'chat', timestamp: '2026-12-19 10:00:01' },
-        { stream_id: 60, username: 'b', message: 'old time bot 1', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-19 10:00:02' },
-        { stream_id: 60, username: 'b', message: 'old time bot 2', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-19 10:00:03' },
+        { stream_id: 60, username: 'b', message: 'old time bot 1', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-19 10:00:00' },
+        { stream_id: 60, username: 'b', message: 'old time bot 2', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-19 10:00:01' },
         { stream_id: 61, username: 'h', message: 'new time human 1', message_type: 'chat', timestamp: '2026-12-20 10:00:00' },
         { stream_id: 61, username: 'h', message: 'new time human 2', message_type: 'chat', timestamp: '2026-12-20 10:00:01' },
-        { stream_id: 61, username: 'b', message: 'new time bot 1', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-20 10:00:02' },
-        { stream_id: 61, username: 'b', message: 'new time bot 2', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-20 10:00:03' },
+        { stream_id: 61, username: 'b', message: 'new time bot 1', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-20 10:00:00' },
+        { stream_id: 61, username: 'b', message: 'new time bot 2', message_type: 'chat', is_ai_viewer: true, timestamp: '2026-12-20 10:00:01' },
     ], { windowLines: 2 });
     assert.deepStrictEqual(timeOrdered, [
         { id: '1', real: ['new time human 1', 'new time human 2'], bot: ['new time bot 1', 'new time bot 2'] },
@@ -624,6 +725,143 @@ async function main() {
         { id: '1', real: ['mw human 5'], bot: ['mw bot 5'] },
         { id: '2', real: ['mw human 6'], bot: ['mw bot 6'] },
     ]);
+
+    // Finding 2: full windows pair only when their own time spans overlap in the same known broadcast.
+    const timedHuman = (id, streamId, message, timestamp) => humanRow(id, message, { stream_id: streamId, timestamp });
+    const timedBot = (id, streamId, message, timestamp) => botRow(id, message, { stream_id: streamId, timestamp });
+    const epochMs = Date.UTC(2026, 11, 20, 10, 0, 0);
+
+    // Same broadcast, overlapping windows: SQL, ISO and numeric epoch-ms timestamps all parse; touching
+    // endpoints overlap (closed intervals).
+    const overlappingTimes = buildRealismWindows([
+        timedHuman(1, 100, 'overlap real 1', '2026-12-20 10:00:00'),
+        timedHuman(2, 100, 'overlap real 2', '2026-12-20 10:00:05'),
+        timedBot(3, 100, 'overlap bot 1', '2026-12-20T10:00:05Z'),
+        timedBot(4, 100, 'overlap bot 2', String(epochMs + 10000)),
+    ], { windowLines: 2 });
+    assert.deepStrictEqual(overlappingTimes, [{
+        id: '1', real: ['overlap real 1', 'overlap real 2'], bot: ['overlap bot 1', 'overlap bot 2'],
+    }], 'same broadcast overlapping windows pair across SQL/ISO/numeric timestamps');
+
+    // Eight hours apart (same broadcast): zero pairs, even when one member pair is only 5 seconds apart
+    // while the full window spans stay disjoint.
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 101, 'far real 1', '2026-12-20 00:00:00'),
+        timedHuman(2, 101, 'far real 2', '2026-12-20 00:00:01'),
+        timedBot(3, 101, 'far bot 1', '2026-12-20 08:00:00'),
+        timedBot(4, 101, 'far bot 2', '2026-12-20 08:00:01'),
+    ], { windowLines: 2 }), [], 'windows eight hours apart never pair');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 102, 'spread real 1', '2026-12-20 00:00:00'),
+        timedHuman(2, 102, 'spread real 2', '2026-12-20 04:00:00'),
+        timedHuman(3, 102, 'spread real 3', '2026-12-20 08:00:00'),
+        timedBot(4, 102, 'spread bot 1', '2026-12-20 08:00:05'),
+        timedBot(5, 102, 'spread bot 2', '2026-12-20 08:00:06'),
+        timedBot(6, 102, 'spread bot 3', '2026-12-20 08:00:07'),
+    ], { windowLines: 3 }), [], 'a five-second member gap cannot pair disjoint full window spans');
+
+    // 5s overlap / near-match boundaries: gap fails, 5s positive overlap pairs, exact endpoint touch pairs.
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 103, 'gap real 1', '2026-12-20 10:00:00'),
+        timedHuman(2, 103, 'gap real 2', '2026-12-20 10:00:01'),
+        timedBot(3, 103, 'gap bot 1', '2026-12-20 10:00:06'),
+        timedBot(4, 103, 'gap bot 2', '2026-12-20 10:00:07'),
+    ], { windowLines: 2 }), [], 'a 5-second gap between window spans never pairs');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 104, 'gap real 1', String(epochMs)),
+        timedHuman(2, 104, 'gap real 2', String(epochMs + 5000)),
+        timedBot(3, 104, 'gap bot 1', String(epochMs + 5001)),
+        timedBot(4, 104, 'gap bot 2', String(epochMs + 6000)),
+    ], { windowLines: 2 }), [], 'a 1ms gap never pairs');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 104, 'touch real 1', '2026-12-20 10:00:00'),
+        timedHuman(2, 104, 'touch real 2', '2026-12-20 10:00:05'),
+        timedBot(3, 104, 'touch bot 1', '2026-12-20 10:00:05'),
+        timedBot(4, 104, 'touch bot 2', '2026-12-20 10:00:10'),
+    ], { windowLines: 2 }), [{
+        id: '1', real: ['touch real 1', 'touch real 2'], bot: ['touch bot 1', 'touch bot 2'],
+    }], 'touching window endpoints count as overlap');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 105, 'five real 1', '2026-12-20 10:00:00'),
+        timedHuman(2, 105, 'five real 2', '2026-12-20 10:00:05'),
+        timedBot(3, 105, 'five bot 1', '2026-12-20 10:00:00'),
+        timedBot(4, 105, 'five bot 2', '2026-12-20 10:00:10'),
+    ], { windowLines: 2 }), [{
+        id: '1', real: ['five real 1', 'five real 2'], bot: ['five bot 1', 'five bot 2'],
+    }], 'a 5-second overlap pairs');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 106, 'ms-touch real 1', String(epochMs)),
+        timedHuman(2, 106, 'ms-touch real 2', String(epochMs + 5000)),
+        timedBot(3, 106, 'ms-touch bot 1', String(epochMs + 5000)),
+        timedBot(4, 106, 'ms-touch bot 2', String(epochMs + 10000)),
+    ], { windowLines: 2 }), [{
+        id: '1', real: ['ms-touch real 1', 'ms-touch real 2'], bot: ['ms-touch bot 1', 'ms-touch bot 2'],
+    }], 'numeric timestamps touching at the endpoint pair');
+
+    // Unequal counts pair only overlapping available windows and skip unmatched windows (one-to-one).
+    const allDaysIso = (offset) => new Date(epochMs + offset * 1000).toISOString();
+    const unequalTimed = buildRealismWindows([
+        timedHuman(1, 107, 'uneq real 1', allDaysIso(0)),
+        timedHuman(2, 107, 'uneq real 2', allDaysIso(10)),
+        timedHuman(3, 107, 'uneq real 3', allDaysIso(20)),
+        timedBot(4, 107, 'uneq bot 1', allDaysIso(0)),
+        timedBot(5, 107, 'uneq bot 2', allDaysIso(20)),
+    ], { windowLines: 1 });
+    assert.deepStrictEqual(unequalTimed, [
+        { id: '1', real: ['uneq real 1'], bot: ['uneq bot 1'] },
+        { id: '2', real: ['uneq real 3'], bot: ['uneq bot 2'] },
+    ], 'unmatched real windows are skipped and ids renumber chronologically');
+    const unequalBotHeavy = buildRealismWindows([
+        timedHuman(1, 108, 'ub real 1', allDaysIso(0)),
+        timedHuman(2, 108, 'ub real 2', allDaysIso(20)),
+        timedBot(3, 108, 'ub bot 1', allDaysIso(0)),
+        timedBot(4, 108, 'ub bot 2', allDaysIso(10)),
+        timedBot(5, 108, 'ub bot 3', allDaysIso(20)),
+    ], { windowLines: 1 });
+    assert.deepStrictEqual(unequalBotHeavy, [
+        { id: '1', real: ['ub real 1'], bot: ['ub bot 1'] },
+        { id: '2', real: ['ub real 2'], bot: ['ub bot 3'] },
+    ], 'unmatched bot windows are skipped');
+
+    // Missing or invalid timestamps cannot pair; a window containing any invalid member is invalid.
+    assert.deepStrictEqual(buildRealismWindows([
+        { id: 1, username: 'h', message: 'notime real 1', message_type: 'chat', stream_id: 109 },
+        { id: 2, username: 'h', message: 'notime real 2', message_type: 'chat', stream_id: 109 },
+        timedBot(3, 109, 'notime bot 1', DEFAULT_TIME),
+        timedBot(4, 109, 'notime bot 2', DEFAULT_TIME),
+    ], { windowLines: 2 }), [], 'missing timestamps cannot pair');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 110, 'badtime real 1', 'not-a-time'),
+        timedHuman(2, 110, 'badtime real 2', ''),
+        timedBot(3, 110, 'badtime bot 1', '2026-12-20 10:00:00'),
+        timedBot(4, 110, 'badtime bot 2', '2026-12-20 10:00:01'),
+    ], { windowLines: 2 }), [], 'invalid timestamps cannot pair');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 111, 'partialbad real 1', '2026-12-20 10:00:00'),
+        timedHuman(2, 111, 'partialbad real 2', 'nope'),
+        timedBot(3, 111, 'partialbad bot 1', '2026-12-20 10:00:00'),
+        timedBot(4, 111, 'partialbad bot 2', '2026-12-20 10:00:01'),
+    ], { windowLines: 2 }), [], 'a window with one invalid timestamp member cannot pair');
+
+    // Different broadcasts with overlapping times stay separate; unknown newer groups never steal the result.
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 112, 'cross real 1', '2026-12-20 10:00:00'),
+        timedHuman(2, 112, 'cross real 2', '2026-12-20 10:00:01'),
+        timedBot(3, 113, 'cross bot 1', '2026-12-20 10:00:00'),
+        timedBot(4, 113, 'cross bot 2', '2026-12-20 10:00:01'),
+    ], { windowLines: 2 }), [], 'different broadcasts overlapping in time stay separate');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 114, 'known real 1', '2026-12-20 10:00:00'),
+        timedHuman(2, 114, 'known real 2', '2026-12-20 10:00:01'),
+        timedBot(3, 114, 'known bot 1', '2026-12-20 10:00:00'),
+        timedBot(4, 114, 'known bot 2', '2026-12-20 10:00:01'),
+        timedHuman(5, null, 'fallback newer real 1', '2026-12-21 10:00:00'),
+        timedHuman(6, null, 'fallback newer real 2', '2026-12-21 10:00:00'),
+        timedBot(7, null, 'fallback newer bot 1', '2026-12-21 10:00:00'),
+        timedBot(8, null, 'fallback newer bot 2', '2026-12-21 10:00:00'),
+    ].map((row) => (row.message.startsWith('fallback') ? { ...row, channel_id: 777 } : row)), { windowLines: 2 }), [{
+        id: '1', real: ['known real 1', 'known real 2'], bot: ['known bot 1', 'known bot 2'],
+    }], 'newer channel-fallback rows without a known broadcast cannot pair and do not mask older known pairs');
 
     // windowLines behaviour: default 8, explicit size.
     const defaultEight = buildRealismWindows([
@@ -706,9 +944,9 @@ async function main() {
     const readRows = [
         { id: 1, username: 'ann', message: 'hello', message_type: 'chat' },
         { id: 2, username: 'bob', message: 'yo', message_type: 'chat' },
-        { id: 3, username: 'Sora (AI)', message: 'nice', message_type: 'chat' },
-        { id: 4, username: 'Sora (AI)', message: 'wow', message_type: 'chat' },
-    ];
+        { id: 3, username: 'Sora (AI)', message: 'nice', message_type: 'chat', is_ai_viewer: true },
+        { id: 4, username: 'Sora (AI)', message: 'wow', message_type: 'chat', is_ai_viewer: true },
+    ].map(withRowDefaults);
     const calls = [];
     const reader = async (...args) => {
         calls.push(args);
@@ -759,12 +997,47 @@ async function main() {
             { id: 3, username: 'Vibe', message: 'assistant', message_type: 'chat', source_platform: 'ai', is_ai: true, metadata: { bot: 1, source: 'vibe-voice' } },
             { id: 4, username: 'deleted', message: 'gone', message_type: 'chat', deleted: true },
             { id: 5, username: 'expired', message: 'gone', message_type: 'chat', auto_delete_at: '2000-01-01 00:00:00' },
-            { id: 6, username: 'bot', message: 'kept bot', message_type: 'chat', is_ai_viewer: true },
+            { id: 6, username: 'bot_user', message: 'kept bot', message_type: 'chat', is_ai_viewer: true },
             { id: 7, username: 'amb', message: 'mystery', message_type: 'chat', source_platform: 'mystery' },
-        ]),
+        ].map(withRowDefaults)),
         windowLines: 1,
     });
     assert.deepStrictEqual(injectedFiltered, [{ id: '1', real: ['kept real'], bot: ['kept bot'] }]);
+
+    // Finding 4 (Live side): moderation/filter/relay-hidden/expiry fields and deterministic now boundary.
+    const liveNow = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const boundaryHidden = await readRealismWindows(9005, {
+        now: liveNow,
+        windowLines: 3,
+        readMessages: async () => ([
+            humanRow(1, 'visible real one', { username: 'ann' }),
+            humanRow(2, 'auto expiry boundary', { username: 'ann', auto_delete_at: '2026-12-20 12:00:00' }),
+            humanRow(3, 'auto expiry past', { username: 'ann', auto_delete_at: '2026-12-20 11:59:59' }),
+            humanRow(4, 'auto expiry future', { username: 'ann', auto_delete_at: '2026-12-20 12:00:01' }),
+            humanRow(5, 'expires_at boundary', { username: 'ann', expires_at: '2026-12-20 12:00:00' }),
+            humanRow(6, 'expires_at past', { username: 'ann', expires_at: '2026-12-20 11:00:00' }),
+            humanRow(7, 'expires_at future', { username: 'ann', expires_at: '2026-12-20 13:00:00' }),
+            humanRow(8, 'expired flag row', { username: 'ann', expired: true }),
+            humanRow(9, 'is_expired flag row', { username: 'ann', is_expired: '1' }),
+            humanRow(10, 'filtered flag row', { username: 'ann', filtered: true }),
+            humanRow(11, 'is_filtered row', { username: 'ann', is_filtered: 1 }),
+            humanRow(12, 'hidden flag row', { username: 'ann', hidden: true }),
+            humanRow(13, 'moderated row', { username: 'ann', moderated: true }),
+            humanRow(14, 'moderation_hidden row', { username: 'ann', moderation_hidden: true }),
+            humanRow(15, 'relay hidden row', { username: '[Twitch] alice_1', source_platform: 'twitch', relay_hidden: true }),
+            humanRow(16, 'relay masked row', { username: '[Kick] bob_2', source_platform: 'kick', relay_masked: true }),
+            humanRow(17, 'ambiguous hidden flag', { username: 'ann', hidden: 'maybe' }),
+            botRow(18, 'visible bot one'),
+            botRow(19, 'visible bot two'),
+            botRow(20, 'visible bot three'),
+            botRow(21, 'filtered bot row', { is_filtered: 1 }),
+        ]),
+    });
+    assert.deepStrictEqual(boundaryHidden, [{
+        id: '1',
+        real: ['visible real one', 'auto expiry future', 'expires_at future'],
+        bot: ['visible bot one', 'visible bot two', 'visible bot three'],
+    }], 'expiry boundaries, expires_at, expired, filtered, hidden, moderated and relay-masked rows are excluded');
 
     const throwingReader = async () => { throw new Error('read failed'); };
     assert.deepStrictEqual(await readRealismWindows(9001, { readMessages: throwingReader, windowLines: 2 }), []);
@@ -848,6 +1121,39 @@ async function main() {
         assert.ok(!JSON.stringify(secondFresh).includes('deleted line'));
         assert.strictEqual(staleCacheCalls, 0);
 
+        // Fresh default Chat read with raw Chat-shaped rows: mixed visible/deleted/expired/filtered/hidden/
+        // moderated/relay-masked rows around a deterministic expiry boundary; hidden rows never appear.
+        serverRows = [
+            botRow(40, 'visible bot newest', { stream_id: 301 }),
+            humanRow(39, 'visible newest', { stream_id: 301 }),
+            botRow(38, 'visible bot older', { stream_id: 301 }),
+            humanRow(37, 'filtered newest', { stream_id: 301, is_filtered: 1 }),
+            humanRow(36, 'filtered bool newest', { stream_id: 301, filtered: true }),
+            humanRow(35, 'hidden newest', { stream_id: 301, hidden: true }),
+            humanRow(34, 'moderated newest', { stream_id: 301, moderated: true }),
+            humanRow(33, 'expired flag newest', { stream_id: 301, expired: true }),
+            humanRow(32, 'expiry boundary newest', { stream_id: 301, auto_delete_at: '2026-12-20 12:00:00' }),
+            humanRow(31, 'expiry future valid', { stream_id: 301, auto_delete_at: '2026-12-20 12:00:01' }),
+            humanRow(30, 'expires past newest', { stream_id: 301, expires_at: '2026-12-20 11:00:00' }),
+            humanRow(29, 'relay masked newest', { stream_id: 301, username: '[Twitch] alice_1', source_platform: 'twitch', relay_hidden: true }),
+            humanRow(28, 'deleted newest', { stream_id: 301, is_deleted: 1 }),
+        ];
+        const thirdFresh = await readRealismWindows(9001, { windowLines: 2, maxRows: 50, now: liveNow });
+        assert.deepStrictEqual(thirdFresh, [{
+            id: '1',
+            real: ['expiry future valid', 'visible newest'],
+            bot: ['visible bot older', 'visible bot newest'],
+        }]);
+        const thirdJson = JSON.stringify(thirdFresh);
+        for (const hiddenText of [
+            'filtered newest', 'filtered bool newest', 'hidden newest', 'moderated newest', 'expired flag newest',
+            'expiry boundary newest', 'expires past newest', 'relay masked newest', 'deleted newest',
+        ]) {
+            assert.ok(!thirdJson.includes(hiddenText), `fresh read omits hidden row: ${hiddenText}`);
+        }
+        assert.strictEqual(defaultReadCalls.length, 3, 'each fresh call asks Chat again');
+        assert.strictEqual(staleCacheCalls, 0, 'fresh read never uses the cached channelMessages reader');
+
         // Outages after a good read answer [] — never the last good rows, deleted lines or stale cache.
         chatClient.readMessages = async (params) => { defaultReadCalls.push(params); return null; };
         assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), []);
@@ -874,7 +1180,7 @@ async function main() {
             { username: 'h', message: 'newest human', message_type: 'chat' },
             { username: 'b', message: 'oldest bot', message_type: 'chat', is_ai_viewer: true },
             { username: 'h', message: 'oldest human', message_type: 'chat' },
-        ] });
+        ].map(withRowDefaults) });
         assert.deepStrictEqual(await readRealismWindows(9004, { windowLines: 2 }), [{
             id: '1',
             real: ['oldest human', 'newest human'],
