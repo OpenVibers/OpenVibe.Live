@@ -1,9 +1,12 @@
 'use strict';
 // AI viewers real chat moment source (plan-ai-viewers-1219 §1): reads persisted Chat rows for one stream
-// (`stream_id`, types chat/donation) through the raw chat-client contract (`messages` pages, `after_id` ascending
-// and positive, newest-first without `after_id`, rows carry UTC `timestamp`). The first successful read baselines
-// the newest id; cold failures stay unprimed, empty success primes 0; later forward paging emits unseen human rows
-// once, oldest to newest, even over multiple pages. Raids/follows are transient `chat.event.publish` alerts and
+// (`stream_id`, types chat/donation) through the raw chat-client contract (`messages` pages, `max_id` true tail,
+// `tail: true` → `{ messages: [], max_id }`, `after_id`/`before_id` positive ids, `after_id` ascending, newest-first
+// without `after_id`, rows carry UTC `timestamp`). The first successful read uses Chat's true tail max id as the
+// baseline (including relay rows Chat masks after SQL LIMIT); cold failures stay unprimed, empty success primes 0;
+// later forward paging emits unseen human rows once, oldest to newest, even over multiple pages and from cursor 0
+// (before_id 2 for id 1 + after_id 1 boundary). Masked/omitted rows advance the cursor without leaking content, and
+// failure/recovery never replays or strands chat. Raids/follows are transient `chat.event.publish` alerts and
 // explicitly out of scope here: row kind/type/event_type never fabricates a raid/follow event.
 const assert = require('assert');
 const C = require('../server/ai/viewers/chat-moments');
@@ -34,27 +37,48 @@ function chatRow(id, extra = {}) {
 
 function createChatFake() {
     const rowsByStream = new Map();
+    const hiddenByStream = new Map();
     const calls = [];
     const errors = [];
     const fake = {
         rowsByStream,
+        hiddenByStream,
         calls,
         errors,
-        set(streamId, rows) { rowsByStream.set(streamId, rows.slice()); return fake; },
+        set(streamId, rows) { rowsByStream.set(streamId, rows.slice()); hiddenByStream.set(streamId, new Set()); return fake; },
         add(streamId, ...rows) { rowsByStream.set(streamId, [...(rowsByStream.get(streamId) || []), ...rows]); return fake; },
+        hide(streamId, ...ids) {
+            if (!hiddenByStream.has(streamId)) hiddenByStream.set(streamId, new Set());
+            for (const id of ids) hiddenByStream.get(streamId).add(Number(id));
+            return fake;
+        },
         async read(q) {
             calls.push(q);
             if (!q || typeof q !== 'object' || Array.isArray(q)) { errors.push({ kind: 'query', q }); return null; }
             if ('channel_user_id' in q || 'user_id' in q || 'username' in q || 'id' in q) { errors.push({ kind: 'scope', q }); return null; }
             if (!Number.isInteger(q.stream_id) || q.stream_id <= 0) { errors.push({ kind: 'stream_id', q }); return null; }
             if (q.after_id !== undefined && (!Number.isInteger(q.after_id) || q.after_id <= 0)) { errors.push({ kind: 'after_id', q }); return null; }
-            if (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > C.CHAT_MAX_PAGE_LIMIT) { errors.push({ kind: 'limit', q }); return null; }
+            if (q.before_id !== undefined && (!Number.isInteger(q.before_id) || q.before_id <= 0)) { errors.push({ kind: 'before_id', q }); return null; }
+            if (q.tail !== undefined && typeof q.tail !== 'boolean') { errors.push({ kind: 'tail', q }); return null; }
+            if (q.tail === true && (q.after_id !== undefined || q.before_id !== undefined)) { errors.push({ kind: 'tail_cursor', q }); return null; }
+            if (q.limit !== undefined && (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > C.CHAT_MAX_PAGE_LIMIT)) { errors.push({ kind: 'limit', q }); return null; }
+            if (q.limit === undefined && q.tail !== true) { errors.push({ kind: 'limit', q }); return null; }
             if (!Array.isArray(q.types) || q.types.length !== 2 || q.types[0] !== 'chat' || q.types[1] !== 'donation') { errors.push({ kind: 'types', q }); return null; }
             const all = (rowsByStream.get(q.stream_id) || []).filter((r) => r && typeof r === 'object' && q.types.includes(r.message_type));
-            const ordered = q.after_id !== undefined
-                ? all.filter((r) => Number(r.id) > q.after_id).sort((a, b) => Number(a.id) - Number(b.id)).slice(0, q.limit)
-                : all.slice().sort((a, b) => Number(b.id) - Number(a.id)).slice(0, q.limit);
-            return { ok: true, messages: ordered, max_id: all.length ? Math.max(...all.map((r) => Number(r.id))) : null };
+            const maxId = all.length ? Math.max(...all.map((r) => Number(r.id))) : null;
+            if (q.tail === true) return { ok: true, messages: [], max_id: maxId };
+            let ordered;
+            if (q.after_id !== undefined) {
+                ordered = all.filter((r) => Number(r.id) > q.after_id).sort((a, b) => Number(a.id) - Number(b.id));
+                if (q.before_id !== undefined) ordered = ordered.filter((r) => Number(r.id) < q.before_id);
+            } else {
+                ordered = all.filter((r) => q.before_id === undefined || Number(r.id) < q.before_id)
+                    .sort((a, b) => Number(b.id) - Number(a.id));
+            }
+            const hidden = hiddenByStream.get(q.stream_id) || new Set();
+            // Chat masks/hides relay rows after SQL LIMIT: max_id stays the unfiltered true tail, messages drop them.
+            const messages = ordered.slice(0, q.limit).filter((r) => !hidden.has(Number(r.id)));
+            return { ok: true, messages, max_id: maxId };
         },
     };
     return fake;
@@ -74,7 +98,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     const stream = { id: 7, user_id: 42, is_live: 1 };
     const nowAt = startedAt + 120000;
     assert.deepStrictEqual(await source.poll(stream, { nowMs: nowAt }), []);
-    assert.deepStrictEqual(fake.calls, [{ stream_id: 7, limit: 1, types: ['chat', 'donation'] }]);
+    assert.deepStrictEqual(fake.calls, [{ stream_id: 7, tail: true, types: ['chat', 'donation'] }]);
     assert.deepStrictEqual(source.snapshot(7), { cursor: 3, primed: true });
 
     fake.add(7,
@@ -160,6 +184,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
         ['malformed messages', async () => ({ ok: true, messages: 'not-an-array' })],
         ['bare array', async () => [chatRow(1, { stream_id: 10 })]],
         ['ok false', async () => ({ ok: false, error: 'down', messages: [chatRow(1, { stream_id: 10 })] })],
+        ['bad max_id', async () => ({ ok: true, messages: [], max_id: 'not-an-id' })],
     ];
     for (const [name, failure] of coldModes) {
         coldFake.set(10, [chatRow(1, { stream_id: 10 }), chatRow(3, { stream_id: 10 })]);
@@ -176,7 +201,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
         mode = 'ok';
         assert.deepStrictEqual(await coldSource.poll(coldStream, { nowMs: startedAt + 200000 }), [], `${name}: recovery baseline emits nothing`);
         assert.deepStrictEqual(coldSource.snapshot(10), { cursor: 3, primed: true }, `${name}: recovery becomes baseline`);
-        assert.deepStrictEqual(coldFake.calls, [{ stream_id: 10, limit: 1, types: ['chat', 'donation'] }], `${name}: recovery baseline query`);
+        assert.deepStrictEqual(coldFake.calls, [{ stream_id: 10, tail: true, types: ['chat', 'donation'] }], `${name}: recovery baseline query`);
         coldFake.add(10, chatRow(4, { stream_id: 10, message: `after ${name}`, timestamp: '2026-12-20 12:05:00' }));
         coldFake.calls.length = 0;
         const recovered = await coldSource.poll(coldStream, { nowMs: startedAt + 300000 });
@@ -185,24 +210,87 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
         assertClean(coldFake, `cold failure ${name}`);
     }
 
-    // Successful empty baseline is not unavailable: it primes cursor 0; later rows emit without sending after_id=0
-    // (Chat refuses after_id=0).
+    // Successful empty baseline is not unavailable: tail max_id null primes cursor 0. Later forward polling never
+    // sends after_id=0 (Chat refuses it): it checks the positive-id boundary (before_id=2 for id 1) then pages
+    // forward from after_id=1, so a single row and a >page burst both deliver oldest first, exactly once.
     const emptyFake = createChatFake();
     emptyFake.set(11, []);
     const emptySource = C.createChatMomentSource({ readMessages: emptyFake.read, now: () => startedAt + 700000 });
     const stream11 = { id: 11, is_live: true };
     assert.deepStrictEqual(await emptySource.poll(stream11, { nowMs: startedAt + 700000 }), []);
     assert.deepStrictEqual(emptySource.snapshot(11), { cursor: 0, primed: true });
-    assert.deepStrictEqual(emptyFake.calls[0], { stream_id: 11, limit: 1, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(emptyFake.calls[0], { stream_id: 11, tail: true, types: ['chat', 'donation'] });
     emptyFake.add(11, chatRow(20, { stream_id: 11, message: 'first after empty', timestamp: '2026-12-20 12:10:00' }));
     emptyFake.calls.length = 0;
     const firstAfterEmpty = await emptySource.poll(stream11, { nowMs: startedAt + 800000 });
     assert.deepStrictEqual(firstAfterEmpty, [{ source: 'chat', text: 'first after empty', at: sqlDate('2026-12-20 12:10:00'), streamId: 11 }]);
-    assert.deepStrictEqual(emptyFake.calls[0], { stream_id: 11, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
-    assert.strictEqual('after_id' in emptyFake.calls[0], false, 'an empty baseline resumes without after_id=0');
-    assert.deepStrictEqual(emptyFake.calls[1], { stream_id: 11, after_id: 20, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(emptyFake.calls[0], { stream_id: 11, before_id: 2, limit: 1, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(emptyFake.calls[1], { stream_id: 11, after_id: 1, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(emptyFake.calls[2], { stream_id: 11, after_id: 20, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+    assert.ok(emptyFake.calls.every((q) => q.after_id !== 0), 'never sends invalid after_id=0');
     assert.deepStrictEqual(emptySource.snapshot(11), { cursor: 20, primed: true });
     assertClean(emptyFake, 'empty baseline');
+
+    // Empty baseline then oldest row id 1: the before_id boundary reaches id 1 before forward paging.
+    const firstIdFake = createChatFake();
+    firstIdFake.set(12, []);
+    const firstIdSource = C.createChatMomentSource({ readMessages: firstIdFake.read, limit: 2, now: () => startedAt + 710000 });
+    const stream12 = { id: 12, is_live: true };
+    assert.deepStrictEqual(await firstIdSource.poll(stream12, { nowMs: startedAt + 710000 }), []);
+    assert.deepStrictEqual(firstIdSource.snapshot(12), { cursor: 0, primed: true });
+    firstIdFake.add(12, chatRow(1, { stream_id: 12, message: 'oldest possible', timestamp: '2026-12-20 12:11:00' }));
+    firstIdFake.calls.length = 0;
+    const firstIdEvents = await firstIdSource.poll(stream12, { nowMs: startedAt + 800000 });
+    assert.deepStrictEqual(firstIdEvents, [{ source: 'chat', text: 'oldest possible', at: sqlDate('2026-12-20 12:11:00'), streamId: 12 }]);
+    assert.deepStrictEqual(firstIdFake.calls[0], { stream_id: 12, before_id: 2, limit: 1, types: ['chat', 'donation'] });
+    assert.deepStrictEqual(firstIdSource.snapshot(12), { cursor: 1, primed: true });
+    assertClean(firstIdFake, 'empty baseline id 1');
+
+    // Empty baseline then a burst larger than one page (and larger than the default 100-row page): every row emits
+    // once, oldest to newest, including id 1, without replay or loss across forward pages.
+    const emptyBurstFake = createChatFake();
+    emptyBurstFake.set(13, []);
+    const emptyBurstSource = C.createChatMomentSource({ readMessages: emptyBurstFake.read, now: () => startedAt + 720000 });
+    const stream13 = { id: 13, is_live: true };
+    assert.deepStrictEqual(await emptyBurstSource.poll(stream13, { nowMs: startedAt + 720000 }), []);
+    const emptyBurstRows = [];
+    for (let id = 1; id <= 135; id++) emptyBurstRows.push(chatRow(id, { stream_id: 13, message: `empty burst ${id}` }));
+    emptyBurstFake.add(13, ...emptyBurstRows);
+    emptyBurstFake.calls.length = 0;
+    const emptyBurst = await emptyBurstSource.poll(stream13, { nowMs: startedAt + 800000 });
+    assert.strictEqual(emptyBurst.length, 135);
+    assert.deepStrictEqual(emptyBurst.map((e) => e.text), emptyBurstRows.map((r) => r.message));
+    assert.deepStrictEqual(emptyBurstSource.snapshot(13), { cursor: 135, primed: true });
+    assert.deepStrictEqual(emptyBurstFake.calls.map((q) => q.before_id !== undefined ? 'before' : q.after_id), ['before', 1, 101, 135]);
+    assert.ok(emptyBurstFake.calls.every((q) => q.limit <= C.CHAT_PAGE_LIMIT));
+    assert.ok(emptyBurstFake.calls.every((q) => q.after_id !== 0));
+    emptyBurstFake.calls.length = 0;
+    assert.deepStrictEqual(await emptyBurstSource.poll(stream13, { nowMs: startedAt + 900000 }), [], 'repeat after empty-baseline burst emits nothing');
+    assert.deepStrictEqual(emptyBurstFake.calls.map((q) => q.after_id), [135]);
+    assert.deepStrictEqual(emptyBurstSource.snapshot(13), { cursor: 135, primed: true });
+    assertClean(emptyBurstFake, 'empty baseline large burst');
+
+    // Bounded pages from cursor 0: one poll never reads more than maxPages, starts at the oldest rows, and the
+    // remaining rows continue on the next poll from the kept cursor without loss, replay or out-of-order emission.
+    const emptyBoundFake = createChatFake();
+    emptyBoundFake.set(14, []);
+    const emptyBoundSource = C.createChatMomentSource({ readMessages: emptyBoundFake.read, limit: 2, maxPages: 2, now: () => startedAt + 730000 });
+    const stream14 = { id: 14, is_live: true };
+    assert.deepStrictEqual(await emptyBoundSource.poll(stream14, { nowMs: startedAt + 730000 }), []);
+    for (let id = 1; id <= 6; id++) emptyBoundFake.add(14, chatRow(id, { stream_id: 14, message: `empty bound ${id}` }));
+    emptyBoundFake.calls.length = 0;
+    const emptyBoundFirst = await emptyBoundSource.poll(stream14, { nowMs: startedAt + 800000 });
+    assert.deepStrictEqual(emptyBoundFirst.map((e) => e.text), ['empty bound 1', 'empty bound 2', 'empty bound 3']);
+    assert.ok(emptyBoundFake.calls.length <= 2, 'cursor-0 poll stays within maxPages reads');
+    assert.deepStrictEqual(emptyBoundSource.snapshot(14), { cursor: 3, primed: true });
+    emptyBoundFake.calls.length = 0;
+    const emptyBoundSecond = await emptyBoundSource.poll(stream14, { nowMs: startedAt + 900000 });
+    assert.deepStrictEqual(emptyBoundSecond.map((e) => e.text), ['empty bound 4', 'empty bound 5', 'empty bound 6']);
+    assert.ok(emptyBoundFake.calls.length <= 2, 'remaining cursor-0 rows stay bounded');
+    assert.deepStrictEqual(emptyBoundSource.snapshot(14), { cursor: 6, primed: true });
+    emptyBoundFake.calls.length = 0;
+    assert.deepStrictEqual(await emptyBoundSource.poll(stream14, { nowMs: startedAt + 900000 }), []);
+    assertClean(emptyBoundFake, 'empty baseline bounded pages');
 
     // Warm read failures after rows keep cursor/state untouched; recovery reads only after the cursor and never
     // replays earlier rows.
@@ -216,6 +304,8 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
             if (warmMode === 'nope') return { nope: true };
             if (warmMode === 'messages') return { messages: 7 };
             if (warmMode === 'array') return [];
+            if (warmMode === 'okfalse') return { ok: false, error: 'down', messages: [chatRow(32, { stream_id: 20 })], max_id: 33 };
+            if (warmMode === 'badmax') return { ok: true, messages: [chatRow(32, { stream_id: 20 })], max_id: 'bad' };
             return await warmFake.read(q);
         },
         now: () => startedAt + 400000,
@@ -227,7 +317,7 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
         chatRow(32, { stream_id: 20, message: 'recovered one', timestamp: '2026-12-20 12:20:00' }),
         chatRow(33, { stream_id: 20, message: 'recovered two', timestamp: '2026-12-20 12:20:01' }),
     );
-    for (const mode of ['throw', 'null', 'nope', 'messages', 'array']) {
+    for (const mode of ['throw', 'null', 'nope', 'messages', 'array', 'okfalse', 'badmax']) {
         warmMode = mode;
         assert.deepStrictEqual(await warmSource.poll(stream20, { nowMs: startedAt + 500000 }), [], `${mode}: warm failure is quiet`);
         assert.deepStrictEqual(warmSource.snapshot(20), { cursor: 31, primed: true }, `${mode}: warm failure keeps cursor/primed`);
@@ -396,8 +486,8 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     assert.deepStrictEqual(multiSource.snapshot(41), { cursor: 11, primed: true });
     assert.deepStrictEqual(multiSource.snapshot(42), { cursor: 101, primed: true });
     assert.deepStrictEqual(multiFake.calls, [
-        { stream_id: 41, limit: 1, types: ['chat', 'donation'] },
-        { stream_id: 42, limit: 1, types: ['chat', 'donation'] },
+        { stream_id: 41, tail: true, types: ['chat', 'donation'] },
+        { stream_id: 42, tail: true, types: ['chat', 'donation'] },
     ]);
     multiFake.add(41,
         chatRow(12, { stream_id: 41, channel_user_id: 99, username: 'a-new', message: 'A new', timestamp: '2026-12-20 12:01:00' }),
@@ -516,6 +606,285 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     assert.deepStrictEqual(botSource.snapshot(51), { cursor: 6, primed: true });
     assertClean(botFake, 'bot names and mentions');
 
+    // Masked newest rows at a cold baseline: Chat's tail max_id is the unfiltered true tail, so priming records
+    // the masked newest id (not the newest visible id). Old visible chat never replays, and a later visible row
+    // emits alone; masked text/handles never appear in events or state.
+    const maskedBaseFake = createChatFake();
+    maskedBaseFake.set(80, [
+        chatRow(1, { stream_id: 80, username: 'old-a', message: 'OLD-VISIBLE-ONE', timestamp: '2026-12-20 11:00:01' }),
+        chatRow(2, { stream_id: 80, username: 'old-b', message: 'OLD-VISIBLE-TWO', timestamp: '2026-12-20 11:00:02' }),
+        chatRow(3, { stream_id: 80, username: 'masked-relay-handle-a', source_platform: 'twitch', message: 'MASKED-SECRET-BASE-3' }),
+        chatRow(4, { stream_id: 80, username: 'masked-relay-handle-b', source_platform: 'twitch', message: 'MASKED-SECRET-BASE-4' }),
+    ]);
+    maskedBaseFake.hide(80, 3, 4);
+    const maskedBaseSource = C.createChatMomentSource({ readMessages: maskedBaseFake.read, now: () => startedAt + 800000 });
+    const stream80 = { id: 80, is_live: true };
+    assert.deepStrictEqual(await maskedBaseSource.poll(stream80, { nowMs: startedAt + 800000 }), [], 'masked newest baseline emits nothing');
+    assert.deepStrictEqual(maskedBaseSource.snapshot(80), { cursor: 4, primed: true }, 'baseline cursor is Chat true tail including masked newest rows');
+    assert.deepStrictEqual(maskedBaseFake.calls[0], { stream_id: 80, tail: true, types: ['chat', 'donation'] });
+    maskedBaseFake.calls.length = 0;
+    assert.deepStrictEqual(await maskedBaseSource.poll(stream80, { nowMs: startedAt + 810000 }), [], 'masked newest baseline does not replay old visible chat');
+    assert.strictEqual(maskedBaseFake.calls[0].after_id, 4);
+    assert.deepStrictEqual(maskedBaseSource.snapshot(80), { cursor: 4, primed: true });
+    maskedBaseFake.add(80, chatRow(5, { stream_id: 80, username: 'new', message: 'AFTER-MASKED-TAIL', timestamp: '2026-12-20 12:01:00' }));
+    maskedBaseFake.calls.length = 0;
+    const maskedBaseEvents = await maskedBaseSource.poll(stream80, { nowMs: startedAt + 820000 });
+    assert.deepStrictEqual(maskedBaseEvents, [{ source: 'chat', text: 'AFTER-MASKED-TAIL', at: sqlDate('2026-12-20 12:01:00'), streamId: 80 }]);
+    assert.strictEqual(maskedBaseFake.calls[0].after_id, 4);
+    assert.deepStrictEqual(maskedBaseSource.snapshot(80), { cursor: 5, primed: true });
+    assert.ok(!JSON.stringify(maskedBaseEvents).includes('MASKED-SECRET'), 'masked row text never leaks into events');
+    assert.ok(!JSON.stringify(maskedBaseEvents).includes('masked-relay-handle'), 'masked row handles never leak into events');
+    assert.ok(!JSON.stringify(maskedBaseSource.snapshot(80)).includes('MASKED-SECRET'));
+    assertClean(maskedBaseFake, 'masked newest baseline');
+
+    // Mixed masked/visible pages: visible rows emit once, cursor advances past masked ids (no content leak), and
+    // later visible rows after masked gaps deliver. A fully masked page (all rows hidden up to the true tail)
+    // advances past the masked ids/tail without stalling/repeating, then a later visible row emits on the next poll.
+    const mixedFake = createChatFake();
+    mixedFake.set(81, [chatRow(1, { stream_id: 81, username: 'base', message: 'MIXED-BASE', timestamp: '2026-12-20 11:00:01' })]);
+    const mixedSource = C.createChatMomentSource({ readMessages: mixedFake.read, limit: 3, now: () => startedAt + 800000 });
+    const stream81 = { id: 81, is_live: true };
+    assert.deepStrictEqual(await mixedSource.poll(stream81, { nowMs: startedAt + 800000 }), []);
+    assert.deepStrictEqual(mixedSource.snapshot(81), { cursor: 1, primed: true });
+    mixedFake.add(81,
+        chatRow(2, { stream_id: 81, username: 'visible', message: 'MIXED-VISIBLE-2', timestamp: '2026-12-20 12:01:02' }),
+        chatRow(3, { stream_id: 81, username: 'masked-relay-handle-3', source_platform: 'twitch', message: 'MASKED-SECRET-MIX-3' }),
+        chatRow(4, { stream_id: 81, username: 'masked-relay-handle-4', source_platform: 'twitch', message: 'MASKED-SECRET-MIX-4' }),
+        chatRow(5, { stream_id: 81, username: 'visible', message: 'MIXED-VISIBLE-5', timestamp: '2026-12-20 12:01:05' }),
+        chatRow(6, { stream_id: 81, username: 'masked-relay-handle-6', source_platform: 'twitch', message: 'MASKED-SECRET-MIX-6' }),
+        chatRow(7, { stream_id: 81, username: 'visible', message: 'MIXED-VISIBLE-7', timestamp: '2026-12-20 12:01:07' }),
+    );
+    mixedFake.hide(81, 3, 4, 6);
+    mixedFake.calls.length = 0;
+    const mixedEvents = await mixedSource.poll(stream81, { nowMs: startedAt + 810000 });
+    assert.deepStrictEqual(mixedEvents.map((e) => e.text), ['MIXED-VISIBLE-2', 'MIXED-VISIBLE-5', 'MIXED-VISIBLE-7']);
+    assert.deepStrictEqual(mixedSource.snapshot(81), { cursor: 7, primed: true });
+    assert.deepStrictEqual(mixedFake.calls.map((q) => q.after_id), [1, 2, 5, 7]);
+    assert.ok(mixedFake.calls.every((q) => q.stream_id === 81 && q.limit === 3));
+    assert.ok(!JSON.stringify(mixedEvents).includes('MASKED-SECRET'));
+    assert.ok(!JSON.stringify(mixedEvents).includes('masked-relay-handle'));
+    assert.ok(!JSON.stringify(mixedSource.snapshot(81)).includes('MASKED-SECRET'));
+    mixedFake.add(81,
+        chatRow(8, { stream_id: 81, username: 'masked-relay-handle-8', source_platform: 'twitch', message: 'MASKED-SECRET-FULL-8' }),
+        chatRow(9, { stream_id: 81, username: 'masked-relay-handle-9', source_platform: 'twitch', message: 'MASKED-SECRET-FULL-9' }),
+        chatRow(10, { stream_id: 81, username: 'masked-relay-handle-10', source_platform: 'twitch', message: 'MASKED-SECRET-FULL-10' }),
+    );
+    mixedFake.hide(81, 8, 9, 10);
+    mixedFake.calls.length = 0;
+    assert.deepStrictEqual(await mixedSource.poll(stream81, { nowMs: startedAt + 820000 }), [], 'fully masked tail page is quiet');
+    assert.deepStrictEqual(mixedSource.snapshot(81), { cursor: 10, primed: true }, 'fully masked page advances past the masked tail');
+    assert.ok(mixedFake.calls.length <= 3);
+    mixedFake.calls.length = 0;
+    assert.deepStrictEqual(await mixedSource.poll(stream81, { nowMs: startedAt + 830000 }), [], 'fully masked page does not repeat/stall');
+    assert.strictEqual(mixedFake.calls.length, 1, 'cursor moved past masked ids so the poll finishes in one tail read');
+    assert.strictEqual(mixedFake.calls[0].after_id, 10);
+    mixedFake.add(81, chatRow(11, { stream_id: 81, username: 'late', message: 'AFTER-FULL-MASKED', timestamp: '2026-12-20 12:02:00' }));
+    mixedFake.calls.length = 0;
+    const afterFullMasked = await mixedSource.poll(stream81, { nowMs: startedAt + 840000 });
+    assert.deepStrictEqual(afterFullMasked, [{ source: 'chat', text: 'AFTER-FULL-MASKED', at: sqlDate('2026-12-20 12:02:00'), streamId: 81 }], 'visible chat after a fully masked page is not stranded');
+    assert.strictEqual(mixedFake.calls[0].after_id, 10);
+    assert.deepStrictEqual(mixedSource.snapshot(81), { cursor: 11, primed: true });
+    assert.ok(!JSON.stringify(afterFullMasked).includes('MASKED-SECRET'));
+    assert.ok(!JSON.stringify(afterFullMasked).includes('masked-relay-handle'));
+    assertClean(mixedFake, 'mixed and fully masked pages');
+
+    // Cold failure/recovery with masked newest rows: each failure mode stays unprimed; recovery uses the true tail
+    // baseline, never replays old visible chat, and then emits only new rows without masked content.
+    const maskedColdModes = [
+        ['throw', async () => { throw new Error('chat down'); }],
+        ['null', async () => null],
+        ['ok false', async () => ({ ok: false, error: 'down', messages: [chatRow(1, { stream_id: 82 })] })],
+        ['bad max_id', async () => ({ ok: true, messages: [], max_id: 'bad' })],
+    ];
+    for (const [name, failure] of maskedColdModes) {
+        const coldMaskedFake = createChatFake();
+        coldMaskedFake.set(82, [
+            chatRow(1, { stream_id: 82, username: 'old', message: 'OLD-MASKED-COLD', timestamp: '2026-12-20 11:00:01' }),
+            chatRow(2, { stream_id: 82, username: 'masked-relay-handle', source_platform: 'twitch', message: 'MASKED-SECRET-COLD-2' }),
+            chatRow(3, { stream_id: 82, username: 'masked-relay-handle', source_platform: 'twitch', message: 'MASKED-SECRET-COLD-3' }),
+        ]);
+        coldMaskedFake.hide(82, 2, 3);
+        let maskedColdFailing = true;
+        const coldMaskedSource = C.createChatMomentSource({
+            readMessages: async (q) => (maskedColdFailing ? await failure() : await coldMaskedFake.read(q)),
+            now: () => startedAt + 800000,
+        });
+        const stream82 = { id: 82, is_live: true };
+        assert.deepStrictEqual(await coldMaskedSource.poll(stream82, { nowMs: startedAt + 800000 }), []);
+        assert.strictEqual(coldMaskedSource.snapshot(82), null, `${name}: masked cold failure stays unprimed`);
+        assert.strictEqual(coldMaskedSource.size(), 0);
+        maskedColdFailing = false;
+        assert.deepStrictEqual(await coldMaskedSource.poll(stream82, { nowMs: startedAt + 810000 }), [], `${name}: masked recovery baseline emits nothing`);
+        assert.deepStrictEqual(coldMaskedSource.snapshot(82), { cursor: 3, primed: true }, `${name}: masked recovery baselines true tail`);
+        assert.deepStrictEqual(coldMaskedFake.calls, [{ stream_id: 82, tail: true, types: ['chat', 'donation'] }]);
+        coldMaskedFake.add(82, chatRow(4, { stream_id: 82, username: 'new', message: `MASKED-COLD-AFTER-${name}`, timestamp: '2026-12-20 12:03:00' }));
+        coldMaskedFake.calls.length = 0;
+        const coldMaskedEvents = await coldMaskedSource.poll(stream82, { nowMs: startedAt + 820000 });
+        assert.deepStrictEqual(coldMaskedEvents, [{ source: 'chat', text: `MASKED-COLD-AFTER-${name}`, at: sqlDate('2026-12-20 12:03:00'), streamId: 82 }], `${name}: only new visible row after masked recovery`);
+        assert.strictEqual(coldMaskedFake.calls[0].after_id, 3);
+        assert.ok(!JSON.stringify(coldMaskedEvents).includes('MASKED-SECRET'));
+        assert.ok(!JSON.stringify(coldMaskedEvents).includes('OLD-MASKED-COLD'));
+        assertClean(coldMaskedFake, `masked cold failure ${name}`);
+    }
+
+    // Warm failure/recovery with masking: a failed later page discards the whole poll transactionally (cursor kept),
+    // surviving throw/null/ok:false/malformed reads keeps state, and recovery emits visible rows once past masked
+    // gaps without replay or masked content.
+    const maskedWarmFake = createChatFake();
+    maskedWarmFake.set(83, [chatRow(1, { stream_id: 83, username: 'base', message: 'WARM-MASK-BASE' })]);
+    let maskedWarmFailSecond = true;
+    let maskedWarmReads = 0;
+    const maskedWarmSource = C.createChatMomentSource({
+        readMessages: async (q) => {
+            if (q.after_id !== undefined) {
+                maskedWarmReads++;
+                if (maskedWarmFailSecond && maskedWarmReads === 2) return null;
+            }
+            return await maskedWarmFake.read(q);
+        },
+        limit: 2,
+        now: () => startedAt + 800000,
+    });
+    const stream83 = { id: 83, is_live: true };
+    assert.deepStrictEqual(await maskedWarmSource.poll(stream83, { nowMs: startedAt + 800000 }), []);
+    assert.deepStrictEqual(maskedWarmSource.snapshot(83), { cursor: 1, primed: true });
+    maskedWarmFake.add(83,
+        chatRow(2, { stream_id: 83, username: 'visible', message: 'WARM-MASK-V2', timestamp: '2026-12-20 12:04:02' }),
+        chatRow(3, { stream_id: 83, username: 'masked-relay-handle', source_platform: 'twitch', message: 'MASKED-SECRET-WARM-3' }),
+        chatRow(4, { stream_id: 83, username: 'visible', message: 'WARM-MASK-V4', timestamp: '2026-12-20 12:04:04' }),
+    );
+    maskedWarmFake.hide(83, 3);
+    maskedWarmReads = 0;
+    assert.deepStrictEqual(await maskedWarmSource.poll(stream83, { nowMs: startedAt + 810000 }), [], 'failed later masked poll drops partial emit');
+    assert.deepStrictEqual(maskedWarmSource.snapshot(83), { cursor: 1, primed: true }, 'failed later masked poll keeps cursor');
+    maskedWarmFailSecond = false;
+    maskedWarmReads = 0;
+    maskedWarmFake.calls.length = 0;
+    const maskedWarmRecovered = await maskedWarmSource.poll(stream83, { nowMs: startedAt + 820000 });
+    assert.deepStrictEqual(maskedWarmRecovered.map((e) => e.text), ['WARM-MASK-V2', 'WARM-MASK-V4']);
+    assert.strictEqual(maskedWarmFake.calls[0].after_id, 1);
+    assert.deepStrictEqual(maskedWarmSource.snapshot(83), { cursor: 4, primed: true });
+    assert.ok(!JSON.stringify(maskedWarmRecovered).includes('MASKED-SECRET'));
+    assert.ok(!JSON.stringify(maskedWarmRecovered).includes('masked-relay-handle'));
+    maskedWarmFake.calls.length = 0;
+    assert.deepStrictEqual(await maskedWarmSource.poll(stream83, { nowMs: startedAt + 830000 }), [], 'masked warm recovery emits nothing twice');
+    assert.strictEqual(maskedWarmFake.calls[0].after_id, 4);
+    assertClean(maskedWarmFake, 'warm masked transactional failure');
+
+    const maskedWarmModeFake = createChatFake();
+    maskedWarmModeFake.set(84, [chatRow(1, { stream_id: 84, username: 'base', message: 'WARM-MODE-BASE' })]);
+    let maskedWarmMode = 'ok';
+    const maskedWarmModeSource = C.createChatMomentSource({
+        readMessages: async (q) => {
+            if (maskedWarmMode === 'throw') throw new Error('chat down');
+            if (maskedWarmMode === 'null') return null;
+            if (maskedWarmMode === 'messages') return { ok: true, messages: 'not-an-array', max_id: 4 };
+            if (maskedWarmMode === 'okfalse') return { ok: false, error: 'down', messages: [chatRow(2, { stream_id: 84 })], max_id: 4 };
+            if (maskedWarmMode === 'badmax') return { ok: true, messages: [chatRow(2, { stream_id: 84 })], max_id: 'bad' };
+            return await maskedWarmModeFake.read(q);
+        },
+        now: () => startedAt + 800000,
+    });
+    const stream84 = { id: 84, is_live: true };
+    assert.deepStrictEqual(await maskedWarmModeSource.poll(stream84, { nowMs: startedAt + 800000 }), []);
+    assert.deepStrictEqual(maskedWarmModeSource.snapshot(84), { cursor: 1, primed: true });
+    maskedWarmModeFake.add(84,
+        chatRow(2, { stream_id: 84, username: 'visible', message: 'WARM-MODE-V2', timestamp: '2026-12-20 12:05:02' }),
+        chatRow(3, { stream_id: 84, username: 'masked-relay-handle', source_platform: 'twitch', message: 'MASKED-SECRET-MODE-3' }),
+        chatRow(4, { stream_id: 84, username: 'visible', message: 'WARM-MODE-V4', timestamp: '2026-12-20 12:05:04' }),
+    );
+    maskedWarmModeFake.hide(84, 3);
+    for (const mode of ['throw', 'null', 'messages', 'okfalse', 'badmax']) {
+        maskedWarmMode = mode;
+        assert.deepStrictEqual(await maskedWarmModeSource.poll(stream84, { nowMs: startedAt + 810000 }), [], `${mode}: masked warm failure is quiet`);
+        assert.deepStrictEqual(maskedWarmModeSource.snapshot(84), { cursor: 1, primed: true }, `${mode}: masked warm failure keeps cursor`);
+    }
+    maskedWarmMode = 'ok';
+    const maskedWarmModeEvents = await maskedWarmModeSource.poll(stream84, { nowMs: startedAt + 820000 });
+    assert.deepStrictEqual(maskedWarmModeEvents.map((e) => e.text), ['WARM-MODE-V2', 'WARM-MODE-V4']);
+    assert.deepStrictEqual(maskedWarmModeSource.snapshot(84), { cursor: 4, primed: true });
+    assert.ok(!JSON.stringify(maskedWarmModeEvents).includes('MASKED-SECRET'));
+    assert.ok(!JSON.stringify(maskedWarmModeEvents).includes('masked-relay-handle'));
+    assert.deepStrictEqual(await maskedWarmModeSource.poll(stream84, { nowMs: startedAt + 830000 }), []);
+    assertClean(maskedWarmModeFake, 'warm masked failure modes');
+
+    // Adjacent streams with masked newest rows, independent tails/cursors, one stream's failure and recovery:
+    // stream-scoped queries never mix rows or masked content, and each stream's baseline/cursor stays independent.
+    const adjMaskFake = createChatFake();
+    adjMaskFake.set(85, [
+        chatRow(1, { stream_id: 85, channel_user_id: 99, username: 'a-old', message: 'ADJ-85-OLD', timestamp: '2026-12-20 11:00:01' }),
+        chatRow(2, { stream_id: 85, channel_user_id: 99, username: 'masked-relay-handle', source_platform: 'twitch', message: 'MASKED-SECRET-ADJ-85' }),
+    ]);
+    adjMaskFake.hide(85, 2);
+    adjMaskFake.set(86, [
+        chatRow(10, { stream_id: 86, channel_user_id: 99, username: 'b-old', message: 'ADJ-86-OLD', timestamp: '2026-12-20 11:00:10' }),
+        chatRow(11, { stream_id: 86, channel_user_id: 99, username: 'masked-relay-handle', source_platform: 'twitch', message: 'MASKED-SECRET-ADJ-86' }),
+    ]);
+    adjMaskFake.hide(86, 11);
+    adjMaskFake.set(87, [chatRow(100, { stream_id: 87, channel_user_id: 99, username: 'c-old', message: 'ADJ-87-OLD' })]);
+    let failAdj85 = false;
+    let failAdj87 = true;
+    const adjMaskSource = C.createChatMomentSource({
+        readMessages: async (q) => {
+            if (q.stream_id === 85 && failAdj85) return { ok: false, error: 'down', messages: [chatRow(3, { stream_id: 85, message: 'MASKED-ADJ-FAIL' })], max_id: 3 };
+            if (q.stream_id === 87 && failAdj87) return null;
+            return await adjMaskFake.read(q);
+        },
+        now: () => startedAt + 800000,
+    });
+    const stream85 = { id: 85, channel_user_id: 99, is_live: true };
+    const stream86 = { id: 86, channel_user_id: 99, is_live: true };
+    const stream87 = { id: 87, channel_user_id: 99, is_live: true };
+    assert.deepStrictEqual(await adjMaskSource.poll(stream85, { nowMs: startedAt + 800000 }), []);
+    assert.deepStrictEqual(await adjMaskSource.poll(stream86, { nowMs: startedAt + 800000 }), []);
+    assert.deepStrictEqual(adjMaskSource.snapshot(85), { cursor: 2, primed: true });
+    assert.deepStrictEqual(adjMaskSource.snapshot(86), { cursor: 11, primed: true });
+    assert.deepStrictEqual(adjMaskFake.calls, [
+        { stream_id: 85, tail: true, types: ['chat', 'donation'] },
+        { stream_id: 86, tail: true, types: ['chat', 'donation'] },
+    ]);
+    adjMaskFake.add(85, chatRow(3, { stream_id: 85, channel_user_id: 99, username: 'a-new', message: 'ADJ-85-NEW', timestamp: '2026-12-20 12:06:00' }));
+    adjMaskFake.add(86, chatRow(12, { stream_id: 86, channel_user_id: 99, username: 'b-new', message: 'ADJ-86-NEW', timestamp: '2026-12-20 12:06:01' }));
+    adjMaskFake.calls.length = 0;
+    failAdj85 = true;
+    assert.deepStrictEqual(await adjMaskSource.poll(stream85, { nowMs: startedAt + 810000 }), [], 'stream 85 masked warm failure is quiet');
+    assert.deepStrictEqual(adjMaskSource.snapshot(85), { cursor: 2, primed: true }, 'stream 85 keeps cursor on failure');
+    assert.deepStrictEqual(adjMaskSource.snapshot(86), { cursor: 11, primed: true }, 'stream 86 cursor unaffected by stream 85 failure');
+    assert.ok(adjMaskFake.calls.every((q) => q.stream_id === 85));
+    adjMaskFake.calls.length = 0;
+    const adj86Events = await adjMaskSource.poll(stream86, { nowMs: startedAt + 820000 });
+    assert.deepStrictEqual(adj86Events, [{ source: 'chat', text: 'ADJ-86-NEW', at: sqlDate('2026-12-20 12:06:01'), streamId: 86 }], 'stream 86 reads only its own masked-tail stream rows');
+    assert.strictEqual(adjMaskFake.calls[0].after_id, 11);
+    assert.deepStrictEqual(adjMaskSource.snapshot(86), { cursor: 12, primed: true });
+    assert.deepStrictEqual(adjMaskSource.snapshot(85), { cursor: 2, primed: true });
+    assert.ok(adjMaskFake.calls.every((q) => q.stream_id === 86));
+    adjMaskFake.calls.length = 0;
+    failAdj85 = false;
+    const adj85Events = await adjMaskSource.poll(stream85, { nowMs: startedAt + 830000 });
+    assert.deepStrictEqual(adj85Events, [{ source: 'chat', text: 'ADJ-85-NEW', at: sqlDate('2026-12-20 12:06:00'), streamId: 85 }], 'stream 85 recovers after its own cursor without replay');
+    assert.strictEqual(adjMaskFake.calls[0].after_id, 2);
+    assert.deepStrictEqual(adjMaskSource.snapshot(85), { cursor: 3, primed: true });
+    assert.deepStrictEqual(adjMaskSource.snapshot(86), { cursor: 12, primed: true });
+    assert.ok(adjMaskFake.calls.every((q) => q.stream_id === 85));
+    assert.deepStrictEqual(await adjMaskSource.poll(stream87, { nowMs: startedAt + 840000 }), []);
+    assert.strictEqual(adjMaskSource.snapshot(87), null, 'adjacent stream 87 cold failure stays unprimed');
+    assert.deepStrictEqual(adjMaskSource.snapshot(85), { cursor: 3, primed: true });
+    assert.deepStrictEqual(adjMaskSource.snapshot(86), { cursor: 12, primed: true });
+    failAdj87 = false;
+    assert.deepStrictEqual(await adjMaskSource.poll(stream87, { nowMs: startedAt + 850000 }), [], 'stream 87 recovery baselines no replay');
+    assert.deepStrictEqual(adjMaskSource.snapshot(87), { cursor: 100, primed: true });
+    adjMaskFake.add(87, chatRow(101, { stream_id: 87, channel_user_id: 99, username: 'c-new', message: 'ADJ-87-NEW', timestamp: '2026-12-20 12:06:02' }));
+    const adj87Events = await adjMaskSource.poll(stream87, { nowMs: startedAt + 860000 });
+    assert.deepStrictEqual(adj87Events, [{ source: 'chat', text: 'ADJ-87-NEW', at: sqlDate('2026-12-20 12:06:02'), streamId: 87 }]);
+    assert.deepStrictEqual(adjMaskSource.snapshot(87), { cursor: 101, primed: true });
+    const adjAllEvents = [...adj86Events, ...adj85Events, ...adj87Events];
+    assert.ok(!JSON.stringify(adjAllEvents).includes('MASKED-SECRET'));
+    assert.ok(!JSON.stringify(adjAllEvents).includes('masked-relay-handle'));
+    assert.ok(!JSON.stringify([
+        adjMaskSource.snapshot(85), adjMaskSource.snapshot(86), adjMaskSource.snapshot(87),
+    ]).includes('MASKED-SECRET'));
+    assertClean(adjMaskFake, 'adjacent masked streams');
+
     // Default reader lazily uses chat-client.readMessages (the raw Chat page contract), never the channel-wide
     // chat-reads.channelMessages window.
     const chatClient = require('../server/chat/chat-client');
@@ -523,8 +892,9 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     const clientCalls = [];
     chatClient.readMessages = async (q) => {
         clientCalls.push(q);
-        if (q.limit === 1) return { ok: true, messages: [], max_id: null };
-        if (q.after_id === undefined) return { ok: true, messages: [chatRow(61, { stream_id: 60, username: 'client', message: 'from chat client', timestamp: '2026-12-20 12:30:00' })], max_id: 61 };
+        if (q.tail === true) return { ok: true, messages: [], max_id: null };
+        if (q.before_id === 2) return { ok: true, messages: [], max_id: 61 };
+        if (q.after_id === 1) return { ok: true, messages: [chatRow(61, { stream_id: 60, username: 'client', message: 'from chat client', timestamp: '2026-12-20 12:30:00' })], max_id: 61 };
         return { ok: true, messages: [], max_id: 61 };
     };
     try {
@@ -532,11 +902,12 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
         const stream60 = { id: 60, is_live: true };
         assert.deepStrictEqual(await clientSource.poll(stream60, { nowMs: startedAt + 123000 }), []);
         assert.deepStrictEqual(clientSource.snapshot(60), { cursor: 0, primed: true });
-        assert.deepStrictEqual(clientCalls[0], { stream_id: 60, limit: 1, types: ['chat', 'donation'] });
+        assert.deepStrictEqual(clientCalls[0], { stream_id: 60, tail: true, types: ['chat', 'donation'] });
         const clientEvents = await clientSource.poll(stream60, { nowMs: startedAt + 234000 });
         assert.deepStrictEqual(clientEvents, [{ source: 'chat', text: 'from chat client', at: sqlDate('2026-12-20 12:30:00'), streamId: 60 }]);
-        assert.deepStrictEqual(clientCalls[1], { stream_id: 60, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
-        assert.deepStrictEqual(clientCalls[2], { stream_id: 60, after_id: 61, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+        assert.deepStrictEqual(clientCalls[1], { stream_id: 60, before_id: 2, limit: 1, types: ['chat', 'donation'] });
+        assert.deepStrictEqual(clientCalls[2], { stream_id: 60, after_id: 1, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
+        assert.deepStrictEqual(clientCalls[3], { stream_id: 60, after_id: 61, limit: C.CHAT_PAGE_LIMIT, types: ['chat', 'donation'] });
     } finally {
         chatClient.readMessages = prevRead;
     }

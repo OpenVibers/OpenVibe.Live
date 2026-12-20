@@ -15,15 +15,24 @@
  * until an alert-source consumer is wired; no row field (kind/type/event_type) turns a chat message into a
  * raid/follow event.
  *
- * The first successful stream-scoped read for a stream records the newest id as a baseline and emits nothing; a
- * cold failure (null/unavailable/throw) emits nothing and leaves the stream unprimed so recovery becomes the
- * baseline instead of replaying old chat. A success with no rows primes cursor 0. Later polls forward-page after
- * the cursor (bounded page size and pages per poll), sorted oldest to newest, and emit each unseen human row once.
- * Warm read failures leave cursor/state untouched so recovery continues without replay or loss. AI/bot/own-viewer
- * rows are never emitted but the cursor still advances past them. Real Chat rows carry `timestamp` (UTC SQL or ISO;
- * created_at/at/nowMs fall back). Offline streams, read failures, malformed/empty rows and duplicates are quiet and
- * never throw; state is bounded per stream and across streams. Wiring into the engine's moments loop waits on the
- * open engine/moments changes.
+ * The first successful stream-scoped read for a stream asks Chat for its true tail (`tail: true` → `{ messages: [],
+ * max_id }`) and records the unfiltered max id as a baseline, emitting nothing; a cold failure (null/unavailable/
+ * malformed/throw) emits nothing and leaves the stream unprimed so recovery becomes the baseline instead of
+ * replaying old chat. Because Chat computes `max_id` before relay-visibility filtering, the baseline is Chat's true
+ * tail even when the newest rows are masked relay lines; a genuinely empty stream primes cursor 0. Later polls
+ * forward-page after the cursor, sorted oldest to newest, and emit each unseen human row once. Chat rejects
+ * `after_id=0`, so a cursor-0 poll fetches the oldest possible id 1 via `before_id: 2` and then pages forward with
+ * `after_id` at Chat's positive-id boundary; a burst larger than one page is still delivered oldest first across
+ * pages. Chat masks relay rows after SQL LIMIT, so a forward page can contain fewer visible rows than requested or
+ * even none at all: when a page yields no visible rows while Chat's true tail `max_id` is past the cursor, the
+ * cursor advances to that tail so masked rows never stall, replay or strand later chat, and masked row ids/content
+ * are never emitted. Bounded page size and pages per poll apply; remaining rows continue on the next poll. Warm
+ * read failures (including a failed later page) leave cursor/state untouched so recovery continues without replay
+ * or loss. AI/bot/own-viewer rows are never emitted but the cursor still advances past them. Real Chat rows carry
+ * `timestamp` (UTC SQL or ISO; created_at/at/nowMs fall back). Offline streams, read failures, malformed/empty rows
+ * and duplicates are quiet and never throw; state is bounded per stream and across streams. Wiring into the
+ * engine's moments loop waits on the open engine/moments changes (plus serializing polls and fencing forget/clear
+ * before wiring).
  */
 'use strict';
 
@@ -48,7 +57,18 @@ const rowIdOf = (row) => {
     const id = Number(row.id);
     return Number.isFinite(id) && Number.isInteger(id) && id > 0 ? id : 0;
 };
-const messagesOf = (out) => (out && typeof out === 'object' && !Array.isArray(out) && out.ok !== false && Array.isArray(out.messages) ? out.messages : null);
+const pageOf = (out) => {
+    if (!out || typeof out !== 'object' || Array.isArray(out) || out.ok === false || !Array.isArray(out.messages)) return null;
+    if (!Object.prototype.hasOwnProperty.call(out, 'max_id')) return null;
+    let maxId = 0;
+    if (out.max_id !== null) {
+        const id = Number(out.max_id);
+        if (!Number.isInteger(id) || id <= 0) return null;
+        maxId = id;
+    }
+    if (maxId === 0 && out.messages.length) return null;
+    return { messages: out.messages, maxId };
+};
 const botSetOf = (list) => new Set((Array.isArray(list) ? list : []).map((b) => String(b && typeof b === 'object' ? (b.username || b.display_name || '') : (b || '')).toLowerCase()).filter(Boolean));
 const botObjectsOf = (list) => (Array.isArray(list) ? list : []).map((b) => {
     if (b && typeof b === 'object') return { username: String(b.username || ''), display_name: String(b.display_name || '') };
@@ -105,16 +125,11 @@ function createChatMomentSource({ readMessages = null, now = () => Date.now(), l
             if (!state || !state.primed) {
                 let out;
                 try {
-                    out = await read({ stream_id: streamId, limit: 1, types: CHAT_TYPES.slice() });
+                    out = await read({ stream_id: streamId, tail: true, types: CHAT_TYPES.slice() });
                 } catch { return []; }
-                const messages = messagesOf(out);
-                if (!messages) return [];
-                let cursor = 0;
-                for (const row of messages) {
-                    const id = rowIdOf(row);
-                    if (id > cursor) cursor = id;
-                }
-                remember(key, { cursor, primed: true });
+                const page = pageOf(out);
+                if (!page) return [];
+                remember(key, { cursor: page.maxId, primed: true });
                 return [];
             }
             const atFallback = nowMs != null && Number.isFinite(Number(nowMs)) ? Number(nowMs) : now();
@@ -123,33 +138,64 @@ function createChatMomentSource({ readMessages = null, now = () => Date.now(), l
             const seen = new Set();
             const events = [];
             let cursor = Number.isInteger(state.cursor) && state.cursor > 0 ? state.cursor : 0;
-            for (let page = 0; page < pageCap; page++) {
-                const query = { stream_id: streamId, limit: cap, types: CHAT_TYPES.slice() };
-                // Chat refuses after_id=0 (an id is positive); an empty baseline resumes from the first page.
-                if (cursor > 0) query.after_id = cursor;
-                let out;
-                try { out = await read(query); } catch { return []; }
-                const messages = messagesOf(out);
-                if (!messages) return [];
+            let forwardPages = pageCap;
+
+            const applyRows = (messages) => {
                 const rows = [];
                 const pageSeen = new Set();
                 for (const row of messages) {
                     const id = rowIdOf(row);
-                    if (!id || pageSeen.has(id)) continue;
+                    if (!id || id <= cursor || pageSeen.has(id)) continue;
                     pageSeen.add(id);
                     rows.push({ id, row });
                 }
                 rows.sort((a, b) => a.id - b.id);
-                let advanced = false;
+                let progressed = false;
                 for (const { id, row } of rows) {
                     if (id <= cursor || seen.has(id)) continue;
                     seen.add(id);
                     cursor = id;
-                    advanced = true;
+                    progressed = true;
                     const event = eventOf(row, atFallback, bots, botObjects, stream.id);
                     if (event) events.push(event);
                 }
-                if (!advanced) break;
+                return progressed;
+            };
+
+            let done = false;
+            // Chat rejects after_id=0 (every id is positive). A cursor-0 poll (empty baseline) explicitly fetches
+            // the oldest possible row id 1, then forward-pages after the positive-id boundary.
+            if (cursor === 0 && pageCap > 1) {
+                let out;
+                try {
+                    out = await read({ stream_id: streamId, before_id: 2, limit: 1, types: CHAT_TYPES.slice() });
+                } catch { return []; }
+                const page = pageOf(out);
+                if (!page) return [];
+                forwardPages--;
+                const oldest = page.messages.filter((row) => rowIdOf(row) === 1);
+                const progressed = applyRows(oldest);
+                if (!progressed && page.maxId === 1) cursor = 1;
+                if (page.maxId === 0 || page.maxId <= cursor) done = true;
+            }
+
+            if (!done) {
+                for (let page = 0; page < forwardPages; page++) {
+                    const query = { stream_id: streamId, limit: cap, types: CHAT_TYPES.slice() };
+                    query.after_id = cursor > 0 ? cursor : 1;
+                    let out;
+                    try { out = await read(query); } catch { return []; }
+                    const response = pageOf(out);
+                    if (!response) return [];
+                    const progressed = applyRows(response.messages);
+                    if (!progressed) {
+                        // Relay rows are masked after Chat's SQL LIMIT: a page can return no visible rows while
+                        // its true tail max_id is beyond the cursor. Advance past the masked rows/tail without
+                        // emitting or leaking them so later visible chat is not stranded and old chat never replays.
+                        if (!response.messages.length && response.maxId > cursor) cursor = response.maxId;
+                        break;
+                    }
+                }
             }
             state.cursor = cursor;
             state.primed = true;
