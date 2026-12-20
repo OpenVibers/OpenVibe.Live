@@ -77,12 +77,12 @@
         const start = all.length ? Math.min(all[0].at, recordingStart) : recordingStart;
         // The bar ends at the live edge, and never before the newest playable moment.
         const live = Math.max(dvrEnd, num(o.liveEdge) || 0);
-        // Paint: display total; decisions: raw.
+        // One ruler (#1623).
         const de = num(o.displayEdge);
         const total = Math.max(1e-6, (de == null ? live : Math.max(dvrEnd, de)) - start);
 
         const fraction = (streamSec) => clamp(((num(streamSec) || 0) - start) / total, 0, 1);
-        const streamSec = (f) => start + clamp(num(f) || 0, 0, 1) * Math.max(1e-6, live - start);
+        const streamSec = (f) => start + clamp(num(f) || 0, 0, 1) * total;
         const at = (part, local) => {
             const p = part && typeof part === 'object' ? all.find((x) => samePart(x.ref, part)) : (part >= 0 ? parts[part] : null);
             return (p ? p.at : recordingStart) + (num(local) || 0);
@@ -182,22 +182,26 @@
         } catch { return null; }
     }
 
-    // Display edge (#1623): slews ≤1s per new poll sample only, never on a bare read; raw decides.
+    // Display edge (#1623).
     function edgeTracker() {
-        let s = null; let raw = 0; let key = null; let srv = false; let samp = '';
+        let s = null; let raw = 0; let key = null; let srv = false; let at = 0;
         return (candidate, o) => {
             const oo = o || {};
             const c = num(candidate);
             if (c == null) return { raw, smooth: s != null ? s : raw };
             const k = oo.key != null ? String(oo.key) : '';
-            const smp = oo.sample || '';
-            if (s == null || k !== key) { s = c; raw = c; key = k; srv = !!oo.server; samp = smp; }
+            const now = num(oo.now) || 0;
+            if (s == null || k !== key) { s = c; raw = c; key = k; srv = !!oo.server; at = now; }
             else {
                 raw = c;
                 if (oo.server && !srv) { s = c; srv = true; }
                 else if (!oo.server) s = c;
-                else if (smp !== samp) { const d = c - s; s = Math.abs(d) > 60 ? c : (d > 0 ? s + Math.min(d, 1) : s); }
-                samp = smp;
+                else if (now !== at) {
+                    const expect = s + Math.max(0, (now - at) / 1000);
+                    const d = c - expect;
+                    s = Math.abs(d) > 60 ? c : Math.max(s, expect + Math.max(-1, Math.min(d, 1)));
+                }
+                at = now;
             }
             return { raw, smooth: s };
         };

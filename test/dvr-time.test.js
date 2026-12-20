@@ -224,48 +224,53 @@ assert.strictEqual(T.playlist(text + '#EXT-X-ENDLIST\n').ended, true);
 assert.deepStrictEqual(T.playlist(''), { total: 0, segments: 0, ended: false });
 assert.deepStrictEqual(T.playlist('#EXTINF:abc,\nx.m4s\n#EXTINF:,\ny.m4s\n#EXTINF:-2,\nz.m4s\n'), { total: 0, segments: 0, ended: false });
 
-// ── The display edge does not jump (12-20, the owner's phone note; review #1623): polls re-anchor,
-// the smoothed edge slews only on a new sample, reads never advance it, and the raw edge — the one every
-// decision reads — is never smoothed at all.
+// ── The display edge (12-20 phone note; review #1623 rounds 2-3): elapsed growth passes through, ±
+// corrections slew ≤1 s beyond growth per new poll, >60 s adopts as a reset, bare reads never move it,
+// and the raw edge — policy, links, share, recap — is never smoothed. One ruler: fraction and streamSec
+// share the display total, so previewed == committed; resolve/gap decide on raw.
 {
     const edge = T.edgeTracker();
     const key = '3:3413';
-    assert.deepStrictEqual(edge(600, { key, server: true, sample: '0' }), { raw: 600, smooth: 600 });
-    // Repeated reads on the same sample: raw follows the candidate, smooth does not move.
+    assert.deepStrictEqual(edge(600, { key, server: true, now: 0 }), { raw: 600, smooth: 600 });
+    // Frozen reads at the same poll: raw follows, smooth stands still (paused thumb cannot drift).
     for (let t = 1; t <= 19; t++) {
-        const r = edge(600 + t, { key, server: true, sample: '0' });
+        const r = edge(600 + t, { key, server: true, now: 0 });
         assert.strictEqual(r.raw, 600 + t);
-        assert.strictEqual(r.smooth, 600, `same-sample read ${t} must not advance the display edge`);
+        assert.strictEqual(r.smooth, 600, `same-poll read ${t} must not advance the display edge`);
     }
-    // Poll at t=20 re-anchors: raw candidate drops below its growth (612 < 620), smooth slews at most
-    // 1 s toward it and never runs backward past the candidate.
-    let r = edge(612, { key, server: true, sample: '20000' });
-    assert.strictEqual(r.raw, 612);
-    assert.strictEqual(r.smooth, 601, 'one new sample slews at most 1 s');
-    // Poll at t=40 re-anchors forward: again at most 1 s, and a same-sample re-read does not slew further.
-    r = edge(640, { key, server: true, sample: '40000' });
-    assert.strictEqual(r.raw, 640);
-    assert.strictEqual(r.smooth, 602);
-    r = edge(655, { key, server: true, sample: '40000' });
-    assert.strictEqual(r.smooth, 602, 'same sample again: no further slew');
-    // A >60 s correction is a reset: adopted at once. Then a new session re-anchors.
-    r = edge(900, { key, server: true, sample: '50000' });
+    // Elapsed growth: a clean 20 s poll advances the smooth edge the full 20 s (no false reset later).
+    let r = edge(620, { key, server: true, now: 20000 });
+    assert.strictEqual(r.smooth, 620, 'growth passes through');
+    // Positive correction (+25 s beyond growth): slews 1 s beyond growth (621 expected-1... expect 640, +1).
+    r = edge(665, { key, server: true, now: 40000 });
+    assert.strictEqual(r.raw, 665);
+    assert.strictEqual(r.smooth, 641, 'expect 640 + 1 s correction slew');
+    // Negative correction (-25 s beyond growth): net still forward (+19), never backward, no jump.
+    r = edge(660, { key, server: true, now: 60000 });
+    assert.strictEqual(r.smooth, 660, 'expect 661 - 1 s correction slew');
+    // Same poll again: nothing moves.
+    r = edge(700, { key, server: true, now: 60000 });
+    assert.strictEqual(r.smooth, 660);
+    assert.strictEqual(r.raw, 700);
+    // Genuine reset (>60 s off): adopted at once. Then a new session re-anchors.
+    r = edge(900, { key, server: true, now: 80000 });
     assert.strictEqual(r.smooth, 900);
-    assert.strictEqual(edge(5, { key: 'other', server: true, sample: 'x' }).smooth, 5, 'a new session re-anchors');
-    // Paused thumb: fraction (display total) is still between samples; streamSec (seek) stays raw.
+    assert.strictEqual(edge(5, { key: 'other', server: true, now: 1 }).smooth, 5, 'a new session re-anchors');
+    // One ruler: preview (fraction) and commit (streamSec) are inverses on the display total; policy raw.
     const m = T.model({ parts: [], recordingStart: 0, recorded: 600, liveEdge: 605, displayEdge: 601 });
     assert.strictEqual(m.live, 605, 'model live edge is the raw one');
-    assert.strictEqual(m.streamSec(1), 605, 'seek mapping uses the raw total, not the display total');
-    assert.strictEqual(m.fraction(300), 300 / 601, 'bar paint rides the display total');
+    assert.strictEqual(m.streamSec(1), 601, 'seek mapping rides the display total (the one ruler)');
+    assert.strictEqual(m.fraction(300), 300 / 601);
+    assert.strictEqual(m.streamSec(m.fraction(300)), 300, 'previewed second == committed second');
     assert.strictEqual(m.resolve(605).toLive, true, 'go-live classification reads the raw edge (gap 5s <= slack)');
     assert.strictEqual(m.gap, 5);
-    // One-time upgrade to the server clock; after that, never backward. Elapsed reads track raw.
+    // First server adoption + elapsed tracking.
     const edge3 = T.edgeTracker();
     assert.strictEqual(edge3(100, { key: 'k' }).smooth, 100);
     assert.strictEqual(edge3(101, { key: 'k' }).smooth, 101, 'elapsed-clock reads track raw');
-    assert.strictEqual(edge3(90, { key: 'k', server: true, sample: 'a' }).smooth, 90, 'first server candidate adopted once');
-    assert.strictEqual(edge3(85, { key: 'k', server: true, sample: 'b' }).smooth, 90, 'after that, never backward: the display edge holds');
-    assert.strictEqual(edge3(85, { key: 'k', server: true, sample: 'b' }).raw, 85, 'but the raw edge is the truth for decisions');
+    assert.strictEqual(edge3(90, { key: 'k', server: true, now: 1000 }).smooth, 90, 'first server candidate adopted once');
+    assert.strictEqual(edge3(85, { key: 'k', server: true, now: 21000 }).smooth, 109, 'growth 20 s minus at most 1 s correction... expect 110, diff -25 -> 109');
+    assert.strictEqual(edge3(85, { key: 'k', server: true, now: 21000 }).raw, 85, 'but the raw edge is the truth for policy');
 }
 
 console.log('dvr time: the bar shows what can be watched, a part with nothing to play stays on it, the part not in the recording is not landable, a seek lands where it was aimed — all checks passed');

@@ -3304,7 +3304,7 @@ async function _probeDvrPlaylist() {
     } catch { /* the last measurement stands */ }
 }
 
-// Raw live edge: decisions read this (#1623).
+// Raw edge (#1623).
 function _dvrLiveEdge() {
     return dvrState.serverNow != null
         ? dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000)
@@ -3319,7 +3319,7 @@ function _dvrModel() {
         recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0,
         recorded: _dvrRecorded(),
         liveEdge: _dvrLiveEdge(),
-        displayEdge: (dvrState._edgeTracker ||= OVDvrTime.edgeTracker())(_dvrLiveEdge(), { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, sample: dvrState.serverNowAt }).smooth,
+        displayEdge: (dvrState._edgeTracker ||= OVDvrTime.edgeTracker())(_dvrLiveEdge(), { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, now: dvrState.serverNowAt }).smooth,
     });
 }
 
@@ -4461,7 +4461,7 @@ function setupVideoControls() {
                 case 'ArrowLeft':
                     e.preventDefault();
                     // First rewind: 10 s before the live edge; then 5 s more each time, into an earlier part when it gets there
-                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.total - 10));
+                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.live - m.start - 10));
                     else _dvrNudge(video, -5);
                     break;
                 case 'ArrowRight':
