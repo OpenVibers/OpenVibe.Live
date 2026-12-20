@@ -9,14 +9,16 @@
  *
  * `poll(stream)` reads the latest memory through the injectable `readLatest(streamId)` (default lazy
  * `getLatestStreamMemory`). The description strips the raw speech-to-text ` — heard: …` suffix, collapses
- * whitespace and clips to 300 chars; tags accept a JSON string or array, bounded to 6 tags of 60 chars. The first
- * readable poll for a stream is only a baseline, so a late worker never replays an old scene. A later poll emits
- * one `{ source: 'vision', kind: 'scene_change', text, tags, visualChange: true, at, streamId }` when the memory
- * id/description/tags key changes and there is text or tags. A tags-only change counts as a scene change (the key
- * includes tags) and emits; an unchanged row stays quiet. Missing ids, offline streams, read failures and
- * malformed rows are quiet and never throw. Per-stream state is bounded to maxStreams (default 200), forgetting
- * the least recently seen stream. No DB writes, outbound requests or UI here; engine wiring waits on the open
- * director/context/moments PRs.
+ * whitespace and clips to 300 chars; tags accept a JSON string or array, bounded to 6 unique tags of 60 chars.
+ * The first readable poll for a stream is only a baseline, so a late worker never replays an old scene. A later
+ * poll emits one `{ source: 'vision', kind: 'scene_change', text, tags, visualChange: true, at, streamId }` when
+ * the visual content changes and there is text or tags. The change key compares only visual content: the
+ * normalized description (case/whitespace/heard suffix ignored) plus the tag membership as a sorted set. New
+ * memory row ids/offsets, speech-only updates, tag reordering and duplicate tags stay quiet; a description edit
+ * or tag add/remove emits once. Missing ids, offline streams, read failures and malformed rows are quiet and
+ * never throw. Per-stream state is bounded to maxStreams (default 200), forgetting the least recently seen
+ * stream. No DB writes, outbound requests or UI here; engine wiring waits on the open director/context/moments
+ * PRs and fresh visual provenance plus discard-pending-cue handling on opt-out/erasure.
  */
 
 const SCENE_MAX_STREAMS = 200;
@@ -59,7 +61,7 @@ function cleanTags(value) {
     const tags = [];
     for (let i = 0; i < list.length && tags.length < SCENE_MAX_TAGS; i++) {
         const tag = cleanTag(list[i]);
-        if (tag) tags.push(tag);
+        if (tag && !tags.includes(tag)) tags.push(tag);
     }
     return tags;
 }
@@ -87,7 +89,8 @@ function normalizeMemory(row) {
     if (!id) return null;
     const description = cleanDescription(row.description);
     const tags = cleanTags(row.tags);
-    return { id, description, tags, key: JSON.stringify([id, description, tags]) };
+    const visualKey = JSON.stringify([description.toLowerCase(), tags.slice().sort()]);
+    return { id, description, tags, key: visualKey };
 }
 
 /**
@@ -101,7 +104,7 @@ function createSceneMomentSource({ readLatest, now, maxStreams } = {}) {
     const clock = typeof now === 'function' ? now : Date.now;
     const wanted = Number(maxStreams);
     const limit = Number.isFinite(wanted) && wanted > 0 ? Math.max(1, Math.floor(wanted)) : SCENE_MAX_STREAMS;
-    const streams = new Map();   // String(streamId) → { id, description, tags, key }
+    const streams = new Map();   // String(streamId) → { id, description, tags, key (visual only) }
 
     function remember(key, state) {
         streams.delete(key);
@@ -128,7 +131,7 @@ function createSceneMomentSource({ readLatest, now, maxStreams } = {}) {
                 return null;   // baseline: a late worker records the latest scene, never replays it
             }
             if (prev.key === memory.key) {
-                remember(streamKey, prev);
+                remember(streamKey, memory);
                 return null;
             }
             remember(streamKey, memory);
