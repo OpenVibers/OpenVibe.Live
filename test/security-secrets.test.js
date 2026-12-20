@@ -49,6 +49,32 @@ async function check(name, fn) {
     try { await fn(); console.log(`  ✓ ${name}`); } catch (err) { failures++; console.log(`  ✗ ${name}\n    ${String(err.stack || err.message).split('\n').slice(0, 14).join('\n    ')}`); }
 }
 
+/** Send to the parent if the IPC channel is still there; never throws when it is already gone. */
+function sendSafe(message) {
+    try {
+        if (!process.connected || typeof process.send !== 'function') return false;
+        process.send(message, () => {});
+        return true;
+    } catch { return false; }
+}
+
+/** Report the worker summary to the parent, then disconnect — one exit path even when the parent went away first. */
+function sendSummary(summary) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+            if (settled) return;
+            settled = true;
+            try { process.disconnect(); } catch { /* channel already gone */ }
+            resolve();
+        };
+        try {
+            if (!process.connected || typeof process.send !== 'function') return done();
+            process.send(summary, () => done());
+        } catch { done(); }
+    });
+}
+
 // Environment secrets: obviously fake, low entropy.
 const ENV = {
     JWT_SECRET: 'sentinel-not-a-secret-jwt',
@@ -128,6 +154,18 @@ function hits(text, needles) {
 }
 
 async function crawlAsWorker() {
+    // Progress heartbeat: the parent kills a worker only after a full stall window with no progress
+    // (see runWorkers), so a slow machine under load is never misread as a hung worker.
+    const heartbeat = setInterval(() => sendSafe({ progress: Date.now() }), 15000);
+    heartbeat.unref?.();
+    try {
+        return await crawlAsWorkerBody();
+    } finally {
+        clearInterval(heartbeat);
+    }
+}
+
+async function crawlAsWorkerBody() {
     const tmp = crawl.tempEnv('secrets');
     const seeded = await crawl.seed(tmp, SEED, { ...PROD_LIKE, ...ENV, NODE_ENV: 'test', SETTINGS_SEED: JSON.stringify(SETTINGS) });
     assert.ok(seeded && seeded.ids, 'seed printed its ids');
@@ -234,16 +272,38 @@ async function crawlAsWorker() {
     const badLogs = logs.lines.filter((l) => hits(l, allNeedles).length).map((l) => `${hits(l, allNeedles).join(',')}: ${l.slice(0, 200)}`);
     tmp.cleanup();
     const summary = { failures, found: result.found, writes, badLogs, answered: result.answered, totalPaths: allPaths.length, subsetPaths: paths.length, statuses: result.statuses, timedOut: result.timedOut };
-    await new Promise((resolve) => process.send(summary, () => { process.disconnect(); resolve(); }));
+    await sendSummary(summary);
     process.exit(0);
 }
 
-function runWorkers() {
+function runWorkers({ stallMs = 280000, spawn } = {}) {
+    const spawnOne = spawn || ((i) => fork(__filename, [], { env: { ...process.env, OV_M3_PART: String(i), OV_M3_OF: String(OF) } }));
     const jobs = Array.from({ length: OF }, (_, i) => new Promise((resolve, reject) => {
-        const child = fork(__filename, [], { env: { ...process.env, OV_M3_PART: String(i), OV_M3_OF: String(OF) } });
+        const child = spawnOne(i);
         let settled = false;
-        const timer = setTimeout(() => { if (!settled) { settled = true; child.kill('SIGKILL'); reject(new Error(`crawl worker ${i} timed out`)); } }, 280000);
-        child.on('message', (m) => { if (!settled) { settled = true; clearTimeout(timer); resolve(m); } });
+        let timer = null;
+        let lastProgressAt = Date.now();
+        // Stall detection, not a total-time budget: a worker under load may legitimately run long, but it
+        // heartbeats progress while it works (see crawlAsWorker). Only a full window with no progress —
+        // no heartbeat, no summary — is a hang worth SIGKILLing, and the error names the worker and the stall.
+        const arm = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                try { child.kill('SIGKILL'); } catch { /* already gone */ }
+                reject(new Error(`crawl worker ${i} stalled: no progress for ${stallMs} ms (last progress ${new Date(lastProgressAt).toISOString()})`));
+            }, stallMs);
+            timer.unref?.();
+        };
+        arm();
+        child.on('message', (m) => {
+            if (settled) return;
+            if (m && typeof m === 'object' && 'progress' in m && !('totalPaths' in m)) { lastProgressAt = Date.now(); arm(); return; }
+            settled = true;
+            clearTimeout(timer);
+            resolve(m);
+        });
         child.on('exit', (code) => { if (!settled) { settled = true; clearTimeout(timer); reject(new Error(`crawl worker ${i} exited ${code} without a result`)); } });
         child.on('error', (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e); } });
     }));
@@ -275,4 +335,8 @@ async function runParent() {
     process.exit(0);
 }
 
-(PART === null ? runParent() : crawlAsWorker()).catch((e) => { console.error(e); process.exit(1); });
+module.exports = { runWorkers, sendSummary, sendSafe };
+
+if (require.main === module) {
+    (PART === null ? runParent() : crawlAsWorker()).catch((e) => { console.error(e); process.exit(1); });
+}
