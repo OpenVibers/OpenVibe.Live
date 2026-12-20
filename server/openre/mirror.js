@@ -258,7 +258,7 @@ async function announceIfConfirmed(streamId) {
         if (proof.awaiting) { await verifyPredecessor(stream, proof); return; }
     }
     const owner = await db.getUserById(stream.user_id);
-    if (owner) await require('../streaming/live-events').announceGoLive(stream, owner, { onlyCurrent: true, recheckWhenSettled: true });
+    if (owner) await require('../streaming/live-events').announceGoLive(stream, owner, { wakeUnannounced: true });
 }
 
 // A recovered outcome can resolve the new part only while that part is still the current slot binding.

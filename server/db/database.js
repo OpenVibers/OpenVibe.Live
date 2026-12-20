@@ -479,14 +479,25 @@ async function noteStreamMedia(streamId, { afterPublication } = {}) {
     if (!Number.isInteger(id) || id <= 0) return false;
     try {
         return await getDb().tx(async () => {
-            const result = await run('UPDATE streams SET media_seen_at = ov_now() WHERE id = ? AND media_seen_at IS NULL', [id]);
-            if (result?.changes > 0) {
-                await confirmOpenrePublication(id, { native: true, afterPublication });
+            // A native rollback can use an unmarked row. If the previous source's End arrived
+            // before this payload, its wake skipped this then-empty part. The first payload
+            // supplies the other wake, but only for an unannounced successor of a real binding.
+            const row = await get(`UPDATE streams AS s SET media_seen_at = ov_now()
+                WHERE s.id = ? AND s.media_seen_at IS NULL
+                RETURNING s.id, (s.is_live = 1 AND s.ended_at IS NULL AND s.broadcast_announced_at IS NULL
+                    AND s.managed_stream_id IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM openre_sessions o JOIN streams p ON p.id = o.stream_id
+                        WHERE o.managed_stream_id = s.managed_stream_id AND p.user_id = s.user_id AND p.id < s.id)
+                    AND NOT EXISTS (SELECT 1 FROM openre_sessions own
+                        WHERE own.managed_stream_id = s.managed_stream_id AND own.stream_id = s.id)) AS wake_native`, [id]);
+            if (row) {
+                const published = await confirmOpenrePublication(id, { native: true, afterPublication });
+                if (!published && row.wake_native && afterPublication) getDb().afterCommit(() => afterPublication(id));
                 return true;
             }
             // Another process may have stamped while the UPDATE was waiting, so check in a fresh statement.
-            const row = await get('SELECT media_seen_at FROM streams WHERE id = ?', [id]);
-            return row?.media_seen_at != null ? 'already' : false;
+            const existing = await get('SELECT media_seen_at FROM streams WHERE id = ?', [id]);
+            return existing?.media_seen_at != null ? 'already' : false;
         });
     } catch (err) {
         console.warn('[DB] media_seen_at for stream', id, 'not written:', err.message);

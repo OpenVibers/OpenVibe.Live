@@ -52,9 +52,9 @@ async function note(streamId) {
             let written;
             try {
                 written = await db.noteStreamMedia(id, { afterPublication: (streamId) => {
-                    // Native ingest may reuse a row reserved for OpenRestream after rollback. Only
-                    // the committed first payload releases an announcement; regular streams keep theirs.
-                    void require('./live-events').announceGoLive({ id: streamId }, null, { onlyCurrent: true });
+                    // A committed payload can release either a marked reservation or a native
+                    // successor still waiting to announce after rollback. Normal ingest keeps its own announcement.
+                    void require('./live-events').announceGoLive({ id: streamId }, null, { wakeUnannounced: true });
                 } });
             } catch (err) { console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message); }
             if (written === true || written === 'already') {
