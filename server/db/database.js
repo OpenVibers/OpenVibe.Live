@@ -1367,11 +1367,11 @@ async function getTimelineCoverage(streamId) {
 }
 
 /** Timeline rows for a finished VOD (set by linkTimelineToVod when the recording lands). */
-async function getTimelineByVod(vodId) {
+async function getTimelineByVod(vodId, { strict = false } = {}) {
     try {
         return await all(`SELECT kind, start_sec, end_sec, text, label, confidence
                     FROM stream_timeline_events WHERE vod_id = ? ORDER BY start_sec ASC LIMIT 20000`, [vodId]);
-    } catch { return []; }
+    } catch (err) { if (strict) throw err; return []; }
 }
 
 /**

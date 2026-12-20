@@ -268,22 +268,28 @@ router.get('/vod-transcripts', optionalAuthReadOnly, async (req, res) => {
         const shown = allowed.map((x) => x.id);
 
         const out = {};
+        const unavailable = () => res.status(503).json({ error: 'Transcripts are unavailable' });
         // Timeline rows are in stream time; a VOD that is one part of a stream (the broadcaster reconnected) starts
-        // later than the stream did, so its rows are moved to its own time (streaming/stream-history.js).
+        // later than the stream did, so its rows are moved to its own time (streaming/stream-history.js). A storage
+        // failure is retryable 503, never an empty success that Media could mistake for a missing/stale transcript.
         const history = require('../streaming/stream-history');
-        const offsets = await history.vodOffsets(shown);
+        let offsets;
+        try { offsets = await history.vodOffsets(shown, { strict: true }); }
+        catch { return unavailable(); }
         for (const { id: vodId, objectId } of allowed) {
             let segments = [];
             let events = [];
             const at = (sec) => (sec == null ? sec : offsets.has(vodId) ? history.vodTime(sec, offsets.get(vodId)) : sec);
             // Prefer the timeline: it covers the whole stream and carries sound events.
+            let rows;
             try {
-                const rows = await db.getTimelineByVod(vodId);
-                for (const r of rows) {
-                    if (r.kind === 'speech') segments.push({ start: at(r.start_sec), end: at(r.end_sec), text: r.text });
-                    else events.push({ start: at(r.start_sec), end: at(r.end_sec), label: r.label, confidence: r.confidence });
-                }
-            } catch { /* */ }
+                rows = await db.getTimelineByVod(vodId, { strict: true });
+                if (!Array.isArray(rows)) throw new Error('malformed timeline rows');
+            } catch { return unavailable(); }
+            for (const r of rows) {
+                if (r.kind === 'speech') segments.push({ start: at(r.start_sec), end: at(r.end_sec), text: r.text });
+                else events.push({ start: at(r.start_sec), end: at(r.end_sec), label: r.label, confidence: r.confidence });
+            }
             // The timeline and the batch-transcribed blob are two views of the same audio
             // and either can be the more complete one, so take whichever actually carries
             // more speech instead of only falling back when the timeline is empty. A
@@ -291,18 +297,19 @@ router.get('/vod-transcripts', optionalAuthReadOnly, async (req, res) => {
             // vod 2163 served 426 characters from 7 linked rows while its blob held the
             // full 3548. Sound events only exist on the timeline, so they are kept either way.
             let blob = [];
-            try {
-                const st = await db.getVodAiState(vodId);
-                if (st && st.ai_transcript_json) {
-                    const parsed = JSON.parse(st.ai_transcript_json);
-                    if (Array.isArray(parsed)) blob = parsed;
-                }
-            } catch { /* */ }
+            let state;
+            try { state = await db.getVodAiState(vodId); } catch { return unavailable(); }
+            if (state && state.ai_transcript_json) {
+                try {
+                    const parsed = JSON.parse(state.ai_transcript_json);
+                    if (!Array.isArray(parsed)) throw new Error('malformed stored transcript');
+                    blob = parsed;
+                } catch { return unavailable(); }
+            }
             const spoken = (arr) => arr.reduce((n, x) => n + String(x.text || '').trim().length, 0);
             if (spoken(blob) > spoken(segments)) segments = blob;
             segments.sort((a, b) => (Number(a.start) || 0) - (Number(b.start) || 0));
-            let overviewShort = null;
-            try { overviewShort = (await db.getVodAiState(vodId) || {}).ai_overview_short || null; } catch { /* */ }
+            const overviewShort = (state && state.ai_overview_short) || null;
             // `segments` may be [] for a VOD whose audio had no speech; that is a real
             // answer, not a missing one, so transcript stays null and segments stays [].
 

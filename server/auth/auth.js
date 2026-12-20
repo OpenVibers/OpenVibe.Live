@@ -300,22 +300,18 @@ async function requireAuth(req, res, next) {
  */
 async function optionalAuthReadOnly(req, res, next) {
     const token = extractToken(req);
-    if (token) {
+    // API-token validation records last_used_at (a write), and this read route never uses req.user (the caller's
+    // forwarded Authorization goes straight to Media's ACL check), so only a person token is resolved here, without
+    // any account/link/profile update.
+    if (token && !token.startsWith('hbt_')) {
         try {
-            const apiUser = await authenticateApiToken(token);
-            if (apiUser && !apiUser.is_banned && apiTokenAllows(req, apiUser.scopes)) {
-                req.user = apiUser;
-                req.authSource = 'api_token';
-                req.tokenScopes = apiUser.scopes || [];
-            } else {
-                const decoded = await verifyToken(token);
-                if (decoded) {
-                    const user = await resolveNetworkUserReadOnly(decoded);
-                    if (user && !user.is_banned) {
-                        req.user = user;
-                        req.authSource = 'network';
-                        req.authReadOnly = true;
-                    }
+            const decoded = await verifyToken(token);
+            if (decoded) {
+                const user = await resolveNetworkUserReadOnly(decoded);
+                if (user && !user.is_banned) {
+                    req.user = user;
+                    req.authSource = 'network';
+                    req.authReadOnly = true;
                 }
             }
         } catch { /* optional identity only: access checks decide the read */ }

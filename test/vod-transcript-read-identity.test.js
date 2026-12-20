@@ -19,6 +19,14 @@ process.env.NODE_ENV = 'test';
     let writes = 0;
     const statements = [];
     try {
+        const originalValidateApiToken = db.validateApiToken;
+        db.validateApiToken = async () => { writes++; throw new Error('read-only identity must not touch API-token last_used_at'); };
+        try {
+            let nextCalled = false;
+            await auth.optionalAuthReadOnly({ headers: { authorization: 'Bearer hbt_readonly_test_token' }, get: () => null }, {}, () => { nextCalled = true; });
+            assert.strictEqual(nextCalled, true, 'the read-only middleware completes');
+            assert.strictEqual(writes, 0, 'an API token read never updates last_used_at');
+        } finally { db.validateApiToken = originalValidateApiToken; }
         db.get = async (sql) => {
             statements.push(sql);
             if (/linked_accounts/.test(sql)) return { user_id: 7, subject_id: null, ambiguous: false };
@@ -61,10 +69,50 @@ process.env.NODE_ENV = 'test';
         app.use('/api/chat-ai', routes);
         server = http.createServer(app);
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-        const response = await fetch(`http://127.0.0.1:${server.address().port}/api/chat-ai/vod-transcripts?ids=`);
+        const base = `http://127.0.0.1:${server.address().port}`;
+        const response = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=`);
         assert.strictEqual(response.status, 200);
         assert.strictEqual(optionalCalls, 0, 'the route does not invoke the mutating optionalAuth middleware');
         assert.strictEqual(readOnlyCalls, 1, 'the route uses the read-only identity path');
+
+        // Live storage failures/malformed stored transcript data are retryable 503, never an empty 200 that Media
+        // could misread as absence/stale captions (404).
+        const OID = 'med_0123456789ABCDEFGHJKMNPQRS';
+        const savedDb = { all: db.all, getTimelineByVod: db.getTimelineByVod, getVodAiState: db.getVodAiState };
+        const ref = `legacy:${media.MEDIA_APP_ID}:vod:5`;
+        media.transcriptAccess = async () => [{ allowed: true, object_id: OID, app_id: media.MEDIA_APP_ID, kind: 'vod', legacy_ref: ref }];
+        media.getObjectV2 = async () => ({ id: OID });
+        try {
+            db.all = async () => [];
+            db.getVodAiState = async () => null;
+            db.getTimelineByVod = async () => { throw new Error('timeline storage down'); };
+            let rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'a timeline storage failure is 503, not an empty success');
+
+            db.getTimelineByVod = async () => ({ not: 'rows' });
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'malformed timeline rows are 503');
+
+            db.getTimelineByVod = async () => [];
+            db.getVodAiState = async () => { throw new Error('ai state storage down'); };
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'a stored-state storage failure is 503');
+
+            db.getVodAiState = async () => ({ ai_transcript_json: '{not-json' });
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'malformed stored transcript JSON is 503');
+
+            db.getVodAiState = async () => ({ ai_transcript_json: null, ai_overview_short: null });
+            db.getTimelineByVod = async () => [];
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 200, 'a valid empty transcript still answers 200');
+            const body = await rr.json();
+            assert.deepStrictEqual(Object.keys(body.transcripts), ['5']);
+        } finally {
+            db.all = savedDb.all; db.getTimelineByVod = savedDb.getTimelineByVod; db.getVodAiState = savedDb.getVodAiState;
+            media.transcriptAccess = async () => [];
+            media.getObjectV2 = async () => null;
+        }
     } finally {
         if (server) await new Promise((resolve) => server.close(resolve));
         media.transcriptAccess = priorAccess;
