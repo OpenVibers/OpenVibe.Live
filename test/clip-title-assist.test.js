@@ -1,8 +1,9 @@
 'use strict';
 // The trim dialog's AI title button (server/ai/clip-title.js assistTitle + POST /api/clips/:id/title-assist):
-// maker or channel owner only, per-person rate limit, context read from the requested window (stream
-// title, transcript lines in the window, nearest frame, latest chat), one live.clip.title call, the
-// result cleaned and never a slur. The route itself is a thin shell over canAssist/assistTitle.
+// maker or channel owner only, Live's AI admission gate, per-person rate limit, context read from the
+// requested window (stream title, transcript and stream-timeline speech in the window, in-window frame
+// and chat), one live.clip.title call, the result cleaned and never a slur. Route is a thin shell over
+// canAssist/assistTitle (with the channel-owner VOD fallback for the stream row).
 //
 //   node test/clip-title-assist.test.js
 const assert = require('assert');
@@ -17,12 +18,24 @@ console.warn = () => {};
     const db = require('../server/db/database');
     await db.initDb();
     const aiService = require('../server/ai/ai-service');
+    const aiAnalysis = require('../server/ai/ai-analysis');
     const chatReads = require('../server/chat/chat-reads');
+    const media = require('../server/media-client');
+    let aiReady = true;
+    aiAnalysis.sharedKeyReady = async () => aiReady;   // Live's AI-off/spend admission gate
 
     const calls = [];
     let answer = { title: '"Cat Knocks Mug Over, Chat Loses It"' };
     aiService.structured = async (workflow, input, opts) => { calls.push({ workflow, input, opts }); return answer; };
-    chatReads.channelMessagesPeek = () => [{ text: 'NO WAY' }, { text: 'clip it' }];
+    // Chat inside the clip window (stream started 00:00:00Z; window below is source 52-62s) and after it.
+    chatReads.channelMessagesPeek = () => [
+        { text: 'NO WAY', created_at: '2026-01-01T00:00:52Z' },
+        { text: 'clip it', created_at: '2026-01-01T00:00:58Z' },
+        { text: 'much later hype', created_at: '2026-01-01T02:00:00Z' },
+    ];
+    // Frames: one inside the window, one far away that must never be substituted for it.
+    db.getStreamMemoriesInRange = async () => [{ offset_seconds: 55, description: 'the cat walks across the desk' }];
+    db.getStreamMemories = async () => [{ offset_seconds: 5000, description: 'unrelated far frame' }];
 
     // Transcript on the VOD: lines at source seconds 50-55 and 90-95.
     await db.run('INSERT INTO vod_ai_state (vod_id, ai_transcript_json) VALUES (?, ?) ON CONFLICT (vod_id) DO UPDATE SET ai_transcript_json = excluded.ai_transcript_json',
@@ -32,7 +45,7 @@ console.warn = () => {};
             { start: 90, end: 95, text: 'unrelated later segment' },
         ])]);
     const clip = { id: 77, user_id: 7, stream_id: 9, vod_id: 55, start_time: 42, end_time: 102, duration: 60 };
-    const stream = { id: 9, user_id: 8, title: 'Cozy desk setup', category: 'Games' };
+    const stream = { id: 9, user_id: 8, title: 'Cozy desk setup', category: 'Games', started_at: '2026-01-01T00:00:00Z' };
 
     // ── canAssist: maker or channel owner, nobody else ──
     assert.strictEqual(titles.canAssist(7, clip, stream), true, 'the maker may');
@@ -56,7 +69,10 @@ console.warn = () => {};
     assert.match(calls[0].input.context, /cat is walking across the desk/, 'context carries the in-window transcript');
     assert.match(calls[0].input.context, /mug just fell over/, 'the second in-window line is there');
     assert.doesNotMatch(calls[0].input.context, /unrelated later segment/, 'out-of-window transcript stays out');
-    assert.match(calls[0].input.context, /NO WAY/, 'latest chat lines are in the context');
+    assert.match(calls[0].input.context, /NO WAY/, 'in-window chat is in the context');
+    assert.doesNotMatch(calls[0].input.context, /much later hype/, 'chat outside the clip window stays out');
+    assert.match(calls[0].input.context, /On screen: the cat walks across the desk/, 'the in-window frame is in the context');
+    assert.doesNotMatch(calls[0].input.context, /unrelated far frame/, 'a far-away frame is never substituted');
     assert.strictEqual(calls[0].opts.meter.kind, 'clip_title_assist');
     assert.strictEqual(calls[0].opts.meter.ownerUserId, 7, 'metered to the asking person');
 
@@ -76,6 +92,38 @@ console.warn = () => {};
     const safe = await titles.assistTitle({ clip, stream, userId: 7, draft: 'insane clutch', a: 0, b: 10 });
     assert.strictEqual(safe.title, 'insane clutch', 'a slurred suggestion falls back to the person\'s words');
     assert.strictEqual(safe.unchanged, true);
+
+    // ── AI admission off: resting, no dispatch, no quota burned ──
+    aiReady = false;
+    const gatedCalls = calls.length;
+    assert.strictEqual(await titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 10, b: 20 }), null, 'AI off / over spend budget answers resting');
+    assert.strictEqual(calls.length, gatedCalls, 'no dispatch behind the admission gate');
+    aiReady = true;
+
+    // ── Joined recording clip: speech lives on the stream timeline, mapped through the part join ──
+    {
+        const realGetVod = media.getVod, realGetTimeline = db.getTimeline;
+        const recordings = require('../server/streaming/recordings');
+        const realPresentParts = recordings.presentParts;
+        recordings.presentParts = async () => [
+            { start_sec: 0, duration_sec: 60, stream_offset_sec: 0 },
+            { start_sec: 60, duration_sec: 60, stream_offset_sec: 120 },
+        ];
+        db.getTimeline = async () => [{ kind: 'speech', start_sec: 130, end_sec: 134, text: 'joined part two words' }];
+        // Media-side part rows (recording clock) the windowSummary part lookup reads.
+        media.getVod = async (id) => (Number(id) === 56
+            ? { id: 56, stream_id: 9, recording: { vod_id: 56, hls_url: 'https://media.test/r.m3u8', parts: [
+                { vod_id: 56, start_ms: 0, duration_ms: 60000, stream_offset_ms: 0 },
+                { vod_id: 57, start_ms: 60000, duration_ms: 60000, stream_offset_ms: 120000 }] } }
+            : { id: Number(id), stream_id: 9 });
+        const joined = { id: 78, user_id: 7, stream_id: 9, vod_id: 56, start_time: 65, end_time: 75, duration: 10, time_base: 'recording' };
+        answer = { title: 'Joined Clip Title' };
+        const before = calls.length;
+        const outJ = await titles.assistTitle({ clip: joined, stream, userId: 7, draft: '', a: 0, b: 10 });
+        assert.strictEqual(outJ.title, 'Joined Clip Title');
+        assert.match(calls[before].input.context, /joined part two words/, 'stream-timeline speech joins a recording clip (stream 130s = recording 70s, inside 65-75)');
+        media.getVod = realGetVod; recordings.presentParts = realPresentParts; db.getTimeline = realGetTimeline;
+    }
 
     // ── Rate limit: ASSIST_LIMIT per person per hour, others unaffected ──
     titles.resetTitleAssist();

@@ -48,7 +48,7 @@ const STUB = `(() => {
     const resp = (ok, status, body) => ({ ok, status, json: async () => body });
     window.fetch = (url, opts = {}) => {
         if (!String(url).includes('/title-assist')) return Promise.resolve(resp(false, 404, {}));
-        window.__assist.calls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null });
+        window.__assist.calls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null, headers: opts.headers || {} });
         if (window.__assist.mode === 'hold') return new Promise((resolve) => {
             window.__assist.release = () => resolve(resp(true, 200, { title: 'Desk Cat Chaos' }));
         });
@@ -73,6 +73,7 @@ const until = async (p, expr, what) => {
             const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
             await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
             await p.evaluate(STUB);
+            await p.evaluate(`localStorage.setItem('token', 'tok-123')`);
             await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'my rough clip'`);
 
@@ -91,14 +92,29 @@ const until = async (p, expr, what) => {
             assert.strictEqual(sent.url, '/api/clips/42/title-assist');
             assert.strictEqual(sent.body.title, 'my rough clip', `${width}: the typed draft is sent`);
             assert.strictEqual(typeof sent.body.start, 'number');
+            assert.strictEqual(sent.headers.Authorization, 'Bearer tok-123', `${width}: the assist sends the bearer like preview/save`);
             await p.evaluate(`window.__assist.release()`);
             await until(p, `document.getElementById('clip-trim-title').value === 'Desk Cat Chaos'`, `${width}: improved title lands`);
+            // (the late-reply guard has its own pass below, on a fresh dialog)
             assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-ai').disabled`), false, `${width}: button re-enables`);
 
             await p.evaluate(`document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
             assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'my rough clip', `${width}: Escape restores the draft`);
             await p.evaluate(`document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
             assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: second Escape closes the dialog`);
+
+            // A late reply never overwrites words typed while it was in flight.
+            await p.evaluate(`window.__assist.mode = 'hold'`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'first draft'`);
+            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'changed my mind'`);
+            await p.evaluate(`window.__assist.release()`);
+            await until(p, `document.getElementById('clip-trim-ai').disabled === false`, `${width}: late reply settles`);
+            assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'changed my mind', `${width}: a late reply does not overwrite manual words`);
+            // Escape on the Assist button itself closes (no snapshot to restore here).
+            await p.evaluate(`document.getElementById('clip-trim-ai').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: Escape on the Assist button closes`);
 
             await p.evaluate(`window.__assist.mode = 'err'`);
             await p.evaluate(`_buildClipTrimModal(42, 60, '')`);

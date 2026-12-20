@@ -5006,30 +5006,37 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     skipBtn.onclick = close;
     // The sparkle inside the field: the AI rewrites the typed words (or proposes one) from the clip's
     // context. The result stays editable; Escape puts the person's own words back (a second Escape closes).
+    // A late reply applies only to the exact draft and trim it was asked for, while this dialog is still
+    // open and not saving — typed-over words, a changed trim, a close or a save all win silently.
     const aiBtn = modal.querySelector('#clip-trim-ai');
-    let aiSnapshot = null, aiBusy = false;
+    let aiSnapshot = null, aiBusy = false, aiGen = 0;
     aiBtn.onclick = async () => {
         if (aiBusy) return;
         const draftBefore = titleInput.value;
+        const snap = { title: draftBefore, start: startT, end: endT };
+        const gen = ++aiGen;
+        const alive = () => gen === aiGen && modal.isConnected;
         aiBusy = true; aiBtn.disabled = true;
         const oldIcon = aiBtn.innerHTML;
         aiBtn.innerHTML = '<span class="ov-mark" data-state="busy"></span>';
         try {
-            const r = await fetch(`/api/clips/${Number(clipId)}/title-assist`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: draftBefore, start: startT, end: endT }) });
+            const token = localStorage.getItem('token');
+            const r = await fetch(`/api/clips/${Number(clipId)}/title-assist`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ title: draftBefore, start: startT, end: endT }) });
             const data = await r.json().catch(() => ({}));
+            if (!alive()) return;
             if (!r.ok || !data.title) toast(data.error || 'The AI could not improve the title just now.');
             else if (data.unchanged) toast('Kept your wording.');
-            else { aiSnapshot = draftBefore; titleInput.value = data.title; titleInput.focus(); }
-        } catch { toast('The AI could not improve the title just now.'); }
+            else if (titleInput.value === snap.title && startT === snap.start && endT === snap.end && !saveBtn.disabled) { aiSnapshot = snap.title; titleInput.value = data.title; titleInput.focus(); }
+        } catch { if (alive()) toast('The AI could not improve the title just now.'); }
         finally { aiBusy = false; aiBtn.disabled = false; aiBtn.innerHTML = oldIcon; }
     };
-    titleInput.onkeydown = (e) => {
-        if (e.key === 'Enter') doSave();
-        if (e.key === 'Escape') {
-            if (aiSnapshot !== null) { e.preventDefault(); e.stopPropagation(); titleInput.value = aiSnapshot; aiSnapshot = null; toast('Your words are back.'); }
-            else close();
-        }
+    const onEscape = (e) => {
+        if (e.key !== 'Escape') return;
+        if (aiSnapshot !== null) { e.preventDefault(); e.stopPropagation(); titleInput.value = aiSnapshot; aiSnapshot = null; toast('Your words are back.'); }
+        else close();
     };
+    titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); else onEscape(e); };
+    aiBtn.onkeydown = onEscape;
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }
 

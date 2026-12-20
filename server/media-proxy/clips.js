@@ -576,7 +576,12 @@ router.post('/:id/title-assist', requireAuth, async (req, res) => {
     if (!/^\d+$/.test(String(id))) return clipNotFound(res);
     let clip;
     try { clip = await media.getClip(id); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
-    const stream = clip && clip.stream_id ? await db.getStreamById(clip.stream_id).catch(() => null) : null;
+    let stream = clip && clip.stream_id ? await db.getStreamById(clip.stream_id).catch(() => null) : null;
+    // Channel-owner fallback: a clip with no stream id still names its channel through its VOD's stream,
+    // so the channel owner keeps their assist rights (and the context keeps the stream) like on preview.
+    if (!stream && clip && clip.vod_id) {
+        try { const v = await media.getVod(clip.vod_id); if (v && v.stream_id) stream = await db.getStreamById(v.stream_id).catch(() => null); } catch { /* maker rights still apply */ }
+    }
     if (!clipTitle.canAssist(req.user.id, clip, stream)) return await refuse(req, res, clip, 'Only the clip maker or the channel owner can improve this title');
     const body = req.body || {};
     const draft = body.title == null ? '' : String(body.title);
