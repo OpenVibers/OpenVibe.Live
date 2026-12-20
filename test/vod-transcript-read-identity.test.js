@@ -27,6 +27,14 @@ process.env.NODE_ENV = 'test';
             assert.strictEqual(nextCalled, true, 'the read-only middleware completes');
             assert.strictEqual(writes, 0, 'an API token read never updates last_used_at');
         } finally { db.validateApiToken = originalValidateApiToken; }
+        // The ban middleware's read-only API-token validator never records last_used_at either.
+        const originalReadOnly = db.validateApiTokenReadOnly;
+        db.validateApiTokenReadOnly = async (raw) => ({ id: 7, username: 'alice', role: 'user', is_banned: 0, scopes: ['read'], token: raw });
+        try {
+            const apiUser = await auth.authenticateApiTokenReadOnly('hbt_readonly_test_token');
+            assert.strictEqual(apiUser.id, 7, 'read-only API token lookup returns the user');
+            assert.strictEqual(writes, 0, 'read-only API token lookup does not update last_used_at');
+        } finally { db.validateApiTokenReadOnly = originalReadOnly; }
         db.get = async (sql) => {
             statements.push(sql);
             if (/linked_accounts/.test(sql)) return { user_id: 7, subject_id: null, ambiguous: false };
@@ -93,6 +101,10 @@ process.env.NODE_ENV = 'test';
             rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
             assert.strictEqual(rr.status, 503, 'malformed timeline rows are 503');
 
+            db.getTimelineByVod = async () => [null];
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'a malformed timeline row is 503');
+
             db.getTimelineByVod = async () => [];
             db.getVodAiState = async () => { throw new Error('ai state storage down'); };
             rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
@@ -101,6 +113,14 @@ process.env.NODE_ENV = 'test';
             db.getVodAiState = async () => ({ ai_transcript_json: '{not-json' });
             rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
             assert.strictEqual(rr.status, 503, 'malformed stored transcript JSON is 503');
+
+            db.getVodAiState = async () => ({ ai_transcript_json: '[null]' });
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'a malformed stored segment is 503');
+
+            db.getVodAiState = async () => ({ ai_transcript_json: '[{"start":0,"end":1,"text":5}]' });
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'a non-text stored segment is 503');
 
             db.getVodAiState = async () => ({ ai_transcript_json: null, ai_overview_short: null });
             db.getTimelineByVod = async () => [];

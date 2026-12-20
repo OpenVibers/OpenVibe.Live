@@ -4434,7 +4434,8 @@ async function revokeApiToken(tokenId, userId) {
     return await run('UPDATE api_tokens SET is_active = 0 WHERE id = ? AND user_id = ?', [tokenId, userId]);
 }
 
-async function validateApiToken(rawToken) {
+async function _apiTokenRow(rawToken) {
+    if (!rawToken || !rawToken.startsWith('hbt_')) return null;
     const hash = _hashToken(rawToken);
     const row = await get(
         `SELECT t.*, u.id as uid, u.username, u.display_name, u.role, u.profile_color, u.avatar_url, u.is_banned, u.ban_reason
@@ -4443,10 +4444,11 @@ async function validateApiToken(rawToken) {
         [hash]
     );
     if (!row) return null;
-    // Check expiry
     if (row.expires_at && new Date(row.expires_at) < new Date()) return null;
-    // Update last used
-    await run('UPDATE api_tokens SET last_used_at = ov_now() WHERE id = ?', [row.id]);
+    return row;
+}
+
+function _apiTokenUser(row) {
     const scopes = (() => { try { return JSON.parse(row.scopes); } catch { return []; } })();
     return {
         id: row.uid, username: row.username, display_name: row.display_name,
@@ -4454,6 +4456,20 @@ async function validateApiToken(rawToken) {
         is_banned: row.is_banned ? 1 : 0, ban_reason: row.ban_reason || null,
         tokenId: row.id, scopes,
     };
+}
+
+async function validateApiToken(rawToken) {
+    const row = await _apiTokenRow(rawToken);
+    if (!row) return null;
+    // Update last used
+    await run('UPDATE api_tokens SET last_used_at = ov_now() WHERE id = ?', [row.id]);
+    return _apiTokenUser(row);
+}
+
+/** Validate an API token without recording last_used_at (read-only ban/identity checks). */
+async function validateApiTokenReadOnly(rawToken) {
+    const row = await _apiTokenRow(rawToken);
+    return row ? _apiTokenUser(row) : null;
 }
 
 // ── Donation goals ───────────────────────────────────────────
@@ -4618,5 +4634,5 @@ module.exports = {
     // User Preferences
     getUserPreferences, saveUserPreferences,
     // API Tokens
-    createApiToken, listApiTokens, revokeApiToken, validateApiToken,
+    createApiToken, listApiTokens, revokeApiToken, validateApiToken, validateApiTokenReadOnly,
 };

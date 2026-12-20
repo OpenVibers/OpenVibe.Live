@@ -223,6 +223,12 @@ async function authenticateApiToken(rawToken) {
     return user;
 }
 
+/** Read-only twin of authenticateApiToken: verifies an API token without updating last_used_at. */
+async function authenticateApiTokenReadOnly(rawToken) {
+    if (!rawToken || !rawToken.startsWith('hbt_')) return null;
+    return (await db.validateApiTokenReadOnly(rawToken)) || null;
+}
+
 /**
  * What an hbt_ API token may do over REST, by scope.
  *
@@ -486,6 +492,7 @@ module.exports = {
     extractWsToken,
     authenticateWs,
     authenticateApiToken,
+    authenticateApiTokenReadOnly,
     reloadNetworkKey,
     resolveNetworkUser,
     resolveNetworkUserReadOnly,

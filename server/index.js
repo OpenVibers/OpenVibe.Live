@@ -578,9 +578,11 @@ async function banRequestUser(req) {
     if (req._ovBanUser !== undefined) return req._ovBanUser;
     let user = null;
     try {
-        const { extractToken, verifyToken, resolveNetworkUser, authenticateApiToken } = require('./auth/auth');
+        // Ban enforcement runs on every request, including side-effect-free GET/HEAD reads (e.g. Media's
+        // transcript alias): resolve identity read-only and never create/link an account or touch API-token last_used_at.
+        const { extractToken, verifyToken, resolveNetworkUserReadOnly, authenticateApiTokenReadOnly } = require('./auth/auth');
         const token = extractToken(req);
-        if (token) user = await authenticateApiToken(token) || (async () => { const d = await verifyToken(token); return d ? await resolveNetworkUser(d) : null; })();
+        if (token) user = await authenticateApiTokenReadOnly(token) || (async () => { const d = await verifyToken(token); return d ? await resolveNetworkUserReadOnly(d) : null; })();
     } catch { user = null; }
     req._ovBanUser = user || null;
     return req._ovBanUser;
