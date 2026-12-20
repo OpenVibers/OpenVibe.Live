@@ -246,7 +246,8 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     let upstreamCalls = 0;
     const label = 'Test-only near-cutoff glossary term';
     const request = (route, headers, method = 'GET') => new Promise((resolve, reject) => {
-        const req = http.request('http://127.0.0.1:' + pageServer.address().port + route, { headers, method, agent: false }, (res) => {
+        // Send the path as written; the URL-string overload silently normalizes dot segments.
+        const req = http.request({ hostname: '127.0.0.1', port: pageServer.address().port, path: route, headers, method, agent: false }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
@@ -329,6 +330,12 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
             ['/glossary.md', {}, 'public'],
             ['/glossary?format=markdown', {}, 'public'],
             ['/glossary', { Accept: 'text/markdown' }, 'private'],
+            ['/glossary/?format=markdown', {}, 'public'],
+            ['/glossary//?format=markdown', {}, 'public'],
+            ['/glossary//', { Accept: 'text/markdown' }, 'private'],
+            ['/glossary/.md', {}, 'public'],
+            ['/glossary//.md', {}, 'public'],
+            ['/glossary/./.md', {}, 'public'],
         ];
         const head = await request('/glossary', undefined, 'HEAD');
         assert.deepStrictEqual([head.status, head.text, head.headers['cache-control']], [200, '', 'public, max-age=1, must-revalidate']);
@@ -338,20 +345,23 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
             assert.match(twin.headers['content-type'], /^text\/markdown/);
             assert.match(twin.headers.link, /<\/glossary\.md>; rel="alternate"; type="text\/markdown"/);
             assert.match(twin.headers.link, /<https:\/\/openvibe\.live\/glossary>; rel="canonical"/);
+            assert.match(twin.headers.link, /<https:\/\/openvibe\.live\/llms\.txt>; rel="describedby"/);
             assert.strictEqual(twin.headers.vary, 'Accept');
             assert.match(twin.headers.etag, /^W\/"md-/);
             assert.ok(twin.text.includes(label), 'the twin agrees with HTML before cutoff');
-            return [scope, twin.headers['cache-control'], twin.headers.etag];
+            assert.strictEqual(twin.headers['cache-control'], scope + ', max-age=1, must-revalidate',
+                route + ' uses the same cutoff as HTML');
+
+            const headTwin = await request(route, headers, 'HEAD');
+            assert.deepStrictEqual([headTwin.status, headTwin.text, headTwin.headers['cache-control'], headTwin.headers.link, headTwin.headers.etag],
+                [200, '', twin.headers['cache-control'], twin.headers.link, twin.headers.etag]);
+            return twin.headers.etag;
         }));
-        assert.deepStrictEqual(twins.map(([scope, value]) => [scope, value]), [
-            ['public', 'public, max-age=1, must-revalidate'],
-            ['public', 'public, max-age=1, must-revalidate'],
-            ['private', 'private, max-age=1, must-revalidate'],
-        ], 'all Markdown representations respect the same glossary cutoff');
-        const unchangedTwin = await request('/glossary.md', { 'If-None-Match': twins[0][2] });
+        assert.ok(twins.every((tag) => tag === twins[0]), 'aliases describe the same canonical Markdown bytes');
+        const unchangedTwin = await request('/glossary/.md', { 'If-None-Match': twins[0] });
         assert.deepStrictEqual([unchangedTwin.status, unchangedTwin.text], [304, '']);
-        const headTwin = await request('/glossary.md', undefined, 'HEAD');
-        assert.deepStrictEqual([headTwin.status, headTwin.text, headTwin.headers['cache-control']], [200, '', 'public, max-age=1, must-revalidate']);
+        const unrelatedTwin = await request('/chat.md');
+        assert.strictEqual(unrelatedTwin.headers['cache-control'], 'public, max-age=300', 'Shared still handles non-glossary twins');
         clock += 500;
         const cached = await request('/glossary');
         assert.ok(cached.text.includes(label), 'the last half second can still render the term');
@@ -365,9 +375,12 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
         const apiFallback = await request('/api/glossary');
         assert.strictEqual(JSON.parse(apiFallback.text).version, null);
         for (const [index, [route, headers]] of twinRoutes.entries()) {
-            const twin = await request(route, { ...headers, 'If-None-Match': twins[index][2] });
+            const cond = { ...headers, 'If-None-Match': twins[index] };
+            const twin = await request(route, cond);
             assert.strictEqual(twin.status, 200, 'the expired representation cannot give its old ETag a 304');
             assert.ok(!twin.text.includes(label) && twin.text.includes('WHIP ingest'));
+            const expiredHead = await request(route, cond, 'HEAD');
+            assert.deepStrictEqual([expiredHead.status, expiredHead.text, expiredHead.headers.etag], [200, '', twin.headers.etag]);
         }
 
         registry = 'empty';

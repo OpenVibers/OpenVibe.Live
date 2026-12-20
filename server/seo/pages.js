@@ -1251,12 +1251,16 @@ function _pageParam(p, query) {
 
 /** Glossary twins need the same hard cache limit as the page; the generic agent layer uses 300s. */
 async function glossaryTwin(req, res, next) {
-    if (!['GET', 'HEAD'].includes(req.method) || !/^\/glossary(?:\.md|\/*)$/.test(req.path)) return next();
+    if (!['GET', 'HEAD'].includes(req.method)) return next();
+    let url;
+    try { url = new URL(req.url, 'https://agent.invalid'); } catch { return next(); }
+    // Normalize the same aliases as the Shared twin and Live's page renderer.
+    // Otherwise /glossary/.md can fall through to Shared's longer cache lifetime.
+    const p = url.pathname.replace(/\.md$/, '').replace(/\/+$/, '');
+    if (p !== '/glossary') return next();
+    const named = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown';
+    if (!named && req.accepts(['html', 'text/markdown']) !== 'text/markdown') return next();
     try {
-        const url = new URL(req.url, 'https://agent.invalid');
-        const named = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown';
-        if (!named && req.accepts(['html', 'text/markdown']) !== 'text/markdown') return next();
-        const p = url.pathname.replace(/\.md$/, '');
         url.searchParams.delete('format');
         const twin = require('openvibe-shared/agent-layer');
         const descriptor = require('../agent-descriptor');
