@@ -473,3 +473,20 @@ html[data-ov-motion=off] .chat-app-frame iframe { transition: none; }
     #page-chat .chat-voice-layout.is-app .vc-sidebar:not(:has(> .vc-connected-panel.is-open)) .vc-sidebar-header h3 { font-size: 0; gap: 0; padding-left: 6px; }
     #page-chat .chat-voice-layout.is-app .vc-channel-item { padding: 0 12px 0 10px; }
 }
+
+/* This route is an app, not a document to scroll past the conversation into Live's site footer.
+   Scope the viewport lock to the embedded app, leaving the classic/no-script fallback scrollable. */
+body:has(#page-chat.active) > #ov-footer { display: none; }
+html:has(#page-chat.active .chat-voice-layout.is-app),
+body:has(#page-chat.active .chat-voice-layout.is-app) { overflow: hidden; }
+body:has(#page-chat.active .chat-voice-layout.is-app) { min-height: 0; padding-bottom: 0; }
+#page-chat.active:has(.chat-voice-layout.is-app) { min-height: 0; padding-bottom: 0; }
+#page-chat.active .chat-voice-layout.is-app {
+    --chat-dock: max(var(--ovb-dock, 0px), var(--ovnav-appbar-h, 0px), var(--safe-bottom, 0px));
+    height: calc(var(--chat-visible-bottom, 100vh) - var(--navbar-h, 56px) - var(--chat-dock));
+    height: calc(var(--chat-visible-bottom, 100dvh) - var(--navbar-h, 56px) - var(--chat-dock));
+    padding-bottom: 0;
+}
+#page-chat.active[data-chat-keyboard] .chat-voice-layout.is-app { --chat-dock: var(--safe-bottom, 0px); }
+#page-chat.active[data-chat-keyboard] .chat-voice-layout.is-app .vc-sidebar:has(> .vc-connected-panel.is-open) { max-height: 45%; }
+html:has(#page-chat.active[data-chat-keyboard] .chat-voice-layout.is-app) .ovnav-appbar { visibility: hidden; }

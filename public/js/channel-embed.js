@@ -10,6 +10,7 @@
     const allowedOrigin = (origin) => safeOrigins.has(origin) || /^https:\/\/(?:[a-z0-9-]+\.)+openvibe\.website$/.test(origin);
     let state = { live: false, muted: true, playing: false, title: '', username: user, viewers: 0, aiViewers: 0 };
     let currentStreamId = null;
+    let playerRejected = false;
     let requestedSound = false;
     let pausedByParent = false;
     const approved18 = new Set();
@@ -36,6 +37,7 @@
     const setPlaying = (playing) => {
         const wanted = !!playing;
         pausedByParent = !wanted;
+        if (playerRejected) return;
         if (state.playing !== wanted) document.getElementById('btn-play-pause')?.click();
         state.playing = wanted;
         send();
@@ -48,7 +50,7 @@
         if (event.data.cmd === 'pause') setPlaying(false);
     });
     video.addEventListener('volumechange', () => { state.muted = video.muted; send(); });
-    video.addEventListener('playing', () => { state.playing = true; send(); });
+    video.addEventListener('playing', () => { if (playerRejected) return; state.playing = true; send(); });
     video.addEventListener('pause', () => { state.playing = false; send(); });
     video.addEventListener('canplay', () => {
         const streamId = currentStreamId;
@@ -69,11 +71,11 @@
     const start = (stream) => {
         currentStreamId = stream.id;
         state.muted = !requestedSound;
-        state.playing = true;
         window.OVChannelEmbedForceMuted = !requestedSound;
         video.muted = !requestedSound;
         document.getElementById('offline').style.display = 'none';
-        initPlayer(stream);
+        playerRejected = initPlayer(stream) === false;
+        state.playing = !playerRejected;
     };
     const load = async () => {
         try {

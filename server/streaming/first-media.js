@@ -50,8 +50,13 @@ async function note(streamId) {
         for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
             if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt - 1]).unref());
             let written;
-            try { written = await db.noteStreamMedia(id); }
-            catch (err) { console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message); }
+            try {
+                written = await db.noteStreamMedia(id, { afterPublication: (streamId) => {
+                    // A committed payload can release either a marked reservation or a native
+                    // successor still waiting to announce after rollback. Normal ingest keeps its own announcement.
+                    void require('./live-events').announceGoLive({ id: streamId }, null, { wakeUnannounced: true });
+                } });
+            } catch (err) { console.warn('[FirstMedia] stream', id, 'not noted:', err && err.message); }
             if (written === true || written === 'already') {
                 noted.add(id);
                 if (noted.size > MAX_NOTED) noted.delete(noted.values().next().value);
