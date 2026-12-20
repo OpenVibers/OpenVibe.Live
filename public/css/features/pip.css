@@ -163,3 +163,11 @@ html[data-ov-motion="off"] .ov-pip, html[data-ov-motion="off"] .ov-pip-bar { tra
 @media (prefers-reduced-motion: reduce) {
     html:not([data-ov-motion="on"]) .ov-pip { animation: none; }
 }
+
+/* One edge rail (M7-PIP item 4, owner 12-20): a PiP tucked into the right side folds into its tab on the
+   same edge where the collapsed chat's reopen button sits mid-screen, and the two overlapped. While the
+   tab is on the rail the button steps below it (the tab's 64px plus room); a left tuck, a docked or
+   floating PiP and an open chat are untouched, and below 1181px the button is hidden anyway. */
+@media (min-width: 1181px) {
+    #page-channel:has(.ov-pip.is-tucked-right) .ch-chat-reopen { top: calc(50% + 84px); }
+}
