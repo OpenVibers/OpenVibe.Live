@@ -49,7 +49,7 @@ function timestamp(value) {
 }
 
 /** Consume only the exact scoped Chat response, not the general conversation tail. */
-function aggregate(lines, { streamId, broadcasterId, now = Date.now() } = {}) {
+function sampleRows(lines, { streamId, broadcasterId, now = Date.now(), retainedViewers = null } = {}) {
     const usable = [];
     if (isId(streamId) && isId(broadcasterId) && Number.isFinite(now) && Array.isArray(lines)) {
         for (const row of lines) {
@@ -66,15 +66,26 @@ function aggregate(lines, { streamId, broadcasterId, now = Date.now() } = {}) {
                 : row.user_id === null && source === null && typeof row.anon_id === 'string' && row.anon_id.trim()
                     ? `a:${row.anon_id.trim()}` : null;
             const text = row.message.replace(/\s+/g, ' ').trim().slice(0, 500);
-            if (viewer && text) usable.push({ id: row.id, viewer, text });
+            if (viewer && text && (!retainedViewers || retainedViewers.get(row.id) === viewer)) usable.push({ id: row.id, viewer, text });
         }
     }
     const seen = new Set();
-    const retained = usable.sort((a, b) => b.id - a.id).filter(({ id }) => {
+    return usable.sort((a, b) => b.id - a.id).filter(({ id }) => {
         if (seen.has(id)) return false;
         seen.add(id);
         return true;
     }).slice(0, MAX_SAMPLES);
+}
+
+/** Keep identities only between scoped reads, never the first snapshot's text. */
+function retainViewers(lines, scope) {
+    const rows = sampleRows(lines, scope);
+    return new Set(rows.map(({ viewer }) => viewer)).size >= 3
+        ? new Map(rows.map(({ id, viewer }) => [id, viewer])) : new Map();
+}
+
+function aggregate(lines, scope) {
+    const retained = sampleRows(lines, scope);
     const sample = new Set(retained.map(({ viewer }) => viewer)).size >= 3 ? retained.map(({ text }) => text) : [];
     if (!sample.length) return { samples: 0, length: { median_words: 0, mix: { short: 0, medium: 0, long: 0 } }, emote_rate: 0, question_rate: 0 };
     const counts = sample.map((t) => t.split(/\s+/).length).sort((a, b) => a - b);
@@ -91,4 +102,4 @@ function aggregate(lines, { streamId, broadcasterId, now = Date.now() } = {}) {
     };
 }
 
-module.exports = { styleGuidance, aggregate };
+module.exports = { styleGuidance, aggregate, retainViewers };

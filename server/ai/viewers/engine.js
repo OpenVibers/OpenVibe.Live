@@ -972,15 +972,25 @@ class AiViewersEngineV3 {
             const before = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
             if (!live() || !before || Number(before.id) !== streamId) return null;
             if (before.style_allowed !== true) return text;
-            let response;
-            try { response = await chatClient.readViewerStyleMessages({ stream_id: streamId, channel_user_id: broadcasterId, limit: 500 }); }
-            catch { response = null; }
+            const scope = { streamId, broadcasterId };
+            const readScoped = async () => {
+                try {
+                    const result = await chatClient.readViewerStyleMessages({ stream_id: streamId, channel_user_id: broadcasterId, limit: 500 });
+                    return result?.ok === false ? null : result?.messages;
+                } catch { return null; }
+            };
+            const retainedViewers = styleGuide.retainViewers(await readScoped(), scope);
             if (!live() || (guard && !await guard())) return null;
             const current = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
             if (!live() || !current || Number(current.id) !== streamId || current.started_at !== before.started_at
                 || current.broadcast_id !== before.broadcast_id) return null;
-            if (current.style_allowed !== true) return text;
-            const lines = styleGuide.styleGuidance(styleGuide.aggregate(response?.messages, { streamId, broadcasterId }));
+            if (current.style_allowed !== true || !retainedViewers.size) return text;
+            // Chat can withdraw a retained line while the Live guards are awaiting. Refresh
+            // at handoff and count only the same eligible authors/rows. Keep the worker fence
+            // synchronous after this read; this is not a cross-service transaction.
+            const confirmed = await readScoped();
+            if (!live()) return null;
+            const lines = styleGuide.styleGuidance(styleGuide.aggregate(confirmed, { ...scope, retainedViewers }));
             return lines.length ? text + '\n\nChannel style (from real chat):\n' + lines.join('\n') : text;
         } catch { return null; } // no billable plan for a broadcast we cannot confirm still exists
     }

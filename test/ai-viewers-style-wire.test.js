@@ -125,13 +125,61 @@ const mock = http.createServer(async (req, res) => {
         const optOut = () => db.run('UPDATE channels SET ai_derivation_enabled = 0 WHERE user_id = ?', [uid]);
         const supersede = () => addStream(sid + 1);
 
+
+        // Between the initial candidate scope and dispatch, Chat's authoritative
+        // list may lose a row. Recheck the retained sample after the last Live DB gate.
+        // All names and lines are synthetic; only numbers in the calibration are observable.
+        for (const enter of [preview, tick]) {
+            for (const [label, alter] of [
+                ['scope opt-out omission', () => { chatRows = chatRows.slice(1); }],
+                ['scope deleted-row omission', () => { chatRows = chatRows.slice(1); }],
+                ['scope moderation exclusion', () => { chatRows = [{ ...chatRows[0], is_filtered: 1 }, ...chatRows.slice(1)]; }],
+                ['scope relay-policy omission', () => { chatRows = chatRows.slice(1); }],
+                ['expired retained line', () => { chatRows = [{ ...chatRows[0], auto_delete_at: new Date(Date.now() - 1).toISOString() }, ...chatRows.slice(1)]; }],
+                ['unavailable reconfirmation', () => { chatStatus = 503; }],
+                ['malformed reconfirmation', () => { chatRows = { records: chatRows }; }],
+                ['new arrival is not in the retained sample', () => { chatRows = [row(40, 240), ...chatRows.slice(1)]; }],
+                ['same row ID cannot substitute a different identity', () => { chatRows = [row(3, 240), ...chatRows.slice(1)]; }],
+            ]) {
+                await reset();
+                const original = db.getCurrentViewerDirectorStream;
+                let gates = 0;
+                db.getCurrentViewerDirectorStream = async (...args) => {
+                    const value = await original(...args);
+                    if (++gates === 2) alter();
+                    return value;
+                };
+                try {
+                    await enter();
+                    assert.equal(posts.length, 1, label);
+                    assert.ok(!posts[0].includes(heading), label + ': stale sample must not guide');
+                    assert.equal(chatQueries.length, 2, label + ': reconfirm after the final Live gate');
+                } finally { db.getCurrentViewerDirectorStream = original; }
+            }
+            await reset();
+            gateChat = async () => {
+                if (chatQueries.length === 2) chatRows[0].message = 'ordinary recent revision';
+            };
+            await enter();
+            assert.equal(posts.length, 1);
+            assert.match(posts[0], /Questions: about 67%/, 'only the current text of a retained eligible row contributes');
+            assert.ok(!posts[0].includes('ordinary recent revision'), 'reconfirmation still supplies aggregates only');
+            await reset();
+            gateChat = async () => {
+                if (chatQueries.length === 2) engine.workers.delete(sid);
+            };
+            try {
+                await enter();
+                assert.equal(posts.length, 0, 'worker removal during the final scoped read wins');
+            } finally { engine.workers.set(sid, worker); }
+        }
         await reset();
         const previewOut = await preview();
         await tick();
         assert.equal(posts.length, 2);
-        assert.equal(chatQueries.length, 2, 'both entry points fetch fresh scoped eligibility');
+        assert.equal(chatQueries.length, 4, 'both entry points reconfirm the scoped candidate sample');
         assert.deepEqual(chatQueries[0], { stream_id: String(sid), channel_user_id: String(uid), limit: '500' });
-        assert.deepEqual(chatQueries[0], chatQueries[1]);
+        assert.ok(chatQueries.every(q => JSON.stringify(q) === JSON.stringify(chatQueries[0])));
         assert.match(posts[0], /Channel style \(from real chat\)/);
         assert.equal(posts[0], posts[1], 'paid Preview and same-sample tick use the same style, independent of the conversation cursor');
         assert.ok(previewOut.volatile_preview.includes(heading));
@@ -198,7 +246,7 @@ const mock = http.createServer(async (req, res) => {
             await enter();
             assert.equal(posts.length, 2, 'real 401 retry followed the ordinary service path');
             assert.ok(posts[0].includes(heading) && !posts[1].includes(heading), 'retry revalidates the per-person eligible snapshot');
-            assert.equal(chatQueries.length, 2);
+            assert.equal(chatQueries.length, 3, 'retry uses a fresh candidate; an insufficient cohort skips reconfirmation');
             await reset(); const headersBefore = aiHeaders; beforeBudget = async () => false;
             await enter();
             assert.equal(posts.length + chatQueries.length + aiHeaders - headersBefore, 0, 'denied budget never calls Chat or AI');
