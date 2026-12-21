@@ -9,6 +9,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const config = require('../config');
 const { allocateRtpPair } = require('../streaming/rtp-ports');
 const db = require('../db/database');
@@ -16,8 +18,8 @@ const db = require('../db/database');
 const FLV_PORT = (config.rtmp?.port || 1935) + 8000;
 const FRAME_WIDTH = 640;
 
-function tmpJpg(streamId) {
-    return path.join(os.tmpdir(), `openvibe-aisee-${streamId}-${Date.now()}.jpg`);
+function tmpFile(streamId, ext) {
+    return path.join(os.tmpdir(), `openvibe-aisee-${streamId}-${randomUUID()}.${ext}`);
 }
 
 async function resolveStreamKey(stream) {
@@ -67,12 +69,17 @@ async function mayCapture({ signal, beforeCapture }) {
 }
 
 async function captureRtmp(stream, gate) {
-    // A managed slot without its own RTMP key may not read the owner's unrelated default broadcast.
-    if (gate && stream.managed_stream_id != null && !stream.managed_stream_key) return null;
-    const streamKey = await resolveStreamKey(stream);
-    if (!streamKey || (gate && !await mayCapture(gate))) return null;
-    const out = tmpJpg(stream.id);
-    const url = `http://127.0.0.1:${FLV_PORT}/live/${streamKey}.flv`;
+    const strict = typeof gate?.bindPublication === 'function';
+    // OCR only reads the key proven by its own publication row. It never resolves an account fallback.
+    if (gate && !strict && stream.managed_stream_id != null && !stream.managed_stream_key) return null;
+    const streamKey = strict ? stream.publication_key : await resolveStreamKey(stream);
+    if (!streamKey) return null;
+    const publication = strict && require('../streaming/rtmp-server').capturePublication(streamKey, stream.id, stream.user_id);
+    if (strict && (!publication || !gate.bindPublication(publication.current))) return null;
+    if ((gate && !await mayCapture(gate)) || (strict && !publication.current())) return null;
+    const out = tmpFile(stream.id, 'jpg');
+    const pin = strict ? `?ov_ocr_publication=${publication.id}` : '';
+    const url = `http://127.0.0.1:${FLV_PORT}/live/${streamKey}.flv${pin}`;
     const ok = await runFfmpeg([
         '-y', '-rw_timeout', '10000000',
         '-analyzeduration', '3000000', '-probesize', '3000000',
@@ -80,9 +87,27 @@ async function captureRtmp(stream, gate) {
         '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
         out,
     ], 15000, gate?.signal);
-    const data = ok ? jpgToDataUrl(out) : null;
+    const data = ok && (!strict || (publication.current() && await mayCapture(gate) && publication.current()))
+        ? jpgToDataUrl(out) : null;
     try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
     return data;
+}
+
+// A producer listed in the SFU may never have connected, may be paused, or may only be a stale
+// predecessor. Reuse the live recorder's proof of an actual video packet on this exact transport.
+async function waitForLiveVideo(sfu, roomId, signal) {
+    const samples = new Map();
+    const deadline = Date.now() + 6000;
+    try {
+        while (Date.now() < deadline && !signal?.aborted) {
+            const sources = await sfu.producerLiveness(roomId, 'video', samples, { deadline });
+            const source = sources.find(p => p.state === 'sending' && sfu.producerEvidenceCurrent(roomId, p));
+            if (source) return source;
+            await delay(125, undefined, { signal });
+        }
+    } catch { /* unavailable or cancelled */ }
+    finally { sfu.closeProducerProbes(samples); }
+    return null;
 }
 
 async function captureWebrtc(stream, gate) {
@@ -90,10 +115,15 @@ async function captureWebrtc(stream, gate) {
     try { webrtcSFU = require('../streaming/webrtc-sfu'); } catch { return null; }
     const roomId = `stream-${stream.id}`;
 
+    const strict = typeof gate?.bindPublication === 'function';
     let videoProducer;
-    try { videoProducer = await webrtcSFU.waitForProducer(roomId, 'video', 6000); }
-    catch { console.warn(`[AI-See] stream ${stream.id}: no video producer`); return null; }
+    try {
+        videoProducer = strict ? await waitForLiveVideo(webrtcSFU, roomId, gate.signal)
+            : await webrtcSFU.waitForProducer(roomId, 'video', 6000);
+    } catch { return null; }
     if (!videoProducer) return null;
+    const publishing = () => !strict || webrtcSFU.producerEvidenceCurrent(roomId, videoProducer);
+    if (strict && !gate.bindPublication(publishing)) return null;
 
     // Probe for a free pair instead of deriving one from stream.id (see rtp-ports.js).
     let rtpPort, rtcpPort;
@@ -101,9 +131,10 @@ async function captureWebrtc(stream, gate) {
     catch (e) { console.warn(`[AI-See] stream ${stream.id}: ${e.message}`); return null; }
 
     let consumer;
-    if (gate && !await mayCapture(gate)) return null;
+    if ((gate && !await mayCapture(gate)) || !publishing()) return null;
     try {
-        consumer = await webrtcSFU.createPlainConsumer(roomId, videoProducer.id, '127.0.0.1', rtpPort, rtcpPort);
+        consumer = await webrtcSFU.createPlainConsumer(roomId, videoProducer.id, '127.0.0.1', rtpPort, rtcpPort,
+            strict ? { paused: true } : undefined);
     } catch (e) { console.warn(`[AI-See] stream ${stream.id}: plain consumer failed:`, e.message); return null; }
 
     const pt = consumer.payloadType;
@@ -134,16 +165,19 @@ async function captureWebrtc(stream, gate) {
     }
     sdpLines.push('a=recvonly');
     sdpLines.push('');
-    const sdpPath = path.join(os.tmpdir(), `openvibe-aisee-${stream.id}-${Date.now()}.sdp`);
-    const out = tmpJpg(stream.id);
+    const sdpPath = tmpFile(stream.id, 'sdp');
+    const out = tmpFile(stream.id, 'jpg');
     const cleanup = () => {
         try { webrtcSFU.closePlainConsumer(roomId, consumer.transportId); } catch {}
         try { fs.existsSync(sdpPath) && fs.unlinkSync(sdpPath); } catch {}
     };
 
-    if (gate && !await mayCapture(gate)) { cleanup(); return null; }
-    try { fs.writeFileSync(sdpPath, sdpLines.join('\r\n'), 'utf8'); }
-    catch { cleanup(); return null; }
+    if ((gate && !await mayCapture(gate)) || !publishing()) { cleanup(); return null; }
+    try {
+        fs.writeFileSync(sdpPath, sdpLines.join('\r\n'), 'utf8');
+        if (strict) await webrtcSFU.setPlainConsumerPaused(roomId, consumer.transportId, false);
+    } catch { cleanup(); return null; }
+    if (strict && (!await mayCapture(gate) || !publishing())) { cleanup(); return null; }
 
     const ok = await runFfmpeg([
         '-y',
@@ -159,7 +193,7 @@ async function captureWebrtc(stream, gate) {
     ], 12000, gate?.signal);
 
     cleanup();
-    const data = ok ? jpgToDataUrl(out) : null;
+    const data = ok && (!strict || (publishing() && await mayCapture(gate) && publishing())) ? jpgToDataUrl(out) : null;
     try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
     if (!data) console.warn(`[AI-See] stream ${stream.id}: frame capture empty (ffmpeg ok=${ok})`);
     return data;
@@ -174,6 +208,7 @@ async function captureFrame(stream, gate = null) {
     const proto = String(stream.protocol || '').toLowerCase();
     try {
         if (proto === 'rtmp') return await captureRtmp(stream, gate);
+        if (typeof gate?.bindPublication === 'function') return proto === 'webrtc' ? await captureWebrtc(stream, gate) : null;
         const viaSfu = await captureWebrtc(stream, gate);
         if (viaSfu) return viaSfu;
         return await captureRtmp(stream, gate);

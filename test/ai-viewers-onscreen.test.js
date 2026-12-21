@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { once, EventEmitter } = require('node:events');
+process.env.EVENTS_PUBLISH = 'off';
 const O = require('../server/ai/viewers/onscreen');
 
 const frame = 'data:image/jpeg;base64,AAAA';
@@ -149,7 +150,8 @@ async function pendingMatrix() {
         ['curtain raised', { curtain_up: 1 }], ['visibility private', { agent_visibility: 'private' }],
         ['unlisted', { agent_visibility: 'unlisted' }], ['owner revoked', { ai_viewers_enabled: 0 }],
         ['ended', { is_live: 0 }], ['permission changed and restored', { consent_version: '2' }],
-        ['curtain changed and restored', { privacy_changed: true }], ['source key changed', { managed_stream_key: 'different-synthetic-key' }],
+        ['curtain changed and restored', { privacy_generation: '2' }], ['source key changed', { publication_key: 'different-synthetic-key' }],
+        ['physical publication changed', { media_seen_at: 'new-media' }],
         ['protocol changed', { protocol: 'webrtc' }], ['unreadable settings', null],
         ['forget', null], ['clear', null],
     ];
@@ -305,6 +307,11 @@ async function databaseAuthority() {
     let reads = 0;
     const t = O.createOnscreenTracker({ captureFrame: async (current) => { captures++; assert.equal(String(current.user_id), String(uid)); assert.equal(current.protocol, 'rtmp'); return frame; },
         ocr: reader(async () => { reads++; return raw('Actual database cue'); }) });
+    assert.equal(await t.sample(input), null, 'a live Go Live row without observed native media is only a reservation');
+    await db.run('UPDATE streams SET media_seen_at = ov_now() WHERE id = ?', [sid]);
+    await db.run('INSERT INTO stream_openre_reservations (stream_id) VALUES (?)', [sid]);
+    assert.equal(await t.sample(input), null, 'an unpublished OpenRestream reservation is not an OCR source even with an old media stamp');
+    await db.run('UPDATE stream_openre_reservations SET published_at = ov_now() WHERE stream_id = ?', [sid]);
     assert.deepEqual((await t.sample(input)).ocr, ['Actual database cue']);
     await db.run("UPDATE channel_ai_config SET settings_json = ? WHERE user_id = ?", [JSON.stringify({ vision_policy: 'when_addressed' }), uid]);
     assert.equal(await t.sample(input), null, 're-read persisted address-only instead of trusting periodic input');
@@ -319,18 +326,65 @@ async function databaseAuthority() {
     assert.equal(await t.sample(input), null, 'real per-slot opt-out blocks');
     assert.deepEqual([captures, reads], [2, 2]);
     await db.run("UPDATE channel_ai_config SET settings_json = ? WHERE user_id = ?", [JSON.stringify({ vision_policy: 'periodic' }), uid]);
-    const entered = deferred(), resume = deferred();
-    const stale = O.createOnscreenTracker({ captureFrame: async () => frame, ocr: reader(async () => {
-        entered.resolve(); await resume.promise; return raw('Must not emit old pixels');
-    }) });
-    const old = stale.sample(input); await entered.promise;
-    // Synthetic durable privacy change in the same shape as Live's local outbox, never relayed anywhere.
-    await db.run("INSERT INTO event_outbox (event_id, envelope, created_at) VALUES ('synthetic-ocr-curtain', ?::jsonb, 1)", [JSON.stringify({
-        event_type: 'live.agent_stream.changed', subject: { type: 'agent_stream', id: 'ags_synthetic_ocr' }, payload: { kind: 'curtain' },
-    })]);
-    resume.resolve();
-    assert.equal(await old, null, 'raise-and-lower during OCR revokes pending pixels although the current row is public again');
-    assert.equal(stale.snapshot(sid), null);
+    const agents = require('../server/agent-streams/service');
+    const outboxSize = async () => String((await db.get('SELECT COUNT(*) AS n FROM event_outbox')).n);
+    const generation = async () => Number((await db.get('SELECT ocr_privacy_generation AS g FROM agent_streams WHERE managed_stream_id = ?', [mid])).g);
+    const outboxBefore = await outboxSize();
+    const before = await generation();
+    await db.run('UPDATE agent_streams SET last_frame_at = now(), updated_at = now(), curtain_up = curtain_up WHERE managed_stream_id = ?', [mid]);
+    assert.equal(await generation(), before, 'ordinary frame updates and reasserting the same state do not revoke');
+    for (const phase of ['readiness', 'capture', 'upload', 'ocr']) {
+        for (const privacy of ['curtain', 'private', 'unlisted', 'ended']) {
+            const entered = deferred(), resume = deferred();
+            let captured = 0, uploaded = 0, blocked = true;
+            const at = async (which) => {
+                if (blocked && phase === which) { entered.resolve(); await resume.promise; }
+            };
+            const stale = O.createOnscreenTracker({
+                captureFrame: async () => { captured++; await at('capture'); return frame; },
+                ocr: { async open({ signal }) {
+                    await at('readiness');
+                    return { signal, close() {}, async sendFrame(_frame, { stillEligible }) {
+                        await at('upload');
+                        if (!await stillEligible(signal)) return null;
+                        uploaded++;
+                        await at('ocr');
+                        return raw('Fresh cue');
+                    } };
+                } },
+            });
+            const old = stale.sample(input);
+            await Promise.race([entered.promise, old.then(() => assert.fail('sample exited before the ' + phase + ' gate'))]);
+            const oldGeneration = await generation();
+            let agentRow = await agents.getByManagedStreamId(mid);
+            if (privacy === 'curtain') {
+                agentRow = await agents.setCurtain(agentRow, true, 'detector');
+                await agents.setCurtain(agentRow, false);
+            } else {
+                // Exercise the same owned write used by setVisibility()/end(), without their optional sharing/report calls.
+                const attr = privacy === 'ended' ? 'state' : 'visibility';
+                const normal = privacy === 'ended' ? 'live' : 'public';
+                agentRow = await agents.update(agentRow, { set: { [attr]: privacy }, event: { kind: attr === 'state' ? 'ended' : 'visibility' } });
+                await agents.update(agentRow, { set: { [attr]: normal }, event: { kind: attr === 'state' ? 'started' : 'visibility' } });
+            }
+            assert.equal(await generation(), oldGeneration + 2);
+            resume.resolve();
+            const context = phase + '/' + privacy;
+            assert.equal(await old, null, context + ': same-state return discards held pixels');
+            assert.equal(stale.snapshot(sid), null, context + ': no retained state');
+            assert.equal(captured, phase === 'readiness' ? 0 : 1, context + ': capture boundary');
+            assert.equal(uploaded, phase === 'ocr' ? 1 : 0, context + ': upload boundary');
+            blocked = false;
+            assert.deepEqual((await stale.sample(input)).ocr, ['Fresh cue'], context + ': fresh public sample still works');
+        }
+    }
+    assert.equal(await outboxSize(), outboxBefore, 'the real local privacy writes above produced no Events records');
+    for (const nonpublic of ['private', 'unlisted']) {
+        await db.run('UPDATE agent_streams SET visibility = ? WHERE managed_stream_id = ?', [nonpublic, mid]);
+        const hidden = O.createOnscreenTracker({ captureFrame: async () => assert.fail('no nonpublic capture'),
+            ocr: { open: async () => assert.fail('no nonpublic readiness') } });
+        assert.equal(await hidden.sample(input), null, 'nonpublic before sample: ' + nonpublic);
+    }
 }
 
 (async () => {

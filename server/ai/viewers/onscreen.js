@@ -155,24 +155,20 @@ function readSettings(raw) {
 
 /**
  * Read current source, consent, kill switch and curtain in one database snapshot at every use.
- * Compare row revisions and privacy events through each in-flight sample so a brief revoke/restore
- * cannot let an earlier frame through. The outbox's primary key bounds the change search to events
- * written since this sample began; no outbox or capture writes occur here.
+ * Compare durable local privacy and consent generations through each in-flight sample. An optional
+ * event publisher is not a privacy authority. Only observed, currently published native media can be captured.
  */
-async function loadCurrentStream(stream, { outboxAt = null } = {}) {
+async function loadCurrentStream(stream) {
     const db = require('../../db/database');
     const row = await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.protocol, s.managed_stream_id,
+            s.started_at, s.media_seen_at,
             CASE WHEN s.managed_stream_id IS NULL THEN 'normal' ELSE ms.kind END AS managed_kind,
-            ms.stream_key AS managed_stream_key, a.visibility AS agent_visibility, a.state AS agent_state, a.curtain_up,
+            CASE WHEN s.managed_stream_id IS NULL THEN u.stream_key ELSE ms.stream_key END AS publication_key,
+            a.visibility AS agent_visibility, a.state AS agent_state, a.curtain_up,
+            a.ocr_privacy_generation::text AS privacy_generation,
             cfg.enabled AS ai_viewers_enabled, cfg.vision_enabled, cfg.settings_json, cfg.xmin::text AS consent_version,
             defaults.value AS default_settings_json, defaults.xmin::text AS defaults_version,
-            master.value AS global_enabled, master.xmin::text AS global_version,
-            (SELECT COALESCE(max(id), 0) FROM event_outbox) AS outbox_at,
-            EXISTS (SELECT 1 FROM event_outbox e
-                WHERE e.id > ? AND a.managed_stream_id IS NOT NULL
-                  AND e.envelope->>'event_type' = 'live.agent_stream.changed'
-                  AND e.envelope->'subject'->>'id' = ms.public_id
-                  AND e.envelope->'payload'->>'kind' IN ('curtain', 'visibility', 'started', 'ended')) AS privacy_changed
+            master.value AS global_enabled, master.xmin::text AS global_version
         FROM streams s
         JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id AND ms.user_id = s.user_id
@@ -180,7 +176,9 @@ async function loadCurrentStream(stream, { outboxAt = null } = {}) {
         LEFT JOIN channel_ai_config cfg ON cfg.user_id = s.user_id
         LEFT JOIN site_settings defaults ON defaults.key = 'ai_viewers_default_settings_json'
         LEFT JOIN site_settings master ON master.key = 'ai_viewers_enabled'
-        WHERE s.id = ?`, [outboxAt, stream.id]);
+        WHERE s.id = ? AND s.media_seen_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations r
+            WHERE r.stream_id = s.id AND r.published_at IS NULL)`, [stream.id]);
     if (!row || !row.managed_kind) return null;
     const saved = readSettings(row.settings_json);
     const defaults = readSettings(row.default_settings_json);
@@ -281,9 +279,14 @@ function createOnscreenTracker({
         const token = new AbortController();
         inflight.set(id, token);
         let permissionKey;
-        let outboxAt = null;
+        let publicationIsCurrent = null;
         const owns = () => inflight.get(id) === token && !token.signal.aborted;
-        const authKey = (r) => JSON.stringify([r.user_id, r.protocol, r.managed_stream_id, r.managed_kind, r.managed_stream_key,
+        const sourceCurrent = () => {
+            try { return !publicationIsCurrent || publicationIsCurrent() === true; }
+            catch { return false; }
+        };
+        const authKey = (r) => JSON.stringify([r.user_id, r.protocol, r.managed_stream_id, r.managed_kind, r.publication_key,
+            r.started_at, r.media_seen_at, r.privacy_generation,
             r.vision_policy, r.vision_enabled, r.consent_version, r.defaults_version, r.global_version].map(v => v == null ? null : String(v)));
         const currentAt = async (phase) => {
             if (!owns()) return null;
@@ -291,19 +294,16 @@ function createOnscreenTracker({
             try {
                 // An optional in-process guard can refuse, never override the row's ownership or privacy.
                 const allow = !revalidate || (await revalidate({ id, user_id: callerOwner }, { phase, signal: token.signal })) === true;
-                if (allow && owns()) row = await resolveStream({ id }, { phase, outboxAt });
+                if (allow && owns()) row = await resolveStream({ id }, { phase });
             } catch { row = null; }
             if (!owns()) return null;
-            if (!isEligibleStream(row, { addressed }) || String(row.id) !== id || row.privacy_changed
+            if (!isEligibleStream(row, { addressed }) || String(row.id) !== id || !sourceCurrent()
                 || (callerOwner != null && String(row.user_id) !== callerOwner)
                 || (permissionKey && authKey(row) !== permissionKey)) {
                 clearStream(id);
                 return null;
             }
-            if (!permissionKey) {
-                permissionKey = authKey(row);
-                outboxAt = row.outbox_at ?? null;
-            }
+            if (!permissionKey) permissionKey = authKey(row);
             return row;
         };
         const work = (async () => {
@@ -314,9 +314,16 @@ function createOnscreenTracker({
                 // Revalidate even if the socket refused us: a simultaneous revocation clears any old cue.
                 const source = await currentAt('before-capture');
                 if (!source || !session || !owns() || session.signal?.aborted) return null;
-                const { user_id, protocol, managed_stream_id, managed_stream_key, managed_kind } = source;
-                const image = await capture({ id: source.id, user_id, protocol, managed_stream_id, managed_stream_key, managed_kind },
-                    { signal: session.signal || token.signal, beforeCapture: async () => !session.signal?.aborted && !!await currentAt('capture-source') });
+                const { user_id, protocol, managed_stream_id, publication_key, managed_kind } = source;
+                const image = await capture({ id: source.id, user_id, protocol, managed_stream_id, publication_key, managed_kind }, {
+                    signal: session.signal || token.signal,
+                    bindPublication(check) {
+                        if (!owns() || publicationIsCurrent || typeof check !== 'function') return false;
+                        publicationIsCurrent = check;
+                        return sourceCurrent();
+                    },
+                    beforeCapture: async () => !session.signal?.aborted && !!await currentAt('capture-source'),
+                });
                 if (!owns() || typeof image !== 'string' || image.length > OCR_MAX_IMAGE_DATA
                     || !/^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/=]+$/i.test(image)) {
                     await currentAt('before-upload');

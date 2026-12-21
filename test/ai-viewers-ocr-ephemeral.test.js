@@ -10,7 +10,7 @@ const expect = { id: null, retained: false, engine: 'local', cost_usd: 0, text: 
     answer: { engine: 'local', confidence: 80, words: [] } };
 const blank = { ...expect, text: '', empty: true, blank: true, confidence: 0, answer: { engine: 'local', confidence: 0, words: [] } };
 const row = { id: 71, user_id: 81, is_live: true, ai_viewers_enabled: true, consent_version: '1',
-    managed_kind: 'agent', managed_stream_id: 91, managed_stream_key: 'fixture-key', protocol: 'rtmp',
+    managed_kind: 'agent', managed_stream_id: 91, publication_key: 'fixture-key', privacy_generation: '1', protocol: 'rtmp',
     agent_visibility: 'public', agent_state: 'live', curtain_up: false, vision_policy: 'periodic' };
 const deferred = () => { let done; return { promise: new Promise(resolve => { done = resolve; }), done }; };
 const alive = async (p) => {
@@ -150,8 +150,8 @@ async function results() {
 
 async function signalAndFreshAuthority() {
     for (const update of [
-        { vision_policy: 'off' }, { curtain_up: true }, { slots: { 91: false } }, { managed_stream_key: 'new-fixture-key' },
-        { vision_policy: 'when_addressed' }, { user_id: 82 }, { consent_version: '2' }, { privacy_changed: true },
+        { vision_policy: 'off' }, { curtain_up: true }, { slots: { 91: false } }, { publication_key: 'new-fixture-key' },
+        { vision_policy: 'when_addressed' }, { user_id: 82 }, { consent_version: '2' }, { privacy_generation: '2' },
         'forget', 'close', 'clear',
     ]) {
         const entered = deferred();
