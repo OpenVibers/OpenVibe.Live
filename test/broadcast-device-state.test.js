@@ -192,6 +192,16 @@ console.warn = () => {};
     assert.strictEqual(await db.reuseRtmpStreamIfActive(staleReservation, userId, rollbackSlot), false, 'a newer published part still rejects the stale reservation');
     await db.endStream(waitingReservation, 'streamer');
     await db.endStream(newerPublished, 'streamer');
+    // A slot with OpenRestream history still lets a newer unpublished native Go Live row supersede an older held part.
+    const historySlot = Number((await db.createManagedStream({ user_id: userId, channel_id: ch.id, slug: `device-history-${uniq}`, title: 'History slot', protocol: 'rtmp', streaming_method: 'obs', stream_key: `hist${uniq}`.padEnd(32, '0') })).lastInsertRowid);
+    await db.run("UPDATE managed_streams SET ingest_authority = 'openre', openre_stream_id = ? WHERE id = ?", [`std_hist_${uniq}`, historySlot]);
+    const historyOld = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: historySlot, title: 'Old held native', protocol: 'rtmp' })).lastInsertRowid);
+    const historyNewNative = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: historySlot, title: 'Newer native reservation', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run("UPDATE managed_streams SET ingest_authority = 'live' WHERE id = ?", [historySlot]);
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(historyOld, userId, historySlot), false, 'a newer unpublished native reservation supersedes the older held part after OpenRestream history');
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(historyNewNative, userId, historySlot, { resetStart: true }), true, 'the newer native reservation is the eligible ingress part');
+    await db.endStream(historyOld, 'streamer');
+    await db.endStream(historyNewNative, 'streamer');
 
     // First native media on a newer waiting part takes the same lifecycle lock as device/event writes and quota
     // claims, so a prior part that passed the active check cannot write after first media superseded it.
@@ -258,7 +268,21 @@ console.warn = () => {};
     const pendingSnapshot = await attachBroadcastDevice(await db.getStreamById(resumedPart));
     assert.strictEqual(pendingSnapshot.broadcast_device_pending, true, 'the studio snapshot marks the device baseline pending while proof awaits');
     assert.strictEqual(pendingSnapshot.broadcast_device, null, 'it never primes from an empty row key while the predecessor is unproved');
-    await raw.prepare("UPDATE openre_sessions SET state = 'ended', ended_at = '2026-12-21 00:00:00', revision = 3 WHERE session_id = ?").run(pendingSession);
+    // Terminal proof arrives between the identity read and the proof read: the snapshot must still find the
+    // predecessor's remembered device instead of returning an empty baseline with no pending flag.
+    const realProofRead = db.streamBroadcastProof;
+    let proofReads = 0;
+    db.streamBroadcastProof = async (id) => {
+        proofReads++;
+        await raw.prepare("UPDATE openre_sessions SET state = 'ended', ended_at = '2026-12-21 00:00:00', revision = 3 WHERE session_id = ?").run(pendingSession);
+        return realProofRead(id);
+    };
+    try {
+        const racedSnapshot = await attachBroadcastDevice(await db.getStreamById(resumedPart));
+        assert.strictEqual(proofReads, 1);
+        assert.strictEqual(racedSnapshot.broadcast_device_pending, false, 'proof between the reads is not reported pending');
+        assert.strictEqual(racedSnapshot.broadcast_device, 'desktop', 'proof between the reads re-resolves the predecessor device');
+    } finally { db.streamBroadcastProof = realProofRead; }
     const resolvedSnapshot = await attachBroadcastDevice(await db.getStreamById(resumedPart));
     assert.strictEqual(resolvedSnapshot.broadcast_device_pending, false, 'terminal proof clears the pending baseline');
     assert.strictEqual(resolvedSnapshot.broadcast_device, 'desktop', 'the resolved database chain yields the predecessor remembered device');

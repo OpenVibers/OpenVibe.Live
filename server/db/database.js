@@ -605,7 +605,6 @@ const CURRENT_SLOT_PART = `s.is_live = 1 AND s.ended_at IS NULL
           AND (newer.media_seen_at IS NOT NULL OR EXISTS (
               SELECT 1 FROM openre_sessions published WHERE published.stream_id = newer.id)
               OR (NOT ${reservedForOpenre('newer')}
-                  AND NOT ${hasOpenreHistory('s.managed_stream_id')}
                   AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
 const CURRENT_ANNOUNCE = `${CURRENT_SLOT_PART}
     AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL)`;

@@ -3028,7 +3028,14 @@ async function attachBroadcastDevice(stream) {
                 // device cannot be chosen yet: a deliberate End would make this a fresh show. The studio waits for
                 // the announcement wake, then refreshes this baseline and emits any cross-resume switch.
                 const proof = await db.streamBroadcastProof(stream.id).catch(() => null);
-                if (proof && proof.awaiting) stream.broadcast_device_pending = true;
+                if (proof && proof.awaiting) {
+                    stream.broadcast_device_pending = true;
+                } else if (proof) {
+                    // Terminal proof can commit between the identity read and the proof read: resolve again so this
+                    // snapshot carries the predecessor's remembered device instead of an empty legacy baseline.
+                    const resolved = await db.resolveStreamBroadcastId(stream, { persist: false });
+                    if (resolved != null) key = broadcastEvents.broadcastKey({ ...stream, broadcast_id: resolved }) || legacyKey;
+                }
             }
         }
     } catch { /* read the legacy device without inventing a write key */ }

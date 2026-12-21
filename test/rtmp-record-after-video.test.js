@@ -29,7 +29,7 @@ let userLookup = async () => {};
 let readMode = async () => 'vod';
 let recordedElsewhere = async () => false;
 let mediaStatus = async () => ({ vods: [] });
-const reuses = [], cleaned = [];
+const reuses = [], cleaned = [], ended = [], historySlots = new Set();
 const db = {
     async getUserByStreamKey(key) { await userLookup(); return users.get(key); },
     async ensureChannel() {},
@@ -42,10 +42,18 @@ const db = {
     async reuseRtmpStreamIfActive(id, user, slot, options) {
         const row = rows.get(id);
         reuses.push({ id, user, slot, resetStart: options.resetStart });
-        return !!row?.is_live && !row.ended_at && row.user_id === user && row.managed_stream_id === slot &&
-            ![...rows.values()].some(other => slot != null && other.user_id === user && other.managed_stream_id === slot && other.id > id);
+        const newerBlocks = [...rows.values()].some(other => slot != null && other.user_id === user && other.managed_stream_id === slot && other.id > id
+            && !(historySlots.has(slot) && !other.awaitOpenrePublication && !other.media_seen_at));
+        return !!row?.is_live && !row.ended_at && row.user_id === user && row.managed_stream_id === slot && !newerBlocks;
     },
     async endOtherLiveStreamsForSlot(slot, id) { cleaned.push({ slot, id }); return []; },
+    async endStream(id, reason, options) {
+        ended.push({ id, reason, options });
+        const row = rows.get(id);
+        if (row) { row.is_live = 0; row.ended_at = 'ended'; }
+        return {};
+    },
+    async computeAndCacheStreamAnalytics() {},
     async getLiveStreams() { return [...rows.values()]; },
     async getStreamById(id) { return rows.get(id); },
     async resolveStreamRecordingMode(row) { return readMode(row); },
@@ -304,6 +312,93 @@ console.warn = (...args) => warnings.push(args.join(' '));
     assert.deepEqual(reuses.at(-1), { id: newerReservation, user: 11, slot: 93, resetStart: true });
     assert.equal(rtmp.resumeGrace.held('held-new-res')?.streamId, heldOldId, 'the superseded held stream keeps its scheduled cleanup');
     close(returning);
+
+    // On a slot with OpenRestream history, the real query can still admit the older held row while a newer native
+    // Go Live reservation awaits first media; the handler must try and bind the newer row anyway.
+    historySlots.add(94);
+    const { lastInsertRowid: historyOldId } = await db.createStream({ user_id: 12, protocol: 'rtmp', managed_stream_id: 94, title: 'History old held' });
+    const historyFirst = publish('held-history-res', 12);
+    await ready('held-history-res', historyFirst);
+    assert.equal(rtmp.activeStreams.get('held-history-res').streamId, historyOldId);
+    close(historyFirst);
+    await until(() => rtmp.resumeGrace.held('held-history-res')?.streamId === historyOldId, 'the history old stream was not held');
+    const { lastInsertRowid: historyNewer } = await db.createStream({ user_id: 12, protocol: 'rtmp', managed_stream_id: 94, title: 'Newer native Go Live reservation' });
+    const historyReturning = publish('held-history-res', 12);
+    let historyRefused = false;
+    historyReturning.session.reject = () => { historyRefused = true; };
+    await ready('held-history-res', historyReturning);
+    assert.equal(historyRefused, false);
+    assert.equal(rtmp.activeStreams.get('held-history-res').streamId, historyNewer, 'newer native reservation wins over the older held row after OpenRestream history');
+    assert.equal(rtmp.resumeGrace.held('held-history-res')?.streamId, historyOldId, 'the unused old held row keeps scheduled cleanup');
+    close(historyReturning);
+
+    // The grace timer expires while reuse is awaiting the database: a successful reuse keeps the stream live.
+    mediaStatus = async () => ({ vods: [] });
+    {
+        const { lastInsertRowid: expiryReuseId } = await db.createStream({ user_id: 13, protocol: 'rtmp', managed_stream_id: 95, title: 'Held reuse during expiry' });
+        const first = publish('held-expiry-reuse', 13);
+        await ready('held-expiry-reuse', first);
+        close(first);
+        await until(() => rtmp.resumeGrace.held('held-expiry-reuse')?.streamId === expiryReuseId, 'the stream was not held');
+        const heldInfo = rtmp.resumeGrace.held('held-expiry-reuse');
+        const reuseGate = defer();
+        let awaitingReuse = false;
+        const realReuse = db.reuseRtmpStreamIfActive;
+        db.reuseRtmpStreamIfActive = async (id, user, slot, options) => {
+            awaitingReuse = true;
+            await reuseGate.promise;
+            return realReuse(id, user, slot, options);
+        };
+        try {
+            const returningAgain = publish('held-expiry-reuse', 13);
+            let refused = false;
+            returningAgain.session.reject = () => { refused = true; };
+            await until(() => awaitingReuse, 'held reuse did not wait for the database');
+            const expiry = rtmp._onResumeExpired(heldInfo);
+            await tick();
+            assert.equal(ended.filter((e) => e.id === expiryReuseId).length, 0, 'expiry waits for the reuse decision');
+            reuseGate.resolve();
+            await ready('held-expiry-reuse', returningAgain);
+            await expiry;
+            assert.equal(refused, false);
+            assert.equal(rtmp.activeStreams.get('held-expiry-reuse').streamId, expiryReuseId, 'the returning encoder binds the held stream');
+            assert.equal(rows.get(expiryReuseId).is_live, 1, 'expiry during reuse does not end the reused stream');
+            assert.equal(ended.filter((e) => e.id === expiryReuseId).length, 0);
+            close(returningAgain);
+        } finally { db.reuseRtmpStreamIfActive = realReuse; }
+    }
+
+    // Expiry during a rejected reuse still performs the held stream's scheduled cleanup.
+    {
+        const { lastInsertRowid: rejectedId } = await db.createStream({ user_id: 14, protocol: 'rtmp', managed_stream_id: 96, title: 'Held rejected during expiry' });
+        const first = publish('held-expiry-reject', 14);
+        await ready('held-expiry-reject', first);
+        close(first);
+        await until(() => rtmp.resumeGrace.held('held-expiry-reject')?.streamId === rejectedId, 'the rejected stream was not held');
+        const heldInfo = rtmp.resumeGrace.held('held-expiry-reject');
+        const rejectGate = defer();
+        let awaitingReuse = false;
+        const realReuse = db.reuseRtmpStreamIfActive;
+        db.reuseRtmpStreamIfActive = async () => {
+            awaitingReuse = true;
+            await rejectGate.promise;
+            return false;
+        };
+        try {
+            const returningAgain = publish('held-expiry-reject', 14);
+            let refused = false;
+            returningAgain.session.reject = () => { refused = true; };
+            await until(() => awaitingReuse, 'rejecting reuse did not wait for the database');
+            const expiry = rtmp._onResumeExpired(heldInfo);
+            await tick();
+            assert.equal(ended.filter((e) => e.id === rejectedId).length, 0, 'expiry waits for a rejected reuse');
+            rejectGate.resolve();
+            await until(() => refused, 'the rejected publisher was not refused');
+            await expiry;
+            assert.equal(ended.filter((e) => e.id === rejectedId).length, 1, 'scheduled cleanup still ends the held stream when reuse is rejected');
+            assert.equal(rows.get(rejectedId).is_live, 0);
+        } finally { db.reuseRtmpStreamIfActive = realReuse; }
+    }
     console.log('rtmp first picture: real parser, recorder readiness and rejected stale setup passed');
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(() => {
     console.warn = warn;
