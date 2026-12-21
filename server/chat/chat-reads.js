@@ -380,14 +380,17 @@ function searchMessages({ query = '', userId = null, anonId = null, username = n
     }, () => ({ messages: [], total: 0 }), { strict: true });
 }
 
-/** One message by id (the moderation delete path checks the row it is about). Live, never cached. */
-function messageById(id) {
-    if (!(Number(id) > 0)) return Promise.resolve(null);
-    return load(`m:${id}`, async () => {
-        const out = await client.readMessages({ id: Number(id) });
-        if (!out || !Array.isArray(out.messages)) throw unavailable('message');
-        return out.messages[0] || null;
-    }, () => null, { ttl: 0, strict: true });
+/** Only Chat's stored deletion scope; never cache it or treat an upstream error as missing. */
+async function moderationMessageScope(id) {
+    const out = await client.readModerationMessageScope(id);
+    if (out?.ok !== true) throw unavailable('moderation message scope');
+    if (out.scope === null) return null;
+    const scope = out.scope;
+    const validScopeId = (value) => value === null || (Number.isSafeInteger(value) && value > 0);
+    if (!scope || scope.id !== id || !validScopeId(scope.stream_id) || !validScopeId(scope.channel_user_id)) {
+        throw unavailable('moderation message scope');
+    }
+    return { id: scope.id, stream_id: scope.stream_id, channel_user_id: scope.channel_user_id };
 }
 
 /** Newest `limit` messages of a channel, oldest→newest (the AI persona's chat delta reads the cache). */
@@ -770,7 +773,7 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 module.exports = {
     siteStats, siteStatsPeek, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
-    messageById, channelMessages, channelMessagesPeek, userHistory, relayHistory, channelSamples, searchMessages,
+    moderationMessageScope, channelMessages, channelMessagesPeek, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,

@@ -408,41 +408,40 @@ router.get('/chat/user/:userId', permissions.requireGlobalMod, async (req, res) 
 // ── Delete a single chat message ─────────────────────────────
 router.post('/delete-message', async (req, res) => {
     try {
-        const { message_id, stream_id } = req.body;
-        if (!message_id) return res.status(400).json({ error: 'message_id required' });
+        const rawId = req.body?.message_id;
+        const id = typeof rawId === 'number' || (typeof rawId === 'string' && /^[0-9]+$/.test(rawId)) ? Number(rawId) : NaN;
+        if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'A valid message_id is required' });
 
-        const message = await chatReads.messageById(parseInt(message_id));
-        if (!message) return res.status(404).json({ error: 'Message not found' });
+        const scope = await chatReads.moderationMessageScope(id);
+        if (!scope) return res.status(404).json({ error: 'Message not found' });
 
-        // Permission: stream mod can delete messages in their stream, global mod can delete anything.
-        // Checked against the MESSAGE's own stream or channel. It used to prefer the stream_id in the
-        // request body, so the owner of any stream could delete any message on the site by naming
-        // their own stream alongside someone else's message id. `stream_id` is ignored now.
-        void stream_id;
+        // Authorize using Chat's stored stream/channel, never a request-supplied scope.
         const isGlobal = permissions.isGlobalModOrAbove(req.user);
         if (!isGlobal) {
             let allowed = false;
-            if (message.stream_id) allowed = await permissions.canModerateStream(req.user, message.stream_id);
-            else if (message.channel_user_id) {
-                const ownerChannel = await db.getChannelByUserId(message.channel_user_id);
+            if (scope.stream_id) allowed = await permissions.canModerateStream(req.user, scope.stream_id);
+            else if (scope.channel_user_id) {
+                const ownerChannel = await db.getChannelByUserId(scope.channel_user_id);
                 allowed = !!(ownerChannel && await permissions.canModerateChannel(req.user, ownerChannel.id));
             }
             if (!allowed) return res.status(403).json({ error: 'You cannot moderate this stream' });
         }
 
         // Chat deletes the row and broadcasts the delete to every surface it reached.
-        await delivery.moderate('delete-message', { id: parseInt(message_id), deleted_by: req.user.id }, { key: `delete:${message_id}` });
+        const deleted = await delivery.moderate('delete-message', { id, deleted_by: req.user.id }, { key: `delete:${id}` });
+        if (!Array.isArray(deleted?.ids)) return res.status(503).json({ error: 'Chat did not confirm the deletion' });
+        if (!deleted.ids.includes(id)) return res.status(404).json({ error: 'Message not found' });
 
+        // Chat can attribute the audit from its soft-deleted row; Live never asks for the author.
         await delivery.logModeration({
-            scope_type: message.stream_id ? 'stream' : 'site',
-            scope_id: message.stream_id || undefined,
+            scope_type: scope.stream_id ? 'stream' : 'site',
+            scope_id: scope.stream_id || undefined,
             actor_user_id: req.user.id,
-            target_user_id: message.user_id || undefined,
             action_type: 'message_delete',
-            details: { message_id: parseInt(message_id) },
+            details: { message_id: id },
         });
 
-        res.json({ message: 'Message deleted', ids: [parseInt(message_id)] });
+        res.json({ message: 'Message deleted', ids: [id] });
     } catch (err) {
         if (chatReadError(res, err)) return;
         console.error('[Mod] Delete message error:', err.message);

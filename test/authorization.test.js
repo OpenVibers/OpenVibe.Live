@@ -54,7 +54,7 @@ let RELAY_ROW = null;
 const moderated = [];
 const chatReads = require('../server/chat/chat-reads');
 const delivery = require('../server/chat/chat-delivery');
-chatReads.messageById = async (id) => (Number(id) === MSG_B ? { id: MSG_B, stream_id: Number(streamB), channel_user_id: 4, user_id: 5 } : null);
+chatReads.moderationMessageScope = async (id) => (Number(id) === MSG_B ? { id: MSG_B, stream_id: Number(streamB), channel_user_id: 4 } : null);
 chatReads.channelSamples = async (channelUserId, { userId } = {}) => (Number(channelUserId) === 4 && Number(userId) === 5 ? [{ id: 1, username: 'carol', message: 'only in bob' }] : []);
 chatReads.relayUser = async (id) => (RELAY_ROW && Number(id) === RELAY_ROW.id ? RELAY_ROW : null);
 delivery.moderate = async (action, fields) => { moderated.push({ action, fields }); return { ids: fields && fields.id ? [Number(fields.id)] : [] }; };
