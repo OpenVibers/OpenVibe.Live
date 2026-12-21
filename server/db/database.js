@@ -585,6 +585,23 @@ const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
                   AND NOT ${hasOpenreHistory('s.managed_stream_id')}
                   AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
 
+// Style input needs positive media publication and a current, consenting normal channel.
+// Reuse the announcement path's reservation and superseded-slot fence; a native
+// row is not published until media arrived, even if it was already marked is_live.
+async function getCurrentPublishedStyleBroadcast(userId) {
+    return await get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, 'public' AS visibility
+        FROM streams s
+        JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        WHERE s.user_id = ? AND ${CURRENT_ANNOUNCE}
+          AND EXISTS (SELECT 1 FROM channels c WHERE c.user_id = s.user_id AND c.ai_derivation_enabled = 1)
+          AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'))
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
+          AND (s.media_seen_at IS NOT NULL OR EXISTS (
+              SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))
+        ORDER BY s.started_at DESC, s.id DESC LIMIT 1`, [userId]);
+}
+
 async function getCurrentBroadcastAnnounceStream(streamId) {
     return await get(`SELECT s.*, u.username, u.display_name, u.avatar_url, ms.slug AS managed_stream_slug
         FROM streams s JOIN users u ON u.id = s.user_id
@@ -4548,7 +4565,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

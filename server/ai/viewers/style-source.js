@@ -8,11 +8,11 @@
  *
  * This is the narrow, privacy-preserving read side for style calibration. `rows(channelUserId)`
  * answers plain chat strings (oldest -> newest, no usernames, ids or row objects) for `style.js`'s
- * `channelStyle()`. It makes no outbound request of its own.
+ * `channelStyle()`. It only uses the scoped Chat service read, never an inference provider.
  *
  * ── Review fixes in this revision ───────────────────────────────────────────────────────────────
  * 1. Real Chat eligibility and the three-viewer threshold. The default reader is
- *    `chat-client.readMessages({ stream_id, limit, types: ['chat'] })`; its companion OpenVibe.Chat
+ *    `chat-client.readViewerStyleMessages({ stream_id, channel_user_id, limit })`; its companion OpenVibe.Chat
  *    change returns `metadata`, `is_deleted`, `is_filtered` and `auto_delete_at` alongside the
  *    existing fields, and excludes deleted/filtered/expired rows by default. Here every row must
  *    carry explicit, known eligibility/provenance fields (`is_deleted === 0`, `is_filtered === 0`,
@@ -36,7 +36,7 @@
  *    contain fewer, newer rows from missing viewers are backfilled and the oldest removable rows
  *    are dropped; if `maxRows < minViewers` or the final set cannot keep `minViewers`, it returns
  *    `[]`. Cleaning, `maxChars` (<= 500), `maxRows` (<= 2000) and ordering are unchanged.
- * 3. Fail-closed consent and revalidation after every await. Consent uses the strict database
+ * 3. Fail-closed consent and revalidation after asynchronous lookups. Consent uses the strict database
  *    helper `db.isAiDerivationEnabledStrict` (absent/throw/unknown shape/missing or non-enabled row
  *    => false); injected `isAiDerivationEnabled` must return strict `true`. Before and after every
  *    await (broadcast resolve, read, opt-out checks, revalidation) the read verifies its captured
@@ -45,16 +45,15 @@
  *    still public/live. Switching streams, going private/unlisted/offline/ended or revoking consent
  *    while pending discards the result, drops that channel's cache/state and returns `[]`.
  * 4. Per-channel cancellation, bounded tracking. `invalidate(channelUserId)` bumps only that
- *    channel's version and drops its cache/sequence/stream state, so an unrelated offline/errored
+ *    channel's version and drops its cache/active-read/stream state, so an unrelated offline/errored
  *    channel never cancels another channel's valid in-flight read; `clear()` bumps a global epoch
- *    and clears everything (cancelling all). All cache and tracking maps (`cache`,
- *    `latestSequence`, channel versions/last stream state) are LRU-bounded to `maxChannels`;
- *    eviction drops the evicted channel's cache/sequence state too. An older concurrent read of
- *    the same key still returns `[]` rather than overwriting/returning over a newer read.
+ *    and clears everything (cancelling all). The aggregate cache and channel states are LRU-bounded to `maxChannels`.
+ *    One active read token per channel starts before any await; a newer call supersedes old calls
+ *    for that channel only, independent of how many bot-name variants it uses.
  *
  * ── Current public live broadcast only ──────────────────────────────────────────────────────────
  * `resolveBroadcast(channelUserId)` resolves the channel's CURRENT broadcast (lazily
- * `db.getStreamByUserId` by default) and the result is verified here: the row must name a positive
+ * `db.getCurrentPublishedStyleBroadcast` by default) and the result is verified here: the row must name a positive
  * stream id, be owned by `channelUserId`, be live (`is_live`/`live` true or live state, no
  * `ended_at`/ended flag), be public (`visibility`/`privacy`/`audience` absent or `'public'`, not
  * unlisted/private), and not an agent stream or curtained session. `callOptions.streamId`, when
@@ -63,7 +62,7 @@
  * cache is dropped and the answer is `[]`.
  *
  * ── Stream-scoped, 60-second, eligible rows ─────────────────────────────────────────────────────
- * Reads are stream-scoped only: default `chat-client.readMessages({ stream_id, limit, types: ['chat'] })`,
+ * Reads are stream-scoped only: default `chat-client.readViewerStyleMessages({ stream_id, channel_user_id, limit })`,
  * never the channel-wide `channel_user_id` history. Chat answers newest-first (sorted oldest ->
  * newest here), and the injected `readMessages(query, context)` receives the same stream-scoped
  * query plus `{ channelUserId, streamId, limit }`. `windowMs` defaults to and is capped at 60_000;
@@ -508,8 +507,8 @@ async function defaultAiDerivationEnabled(userId) {
 async function defaultResolveBroadcast(userId) {
     try {
         const db = require('../../db/database');
-        if (typeof db.getStreamByUserId !== 'function') return null;
-        return await db.getStreamByUserId(userId);
+        if (typeof db.getCurrentPublishedStyleBroadcast !== 'function') return null;
+        return await db.getCurrentPublishedStyleBroadcast(userId);
     } catch { return null; }
 }
 
@@ -674,11 +673,12 @@ function summarizeRows(rows) {
 
 /**
  * Bounded per-channel source over a stream-scoped Chat reader. The default broadcast resolver is
- * db.getStreamByUserId (ordinary live stream only), the default consent check is the strict
+ * db.getCurrentPublishedStyleBroadcast (proven ordinary publication), the default consent check is the strict
  * fail-closed db.isAiDerivationEnabledStrict, and the default reader is
  * chat-client.readMessages({ stream_id, limit, types: ['chat'] }); all load lazily. Tests/callers
  * may inject `resolveBroadcast(channelUserId)`, `readMessages(query, context)`,
  * `isAiDerivationEnabled(channelUserId)`, `isOptedOut(viewerKey)`, `optedOut`, `windowMs`, `now`.
+ * An injected test reader may also supply `revalidateMessages(query, context)` for the final current snapshot.
  * `rows()` returns only fresh authorized plain strings; the cache holds non-verbatim aggregate
  * summaries only. `invalidate(channelUserId)` is per-channel; `clear()` cancels all. `debugState()`
  * exposes bounded summary/tracking metadata (never chat text) for tests.
@@ -696,26 +696,26 @@ function createStyleSource(options = {}) {
     const isAiDerivationEnabled = typeof opts.isAiDerivationEnabled === 'function' ? opts.isAiDerivationEnabled : defaultAiDerivationEnabled;
     const isOptedOut = typeof opts.isOptedOut === 'function' ? opts.isOptedOut : null;
     const staticOptedOut = optedOutSet(opts.optedOut);
-    let reader = typeof opts.readMessages === 'function' ? opts.readMessages : null;
+    const reader = typeof opts.readMessages === 'function' ? opts.readMessages : null;
+    const revalidateMessages = typeof opts.revalidateMessages === 'function' ? opts.revalidateMessages : null;
     const cache = new Map();
-    const latestSequence = new Map();
     const channelStates = new Map();
     let clearEpoch = 0;
-    let sequence = 0;
 
     function currentTime() {
         const raw = Number(now());
         return Number.isFinite(raw) ? raw : null;
     }
 
-    async function read(streamId, limit, channelId) {
-        const query = { stream_id: streamId, limit, types: ['chat'] };
+    async function read(streamId, limit, channelId, final = false) {
         const context = { channelUserId: channelId, streamId, limit };
-        if (!reader) {
-            const client = require('../../chat/chat-client');
-            reader = async (q) => await client.readMessages(q);
+        if (reader) {
+            const adapterQuery = { stream_id: streamId, limit, types: ['chat'] };
+            return await (final ? revalidateMessages : reader)(adapterQuery, context);
         }
-        return await reader(query, context);
+        const client = require('../../chat/chat-client');
+        // No older/general history fallback: only Chat can read live author consent.
+        return await client.readViewerStyleMessages({ stream_id: streamId, channel_user_id: channelId, limit });
     }
 
     async function resolve(id) {
@@ -735,10 +735,6 @@ function createStyleSource(options = {}) {
         for (const [key, entry] of cache) {
             if (entry.channelId === id) cache.delete(key);
         }
-        const prefix = `${id}|`;
-        for (const key of Array.from(latestSequence.keys())) {
-            if (key.startsWith(prefix)) latestSequence.delete(key);
-        }
     }
 
     function stateFor(id) {
@@ -748,7 +744,7 @@ function createStyleSource(options = {}) {
             channelStates.set(id, existing);
             return existing;
         }
-        const state = { channelId: id, version: 1, lastStreamId: null };
+        const state = { lastStreamId: null, active: null };
         channelStates.set(id, state);
         while (channelStates.size > maxChannels) {
             const oldestId = channelStates.keys().next().value;
@@ -756,15 +752,6 @@ function createStyleSource(options = {}) {
             dropCacheForChannel(oldestId);
         }
         return state;
-    }
-
-    function setSequence(key, seq) {
-        latestSequence.delete(key);
-        latestSequence.set(key, seq);
-        while (latestSequence.size > maxChannels) {
-            const oldestKey = latestSequence.keys().next().value;
-            latestSequence.delete(oldestKey);
-        }
     }
 
     function storeSummary(key, channelId, streamId, rows, fetchMax, at) {
@@ -784,10 +771,6 @@ function createStyleSource(options = {}) {
         while (cache.size > maxChannels) {
             const oldestKey = cache.keys().next().value;
             cache.delete(oldestKey);
-        }
-        while (latestSequence.size > maxChannels) {
-            const oldestKey = latestSequence.keys().next().value;
-            latestSequence.delete(oldestKey);
         }
     }
 
@@ -810,11 +793,15 @@ function createStyleSource(options = {}) {
         if (startedAt == null) return [];
         const epoch = clearEpoch;
         const state = stateFor(id);
-        let version = state.version;
+        const token = {};
+        state.active = token; // Read-start order, not order of eventual resolved broadcasts.
 
         const canceled = () => clearEpoch !== epoch
             || channelStates.get(id) !== state
-            || state.version !== version;
+            || state.active !== token;
+        const abandon = () => {
+            if (state.active === token) state.active = null;
+        };
 
         // Initial consent: strict true only; false/throw/unknown drops the channel.
         let consented = false;
@@ -831,29 +818,24 @@ function createStyleSource(options = {}) {
             invalidate(id);
             return [];
         }
-        if (expectedStreamId != null && broadcast.id !== expectedStreamId) return [];
+        if (expectedStreamId != null && broadcast.id !== expectedStreamId) {
+            abandon();
+            return [];
+        }
 
-        // A new broadcast id drops the old stream's summary and cancels reads for the old stream.
+        // A new broadcast id drops the old stream's summary.
         if (state.lastStreamId != null && state.lastStreamId !== broadcast.id) {
             dropCacheForChannel(id);
-            state.version += 1;
-            version = state.version;
         }
         state.lastStreamId = broadcast.id;
         channelStates.delete(id);
         channelStates.set(id, state);
 
         const key = keyFor(id, broadcast.id, bots);
-        const seq = ++sequence;
-        setSequence(key, seq);
         const limit = Math.min(CHAT_LIMIT_MAX, Math.max(CHAT_LIMIT_MIN, requested));
 
-        const superseded = () => latestSequence.get(key) !== seq;
-        const abandon = () => {
-            if (latestSequence.get(key) === seq) latestSequence.delete(key);
-        };
         const authFailure = () => {
-            if (!canceled() && !superseded()) invalidate(id);
+            if (!canceled()) invalidate(id);
             else abandon();
             return [];
         };
@@ -866,18 +848,19 @@ function createStyleSource(options = {}) {
             return authFailure();
         };
         const reauthorize = async (expectedId) => {
-            if (canceled() || superseded()) return 'canceled';
+            if (canceled()) return 'canceled';
             let on = false;
             try { on = (await isAiDerivationEnabled(id)) === true; } catch { on = false; }
-            if (canceled() || superseded()) return 'canceled';
+            if (canceled()) return 'canceled';
             if (!on) return 'auth';
             let currentBroadcast = null;
             try { currentBroadcast = await resolve(id); } catch { currentBroadcast = null; }
-            if (canceled() || superseded()) return 'canceled';
+            if (canceled()) return 'canceled';
             if (!currentBroadcast || currentBroadcast.id !== expectedId) return 'auth';
+            if (resolveBroadcast === defaultResolveBroadcast && isAiDerivationEnabled === defaultAiDerivationEnabled) return 'ok';
             let onAgain = false;
             try { onAgain = (await isAiDerivationEnabled(id)) === true; } catch { onAgain = false; }
-            if (canceled() || superseded()) return 'canceled';
+            if (canceled()) return 'canceled';
             if (!onAgain) return 'auth';
             return 'ok';
         };
@@ -901,9 +884,10 @@ function createStyleSource(options = {}) {
             return [];
         }
 
+        let currentRows = extracted.rows;
         const optedOut = new Set(staticOptedOut);
+        const identities = new Set();
         if (isOptedOut) {
-            const identities = new Set();
             for (const row of extracted.rows) {
                 if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
                 const rowId = viewerIdentity(row);
@@ -914,7 +898,7 @@ function createStyleSource(options = {}) {
                     if (await isOptedOut(identity)) optedOut.add(identity);
                 }
             } catch {
-                if (canceled() || superseded()) abandon();
+                if (canceled()) abandon();
                 else invalidate(id);
                 return [];
             }
@@ -922,12 +906,28 @@ function createStyleSource(options = {}) {
             if (afterOptOut !== 'ok') return finishReauth(afterOptOut);
         }
 
+        if (!reader || revalidateMessages) {
+            // A delayed first response (or injected async policy) can already be stale.
+            // Read Chat's authoritative eligibility again and only use this fresh text.
+            let refreshed;
+            try { refreshed = extractMessages(await read(broadcast.id, limit, id, true)); }
+            catch { refreshed = { ok: false, rows: [] }; }
+            const afterRefresh = await reauthorize(broadcast.id);
+            if (afterRefresh !== 'ok') return finishReauth(afterRefresh);
+            if (!refreshed.ok) {
+                cache.delete(key);
+                abandon();
+                return [];
+            }
+            currentRows = isOptedOut ? refreshed.rows.filter((row) => identities.has(viewerIdentity(row))) : refreshed.rows;
+        }
+
         const filterNow = currentTime();
         if (filterNow == null) {
             abandon();
             return [];
         }
-        const normalized = normalizeStyleRows(extracted.rows, {
+        const normalized = normalizeStyleRows(currentRows, {
             botNames: bots,
             maxRows: requested,
             maxChars,
@@ -939,7 +939,7 @@ function createStyleSource(options = {}) {
             minViewers,
             optedOut,
         });
-        if (canceled() || superseded()) {
+        if (canceled()) {
             abandon();
             return [];
         }
@@ -962,7 +962,6 @@ function createStyleSource(options = {}) {
     function clear() {
         clearEpoch++;
         cache.clear();
-        latestSequence.clear();
         channelStates.clear();
     }
 
@@ -982,7 +981,7 @@ function createStyleSource(options = {}) {
                 summary: { ...entry.summary },
             })),
             tracking: {
-                latestSequence: latestSequence.size,
+                latestSequence: Array.from(channelStates.values()).filter((state) => state.active).length,
                 lastStreamByChannel: channelStates.size,
                 channelVersions: channelStates.size,
                 clearEpoch,

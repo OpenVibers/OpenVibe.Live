@@ -663,9 +663,9 @@ async function main() {
         const db = require('../server/db/database');
         const client = require('../server/chat/chat-client');
         const chatReads = require('../server/chat/chat-reads');
-        const origGetStream = db.getStreamByUserId;
+        const origGetStream = db.getCurrentPublishedStyleBroadcast;
         const origStrict = db.isAiDerivationEnabledStrict;
-        const origRead = client.readMessages;
+        const origRead = client.readViewerStyleMessages;
         const origChannelMessages = chatReads.channelMessages;
         const defaultCalls = [];
         const resolverCalls = [];
@@ -675,22 +675,22 @@ async function main() {
             ...threeRowsFor(77, 900, NOW, ['newest? one', 'two', 'three']).reverse(),
         ];
         let chatCalled = 0;
-        db.getStreamByUserId = async (id) => { resolverCalls.push(id); return stream; };
+        db.getCurrentPublishedStyleBroadcast = async (id) => { resolverCalls.push(id); return stream; };
         db.isAiDerivationEnabledStrict = async (id) => { resolverCalls.push(`ai:${id}`); return derivation; };
-        client.readMessages = async (query) => { defaultCalls.push(query); return { messages }; };
+        client.readViewerStyleMessages = async (query) => { defaultCalls.push(query); return { messages }; };
         chatReads.channelMessages = async () => { chatCalled++; throw new Error('channel-wide history must not be used'); };
         try {
             const source = createStyleSource({ now: () => NOW, ttlMs: 100 });
             assert.deepStrictEqual(await source.rows('77'), ['newest? one', 'two', 'three']);
-            assert.deepStrictEqual(defaultCalls[0], { stream_id: 900, limit: 500, types: ['chat'] });
+            assert.deepStrictEqual(defaultCalls.slice(0, 2), Array(2).fill({ stream_id: 900, channel_user_id: 77, limit: 500 }));
             assert.ok(resolverCalls.includes(77) && resolverCalls.includes('ai:77'));
             assert.strictEqual(chatCalled, 0, 'never channel-wide channelMessages');
             source.invalidate(77);
             await source.rows(77, { maxRows: 5 });
-            assert.deepStrictEqual(defaultCalls[1], { stream_id: 900, limit: 40, types: ['chat'] });
+            assert.deepStrictEqual(defaultCalls.slice(2, 4), Array(2).fill({ stream_id: 900, channel_user_id: 77, limit: 40 }));
             source.invalidate(77);
             await source.rows(77, { maxRows: 5000 });
-            assert.deepStrictEqual(defaultCalls[2], { stream_id: 900, limit: 500, types: ['chat'] });
+            assert.deepStrictEqual(defaultCalls.slice(4, 6), Array(2).fill({ stream_id: 900, channel_user_id: 77, limit: 500 }));
             source.invalidate(77);
             stream = null;
             const before = defaultCalls.length;
@@ -722,9 +722,9 @@ async function main() {
             assert.deepStrictEqual(await source.rows(77), [], 'rows missing eligibility fields never count');
             assert.strictEqual(source.size(), 1, 'empty summary stored, not text');
         } finally {
-            db.getStreamByUserId = origGetStream;
+            db.getCurrentPublishedStyleBroadcast = origGetStream;
             db.isAiDerivationEnabledStrict = origStrict;
-            client.readMessages = origRead;
+            client.readViewerStyleMessages = origRead;
             chatReads.channelMessages = origChannelMessages;
         }
     });
@@ -771,12 +771,12 @@ async function main() {
     await check('source: default consent helper fails closed (strict helper error/false/unknown shape)', async () => {
         const db = require('../server/db/database');
         const client = require('../server/chat/chat-client');
-        const origGetStream = db.getStreamByUserId;
+        const origGetStream = db.getCurrentPublishedStyleBroadcast;
         const origStrict = db.isAiDerivationEnabledStrict;
-        const origRead = client.readMessages;
+        const origRead = client.readViewerStyleMessages;
         let reads = 0;
-        db.getStreamByUserId = async () => LIVE;
-        client.readMessages = async () => { reads++; return { messages: threeRows(NOW) }; };
+        db.getCurrentPublishedStyleBroadcast = async () => LIVE;
+        client.readViewerStyleMessages = async () => { reads++; return { messages: threeRows(NOW) }; };
         try {
             for (const impl of [
                 async () => { throw new Error('db down'); },
@@ -794,11 +794,11 @@ async function main() {
             db.isAiDerivationEnabledStrict = async () => true;
             const ok = createStyleSource({ now: () => NOW, ttlMs: 100 });
             assert.deepStrictEqual(await ok.rows(CHANNEL), ['first line', 'second line', 'third line']);
-            assert.strictEqual(reads, 1);
+            assert.strictEqual(reads, 2);
         } finally {
-            db.getStreamByUserId = origGetStream;
+            db.getCurrentPublishedStyleBroadcast = origGetStream;
             db.isAiDerivationEnabledStrict = origStrict;
-            client.readMessages = origRead;
+            client.readViewerStyleMessages = origRead;
         }
     });
 
@@ -1427,6 +1427,78 @@ async function main() {
         assert.deepStrictEqual(second, first);
         assert.strictEqual(h.readCalls.length, 2, 'fresh Chat read each call');
         assert.ok(second.every((line) => typeof line === 'string' && !/SECRET|OWNER|AI |DONATION|FILTERED|OPTOUT/.test(line)));
+    });
+
+    await check('source: only the final scoped Chat eligibility response can return text', async () => {
+        const db = require('../server/db/database');
+        const client = require('../server/chat/chat-client');
+        const originals = [db.getCurrentPublishedStyleBroadcast, db.isAiDerivationEnabledStrict, client.readViewerStyleMessages, client.readMessages];
+        db.getCurrentPublishedStyleBroadcast = async () => LIVE;
+        db.isAiDerivationEnabledStrict = async () => true;
+        let ordinaryReads = 0;
+        client.readMessages = async () => { ordinaryReads++; throw new Error('ordinary history must not be used'); };
+        try {
+            const initial = threeRows(NOW);
+            const cases = [
+                ['removed or opted out', initial.slice(1), []],
+                ['filtered', [{...initial[0], is_filtered:1}, ...initial.slice(1)], []],
+                ['expired', [{...initial[0], auto_delete_at:isoTs(NOW)}, ...initial.slice(1)], []],
+                ['changed', [{...initial[0], message:'fresh edit'}, ...initial.slice(1)], ['fresh edit','second line','third line']],
+                ['unavailable', null, []],
+            ];
+            for (const [label, final, expected] of cases) {
+                let reads = 0;
+                const started = deferred();
+                const first = deferred();
+                client.readViewerStyleMessages = async () => {
+                    if (++reads === 1) { started.resolve(); return await first.promise; }
+                    return final && {messages:final};
+                };
+                const source = createStyleSource({ now: () => NOW, ttlMs: 1000 });
+                const pending = source.rows(CHANNEL);
+                await started.promise;
+                first.resolve({messages:initial});
+                assert.deepStrictEqual(await pending, expected, label);
+                assert.strictEqual(reads, 2, label);
+                assert.ok(!JSON.stringify(source.debugState()).includes('first line'));
+            }
+            assert.strictEqual(ordinaryReads, 0);
+        } finally {
+            [db.getCurrentPublishedStyleBroadcast, db.isAiDerivationEnabledStrict, client.readViewerStyleMessages, client.readMessages] = originals;
+        }
+    });
+
+    await check('source: older pending lookup cannot override newer result or cancel another channel variant', async () => {
+        const gate = deferred(), started = deferred();
+        let calls = 0;
+        const h = harness({broadcast:async () => {
+            if (++calls === 1) { started.resolve(); return await gate.promise; }
+            return LIVE;
+        }});
+        const old = h.source.rows(CHANNEL, {botNames:['previous variant']});
+        await started.promise;
+        assert.deepStrictEqual(await h.source.rows(CHANNEL,{botNames:['new variant']}), ['first line','second line','third line']);
+        gate.resolve(null);
+        assert.deepStrictEqual(await old, []);
+        assert.strictEqual(h.source.size(),1);
+        assert.strictEqual(h.readCalls.length,1);
+
+        const waitOther = deferred(), enteredOther = deferred();
+        const s = createStyleSource({
+            now:() => NOW, ttlMs:1000, maxChannels:2,
+            isAiDerivationEnabled:async () => true,
+            resolveBroadcast:async(id) => ({...LIVE, id:STREAM+id, user_id:id}),
+            readMessages:async(q, ctx) => {
+                if (ctx.channelUserId === CHANNEL+1) { enteredOther.resolve(); await waitOther.promise; }
+                return threeRowsFor(ctx.channelUserId, q.stream_id, NOW);
+            },
+        });
+        const parallel = s.rows(CHANNEL+1);
+        await enteredOther.promise;
+        for (const variant of ['one','two','three']) assert.deepStrictEqual(await s.rows(CHANNEL,{botNames:[variant]}), ['one','two','three']);
+        waitOther.resolve();
+        assert.deepStrictEqual(await parallel,['one','two','three']);
+        assert.ok(s.debugState().tracking.lastStreamByChannel <= 2);
     });
 
     await check('source: invalid channel ids return [] without touching broadcast or Chat', async () => {

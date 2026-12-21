@@ -185,6 +185,7 @@ async function readStats(body) {
 }
 
 const readMessages = async (params) => await read('messages', `/internal/chat/messages${qs(params)}`);
+const readViewerStyleMessages = async (params) => await read('viewer-style-messages', `/internal/chat/viewer-style/messages${qs(params)}`);
 const readTimeline = async (params) => await read('timeline', `/internal/chat/timeline${qs(params)}`);
 const readFirstChat = async (params) => await read('first-chat', `/internal/chat/first-chat${qs(params)}`);
 const readFirstChats = async (params) => await read('first-chats', `/internal/chat/first-chats${qs(params)}`);
@@ -266,7 +267,7 @@ module.exports = {
     moderation: async (body) => await send('moderation', body),
     invalidate: async (body) => await send('invalidate', body),
     presence,
-    readStats, readMessages, readTimeline, readFirstChat, readFirstChats, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
+    readStats, readMessages, readViewerStyleMessages, readTimeline, readFirstChat, readFirstChats, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
     readSounds, readSoundByCommand, readDmBlockState, soundAsset, agentRoom, partyCount,
     _setRetryMs(ms) { retryMs = ms || RETRY_MS; },
 };
